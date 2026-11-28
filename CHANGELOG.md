@@ -97,11 +97,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   stayed unsearchable until a manual `rebuild-fts`. A consolidation run
   that loses the write lock at its first write now rolls its transaction
   back before it returns, so the next caller does not trip over an open
-  transaction. Every restore-path line that echoes snapshot- or store-derived
-  text is escaped — the ONE exception is the manual-recovery line, which is
-  a copy-paste command and therefore keeps the path byte-exact (and
-  shell-quoted) — so a crafted snapshot cannot inject terminal control
-  bytes into the operator's terminal. The restore's working directory (a
+  transaction. Every line of the RESTORE COMMAND's own output that echoes
+  snapshot- or store-derived text is escaped — the ONE exception is the
+  manual-recovery line, which is a copy-paste command and therefore keeps
+  the path byte-exact (and shell-quoted) — so a crafted snapshot cannot
+  inject terminal control bytes into the operator's terminal. The restore
+  also runs the store's MIGRATION over the restored copy, and that code's
+  own output is outside this guarantee: an executed probe
+  (`repro/namespace-echo-probe.txt`) shows the migration's namespace echo
+  prints the OPERATOR'S OWN configured keys, never a namespace read out of
+  the store, so a crafted snapshot cannot inject control bytes through it
+  either. The restore's working directory (a
   byte copy of the live store) is now owner-only hardened like the forensic
   directory beside it, on a best-effort basis: a filesystem that cannot
   harden must not break the restore, so the hardening call is made and a
