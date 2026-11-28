@@ -122,25 +122,30 @@ def calls_in(node):
 def resolve(name, path, modules, funcs, imports):
     """Where a called name lives.
 
-    Returns (targets, ambiguous). PRECISE when the calling module
-    imported the name; otherwise EVERY module that defines the name --
-    an over-approximation, which is sound for a coverage claim. No call
-    target is ever dropped.
+    Returns (targets, ambiguous). The resolution is an OVER-
+    APPROXIMATION that never drops a target: EVERY module that defines
+    the called name is a candidate, whether or not the calling module
+    also defines it. (Python binds the same-module definition, but
+    keeping the others is what makes the coverage claim mechanical: a
+    same-name definition elsewhere cannot make the proof miss a call.)
+
+    `ambiguous` is True when more than one module defines the name; the
+    receipt counts those, so the reader can see the over-approximation
+    rather than take it on trust.
+
+    `imported` names the module the calling module imported the name
+    from -- the precise binding, when there is one.
     """
-    if (path, name) in funcs:
-        return [(path, name)], False
-    imported = imports.get(name)
-    if imported:
-        hits = [k for k in funcs if k[1] == name
-                and Path(k[0]).stem == imported]
-        if hits:
-            return sorted(hits), False
     hits = sorted(k for k in funcs if k[1] == name)
-    if len(hits) == 1:
-        return hits, False
-    if hits:
-        return hits, True
-    return [], False
+    if not hits:
+        return [], False, None
+    imported = imports.get(name)
+    precise = None
+    if imported:
+        candidates = [k for k in hits if Path(k[0]).stem == imported]
+        if candidates:
+            precise = candidates[0]
+    return hits, len(hits) > 1, precise
 
 
 def module_constants(tree):
@@ -298,6 +303,7 @@ def derive_restore_path():
         raise AssertionError("the entry point %s is not in backup.py" % ENTRY)
     reachable = {}
     ambiguous = set()
+    precise_bindings = set()
     stack = [root]
     while stack:
         key = stack.pop()
@@ -305,21 +311,23 @@ def derive_restore_path():
             continue
         reachable[key] = FUNCTIONS[key]
         for called in calls_in(FUNCTIONS[key]):
-            targets, is_ambiguous = resolve(called, key[0], MODULES,
-                                            FUNCTIONS, IMPORTS[key[0]])
+            targets, is_ambiguous, precise = resolve(
+                called, key[0], MODULES, FUNCTIONS, IMPORTS[key[0]])
             if is_ambiguous:
                 ambiguous.add((key[1], called))
+            if precise is not None:
+                precise_bindings.add((key[1], called))
             for target in targets:
                 if target not in reachable:
                     stack.append(target)
-    return reachable, ambiguous, root
+    return reachable, ambiguous, precise_bindings, root
 
 
 class RestoreOutputEscapingTest(unittest.TestCase):
     """The restore path's own output is fully escaped."""
 
     def test_the_restore_paths_own_output_is_escaped(self):
-        reachable, ambiguous, root = derive_restore_path()
+        reachable, ambiguous, precise_bindings, root = derive_restore_path()
         own = {k for k in reachable if Path(k[0]).name == OWNER_MODULE}
         others = {k: v for k, v in reachable.items() if k not in own}
         print("F002: the restore path, DERIVED from %s: %d functions in %d "
@@ -327,11 +335,15 @@ class RestoreOutputEscapingTest(unittest.TestCase):
                            len({k[0] for k in reachable})))
         print("F002:   of those, %d are the restore path's OWN functions "
               "(%s)" % (len(own), OWNER_MODULE))
-        print("F002:   %d call targets were AMBIGUOUS and resolved to EVERY "
-              "module defining that name (an over-approximation, so no "
-              "target is dropped): %s"
+        print("F002:   %d called names are DEFINED IN MORE THAN ONE MODULE; "
+              "each was resolved to EVERY module that defines it (an "
+              "over-approximation, so no call target can be dropped): %s"
               % (len(ambiguous),
                  ", ".join(sorted("%s->%s" % a for a in ambiguous))[:400]))
+        print("F002:   %d called names had a PRECISE binding through the "
+              "calling module's imports; the rest were resolved by the "
+              "over-approximation above"
+              % len(precise_bindings))
         print("F002:   the module-level constants are recognised as constants")
 
         problems, _, own_checked, excused = scan("own", own, MODULES)
