@@ -38,6 +38,16 @@ from pathlib import Path
 ARTIFACT = os.environ.get("ZMEM_BODY_ARTIFACT", "")
 PR_URL = "https://api.github.com/repos/zaxbysauce/zmem/pulls/541"
 
+# The store's path is frozen at the FIRST import of storelib, so the pin
+# must be in place BEFORE any storelib import -- otherwise a hand-run of
+# this module would open (and migrate) the OPERATOR's own store. The
+# runner's own env wins when it has set one.
+_SCRATCH = Path(tempfile.gettempdir()) / "zmem-closeout-probe"
+os.environ.setdefault("ZMEM_STORE", str(_SCRATCH / "store.sqlite"))
+os.environ.setdefault("ZMEM_DATA", str(_SCRATCH))
+os.environ.setdefault("ZMEM_MODELS_DIR", str(_SCRATCH / "no-models"))
+os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
+
 
 def _sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -165,6 +175,88 @@ class PRBodyLiveParityTest(unittest.TestCase):
         self.assertEqual(live_bytes, artifact_bytes,
                          "the live body and the artifact differ")
         print("BODY-PROVENANCE: byte-for-byte identical: True")
+
+
+
+class NamespaceEchoTest(unittest.TestCase):
+    """A crafted snapshot's namespace cannot reach the terminal unescaped.
+
+    The restore runs `migrate()` on the restored store, and `migrate()`
+    calls `_retry_pending_ns_migration`, which prints the stranded
+    namespaces. The question the delegated critic raised is whether a
+    CRAFTED SNAPSHOT's namespace bytes can reach the operator's terminal
+    through that echo. The answer is NO: the echoed namespaces are the
+    OPERATOR'S OWN keys (`ZMEM_NS_MIGRATION_MAP`), never a namespace read
+    out of the store.
+    """
+
+    ESC = "[31m"
+
+    def test_a_crafted_namespace_does_not_reach_the_output(self):
+        from storelib import schema
+
+        tmp = tempfile.mkdtemp(prefix="nsecho_")
+        os.environ.setdefault("ZMEM_STORE", os.path.join(tmp, "store.sqlite"))
+        os.environ.setdefault("ZMEM_DATA", tmp)
+        os.environ.setdefault("ZMEM_MODELS_DIR",
+                              os.path.join(tmp, "no-models"))
+        os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
+        os.environ.pop("ZMEM_NS_MIGRATION_MAP", None)
+
+        conn = schema.connect()
+        schema.init_db(conn)
+        schema.migrate(conn)
+        conn.commit()
+        nasty = "evil%snamespace" % self.ESC
+        info = list(conn.execute("PRAGMA table_info(memory)"))
+        values = {"id": "m1", "namespace": nasty, "content": "a fact",
+                  "tags": "", "created_at": "0.0", "type": "fact",
+                  "signal": "none", "conf": "0.2", "source_ref": "probe",
+                  "updated_at": "0.0", "taint": "untrusted_tool"}
+        use = {}
+        for row in info:
+            col = row[1]
+            if col in values:
+                use[col] = values[col]
+            elif row[3]:
+                use[col] = 0 if (row[2] or "").upper() in ("INTEGER", "REAL")                     else ""
+        names = list(use)
+        conn.execute("INSERT INTO memory (%s) VALUES (%s)"
+                     % (", ".join(names), ", ".join("?" * len(names))),
+                     [use[n] for n in names])
+        conn.commit()
+        conn.close()
+
+        # the write path refuses such a namespace outright, so such a row
+        # can only come from a CRAFTED snapshot
+        from storelib import write
+        try:
+            conn = schema.connect()
+            write.add_memory(conn, namespace=nasty, type_="fact",
+                             content="a fact", capture_mode="manual")
+            conn.commit()
+            conn.close()
+            print("NS-ECHO: the write path ACCEPTED the namespace")
+        except Exception as exc:
+            print("NS-ECHO: the write path REFUSED the namespace (%s: %s) -- "
+                  "so such a row can only come from a CRAFTED snapshot"
+                  % (type(exc).__name__, exc))
+
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        conn = schema.connect()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            schema.migrate(conn)
+        conn.commit()
+        conn.close()
+        output = out.getvalue() + err.getvalue()
+        ns_lines = [l for l in output.splitlines() if "ns migration" in l]
+        print("NS-ECHO: the ns-migration lines:", ns_lines or "(none)")
+        print("NS-ECHO: the control byte in the output:", self.ESC in output)
+        self.assertNotIn(self.ESC, output,
+                         "a crafted snapshot's namespace reached the output")
+
 
 
 if __name__ == "__main__":
