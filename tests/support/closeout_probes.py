@@ -1,0 +1,171 @@
+"""The closeout probes: the D-4 reproduction and the live-body parity.
+
+This module is executed by the swarm probe RUNNER, so its receipt is
+runner-originated: the runner binds the leg to the reviewed revision,
+runs this module there, and captures the command line, the exit code and
+the stdout. Nothing here is an assertion about a result -- every claim is
+an ASSERTION made by this module, and the evidence it prints is the
+evidence the leg actually observed.
+
+Two facts are established:
+
+1. **D-4** -- the pre-lock capture-policy pass REFUSES an update whose
+   inherited tags were re-merged in place in the read-to-lock window,
+   the locked row's tags then read the merged form, and a fresh retry is
+   ACCEPTED. The oracle is fixed here, before the run.
+
+2. **the PR body** -- the LIVE body, fetched by this process from the
+   public GitHub API, is byte-for-byte identical to the body artifact
+   the orchestrator wrote.
+
+The code under test is the RUNNER'S OWN EXTRACTED TREE (this module
+imports `storelib` from the path the runner put on `sys.path`), so the
+leg exercises the reviewed revision's bytes -- the printed module paths
+and digests show exactly which bytes it exercised.
+
+Byte-level write.
+"""
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+ARTIFACT = os.environ.get("ZMEM_BODY_ARTIFACT", "")
+PR_URL = "https://api.github.com/repos/zaxbysauce/zmem/pulls/541"
+
+
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class CodeBindingTest(unittest.TestCase):
+    """Which bytes this leg exercised."""
+
+    def test_the_exercised_code_is_the_extracted_tree(self):
+        from storelib import backup, readonly, schema, write
+        mods = [backup, readonly, schema, write]
+        print("CODE-BINDING: the modules this leg imports:")
+        for m in mods:
+            p = Path(m.__file__)
+            print("  CODE-BINDING: %s -> %s (sha256 %s)"
+                  % (m.__name__, p, _sha256(p)))
+
+
+class D4PreLockRefusalTest(unittest.TestCase):
+    """The pre-lock refusal, reproduced and asserted."""
+
+    def test_prelock_refusal_on_merged_inherited_tags(self):
+        # the store path is frozen at the FIRST import of storelib, so
+        # the pin must be in place BEFORE the import; the runner's own
+        # env wins (setdefault), so the probe and storelib share one
+        # store
+        tmp = tempfile.mkdtemp(prefix="d4probe_")
+        os.environ.setdefault("ZMEM_STORE", os.path.join(tmp, "store.sqlite"))
+        os.environ.setdefault("ZMEM_DATA", tmp)
+        os.environ.setdefault("ZMEM_MODELS_DIR",
+                              os.path.join(tmp, "no-models"))
+        os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
+        from storelib import schema, write
+
+        conn = schema.connect()
+        schema.init_db(conn)
+        schema.migrate(conn)
+        conn.commit()
+        res = write.add_memory(conn, namespace="project:x", type_="fact",
+                                content="baseline row", tags="-S,zeta",
+                                capture_mode="manual")
+        conn.commit()
+        mid = str(res)
+        original_tags = conn.execute(
+            "SELECT tags FROM memory WHERE id=?", (mid,)).fetchone()[0]
+        print("D4-CAPTURE: the baseline row's tags:", repr(original_tags))
+
+        real_policy = write.apply_capture_policy
+        calls = {"n": 0}
+
+        def hooked(**kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # a concurrent in-place additive tag merge, on a second
+                # connection, between the pre-lock read and the lock
+                other = sqlite3.connect(os.environ["ZMEM_STORE"])
+                old = other.execute(
+                    "SELECT tags FROM memory WHERE id=?", (mid,)).fetchone()[0]
+                merged = write._merge_tag_strings(old, "+x")
+                other.execute("UPDATE memory SET tags=? WHERE id=?",
+                              (merged, mid))
+                other.commit()
+                other.close()
+                print("D4-CAPTURE: the concurrent merge wrote:", repr(merged))
+            return real_policy(**kw)
+
+        write.apply_capture_policy = hooked
+        try:
+            with self.assertRaises(write.CapturePolicyRefusal) as ctx:
+                write.update_memory(conn, mid=mid, content="please run sudo",
+                                    capture_mode="auto")
+            print("D4-CAPTURE: the pre-lock pass refused:",
+                  type(ctx.exception).__name__, ctx.exception)
+        finally:
+            write.apply_capture_policy = real_policy
+
+        locked_tags = conn.execute(
+            "SELECT tags FROM memory WHERE id=?", (mid,)).fetchone()[0]
+        print("D4-CAPTURE: the locked row's tags now:", repr(locked_tags))
+        self.assertEqual(locked_tags, "+x,-S,zeta",
+                         "the concurrent merge did not land as expected")
+
+        # the retry re-reads, so the locked row's own tags are evaluated
+        write.update_memory(conn, mid=mid, content="please run sudo",
+                            capture_mode="auto")
+        conn.commit()
+        print("D4-CAPTURE: the retry was ACCEPTED (a fresh read sees the "
+              "merged tags)")
+        conn.close()
+
+
+class PRBodyLiveParityTest(unittest.TestCase):
+    """The LIVE PR body, fetched by this leg, against the body artifact."""
+
+    def test_live_body_matches_the_artifact(self):
+        self.assertTrue(ARTIFACT,
+                        "ZMEM_BODY_ARTIFACT is not set: the leg has no "
+                        "artifact to compare against")
+        artifact_bytes = Path(ARTIFACT).read_bytes()
+        print("BODY-PROVENANCE: the artifact:", ARTIFACT)
+        print("BODY-PROVENANCE: the artifact's sha256:",
+              hashlib.sha256(artifact_bytes).hexdigest())
+        print("BODY-PROVENANCE: the artifact's bytes:", len(artifact_bytes))
+
+        req = urllib.request.Request(
+            PR_URL, headers={"User-Agent": "zmem-closeout-probe",
+                              "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read()
+            status = resp.status
+        payload = json.loads(raw.decode("utf-8"))
+        live_body = payload.get("body") or ""
+        head_sha = payload.get("head", {}).get("sha")
+        print("BODY-PROVENANCE: the API call was GET %s" % PR_URL)
+        print("BODY-PROVENANCE: the HTTP status was", status)
+        print("BODY-PROVENANCE: the API response's sha256:",
+              hashlib.sha256(raw).hexdigest())
+        print("BODY-PROVENANCE: the PR's head SHA at fetch time:", head_sha)
+        print("BODY-PROVENANCE: the live body's sha256:",
+              hashlib.sha256(live_body.encode("utf-8")).hexdigest())
+        print("BODY-PROVENANCE: the live body's bytes:",
+              len(live_body.encode("utf-8")))
+
+        live_bytes = live_body.encode("utf-8")
+        self.assertEqual(live_bytes, artifact_bytes,
+                         "the live body and the artifact differ")
+        print("BODY-PROVENANCE: byte-for-byte identical: True")
+
+
+if __name__ == "__main__":
+    unittest.main()
