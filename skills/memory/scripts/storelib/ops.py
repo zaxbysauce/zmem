@@ -93,7 +93,7 @@ def _identical_content_row(conn, namespace: str, content: str):
     still fold; the pointer keeps its own replay lane (the engine's
     applied_ops key on the knowledge_link op id).
     """
-    if not content:
+    if writelib.is_blank_write_content(content):
         return None
     try:
         row = conn.execute(
@@ -902,7 +902,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
 
     if kind in ("add", "capture"):
         content = _scrub(args.get("content", ""))
-        if not content.strip():
+        if writelib.is_blank_write_content(content):
             return _receipt(op_id, kind, "rejected", error="bad_op")
         result = writelib.add_memory(
             conn,
@@ -933,7 +933,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
 
     if kind == "update":
         content = _scrub(args.get("content", ""))
-        if not content.strip():
+        if writelib.is_blank_write_content(content):
             # Validation parity with the standalone update tool: an
             # empty-content update would tombstone the target and insert an
             # empty replacement.

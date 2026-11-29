@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 import glob
 from datetime import datetime, timezone
@@ -375,8 +376,15 @@ def _capture_refusal(reason: str) -> CapturePolicyRefusal:
     return CapturePolicyRefusal(reason, f"capture refused: {reason}")
 
 
+def is_blank_write_content(content: str) -> bool:
+    """Recognize whitespace and format-only input without changing its bytes."""
+    return not content or all(
+        char.isspace() or unicodedata.category(char) == "Cf" for char in content
+    )
+
+
 def validate_write_content(content: str) -> None:
-    if not content or not content.strip():
+    if is_blank_write_content(content):
         raise ValueError(
             "refusing write: content is empty. Pass text with --content "
             "or use --content - to read it from stdin."

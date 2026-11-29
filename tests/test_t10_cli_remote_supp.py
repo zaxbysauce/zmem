@@ -774,7 +774,8 @@ def test_remote_blank_add_and_update_do_not_queue():
             ("add", "--namespace", "user:global", "--type", "fact"),
             ("update", "--id", "legacy-row"),
         ):
-            for content, stdin in (("-", ""), ("", None), ("  ", None)):
+            for content, stdin in (("-", ""), ("", None), ("  ", None),
+                                   ("\u200b", None), ("-", " \ufeff\n")):
                 proc = _run_store_env(
                     env, *command, "--content", content, "--json", input_text=stdin,
                 )

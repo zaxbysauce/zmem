@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "5c3dad0742ace0bdebd449aaba84abe9abd86a3703ce00e0425b5b62bbf8f95d",
+  "digest": "b11dbc7982b2739e8597e9d13d129e1def0f3abe717034f1cb399fa76423ecb4",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -154,7 +154,7 @@
     "skills/memory/scripts/storelib/miss_rate.py": "2a68006edf989207b82888e2bf509600e2bd932f7aa651632e9b36c20489791d",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/opcmds.py": "d34b7dc219e6aa95b1b85cce59d3ff525451df0051e1b36167255f8feacabbe0",
-    "skills/memory/scripts/storelib/ops.py": "b68996226044bc8f991b16716ae71f0aa801a48b417e09b813e98b97db919976",
+    "skills/memory/scripts/storelib/ops.py": "609ecd3039e1f11e0bf368484aacd9dfeebf3ede2bbd9cdbc53e2f3f17c04347",
     "skills/memory/scripts/storelib/ops_tokens.py": "4f109bb3ace8b9af2b32ad4cc3c5ab1b4850f98650489fd5fc90fed41f9cbcf6",
     "skills/memory/scripts/storelib/organize.py": "998f985c9684bd245d98b2e14b8c678ecb589bab3b87cec2148a262ecf2bc851",
     "skills/memory/scripts/storelib/pages.py": "f656bbae3f68dfa9853c81fe78240df04de61817858c5d8c2f84efb2db45cf00",
@@ -178,7 +178,7 @@
     "skills/memory/scripts/storelib/training_capture.py": "8b5c744ceb4e9e64ff8b8edd05c14c4273f7ef4b2f2282bcf21de52af0293873",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
-    "skills/memory/scripts/storelib/write.py": "15d47ea96518ff3b492d54a399119bfc732cbf4a115d5204f161c4795443933c",
+    "skills/memory/scripts/storelib/write.py": "93a64b47a7663a33205cd89bec4a0a19ada5d39f2074f2cb74bf9e4cb378ffe7",
     "skills/swarm-pr-feedback/SKILL.md": "3eeb4c34dd21e000b701185c0feb630d35489f40e966b8cf162aa697ae83682d",
     "skills/swarm-pr-review/SKILL.md": "326b5c31a8ef3f37749fbce1fe10385a2e04acdf34afaf4d036db8f596bd007c"
   },

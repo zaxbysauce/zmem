@@ -11,23 +11,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORE_PY = REPO_ROOT / "skills" / "memory" / "scripts" / "store.py"
 NS = "project:write-empty-acceptance"
-STRIP = {
-    "ZMEM_STORE", "ZMEM_DATA", "ZMEM_HOME", "ZMEM_NAMESPACE", "ZMEM_HOST",
-    "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_MODELS_DIR", "ZMEM_SESSION",
-}
 
 
 def _env(tmp: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in STRIP}
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("ZMEM_")
+        and key not in {"CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA"}
+    }
     env.update({
         "ZMEM_STORE": str(Path(tmp) / "store.sqlite"),
         "ZMEM_DATA": tmp,
         "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        "ZMEM_MODELS_DIR": str(Path(tmp) / "missing-models"),
         "ZMEM_SESSION": "write-empty-test",
         "PYTHONUTF8": "1",
     })
@@ -56,7 +58,7 @@ def _json(stdout: str) -> dict:
 def _rows(tmp: str) -> list[tuple]:
     db = Path(tmp) / "store.sqlite"
     uri = f"file:{db.as_posix()}?mode=ro"
-    with sqlite3.connect(uri, uri=True) as conn:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
         return conn.execute(
             "SELECT id, content, update_of, superseded_at FROM memory "
             "WHERE namespace = ? ORDER BY rowid", (NS,)
@@ -90,6 +92,8 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
             ("empty stdin", "-", ""),
             ("empty direct", "", None),
             ("whitespace direct", " \t\r\n ", None),
+            ("format-only direct", "\u200b\ufeff", None),
+            ("format-only stdin", "-", " \u2060\n"),
         ):
             with self.subTest(label=label):
                 result = self._add(content, stdin=stdin)
@@ -108,6 +112,8 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
         for label, content, stdin in (
             ("empty stdin", "-", ""),
             ("blank direct", "   \t\n", None),
+            ("format-only direct", "\u200b", None),
+            ("format-only stdin", "-", " \ufeff\n"),
         ):
             with self.subTest(label=label):
                 result = _run(self.env, "update", "--id", row_id,
@@ -124,7 +130,7 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
         self.assertEqual(added.returncode, 0, added.stderr)
         row_id = _json(added.stdout).get("id")
         self.assertIsInstance(row_id, str)
-        updated_content = "  two words  "
+        updated_content = "  two\u200d words  "
         updated = _run(self.env, "update", "--id", row_id,
                        "--content", updated_content, "--reason", "updated", "--json")
         self.assertEqual(updated.returncode, 0, updated.stderr)
