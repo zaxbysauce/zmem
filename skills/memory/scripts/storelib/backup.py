@@ -67,6 +67,7 @@ CONSOLIDATE_LOCK_STALE_SECONDS = _env_float("ZMEM_CONSOLIDATE_LOCK_STALE", 1800.
 
 
 
+
 class SnapshotError(RuntimeError):
     """A snapshot could not be produced, or failed verification. When raised by
     verify_snapshot()/create_snapshot() the bad snapshot file has already been
@@ -732,6 +733,14 @@ def prune_convention_meta(store_path, *, cutoff_epoch: float,
         _release_named_lock("maintenance", m_token)
 
 
+def _sweep_closeout_disposition(ops_dir: Path, disposition_path: Path,
+                                cutoff: float, dry_run: bool) -> int:
+    """Delegate terminal-request lifecycle to its owning state machine."""
+
+    from closeout_request import sweep_terminal_disposition
+    return sweep_terminal_disposition(ops_dir, disposition_path, cutoff, dry_run)
+
+
 def cmd_sweep(marker_dir: str | None = None,
               max_age_days: float | None = None,
               dry_run: bool = False,
@@ -746,10 +755,9 @@ def cmd_sweep(marker_dir: str | None = None,
     `max_age_days` is garbage: it only ever gates a re-prompt within the session
     named in its filename.
 
-    No advisory lock is needed for the FILE phases: listdir + per-file unlink
-    is idempotent, so two sessions sweeping the same dir at once are safe by
-    construction (any FileNotFoundError on unlink is caught as an OSError
-    below). The meta phase (issue #128) is best-effort and fail-open: it
+    Ordinary file cleanup is idempotent and does not take a lock. Terminal
+    closeout records use the request lock to avoid reviving an interrupted
+    release. The meta phase (issue #128) is best-effort and fail-open: it
     opens the store directly (raw mode=rw with a 1s timeout, or the
     sidecar-free readonly opener for --dry-run) and skips — preserving the
     file-sweep result and exit 0 — whenever the store is absent, locked,
@@ -832,6 +840,11 @@ def cmd_sweep(marker_dir: str | None = None,
             except OSError:
                 ring_names = []
             for rname in ring_names:
+                if rname.endswith(".closeout-request-disposition.json"):
+                    removed += _sweep_closeout_disposition(
+                        ops_dir, ops_dir / rname, cutoff, dry_run
+                    )
+                    continue
                 # Issue #252: per-call ledger segments (<hash>.ledger.seg.<hex>)
                 # carry no constant suffix, so they need a containment match
                 # alongside the endswith tuple.

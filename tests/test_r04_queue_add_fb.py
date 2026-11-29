@@ -170,6 +170,33 @@ class QueueAddFeedbackTest(_QueueAddFbBase):
         self.assertNotIn(FAKE_GHP_TOKEN, blob)
         self.assertTrue(items[0].get("secret_warning"))
         self.assertEqual(items[0]["message"], "clean note text")
+        text = self._run(env, "queue-list", "--namespace", self.ns)
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("clean note text", text.stdout)
+        self.assertNotIn(FAKE_GHP_TOKEN, text.stdout)
+
+    def test_display_redaction_failure_hides_only_the_affected_message(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        from storelib.mine import cmd_queue_list
+
+        items = [
+            {"message": "flagged body", "secret_warning": True},
+            {"message": "unaffected body"},
+        ]
+        stdout, stderr = StringIO(), StringIO()
+        with (patch("correction_queue.load_queue", return_value=items),
+              patch("redaction.redact_secret_like_text", side_effect=ValueError),
+              redirect_stdout(stdout), redirect_stderr(stderr)):
+            self.assertEqual(cmd_queue_list(namespace=self.ns, as_json=True), 0)
+
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["count"], 2)
+        self.assertEqual([item["message"] for item in result["items"]],
+                         ["[REDACTED_SECRET]", "unaffected body"])
+        self.assertIn("some messages could not be checked", stderr.getvalue())
 
     def test_empty_message_exact_rc2_and_stderr(self):
         r = self._queue_add("   ")

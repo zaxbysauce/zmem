@@ -176,13 +176,22 @@ class KnowledgePolicyHookTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         return proc.stdout.decode("utf-8", "replace").strip()
 
-    # -- default-off: byte-identical to the base-commit payload builder ---
+    # -- default-off: only the independent closeout header can differ ---
+
+    def _without_closeout_header(self, stdout):
+        expected = "\n\nCloseout session: `session_id=sid-kp` `namespace=project:fixture/zmem`"
+        escaped = json.dumps(expected)[1:-1]
+        first, newline, rest = stdout.partition("\n")
+        self.assertTrue(newline, "expected a complete first emission")
+        self.assertEqual(first.count(escaped), 1, "expected one exact identity header")
+        self.assertNotIn(escaped, rest, "identity belongs only in the first emission")
+        return first.replace(escaped, "", 1) + newline + rest
 
     def _assert_default_off_identical(self):
         ours = self._stdout(self._run(PAYLOAD, self._env()))
         baseline = self._stdout(self._run(self.base_payload, self._env()))
-        self.assertEqual(ours, baseline,
-                         "default-off must add zero bytes to the payload")
+        self.assertEqual(self._without_closeout_header(ours), baseline,
+                         "default-off must add zero knowledge-policy bytes")
         self.assertNotIn("knowledge", ours)
         return ours
 
@@ -221,7 +230,7 @@ class KnowledgePolicyHookTest(unittest.TestCase):
         (self.base / "core.md").write_text("SS-TIER0-MUTATED",
                                            encoding="utf-8")
         baseline = self._stdout(self._run(self.base_payload, self._env()))
-        self.assertNotEqual(ours, baseline,
+        self.assertNotEqual(self._without_closeout_header(ours), baseline,
                             "differing inputs must break byte-identity — "
                             "the frozen-oracle comparison has no teeth")
 
@@ -247,7 +256,7 @@ class KnowledgePolicyHookTest(unittest.TestCase):
         os.remove(self.helper)
         ours = self._stdout(self._run(PAYLOAD, self._env()))
         baseline = self._stdout(self._run(self.base_payload, self._env()))
-        self.assertEqual(ours, baseline)
+        self.assertEqual(self._without_closeout_header(ours), baseline)
         self.assertNotIn("knowledge", ours)
 
     # -- enabled: append-only to the FINAL payload -------------------------
@@ -393,8 +402,8 @@ class KnowledgePolicyHookTest(unittest.TestCase):
 
     def test_disabled_config_still_spawns_helper_but_output_clean(self):
         # The helper is the single enabled-decider, so the spawn happens
-        # even for a disabled config; the (silent) helper output then
-        # leaves the payload byte-identical to the base builder.
+        # even for a disabled config; its silent output leaves the payload
+        # equal to the frozen builder after the unrelated header is accounted for.
         self._write_config({"knowledge": {"enabled": False, "targets": {}}})
         marker = self.base / "spawned.marker"
         self.helper.write_text(NL.join(MARKER_HELPER_LINES) + NL,
@@ -403,7 +412,7 @@ class KnowledgePolicyHookTest(unittest.TestCase):
         self.assertTrue(marker.exists(),
                         "the helper is the single enabled-decider")
         baseline = self._stdout(self._run(self.base_payload, self._env()))
-        self.assertEqual(out, baseline)
+        self.assertEqual(self._without_closeout_header(out), baseline)
         self.assertNotIn("knowledge", out)
 
 
