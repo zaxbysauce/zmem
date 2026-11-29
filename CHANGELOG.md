@@ -8,6 +8,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Fixed
+- Local and remote store adds and updates now exit 2 for whitespace-only or
+  Unicode format-only content. Queued blank operations return `bad_op` on
+  apply, including previously queued adds. Secret rescan can still repair a
+  historical blank row's metadata while carrying forward its exact content
+  (#548).
+- Conditional contradiction notices require two shared subject terms covering
+  at least one fifth of the shorter token set. Generic workflow words and
+  numeric-only tokens do not count (#551).
 - **The repair lane's row-scoped exemptions are no longer dropped by
   the authoritative capture-policy evaluation.** `update_memory` evaluates
   the capture policy twice — a PRE-LOCK warning pass and the AUTHORITATIVE

@@ -204,6 +204,59 @@ class RescanSecretsTests(_ScratchCase):
         self.assertNotIn(b"AbCdEfGh", combined)
         self.assertNotIn(b"zYxWvU", combined)
 
+    def test_apply_repairs_tags_on_a_legacy_blank_row(self):
+        from storelib.schema import init_db, migrate
+
+        store = self.scratch / "legacy-blank.sqlite"
+        shutil.copyfile(SECRETS_FIXTURES / "store.sqlite", store)
+        conn = _connect_verified(store)
+        try:
+            init_db(conn)
+            migrate(conn)
+            conn.execute(
+                "UPDATE memory SET content = ?, content_norm = ?, tags = ? WHERE id = ?",
+                ("  ", "", TOKEN_ONE, ID_ONE),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        proc = self._run(["rescan-secrets", "--apply"], self._env(store))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["ids"], [ID_ONE, ID_TWO])
+        conn = _connect_verified(store)
+        try:
+            rows = conn.execute(
+                "SELECT update_of, content, tags FROM memory "
+                "WHERE superseded_at IS NULL ORDER BY update_of"
+            ).fetchall()
+            self.assertEqual([row["update_of"] for row in rows], [ID_ONE, ID_TWO])
+            self.assertEqual(rows[0]["content"], "  ")
+            self.assertNotIn(TOKEN_ONE, rows[0]["tags"])
+            self.assertIn("[REDACTED_SECRET]", rows[1]["content"])
+        finally:
+            conn.close()
+
+    def test_blank_add_is_refused_before_auto_capture_can_quarantine_it(self):
+        store = self.scratch / "blank-auto.sqlite"
+        proc = self._run([
+            "add", "--namespace", "user:global", "--type", "fact",
+            "--content", " ", "--source-ref", TOKEN_ONE,
+            "--capture-mode", "auto", "--json",
+        ], self._env(store))
+
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+        self.assertEqual(len(proc.stderr.splitlines()), 1)
+        self.assertTrue(proc.stderr.startswith(b"[zmem] refusing write:"), proc.stderr)
+        self.assertIn(b"content is empty", proc.stderr)
+        conn = _connect_verified(store)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
+        finally:
+            conn.close()
+        self.assertFalse((self.scratch / "quarantine").exists())
+
     def test_apply_refusal_rolls_back_without_store_change(self):
         """A sudo -S row (unredactable secret) refuses at scan time: exit 2,
         stable stderr line, store bytes and row counts unchanged."""

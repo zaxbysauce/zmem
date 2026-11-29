@@ -300,6 +300,8 @@ def _refuse_read_flags(cmd: str, args: Any) -> None:
 
 
 def _resolve_content(args: Any) -> str:
+    from storelib.write import validate_write_content
+
     content = args.content
     if content == "-":
         # Read the raw buffer and decode UTF-8 explicitly (issue #460, PR
@@ -316,6 +318,10 @@ def _resolve_content(args: Any) -> str:
         content = io.TextIOWrapper(
             sys.stdin.buffer, encoding="utf-8", errors="replace"
         ).read()
+    try:
+        validate_write_content(content)
+    except ValueError as exc:
+        _refuse(str(exc))
     return content
 
 

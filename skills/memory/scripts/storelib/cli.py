@@ -73,7 +73,7 @@ from storelib.dataset import (
     cmd_export_dataset, cmd_import_dataset, cmd_publish_dataset,
     export_dataset, import_dataset, publish_dataset,
 )
-from storelib.write import CapturePolicyRefusal, ContentTooLarge, FeedbackTargetError, QUARANTINE_REASONS, _GLOBAL_NEAR_MISS_STEMS, _global_near_miss_key, _normalize_capture_mode, add_memory, feedback_memory, quarantine_import_row, rekey_namespace, rescan_secrets, supersede_memory, update_memory, warn_reserved_source_ref
+from storelib.write import CapturePolicyRefusal, ContentTooLarge, FeedbackTargetError, QUARANTINE_REASONS, _GLOBAL_NEAR_MISS_STEMS, _global_near_miss_key, _normalize_capture_mode, add_memory, feedback_memory, quarantine_import_row, rekey_namespace, rescan_secrets, supersede_memory, update_memory, validate_write_content, warn_reserved_source_ref
 from storelib.delivery_ledger import FeedbackSidecarError
 from storelib.feedback import apply_operation_feedback
 from storelib.training_capture import (
@@ -7153,6 +7153,7 @@ def main():
             sys.exit(_cmd_apply_ops(conn, args))
         elif args.cmd == "add":
             try:
+                validate_write_content(args.content)
                 # Under --json the human progress lines ([zmem] added …,
                 # dedup/links notices) go to STDERR so stdout is pure JSON —
                 # the MCP/Hermes surfaces parse it directly (issue #65, 10.8).
@@ -7301,6 +7302,7 @@ def main():
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
             try:
+                validate_write_content(args.content)
                 # Same stdout discipline as add --json (issue #65, 10.8).
                 if args.json:
                     sys.stdout, _human_out = sys.stderr, sys.stdout

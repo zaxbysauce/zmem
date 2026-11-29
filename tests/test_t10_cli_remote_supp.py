@@ -766,6 +766,30 @@ def test_remote_add_content_dash_reads_stdin_into_queued_op():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_remote_blank_add_and_update_do_not_queue():
+    tmp = _pinned_scratch("blank-write")
+    try:
+        env = _remote_subproc_env(tmp, _dead_port_url())
+        for command in (
+            ("add", "--namespace", "user:global", "--type", "fact"),
+            ("update", "--id", "legacy-row"),
+        ):
+            for content, stdin in (("-", ""), ("", None), ("  ", None),
+                                   ("\u200b", None), ("-", " \ufeff\n")):
+                proc = _run_store_env(
+                    env, *command, "--content", content, "--json", input_text=stdin,
+                )
+                assert proc.returncode == 2, (command, proc.stderr, proc.stdout)
+                assert not proc.stdout, proc.stdout
+                assert len(proc.stderr.splitlines()) == 1, proc.stderr
+                assert proc.stderr.startswith("[zmem] refusing write:"), proc.stderr
+                assert "content is empty" in proc.stderr, proc.stderr
+        assert not _queue_entries(tmp)
+        assert not _store_exists(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_remote_add_content_dash_stdin_decodes_utf8_on_cp1252_stdio():
     """PR #461 review F-003: remote-mode `--content -` must decode the
     piped bytes as UTF-8 regardless of the stdio codec. With the child's
@@ -1731,6 +1755,7 @@ _ALL_TESTS = (
     test_read_flag_refusals_and_positive_remote_search,
     test_remote_add_content_dash_reads_stdin_into_queued_op,
     test_remote_update_content_dash_reads_stdin_into_queued_op,
+    test_remote_blank_add_and_update_do_not_queue,
     test_remote_add_content_dash_stdin_decodes_utf8_on_cp1252_stdio,
     test_remote_capture_mode_resolved_from_env_intent,
     test_overlay_ordering_pending_then_flushed_recall,
