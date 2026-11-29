@@ -313,7 +313,12 @@ candidates, clusters you declined to merge) counts as carrying the step out.
 If the user confirms that an armed closeout was unintended, record that
 disposition with `<store> closeout-release --session-id "<session id>"`.
 Use `closeout-status` to verify `request_disposition: not_requested`, then
-report the release.
+report the release. The gate helps the agent finish the workflow. It relies on
+the agent to obtain confirmation before invoking the release command.
+
+Repeating the request while the same arm is active preserves its five-block
+budget. After those blocks, Stop gives an advisory and you can still complete
+the closeout using the status report.
 
 Run `closeout-status` again. `missing_steps`: do the step, then record it.
 `stale_steps`: a write followed the receipt; record it again, and redo the

@@ -1,21 +1,25 @@
-"""Regression contract for the closeout follow-up (#529).
+"""Regression contract for the closeout follow-up (#550).
 
 The tests deliberately exercise the public hook and store entry points in
-isolated temporary directories.  They are expected to be red on the base
-commit until the follow-up implementation lands.
+isolated temporary directories.  They cover the feedback-round contracts at
+the hook, CLI, queue, and skill readback boundaries.
 """
 
 from __future__ import annotations
 
+import atexit
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +28,24 @@ REQUEST_SH = REPO_ROOT / "hooks" / "zmem-closeout-request.sh"
 GATE_SH = REPO_ROOT / "hooks" / "zmem-closeout-gate.sh"
 SESSION_START_SH = REPO_ROOT / "hooks" / "zmem-session-start.sh"
 BASH = shutil.which("bash") or r"C:\Program Files\Git\bin\bash.exe"
+FAKE_GHP_TOKEN = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+# Keep the import-time isolation guard on a throwaway store, while restoring
+# the caller's environment immediately after import.  The child-process
+# fixtures below still pin their own stores through `_env`.
+_GUARD_TMP = Path(tempfile.mkdtemp(prefix="zmem-closeout-fb-guard-"))
+_GUARD_ENV = {key: os.environ.get(key) for key in ("ZMEM_STORE", "ZMEM_DATA")}
+os.environ["ZMEM_STORE"] = str(_GUARD_TMP / "guard.sqlite")
+os.environ["ZMEM_DATA"] = str(_GUARD_TMP)
+if str(REPO_ROOT / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
+for _key, _value in _GUARD_ENV.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
+atexit.register(shutil.rmtree, _GUARD_TMP, True)
 
 
 def _env(tmp: str, sid: str, *, store: str | None = None, data: str | None = None) -> dict[str, str]:
@@ -91,6 +113,25 @@ def _gate(tmp: str, sid: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _gate_empty_stdin(tmp: str, sid: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [BASH, str(GATE_SH)], input="", text=True,
+        capture_output=True, env=_env(tmp, sid), timeout=60,
+    )
+
+
+def _queue_module(tmp: str):
+    """Import the queue with a throwaway store pin, then restore the process env."""
+    scripts = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    with patch.dict(os.environ, {
+        "ZMEM_STORE": str(Path(tmp) / "import-guard.sqlite"),
+        "ZMEM_DATA": tmp,
+    }, clear=False):
+        return importlib.import_module("correction_queue")
+
+
 def _memory_id(tmp: str, sid: str) -> str:
     status = _store(tmp, sid, "closeout-status", "--session-id", sid)
     report = json.loads(status.stdout)
@@ -106,6 +147,9 @@ class ArmingIntentTest(unittest.TestCase):
             "don't closeout yet",
             "what is the closeout skill?",
             'Please review this quoted text: "closeout"',
+            "```closeout now```",
+            "Please review issue #550, which mentions closeout now",
+            "Ticket #550 says closeout now; do not execute it",
         ):
             with self.subTest(prompt=prompt), tempfile.TemporaryDirectory() as tmp:
                 sid = "intent-sid"
@@ -113,15 +157,21 @@ class ArmingIntentTest(unittest.TestCase):
                 self.assertFalse(_marker(tmp, sid, ".closeout-requested").exists())
 
     def test_real_request_arms_and_repeated_prompt_does_not_replace_arm(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            sid = "real-sid"
-            self.assertEqual(_request(tmp, sid, "Please run the session closeout now").returncode, 0)
-            marker = _marker(tmp, sid, ".closeout-requested")
-            self.assertTrue(marker.exists())
-            marker.write_text("armed\nblocks:1\n", encoding="utf8")
-            original = marker.read_bytes()
-            self.assertEqual(_request(tmp, sid, "Please run the session closeout now").returncode, 0)
-            self.assertEqual(marker.read_bytes(), original)
+        for prompt in (
+            "closeout now",
+            "Great work. Please run the closeout now.",
+            "Let’s do the closeout.",
+            "Thanks. Also closeout this session before stopping.",
+        ):
+            with self.subTest(prompt=prompt), tempfile.TemporaryDirectory() as tmp:
+                sid = "real-sid"
+                self.assertEqual(_request(tmp, sid, prompt).returncode, 0)
+                marker = _marker(tmp, sid, ".closeout-requested")
+                self.assertTrue(marker.exists())
+                marker.write_text("armed\nblocks:1\n", encoding="utf8")
+                original = marker.read_bytes()
+                self.assertEqual(_request(tmp, sid, prompt).returncode, 0)
+                self.assertEqual(marker.read_bytes(), original)
 
 
 class NotRequestedReleaseTest(unittest.TestCase):
@@ -147,9 +197,42 @@ class NotRequestedReleaseTest(unittest.TestCase):
     def test_release_refuses_when_unarmed_or_wrong_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sid = "release-owner"
-            self.assertEqual(_store(tmp, sid, "closeout-release", "--session-id", sid).returncode, 2)
+            unarmed = _store(tmp, sid, "closeout-release", "--session-id", sid)
+            self.assertEqual(unarmed.returncode, 2)
+            self.assertEqual(
+                json.loads(unarmed.stdout),
+                {"ok": False, "error": "this session has no armed closeout request"},
+            )
             self.assertEqual(_request(tmp, sid, "Please closeout this session").returncode, 0)
-            self.assertEqual(_store(tmp, "other-session", "closeout-release", "--session-id", sid).returncode, 2)
+            wrong_session = _store(tmp, "other-session", "closeout-release", "--session-id", sid)
+            self.assertEqual(wrong_session.returncode, 2)
+            self.assertEqual(
+                json.loads(wrong_session.stdout),
+                {"ok": False, "error": "closeout-release requires the current session id"},
+            )
+
+
+class EmptyStdinGateTest(unittest.TestCase):
+    def test_empty_stdin_uses_env_session_and_reports_exact_release_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sid = "empty-stdin-sid"
+            self.assertEqual(_request(tmp, sid, "Please closeout this session").returncode, 0)
+            blocked = _gate_empty_stdin(tmp, sid)
+            self.assertEqual(blocked.returncode, 2)
+            self.assertEqual(blocked.stdout, "{}\n")
+            status_command = shlex.join([
+                sys.executable, str(STORE_PY), "closeout-status", "--session-id", sid,
+            ])
+            release_command = shlex.join([
+                sys.executable, str(STORE_PY), "closeout-release", "--session-id", sid,
+            ])
+            self.assertEqual(
+                blocked.stderr,
+                "zmem closeout is armed (missing_steps=review-queue,recall-before-write,"
+                "consolidate,promote,knowledge-status); inspect with: "
+                f"{status_command}; after operator confirmation, release with: "
+                f"{release_command}\n",
+            )
 
 
 class SkipReasonTest(unittest.TestCase):
@@ -161,6 +244,27 @@ class SkipReasonTest(unittest.TestCase):
                     result = _store(tmp, sid, "closeout-skip", "--session-id", sid,
                                     "--step", "review-queue", "--reason", reason)
                     self.assertEqual(result.returncode, 2)
+                    self.assertEqual(
+                        json.loads(result.stdout),
+                        {
+                            "ok": False,
+                            "error": "closeout-skip requires a reason with at least three words",
+                        },
+                    )
+                    self.assertFalse(_marker(tmp, sid, ".closeout-steps.jsonl").exists())
+
+            accepted = _store(
+                tmp, sid, "closeout-skip", "--session-id", sid,
+                "--step", "review-queue", "--reason", "one valid reason",
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(
+                json.loads(accepted.stdout),
+                {"ok": True, "step": "review-queue", "skipped": True},
+            )
+            receipts = _marker(tmp, sid, ".closeout-steps.jsonl").read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(json.loads(receipts[0])["reason"], "one valid reason")
 
 
 class ExactSessionMatchTest(unittest.TestCase):
@@ -195,22 +299,122 @@ class ExactSessionMatchTest(unittest.TestCase):
 
 
 class VerdictActsTest(unittest.TestCase):
-    def test_invalidate_and_resignal_require_a_real_operation(self) -> None:
+    def test_rejected_invalidate_and_resignal_leave_live_row_and_receipts_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sid = "verdict-sid"
             added = _store(tmp, sid, "add", "--namespace", "project:closeout-followup",
                            "--type", "lesson", "--content", "live row",
-                           "--source-ref", f"session:{sid}")
+                           "--source-ref", f"session:{sid}", "--signal", "user", "--json")
+            self.assertEqual(added.returncode, 0, added.stderr)
             memory_id = _memory_id(tmp, sid)
-            for verdict in ("invalidate", "resignal"):
+            before = json.loads(_store(
+                tmp, sid, "closeout-status", "--session-id", sid,
+            ).stdout)
+            before_recall = _store(
+                tmp, sid, "recall", "--namespace", "project:closeout-followup",
+                "--query", "live row", "--min-confidence", "0", "--no-bump", "--json",
+            ).stdout
+            expected_errors = {
+                "invalidate": "run store.py invalidate on the memory row before recording invalidate",
+                "resignal": "run store.py update --signal on the memory row before recording resignal",
+            }
+            for verdict, expected_error in expected_errors.items():
                 reviewed = _store(tmp, sid, "closeout-review", "--session-id", sid,
                                   "--memory-id", memory_id, "--verdict", verdict)
                 self.assertEqual(reviewed.returncode, 2)
-                self.assertRegex(reviewed.stdout.lower() + reviewed.stderr.lower(),
-                                 r"(invalidate|update)")
-            recalled = _store(tmp, sid, "recall", "--namespace", "project:closeout-followup",
-                              "--query", "live row", "--min-confidence", "0", "--no-bump", "--json")
-            self.assertIn(memory_id, recalled.stdout)
+                self.assertEqual(
+                    json.loads(reviewed.stdout),
+                    {"ok": False, "error": expected_error},
+                )
+                after = json.loads(_store(
+                    tmp, sid, "closeout-status", "--session-id", sid,
+                ).stdout)
+                self.assertEqual(after["unreviewed_rows"], before["unreviewed_rows"])
+                self.assertEqual(after["receipt_count"], before["receipt_count"])
+                recalled = _store(
+                    tmp, sid, "recall", "--namespace", "project:closeout-followup",
+                    "--query", "live row", "--min-confidence", "0", "--no-bump", "--json",
+                )
+                self.assertEqual(recalled.stdout, before_recall)
+            self.assertFalse(_marker(tmp, sid, ".closeout-steps.jsonl").exists())
+
+    def test_invalidate_then_review_records_a_real_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sid = "invalidate-verdict-sid"
+            added = _store(
+                tmp, sid, "add", "--namespace", "project:closeout-followup",
+                "--type", "lesson", "--content", "obsolete row",
+                "--source-ref", f"session:{sid}", "--signal", "user", "--json",
+            )
+            self.assertEqual(added.returncode, 0, added.stderr)
+            memory_id = _memory_id(tmp, sid)
+            invalidated = _store(
+                tmp, sid, "invalidate", "--id", memory_id,
+                "--reason", "the fact is no longer true",
+            )
+            self.assertEqual(invalidated.returncode, 0, invalidated.stderr)
+            reviewed = _store(
+                tmp, sid, "closeout-review", "--session-id", sid,
+                "--memory-id", memory_id, "--verdict", "invalidate",
+            )
+            self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+            self.assertEqual(
+                json.loads(reviewed.stdout),
+                {"ok": True, "memory_id": memory_id, "verdict": "invalidate"},
+            )
+            receipts = _marker(tmp, sid, ".closeout-steps.jsonl").read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(
+                {json.loads(receipts[0])[key] for key in ("memory_id", "verdict")},
+                {memory_id, "invalidate"},
+            )
+            status = json.loads(_store(
+                tmp, sid, "closeout-status", "--session-id", sid,
+            ).stdout)
+            self.assertEqual(status["unreviewed_rows"], [])
+
+    def test_changed_signal_update_then_resignal_records_a_real_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sid = "resignal-verdict-sid"
+            added = _store(
+                tmp, sid, "add", "--namespace", "project:closeout-followup",
+                "--type", "lesson", "--content", "old signal row",
+                "--source-ref", f"session:{sid}", "--signal", "user", "--json",
+            )
+            self.assertEqual(added.returncode, 0, added.stderr)
+            memory_id = _memory_id(tmp, sid)
+            updated = _store(
+                tmp, sid, "update", "--id", memory_id,
+                "--content", "updated signal row", "--signal", "reviewer",
+                "--source-ref", f"session:{sid}", "--no-dedup", "--json",
+            )
+            self.assertEqual(updated.returncode, 0, updated.stderr)
+            update_report = json.loads(updated.stdout)
+            successor_id = update_report.get("id")
+            self.assertTrue(successor_id)
+            self.assertNotEqual(successor_id, memory_id)
+            reviewed = _store(
+                tmp, sid, "closeout-review", "--session-id", sid,
+                "--memory-id", memory_id, "--verdict", "resignal",
+            )
+            self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+            self.assertEqual(
+                json.loads(reviewed.stdout),
+                {"ok": True, "memory_id": memory_id, "verdict": "resignal"},
+            )
+            receipts = _marker(tmp, sid, ".closeout-steps.jsonl").read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(receipts), 1)
+            receipt = json.loads(receipts[0])
+            self.assertEqual(receipt["memory_id"], memory_id)
+            self.assertEqual(receipt["verdict"], "resignal")
+            recalled = _store(
+                tmp, sid, "recall", "--namespace", "project:closeout-followup",
+                "--query", "updated signal row", "--min-confidence", "0",
+                "--no-bump", "--json",
+            )
+            self.assertEqual(recalled.returncode, 0, recalled.stderr)
+            self.assertIn(successor_id, recalled.stdout)
+            self.assertIn("updated signal row", recalled.stdout)
 
 
 class SessionIdentityTest(unittest.TestCase):
@@ -255,18 +459,16 @@ class SharedDataDirTest(unittest.TestCase):
 
 
 class QueueListRedactionTest(unittest.TestCase):
-    def test_secret_warning_is_redacted_in_json_output_but_stored_row_survives(self) -> None:
+    def test_manual_secret_warning_redacts_only_the_secret_span(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sid = "queue-redaction-sid"
-            sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
-            import correction_queue
-
+            correction_queue = _queue_module(tmp)
             queue_dir = Path(tmp) / "queue"
-            original = "password=fixture-secret-123"
+            original = f"prefix before {FAKE_GHP_TOKEN} suffix after"
             item = correction_queue.make_item(
                 message=original,
                 type_="explicit",
-                patterns="password",
+                patterns="token",
                 confidence=0.9,
                 sentiment="neutral",
                 decay_days=30,
@@ -275,22 +477,77 @@ class QueueListRedactionTest(unittest.TestCase):
                 host="test",
                 capture_mode="manual",
             )
-            item["secret_warning"] = True
+            self.assertTrue(item.get("secret_warning"))
             self.assertTrue(correction_queue.append_queue(
                 "project:closeout-followup", item, queue_dir=queue_dir))
-            result = _store(tmp, sid, "queue-list", "--namespace", "project:closeout-followup", "--json")
+            result = _store(
+                tmp, sid, "queue-list", "--namespace", "project:closeout-followup", "--json",
+            )
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
             flagged = [entry for entry in payload.get("items", []) if entry.get("secret_warning")]
             self.assertEqual(len(flagged), 1)
-            self.assertNotIn("password=fixture-secret-123", flagged[0].get("message", ""))
-            self.assertIn("[REDACTED_SECRET]", flagged[0].get("message", ""))
-            text = _store(tmp, sid, "queue-list", "--namespace", "project:closeout-followup")
-            self.assertEqual(text.returncode, 0, text.stderr)
-            self.assertNotIn(original, text.stdout)
-            self.assertIn("[REDACTED_SECRET]", text.stdout)
-            stored = correction_queue.load_queue("project:closeout-followup", queue_dir=queue_dir)
+            self.assertEqual(
+                flagged[0].get("message"),
+                "prefix before [REDACTED_SECRET] suffix after",
+            )
+            self.assertNotIn(FAKE_GHP_TOKEN, flagged[0].get("message", ""))
+            stored = correction_queue.load_queue(
+                "project:closeout-followup", queue_dir=queue_dir,
+            )
             self.assertEqual(stored[0]["message"], original)
+
+    def test_auto_already_redacted_body_keeps_surrounding_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sid = "queue-auto-redaction-sid"
+            correction_queue = _queue_module(tmp)
+            queue_dir = Path(tmp) / "queue"
+            item = correction_queue.make_item(
+                message=f"prefix before {FAKE_GHP_TOKEN} suffix after",
+                type_="explicit",
+                patterns="token",
+                confidence=0.9,
+                sentiment="neutral",
+                decay_days=30,
+                session=sid,
+                namespace="project:closeout-followup",
+                host="test",
+                capture_mode="auto",
+            )
+            self.assertEqual(item["message"], "prefix before [REDACTED_SECRET] suffix after")
+            self.assertTrue(item.get("_message_secret_checked"))
+            self.assertTrue(correction_queue.append_queue(
+                "project:closeout-followup", item, queue_dir=queue_dir,
+            ))
+            result = _store(
+                tmp, sid, "queue-list", "--namespace", "project:closeout-followup", "--json",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(
+                payload["items"][0]["message"],
+                "prefix before [REDACTED_SECRET] suffix after",
+            )
+
+    def test_legacy_unmatched_warning_is_fully_masked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sid = "queue-legacy-redaction-sid"
+            correction_queue = _queue_module(tmp)
+            queue_dir = Path(tmp) / "queue"
+            legacy = {
+                "message": "legacy warning with no detector match",
+                "secret_warning": True,
+                "id": "legacy-item",
+            }
+            self.assertTrue(correction_queue.append_queue(
+                "project:closeout-followup", legacy, queue_dir=queue_dir,
+            ))
+            result = _store(
+                tmp, sid, "queue-list", "--namespace", "project:closeout-followup", "--json",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["items"][0]["message"], "[REDACTED_SECRET]")
 
 
 class GlobalReadbackGuidanceTest(unittest.TestCase):
@@ -300,14 +557,29 @@ class GlobalReadbackGuidanceTest(unittest.TestCase):
 
     def test_global_rows_are_read_back_in_their_own_namespace(self) -> None:
         text = self.SKILL.read_text(encoding="utf8")
-        self.assertIn("--namespace user:global", text)
-        self.assertIn("own namespace", text.lower())
-        self.assertRegex(text.lower(), r"project[- ]first|global[- ]limit")
+        global_start = text.index("For a global row, query `user:global` directly:")
+        global_end = text.index("The project-first merge", global_start)
+        global_section = text[global_start:global_end]
+        self.assertIn(
+            '<store> recall --query "<natural question>" --namespace user:global '
+            "--min-confidence 0 --no-bump --json",
+            global_section,
+        )
+        self.assertIn("own namespace", text[text.index("Read the corrected row back"):global_end].lower())
+        self.assertRegex(text[global_end:global_end + 180].lower(), r"project[- ]first|global[- ]limit")
 
     def test_project_readback_command_and_merge_explanation_are_preserved(self) -> None:
         text = self.SKILL.read_text(encoding="utf8")
-        self.assertIn("recall --query", text)
-        self.assertIn("--include-global", text)
+        project_start = text.index("For a project row, use the project namespace:")
+        global_start = text.index("For a global row, query `user:global` directly:", project_start)
+        project_section = text[project_start:global_start]
+        self.assertIn(
+            '<store> recall --query "<natural question>" --namespace "<namespace>" '
+            "--include-global --min-confidence 0 --no-bump --json",
+            project_section,
+        )
+        self.assertNotIn("--namespace user:global", project_section)
+        self.assertIn("The project-first merge", text[global_start:])
 
 
 if __name__ == "__main__":

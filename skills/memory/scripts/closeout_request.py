@@ -20,13 +20,18 @@ import time
 from typing import Iterator
 
 from host import resolve_store_path
-from knowledge.locking import try_lock_nb, unlock
+from knowledge.locking import LockError, try_lock_nb, unlock
 
 
 _LOCK_ATTEMPTS = 20
 _LOCK_DELAY_SECONDS = 0.05
+_FS_ATTEMPTS = 7
+_FS_DELAY_SECONDS = 0.04
+_LOCK_BUCKETS = 16
 _VALID_DISPOSITIONS = {"not_requested"}
 _SIDECAR_READ_LIMIT = 16 * 1024
+_MAX_BLOCK_COUNTER = 6  # one past the Stop hook's five-block budget
+_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,12 @@ class RequestState:
 
     nonce: str
     blocks: int
+    # Opaque markers are deliberately treated as armed and are normalized only
+    # after their stable file identity is rechecked under the bucket lock.
+    # ``legacy`` is the older text-only marker shape and is normalized before
+    # release.
+    editable: bool = True
+    legacy: bool = False
 
 
 def _stem(session_id: str) -> str:
@@ -50,24 +61,31 @@ def ops_paths(session_id: str) -> dict[str, Path]:
         "ops": ops,
         "requested": ops / f"{stem}.closeout-requested",
         "disposition": ops / f"{stem}.closeout-request-disposition.json",
-        "lock": ops / f"{stem}.closeout-request.lock",
+        # Keep a bounded, persistent lock footprint.  A per-session lock file
+        # leaks forever and unlinking a lock file is unsafe: waiters can retain
+        # descriptors to the old inode while a new waiter locks a new one.
+        "lock": _lock_path(ops, stem),
         "wrote": ops / f"{stem}.wrote",
     }
 
 
+def _lock_path(ops: Path, stem: str) -> Path:
+    return ops / f".closeout-request-lock-{int(stem[:2], 16) % _LOCK_BUCKETS}"
+
+
 @contextmanager
-def _locked(paths: dict[str, Path]) -> Iterator[None]:
+def _locked(paths: dict[str, Path], attempts: int = _LOCK_ATTEMPTS) -> Iterator[None]:
     """Use the existing kernel byte-lock discipline with a finite retry budget."""
 
     paths["ops"].mkdir(parents=True, exist_ok=True)
     fd = os.open(str(paths["lock"]), os.O_RDWR | os.O_CREAT, 0o600)
     acquired = False
     try:
-        for attempt in range(_LOCK_ATTEMPTS):
+        for attempt in range(attempts):
             if try_lock_nb(fd):
                 acquired = True
                 break
-            if attempt + 1 < _LOCK_ATTEMPTS:
+            if attempt + 1 < attempts:
                 time.sleep(_LOCK_DELAY_SECONDS)
         if not acquired:
             raise TimeoutError("closeout request sidecar remained locked")
@@ -78,6 +96,35 @@ def _locked(paths: dict[str, Path]) -> Iterator[None]:
         os.close(fd)
 
 
+def _sharing_violation(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) in {5, 32, 33} or exc.errno in {
+        getattr(os, "EACCES", 13),
+        getattr(os, "EBUSY", 16),
+    }
+
+
+def _retry_fs(operation):
+    """Retry a finite number of Windows sharing violations, then surface it."""
+
+    for attempt in range(_FS_ATTEMPTS):
+        try:
+            return operation()
+        except OSError as exc:
+            if not _sharing_violation(exc) or attempt + 1 == _FS_ATTEMPTS:
+                raise
+            time.sleep(_FS_DELAY_SECONDS * (attempt + 1))
+
+
+def _unlink(path: Path, *, missing_ok: bool = False) -> None:
+    def remove() -> None:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
+    _retry_fs(remove)
+
+
 def _atomic_write(path: Path, value: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -86,10 +133,10 @@ def _atomic_write(path: Path, value: str) -> None:
             handle.write(value)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        _retry_fs(lambda: os.replace(temporary, path))
     finally:
         try:
-            os.unlink(temporary)
+            _unlink(Path(temporary), missing_ok=True)
         except FileNotFoundError:
             pass
 
@@ -111,43 +158,66 @@ def _read_text_cap(path: Path) -> str | None:
 
 
 def _read_request_path(path: Path) -> RequestState | None:
-    raw = _read_text_cap(path)
-    if raw is None:
+    try:
+        with path.open("rb") as handle:
+            body = handle.read(_SIDECAR_READ_LIMIT + 1)
+            stat = os.fstat(handle.fileno())
+    except FileNotFoundError:
         return None
 
-    # Preserve historical ``armed\nblocks:N\n`` marker support.  Its content
-    # hash is a synthetic nonce so a later writer cannot be cleared by a stale
-    # gate which inspected an earlier legacy marker.
-    if raw.splitlines()[:1] != ["armed"]:
-        return None
+    # Old writers store no nonce. Bind the observed bytes to the identity of
+    # the opened file so a stale Stop cannot clear an identical later re-arm.
+    identity = f"{stat.st_dev:x}:{stat.st_ino:x}:{stat.st_size:x}:{stat.st_mtime_ns:x}:{stat.st_ctime_ns:x}"
+    fingerprint = hashlib.sha256(identity.encode("ascii") + b"\0" + body).hexdigest()
+    opaque = RequestState(nonce="opaque-" + fingerprint, blocks=0, editable=False)
+    if len(body) > _SIDECAR_READ_LIMIT:
+        return opaque
+    try:
+        lines = body.decode("utf-8").splitlines()
+    except UnicodeError:
+        return opaque
+    if lines[:1] != ["armed"]:
+        return opaque
     blocks = 0
     nonce = None
-    for line in raw.splitlines()[1:]:
+    for line in lines[1:]:
         if line.startswith("blocks:"):
+            value = line.partition(":")[2].strip()
+            if len(value) > 12:
+                return opaque
             try:
-                blocks = max(0, int(line.partition(":")[2]))
+                blocks = min(_MAX_BLOCK_COUNTER, max(0, int(value)))
             except ValueError:
-                return None
+                return opaque
         elif line.startswith("nonce:"):
             candidate = line.partition(":")[2]
-            if candidate:
+            if _NONCE_RE.fullmatch(candidate):
                 nonce = candidate
+            else:
+                return opaque
     if nonce:
         return RequestState(nonce=nonce, blocks=blocks)
     return RequestState(
-        nonce="legacy-" + hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        nonce="legacy-" + fingerprint,
         blocks=blocks,
+        legacy=True,
     )
 
 
 def read_request(session_id: str) -> RequestState | None:
     paths = ops_paths(session_id)
     state = _read_request_path(paths["requested"])
-    if state is not None and _disposition_for(paths) == state.nonce:
+    if state is not None and _is_released(state, _disposition_for(paths)):
         # Release persists before unlink so a concurrent Stop hook does not
         # revive, delete, or increment the released arm.
         return None
     return state
+
+
+def _is_released(state: RequestState, terminal_nonce: str | None) -> bool:
+    # A raw legacy marker can be recreated with identical bytes. Only a
+    # persistent request identity can establish that this exact arm ended.
+    return not state.legacy and state.nonce == terminal_nonce
 
 
 def _is_explicit_request(prompt: str) -> bool:
@@ -158,7 +228,7 @@ def _is_explicit_request(prompt: str) -> bool:
     if text.startswith("~~~") or text.startswith("```"):
         return False
     first = text.splitlines()[0].strip().lower()
-    normalized = re.sub(r"\s+", " ", first)
+    normalized = re.sub(r"\s+", " ", first.replace("\u2019", "'"))
     polite = re.match(
         r"^(?:could|would|can) you (?:please )?(?:run|perform|do) (?:a |the )?(?:session )?closeout(?: (?:for )?(?:this )?session)?\s*\??$",
         normalized,
@@ -176,10 +246,18 @@ def _is_explicit_request(prompt: str) -> bool:
                 normalized,
             )
         )
+    # A small set of conversational lead-ins is intentional: users normally
+    # ask for this after a successful exchange, not in command syntax.  Keep
+    # this anchored so quoted tickets and arbitrary pasted prose do not arm.
+    normalized = re.sub(
+        r"^(?:great work|thanks|thank you)[.!]\s+(?:also\s+)?",
+        "",
+        normalized,
+    )
     aliases = (
-        r"(?:run|perform|do|start)\s+(?:the\s+)?(?:session\s+)?closeout"
+        r"(?:let'?s\s+)?(?:run|perform|do|start)\s+(?:the\s+)?(?:session\s+)?closeout"
         r"(?:\s+(?:for\s+)?(?:this\s+)?session)?(?:\s+now)?",
-        r"closeout(?:\s+(?:this|the)\s+session(?:\s+now)?)?",
+        r"closeout(?:\s+now|\s+(?:this|the)\s+session(?:\s+now)?(?:\s+before\s+(?:stopping|you\s+stop|ending))?)?",
         r"wrap(?:\s+|-)?up(?:\s+(?:this|the)?\s*session(?:\s+with)?(?:\s+closeout)?)?",
         r"(?:end\s+of|end|finish)\s+(?:this|the)?\s*session(?:\s+with)?(?:\s+closeout)?",
         r"capture\s+(?:what\s+we\s+learned|the\s+session\s+lessons)",
@@ -198,12 +276,14 @@ def arm_request(session_id: str, prompt: str) -> bool:
         observed = _read_request_path(paths["requested"])
         if observed is None:
             return False
-        clear_if_matches(session_id, observed.nonce)
+        # Do not let an ordinary prompt erase a marker we could not parse.
+        if observed.editable:
+            clear_if_matches(session_id, observed.nonce)
         return False
     with _locked(paths):
         current = _read_request_path(paths["requested"])
         released_nonce = _disposition_for(paths)
-        if current is not None and released_nonce == current.nonce:
+        if current is not None and _is_released(current, released_nonce):
             current = None
         # Do not reset a live counter or nonce for repeated requests.
         if current is not None:
@@ -214,7 +294,7 @@ def arm_request(session_id: str, prompt: str) -> bool:
         # A new nonce is now durable, so retiring an old terminal record cannot
         # create a window in which the old marker looks live again.
         if released_nonce is not None:
-            paths["disposition"].unlink(missing_ok=True)
+            _unlink(paths["disposition"], missing_ok=True)
         return True
 
 
@@ -223,12 +303,12 @@ def clear_if_matches(session_id: str, nonce: str) -> bool:
 
     paths = ops_paths(session_id)
     with _locked(paths):
-        if _disposition_for(paths) == nonce:
-            return False
         current = _read_request_path(paths["requested"])
         if current is None or current.nonce != nonce:
             return False
-        paths["requested"].unlink(missing_ok=True)
+        if _is_released(current, _disposition_for(paths)):
+            return False
+        _unlink(paths["requested"], missing_ok=True)
         return True
 
 
@@ -237,13 +317,20 @@ def increment_blocks(session_id: str, nonce: str) -> int | None:
 
     paths = ops_paths(session_id)
     with _locked(paths):
-        if _disposition_for(paths) == nonce:
-            return None
         current = _read_request_path(paths["requested"])
         if current is None or current.nonce != nonce:
             return None
-        blocks = current.blocks + 1
-        _atomic_write(paths["requested"], _encoded_request(current.nonce, blocks))
+        if _is_released(current, _disposition_for(paths)):
+            return None
+        blocks = min(_MAX_BLOCK_COUNTER, current.blocks + 1)
+        # Do not make a synthetic legacy content hash a persistent identity:
+        # a later re-created legacy marker could otherwise match a terminal
+        # disposition from an earlier release.
+        # An opaque marker is stable by file identity under this lock.  Replace
+        # it with a canonical fresh arm on its first failed acknowledgement so
+        # it remains conservative without trapping every future Stop forever.
+        next_nonce = secrets.token_hex(16) if current.legacy or not current.editable else current.nonce
+        _atomic_write(paths["requested"], _encoded_request(next_nonce, blocks))
         return blocks
 
 
@@ -264,7 +351,18 @@ def release(session_id: str) -> bool:
         current = _read_request_path(paths["requested"])
         if current is None:
             return False
-        if _disposition_for(paths) == current.nonce:
+        if current.legacy:
+            # Persist a fresh identity *before* publishing a terminal sidecar.
+            # A crash here leaves a live arm, which is safe; a re-created raw
+            # legacy marker can never be confused with this fresh release.
+            _atomic_write(
+                paths["requested"],
+                _encoded_request(secrets.token_hex(16), current.blocks),
+            )
+            current = _read_request_path(paths["requested"])
+            if current is None or current.legacy or not current.editable:
+                raise OSError("could not normalize legacy closeout request")
+        if _is_released(current, _disposition_for(paths)):
             return False
         _atomic_write(
             paths["disposition"],
@@ -275,7 +373,7 @@ def release(session_id: str) -> bool:
             )
             + "\n",
         )
-        paths["requested"].unlink(missing_ok=True)
+        _unlink(paths["requested"], missing_ok=True)
         return True
 
 
@@ -289,34 +387,80 @@ def disposition(session_id: str) -> str | None:
 def _disposition_for(paths: dict[str, Path]) -> str | None:
     """Return the nonce of a well-formed terminal sidecar, if any."""
 
-    raw = _read_text_cap(paths["disposition"])
-    if raw is None:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    value = parsed.get("disposition")
-    nonce = parsed.get("nonce")
-    if isinstance(value, str) and value in _VALID_DISPOSITIONS and isinstance(nonce, str) and nonce:
-        return nonce
-    return None
+    terminal = _read_disposition(paths)
+    return terminal[0] if terminal else None
 
 
 def _disposition_value(paths: dict[str, Path]) -> str | None:
-    raw = _read_text_cap(paths["disposition"])
-    if raw is None:
-        return None
+    terminal = _read_disposition(paths)
+    return terminal[1] if terminal else None
+
+
+def _read_disposition(paths: dict[str, Path]) -> tuple[str, str] | None:
     try:
+        raw = _read_text_cap(paths["disposition"])
+        if raw is None:
+            return None
         parsed = json.loads(raw)
-    except (TypeError, ValueError):
+    except (ValueError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
     value = parsed.get("disposition")
     nonce = parsed.get("nonce")
     if isinstance(value, str) and value in _VALID_DISPOSITIONS and isinstance(nonce, str) and nonce:
-        return value
+        return nonce, value
     return None
+
+
+def sweep_terminal_disposition(ops: Path, disposition_path: Path,
+                               cutoff: float, dry_run: bool) -> int:
+    """Age-sweep one terminal record without reviving an interrupted release.
+
+    Session-start uses one nonblocking lock attempt.  A dry run never creates
+    a lock file and therefore returns only a read-only estimate.
+    """
+
+    suffix = ".closeout-request-disposition.json"
+    stem = disposition_path.name.removesuffix(suffix)
+    if not re.fullmatch(r"[0-9a-f]{32}", stem):
+        return 0
+    try:
+        if disposition_path.stat().st_mtime >= cutoff:
+            return 0
+    except OSError:
+        return 0
+    marker = ops / f"{stem}.closeout-requested"
+
+    def planned_count() -> int:
+        state = _read_request_path(marker)
+        terminal_nonce = _disposition_for({"disposition": disposition_path})
+        return 2 if state is not None and _is_released(state, terminal_nonce) else 1
+
+    if dry_run:
+        try:
+            return planned_count()
+        except OSError:
+            return 0
+    paths = {"ops": ops, "lock": _lock_path(ops, stem)}
+    removed = 0
+    try:
+        with _locked(paths, attempts=1):
+            try:
+                if disposition_path.stat().st_mtime >= cutoff:
+                    return 0
+            except OSError:
+                return 0
+            state = _read_request_path(marker)
+            terminal_nonce = _disposition_for({"disposition": disposition_path})
+            if state is not None and _is_released(state, terminal_nonce):
+                # A persisted disposition wins an interrupted release; delete
+                # its marker first, never the disposition first.
+                _unlink(marker)
+                removed = 1
+            _unlink(disposition_path)
+            return removed + 1
+    except (OSError, LockError):
+        # Preserve an actually completed marker deletion if the second finite
+        # retry budget failed on a sharing violation.
+        return removed

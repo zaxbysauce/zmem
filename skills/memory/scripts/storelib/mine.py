@@ -1808,15 +1808,29 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     """
     try:
         import correction_queue as _cq
-        from redaction import REDACTED_SECRET, redact_secret_like_text
-
         items = _cq.load_queue(namespace)
-        for item in items:
-            if item.get("secret_warning"):
-                message, redactions = redact_secret_like_text(str(item.get("message") or ""))
-                item["message"] = message if redactions else REDACTED_SECRET
     except Exception:
         items = []
+    if items:
+        from redaction import REDACTED_SECRET, redact_secret_like_text
+
+        redaction_failed = False
+        for item in items:
+            checked_at_capture = item.pop("_message_secret_checked", None) is True
+            if not item.get("secret_warning"):
+                continue
+            try:
+                message, redactions = redact_secret_like_text(str(item.get("message") or ""))
+            except Exception:
+                item["message"] = REDACTED_SECRET
+                redaction_failed = True
+                continue
+            # Older flags can refer to either the body or auxiliary fields.
+            # Only preserve unmatched text when the writer checked this body.
+            item["message"] = message if redactions or checked_at_capture else REDACTED_SECRET
+        if redaction_failed:
+            print("[zmem] queue-list: some messages could not be checked and were hidden",
+                  file=sys.stderr)
     if as_json:
         print(json.dumps({"count": len(items), "items": items}))
         return 0
@@ -1939,6 +1953,8 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
             host=os.environ.get("ZMEM_HOST") or "cli",
         )
         if patterns_redactions or sentiment_redactions:
+            if not item.get("secret_warning"):
+                item["_message_secret_checked"] = True
             item["secret_warning"] = True
         item["source"] = QUEUE_ADD_SOURCE
         ok = _cq.append_queue(namespace, item)

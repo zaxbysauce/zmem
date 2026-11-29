@@ -11,9 +11,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **Session closeout follows the user's request and the resolved store.**
   The gate tracks each armed request, records false-trigger releases,
-  and checks session ownership and review actions. SessionStart exposes
-  the closeout session and namespace, queue output redacts flagged text,
-  and global memory readback queries `user:global` directly.
+  and checks session ownership and review actions. SessionStart now adds the
+  closeout session and namespace to its first memory payload. Queue output
+  redacts flagged text while preserving checked clean text, and global
+  memory readback queries `user:global` directly.
   ([#529](https://github.com/zaxbysauce/zmem/issues/529),
   [#543](https://github.com/zaxbysauce/zmem/issues/543))
 

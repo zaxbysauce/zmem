@@ -7,7 +7,7 @@ PAYLOAD="$(cat 2>/dev/null || true)"
 export ZMEM_CLOSEOUT_PAYLOAD="$PAYLOAD"
 HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
-python - "$HOOK_DIR" <<'PYEOF' 2>/dev/null || true
+python - "$HOOK_DIR" <<'PYEOF' || true
 import json
 import os
 import sys
@@ -34,7 +34,9 @@ try:
     if session_id:
         arm_request(session_id, prompt)
 except Exception:
-    pass
+    # Do not print a traceback (it can expose an installation path or payload),
+    # but make a terminal arm failure observable to the operator.
+    print("[zmem] closeout request was not recorded; continuing without arming", file=sys.stderr)
 PYEOF
 
 printf '{}\n'

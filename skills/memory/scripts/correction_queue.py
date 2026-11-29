@@ -484,6 +484,8 @@ def make_item(
     }
     if redactions:
         item["secret_warning"] = True
+        if mode == "auto":
+            item["_message_secret_checked"] = True
     return item
 
 
