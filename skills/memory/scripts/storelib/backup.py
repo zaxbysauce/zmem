@@ -1372,36 +1372,25 @@ def _sqlite_column_names(staged, table):
         conn.close()
 
 
-def _probe_word_for(content, tokenize):
-    """The first eligible search term of `content`, via SQLite's tokenizer.
+def verify_staged_store_shape(staged: Path) -> None:
+    """Verify a migrated private copy against an independently built store."""
+    from storelib import schema
 
-    A private :memory: fts5 table t (same tokenize argument as the fresh
-    memory_fts declaration) holds ONLY this row's content (the table is
-    DELETED first — an accumulating vocabulary can return an earlier row's
-    term, round 4 Critical 1); the first term of 4+ characters by offset,
-    read through fts5vocab, is the probe word. None when no term qualifies.
-    """
-    conn = sqlite3.connect(":memory:")
-    try:
-        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize=%s)" % tokenize)
-        conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
-        conn.execute("DELETE FROM t")
-        conn.execute("INSERT INTO t(x) VALUES (?)", (content,))
-        row = conn.execute(
-            "SELECT term FROM v WHERE length(term) >= 4 ORDER BY offset LIMIT 1"
-        ).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
+    with tempfile.TemporaryDirectory(prefix="zmem-shape-") as fresh_dir:
+        fresh = Path(fresh_dir) / "fresh.sqlite"
+        with contextlib.closing(schema.connect_path(fresh)) as conn:
+            schema.init_db(conn)
+            schema.migrate(conn)
+        prove_required_shape(staged, fresh)
 
 
-def prove_required_shape(staged, fresh):
-    """The step 3(e) proof. Raises ShapeError with the precise reason.
+def prove_required_shape(staged, fresh) -> None:
+    """Compare required objects and rebuild search on the private stage.
 
     `fresh` is a store built by the same code in a temporary directory; the
     staged copy is compared with it object by object. A wrong definition
-    refuses; a damaged search index is healed by ONE rebuild and re-proven.
-    Returns {"rebuilt_index": bool, "probe_words": [...]}.
+    raises ShapeError. Rebuild the derived index from current content and
+    verify its row membership and triggers.
     """
     from schema_meta import SUPPORTED_SCHEMA_VERSION
     from storelib import schema as _schema
@@ -1413,15 +1402,14 @@ def prove_required_shape(staged, fresh):
                 _schema._load_vec(conn)
             except Exception:
                 pass
-            objs, virtual, tables = {}, set(), {}
+            objs, tables = {}, {}
             for typ, name, sql in conn.execute(
                     "SELECT type, name, sql FROM sqlite_master"):
                 objs[(typ, name)] = sql or ""
-                if typ == "table":
-                    if (sql or "").strip().lower().startswith("create virtual table"):
-                        virtual.add(name)
-                    else:
-                        tables[name] = sql or ""
+                if typ == "table" and not (sql or "").strip().lower().startswith(
+                    "create virtual table"
+                ):
+                    tables[name] = sql or ""
             stamp_row = conn.execute(
                 "SELECT value FROM meta WHERE key='schema_version'").fetchone()
             stamp = 0
@@ -1430,16 +1418,9 @@ def prove_required_shape(staged, fresh):
                     stamp = int(stamp_row[0])
                 except (TypeError, ValueError):
                     stamp = 0
-            rowids = [r[0] for r in conn.execute(
-                "SELECT rowid FROM memory ORDER BY rowid")]
-            docs = {r[0] for r in conn.execute("SELECT id FROM memory_fts_docsize")}
         finally:
             conn.close()
-        fts_decl = objs.get(("table", "memory_fts"), "")
-        m = re.search(r"tokenize='([^']+)'", fts_decl)
-        tokenize = m.group(1) if m else "unicode61"
-        return dict(objs=objs, virtual=virtual, tables=tables, stamp=stamp,
-                    rowids=rowids, docs=docs, tokenize=tokenize)
+        return dict(objs=objs, tables=tables, stamp=stamp)
 
     s, f = describe(staged), describe(fresh)
     why = []
@@ -1555,49 +1536,19 @@ def prove_required_shape(staged, fresh):
     if why:
         raise ShapeError("; ".join(why[:6]) + ("; ..." if len(why) > 6 else ""))
 
-    # 6. the search index: heal derived data, prove it complete and usable.
-    rebuilt = False
-    probe_words = []
-    equal = s["docs"] == set(s["rowids"])
-    if equal:
-        conn = sqlite3.connect(str(staged))
-        try:
-            sample = (s["rowids"] if len(s["rowids"]) <= 256
-                      else s["rowids"][:128] + s["rowids"][-128:])
-            stale = False
-            for rowid in sample:
-                row = conn.execute(
-                    "SELECT content FROM memory WHERE rowid=?", (rowid,)).fetchone()
-                word = _probe_word_for(row[0] if row else "", s["tokenize"])
-                if not word:
-                    continue
-                probe_words.append(word)
-                hits = {r[0] for r in conn.execute(
-                    "SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?",
-                    ('"%s"' % word.replace('"', '""'),))}
-                if rowid not in hits:
-                    stale = True
-                    break
-        finally:
-            conn.close()
-        equal = not stale
-    if not equal:
-        conn = sqlite3.connect(str(staged))
-        try:
-            conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
-            conn.commit()
-        finally:
-            conn.close()
-        rebuilt = True
-        conn = sqlite3.connect(str(staged))
-        try:
-            docs2 = {r[0] for r in conn.execute("SELECT id FROM memory_fts_docsize")}
-        finally:
-            conn.close()
-        if docs2 != set(s["rowids"]):
+    # Rebuild all indexed fields. Matching docsize IDs and sampled terms
+    # can miss old tokens left behind by an edit elsewhere in the copy.
+    with contextlib.closing(sqlite3.connect(str(staged))) as conn:
+        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
+        total = conn.execute("SELECT count(*) FROM memory").fetchone()[0]
+        indexed = conn.execute("SELECT count(*) FROM memory_fts_docsize").fetchone()[0]
+        if total != indexed or conn.execute(
+            "SELECT 1 FROM memory WHERE NOT EXISTS ("
+            "SELECT 1 FROM memory_fts_docsize WHERE id=memory.rowid) LIMIT 1"
+        ).fetchone():
             raise ShapeError("search index incomplete after rebuild "
-                             "(%d memory rowids, %d indexed)" % (
-                                 len(s["rowids"]), len(docs2)))
+                             "(%d memory rowids, %d indexed)" % (total, indexed))
+        conn.commit()
     # The rolled-back round trip through the triggers.
     conn = sqlite3.connect(str(staged))
     conn.isolation_level = None
@@ -1629,7 +1580,6 @@ def prove_required_shape(staged, fresh):
         raise ShapeError("round trip through the triggers failed: %s" % exc)
     finally:
         conn.close()
-    return {"rebuilt_index": rebuilt, "probe_words": probe_words[:5]}
 
 
 
@@ -1921,18 +1871,7 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
             staged_counts = _row_counts(mconn)
         finally:
             mconn.close()
-        fresh_dir = tempfile.mkdtemp(prefix="zmem-restore-fresh-")
-        fresh_path = Path(fresh_dir) / "fresh.sqlite"
-        try:
-            fconn = _schema.connect_path(fresh_path)
-            try:
-                _schema.init_db(fconn)
-                _schema.migrate(fconn)
-            finally:
-                fconn.close()
-            shape_info = prove_required_shape(staged, fresh_path)
-        finally:
-            shutil.rmtree(fresh_dir, ignore_errors=True)
+        verify_staged_store_shape(staged)
         for sfx in SIDECAR_SUFFIXES:
             p = Path(str(staged) + sfx)
             if p.exists():
@@ -2098,22 +2037,20 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
 
     # --- 6. Set the sidecars aside by rename; reverse-order put-back on any
     # failure before the swap, continuing past a failed put-back. ---
-    moved: list[Path] = []
     putback_failed = False
     try:
         if present:
-            stash_dir = dest.parent / f"{dest.name}.restore-stash-{uuid.uuid4().hex[:8]}"
-            stash_dir.mkdir()
+            stash_dir = Path(tempfile.mkdtemp(
+                prefix=f"{dest.name}.restore-stash-", dir=dest.parent))
             for p in present:
                 p.rename(stash_dir / p.name)
-                moved.append(p)
                 print(f"[zmem] restore: removed stale {_esc(p.name)} from beside the store "
                       f"(set aside; byte copy kept in {_esc(forensic_dir)})")
 
         # --- 7. Swap. ---
         os.replace(staged, dest)
         staged = None
-    except Exception as e:
+    except BaseException as e:
         # The plan's step 8: a raising swap is treated as DONE when the
         # staged file is gone (the replacement happened and the failure is a
         # post-swap one -> the rollback of step 9 handles it); when the
@@ -2125,10 +2062,13 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
             # path the success-path failures take.
             print(f"[zmem] restore FAILED: {_esc(cause)}", file=sys.stderr)
             staged = None
-            return _finish_failed_restore(
+            status = _finish_failed_restore(
                 dest=dest, dest_exists=dest_exists, dest_nonempty=dest_nonempty,
                 prerestore_path=prerestore_path, stash_dir=stash_dir,
                 forensic_dir=forensic_dir, sidecars=sidecars)
+            if not isinstance(e, Exception):
+                raise
+            return status
         # the staged copy is never left on a failure path -- and if the
         # removal ITSELF fails, the survivor is REPORTED (it holds the
         # snapshot, i.e. plaintext store bytes), like on every other
@@ -2148,10 +2088,15 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
                   f"{_esc(str(p))} SURVIVED its cleanup and still "
                   "holds plaintext store bytes - remove it by hand",
                   file=sys.stderr)
-        if moved:
-            for p in reversed(moved):
+        if stash_dir is not None:
+            # The rename may have completed just before an interrupt.
+            # Check the stash itself for each sidecar rather than relying
+            # on a list updated after the rename.
+            for p in reversed(present):
+                stashed = stash_dir / p.name
                 try:
-                    (stash_dir / p.name).rename(p)
+                    if stashed.exists():
+                        stashed.rename(p)
                 except OSError:
                     putback_failed = True
         if putback_failed:
@@ -2173,10 +2118,13 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
                       f"{command_prefix()} restore --from "
                       f"{shlex.quote(str(prerestore_path))} --force",
                       file=sys.stderr)
-            return 1
-        print(f"[zmem] restore FAILED: {_esc(cause)}", file=sys.stderr)
-        if stash_dir is not None and stash_dir.is_dir() and not any(stash_dir.iterdir()):
-            stash_dir.rmdir()
+        else:
+            print(f"[zmem] restore FAILED: {_esc(cause)}", file=sys.stderr)
+            if stash_dir is not None:
+                with contextlib.suppress(OSError):
+                    stash_dir.rmdir()
+        if not isinstance(e, Exception):
+            raise
         return 1
 
     # --- 8. The success path (today's sequence, unchanged in statements). ---
@@ -2262,8 +2210,7 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
                       f"the restore are kept byte-for-byte in {_esc(forensic_dir)}; no "
                       f"pre-restore backup exists because the destination store did "
                       f"not exist")
-    if shape_info.get("rebuilt_index"):
-        print("[zmem] restore: the staged copy's search index was rebuilt before "
-              "installing (its derived data was stale)")
+    print("[zmem] restore: rebuilt the staged copy's search index from all rows "
+          "before installing")
     print("[zmem] restore: OK")
     return 0

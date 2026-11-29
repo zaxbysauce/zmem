@@ -8,6 +8,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Fixed
+- Both store import paths verify the staged schema before replacing the
+  destination. Restore rebuilds the staged search index from all rows,
+  retains aged leases owned by live writers, and reports leftover recovery
+  stashes on the next store open. Use `purge --scrub-backups --strict-scrub`
+  to receive exit 7 when restore recovery artifacts prevent a complete
+  scrub. Stderr reports when artifacts are discovered after the live purge
+  was already applied (#542).
 - Local and remote store adds and updates now exit 2 for whitespace-only or
   Unicode format-only content. Queued blank operations return `bad_op` on
   apply, including previously queued adds. Secret rescan can still repair a
