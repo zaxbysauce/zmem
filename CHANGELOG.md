@@ -8,6 +8,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Fixed
+- Store adds and updates now reject blank content before writing. Conditional
+  contradiction notices require a shared subject beyond generic workflow terms
+  (#548, #551).
 - **The repair lane's row-scoped exemptions are no longer dropped by
   the authoritative capture-policy evaluation.** `update_memory` evaluates
   the capture policy twice — a PRE-LOCK warning pass and the AUTHORITATIVE

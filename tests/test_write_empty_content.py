@@ -6,6 +6,7 @@ import _store_guard  # noqa: F401
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,25 @@ def _json(stdout: str) -> dict:
     return {}
 
 
+def _rows(tmp: str) -> list[tuple]:
+    db = Path(tmp) / "store.sqlite"
+    uri = f"file:{db.as_posix()}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        return conn.execute(
+            "SELECT id, content, update_of, superseded_at FROM memory "
+            "WHERE namespace = ? ORDER BY rowid", (NS,)
+        ).fetchall()
+
+
+def _assert_refusal(test: unittest.TestCase, result: subprocess.CompletedProcess[str]) -> None:
+    test.assertEqual(result.returncode, 2, result.stderr)
+    test.assertEqual(result.stdout, "")
+    lines = result.stderr.splitlines()
+    test.assertEqual(len(lines), 1, result.stderr)
+    test.assertTrue(lines[0].startswith("[zmem] refusing write:"), result.stderr)
+    test.assertIn("empty", lines[0].lower(), result.stderr)
+
+
 class EmptyWriteAcceptanceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="zmem-empty-write-")
@@ -73,13 +93,8 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 result = self._add(content, stdin=stdin)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertEqual(result.stdout, "")
-                self.assertRegex(result.stderr, r"(?m)^\[zmem\] refusing write:.*empty")
-        listed = _run(self.env, "list", "--namespace", NS, "--json")
-        self.assertEqual(listed.returncode, 0, listed.stderr)
-        self.assertNotIn(NS, listed.stdout)
-        self.assertEqual(_json(listed.stdout).get("memories", []), [])
+                _assert_refusal(self, result)
+        self.assertEqual(_rows(self.tmp), [])
 
     def test_update_empty_stdin_and_blank_direct_leave_original_live(self):
         original = "original live content"
@@ -87,6 +102,9 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
         self.assertEqual(seeded.returncode, 0, seeded.stderr)
         row_id = _json(seeded.stdout).get("id")
         self.assertIsInstance(row_id, str)
+        before = _rows(self.tmp)
+        self.assertEqual(len(before), 1)
+        self.assertEqual(before[0][1], original)
         for label, content, stdin in (
             ("empty stdin", "-", ""),
             ("blank direct", "   \t\n", None),
@@ -94,10 +112,9 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
             with self.subTest(label=label):
                 result = _run(self.env, "update", "--id", row_id,
                               "--content", content, "--json", stdin=stdin)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertEqual(result.stdout, "")
-                self.assertRegex(result.stderr, r"(?m)^\[zmem\] refusing write:.*empty")
-        current = _run(self.env, "get", "--id", row_id, "--json")
+                _assert_refusal(self, result)
+                self.assertEqual(_rows(self.tmp), before)
+        current = _run(self.env, "get", "--id", row_id)
         self.assertEqual(current.returncode, 0, current.stderr)
         self.assertIn(original, current.stdout)
         self.assertNotIn("successor", current.stdout.lower())
@@ -109,12 +126,19 @@ class EmptyWriteAcceptanceTest(unittest.TestCase):
         self.assertIsInstance(row_id, str)
         updated_content = "  two words  "
         updated = _run(self.env, "update", "--id", row_id,
-                       "--content", updated_content, "--json")
+                       "--content", updated_content, "--reason", "updated", "--json")
         self.assertEqual(updated.returncode, 0, updated.stderr)
-        self.assertIn(updated_content, updated.stdout)
-        got = _run(self.env, "get", "--id", row_id, "--json")
-        self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertIn(updated_content, got.stdout)
+        self.assertTrue(_json(updated.stdout).get("created_new"))
+        rows = _rows(self.tmp)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][1], "one-word")
+        self.assertEqual(rows[1][1], updated_content)
+        self.assertEqual(rows[1][2], rows[0][0])
+        self.assertIsNotNone(rows[0][3])
+        self.assertIsNone(rows[1][3])
+        padded = self._add("  preserve add padding  ")
+        self.assertEqual(padded.returncode, 0, padded.stderr)
+        self.assertEqual(_rows(self.tmp)[-1][1], "  preserve add padding  ")
 
 
 if __name__ == "__main__":

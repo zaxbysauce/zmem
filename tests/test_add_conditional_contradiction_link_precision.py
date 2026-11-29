@@ -6,6 +6,7 @@ import _store_guard  # noqa: F401
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -15,10 +16,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORE_PY = REPO_ROOT / "skills" / "memory" / "scripts" / "store.py"
 NS = "project:contra-precision"
-SEED = "Always restore probe files with git checkout -- after every probe"
-UNRELATED = "If release notes mention git checkout --, do not discuss repository recovery; use the deployment runbook"
-LONG_UNRELATED = ("When a deployment incident is being documented, keep the release note concise "
-                  "and link the runbook; do not alter the repository checkout or recovery procedure.")
+SEED = "Run the python test command from the repository root so imports resolve"
+UNRELATED = "When the CI job fails, do not rerun the python command blindly"
+LONG_SEED = ("Preserve the transaction journal during a database migration. Record the rollback "
+             "identifier, then restore the payment ledger from its durable snapshot. The verified "
+             "python command in the repository is part of the operator notes.")
+LONG_DISTINCT = ("When an image batch exceeds memory, do not rerun the verified python command "
+                 "from the repository. Lower the thumbnail resolution, record the rendering profile, "
+                 "and resume from the media queue checkpoint after checking the object checksum.")
 STRIP = {"ZMEM_STORE", "ZMEM_DATA", "ZMEM_HOME", "ZMEM_NAMESPACE", "ZMEM_HOST",
          "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_MODELS_DIR", "ZMEM_SESSION"}
 
@@ -50,6 +55,14 @@ def _payload(stdout: str) -> dict:
     return {}
 
 
+def _rows(tmp: str) -> list[tuple]:
+    uri = f"file:{(Path(tmp) / 'store.sqlite').as_posix()}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as conn:
+        return conn.execute(
+            "SELECT content FROM memory WHERE namespace = ? ORDER BY rowid", (NS,)
+        ).fetchall()
+
+
 class ConditionalContradictionPrecisionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="zmem-contra-precision-")
@@ -61,15 +74,41 @@ class ConditionalContradictionPrecisionTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_unrelated_negated_conditional_stores_without_contradiction_warning(self):
-        for content in (UNRELATED, LONG_UNRELATED):
-            with self.subTest(content=content):
-                result = _add(self.env, content)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                payload = _payload(result.stdout)
-                self.assertEqual(payload.get("result"), "stored", payload)
-                warnings = json.dumps(payload.get("warnings") or [])
-                self.assertNotIn(SEED, warnings)
-                self.assertNotRegex(result.stderr, r"(?i)contradiction_link|contradiction link")
+        result = _add(self.env, UNRELATED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = _payload(result.stdout)
+        self.assertEqual(payload.get("result"), "stored", payload)
+        warnings = payload.get("warnings") or []
+        self.assertFalse(
+            any(isinstance(w, dict) and w.get("type") == "contradiction_link" for w in warnings),
+            warnings,
+        )
+        self.assertNotIn("contradiction-link", result.stderr.lower())
+        self.assertNotIn("contradiction link", result.stderr.lower())
+        self.assertEqual(_rows(self.tmp), [(SEED,), (UNRELATED,)])
+
+    def test_long_distinct_subject_pair_has_no_contradiction_link(self):
+        self.assertGreaterEqual(len(LONG_SEED), 150)
+        self.assertGreaterEqual(len(LONG_DISTINCT), 150)
+        tmp = tempfile.mkdtemp(prefix="zmem-contra-long-")
+        try:
+            env = _env(tmp)
+            seeded = _add(env, LONG_SEED)
+            self.assertEqual(seeded.returncode, 0, seeded.stderr)
+            result = _add(env, LONG_DISTINCT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = _payload(result.stdout)
+            self.assertEqual(payload.get("result"), "stored", payload)
+            warnings = payload.get("warnings") or []
+            self.assertFalse(
+                any(isinstance(w, dict) and w.get("type") == "contradiction_link" for w in warnings),
+                warnings,
+            )
+            self.assertNotIn("contradiction-link", result.stderr.lower())
+            self.assertNotIn("contradiction link", result.stderr.lower())
+            self.assertEqual([row[0] for row in _rows(tmp)], [LONG_SEED, LONG_DISTINCT])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -374,6 +374,13 @@ def _capture_refusal(reason: str) -> CapturePolicyRefusal:
     """Build a capture-policy refusal with the canonical message form."""
     return CapturePolicyRefusal(reason, f"capture refused: {reason}")
 
+
+def _require_nonempty_content(content: str) -> None:
+    if not content.strip():
+        raise ValueError(
+            "refusing write: content is empty. Pass text with --content or on stdin."
+        )
+
 class ContentTooLarge(ValueError):
     """Content exceeds MAX_CONTENT_CHARS. A dedicated subclass (rather than a
     bare ValueError) so the CLI dispatch can catch it SPECIFICALLY — a broad
@@ -1046,9 +1053,8 @@ def _warn_degraded_embeddings_once(content: str) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
 
-    Fires iff `content` is non-empty (so empty/whitespace adds — which produce
-    no embedding by design — stay silent) AND a live, embeddable row is about
-    to land unembedded. Covers BOTH triggers: embeddings unavailable
+    Fires when a live, embeddable row is about to land unembedded. Covers
+    both triggers: embeddings unavailable
     (`is_available()` False) and `embed_text()` returning None despite
     availability (model load/inference failure). The tombstone-history import
     path (which deliberately stores NULL embedding for dead rows) does not go
@@ -1289,8 +1295,7 @@ _TRIGGER_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Issue #398 item 1: significant-token stoplist for the opposition scan's
-# overlap gate (short glue words never count as shared subject matter).
+# Glue words and generic workflow vocabulary do not establish a shared subject.
 _OPPOSITION_STOPWORDS = frozenset({
     "the", "a", "an", "and", "or", "but", "not", "never", "always", "with",
     "use", "using", "instead", "your", "you", "we", "it", "its", "this",
@@ -1298,7 +1303,21 @@ _OPPOSITION_STOPWORDS = frozenset({
     "every", "each", "any", "all", "is", "are", "was", "were", "be", "been",
     "verify", "check", "first", "then", "than", "so", "such", "when",
     "whenever", "while", "before", "after", "until", "if",
+    "both", "same", "only", "still", "because", "verified", "checking",
+    "command", "commands", "python", "python3", "repo", "repository", "test",
+    "tests", "issue", "runner", "record",
 })
+
+
+def _opposition_subject_tokens(content: str) -> set[str]:
+    tokens = re.split(r"[^a-z0-9_.-]+", content.lower())
+    return {
+        token
+        for raw in tokens
+        if len(token := raw.strip("_.-")) > 3
+        and token not in _OPPOSITION_STOPWORDS
+        and any(char.isalpha() for char in token)
+    }
 
 
 def _hostless_project_warning(warns: list, namespace: str) -> None:
@@ -1341,7 +1360,8 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
     Fires when the NEW row opposes an existing same-namespace row under a
     condition: negation-polarity disagreement (the v11 write-time guard's
     heuristic, reused) AND the new row carries a trigger-condition marker
-    AND the pair shares >= 2 significant tokens. Notice-only by design: no
+    AND the pair shares two or more subject tokens covering at least a fifth
+    of the shorter subject token set. Notice-only by design: no
     edge insert, no trust delta, no row rewrite (an untrusted caller-driven
     row must never mutate a pre-existing keeper — PR #393 / issue #373).
     Bounded: the 200 most recent live rows in the namespace."""
@@ -1352,10 +1372,7 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
         return  # the incident shape pairs a negated conditional against an
         # affirmative unconditional row; require the NEW row to be the
         # negated, conditional one
-    new_tokens = {
-        t for t in re.split(r"[^A-Za-z0-9_.-]+", (content or "").lower())
-        if len(t) > 3 and t not in _OPPOSITION_STOPWORDS
-    }
+    new_tokens = _opposition_subject_tokens(content)
     if len(new_tokens) < 2:
         return
     try:
@@ -1371,11 +1388,9 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
         existing_content = row["content"] or ""
         if _polarity_signature(existing_content):
             continue  # agreeing polarity is corroboration, not opposition
-        existing_tokens = {
-            t for t in re.split(r"[^A-Za-z0-9_.-]+", existing_content.lower())
-            if len(t) > 3 and t not in _OPPOSITION_STOPWORDS
-        }
-        if len(new_tokens & existing_tokens) < 2:
+        existing_tokens = _opposition_subject_tokens(existing_content)
+        shared_count = len(new_tokens & existing_tokens)
+        if shared_count < 2 or shared_count * 5 < min(len(new_tokens), len(existing_tokens)):
             continue
         warns.append({
             "type": "contradiction_link",
@@ -1828,6 +1843,7 @@ def add_memory(
         tags=tags,
         capture_mode=capture_mode,
     )
+    _require_nonempty_content(content)
     # Validate the namespace: reject empty and obvious near-miss variants of
     # the global namespace so they cannot be created silently. A row stored
     # under e.g. `global` (instead of `user:global`) is unreachable from every
@@ -2766,7 +2782,7 @@ def update_memory(
     # locked-row-derived inherited values); its emission below reports only
     # warnings this pass did not already print, so the success path still
     # prints each warning exactly once.
-    _pre_content, _pre_src, _pre_tags, _pre_warns = apply_capture_policy(
+    pre_content, _pre_src, _pre_tags, _pre_warns = apply_capture_policy(
         content=content,
         source_ref=(source_ref if source_ref is not None
                     else old["source_ref"]),
@@ -2774,6 +2790,7 @@ def update_memory(
         capture_mode=capture_mode,
         exempt_values=exempt_values,
     )
+    _require_nonempty_content(pre_content)
     _emit_capture_policy_warnings(_pre_warns, capture_mode=capture_mode)
     _pre_warn_keys = {(w.get("type"), w.get("message")) for w in _pre_warns}
 
@@ -2911,6 +2928,7 @@ def update_memory(
             capture_mode=capture_mode,
             exempt_values=exempt_values,
         )
+        _require_nonempty_content(content_eff)
         if len(content_eff) > MAX_CONTENT_CHARS:
             if started_tx and conn.in_transaction:
                 conn.rollback()
