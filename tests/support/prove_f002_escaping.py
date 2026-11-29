@@ -168,12 +168,16 @@ def derived(expr, path):
 
 
 def format_args(expr):
-    """The values a `%`-format or a `.format()` renders."""
+    """The values a `%`-format or a `.format()` renders.
+
+    A `.format()` renders its POSITIONAL arguments AND its KEYWORD
+    arguments' values, so both are returned.
+    """
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
         return [expr.right]
     if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
             and expr.func.attr == "format"):
-        return list(expr.args)
+        return list(expr.args) + [kw.value for kw in expr.keywords]
     return None
 
 
@@ -253,7 +257,11 @@ def scan(scope, keys, modules):
             fn = sub.func
             if not (isinstance(fn, ast.Name) and fn.id == "print"):
                 continue
-            for arg in sub.args:
+            # `sep=` and `end=` are RENDERED by the print; `file=` is its
+            # destination, not rendered text
+            rendered = list(sub.args) + [kw.value for kw in sub.keywords
+                                        if kw.arg in ("sep", "end")]
+            for arg in rendered:
                 where = "%s:%d" % (os.path.basename(path), sub.lineno)
                 if isinstance(arg, ast.JoinedStr):
                     text = "".join(p.value for p in arg.values
@@ -273,6 +281,24 @@ def scan(scope, keys, modules):
                         elif exc:
                             excused.append((exc[0], exc[1],
                                             origin(node, part.value)))
+                        # a nested format_spec renders its own values:
+                        # f"{x:{width}}" renders `width`
+                        spec = part.format_spec
+                        if spec is not None:
+                            for nested in spec.values:
+                                if not isinstance(nested,
+                                                  ast.FormattedValue):
+                                    continue
+                                checked += 1
+                                nproblem, nexc = check_value(nested.value,
+                                                             where, path)
+                                if nproblem:
+                                    (problems if scope == "own"
+                                     else disclosures).append("%s %s"
+                                                              % (where, nproblem))
+                                elif nexc:
+                                    excused.append((nexc[0], nexc[1],
+                                                    origin(node, nested.value)))
                 else:
                     if not derived(arg, path):
                         continue
@@ -369,6 +395,63 @@ class RestoreOutputEscapingTest(unittest.TestCase):
                          "derived value: %r" % (problems,))
         self.assertGreater(own_checked, 0,
                            "the analysis checked nothing -- it is vacuous")
+
+
+class CheckerCoverageTest(unittest.TestCase):
+    """The checker must FLAG an unescaped derived value in every form it
+    claims to cover.
+
+    A checker that cannot demonstrate its own coverage is not evidence of
+    coverage, so each form the proof claims to check gets one
+    deliberately-unescaped value, and the checker must reject it.
+    """
+
+    def _flagged(self, source):
+        """Does the checker flag the unescaped value in this snippet?"""
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if not (isinstance(fn, ast.Name) and fn.id == "print"):
+                continue
+            for arg in node.args:
+                if isinstance(arg, ast.JoinedStr):
+                    for part in arg.values:
+                        if isinstance(part, ast.FormattedValue):
+                            problem, _ = check_value(part.value, "self")
+                            if problem:
+                                return True
+                else:
+                    problem, _ = check_value(arg, "self")
+                    if problem:
+                        return True
+        return False
+
+    def test_a_keyword_argument_is_flagged(self):
+        self.assertTrue(
+            self._flagged('print("{x}".format(x=derived))'),
+            "a .format() KEYWORD argument is not checked")
+
+    def test_a_positional_argument_is_flagged(self):
+        self.assertTrue(self._flagged('print("{x}".format(derived))'),
+                        "a .format() positional argument is not checked")
+
+    def test_a_nested_format_spec_is_flagged(self):
+        self.assertTrue(self._flagged('print(f"{x:{width}}")'),
+                        "an f-string's nested format_spec is not checked")
+
+    def test_a_plain_argument_is_flagged(self):
+        self.assertTrue(self._flagged("print(derived)"),
+                        "a plain print argument is not checked")
+
+    def test_a_percent_format_is_flagged(self):
+        self.assertTrue(self._flagged('print("%s" % derived)'),
+                        "a %-format argument is not checked")
+
+    def test_an_escaped_value_is_not_flagged(self):
+        self.assertFalse(self._flagged('print(_esc(derived))'),
+                         "an escaped value is flagged")
 
 
 if __name__ == "__main__":

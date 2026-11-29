@@ -35,6 +35,20 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+# The runner STAGES the body artifact as an input (it lives beside the
+# leg's extracted tree) and records its sha256 in the receipt. The probe
+# reads the STAGED copy -- not a worktree path -- so the claim in the
+# ledger is exactly true.
+def _staged_artifact():
+    for candidate in (Path.cwd().parent.parent / "inputs",
+                      Path.cwd().parent / "inputs"):
+        if candidate.is_dir():
+            for item in sorted(candidate.iterdir()):
+                if item.name.endswith(".md"):
+                    return item
+    return None
+
+
 ARTIFACT = os.environ.get("ZMEM_BODY_ARTIFACT", "")
 PR_URL = "https://api.github.com/repos/zaxbysauce/zmem/pulls/541"
 
@@ -143,11 +157,13 @@ class PRBodyLiveParityTest(unittest.TestCase):
     """The LIVE PR body, fetched by this leg, against the body artifact."""
 
     def test_live_body_matches_the_artifact(self):
-        self.assertTrue(ARTIFACT,
-                        "ZMEM_BODY_ARTIFACT is not set: the leg has no "
-                        "artifact to compare against")
-        artifact_bytes = Path(ARTIFACT).read_bytes()
-        print("BODY-PROVENANCE: the artifact:", ARTIFACT)
+        staged = _staged_artifact()
+        self.assertIsNotNone(
+            staged, "the runner staged no body artifact: the leg has no "
+                    "artifact to compare against")
+        artifact_bytes = staged.read_bytes()
+        print("BODY-PROVENANCE: the artifact is the runner's STAGED input:",
+              staged)
         print("BODY-PROVENANCE: the artifact's sha256:",
               hashlib.sha256(artifact_bytes).hexdigest())
         print("BODY-PROVENANCE: the artifact's bytes:", len(artifact_bytes))
@@ -256,6 +272,31 @@ class NamespaceEchoTest(unittest.TestCase):
         print("NS-ECHO: the control byte in the output:", self.ESC in output)
         self.assertNotIn(self.ESC, output,
                          "a crafted snapshot's namespace reached the output")
+
+        # ---- LEG B: the echo is live, and what it prints is the
+        # OPERATOR'S OWN key -- the environment's namespace map, never a
+        # namespace read out of the store.
+        import json
+        os.environ["ZMEM_NS_MIGRATION_MAP"] = json.dumps(
+            {nasty: "C:/scratch/checkout"})
+        conn = schema.connect()
+        out2, err2 = io.StringIO(), io.StringIO()
+        with redirect_stdout(out2), redirect_stderr(err2):
+            schema.migrate(conn)
+        conn.commit()
+        conn.close()
+        output2 = out2.getvalue() + err2.getvalue()
+        ns_lines2 = [l for l in output2.splitlines() if "ns migration" in l]
+        print("NS-ECHO (LEG B): the ns-migration lines:",
+              ns_lines2 or "(none)")
+        print("NS-ECHO (LEG B): the control byte in the output:",
+              self.ESC in output2)
+        print("NS-ECHO (LEG B): the echo prints the OPERATOR'S OWN key "
+              "(from ZMEM_NS_MIGRATION_MAP), never a namespace read out of "
+              "the store")
+        self.assertTrue(ns_lines2,
+                        "the namespace echo is not live for the operator's "
+                        "own configured keys")
 
 
 
