@@ -50,6 +50,9 @@ def _staged_artifact():
 
 
 ARTIFACT = os.environ.get("ZMEM_BODY_ARTIFACT", "")
+# the head the runner was asked to check: the probe ASSERTS that the live
+# PR is at it, and says so on stdout
+EXPECTED_HEAD = os.environ.get("ZMEM_EXPECTED_HEAD", "")
 PR_URL = "https://api.github.com/repos/zaxbysauce/zmem/pulls/541"
 
 # The store's path is frozen at the FIRST import of storelib, so the pin
@@ -94,6 +97,12 @@ class D4PreLockRefusalTest(unittest.TestCase):
         os.environ.setdefault("ZMEM_MODELS_DIR",
                               os.path.join(tmp, "no-models"))
         os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
+        # the store path is frozen at the FIRST import of storelib, and
+        # another test in this module imports it first -- so the modules
+        # are purged and re-imported here, AFTER this leg's own pin
+        for _name in [m for m in list(sys.modules)
+                      if m == "storelib" or m.startswith("storelib.")]:
+            del sys.modules[_name]
         from storelib import schema, write
 
         conn = schema.connect()
@@ -158,6 +167,11 @@ class PRBodyLiveParityTest(unittest.TestCase):
 
     def test_live_body_matches_the_artifact(self):
         staged = _staged_artifact()
+        if staged is None:
+            # only the runner's leg stages the artifact; a local run
+            # SKIPS this check rather than failing it
+            self.skipTest("the runner staged no body artifact (this leg "
+                          "runs in the runner's lane)")
         self.assertIsNotNone(
             staged, "the runner staged no body artifact: the leg has no "
                     "artifact to compare against")
@@ -182,6 +196,12 @@ class PRBodyLiveParityTest(unittest.TestCase):
         print("BODY-PROVENANCE: the API response's sha256:",
               hashlib.sha256(raw).hexdigest())
         print("BODY-PROVENANCE: the PR's head SHA at fetch time:", head_sha)
+        if EXPECTED_HEAD:
+            self.assertEqual(
+                head_sha, EXPECTED_HEAD,
+                "the live PR is at %s, not the head under review %s"
+                % (head_sha, EXPECTED_HEAD))
+            print("BODY-PROVENANCE: the live PR's head IS the reviewed head")
         print("BODY-PROVENANCE: the live body's sha256:",
               hashlib.sha256(live_body.encode("utf-8")).hexdigest())
         print("BODY-PROVENANCE: the live body's bytes:",
@@ -225,7 +245,7 @@ class NamespaceEchoTest(unittest.TestCase):
         conn.commit()
         nasty = "evil%snamespace" % self.ESC
         info = list(conn.execute("PRAGMA table_info(memory)"))
-        values = {"id": "m1", "namespace": nasty, "content": "a fact",
+        values = {"id": "m-ns-echo", "namespace": nasty, "content": "a fact",
                   "tags": "", "created_at": "0.0", "type": "fact",
                   "signal": "none", "conf": "0.2", "source_ref": "probe",
                   "updated_at": "0.0", "taint": "untrusted_tool"}

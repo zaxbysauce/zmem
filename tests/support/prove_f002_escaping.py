@@ -407,51 +407,59 @@ class CheckerCoverageTest(unittest.TestCase):
     """
 
     def _flagged(self, source):
-        """Does the checker flag the unescaped value in this snippet?"""
-        tree = ast.parse(source)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = node.func
-            if not (isinstance(fn, ast.Name) and fn.id == "print"):
-                continue
-            for arg in node.args:
-                if isinstance(arg, ast.JoinedStr):
-                    for part in arg.values:
-                        if isinstance(part, ast.FormattedValue):
-                            problem, _ = check_value(part.value, "self")
-                            if problem:
-                                return True
-                else:
-                    problem, _ = check_value(arg, "self")
-                    if problem:
-                        return True
-        return False
+        """Does the REAL scan flag the unescaped value in this snippet?
+
+        The synthetic function is registered in FUNCTIONS for the
+        duration, so the production `scan()` -- where the nested-format
+        handling lives -- is what runs.
+        """
+        import textwrap
+        tree = ast.parse("def probe():\n"
+                         + textwrap.indent(source, "    "))
+        func = tree.body[0]
+        key = ("<self>", func.name)
+        FUNCTIONS[key] = func
+        try:
+            problems, _disclosures, checked, _excused = scan(
+                "own", {key: func}, {})
+        finally:
+            FUNCTIONS.pop(key, None)
+        return bool(problems), checked
 
     def test_a_keyword_argument_is_flagged(self):
-        self.assertTrue(
-            self._flagged('print("{x}".format(x=derived))'),
-            "a .format() KEYWORD argument is not checked")
+        flagged, _checked = self._flagged(
+            'print("{x}".format(x=derived))')
+        self.assertTrue(flagged,
+                        "a .format() KEYWORD argument is not checked")
 
     def test_a_positional_argument_is_flagged(self):
-        self.assertTrue(self._flagged('print("{x}".format(derived))'),
+        flagged, _checked = self._flagged('print("{x}".format(derived))')
+        self.assertTrue(flagged,
                         "a .format() positional argument is not checked")
 
     def test_a_nested_format_spec_is_flagged(self):
-        self.assertTrue(self._flagged('print(f"{x:{width}}")'),
+        # the OUTER value is ESCAPED, so the only unescaped value is the
+        # nested one: if the nested handling were missing, NOTHING would
+        # be flagged and this leg would fail
+        flagged, checked = self._flagged('print(f"{_esc(x):{width}}")')
+        self.assertTrue(flagged,
                         "an f-string's nested format_spec is not checked")
+        self.assertGreaterEqual(checked, 2,
+                                "the nested format_spec was not examined")
 
     def test_a_plain_argument_is_flagged(self):
-        self.assertTrue(self._flagged("print(derived)"),
+        flagged, _checked = self._flagged("print(derived)")
+        self.assertTrue(flagged,
                         "a plain print argument is not checked")
 
     def test_a_percent_format_is_flagged(self):
-        self.assertTrue(self._flagged('print("%s" % derived)'),
+        flagged, _checked = self._flagged('print("%s" % derived)')
+        self.assertTrue(flagged,
                         "a %-format argument is not checked")
 
     def test_an_escaped_value_is_not_flagged(self):
-        self.assertFalse(self._flagged('print(_esc(derived))'),
-                         "an escaped value is flagged")
+        flagged, _checked = self._flagged('print(_esc(derived))')
+        self.assertFalse(flagged, "an escaped value is flagged")
 
 
 if __name__ == "__main__":
