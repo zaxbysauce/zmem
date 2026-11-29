@@ -245,7 +245,9 @@ class NamespaceEchoTest(unittest.TestCase):
         conn.commit()
         nasty = "evil%snamespace" % self.ESC
         info = list(conn.execute("PRAGMA table_info(memory)"))
-        values = {"id": "m-ns-echo", "namespace": nasty, "content": "a fact",
+        import uuid as _uuid
+        values = {"id": "m-ns-echo-" + _uuid.uuid4().hex[:12],
+                  "namespace": nasty, "content": "a fact",
                   "tags": "", "created_at": "0.0", "type": "fact",
                   "signal": "none", "conf": "0.2", "source_ref": "probe",
                   "updated_at": "0.0", "taint": "untrusted_tool"}
