@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "bfac8609b50d23565fade565f32744fb9882eb9c055e7af1dfaf6bc86f7e8a2d",
+  "digest": "5c3dad0742ace0bdebd449aaba84abe9abd86a3703ce00e0425b5b62bbf8f95d",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -131,7 +131,7 @@
     "skills/memory/scripts/storelib/__init__.py": "a0935a47debc89e06f9b8f82c830870ed8ba3c898503b8759757aab9a47aa99a",
     "skills/memory/scripts/storelib/backup.py": "1cd2e82b520c011b1703ef17362edf6895917f490f5aae2dd415f185a57feb35",
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
-    "skills/memory/scripts/storelib/cli.py": "5af43938e78d0902257d4792d9309e9d70b55216bb4f2e211cb0290ce8bf27d0",
+    "skills/memory/scripts/storelib/cli.py": "a9207797592e07f6800604e1da99294e87d1540654fe9731e73c841deb66d156",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "40c77f156f81d8689aee13a120beb10fe8e9ee0b9545136d583a07e41e6dc36d",
     "skills/memory/scripts/storelib/cross_encoder.py": "5903c34b4086668c750ac1712cc29cffc0054dc7fbb4b10f7a9143a2a3a01b1c",
@@ -154,7 +154,7 @@
     "skills/memory/scripts/storelib/miss_rate.py": "2a68006edf989207b82888e2bf509600e2bd932f7aa651632e9b36c20489791d",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/opcmds.py": "d34b7dc219e6aa95b1b85cce59d3ff525451df0051e1b36167255f8feacabbe0",
-    "skills/memory/scripts/storelib/ops.py": "5404733b8c0d436b7592ea41822a31ee7a627a317fc3949340e002f5de4e10b1",
+    "skills/memory/scripts/storelib/ops.py": "b68996226044bc8f991b16716ae71f0aa801a48b417e09b813e98b97db919976",
     "skills/memory/scripts/storelib/ops_tokens.py": "4f109bb3ace8b9af2b32ad4cc3c5ab1b4850f98650489fd5fc90fed41f9cbcf6",
     "skills/memory/scripts/storelib/organize.py": "998f985c9684bd245d98b2e14b8c678ecb589bab3b87cec2148a262ecf2bc851",
     "skills/memory/scripts/storelib/pages.py": "f656bbae3f68dfa9853c81fe78240df04de61817858c5d8c2f84efb2db45cf00",
@@ -165,7 +165,7 @@
     "skills/memory/scripts/storelib/recall.py": "f7d184a4e9b057fb5fdcc9d39dae2ba85130805039ddb4099da135cd5065f21a",
     "skills/memory/scripts/storelib/recall_reuse.py": "39c1bc241d64a884645541c634eec73e42d2238898a266b011fc0707711f26cf",
     "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
-    "skills/memory/scripts/storelib/remote_gate.py": "bc03c91c49eba99a750d61102afac8756fd81156612c5c0277aab0e7a37ef676",
+    "skills/memory/scripts/storelib/remote_gate.py": "12d9be15d3b6243566dc500116b5a4b17273aa9d977eeeca73d80c77cd53e4b6",
     "skills/memory/scripts/storelib/retain.py": "f711bdf28a501af0d24a55bc04e97cbe3c568951d8d4ccbda39f6ebffd1aad36",
     "skills/memory/scripts/storelib/schema.py": "350f22ddc9936664e88f139fcf9c6fe61493fbb77f542e6e771fccd562e04696",
     "skills/memory/scripts/storelib/source.py": "d78e96fb9014a4d708fea232921de41857689348355634241b59b0590a22db3e",
@@ -178,7 +178,7 @@
     "skills/memory/scripts/storelib/training_capture.py": "8b5c744ceb4e9e64ff8b8edd05c14c4273f7ef4b2f2282bcf21de52af0293873",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
-    "skills/memory/scripts/storelib/write.py": "0441fbc0ae77a6ace319d1692352513b66ac12c216d68cd5211ade358e3ee3c2",
+    "skills/memory/scripts/storelib/write.py": "15d47ea96518ff3b492d54a399119bfc732cbf4a115d5204f161c4795443933c",
     "skills/swarm-pr-feedback/SKILL.md": "3eeb4c34dd21e000b701185c0feb630d35489f40e966b8cf162aa697ae83682d",
     "skills/swarm-pr-review/SKILL.md": "326b5c31a8ef3f37749fbce1fe10385a2e04acdf34afaf4d036db8f596bd007c"
   },

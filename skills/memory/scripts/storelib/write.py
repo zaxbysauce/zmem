@@ -375,11 +375,13 @@ def _capture_refusal(reason: str) -> CapturePolicyRefusal:
     return CapturePolicyRefusal(reason, f"capture refused: {reason}")
 
 
-def _require_nonempty_content(content: str) -> None:
-    if not content.strip():
+def validate_write_content(content: str) -> None:
+    if not content or not content.strip():
         raise ValueError(
-            "refusing write: content is empty. Pass text with --content or on stdin."
+            "refusing write: content is empty. Pass text with --content "
+            "or use --content - to read it from stdin."
         )
+
 
 class ContentTooLarge(ValueError):
     """Content exceeds MAX_CONTENT_CHARS. A dedicated subclass (rather than a
@@ -1053,10 +1055,9 @@ def _warn_degraded_embeddings_once(content: str) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
 
-    Fires when a live, embeddable row is about to land unembedded. Covers
-    both triggers: embeddings unavailable
-    (`is_available()` False) and `embed_text()` returning None despite
-    availability (model load/inference failure). The tombstone-history import
+    Fires for nonblank content when a live row is about to land unembedded.
+    Covers unavailable embeddings (`is_available()` False) and `embed_text()`
+    returning None despite availability. The tombstone-history import
     path (which deliberately stores NULL embedding for dead rows) does not go
     through `_detect_duplicate` and so never reaches this warning.
 
@@ -1390,7 +1391,8 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
             continue  # agreeing polarity is corroboration, not opposition
         existing_tokens = _opposition_subject_tokens(existing_content)
         shared_count = len(new_tokens & existing_tokens)
-        if shared_count < 2 or shared_count * 5 < min(len(new_tokens), len(existing_tokens)):
+        shorter_size = min(len(new_tokens), len(existing_tokens))
+        if shared_count < 2 or shared_count * 5 < shorter_size:
             continue
         warns.append({
             "type": "contradiction_link",
@@ -1843,7 +1845,7 @@ def add_memory(
         tags=tags,
         capture_mode=capture_mode,
     )
-    _require_nonempty_content(content)
+    validate_write_content(content)
     # Validate the namespace: reject empty and obvious near-miss variants of
     # the global namespace so they cannot be created silently. A row stored
     # under e.g. `global` (instead of `user:global`) is unreachable from every
@@ -2656,6 +2658,7 @@ def update_memory(
     now: str | None = None,
     skip_dedup: bool = False,
     exempt_values: frozenset[str] = frozenset(),
+    _legacy_metadata_repair: bool = False,
 ) -> tuple[WriteResult, bool]:
     """Append-only knowledge update (issue #59, 4.2): create a NEW live row
     that replaces ``mid``, tombstone ``mid``, and link the new row back to it
@@ -2790,7 +2793,8 @@ def update_memory(
         capture_mode=capture_mode,
         exempt_values=exempt_values,
     )
-    _require_nonempty_content(pre_content)
+    if not (_legacy_metadata_repair and pre_content == old["content"]):
+        validate_write_content(pre_content)
     _emit_capture_policy_warnings(_pre_warns, capture_mode=capture_mode)
     _pre_warn_keys = {(w.get("type"), w.get("message")) for w in _pre_warns}
 
@@ -2928,7 +2932,10 @@ def update_memory(
             capture_mode=capture_mode,
             exempt_values=exempt_values,
         )
-        _require_nonempty_content(content_eff)
+        # Secret rescan can preserve historical blank text while repairing
+        # its metadata. Ordinary updates always require nonblank content.
+        if not (_legacy_metadata_repair and content_eff == locked["content"]):
+            validate_write_content(content_eff)
         if len(content_eff) > MAX_CONTENT_CHARS:
             if started_tx and conn.in_transaction:
                 conn.rollback()
@@ -3658,6 +3665,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                     source_ref=new_source_ref,
                     capture_mode="auto",
                     exempt_values=exempt_now,
+                    _legacy_metadata_repair=True,
                 )
                 if not created_new:
                     raise ValueError(

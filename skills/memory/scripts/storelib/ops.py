@@ -901,11 +901,14 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
         return receipt
 
     if kind in ("add", "capture"):
+        content = _scrub(args.get("content", ""))
+        if not content.strip():
+            return _receipt(op_id, kind, "rejected", error="bad_op")
         result = writelib.add_memory(
             conn,
             namespace=_effective_namespace(args),
             type_=str(args.get("type") or "fact"),
-            content=_scrub(args.get("content", "")),
+            content=content,
             tags=_scrub(_strip_attribution(args.get("tags") or "")),
             signal=str(args.get("signal") or "none"),
             source_ref=_scrub(str(args.get("source_ref") or "")),
