@@ -193,7 +193,9 @@ DATA_SHA = {
     # memory rows (the fixture store has no episodes, so no episode
     # records are emitted) — stripping exactly `kind` reproduces the
     # v12 freeze 744a906c… byte-for-byte (pinned by the drift test).
-    "export_jsonl": "5bf14171020ec6df3d0b708f0e32460fafd14f6df28674caccb0bfd4362747f5",
+    # v20: memory rows gained `state_rev`; this output hash is re-derived
+    # from the current deterministic fixture export after that additive field.
+    "export_jsonl": "6c8a4be2a2cbb081c94827074fb77e148f3af0531e5e29bc010215ca8eb73dd7",
 }
 KNOWN_SUBCMDS = [
     "init", "add", "invalidate", "recall", "recent", "search", "supersede",
@@ -461,9 +463,10 @@ class CharacterizationTests(unittest.TestCase):
              "superseded_at", "ingestion_ts", "retrieval_count", "last_retrieved",
              "surfaced_count", "last_surfaced", "merged_from", "content_norm",
              "valid_until", "update_of", "taint", "trust_score", "applied_count",
-             "violated_count", "embedding", "embedding_model", "embedded_at",
-             "consolidated_at", "supersede_reason"],
-            "v15 must not add/drop/reorder/rename a memory column (AC1)")
+             "violated_count", "state_rev", "embedding", "embedding_model",
+             "embedded_at", "consolidated_at", "supersede_reason"],
+            "v15 must not add/drop/reorder/rename a memory column (AC1), apart "
+            "from the sanctioned additive v20 state_rev column")
         # cid, name, type, notnull, dflt_value, pk -- pin the whole shape.
         # #318: the DEFAULT column (dflt_value) joins the pin — the #173
         # contract's Tests item 4 prescribes names, types, not-null flags,
@@ -483,6 +486,7 @@ class CharacterizationTests(unittest.TestCase):
              ('TEXT', 1, "''", 0), ('TEXT', 1, "''", 0),
              ('TEXT', 1, "'trusted_internal'", 0), ('REAL', 1, '1.0', 0),
              ('INTEGER', 1, '0', 0), ('INTEGER', 1, '0', 0),
+             ('INTEGER', 1, '0', 0),
              ('BLOB', 0, None, 0), ('TEXT', 0, "''", 0),
              ('TEXT', 0, None, 0), ('TEXT', 0, None, 0),
              ('TEXT', 0, "''", 0)],
@@ -720,13 +724,14 @@ class CharacterizationTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self._assert_sha("export-jsonl", _sha(_norm(r.stdout)), DATA_SHA["export_jsonl"])
 
-    def test_export_drift_is_exactly_the_v12_plus_v13_keys(self):
+    def test_export_drift_is_exactly_the_v12_v13_plus_v20_keys(self):
         """Encodes the v12 re-capture claim (previously comment-only): the
         v12 export must differ from the v11 freeze by EXACTLY the two new
-        row keys. Stripping applied_count/violated_count from the live
-        export and re-serializing must reproduce the v11 freeze hash
-        byte-for-byte — any OTHER change to the export surface fails here
-        with a precise cause, not just a hash mismatch."""
+        row keys. v13 added `kind`; the sanctioned v20 migration added
+        `state_rev`. Stripping applied_count/violated_count/kind/state_rev
+        from the live export and re-serializing must reproduce the v11 freeze
+        hash byte-for-byte — any OTHER change to the export surface fails
+        here with a precise cause, not just a hash mismatch."""
         r = _run_cli(self.env, "export-jsonl")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout.replace("\r\n", "\n")
@@ -739,9 +744,11 @@ class CharacterizationTests(unittest.TestCase):
             obj.pop("violated_count", None)
             # v13 (issue #65, 10.7): every memory row gained the `kind`
             # discriminator ("memory"; the fixture store has no episodes,
-            # so no episode records are emitted). Strip it to prove the
-            # drift beyond the v12 keys is EXACTLY the v13 key.
+            # so no episode records are emitted).
             obj.pop("kind", None)
+            # v20: the sanctioned additive state_rev column also appears in
+            # every memory export row; strip it to keep the exact-drift proof.
+            obj.pop("state_rev", None)
             stripped.append(json.dumps(obj, ensure_ascii=False))
         stripped_hash = hashlib.sha256(
             ("\n".join(stripped) + "\n").encode("utf-8")).hexdigest()
@@ -749,9 +756,9 @@ class CharacterizationTests(unittest.TestCase):
             stripped_hash,
             "2239fcd95efc4e2e6c86f8e742e4715814283a36db253d8bbeb0333907550399",
             "export-jsonl drifted beyond the v12 counter keys PLUS the v13 "
-            "kind key: stripping applied_count/violated_count/kind no longer "
+            "kind key and v20 state_rev key: stripping all four no longer "
             "reproduces the v11 freeze — update the freeze comment AND this "
-            "assertion together (all three keys are stripped here)")
+            "assertion together (all four keys are stripped here)")
 
 
 class StateClassifierTest(unittest.TestCase):

@@ -658,11 +658,9 @@ class MigrationTest(V16SchemaTestMixin, _Store):
             "migration-expected.json")
         self.assertEqual(pre, expected["pre"])
         self.assertEqual(post, expected["post"])
-        # v18 (issue #178): the chain continues past the v16 entity rebuild —
-        # the additive `memory_occurrence` side table lands and the marker
-        # advances to 17 (recorded in the fixture's post.tables above).
-        # issue #288 bump: migrate() walks the full chain to 19.
-        self.assertEqual(post["schema_version"], 19)
+        # The chain continues past the v16 entity rebuild through every
+        # supported migration.
+        self.assertEqual(post["schema_version"], SUPPORTED_SCHEMA_VERSION)
 
         # PR #355 review PRR-007: the fixture's five legacy rows cannot prove
         # the MIGRATED table carries the new vocabulary — on a real v15 store
@@ -704,9 +702,9 @@ class MigrationTest(V16SchemaTestMixin, _Store):
         self.migrate_via_cli(store)
         second = self.dump_state(store)
         self.assertEqual(first, second, "second migration changed state")
-        # v18 (issue #178): idempotent chain end state is 18 after the
-        # renumber (#179 owns 17 as a stamp-only step).
-        self.assertEqual(second["schema_version"], 19)
+        # An idempotent migration chain remains at the current supported
+        # schema version.
+        self.assertEqual(second["schema_version"], SUPPORTED_SCHEMA_VERSION)
         conn = sqlite3.connect(str(store))
         try:
             self.assertEqual(

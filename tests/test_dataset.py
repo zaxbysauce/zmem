@@ -615,6 +615,47 @@ class DatasetExportTest(_StoreCase):
         finally:
             conn.close()
 
+    def test_import_legacy_dataset_defaults_state_rev_to_zero(self):
+        """Datasets exported before state_rev existed import at revision 0."""
+        self.seed_row(_rid(223), "project:legacy-rev", "missing revision row")
+        self.seed_row(_rid(224), "project:legacy-rev", "null revision row")
+        out = self.export("legacy-rev-exp", "--namespace", "project:legacy-rev")
+        manifest = self.manifest(out)
+        families = ds._read_export_families(out, manifest["format"],
+                                            ds.DatasetError)
+        families["memories"][0].pop("state_rev", None)
+        families["memories"][1]["state_rev"] = None
+        for row in families["memories"]:
+            row["row_checksum"] = ds.row_checksum(row)
+        revision = ds._compute_snapshot_hash(families, True)
+        for row in families["memories"]:
+            row["export_snapshot_id"] = revision
+            row["row_checksum"] = ds.row_checksum(row)
+        for family, rows in families.items():
+            path = Path(out) / "data" / f"{ds._FAMILY_FILES[family]}.jsonl"
+            with open(path, "wb") as fh:
+                for row in rows:
+                    fh.write(ds.canonical_row_bytes(row))
+        legacy_rows = ds._read_family(
+            out, "memories", ds.DATASET_FORMAT_JSONL)
+        self.assertNotIn("state_rev", legacy_rows[0])
+        self.assertIsNone(legacy_rows[1]["state_rev"])
+        manifest["format"] = ds.DATASET_FORMAT_JSONL
+        manifest["source_snapshot_hash"] = revision
+        manifest["export_snapshot_id"] = revision
+        with open(os.path.join(out, "manifest.json"), "wb") as fh:
+            fh.write(ds.canonical_row_bytes(manifest))
+
+        dest = os.path.join(self.tmp, "legacy-rev-snap")
+        ds.import_dataset(out, revision=revision, dest_dir=dest)
+        conn = sqlite3.connect(os.path.join(dest, "snapshot.sqlite"))
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT state_rev FROM memory ORDER BY id").fetchall(),
+                [(0,), (0,)])
+        finally:
+            conn.close()
+
     def test_import_committed_jsonl_fixtures(self):
         """NEW-03 + C-014 regression: the committed manifest-v1.json
         fixture set carries checksums from an INDEPENDENT inline oracle

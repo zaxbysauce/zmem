@@ -1176,6 +1176,12 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
                 f"{MAX_CONTENT_CHARS} MAX_CONTENT_CHARS); import refused")
 
     memories = families["memories"]
+    # Older dataset rows predate state_rev; its absence or SQL-null value
+    # represents the oldest revision and must not reach the NOT NULL store
+    # column as NULL.
+    for row in memories:
+        if row.get("state_rev") is None:
+            row["state_rev"] = 0
     available = {row["namespace"] for row in memories}
     if namespace is not None and namespace not in available:
         raise DatasetError("namespace absent")

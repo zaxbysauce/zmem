@@ -23,17 +23,20 @@ Legs:
   (e) PURGE DEFAULT -- ``purge --id <id> --scrub-backups`` with ``--out-dir``
       omitted scrubs ``$ZMEM_BACKUP_DIR`` when it is set and
       ``<store dir>/backups`` when it is not, and names the directory it
-      scrubbed.
+      scrubbed;
+  (own-a/b/c) SIDECAR OWNERSHIP -- the hygiene sidecars are the TARGET's OWN
+      files: an unrelated pre-existing file at either deterministic path and
+      an orphan owner marker must be REFUSED (exit 2, nothing written, the
+      pre-existing bytes untouched); (own-d) a target-owned pair is REPLACED.
 
 SCOPE FACT (leg (d), NOT asserted here): ``update --content X --content -``
 is accepted by argparse today (the last value wins) and the update LANDS a
 row with EMPTY content -- base rc=0, a new live row is written.  The mutual
-exclusion the contract wants cannot be expressed without knowing the new
-flag name, so this file records the observation instead of freezing it.
+exclusion the contract wants cannot be expressed without knowing the new flag
+name, so this file records the observation instead of freezing it.
 
 Every leg drives the REAL ``store.py`` CLI in child processes against
 throwaway stores; the module pins the store env BEFORE any storelib import.
-
 Run: python -X utf8 tests/test_audit_operator_channel.py
 """
 from __future__ import annotations
@@ -115,11 +118,9 @@ def _strings(value):
     """Every string value inside a nested structure."""
     if isinstance(value, str):
         yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _strings(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
+    else:
+        items = value.values() if isinstance(value, dict) else (value if isinstance(value, (list, tuple)) else ())
+        for item in items:
             yield from _strings(item)
 
 
@@ -133,7 +134,6 @@ class _OperatorCase(unittest.TestCase):
 
     def _run(self, store_path, *args, backup_dir=None):
         return subprocess.run([PY, "-X", "utf8", str(STORE_PY), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, env=_child_env(store_path, backup_dir), timeout=300)
-
     def _run_with(self, store_path, store_py, *args):
         return subprocess.run([PY, "-X", "utf8", str(store_py), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, env=_child_env(store_path), timeout=300)
 
@@ -175,10 +175,8 @@ class _OperatorCase(unittest.TestCase):
         """Write the action as a pasted line into a shell script and run it.
 
         The paste script itself lives in a SPACE-FREE directory: ``cmd /s /c``
-        strips the outer quotes of its command line, so a paste script under a
-        spaced directory is split at the space before the offered command ever
-        runs -- a harness artefact, not the contract under test.
-        """
+        strips the outer quotes of its command line, so a paste script under
+        a spaced directory is split at the space -- a harness artefact."""
         self._seq += 1
         paste = self.dir / "paste"
         paste.mkdir(parents=True, exist_ok=True)
@@ -194,13 +192,9 @@ class _OperatorCase(unittest.TestCase):
 
     def _updated(self, store_path, none_id):
         return self._q(store_path, "SELECT id, content FROM memory WHERE superseded_at IS NULL AND update_of=?", (none_id,))
-
-
-class _ShellChannelCase(_OperatorCase):
-    """AC20 (a)-(c) -- the hygiene action's shell channel."""
-
-    def _fixture(self, store_path, store_py, none_content, proof_ref):
-        """Build the fixture and run the real hygiene report."""
+    def _prepare(self, store_path, none_content, proof_ref):
+        """Build the hygiene fixture; return its paths WITHOUT running hygiene
+        (the ownership legs squat on the sidecar paths first)."""
         self._init(store_path)
         none_id = str(uuid.uuid4())
         grounded_id = str(uuid.uuid4())
@@ -223,7 +217,15 @@ class _ShellChannelCase(_OperatorCase):
         origin.write_text(json.dumps({none_id: {"origin": "hermes"}}), encoding="utf-8")
         evidence = store_path.parent / "evidence-map.json"
         evidence.write_text(json.dumps([{"none_id": none_id, "grounded_id": grounded_id, "proof_ref": proof_ref, "justification": "grounded by a later reviewed lesson"}]), encoding="utf-8")
-        report = store_path.parent / "report.json"
+        return none_id, snapshot, origin, evidence, store_path.parent / "report.json"
+
+
+class _ShellChannelCase(_OperatorCase):
+    """AC20 (a)-(c) -- the hygiene action's shell channel."""
+
+    def _fixture(self, store_path, store_py, none_content, proof_ref):
+        """Build the fixture and run the real hygiene report."""
+        none_id, snapshot, origin, evidence, report = self._prepare(store_path, none_content, proof_ref)
         r = self._run_with(store_path, store_py, "hygiene", "--store", str(snapshot), "--origin-map", str(origin), "--evidence-map", str(evidence), "--out", str(report), "--format", "json")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         data = json.loads(report.read_text(encoding="utf-8"))
@@ -318,6 +320,93 @@ class _ShellChannelCase(_OperatorCase):
         self.assertTrue(delivered, "AC20 (posix): no offered command ran under /bin/sh and delivered the intended content")
 
 
+class _SidecarOwnershipCase(_OperatorCase):
+    """AC20 (own-a/b/c/d) -- the hygiene sidecars are the TARGET's OWN files.
+
+    An unrelated pre-existing file at either deterministic sidecar path, and
+    an orphan owner marker, are UNRELATED USER DATA: hygiene must REFUSE them
+    (exit 2, nothing written, the pre-existing bytes untouched).  A target-
+    owned pair from an earlier run must be REPLACED, not refused."""
+
+    def _sidecar(self, none_id, directory, kind):
+        return directory / (".zmem-hygiene-" + none_id + "-" + kind)
+
+    def _blocked(self, store_path, blocker):
+        """Let ``blocker`` squat on the deterministic sidecar paths, then run hygiene."""
+        none_id, snapshot, origin, evidence, report = self._prepare(store_path, "audit517 target own content", "session:audit517")
+        blocker(none_id, report.parent)
+        r = self._run_with(store_path, STORE_PY, "hygiene", "--store", str(snapshot), "--origin-map", str(origin), "--evidence-map", str(evidence), "--out", str(report), "--format", "json")
+        return r, none_id, report
+
+    def test_unrelated_sidecar_file_is_refused(self):
+        """AC20 (own-a) -- an unrelated pre-existing FILE at the content sidecar
+        path (no owner marker): exit 2, the refusal is NAMED, the file stays
+        byte-identical and NO report is written."""
+        store = self.dir / "own-a" / "store.sqlite"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        squatter = b"audit517 unrelated pre-existing bytes\r\n"
+        r, none_id, report = self._blocked(store, lambda mid, directory: self._sidecar(mid, directory, "content.txt").write_bytes(squatter))
+        path = self._sidecar(none_id, report.parent, "content.txt")
+        out = (r.stdout or "") + (r.stderr or "")
+        self.assertEqual(r.returncode, 2, "AC20 (own-a): an unrelated pre-existing sidecar must be REFUSED (exit 2); rc=%r out=%r" % (r.returncode, out[-300:]))
+        self.assertIn("pre-existing unrelated sidecar", out, "AC20 (own-a): the refusal must be named; the output was %r" % (out[-300:],))
+        self.assertIn(path.name, out, "AC20 (own-a): the refusal must name the offending path; the output was %r" % (out[-300:],))
+        self.assertEqual(path.read_bytes(), squatter, "AC20 (own-a): the pre-existing file must be byte-identical afterwards; it holds %r" % (path.read_bytes(),))
+        self.assertFalse(report.exists(), "AC20 (own-a): NO report may be written; %r exists" % (report,))
+        self.assertFalse(self._sidecar(none_id, report.parent, "source-ref.txt").exists(), "AC20 (own-a): the proof-ref sidecar must not be written either")
+
+    def test_orphan_owner_marker_is_refused(self):
+        """AC20 (own-b) -- an ORPHAN owner marker (the marker without its file):
+        exit 2 and the marker is left untouched."""
+        store = self.dir / "own-b" / "store.sqlite"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        marker_bytes = b"unrelated marker bytes"
+        r, none_id, report = self._blocked(store, lambda mid, directory: self._sidecar(mid, directory, "content.txt.owner").write_bytes(marker_bytes))
+        marker = self._sidecar(none_id, report.parent, "content.txt.owner")
+        out = (r.stdout or "") + (r.stderr or "")
+        self.assertEqual(r.returncode, 2, "AC20 (own-b): an orphan owner marker must be REFUSED (exit 2); rc=%r out=%r" % (r.returncode, out[-300:]))
+        self.assertIn("owner marker", out, "AC20 (own-b): the refusal must name the orphan marker; the output was %r" % (out[-300:],))
+        self.assertEqual(marker.read_bytes(), marker_bytes, "AC20 (own-b): the orphan marker must be untouched; it holds %r" % (marker.read_bytes(),))
+        self.assertFalse(report.exists(), "AC20 (own-b): NO report may be written; %r exists" % (report,))
+        self.assertFalse(self._sidecar(none_id, report.parent, "content.txt").exists(), "AC20 (own-b): the content sidecar must not be written")
+
+    def test_unrelated_source_ref_sidecar_blocks_both(self):
+        """AC20 (own-c) -- an unrelated pre-existing file at the SOURCE-REF
+        sidecar path: exit 2 AND the content sidecar was NOT created (both
+        destinations are preflighted before either is written)."""
+        store = self.dir / "own-c" / "store.sqlite"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        squatter = b"audit517 unrelated source-ref bytes"
+        r, none_id, report = self._blocked(store, lambda mid, directory: self._sidecar(mid, directory, "source-ref.txt").write_bytes(squatter))
+        ref = self._sidecar(none_id, report.parent, "source-ref.txt")
+        out = (r.stdout or "") + (r.stderr or "")
+        self.assertEqual(r.returncode, 2, "AC20 (own-c): an unrelated pre-existing proof-ref sidecar must be REFUSED (exit 2); rc=%r out=%r" % (r.returncode, out[-300:]))
+        self.assertIn("pre-existing unrelated sidecar", out, "AC20 (own-c): the refusal must be named; the output was %r" % (out[-300:],))
+        self.assertEqual(ref.read_bytes(), squatter, "AC20 (own-c): the pre-existing file must be byte-identical afterwards; it holds %r" % (ref.read_bytes(),))
+        self.assertFalse(self._sidecar(none_id, report.parent, "content.txt").exists(), "AC20 (own-c): the content sidecar must NOT be created (both destinations are preflighted first)")
+        self.assertFalse(report.exists(), "AC20 (own-c): NO report may be written; %r exists" % (report,))
+
+    def test_target_owned_sidecars_are_replaced_not_refused(self):
+        """AC20 (own-d) -- a TARGET-OWNED sidecar pair from an earlier run (the
+        valid .owner marker naming the same path) must be REPLACED, not
+        refused."""
+        store = self.dir / "own-d" / "store.sqlite"
+        store.parent.mkdir(parents=True, exist_ok=True)
+        none_id, snapshot, origin, evidence, report = self._prepare(store, "audit517 target own content", "session:audit517")
+        args = ("hygiene", "--store", str(snapshot), "--origin-map", str(origin), "--evidence-map", str(evidence), "--out", str(report), "--format", "json")
+        r = self._run_with(store, STORE_PY, *args)
+        self.assertEqual(r.returncode, 0, "AC20 (own-d): the first hygiene run must succeed; rc=%r out=%r" % (r.returncode, ((r.stdout or "") + (r.stderr or ""))[-300:]))
+        content = self._sidecar(none_id, report.parent, "content.txt")
+        marker = self._sidecar(none_id, report.parent, "content.txt.owner")
+        self.assertTrue(content.exists() and marker.exists(), "AC20 (own-d): the first run must leave a target-owned sidecar pair")
+        self.assertEqual(json.loads(marker.read_text(encoding="ascii")).get("path"), str(content), "AC20 (own-d): the owner marker must name the target's own path; it holds %r" % (marker.read_text(encoding="ascii"),))
+        content.write_bytes(b"audit517 stale target-owned bytes")
+        r = self._run_with(store, STORE_PY, *args)
+        out = (r.stdout or "") + (r.stderr or "")
+        self.assertEqual(r.returncode, 0, "AC20 (own-d): a target-owned sidecar pair must be REPLACED, not refused; rc=%r out=%r" % (r.returncode, out[-300:]))
+        self.assertEqual(content.read_bytes(), b"audit517 target own content", "AC20 (own-d): the stale target-owned sidecar must be replaced by the target's own content; it holds %r" % (content.read_bytes(),))
+
+
 class _PurgeDefaultCase(_OperatorCase):
     """AC20 (e) -- the default purge backup target."""
 
@@ -391,15 +480,19 @@ def _run_cases(cases) -> None:
 
 
 def test_shell_channel_and_purge_default():
-    """AC20 (#517) pytest entry point; the spec lives on the
-    _ShellChannelCase legs (spaced paths, hostile proof_ref, long content)
-    and the _PurgeDefaultCase leg (the default purge target).  RED at base."""
+    """AC20 (#517) pytest entry point; the spec lives on the _ShellChannelCase
+    legs (spaced paths, hostile proof_ref, long content) and the
+    _PurgeDefaultCase leg (the default purge target).  RED at base."""
     _run_cases([
         (_ShellChannelCase, "test_spaced_paths_offer_both_shells"),
         (_ShellChannelCase, "test_hostile_proof_ref_survives_both_shells"),
         (_ShellChannelCase, "test_long_content_survives_both_shells"),
         (_ShellChannelCase, "test_posix_shell_delivers_the_content"),
         (_PurgeDefaultCase, "test_purge_default_backup_dir_precedence"),
+        (_SidecarOwnershipCase, "test_unrelated_sidecar_file_is_refused"),
+        (_SidecarOwnershipCase, "test_orphan_owner_marker_is_refused"),
+        (_SidecarOwnershipCase, "test_unrelated_source_ref_sidecar_blocks_both"),
+        (_SidecarOwnershipCase, "test_target_owned_sidecars_are_replaced_not_refused"),
     ])
 
 

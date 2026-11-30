@@ -2535,13 +2535,13 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                         _commit(conn)
                 # Existing destination episodes retain all unrelated history.
             if table == "memory_link" and any(
-                    srow[common.index(endpoint)] not in carried_ids
+                    srow[common.index(endpoint)] in excluded_ids
                     for endpoint in ("src_id", "dst_id") if endpoint in common):
                 tallies["memory_link_excluded_skipped"] = tallies.get(
                     "memory_link_excluded_skipped", 0) + 1
                 continue
             if table == "episode_memory" and "memory_id" in common and \
-                    srow[common.index("memory_id")] not in carried_ids:
+                    srow[common.index("memory_id")] in excluded_ids:
                 tallies["episode_memory_excluded_skipped"] = tallies.get(
                     "episode_memory_excluded_skipped", 0) + 1
                 continue
@@ -2599,7 +2599,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 src_mid = erow[mid_idx] if mid_idx is not None else None
                 if src_mid is None:
                     continue
-                if src_mid not in carried_ids:
+                if src_mid in excluded_ids:
                     tallies["memory_expiry_excluded_skipped"] = tallies.get(
                         "memory_expiry_excluded_skipped", 0) + 1
                     continue

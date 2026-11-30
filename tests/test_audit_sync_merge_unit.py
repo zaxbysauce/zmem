@@ -92,7 +92,8 @@ def _row(**over) -> dict:
            "update_of": "", "taint": "trusted_internal",
            "ingestion_ts": "2026-11-01T00:00:00Z", "superseded_at": "",
            "supersede_reason": "", "merged_from": "", "trust_score": 0.8,
-           "applied_count": 0, "violated_count": 0, "links": []}
+           "applied_count": 0, "violated_count": 0, "state_rev": 0,
+           "links": []}
     row.update(over)
     return row
 
@@ -222,12 +223,28 @@ class _SyncMergeCase(unittest.TestCase):
                                  applied_count=2, confidence=0.9)])
         self._seed(local, [_row(tags="alpha", trust_score=0.8,
                                 applied_count=0, confidence=0.7)])
+        with sqlite3.connect(str(source / "store.sqlite")) as conn:
+            conn.execute("UPDATE memory SET state_rev=2 WHERE id=?",
+                         (ROW_ID,))
+        with sqlite3.connect(str(local / "store.sqlite")) as conn:
+            conn.execute("UPDATE memory SET state_rev=1 WHERE id=?",
+                         (ROW_ID,))
         export_path = source / "newer.jsonl"
         exported = self._run(source, "export-jsonl", "--out", str(export_path))
         self.assertEqual(exported.returncode, 0, exported.stdout + exported.stderr)
 
+        generation_before_merge = self._query(
+            local, "SELECT value FROM meta WHERE key='mutation_generation'")
         first = self._run(local, "ingest-jsonl", "--in", str(export_path))
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertEqual(self._query(
+            local, "SELECT applied_count, violated_count, confidence, "
+            "trust_score, tags, state_rev FROM memory WHERE id=?", (ROW_ID,)),
+            [(2, 0, 0.9, 0.4, "alpha,beta", 2)])
+        generation_after_merge = self._query(
+            local, "SELECT value FROM meta WHERE key='mutation_generation'")
+        self.assertGreater(int(generation_after_merge[0][0]),
+                           int(generation_before_merge[0][0]))
         self.assertEqual(first.stderr.strip(),
                          "[zmem] ingest-jsonl: merged 1 existing row(s) forward")
         self.assertIn("skipped=1", _summary_line(first.stdout))
@@ -276,7 +293,8 @@ class _SyncMergeCase(unittest.TestCase):
         before = self._row_bytes(local)
         before_generation = self._query(
             local, "SELECT value FROM meta WHERE key='mutation_generation'")
-        forward = _row(applied_count=5, trust_score=0.9)
+        forward = _row(applied_count=5, trust_score=0.9,
+                       state_rev=1)
         refused = _row(id=tombstoned_id,
                        content="audit503 rollback tombstone target",
                        superseded_at="2026-11-02T09:00:00Z",
@@ -297,6 +315,8 @@ class _SyncMergeCase(unittest.TestCase):
         state = self._query(local,
             "SELECT applied_count, trust_score FROM memory WHERE id=?", (ROW_ID,))
         self.assertEqual(state, [(5, 0.9)])
+        self.assertEqual(self._query(local,
+            "SELECT state_rev FROM memory WHERE id=?", (ROW_ID,)), [(1,)])
         self.assertEqual(result.stderr.strip(),
                          "[zmem] ingest-jsonl: merged 1 existing row(s) forward")
 
@@ -324,22 +344,25 @@ class _SyncMergeCase(unittest.TestCase):
             local, "SELECT value FROM meta WHERE key='mutation_generation'"),
             before_generation)
 
-    def test_strict_mixed_counter_vector_does_not_merge(self):
+    def test_strict_mixed_counter_vector_merges_on_newer_revision(self):
         local = self.dir / "mixed-local"
         source = self.dir / "mixed-source"
         local.mkdir()
         source.mkdir()
         self._seed(local, [_row(applied_count=0, violated_count=2,
-                                trust_score=0.9)])
+                                trust_score=0.9, state_rev=0)])
         self._seed(source, [_row(applied_count=2, violated_count=0,
-                                 trust_score=0.6)])
+                                 trust_score=0.6, state_rev=1)])
         export_path = source / "mixed.jsonl"
         exported = self._run(source, "export-jsonl", "--out", str(export_path))
         self.assertEqual(exported.returncode, 0, exported.stdout + exported.stderr)
-        before = self._row_bytes(local)
         result = self._run(local, "ingest-jsonl", "--in", str(export_path), "--strict")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self._row_bytes(local), before)
+        self.assertEqual(self._query(local,
+            "SELECT applied_count, violated_count, trust_score, state_rev "
+            "FROM memory WHERE id=?", (ROW_ID,)), [(2, 0, 0.6, 1)])
+        self.assertEqual(result.stderr.strip(),
+                         "[zmem] ingest-jsonl: merged 1 existing row(s) forward")
 
 
 def _run_case(method: str) -> None:
@@ -366,8 +389,8 @@ def test_peer_type_counter_is_last_and_zero_for_ordinary_file():
     _run_case("test_peer_type_counter_is_last_and_zero_for_ordinary_file")
 
 
-def test_strict_mixed_counter_vector_does_not_merge():
-    _run_case("test_strict_mixed_counter_vector_does_not_merge")
+def test_strict_mixed_counter_vector_merges_on_newer_revision():
+    _run_case("test_strict_mixed_counter_vector_merges_on_newer_revision")
 
 
 def test_strict_later_refusal_rolls_back_prior_forward_merge():
