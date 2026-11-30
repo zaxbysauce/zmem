@@ -35,10 +35,10 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # On PR #563 Ubuntu passed in about 55 minutes. A subsequent run reached
-    # the 60-minute cap with its final Python suites still progressing. Allow
-    # 90 minutes for Ubuntu, including post-test gates. Windows and future
-    # runner labels retain the 240-minute limit.
+    # The Ubuntu leg reached the old 60-minute limit twice on PR #562,
+    # once in the Node suites after Python passed. Allow 90 minutes while
+    # retaining a finite limit. Windows and unrecognized runner labels
+    # retain 240 minutes (historical Windows maximum: 151 minutes).
     timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 90 || 240 }}
     # Least-privilege token scope (#37 L13). This workflow runs on push/PR
     # (never pull_request_target), uses no secrets, and only needs to read the
