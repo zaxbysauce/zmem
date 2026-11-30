@@ -16,8 +16,10 @@ import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import os
 import re
 import shlex
+import shutil
 import sys
 import ast
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -55,11 +57,20 @@ class HygieneInterpreterPin(unittest.TestCase):
     def test_rendered_command_starts_with_quoted_interpreter(self):
         sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
         import storelib.hygiene as hygiene
+        # _upgrade_command writes its argument sidecars beside the report:
+        # give it a scratch directory, never the process working directory.
+        scratch = Path(tempfile.mkdtemp(prefix="zmem-hyg-r03-"))
+        self.addCleanup(shutil.rmtree, scratch, True)
         rendered = hygiene._upgrade_command(
             none_id="x", content="y", signal="none", proof_ref="z",
-            report_path=Path.cwd() / "report.json")
+            report_path=scratch / "report.json")
         first = first_token(rendered["action"])
         self.assertTrue(os.path.isfile(first), first)
+        self.assertEqual(
+            sorted(p.name for p in scratch.iterdir()),
+            [".zmem-hygiene-x-content.txt", ".zmem-hygiene-x-content.txt.owner",
+             ".zmem-hygiene-x-source-ref.txt", ".zmem-hygiene-x-source-ref.txt.owner"],
+        )
 
     def test_payload_note_binds_sys_executable(self):
         # Strengthens the frozen census (C7 pins only the format literal for

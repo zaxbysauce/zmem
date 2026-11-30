@@ -457,9 +457,15 @@ class StoreHygieneCliTest(unittest.TestCase):
         self.assertIn("--content-file", text)
         self.assertIn("--source-ref-file", text)
         self.assertNotIn("grounded test lesson for valid case", text)
-        self.assertIn(
-            "C:\\Python311\\python.exe C:\\Users\\Brett\\.zcode\\worktrees\\58f6\\zmem-dev\\skills\\memory\\scripts\\store.py update --id "
-            "00000000-0000-4000-8000-000000000001 --content-file ", text)
+        # The rendered command names this process's interpreter (bare or
+        # quoted, by its file name) ahead of the store script, then the
+        # target id and the file flags. No machine path is spelled here.
+        self.assertIn(Path(sys.executable).name, text)
+        self.assertRegex(
+            text,
+            r"store\.py[\"']? update --id "
+            r"00000000-0000-4000-8000-000000000001 --content-file ",
+        )
         self.assertIn("review artifacts", text)
 
 
