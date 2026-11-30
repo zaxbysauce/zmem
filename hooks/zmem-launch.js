@@ -677,6 +677,38 @@ function prepareHookPayload(host, hookName, stdinBuf, meta) {
     };
 }
 
+// Positive admission only: these commands cannot change repository state and
+// do not need a recall child.  This deliberately declines quoting, expansion,
+// redirection and every shell compound rather than attempting to parse Bash.
+function normalizeCheapReadOperation(value) {
+    if (typeof value !== "string") return "";
+    const text = value.trim().replace(/\s+/g, " ");
+    if (!text || text.length > 512 || /[|&;<>`$(){}[\]\\\r\n]/.test(text)
+        || /(^|\s)#[^\n]*$/.test(text)) return "";
+    const parts = text.split(" ");
+    if (parts.some((part) => !part || part.includes("="))) return "";
+    const literal = (part) => /^[-A-Za-z0-9_./:=]+$/.test(part);
+    if (parts[0] === "pwd") return parts.length === 1 ? "pwd" : "";
+    if (parts[0] === "ls") return parts.slice(1).every(literal) ? text : "";
+    if (parts[0] === "git") {
+        if (parts.length === 2 && parts[1] === "status") return text;
+        if (parts.length === 3 && parts[1] === "status"
+            && new Set(["--short", "--porcelain", "--branch", "-s"]).has(parts[2])) return text;
+        return "";
+    }
+    if (new Set(["cat", "head", "tail"]).has(parts[0])
+        && parts.length >= 2 && parts.slice(1).every(literal)) return text;
+    return "";
+}
+
+function cheapReadOperation(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    const input = meta.tool_input || meta.toolInput || (meta.tool && meta.tool.input)
+        || meta.arguments || {};
+    if (!input || typeof input !== "object") return "";
+    return normalizeCheapReadOperation(input.command || input.cmd || "");
+}
+
 // --- Detached evidence writer ------------------------------------------------
 // Evidence is observational and must never sit on the host delivery path.  The
 // launcher sends only the normalized, bounded row to the store CLI; the store
@@ -908,6 +940,21 @@ function runCodexSessionEndFastPath(meta, options = {}) {
         else if (typeof child.on === "function") child.on(event, handler);
         else throw new TypeError("store child is not an event emitter");
     };
+    // Receipt parsing is opt-in and local-only.  Do not resolve a namespace
+    // merely to add this enrichment: Codex SessionEnd has a strict host
+    // deadline, and the store can bind its project fallback itself.
+    const receiptArgs = (() => {
+        if (childEnv.ZMEM_SESSION_RECEIPTS !== "1" || (childEnv.ZMEM_REMOTE_URL || "").trim()) return [];
+        const transcript = meta && typeof meta.transcript_path === "string" ? meta.transcript_path.trim() : "";
+        if (!transcript) return [];
+        const budget = Math.max(1, Math.min(2400, Math.floor(remaining - CODEX_SESSION_END_OUTPUT_MARGIN_MS)));
+        if (budget <= 0) return [];
+        const knownNamespace = typeof options.namespace === "string" ? options.namespace.trim() : "";
+        const project = meta && typeof meta.cwd === "string" ? meta.cwd.trim() : "";
+        const scope = knownNamespace ? [`--namespace=${knownNamespace}`]
+            : project ? [`--receipt-project=${project}`] : [];
+        return scope.concat([`--transcript=${transcript}`, `--receipt-budget-ms=${budget}`]);
+    })();
 
     return new Promise((resolvePromise) => {
         let child = null;
@@ -965,7 +1012,7 @@ function runCodexSessionEndFastPath(meta, options = {}) {
             activeCandidate = candidateIndex;
             try {
                 child = spawnFn(pythonCandidates[candidateIndex],
-                    [storePy, "delivery-clear", `--session-id=${sessionId}`], {
+                    [storePy, "delivery-clear", `--session-id=${sessionId}`, ...receiptArgs], {
                     env: childEnv,
                     stdio: "ignore",
                     cwd: root,
@@ -2052,11 +2099,23 @@ async function main() {
                 execFileSync, spawn, { deadline: CODEX_SESSION_END_TARGET_MS,
                     now: elapsedProcessMs });
         }
-        const fastPath = await runCodexSessionEndFastPath(meta, { onTimeout: emit });
+        const fastPath = await runCodexSessionEndFastPath(meta, {
+            onTimeout: emit,
+            namespace: captureEnv && captureEnv.ZMEM_NAMESPACE,
+        });
         if (fastPath.reason === "no-budget") {
             process.stderr.write("zmem: Codex SessionEnd fast path skipped: no remaining budget\n");
         }
         emit();
+        return;
+    }
+    // Do this before canonical environment construction: namespace resolution
+    // can launch an interpreter, so even an empty shell hook would defeat the
+    // admission guarantee.  Only the terminal pretool shape is eligible.
+    if ((hookName === "pretool" || hookName === "pre-tool-use" || hookName === "pretool-recall")
+        && cheapReadOperation(meta)) {
+        process.stdout.write("{}\n");
+        process.exit(0);
         return;
     }
     const prepared = prepareHookPayload(host, hookName, stdinBuf, meta);
@@ -2312,6 +2371,8 @@ module.exports = {
     hookEventNameFor,
     normalizeCodexFailurePayload,
     prepareHookPayload,
+    normalizeCheapReadOperation,
+    cheapReadOperation,
     failureSignals,
     safeJsonStringify,
     resolvePython,

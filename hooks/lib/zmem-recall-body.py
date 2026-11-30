@@ -486,7 +486,8 @@ def _maybe_log_drift(session_id: str) -> None:
 
 
 def _clear_delivery_state(store_py: str, session_id: str,
-                          command: str = "delivery-clear") -> None:
+                          command: str = "delivery-clear", namespace: str = "",
+                          event: object = None) -> None:
     """Clear per-session delivery state through the CLI only.
 
     SessionEnd owns both sidecars; PreCompact retains the historical
@@ -498,8 +499,23 @@ def _clear_delivery_state(store_py: str, session_id: str,
     try:
         child_env = os.environ.copy()
         child_env.pop(_PRIVATE_PRETOOL_STDIN_MARKER, None)
-        subprocess.run([sys.executable, store_py, command,
-                        f"--session-id={session_id}"],
+        args = [sys.executable, store_py, command, f"--session-id={session_id}"]
+        # Default invocations remain byte-for-byte identical.  A transcript
+        # path is private local input; it is never forwarded in remote mode.
+        if (command == "delivery-clear" and os.environ.get("ZMEM_SESSION_RECEIPTS") == "1"
+                and not os.environ.get("ZMEM_REMOTE_URL", "").strip()
+                and isinstance(event, dict)):
+            transcript = event.get("transcript_path")
+            if isinstance(transcript, str) and transcript.strip():
+                if isinstance(namespace, str) and namespace.strip():
+                    args.append("--namespace=" + namespace.strip())
+                else:
+                    project = event.get("cwd")
+                    if isinstance(project, str) and project.strip() and _lane() == "codex":
+                        args.append("--receipt-project=" + project.strip())
+                args.append("--transcript=" + transcript.strip())
+                args.append("--receipt-budget-ms=" + ("2000" if _lane() == "codex" else "5000"))
+        subprocess.run(args,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=5, check=False, env=child_env)
     except Exception:
@@ -904,6 +920,42 @@ def _query_for(mode: str, event: dict) -> str:
     return value[:_POSTTOOLBATCH_QUERY_CAP]
 
 
+_CHEAP_LITERAL_RE = re.compile(r"^[-A-Za-z0-9_./:=]+$")
+_CHEAP_UNSAFE_RE = re.compile(r"[|&;<>`$(){}\[\]\\\r\n]|(?:^|\s)#[^\n]*$")
+
+
+def _normalize_cheap_read_operation(operation: object) -> str:
+    """Accept only simple, known read-only terminal commands."""
+    if not isinstance(operation, str):
+        return ""
+    text = " ".join(operation.split())
+    if (not text or len(text) > 512 or _CHEAP_UNSAFE_RE.search(text)
+            or any("=" in part for part in text.split(" "))):
+        return ""
+    parts = text.split(" ")
+    if parts[0] == "pwd":
+        return "pwd" if len(parts) == 1 else ""
+    if parts[0] == "ls":
+        return text if all(_CHEAP_LITERAL_RE.fullmatch(part) for part in parts[1:]) else ""
+    if parts[0] == "git":
+        if len(parts) == 2 and parts[1] == "status":
+            return text
+        if len(parts) == 3 and parts[1] == "status" and parts[2] in {
+                "--short", "--porcelain", "--branch", "-s"}:
+            return text
+        return ""
+    if parts[0] in {"cat", "head", "tail"} and len(parts) >= 2:
+        return text if all(_CHEAP_LITERAL_RE.fullmatch(part) for part in parts[1:]) else ""
+    return ""
+
+
+def _pretool_cheap_read(event: dict) -> str:
+    tool_input = event.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return ""
+    return _normalize_cheap_read_operation(tool_input.get("command") or tool_input.get("cmd"))
+
+
 def _emit(rendered: str, effective_ops: object = None) -> None:
     if not isinstance(rendered, str) or not rendered:
         print("{}")
@@ -983,7 +1035,7 @@ def main() -> int:
         session_id = event_session_id
         log_session_id = event_session_id
     if mode == "session_end":
-        _clear_delivery_state(store_py, session_id, "delivery-clear")
+        _clear_delivery_state(store_py, session_id, "delivery-clear", namespace, event)
         # Issue #398 item 3: the closeout nudge. Consults ONLY the
         # per-session ops markers (.wrote stamped by the write path,
         # .closeout stamped by `store.py closeout-ack`); never opens the
@@ -1009,6 +1061,15 @@ def main() -> int:
                 return 0
         except Exception:
             pass
+        _emit("")
+        return 0
+    # Positive admission before lane/store resolution.  Unknown input and all
+    # compounds retain the normal recall path; this guard never guesses.
+    if mode == "pretool" and _pretool_cheap_read(event):
+        _log_inject_decision([], [], "silent", "cheap-read",
+                             session_id=log_session_id, moment=moment,
+                             lane=attribution_lane, version=attribution_version,
+                             t_ms=attribution_t_ms)
         _emit("")
         return 0
     if not lane or not os.path.isfile(store_py):

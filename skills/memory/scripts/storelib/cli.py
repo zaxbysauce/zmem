@@ -1750,6 +1750,100 @@ def _connect_existing_store_readonly(
     return _readonly_store.open_readonly(STORE_PATH, shallow=shallow)
 
 
+def _cmd_obligation(args, parser) -> int:
+    from storelib import obligations
+
+    if args.action == "list":
+        if args.memory_id or args.operation or args.expires_at:
+            parser.error("list accepts only the namespace and session scope")
+    elif not args.memory_id:
+        parser.error("--memory-id is required for this obligation action")
+    if args.action == "put":
+        if not args.operation or not args.expires_at:
+            parser.error("put requires --operation and --expires-at")
+    elif args.operation or args.expires_at:
+        parser.error("--operation and --expires-at are only accepted with put")
+
+    handle = None
+    try:
+        data_dir = _injection_data_dir(None)
+        scope = (data_dir, args.namespace, args.session_id)
+        if args.action in ("complete", "cancel"):
+            obligations.remove(*scope, args.memory_id)
+            payload = {"memory_id": args.memory_id, "ok": True}
+        else:
+            handle = _connect_existing_store_readonly()
+            if args.action == "list":
+                payload = {"pending": obligations.pending(handle.conn, *scope)}
+            else:
+                payload = obligations.put(
+                    handle.conn, *scope, args.memory_id, args.operation, args.expires_at
+                )
+    except ValueError:
+        print("[zmem] obligation refused: invalid scope, record, or operation", file=sys.stderr)
+        return 2
+    except (OSError, sqlite3.Error, _readonly_store.ReadOnlyStoreError):
+        print("[zmem] obligation: local state is unavailable", file=sys.stderr)
+        return 1
+    finally:
+        if handle is not None:
+            handle.close()
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
+def _end_delivery_with_optional_receipt(args, data_dir, scope):
+    from schema_meta import is_valid_namespace
+    from storelib import delivery_ledger
+
+    if not (args.transcript or args.namespace or args.receipt_project):
+        return delivery_ledger.end_delivery_state(data_dir, args.session_id, **scope)
+
+    namespace = args.namespace or os.environ.get("ZMEM_NAMESPACE", "")
+    budget = args.receipt_budget_ms
+    if not namespace and args.receipt_project and (budget is None or budget >= 2500):
+        namespace = _schema_host.resolve_namespace(args.receipt_project)
+    if not is_valid_namespace(namespace):
+        # Without an authoritative local namespace, retain the mandatory
+        # clear and omit optional attribution.
+        return delivery_ledger.end_delivery_state(data_dir, args.session_id, **scope)
+    namespace = namespace.strip()
+    if scope["principal"] is not None or scope["harness"] is not None:
+        return delivery_ledger.end_delivery_state(data_dir, args.session_id, **scope)
+
+    handle = None
+    try:
+        if budget is None or budget >= 2500:
+            try:
+                handle = _connect_existing_store_readonly(shallow=budget is not None)
+            except (OSError, sqlite3.Error, _readonly_store.ReadOnlyStoreError):
+                pass
+
+        def filter_acknowledged(ids):
+            if handle is None or not ids:
+                return set()
+            placeholders = ",".join("?" for _ in ids)
+            try:
+                return {
+                    row[0] for row in handle.conn.execute(
+                        "SELECT id FROM memory WHERE namespace = ? "
+                        f"AND id IN ({placeholders})",
+                        (namespace, *ids),
+                    )
+                }
+            except sqlite3.Error:
+                return set()
+
+        return delivery_ledger.end_delivery_state(
+            data_dir, args.session_id, **scope,
+            receipt_namespace=namespace, transcript_path=args.transcript,
+            receipt_budget_ms=budget, receipt_ids=filter_acknowledged,
+        )
+    finally:
+        if handle is not None:
+            handle.close()
+
+
 def cmd_embedding_health(as_json: bool = False) -> int:
     """Store-side embedding lane health (issue #131).
 
@@ -3892,6 +3986,28 @@ def main():
                                   help="caller harness id (issue #284)")
     p_delivery_clear.add_argument("--session-id", required=True,
                                   help="Session id whose delivery state will be cleared")
+    p_delivery_clear.add_argument("--namespace",
+                                  help="Exact local scope for an optional receipt")
+    p_delivery_clear.add_argument("--transcript",
+                                  help="Local transcript for optional citation attribution")
+    p_delivery_clear.add_argument("--receipt-project",
+                                  help="Local host project for receipt namespace resolution")
+    p_delivery_clear.add_argument("--receipt-budget-ms", type=nonnegative_int,
+                                  help="Remaining host deadline for optional attribution")
+    p_delivery_clear.add_argument("--json", action="store_true",
+                                  help="Emit the delivery result as JSON")
+
+    p_obligation = _add_parser("obligation", help="Manage a local session obligation")
+    p_obligation.add_argument("action", choices=("put", "list", "complete", "cancel"))
+    p_obligation.add_argument("--namespace", required=True,
+                              help="Exact namespace of the referenced memory")
+    p_obligation.add_argument("--session-id", required=True)
+    p_obligation.add_argument("--memory-id")
+    p_obligation.add_argument("--operation",
+                              help="Exact relevant command for a new obligation")
+    p_obligation.add_argument("--expires-at", help="RFC3339 expiration for a new obligation")
+    p_obligation.add_argument("--json", action="store_true",
+                              help="Emit obligation state as JSON")
 
     p_closeout_step = _add_parser(
         "closeout-step", help="append a closeout step receipt (fail-closed "
@@ -5968,22 +6084,26 @@ def main():
             sys.exit(1)
         sys.exit(0)
 
+    if args.cmd == "obligation":
+        sys.exit(_cmd_obligation(args, p_obligation))
+
     if args.cmd in ("ledger-clear", "delivery-clear"):
         from storelib import delivery_ledger
         try:
             data_dir = _injection_data_dir(None)
-            clear_fn = (delivery_ledger.end_delivery_state
-                        if args.cmd == "delivery-clear"
-                        else delivery_ledger.clear)
-            clear_fn(data_dir, args.session_id,
-                     principal=getattr(args, "principal", None),
-                     harness=getattr(args, "harness", None))
+            scope = {"principal": args.principal, "harness": args.harness}
+            receipt = None
+            if args.cmd == "delivery-clear":
+                receipt = _end_delivery_with_optional_receipt(args, data_dir, scope)
+            else:
+                delivery_ledger.clear(data_dir, args.session_id, **scope)
         except Exception:
             print(f"[zmem] {args.cmd} failed", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps({"ok": True, "session_id": args.session_id,
-                          "cleared": True}, separators=(",", ":")) + "\n",
-              end="")
+        result = {"ok": True, "session_id": args.session_id, "cleared": True}
+        if receipt is not None:
+            result["receipt"] = receipt
+        print(json.dumps(result, separators=(",", ":")))
         sys.exit(0)
 
     # `mine-history` is READ-ONLY against transcripts AND the store (the only

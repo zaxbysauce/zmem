@@ -7,6 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- Local session obligations can point to an existing memory and deliver it
+  when a registered tool operation matches. SessionStart previews ready
+  obligations without acknowledging them. Simple read events skip passive
+  recall before the store starts (#514).
+- Local terminal receipts distinguish acknowledged delivery from later
+  same-session assistant citations. Receipt-based selection and score-margin
+  abstention are opt-in. Abstention preserves decisions and constraints (#515).
+
 ### Fixed
 - Both store import paths verify the staged schema before replacing the
   destination. Restore rebuilds the staged search index from all rows,

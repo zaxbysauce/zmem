@@ -382,6 +382,11 @@ def inject_score_margin() -> float:
     return min(1.0, max(0.0, _env_float(env_name, default)))
 
 
+def _inject_abstain_enabled() -> bool:
+    name = getattr(_schema_meta, "INJECT_ABSTAIN_ENV", "ZMEM_INJECT_ABSTAIN")
+    return os.environ.get(name) == "1"
+
+
 def apply_score_margin(
     rows: list[dict[str, Any]], *, margin: float | None = None,
 ) -> tuple[list[dict[str, Any]], float | None, list[dict[str, Any]]]:
@@ -392,11 +397,17 @@ def apply_score_margin(
     open.  Otherwise it reports the relative margin rounded to six decimals for
     diagnostics, while comparing the unrounded value to the threshold.  When
     the raw margin is strictly below the threshold, only the top ordinary row
-    is retained.  A leading ``decision`` or ``constraint`` protects the entire
-    candidate set while still reporting the observed margin.
+    is retained in the legacy mode. With opt-in abstention, compare only
+    ordinary rows and retain every protected decision and constraint.
     """
     retained = list(rows)
-    if len(retained) < 2:
+    abstain = _inject_abstain_enabled()
+    if abstain and any(not isinstance(row, dict) for row in retained):
+        return retained, None, []
+    candidates = ([row for row in retained
+                   if row.get("type") not in _PROTECTED_TYPES]
+                  if abstain else retained)
+    if len(candidates) < 2:
         return retained, None, []
 
     if margin is None:
@@ -413,7 +424,7 @@ def apply_score_margin(
         return retained, None, []
 
     try:
-        scores = [float(row.get("_score")) for row in retained]
+        scores = [float(row.get("_score")) for row in candidates]
     except (AttributeError, TypeError, ValueError, OverflowError):
         return retained, None, []
     if any(not math.isfinite(score) for score in scores):
@@ -427,6 +438,9 @@ def apply_score_margin(
     if not math.isfinite(raw_margin):
         return retained, None, []
     observed = round(raw_margin, 6)
+    if abstain and raw_margin < threshold:
+        protected = [row for row in retained if row.get("type") in _PROTECTED_TYPES]
+        return protected, observed, candidates
     if (
         raw_margin < threshold
         and retained[0].get("type") not in _PROTECTED_TYPES
@@ -440,7 +454,9 @@ def _row_priority(row: dict[str, Any], index: int) -> Tuple[float, int, int]:
     """Sort key for admission: higher score first; ``signal=none`` last within
     equal scores; stable on the caller's original order."""
     try:
-        score = float(row.get("_score", row.get("confidence", 0)) or 0)
+        score = float(row.get(
+            "_delivery_priority", row.get("_score", row.get("confidence", 0))
+        ) or 0)
     except (TypeError, ValueError):
         score = 0.0
     # NaN/inf sort keys compare unreliably — treat as no signal (RB-010).
@@ -2173,6 +2189,76 @@ def _page_rows_withhold_partition_overlaps(page_rows, dropped_ids):
     return out
 
 
+def _receipt_priority(score: float, observations: int) -> float:
+    return score + min(0.20, 0.06 * max(0, observations))
+
+
+def _apply_passive_priority(rows, votes, namespace, limit):
+    """Reorder otherwise eligible local rows without changing their relevance."""
+    if not votes:
+        return rows
+    local, other = [], []
+    for row in rows:
+        if row.get("namespace") != namespace or row.get("type") in _PROTECTED_TYPES:
+            other.append(row)
+            continue
+        row = dict(row)
+        count = votes.get(row.get("id"), 0)
+        score = row.get("_score", row.get("confidence", 0))
+        if type(score) in (int, float) and math.isfinite(score) and count:
+            row["_delivery_priority"] = _receipt_priority(score, count)
+        local.append(row)
+    ordered_local = sorted(
+        enumerate(local), key=lambda pair: _row_priority(pair[1], pair[0])
+    )
+    return other + [row for _, row in ordered_local[:limit]]
+
+
+def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
+                               query, pretool_input, exclude_ids):
+    from storelib import obligations
+
+    pending = obligations.pending(conn, data_dir, namespace, session_id)
+    pending_ids = [entry["memory_id"] for entry in pending]
+    excluded = set(exclude_ids or ())
+    rows = []
+    if moment == "session_start":
+        previews = obligations.preview_entries(conn, data_dir, namespace, session_id)
+        remaining = 384
+        for entry in previews[:3]:
+            mid = entry["memory_id"]
+            if mid in excluded:
+                continue
+            headline = "READY obligation " + entry["operation"]
+            cost = len(f"[{mid}] {headline}\n".encode("utf-8"))
+            if cost > remaining:
+                continue
+            remaining -= cost
+            rows.append({
+                "id": mid, "namespace": namespace, "type": "fact",
+                "content": headline, "_obligation_preview": True,
+                "_delivery_priority": 1.25,
+            })
+    if moment == "pretool":
+        command = query
+        if isinstance(pretool_input, dict):
+            command = pretool_input.get("command") or pretool_input.get("cmd") or query
+        try:
+            operation = obligations.normalize_operation(command)
+        except ValueError:
+            operation = ""
+        for entry in pending:
+            mid = entry["memory_id"]
+            if entry["operation"] != operation or mid in excluded:
+                continue
+            row = obligations.eligible_memory(conn, namespace, mid)
+            if row is not None:
+                rows.append({
+                    **row, "_obligation_namespace": namespace, "_delivery_priority": 1.25,
+                })
+    return pending_ids, rows
+
+
 def select_and_budget_for_injection(
     conn,
     *,
@@ -2522,11 +2608,16 @@ def select_and_budget_for_injection(
     # and making duplicate ids deterministic across callers.
     exclusions = _ordered_unique(list(exclude_ids or []) + delivered_ids)
     if moment == "pretool" and ops_tokens is None and effective_ops:
+        completed_obligations = {
+            rid for rid, entry in delivered_by_id.items()
+            if entry.get("_obligation_namespace")
+        }
         strong: set = set()
         try:
             strong = {
                 rid for rid, entry in delivered_by_id.items()
-                if rid and ledger.strong_token_match(entry.get("text", ""), effective_ops)
+                if rid and rid not in completed_obligations
+                and ledger.strong_token_match(entry.get("text", ""), effective_ops)
             }
             exclusions = [rid for rid in exclusions if rid not in strong]
         except Exception:
@@ -2575,6 +2666,7 @@ def select_and_budget_for_injection(
                 }
                 _release &= set(delivered_ids)
                 _release -= set(exclude_ids or [])
+                _release -= completed_obligations
                 if _release:
                     exclusions = [rid for rid in exclusions
                                   if rid not in _release]
@@ -2597,6 +2689,30 @@ def select_and_budget_for_injection(
                         )
                     except Exception:
                         pass
+
+    # Local sidecars are never consulted for scoped remote or offline pulls.
+    votes = {}
+    obligation_rows = []
+    if (namespace and max(0, limit) > 0 and not no_telemetry
+            and principal is None and harness is None and authorized_namespaces is None):
+        try:
+            pending_ids, obligation_rows = _obligation_injection_rows(
+                conn, resolved_data, namespace, session_id, moment,
+                query, pretool_input, exclude_ids,
+            )
+            exclusions = _ordered_unique(exclusions + pending_ids)
+        except (OSError, ValueError, RecursionError):
+            pass
+        weighting_name = getattr(
+            _schema_meta, "INJECT_RECEIPT_WEIGHTING_ENV", "ZMEM_INJECT_RECEIPT_WEIGHTING"
+        )
+        if os.environ.get(weighting_name) == "1":
+            from storelib import session_receipt
+            try:
+                votes = session_receipt.citation_counts(resolved_data, namespace)
+            except (OSError, ValueError, TypeError, RecursionError):
+                pass
+    local_admission = bool(votes or obligation_rows)
 
     # Discover and gate page candidates before invoking ordinary recall so its
     # budget stays byte-identical on calls where no usable page exists. Only a
@@ -2633,7 +2749,8 @@ def select_and_budget_for_injection(
         # that TypeError into a silent empty envelope on every query-less
         # passive pull (plan-critic round-1 finding).
         kwargs = dict(
-            namespace=namespace, limit=limit, as_json=False, no_bump=True,
+            namespace=namespace, limit=max(limit, min(50, limit + 12)) if votes else limit,
+            as_json=False, no_bump=True,
             # Issue #283 (T-04): one authorization-aware selection policy.
             # Unscoped callers keep the unconditional global union; a scoped
             # caller's allow-list gates the user:global lane here (both
@@ -2648,7 +2765,9 @@ def select_and_budget_for_injection(
             # Keep the ordinary retrieval/gate candidate set intact only when
             # a validated derived row will join it. Page-free calls retain the
             # exact historic recall budget and ordering.
-            _injection_budget_tokens=(max(budget, 1000000) if page_rows_pre else budget),
+            _injection_budget_tokens=(
+                max(budget, 1000000) if page_rows_pre or local_admission else budget
+            ),
             min_confidence=effective_min_confidence,
             include_cross_project=include_cross_project,
             _cross_moment=moment,
@@ -2743,6 +2862,16 @@ def select_and_budget_for_injection(
         # page helper validates immutable artifacts and rechecks live source
         # and evidence membership; failures simply withhold the derived row.
         # This preserves the existing recall path for ordinary rows.
+        if local_admission:
+            rows = _apply_passive_priority(rows, votes, namespace, limit)
+            if obligation_rows:
+                recall_module._mask_legacy_card_rows(obligation_rows, conn)
+                secured = recall_module._withhold_credential_rows(obligation_rows)
+                scheduled_ids = {row["id"] for row in secured}
+                rows = list(secured) + [row for row in rows if row["id"] not in scheduled_ids]
+                candidate_ids = _ordered_unique(
+                    candidate_ids + [row["id"] for row in secured]
+                )
         ordinary_rows = list(rows)
         rebudget_stats = None
         try:
@@ -2757,7 +2886,7 @@ def select_and_budget_for_injection(
             # restored), matching the suppression contract.
             page_rows = _page_rows_withhold_partition_overlaps(
                 page_rows, capture.get("attribute_drop_labels") or {})
-            if page_rows_pre and not page_rows:
+            if (page_rows_pre or local_admission) and not page_rows:
                 # PR #526 feedback (Stage-B r1, FB-109 residual): EVERY page
                 # was withheld for partition overlap, so the combined
                 # real-budget admission below never runs — but the canonical
@@ -2770,6 +2899,7 @@ def select_and_budget_for_injection(
                     ordinary_rows, budget, with_stats=True,
                     legacy_injection_wire=True,
                     defer_ids=clipped_ids)
+                parsed["budget_note"] = budget_note(rebudget_stats)
             if page_rows:
                 # Recall retained its canonical pool with a widened budget so
                 # the final combined pass is the only admission decision.
@@ -2909,7 +3039,7 @@ def select_and_budget_for_injection(
                 delivered_page_sources.update(row.get("represented_ids") or row.get("source_ids") or [])
         if delivered_page_sources:
             rows = [row for row in rows if row.get("type") == "page" or row.get("id") not in delivered_page_sources]
-        if page_rows_pre:
+        if page_rows_pre or local_admission:
             # Match recall.py's envelope metric: row content only.  The
             # separate ``budget_admission`` field carries full fence costs.
             parsed["tokens_used"] = sum(
@@ -2918,9 +3048,13 @@ def select_and_budget_for_injection(
             )
         secret_withheld_count = len(withheld_rows)
         excluded = [rid for rid in exclusions if rid in candidate_ids]
-        if any(row.get("type") == "page" and not row.get("withheld_for_secret")
+        if any((row.get("type") == "page" or row.get("_obligation_preview")
+                or row.get("_obligation_namespace"))
+               and not row.get("withheld_for_secret")
                for row in rows if isinstance(row, dict)):
             reason = "injected"
+        elif local_admission and not rows and ordinary_rows:
+            reason = "budget-drop"
         elif not rows and candidate_ids and excluded and set(candidate_ids) <= set(excluded):
             reason = "already-delivered"
         else:
@@ -2988,11 +3122,13 @@ def select_and_budget_for_injection(
         # DO fit (PR #534 feedback F-01).
         ledger_rows = [row for row in ledger_rows
                        if not row.get("withheld_for_secret")
+                       and not row.get("_obligation_preview")
                        and not row.get("_incomplete_delivery")]
         # Expansion rows are rendered but deliberately NOT bumped —
         # popularity rewards query-MATCHED rows only (recall.py bump law).
         bump_rows = [row for row in ledger_rows
                      if not row.get("link_relation")
+                     and not row.get("_obligation_namespace")
                      and not row.get("_graph_arrival_only")]
         if bump_rows and not reserve and not no_telemetry:
             try:
@@ -3055,6 +3191,13 @@ def select_and_budget_for_injection(
             }
         else:
             budget_counters = parsed
+        if local_admission:
+            rows = [
+                {key: value for key, value in row.items()
+                 if key not in ("_delivery_priority", "_obligation_namespace",
+                                "_obligation_preview")}
+                for row in rows
+            ]
         return build_injection_envelope(
             rows, omitted=parsed.get("omitted", 0), reason=reason,
             excluded=excluded, candidate_ids=candidate_ids,

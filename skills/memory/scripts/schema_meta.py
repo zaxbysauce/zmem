@@ -390,6 +390,8 @@ PROTECTED_INJECT_TYPES = ("decision", "constraint")
 # behavior, while operators can roll out the documented 0.05 threshold via
 # ``ZMEM_INJECT_MARGIN`` without changing the schema.
 INJECT_MARGIN_ENV = "ZMEM_INJECT_MARGIN"
+INJECT_ABSTAIN_ENV = "ZMEM_INJECT_ABSTAIN"
+INJECT_RECEIPT_WEIGHTING_ENV = "ZMEM_INJECT_RECEIPT_WEIGHTING"
 INJECT_MARGIN_DEFAULT = 0.0
 
 # Memory `signal` enum. All write surfaces validate against this tuple. Ordered
