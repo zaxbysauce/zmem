@@ -32,7 +32,7 @@
 
 const { spawn, execFileSync } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
-const { existsSync, mkdirSync, appendFileSync, readFileSync } = require("fs");
+const { existsSync, mkdirSync, appendFileSync, readFileSync, statSync } = require("fs");
 const { join, dirname, basename, resolve, delimiter } = require("path");
 const { homedir } = require("os");
 const { performance } = require("perf_hooks");
@@ -468,6 +468,23 @@ function _decisionLogDir(env) {
         || join(homedir(), ".zmem");
 }
 
+function appendCheapReadDecision(meta, env = process.env) {
+    try {
+        const path = join(_decisionLogDir(env), "zmem-decisions.log");
+        const rawId = _firstNonEmptyString(meta.session_id, meta.sessionId, env.ZMEM_SESSION);
+        const sid = Array.from(rawId.slice(0, 256))
+            .slice(0, 128).join("").replace(/[^A-Za-z0-9._-]/gu, "_") || "unknown";
+        const line = `[${Math.floor(Date.now() / 1000)}] zmem-hook status=silent reason=cheap-read `
+            + `ids=[] all=[] sid=${sid} moment=pretool\n`;
+        const cap = readPositiveIntMs(env, "ZMEM_BG_LOG_MAX_BYTES", 262144, () => {});
+        const stat = statSync(path, { throwIfNoEntry: false });
+        // The normal hook owns rotation. This fast path only appends while
+        // the active file has room, and never spawns a logging child.
+        if ((stat && !stat.isFile()) || (stat?.size || 0) + Buffer.byteLength(line) > cap) return;
+        appendFileSync(path, line, "utf8");
+    } catch { /* Best-effort logging cannot change hook admission. */ }
+}
+
 // Append the launcher-side outer-timeout decision record. Returns the
 // structured record (the tests/fixtures/timeout/expected_timeout.json shape);
 // a log-write failure fails open (the record is still returned, the hook
@@ -684,7 +701,7 @@ const CHEAP_READ_SHELL_TOOLS = new Set(["bash", "exec_command", "functions.exec_
 
 function normalizeCheapReadOperation(value) {
     if (typeof value !== "string" || /[\r\n]/.test(value)) return "";
-    const text = value.replace(/^[ \t]+|[ \t]+$/g, "").replace(/[ \t]+/g, " ");
+    const text = value.replace(/[ \t]+/g, " ").replace(/^ | $/g, "");
     if (!text || text.length > 512 || /[|&;<>`$(){}[\]\\\r\n]/.test(text)
         || /(^|\s)#[^\n]*$/.test(text)) return "";
     const parts = text.split(" ");
@@ -945,9 +962,8 @@ function runCodexSessionEndFastPath(meta, options = {}) {
         else if (typeof child.on === "function") child.on(event, handler);
         else throw new TypeError("store child is not an event emitter");
     };
-    // Receipt parsing is opt-in and local-only.  Do not resolve a namespace
-    // merely to add this enrichment: Codex SessionEnd has a strict host
-    // deadline, and the store can bind its project fallback itself.
+    // Receipt parsing is opt-in and local-only. Use a namespace already
+    // resolved by the hook, or let the store use the delivery history.
     const receiptArgs = (() => {
         if (childEnv.ZMEM_SESSION_RECEIPTS !== "1" || (childEnv.ZMEM_REMOTE_URL || "").trim()) return [];
         const transcript = meta && typeof meta.transcript_path === "string" ? meta.transcript_path.trim() : "";
@@ -955,9 +971,7 @@ function runCodexSessionEndFastPath(meta, options = {}) {
         const budget = Math.max(1, Math.min(2400, Math.floor(remaining - CODEX_SESSION_END_OUTPUT_MARGIN_MS)));
         if (budget <= 0) return [];
         const knownNamespace = typeof options.namespace === "string" ? options.namespace.trim() : "";
-        const project = meta && typeof meta.cwd === "string" ? meta.cwd.trim() : "";
-        const scope = knownNamespace ? [`--namespace=${knownNamespace}`]
-            : project ? [`--receipt-project=${project}`] : [];
+        const scope = knownNamespace ? [`--namespace=${knownNamespace}`] : [];
         return scope.concat([`--transcript=${transcript}`, `--receipt-budget-ms=${budget}`]);
     })();
 
@@ -2119,6 +2133,7 @@ async function main() {
     // admission guarantee.  Only the terminal pretool shape is eligible.
     if ((hookName === "pretool" || hookName === "pre-tool-use" || hookName === "pretool-recall")
         && cheapReadOperation(meta)) {
+        appendCheapReadDecision(meta);
         process.stdout.write("{}\n");
         process.exit(0);
         return;

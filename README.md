@@ -1966,6 +1966,12 @@ pending reference. SessionStart can show up to three ready headlines.
 row earns no delivery credit. Recognized cheap read operations are skipped
 and cannot be scheduled as obligations.
 
+A pending obligation reserves that memory for its matching operation in the
+session's passive recall. Explicit lookups remain available. The standard hook
+completes the marker when it publishes the delivery locally, before the host
+consumes the hook response. Callers that reserve delivery explicitly complete
+the marker when they acknowledge the reservation.
+
 Set `ZMEM_SESSION_RECEIPTS=1` to enable local terminal receipt capture.
 An explicit `store.py delivery-clear --session-id "$SID" --namespace "$NS"
 --transcript "$TRANSCRIPT" --json` also requests a receipt. Terminal cleanup
@@ -1973,6 +1979,15 @@ finishes before transcript attribution. When the Codex fast path lacks time
 to scan, it records a provisional receipt with no citation credit. The
 explicit command can then capture attribution for that session once. Receipts
 contain acknowledged and cited memory IDs and omit transcript text.
+The store keeps bounded local acknowledgement IDs and timestamps so an
+explicit clear can attribute earlier deliveries even when automatic terminal
+receipts were disabled. Scheduled sidecar maintenance can remove idle receipt
+indexes after the configured age limit. An unexpired obligation survives that
+maintenance until its own deadline.
+
+If the transcript scan hits a limit, a partial receipt credits only verified
+citations. A receipt without a trustworthy scan reports `not-scanned`. If
+namespace lookup fails transiently, an explicit clear can retry attribution.
 
 `ZMEM_INJECT_RECEIPT_WEIGHTING=1` adds 0.06 per distinct completed session
 that cited an eligible local row after delivery, with a 0.20 cap. The bonus

@@ -107,7 +107,7 @@ class PassiveSelectionControls(unittest.TestCase):
         first = {"type": "fact", "_score": 0.8}
         tied = {"type": "fact", "_score": 0.79}
         low = {"type": "fact", "_score": 0.4}
-        with patch.dict(os.environ, {"ZMEM_INJECT_ABSTAIN": "true"}):
+        with patch.dict(os.environ, {"ZMEM_INJECT_ABSTAIN": "0"}):
             kept, _, dropped = apply_score_margin([first, tied], margin=0.05)
             self.assertEqual(kept, [first])
             self.assertEqual(dropped, [tied])

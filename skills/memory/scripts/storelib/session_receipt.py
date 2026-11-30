@@ -94,7 +94,15 @@ def _write(path: str, key: str, values: list[dict[str, Any]]) -> bool:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        # Readers can temporarily prevent replacement on Windows.
+        for attempt in range(3):
+            try:
+                os.replace(temp, path)
+                break
+            except OSError as exc:
+                if attempt == 2 or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                    raise
+                time.sleep(0.01)
         return True
     except OSError:
         try:
@@ -197,29 +205,42 @@ def _assistant_event(record: dict[str, Any], raw_session_id: str,
 
 
 def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float],
-          deadline: float | None) -> dict[str, float]:
+          deadline: float | None) -> tuple[dict[str, float], bool]:
+    """Return verified citations and whether all records fit the scan limits."""
     found: dict[str, float] = {}
+    complete = True
     try:
         source = os.stat(transcript_path)
         if not stat.S_ISREG(source.st_mode) or source.st_size > _MAX_TRANSCRIPT_BYTES:
-            return found
+            return found, False
         with open(transcript_path, "rb") as handle:
             total = 0
             records = 0
             active_session_id: str | None = None
+            skipping = False
             while True:
                 if deadline is not None and time.monotonic() >= deadline:
-                    return {}
+                    return found, False
                 # Producer-side cap: readline(max+1) never allocates an
                 # unbounded JSONL record even while the transcript grows.
-                raw = handle.readline(_MAX_RECORD_BYTES + 1)
+                raw = handle.readline(min(_MAX_RECORD_BYTES + 1, _MAX_TRANSCRIPT_BYTES - total + 1))
                 if not raw:
                     break
-                records += 1
                 total += len(raw)
-                if (records > _MAX_RECORDS or len(raw) > _MAX_RECORD_BYTES
-                        or total > _MAX_TRANSCRIPT_BYTES):
-                    return {}
+                if total > _MAX_TRANSCRIPT_BYTES:
+                    return found, False
+                if skipping:
+                    skipping = not raw.endswith(b"\n")
+                    continue
+                records += 1
+                if records > _MAX_RECORDS:
+                    return found, False
+                if len(raw) > _MAX_RECORD_BYTES:
+                    complete = False
+                    skipping = not raw.endswith(b"\n")
+                    # The skipped record could have changed the session identity.
+                    active_session_id = None
+                    continue
                 try:
                     record = json.loads(raw.decode("utf-8"))
                 except (ValueError, TypeError, RecursionError):
@@ -247,8 +268,8 @@ def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float],
                     if acknowledged_at is not None and stamp > acknowledged_at:
                         found.setdefault(memory_id, stamp)
     except OSError:
-        return {}
-    return found
+        return found, False
+    return found, complete
 
 
 def begin_terminal_receipt_locked(
@@ -260,16 +281,13 @@ def begin_terminal_receipt_locked(
     path = receipt_path(data_dir, namespace)
     entries = _read(path, "receipts")
     session_token = _session_token(session_key)
-    # A fast hook terminal is intentionally a *provisional* no-credit
-    # record.  It suppresses repeated fast captures, but an operator's later
-    # explicit no-deadline transcript request may replace exactly this state.
-    # Completed, scanning, missing/oversize, and abandoned outcomes never
-    # reopen: their first terminal result remains authoritative.
-    upgrade_provisional = bool(transcript_path) and receipt_budget_ms is None
+    # Fast captures and transient lookup failures may be retried by an
+    # explicit no-deadline transcript request.
+    upgrade_receipt = bool(transcript_path) and receipt_budget_ms is None
     existing_index = None
     for index, entry in enumerate(entries):
         if entry.get("session") == session_token:
-            if entry.get("status") != "provisional" or not upgrade_provisional:
+            if entry.get("status") not in {"provisional", "retryable"} or not upgrade_receipt:
                 return entry, None
             existing_index = index
             break
@@ -277,6 +295,7 @@ def begin_terminal_receipt_locked(
     # acknowledgement journal: it must leave a stable no-credit receipt in a
     # sub-2.5s deadline without a store read.
     acks: dict[str, float] = {}
+    lookup_failed = False
     scan_allowed = bool(transcript_path) and (
         receipt_budget_ms is None or receipt_budget_ms >= _FAST_SCAN_FLOOR_MS
     )
@@ -284,15 +303,18 @@ def begin_terminal_receipt_locked(
         acks = _acks_for_session(data_dir, session_key)
         if isinstance(receipt_ids, set):
             acks = {k: v for k, v in acks.items() if k in receipt_ids}
-        elif callable(receipt_ids):
+        elif acks and callable(receipt_ids):
             try:
                 allowed = receipt_ids(set(acks))
                 acks = {k: v for k, v in acks.items() if k in set(allowed or ())}
             except Exception:
                 acks = {}
+                lookup_failed = True
     receipt = {"acknowledged_ids": sorted(acks), "cited_ids": [], "citations": [],
                "created_at": time.time(), "session": session_token,
                "status": "not-scanned" if scan_allowed else "provisional"}
+    if lookup_failed:
+        receipt["status"] = "retryable"
     if acks:
         from host import process_birth_identity
         receipt.update(status="scanning", owner_pid=os.getpid(),
@@ -321,8 +343,8 @@ def finish_terminal_receipt_locked(
         if entry != pending:
             return None
         completed = {k: v for k, v in entry.items() if k not in {"owner_pid", "owner_birth"}}
-        completed.update(cited_ids=sorted(citations), citations=sorted(citations),
-                         status="scanned" if scanned else "not-scanned")
+        status = "scanned" if scanned else ("partial" if citations else "not-scanned")
+        completed.update(cited_ids=sorted(citations), citations=sorted(citations), status=status)
         del entries[index]
         entries.append(completed)
         return completed if _write(path, "receipts", entries) else None

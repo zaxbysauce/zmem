@@ -613,6 +613,9 @@ INJECT_REASON_INJECTED = "injected"
 # INJECT_SILENT_REASONS so the classifier's closed set stays untouched.
 INJECT_REASON_DISABLED = "disabled"
 
+# Pretool admission shortcut. No retrieval or silent-pool classification ran.
+INJECT_REASON_CHEAP_READ = "cheap-read"
+
 # Vec0 KNN over-fetch factor (issue #58, 3.1). Default 8; the recall path
 # over-fetches by this factor before namespace-filtering so a foreign
 # namespace cannot dominate same-namespace slots. Consolidate uses its

@@ -587,6 +587,42 @@ class PurgeDerivedCopiesTest(_PurgeBase):
 # AC7: per-session delivery ledgers under <ZMEM_DATA>/ops
 # ---------------------------------------------------------------------------
 class PurgeLedgerTest(_PurgeBase):
+    def test_purge_scrubs_passive_recall_sidecars(self):
+        from pathlib import Path
+
+        target = self.add_row("deployment checklist zebraquux marker for purge")
+        survivor = self.add_row("unrelated release note worth keeping")
+        ops = Path(self.data_dir) / "ops"
+        ops.mkdir(exist_ok=True)
+        obligations = ops / "fixture.obligations"
+        history = ops / "fixture.ack-history"
+        receipts = ops / "fixture.session-receipts"
+        scratch = ops / "fixture.obligations.tmp.test"
+        obligations.write_text(json.dumps([
+            {"memory_id": target, "operation": "git rebase old"},
+            {"memory_id": survivor, "operation": "git rebase zebraquux"},
+            {"memory_id": survivor, "operation": "git rebase current"},
+        ]), encoding="utf-8")
+        history.write_text(json.dumps({"acks": [{"id": target}, {"id": survivor}]}), encoding="utf-8")
+        fields = ("acknowledged_ids", "cited_ids", "citations")
+        receipts.write_text(json.dumps({"receipts": [
+            {field: [target, survivor] for field in fields},
+            {"status": "scanning", "owner_pid": 42, "owner_birth": 10,
+             "acknowledged_ids": [target, survivor]},
+        ]}), encoding="utf-8")
+        scratch.write_text("zebraquux", encoding="utf-8")
+
+        result = self._purge(target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(obligations.read_text(encoding="utf-8")),
+                         [{"memory_id": survivor, "operation": "git rebase current"}])
+        self.assertEqual(json.loads(history.read_text(encoding="utf-8")), {"acks": [{"id": survivor}]})
+        self.assertEqual(json.loads(receipts.read_text(encoding="utf-8")), {"receipts": [
+            {field: [survivor] for field in fields},
+            {"status": "provisional", "acknowledged_ids": [survivor]},
+        ]})
+        self.assertFalse(scratch.exists())
+
     def test_purge_scrubs_delivery_ledgers(self):
         # CHECK_WRONG amendment (issue #256 landing): the original fixture
         # seeded TARGET_CONTENT, whose ghp_ fake token is a CREDENTIAL shape

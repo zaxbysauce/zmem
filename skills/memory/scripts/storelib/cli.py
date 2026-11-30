@@ -1752,6 +1752,7 @@ def _connect_existing_store_readonly(
 
 def _cmd_obligation(args, parser) -> int:
     from storelib import obligations
+    from storelib.delivery_ledger import DeliveryStateLockError
 
     if args.action == "list":
         if args.memory_id or args.operation or args.expires_at:
@@ -1769,8 +1770,8 @@ def _cmd_obligation(args, parser) -> int:
         data_dir = _injection_data_dir(None)
         scope = (data_dir, args.namespace, args.session_id)
         if args.action in ("complete", "cancel"):
-            obligations.remove(*scope, args.memory_id)
-            payload = {"memory_id": args.memory_id, "ok": True}
+            removed = obligations.remove(*scope, args.memory_id)
+            payload = {"memory_id": args.memory_id, "ok": True, "removed": removed}
         else:
             handle = _connect_existing_store_readonly()
             if args.action == "list":
@@ -1779,10 +1780,13 @@ def _cmd_obligation(args, parser) -> int:
                 payload = obligations.put(
                     handle.conn, *scope, args.memory_id, args.operation, args.expires_at
                 )
+    except obligations.ObligationCapacityError:
+        print("[zmem] obligation refused: session obligation capacity reached", file=sys.stderr)
+        return 2
     except ValueError:
         print("[zmem] obligation refused: invalid scope, record, or operation", file=sys.stderr)
         return 2
-    except (OSError, sqlite3.Error, _readonly_store.ReadOnlyStoreError):
+    except (OSError, sqlite3.Error, _readonly_store.ReadOnlyStoreError, DeliveryStateLockError):
         print("[zmem] obligation: local state is unavailable", file=sys.stderr)
         return 1
     finally:
@@ -1820,19 +1824,16 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
                 pass
 
         def filter_acknowledged(ids):
-            if handle is None or not ids:
-                return set()
+            if handle is None:
+                raise OSError("receipt namespace lookup is unavailable")
             placeholders = ",".join("?" for _ in ids)
-            try:
-                return {
-                    row[0] for row in handle.conn.execute(
-                        "SELECT id FROM memory WHERE namespace = ? "
-                        f"AND id IN ({placeholders})",
-                        (namespace, *ids),
-                    )
-                }
-            except sqlite3.Error:
-                return set()
+            return {
+                row[0] for row in handle.conn.execute(
+                    "SELECT id FROM memory WHERE namespace = ? "
+                    f"AND id IN ({placeholders})",
+                    (namespace, *ids),
+                )
+            }
 
         return delivery_ledger.end_delivery_state(
             data_dir, args.session_id, **scope,

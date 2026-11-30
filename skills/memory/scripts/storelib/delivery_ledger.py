@@ -1735,10 +1735,10 @@ def end_delivery_state(data_dir: str, session_id: str,
             # A very large positive budget has no effective clock cutoff.
             pass
     citations = {}
-    scanned = acknowledgements is not None and bool(transcript_path)
-    if scanned:
-        citations = session_receipt._scan(transcript_path, session_id,
-                                          acknowledgements, scan_deadline)
+    scanned = False
+    if acknowledgements is not None and transcript_path:
+        citations, scanned = session_receipt._scan(transcript_path, session_id,
+                                                   acknowledgements, scan_deadline)
     else:
         replay, abandoned = session_receipt.await_terminal_receipt(
             data_dir, receipt_namespace, receipt, scan_deadline)

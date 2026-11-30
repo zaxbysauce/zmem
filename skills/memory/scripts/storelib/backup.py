@@ -20,6 +20,7 @@ import uuid
 import glob
 from datetime import datetime, timezone
 from pathlib import Path
+from storelib.delivery_ledger import DeliveryStateLockError, _delivery_state_lock
 from storelib.opcmds import command_prefix
 from storelib.schema import _acquire_schema_lock_with_liveness, MAINTENANCE_LOCK_STALE_SECONDS, SCHEMA_LOCK_POLL_SECONDS, SCHEMA_LOCK_STALE_SECONDS, SCHEMA_LOCK_WAIT_SECONDS, STORE_PATH, _acquire_maintenance_lock_with_liveness, _cleanup_stale_writer_leases, _commit, _env_float, _host, _parse_iso_to_epoch, _read_schema_version, _release_named_lock, _strict_acquire_lock, _wait_for_open_connections, now_iso
 
@@ -859,6 +860,7 @@ def cmd_sweep(marker_dir: str | None = None,
                         and ".ledger.seg." not in rname
                         and ".ledger.tmp." not in rname
                         and ".reserve.tmp." not in rname
+                        and ".obligations.tmp." not in rname
                         and not rname.startswith(".zmem-receipt-")
                         # issue #336 AC3: killed-write orphans of the
                         # tasktext stash; the age sweep reaps them like the
@@ -866,19 +868,28 @@ def cmd_sweep(marker_dir: str | None = None,
                         and ".tasktext.tmp." not in rname):
                     continue
                 rp = ops_dir / rname
+                is_obligation = rname.endswith(".obligations")
+                lock = (_delivery_state_lock(str(ops_dir.parent)) if is_obligation and not dry_run
+                        else contextlib.nullcontext())
                 try:
-                    if not rp.is_file() or rp.stat().st_mtime >= cutoff:
-                        continue
-                    # #93 A3: same re-stat backstop for the ops sidecars.
-                    if rp.stat().st_mtime >= cutoff:
-                        continue
-                except OSError:
+                    with lock:
+                        if not rp.is_file() or rp.stat().st_mtime >= cutoff:
+                            continue
+                        if is_obligation:
+                            from storelib import obligations
+
+                            now = datetime.now(timezone.utc)
+                            rows = obligations._read_entries(str(rp), for_write=True)
+                            if any((expires := obligations._parse_time(row["expires_at"])) is not None
+                                   and expires > now for row in rows):
+                                continue
+                        # #93 A3: same re-stat backstop for the ops sidecars.
+                        if rp.stat().st_mtime >= cutoff:
+                            continue
+                        if not dry_run:
+                            rp.unlink()
+                except (OSError, DeliveryStateLockError):
                     continue
-                if not dry_run:
-                    try:
-                        rp.unlink()
-                    except OSError:
-                        continue
                 removed += 1
         # Issue #123: incremental history mining writes one compact checkpoint
         # per session/transcript pair. They are session evidence, not durable

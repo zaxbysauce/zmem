@@ -91,12 +91,25 @@ class FastReceiptUpgradeCliTest(unittest.TestCase):
         stale_temp.write_text("{}", encoding="utf8")
         fresh_temp.write_text("{}", encoding="utf8")
         os.utime(stale_temp, (old, old))
+        live_obligation = marker.with_name("live-fixture.obligations")
+        expired_obligation = marker.with_name("expired-fixture.obligations")
+        for sidecar, expiry in ((live_obligation, "2099-01-01T00:00:00Z"),
+                                (expired_obligation, "2000-01-01T00:00:00Z")):
+            sidecar.write_text(json.dumps([{"memory_id": memory_id, "namespace": NAMESPACE,
+                "operation": "git stash pop", "expires_at": expiry}]), encoding="utf-8")
+            os.utime(sidecar, (old, old))
+        stale_obligation_temp = marker.with_name("expired-fixture.obligations.tmp.test")
+        stale_obligation_temp.write_text("[]", encoding="utf-8")
+        os.utime(stale_obligation_temp, (old, old))
         swept = self._cli("sweep", "--marker-dir", str(marker.parent.parent), "--max-age-days", "1")
         self.assertEqual(swept.returncode, 0, swept.stderr)
         self.assertFalse(marker.exists())
         self.assertFalse(stale_history.exists())
         self.assertFalse(stale_temp.exists())
         self.assertTrue(fresh_temp.exists())
+        self.assertTrue(live_obligation.exists())
+        self.assertFalse(expired_obligation.exists())
+        self.assertFalse(stale_obligation_temp.exists())
         transcript.write_text("", encoding="utf-8")
         self.assertEqual(self._clear(sid, transcript), upgraded)
 
@@ -104,10 +117,15 @@ class FastReceiptUpgradeCliTest(unittest.TestCase):
         sid = "oversize-" + uuid.uuid4().hex[:12]
         memory_id = self._acknowledged_id(sid)
         transcript = self.tmp / "large.jsonl"
-        transcript.write_bytes((b"x" * (4 * 1024 * 1024 + 1)))
+        first_record = json.dumps({
+            "session_id": sid, "timestamp": time.time() + 60,
+            "role": "assistant", "content": memory_id,
+        }).encode("utf-8")
+        transcript.write_bytes(first_record + b"\n" + b"x" * (4 * 1024 * 1024))
         fast = self._clear(sid, transcript, "--receipt-budget-ms", "100")
         self.assertEqual(fast["status"], "provisional")
         result = self._clear(sid, transcript)
+        self.assertEqual(result["status"], "not-scanned")
         self.assertEqual(result["cited_ids"], [])
         self.assertNotIn(memory_id, result["cited_ids"])
 

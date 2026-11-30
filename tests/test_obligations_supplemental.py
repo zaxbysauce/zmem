@@ -61,12 +61,62 @@ class ObligationSupplementalTests(unittest.TestCase):
         path = Path(self.tmp) / "ops" / str(name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(entries), encoding="utf-8")
+        return path
+
+    def test_valid_peers_survive_a_bad_row_and_corrupt_file_is_preserved(self):
+        self._memory("one", "ordinary one")
+        other_namespace = "project:obligation-other"
+        self._memory("two", "ordinary two", other_namespace)
+        expiry = "2099-01-01T00:00:00Z"
+        operation = "git stash pop"
+        peer = dict(memory_id="two", namespace=other_namespace,
+                    operation=operation, expires_at=expiry)
+        path = self._legacy_entries("mixed", [{"generation": []}, peer])
+        obligations.put(self.conn, self.tmp, NS, "mixed", "one", operation, expiry)
+        self.assertEqual(obligations.pending(self.conn, self.tmp, other_namespace, "mixed"), [peer])
+        overflowing = [peer] * 65
+        for corrupt in (json.dumps(overflowing), "[" * 2000 + "]" * 2000):
+            path.write_text(corrupt, encoding="utf-8")
+            self.assertEqual(obligations.pending(self.conn, self.tmp, other_namespace, "mixed"), [])
+            with self.assertRaises(OSError):
+                obligations.remove(self.tmp, other_namespace, "mixed", "two")
+            with self.assertRaises(OSError):
+                obligations.put(self.conn, self.tmp, NS, "mixed", "one", operation, expiry)
+            self.assertEqual(path.read_text(encoding="utf-8"), corrupt)
+
+    def test_capacity_and_scope_refusals_preserve_existing_state(self):
+        self._memory("target", "memory text must stay in SQLite")
+        expiry = "2099-01-01T00:00:00Z"
+        operation = "git stash pop"
+        peer = dict(namespace="project:obligation-other", operation=operation, expires_at=expiry)
+        path = self._legacy_entries("full", [dict(peer, memory_id=f"peer-{i}") for i in range(64)])
+        before = path.read_bytes()
+        with self.assertRaises(obligations.ObligationCapacityError):
+            obligations.put(self.conn, self.tmp, NS, "full", "target", operation, expiry)
+        self.assertFalse(obligations.remove(self.tmp, NS, "full", "peer-1"))
+        self.assertFalse(obligations.remove(self.tmp, peer["namespace"], "other-session", "peer-1"))
+        for namespace, session, memory in (("bad scope", "full", "target"), (NS, " ", "target"),
+                                          (NS, "full", "bad memory")):
+            with self.assertRaises(ValueError):
+                obligations.remove(self.tmp, namespace, session, memory)
+        with self.assertRaises(ValueError):
+            obligations.put(self.conn, self.tmp, NS, "full", "target", operation,
+                            "0001-01-01T00:00:00+01:00")
+        self.assertEqual(path.read_bytes(), before)
+        obligations.put(self.conn, self.tmp, NS, "normal", "target", operation, expiry)
+        normal_path = Path(self.tmp) / "ops" / _hashed_name("normal", ".obligations")
+        self.assertNotIn(b"memory text must stay in SQLite", normal_path.read_bytes())
+        self.assertTrue(obligations.remove(self.tmp, NS, "normal", "target"))
+        self.assertFalse(obligations.remove(self.tmp, NS, "normal", "target"))
 
     def test_secret_shaped_operation_is_refused_without_sidecar(self):
         self._memory("safe-1", "ordinary recovery guidance")
-        with self.assertRaises(ValueError):
-            obligations.put(self.conn, self.tmp, NS, "secret-op", "safe-1",
-                            "git stash pop AKIAIOSFODNN7EXAMPLE", "2099-01-01T00:00:00Z")
+        for operation in ("git stash pop AKIAIOSFODNN7EXAMPLE", "curl --user fixture:example",
+                          "curl -ufixture:example", "mysql -uroot -pfixtureexample",
+                          "aws --secret-access-key=fixtureexample"):
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                obligations.put(self.conn, self.tmp, NS, "secret-op", "safe-1", operation,
+                                "2099-01-01T00:00:00Z")
         self.assertFalse((Path(self.tmp) / "ops").exists())
 
     def test_same_second_valid_from_and_inject_expiry_use_utc_instants(self):
@@ -246,6 +296,31 @@ class ObligationSessionStartTest(unittest.TestCase):
             event.get("additionalContext", "") or event.get("hookSpecificOutput", {}).get("additionalContext", "")
             for event in payloads
         )
+
+    def test_cli_remove_reports_scope_noop_and_lock_refusal(self):
+        memory_id = self._add()
+        self._cli(*self._put_args(memory_id, "git stash pop"))
+        remove = ("obligation", "cancel", "--namespace", NS, "--memory-id", memory_id)
+        self.assertFalse(self._cli(*remove, "--session-id", "foreign-session")["removed"])
+        invalid = self._run(STORE, *remove, "--session-id", " ", "--json")
+        self.assertEqual(invalid.returncode, 2, invalid.stderr)
+        with delivery_ledger._delivery_state_lock(str(self.data)):
+            locked = self._run(STORE, *remove, "--session-id", self.sid, "--json")
+        self.assertEqual(locked.returncode, 1, locked.stderr)
+        self.assertIn("local state is unavailable", locked.stderr)
+        self.assertNotIn("Traceback", locked.stderr)
+        self.assertTrue(self._cli(*remove, "--session-id", self.sid)["removed"])
+
+    def test_due_obligation_delivers_unrelated_memory_once(self):
+        marker = "rare-tail-abalone"
+        memory_id = self._add()
+        operation = "git rebase upstream"
+        event = ("prefetch", "--namespace", NS, "--session-id", self.sid,
+                 "--query", operation, "--moment", "pretool", "--for-injection", "--lane", "zcode")
+        self.assertNotIn(marker, self._cli(*event)["rendered"])
+        self._cli(*self._put_args(memory_id, operation))
+        self.assertIn(marker, self._cli(*event)["rendered"])
+        self.assertNotIn(marker, self._cli(*event)["rendered"])
 
     def test_session_start_preview_leaves_pending_and_body_available_by_id(self):
         memory_id = self._add()

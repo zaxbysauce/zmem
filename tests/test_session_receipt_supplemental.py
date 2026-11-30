@@ -62,6 +62,7 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             self.data.name, sid, receipt_namespace=namespace,
             transcript_path=os.path.join(self.data.name, "missing.jsonl"), receipt_budget_ms=2500)
         self.assertEqual(first["cited_ids"], [])
+        self.assertEqual(first["status"], "not-scanned")
         transcript = self._transcript([{"session_id": sid, "timestamp": 2.0,
                                          "role": "assistant", "content": "m-a"}])
         self.assertEqual(delivery_ledger.end_delivery_state(
@@ -75,6 +76,75 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             self.data.name, "key-oversize", receipt_namespace=namespace, transcript_path=transcript,
             receipt_budget_ms=2500)
         self.assertEqual(later["cited_ids"], [])
+        self.assertEqual(later["status"], "not-scanned")
+
+    def test_scan_skips_oversize_record_and_preserves_verified_citations(self):
+        sid, namespace = "raw-partial", "project:partial"
+        session_receipt.record_acknowledgements_locked(
+            self.data.name, sid, {"m-before", "m-oversize", "m-after"}, 1.0)
+        transcript = self._transcript([
+            {"session_id": sid, "timestamp": stamp, "role": "assistant", "content": content}
+            for stamp, content in [
+                (2.0, "m-before"),
+                (3.0, "m-oversize " + "x" * session_receipt._MAX_RECORD_BYTES),
+                (4.0, "m-after"),
+            ]
+        ])
+        receipt = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_namespace=namespace, transcript_path=transcript)
+        self.assertEqual(receipt["status"], "partial")
+        self.assertEqual(receipt["cited_ids"], ["m-after", "m-before"])
+        self.assertEqual(
+            session_receipt.citation_counts(self.data.name, namespace),
+            {"m-after": 1, "m-before": 1},
+        )
+
+    def test_scan_deadline_preserves_prior_verified_citations(self):
+        sid = "deadline-session"
+        transcript = self._transcript([
+            {"session_id": sid, "timestamp": 2.0, "role": "assistant", "content": "m-id"},
+        ])
+        with patch.object(session_receipt.time, "monotonic", side_effect=[0.0, 2.0]):
+            citations, scanned = session_receipt._scan(transcript, sid, {"m-id": 1.0}, 1.0)
+        self.assertEqual(citations, {"m-id": 2.0})
+        self.assertFalse(scanned)
+
+    def test_explicit_capture_retries_namespace_lookup_failures(self):
+        sid, namespace = "lookup-session", "project:lookup-retry"
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, {"m-id"}, 1.0)
+        transcript = self._transcript([
+            {"session_id": sid, "timestamp": 2.0, "role": "assistant", "content": "m-id"},
+        ])
+        receipt_kwargs = {"receipt_namespace": namespace, "transcript_path": transcript}
+        lookup = Mock(side_effect=[OSError("temporarily unavailable"), {"m-id"}])
+        first = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_ids=lookup, **receipt_kwargs)
+        self.assertEqual(first["status"], "retryable")
+        self.assertEqual(first["cited_ids"], [])
+        self.assertEqual(delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_ids=lookup, receipt_budget_ms=2500, **receipt_kwargs), first)
+        second = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_ids=lookup, **receipt_kwargs)
+        self.assertEqual(second["status"], "scanned")
+        self.assertEqual(second["cited_ids"], ["m-id"])
+
+    def test_atomic_receipt_replacement_retries_windows_sharing_violation(self):
+        path = session_receipt.receipt_path(self.data.name, "project:replace-retry")
+        replace = os.replace
+        sharing_violation = PermissionError("sharing violation")
+        sharing_violation.winerror = 32
+        failures = iter([sharing_violation, sharing_violation])
+
+        def replace_after_contention(source, target):
+            failure = next(failures, None)
+            if failure is not None:
+                raise failure
+            replace(source, target)
+
+        with patch.object(session_receipt.os, "replace", side_effect=replace_after_contention) as replacement:
+            self.assertTrue(session_receipt._write(path, "receipts", [{"cited_ids": ["id"]}]))
+        self.assertEqual(replacement.call_count, 3)
+        self.assertEqual(session_receipt._read(path, "receipts"), [{"cited_ids": ["id"]}])
 
     def test_fast_provisional_receipt_only_upgrades_for_explicit_unbounded_transcript(self):
         sid, key, namespace = "raw-fast", "key-fast", "project:fast"
@@ -102,9 +172,9 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             receipt_budget_ms=None, receipt_ids=None)
         self.assertEqual(pending["status"], "scanning")
         self.assertEqual(set(acks), {"m-fast"})
+        citations, scanned = session_receipt._scan(transcript, sid, acks, float("inf"))
         receipt = session_receipt.finish_terminal_receipt_locked(
-            self.data.name, namespace, pending,
-            session_receipt._scan(transcript, sid, acks, float("inf")), scanned=True)
+            self.data.name, namespace, pending, citations, scanned=scanned)
         self.assertEqual(receipt["cited_ids"], ["m-fast"])
         stable, stable_acks = session_receipt.begin_terminal_receipt_locked(
             self.data.name, namespace, key, transcript_path=transcript,
@@ -130,7 +200,7 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
                                           self.data.name, "other-session",
                                           [{"id": "other-memory"}], "pretool")
                 self.assertEqual(unrelated.result(timeout=1.5), ["other-memory"])
-            return {"scan-memory": 2.0}
+            return {"scan-memory": 2.0}, True
 
         with patch.object(session_receipt, "_scan", side_effect=scan):
             receipt = delivery_ledger.end_delivery_state(
@@ -149,7 +219,7 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
         def scan(*_args):
             entered.set()
             self.assertTrue(release.wait(2))
-            return {"m-id": 2.0}
+            return {"m-id": 2.0}, True
 
         def await_replay(*args):
             replaying.set()

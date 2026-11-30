@@ -509,10 +509,6 @@ def _clear_delivery_state(store_py: str, session_id: str,
             if isinstance(transcript, str) and transcript.strip():
                 if isinstance(namespace, str) and namespace.strip():
                     args.append("--namespace=" + namespace.strip())
-                else:
-                    project = event.get("cwd")
-                    if isinstance(project, str) and project.strip() and _lane() == "codex":
-                        args.append("--receipt-project=" + project.strip())
                 args.append("--transcript=" + transcript.strip())
                 # Leave headroom inside the existing five-second terminal
                 # child timeout for interpreter startup and cleanup.
