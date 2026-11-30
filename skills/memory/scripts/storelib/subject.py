@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal, InvalidOperation
 
 # Stable, machine-readable veto code. Emitted on subject-veto paths; the
 # explanation names ONLY this code, the existing row id and the similarity —
@@ -47,6 +48,62 @@ SUBJECT_VETO_CODE = "subject_veto"
 _TAG_TOKEN_SPLIT_RE = re.compile(r"[,;\s]+")
 
 _TASK_PREFIX = "task:"
+# Reserved metadata used only by capture inference.  Unlike a task: tag, it
+# cannot be mistaken for an operator-owned subject identity on a later update.
+_CAPTURE_TAG_PREFIX = "zmem:captured:"
+
+# Capture surfaces frequently receive a fact without the task tag a caller
+# should have supplied. We infer an identity only from an explicit labelled
+# identifier. Bare numbers and prose nouns are intentionally excluded because
+# they are too ambiguous to change destructive deduplication semantics.
+_CAPTURE_SUBJECT_RE = re.compile(
+    r"\b(?P<label>station|device|host|agent|worker|ticket|issue|"
+    r"pr|pull[ _-]?request|pullrequest|task|job|repository|repo|"
+    r"customer|account|user|project|machine|node|shard|dataset|file)\b"
+    r"(?:[ \t]{1,16}(?:number|no\.?|id|name)(?=[ \t#:]))?"
+    r"(?:[ \t]{0,16}[#:][ \t]{0,16}|[ \t]{1,16})"
+    r"(?P<value>(?:\d[A-Za-z0-9_.-]{0,63}|"
+    r"[A-Za-z](?=[A-Za-z0-9_.-]{0,62}\d)[A-Za-z0-9_.-]{1,63}))"
+    r"(?!(?:[A-Za-z0-9_.-]))",
+    re.IGNORECASE,
+)
+
+_CAPTURE_LABEL_ALIASES = {
+    "pull-request": "pr",
+    "pull_request": "pr",
+    "pull request": "pr",
+    "pullrequest": "pr",
+    "repository": "repo",
+    "machine": "host",
+    "worker": "agent",
+}
+_DERIVED_CAPTURE_PREFIX = "captured-"
+
+# A deliberately small, high-confidence unit vocabulary.  The admission gate
+# below protects destructive semantic folds, so an unknown or ambiguous unit
+# must result in no decision rather than a guessed contradiction.  Decimal
+# preserves exact SI-prefix normalization (8.341 V == 8341 mV).
+_MEASUREMENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?P<value>[+-]?(?:\d+(?:\.\d+)?|\.\d+))"
+    r"\s*(?P<unit>millivolts?|mv|volts?|v|"
+    r"milliamperes?|ma|amperes?|a)\b",
+    re.IGNORECASE,
+)
+_MEASUREMENT_UNITS: dict[str, tuple[str, Decimal]] = {
+    "millivolt": ("voltage", Decimal("0.001")),
+    "millivolts": ("voltage", Decimal("0.001")),
+    "mv": ("voltage", Decimal("0.001")),
+    "volt": ("voltage", Decimal("1")),
+    "volts": ("voltage", Decimal("1")),
+    "v": ("voltage", Decimal("1")),
+    "milliampere": ("current", Decimal("0.001")),
+    "milliamperes": ("current", Decimal("0.001")),
+    "ma": ("current", Decimal("0.001")),
+    "ampere": ("current", Decimal("1")),
+    "amperes": ("current", Decimal("1")),
+    "a": ("current", Decimal("1")),
+}
 
 
 def identities(tags: str | None) -> frozenset[str]:
@@ -55,12 +112,227 @@ def identities(tags: str | None) -> frozenset[str]:
         return frozenset()
     out: set[str] = set()
     for token in _TAG_TOKEN_SPLIT_RE.split(tags):
-        if token[:5].lower() != _TASK_PREFIX:
+        folded = token.casefold()
+        if folded.startswith(_TASK_PREFIX):
+            key = token[len(_TASK_PREFIX):].strip().casefold()
+        elif folded.startswith(_CAPTURE_TAG_PREFIX):
+            key = token[len(_CAPTURE_TAG_PREFIX):].strip().casefold()
+        else:
             continue
-        key = token[5:].strip().casefold()
         if key:
             out.add(key)
     return frozenset(out)
+
+
+def without_derived_capture_tags(tags: str) -> str:
+    """Drop only prior automatic identities while preserving caller tags."""
+    if _CAPTURE_TAG_PREFIX not in tags.casefold():
+        # Do not normalize separator bytes in a caller-owned tag string just
+        # because capture inference inspected it.
+        return tags
+    tokens = _TAG_TOKEN_SPLIT_RE.split(tags)
+    retained = [token for token in tokens if token and not token.casefold().startswith(
+        _CAPTURE_TAG_PREFIX
+    )]
+    return ",".join(retained)
+
+
+def derive_capture_identity(tags: str | None, content: str) -> str:
+    """Return tags with one safe inferred task identity when possible.
+
+    Explicit task tags remain authoritative. Automatic tags from an earlier
+    update are replaced rather than retained. Otherwise a capture gains a tag
+    only when its content contains exactly one labelled identifier such as
+    station 1101 or PR #544. The identifier must contain a digit. The bounded
+    grammar is deliberately narrower than general entity extraction, so a
+    value, date, or ordinary phrase cannot silently turn into a deduplication
+    boundary.
+    """
+    # An update may retain an old automatic token in its tags while replacing
+    # its content.  Strip such tokens before testing for caller authority, so
+    # derived state can never become indistinguishable from an explicit tag.
+    current = without_derived_capture_tags(tags or "")
+    current_identities = identities(current)
+    if current_identities:
+        return current
+    matches = set()
+    for match in _CAPTURE_SUBJECT_RE.finditer(content):
+        label = match.group("label").casefold().replace("_", "-").replace(" ", "-")
+        matches.add((_CAPTURE_LABEL_ALIASES.get(label, label),
+                     match.group("value").casefold().rstrip(".")))
+        if len(matches) > 1:
+            return current
+    if len(matches) != 1:
+        return current
+    label, value = next(iter(matches))
+    inferred = f"{_CAPTURE_TAG_PREFIX}{_DERIVED_CAPTURE_PREFIX}{label}-{value}"
+    return f"{current},{inferred}" if current else inferred
+
+
+def capture_identities(tags: str | None) -> frozenset[str]:
+    """Return only system-generated capture identities in ``tags``.
+
+    A user can legitimately choose a ``task:captured-*`` key, so it is never
+    treated as automatic state. The dedicated ``zmem:captured:`` metadata
+    prefix is the ownership boundary.
+    """
+    if not tags:
+        return frozenset()
+    return frozenset(
+        token[len(_CAPTURE_TAG_PREFIX):].strip().casefold()
+        for token in _TAG_TOKEN_SPLIT_RE.split(tags)
+        if token.casefold().startswith(_CAPTURE_TAG_PREFIX)
+        and token[len(_CAPTURE_TAG_PREFIX):].strip()
+    )
+
+
+def _single_measurement(content: str) -> tuple[str, Decimal] | None:
+    """Return one normalized measurement, or ``None`` when not decisive."""
+    found: tuple[str, Decimal] | None = None
+    for match in _MEASUREMENT_RE.finditer(content):
+        try:
+            value = Decimal(match.group("value"))
+        except InvalidOperation:
+            return None
+        unit = _MEASUREMENT_UNITS[match.group("unit").casefold()]
+        normalized = (unit[0], value * unit[1])
+        if found is None:
+            found = normalized
+        elif found != normalized:
+            return None
+    return found
+
+
+def _capture_identities_for_merge(tags: str | None, content: str | None) -> frozenset[str]:
+    """Return stored and transient capture identities for a merge decision.
+
+    ``derive_capture_identity`` intentionally replaces reserved metadata on
+    updates. A destructive decision over an already stored row must retain its
+    carried metadata as evidence, including after consolidation appended a
+    neighbor's tags to otherwise generic keeper content.
+    """
+    derived = derive_capture_identity(tags, content or "")
+    return capture_identities(tags) | capture_identities(derived)
+
+
+def _identities_for_merge(tags: str | None, content: str | None) -> frozenset[str]:
+    derived = derive_capture_identity(tags, content or "")
+    return identities(derived) | capture_identities(tags)
+
+
+def conflicting_measurements(left: str, right: str) -> bool:
+    """Whether two texts make a narrow, unambiguous numeric contradiction.
+
+    Mixed, multiple, and unknown quantities intentionally produce no veto. It
+    is safe only as an extra admission guard for destructive semantic folds.
+    """
+    a = _single_measurement(left)
+    b = _single_measurement(right)
+    return bool(a and b and a[0] == b[0] and a[1] != b[1])
+
+
+def automatic_measurement_conflict(
+    left_tags: str | None,
+    left_type: str | None,
+    left_content: str | None,
+    right_tags: str | None,
+    right_type: str | None,
+    right_content: str | None,
+) -> bool:
+    """Return whether automatic captures state a decisive conflicting value.
+
+    Existing rows predating automatic capture tags are enriched transiently
+    from their content. The helper does not write inferred metadata.
+    """
+    automatic_overlap = (
+        _capture_identities_for_merge(left_tags, left_content)
+        & _capture_identities_for_merge(right_tags, right_content)
+    )
+    return bool(
+        automatic_overlap
+        and left_type != "lesson"
+        and right_type != "lesson"
+        and left_content is not None
+        and right_content is not None
+        and conflicting_measurements(left_content, right_content)
+    )
+
+
+def automatic_capture_conflict(
+    left_tags: str | None,
+    left_type: str | None,
+    left_content: str | None,
+    right_tags: str | None,
+    right_type: str | None,
+    right_content: str | None,
+) -> bool:
+    """Return whether two inferred automatic captures cannot share a fold.
+
+    This intentionally applies only where both rows carry an automatic capture
+    identity. It keeps an unlabelled bridge row from joining two distinct
+    captured subjects during consolidation without extending task-identity
+    rules to the established explicit-tag growth simulation.
+    """
+    if ((left_type or "") == "lesson" and (right_type or "") == "lesson"):
+        return False
+    left_ids = _capture_identities_for_merge(left_tags, left_content)
+    right_ids = _capture_identities_for_merge(right_tags, right_content)
+    if not left_ids or not right_ids:
+        return False
+    return bool(
+        left_ids.isdisjoint(right_ids)
+        or automatic_measurement_conflict(
+            left_tags, left_type, left_content,
+            right_tags, right_type, right_content,
+        )
+    )
+
+
+def maintenance_capture_conflict(
+    left_tags: str | None,
+    left_type: str | None,
+    left_content: str | None,
+    right_tags: str | None,
+    right_type: str | None,
+    right_content: str | None,
+) -> bool:
+    """Keep a generic consolidation keeper from erasing capture evidence."""
+    if ((left_type or "") == "lesson" and (right_type or "") == "lesson"):
+        return False
+    left_ids = _capture_identities_for_merge(left_tags, left_content)
+    right_ids = _capture_identities_for_merge(right_tags, right_content)
+    if bool(left_ids) != bool(right_ids):
+        return True
+    return automatic_capture_conflict(
+        left_tags, left_type, left_content,
+        right_tags, right_type, right_content,
+    )
+
+
+def merge_inadmissible(
+    left_tags: str | None,
+    left_type: str | None,
+    left_content: str | None,
+    right_tags: str | None,
+    right_type: str | None,
+    right_content: str | None,
+) -> bool:
+    """Return whether two rows must remain separate during a destructive fold."""
+    left_ids = _identities_for_merge(left_tags, left_content)
+    right_ids = _identities_for_merge(right_tags, right_content)
+    subject_conflict = bool(
+        not ((left_type or "") == "lesson" and (right_type or "") == "lesson")
+        and left_ids
+        and right_ids
+        and left_ids.isdisjoint(right_ids)
+    )
+    return bool(
+        subject_conflict
+        or automatic_capture_conflict(
+            left_tags, left_type, left_content,
+            right_tags, right_type, right_content,
+        )
+    )
 
 
 def incompatible(a_tags: str | None, a_type: str | None,

@@ -1858,11 +1858,11 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 # re-fetch them before deciding.
                 from storelib import subject as _subject
                 _lx = conn.execute(
-                    "SELECT tags, type FROM memory WHERE id=? AND superseded_at IS NULL",
+                    "SELECT tags, type, content FROM memory WHERE id=? AND superseded_at IS NULL",
                     (existing["id"],),
                 ).fetchone()
-                if _lx is not None and _subject.incompatible(
-                    tags, type_, _lx["tags"], _lx["type"],
+                if _lx is not None and _subject.merge_inadmissible(
+                    tags, type_, content, _lx["tags"], _lx["type"], _lx["content"],
                 ):
                     print(_subject.veto_line(existing["id"], _sim if _sim else 1.0),
                           file=sys.stderr)
@@ -1923,7 +1923,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     # a vetoed row is not a fold target). An empty admitted
                     # list keeps the detector's top-1 — the same exhausted
                     # fall-through contract as the add/update re-ranks.
-                    admitted = _exact_admit(exact_ranked, tags, type_)
+                    admitted = _exact_admit(exact_ranked, tags, type_, content=content)
                     if admitted:
                         exact_row = admitted[0][0]
                         if exact_row["id"] != existing["id"]:

@@ -4363,6 +4363,10 @@ def main():
                                help="show what would be consolidated without changing anything")
     p_consolidate.add_argument("--namespace", default=None,
                                help="limit consolidation to a specific namespace")
+    p_consolidate.add_argument(
+        "--lexical-safe", action="store_true",
+        help="merge identical statements with the same explicit task in one namespace",
+    )
     p_consolidate.add_argument("--force", action="store_true",
                                help="bypass the cadence gate and run consolidation now")
     p_consolidate.add_argument("--merge-contested", action="store_true",
@@ -5467,6 +5471,8 @@ def main():
                     ]
 
     args = ap.parse_args(parse_argv)
+    if args.cmd == "consolidate" and args.lexical_safe and not (args.namespace or "").strip():
+        p_consolidate.error("--lexical-safe requires --namespace")
 
     # v15 (#173) / #317: expiry coupling. ADD keeps the parse-time refusal —
     # a new row's type must be stated, and argparse cannot consult the store.
@@ -7765,7 +7771,7 @@ def main():
                             dry_run=args.dry_run, namespace=args.namespace,
                             force=args.force, merge_contested=args.merge_contested,
                             belief_heads=args.belief_heads,
-                            llm_local=args.llm_local)
+                            llm_local=args.llm_local, lexical_safe=args.lexical_safe)
                     except (_beliefs.BeliefActionError,
                             _beliefs.BeliefAdapterError) as _bexc:
                         _release_lock("consolidate", c_token)
