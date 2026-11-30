@@ -325,7 +325,7 @@ def await_terminal_receipt(data_dir: str, namespace: str, pending: dict[str, Any
                          if entry.get("session") == pending["session"]), None)
         if matching is not None and matching.get("status") != "scanning":
             return matching, False
-        if entries and matching != pending:
+        if matching != pending:
             return None, False
         pid, birth = pending.get("owner_pid"), pending.get("owner_birth")
         live = process_alive(pid)

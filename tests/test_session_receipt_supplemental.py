@@ -140,7 +140,7 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
         clock = Mock()
         clock.monotonic.side_effect = [0.0, 0.0, 3.0]
         with patch.object(session_receipt, "time", clock), patch.object(
-            session_receipt, "_read", side_effect=[[], [], [completed]],
+            session_receipt, "_read", side_effect=[[pending], [pending], [completed]],
         ):
             receipt = session_receipt.await_terminal_receipt(
                 self.data.name, "project:replay", pending, None,
@@ -154,6 +154,19 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
         ):
             self.assertEqual(session_receipt.await_terminal_receipt(
                 self.data.name, "project:replay", pending, 2.5,
+            ), (None, False))
+        clock.sleep.assert_not_called()
+
+    def test_erased_pending_receipt_ends_replay_while_owner_is_live(self):
+        pending = {"session": "opaque", "status": "scanning",
+                   "owner_pid": os.getpid(), "owner_birth": None}
+        completed = {"session": "opaque", "status": "scanned", "cited_ids": ["m-id"]}
+        clock = Mock()
+        with patch.object(session_receipt, "time", clock), patch.object(
+            session_receipt, "_read", side_effect=[[], [completed]],
+        ):
+            self.assertEqual(session_receipt.await_terminal_receipt(
+                self.data.name, "project:replay", pending, None,
             ), (None, False))
         clock.sleep.assert_not_called()
 
