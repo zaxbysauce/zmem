@@ -217,10 +217,22 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin (issue #66) registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, and explicit recall via the `zmem_recall`/`zmem_session_start` plugin tools; every other OpenCode row (session-start, capture/retention moments, explicit-write) stays `capability_gap` until a later PR wires it. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
+
+### OpenCode fleet prefetch bounds
+
+OpenCode's local bridge has always accepted `limit`, `global_limit`, and
+`budget_tokens` for its recall/session-start tools. Fleet prefetch carries
+these only when an OpenCode caller changes the historic `5` / `3` / `1500`
+defaults, preserving the wire shape required by older hubs for normal calls.
+Updated hubs reject values outside `0..50`, `0..50`, and `1..6000`
+respectively before forwarding a valid request to `store.py`. An older hub that rejects
+the optional fields fails open with `reason=hub-bounds-unsupported`; the bridge
+does not replace that response with a client-local SQLite read or pretend the
+hub's default bounds were honored.
 
 ## DeepSeek adapter (T-13/T-14, preview)
 

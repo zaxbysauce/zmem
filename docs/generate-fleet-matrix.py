@@ -173,13 +173,10 @@ _NATIVE_WIRING = {
     # Native OpenCode plugin wiring (issue #66): the adapter registers the
     # LIVE SDK hooks in opencode-plugin/index.mjs — no hooks.opencode.json
     # exists or may be fabricated. The verb->event map below mirrors the
-    # plugin's actual registrations. The split records EXACTLY what #66
-    # ships: passive recall (the chat system transform), precompact recall
-    # (the session-compacting callback), and the zmem_* tools (the
-    # explicit-recall lane, registered in build_rows). session-start,
-    # capture, retention, and write surfaces are deliberately ABSENT — no
-    # SessionStart-equivalent hook and no write tool ship — so those rows
-    # stay capability_gap.
+    # plugin's actual registrations. The split records passive recall (the
+    # chat system transform), precompact recall (the session-compacting
+    # callback), plus native zmem_* explicit read/write tools. Session-start,
+    # automatic capture, and retention surfaces remain deliberately absent.
     "opencode": {
         "recall": "experimental.chat.system.transform",
         "precompact": "experimental.session.compacting",
@@ -193,9 +190,11 @@ _NATIVE_NOTES = {
                  "(opencode-plugin/index.mjs, issue #66); no shell-hook "
                  "manifest."),
 }
-# The honest launcher label for OpenCode's explicit-recall lane: the tools
-# the plugin registers, not the store.py CLI other harnesses share.
-OPENCODE_TOOL_SURFACE = "zmem_recall/zmem_session_start tools"
+# The honest launcher labels for OpenCode's native explicit tool surface.
+# Unlike the other harnesses, OpenCode does not advertise the shared CLI:
+# these are the exact tools its registered plugin provides.
+OPENCODE_RECALL_TOOL_SURFACE = "zmem_recall/zmem_session_start tools"
+OPENCODE_WRITE_TOOL_SURFACE = "zmem_add tool"
 
 WIRING = _manifest_wiring()
 WIRING.update(_NATIVE_WIRING)
@@ -436,15 +435,14 @@ def build_rows():
                 rows.append(_row(harness, moment, MOMENT_SPEC[moment]["event"],
                                  "capability_gap", None))
         # 4. Explicit-tool moments (the CLI/skill surface every harness
-        #    shares). OpenCode (#66 split) registers explicit recall through
-        #    the plugin's zmem_recall/zmem_session_start tools only — no
-        #    write tool ships, so explicit-write stays a declared gap.
+        #    shares). OpenCode registers its native explicit recall and write
+        #    tools through the plugin; it must not claim the CLI surface.
         for moment in EXPLICIT_MOMENTS:
             if harness == "opencode":
-                status = ("registered" if moment == "explicit-recall"
-                          else "capability_gap")
-                launcher = (OPENCODE_TOOL_SURFACE
-                            if status == "registered" else None)
+                status = "registered"
+                launcher = (OPENCODE_RECALL_TOOL_SURFACE
+                            if moment == "explicit-recall"
+                            else OPENCODE_WRITE_TOOL_SURFACE)
             else:
                 status = "registered"
                 launcher = ("store.py recall" if moment == "explicit-recall"

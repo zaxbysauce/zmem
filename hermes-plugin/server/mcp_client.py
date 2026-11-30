@@ -101,6 +101,18 @@ def _resolve_token(args: argparse.Namespace) -> str:
     return env_token.strip()
 
 
+class UnsupportedPrefetchBounds(RuntimeError):
+    """The configured hub did not advertise the requested prefetch fields."""
+    prefetch_bounds_unsupported = True
+
+
+# Tool schemas are a compatibility probe, not an unbounded discovery crawl.
+# A compliant zmem hub exposes prefetch in its first tiny page; the finite cap
+# prevents a malicious or broken cursor from extending a passive hook's
+# network work beyond its transport deadline.
+_MAX_PREFETCH_SCHEMA_PAGES = 8
+
+
 async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
     """Call one MCP tool and return the parsed JSON object (the selector
     envelope for ``prefetch``). Raises on transport/tool errors; envelope
@@ -112,7 +124,36 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
     async with streamablehttp_client(url, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            result = await session.call_tool(tool, arguments)
+            requested = {"limit", "global_limit", "budget_tokens"}.intersection(arguments)
+            supported = True
+            if tool == "prefetch" and requested:
+                # Older tool schemas can silently discard extra arguments. Check
+                # this hub before a call can deliver rows or record telemetry.
+                cursor = None
+                seen_cursors: set[object] = set()
+                for _ in range(_MAX_PREFETCH_SCHEMA_PAGES):
+                    page = await session.list_tools(cursor=cursor)
+                    schema = next((t.inputSchema for t in page.tools
+                                   if t.name == tool), None)
+                    if schema is not None:
+                        properties = (schema.get("properties", {})
+                                      if isinstance(schema, dict) else {})
+                        supported = (isinstance(properties, dict)
+                                     and requested.issubset(properties))
+                        break
+                    next_cursor = getattr(page, "nextCursor", None)
+                    if (not isinstance(next_cursor, str) or not next_cursor
+                            or next_cursor in seen_cursors):
+                        supported = False
+                        break
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                else:
+                    supported = False
+            if supported:
+                result = await session.call_tool(tool, arguments)
+    if not supported:
+        raise UnsupportedPrefetchBounds("hub-bounds-unsupported")
     if getattr(result, "isError", False):
         errs = " | ".join(
             getattr(b, "text", "") for b in (result.content or [])

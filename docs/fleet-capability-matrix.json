@@ -3578,8 +3578,8 @@
       "min_version": "1.18.30",
       "moment": "explicit-write",
       "hook_event": null,
-      "status": "capability_gap",
-      "launcher": null,
+      "status": "registered",
+      "launcher": "zmem_add tool",
       "inputs": [
         {
           "name": "memory payload",
@@ -3610,7 +3610,7 @@
         "ingest"
       ],
       "degraded": "Degrade, never block: capture locally and enqueue to the durable op queue (T-09); acknowledge locally and replay on reconnect.",
-      "notes": "Degrade, never block: the OpenCode plugin (issue #66) wires only the system-transform, session-compacting, and zmem_* tool surfaces; this row has no delivery path on OpenCode and must not block the host."
+      "notes": "Native OpenCode plugin surface (opencode-plugin/index.mjs, issue #66); no shell-hook manifest."
     },
     {
       "harness": "deepseek",

@@ -63,6 +63,13 @@ _SCHEMA_META_REL = Path("skills") / "memory" / "scripts" / "schema_meta.py"
 _INJECT_REL = Path("skills") / "memory" / "scripts" / "storelib" / "inject.py"
 _STORE_TIMEOUT_S = 30  # network clients can tolerate a longer cap
 _MAX_QUERY_CHARS = 1000
+# Optional prefetch bounds are intentionally capped at the hub boundary.  They
+# exist for native harnesses (notably OpenCode's explicit recall tools), but a
+# remote caller must not inflate a passive selector into an unbounded query or
+# context injection.  Defaults remain the long-standing 5 / 3 / 1500 values.
+_PREFETCH_MAX_LIMIT = 50
+_PREFETCH_MAX_GLOBAL_LIMIT = 50
+_PREFETCH_MAX_BUDGET_TOKENS = 6000
 # Cap on a single add() content payload and the allowed type/signal enums.
 # Loaded from schema_meta (the single source of truth shared with store.py and
 # the local Hermes provider) so all write surfaces stay in lock-step without
@@ -1736,6 +1743,31 @@ def _valid_prompt_timestamp(value: object) -> Optional[str]:
     except (ValueError, OverflowError):
         return None
     return value
+
+
+def _optional_prefetch_bound(value: object, name: str, *,
+                             minimum: int, maximum: int) -> tuple[
+                                 Optional[int], Optional[dict[str, Any]]]:
+    """Validate a bounded optional MCP prefetch field.
+
+    FastMCP normally supplies JSON integers for these annotations, but this
+    boundary also defends direct/in-process callers.  ``bool`` is refused even
+    though Python considers it an ``int``; accepting True as one row would be
+    surprising and obscures malformed wire input.
+    """
+    if value is None:
+        return None, None
+    # Do not coerce floats (1.9 -> 1) or strings at this service boundary.
+    # JSON/MCP gives a real ``int`` for the Optional[int] schema; accepting
+    # lossy Python coercions here would make a requested cap ambiguous.
+    if type(value) is not int:
+        return None, _error(
+            f"{name} must be an integer between {minimum} and {maximum}")
+    parsed = value
+    if parsed < minimum or parsed > maximum:
+        return None, _error(
+            f"{name} must be between {minimum} and {maximum}")
+    return parsed, None
 
 
 # Namespace admission goes through the selected checkout's shared validator.
@@ -3470,13 +3502,16 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         reserve: bool = False,
         consume_tasktext: bool = False,
         prompt_timestamp: Optional[str] = None,
+        limit: Optional[int] = None,
+        global_limit: Optional[int] = None,
+        budget_tokens: Optional[int] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
     ) -> dict[str, Any]:
         """Query-aware passive prefetch (issue #159, Workstream H-2).
 
         One selector call, one envelope: the store-side selector owns the
-        relevance/trust gate, the 1,500-token budget, the delivery ledger
+        relevance/trust gate, budget, delivery ledger
         and the ``rendered`` fence. This tool validates the boundary
         (namespace, session_id, moment required; lane against the five-value
         tuple — never defaulted to a host lane), enforces namespace scope,
@@ -3523,6 +3558,20 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 or not (moment or "").strip():
             return _error(
                 "prefetch requires namespace, session_id, and moment")
+        safe_limit, invalid_limit = _optional_prefetch_bound(
+            limit, "limit", minimum=0, maximum=_PREFETCH_MAX_LIMIT)
+        if invalid_limit is not None:
+            return invalid_limit
+        safe_global_limit, invalid_global_limit = _optional_prefetch_bound(
+            global_limit, "global_limit", minimum=0,
+            maximum=_PREFETCH_MAX_GLOBAL_LIMIT)
+        if invalid_global_limit is not None:
+            return invalid_global_limit
+        safe_budget, invalid_budget = _optional_prefetch_bound(
+            budget_tokens, "budget_tokens", minimum=1,
+            maximum=_PREFETCH_MAX_BUDGET_TOKENS)
+        if invalid_budget is not None:
+            return invalid_budget
         if lane is not None and lane not in (
                 "claude", "codex", "zcode", "deepseek", "hermes-provider", "hermes-compat"):
             return _error(f"invalid lane: {lane!r}")
@@ -3568,6 +3617,15 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         ]
         if lane is not None:
             args += ["--lane", lane]
+        # Optional bounded fields are omitted when absent.  This retains the
+        # historic 5/3/1500 byte contract for all existing harnesses while
+        # permitting a native client to preserve an explicit override.
+        if safe_limit is not None:
+            args += ["--limit", str(safe_limit)]
+        if safe_global_limit is not None:
+            args += ["--global-limit", str(safe_global_limit)]
+        if safe_budget is not None:
+            args += ["--budget-tokens", str(safe_budget)]
         # Issue #339: the consume grant threading point for the fleet
         # broker's SubagentStart lane (the broker sets consume_tasktext=True;
         # the transport and remote_gate forward it here). Absent by default

@@ -118,6 +118,7 @@ async function main() {
   // --- module surface -------------------------------------------------------
   ok("plugin exports buildOpenCodeEnv", typeof mod.buildOpenCodeEnv === "function");
   ok("plugin exports runInjection", typeof mod.runInjection === "function");
+  ok("plugin exports runCapture", typeof mod.runCapture === "function");
   ok("plugin exports drainPending", typeof mod.drainPending === "function");
   ok("plugin exports normalizeOpenCodeMessage",
     typeof mod.normalizeOpenCodeMessage === "function");
@@ -163,12 +164,15 @@ async function main() {
       hooks.tool && hooks.tool.zmem_recall !== undefined);
     ok("plugin registers zmem_session_start tool",
       hooks.tool && hooks.tool.zmem_session_start !== undefined);
+    ok("plugin registers zmem_add tool",
+      hooks.tool && hooks.tool.zmem_add !== undefined);
   }
 
   // --- testToolSchemas --------------------------------------------------------
   {
     const recall = hooks.tool.zmem_recall;
     const start = hooks.tool.zmem_session_start;
+    const add = hooks.tool.zmem_add;
     const recallArgs = (recall && recall.args) || (recall && recall.input
       && recall.input.args) || {};
     ok("testToolSchemas: zmem_recall declares query",
@@ -183,6 +187,11 @@ async function main() {
       "namespace" in startArgs && "session_id" in startArgs);
     ok("testToolSchemas: zmem_session_start has NO query arg",
       !("query" in startArgs));
+    const addArgs = (add && add.args) || (add && add.input
+      && add.input.args) || {};
+    ok("testToolSchemas: zmem_add keeps provenance host-owned",
+      "type" in addArgs && "content" in addArgs && "namespace" in addArgs
+      && !("source_ref" in addArgs) && !("session_id" in addArgs));
   }
 
   // --- bridge parity + envelopes (REAL bridge + REAL selector) --------------
@@ -321,6 +330,38 @@ async function main() {
     ok("testToolResultShape: the string parses as the envelope",
       parsed !== null && typeof parsed === "object"
       && "rendered" in parsed && "candidate_ids" in parsed);
+  }
+
+  // --- explicit capture uses the ordinary local write contract -----------------
+  {
+    const dir = scratchDir("explicit-capture");
+    pinStore(dir);
+    const result = await hooks.tool.zmem_add.execute({
+      type: "fact", content: "OpenCode explicit capture test marker.",
+      namespace: "project:opencode-capture", signal: "user",
+    }, { sessionID: "oc-explicit-capture" });
+    let receipt = null;
+    try { receipt = JSON.parse(result); } catch { receipt = null; }
+    ok("zmem_add returns a structured local write receipt",
+      receipt !== null && receipt.ok === true && typeof receipt.id === "string"
+      && receipt.result === "stored");
+    const verify = spawnSync(PYTHON, ["-c", [
+      "import sqlite3, sys",
+      "conn=sqlite3.connect(sys.argv[1])",
+      "row=conn.execute('SELECT source_ref, signal FROM memory WHERE id=?', (sys.argv[2],)).fetchone()",
+      "print(repr(row))",
+    ].join("; "), process.env.ZMEM_STORE, receipt && receipt.id || ""], {
+      encoding: "utf-8", timeout: 30000, maxBuffer: 64 * 1024,
+    });
+    ok("zmem_add derives session provenance and retains signal",
+      verify.status === 0 && String(verify.stdout || "").includes(
+        "('session:oc-explicit-capture', 'user')"),
+      String(verify.stderr || "").slice(-200));
+    const missingSession = JSON.parse(await hooks.tool.zmem_add.execute({
+      type: "fact", content: "must not become anonymous",
+    }, {}));
+    ok("zmem_add refuses an anonymous capture identity",
+      missingSession.ok === false && missingSession.reason === "no-session");
   }
 
   // --- transform / compaction hooks --------------------------------------------
@@ -857,6 +898,15 @@ async function main() {
     ok("zod args: limit rejects non-integers",
       !recall.safeParse({ query: "q", limit: 1.5 }).success);
     const start = z.object(hooks.tool.zmem_session_start.args);
+    for (const [name, schema] of [["recall", recall], ["session_start", start]]) {
+      const base = name === "recall" ? { query: "q" } : {};
+      for (const [key, lo, hi] of [["limit", 0, 50], ["global_limit", 0, 50],
+        ["budget_tokens", 1, 6000]]) {
+        const accepts = (value) => schema.safeParse({ ...base, [key]: value }).success;
+        ok(name + " enforces both endpoints for " + key,
+          accepts(lo) && accepts(hi) && !accepts(lo - 1) && !accepts(hi + 1));
+      }
+    }
     ok("zod args: session_start parses empty args (all optional)",
       start.safeParse({}).success);
     ok("zod args: session_start has NO query key",
