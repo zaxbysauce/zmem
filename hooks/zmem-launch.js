@@ -680,9 +680,11 @@ function prepareHookPayload(host, hookName, stdinBuf, meta) {
 // Positive admission only: these commands cannot change repository state and
 // do not need a recall child.  This deliberately declines quoting, expansion,
 // redirection and every shell compound rather than attempting to parse Bash.
+const CHEAP_READ_SHELL_TOOLS = new Set(["bash", "exec_command", "functions.exec_command"]);
+
 function normalizeCheapReadOperation(value) {
-    if (typeof value !== "string") return "";
-    const text = value.trim().replace(/\s+/g, " ");
+    if (typeof value !== "string" || /[\r\n]/.test(value)) return "";
+    const text = value.replace(/^[ \t]+|[ \t]+$/g, "").replace(/[ \t]+/g, " ");
     if (!text || text.length > 512 || /[|&;<>`$(){}[\]\\\r\n]/.test(text)
         || /(^|\s)#[^\n]*$/.test(text)) return "";
     const parts = text.split(" ");
@@ -703,6 +705,9 @@ function normalizeCheapReadOperation(value) {
 
 function cheapReadOperation(meta) {
     if (!meta || typeof meta !== "object") return "";
+    const name = [meta.tool_name, meta.toolName, meta.tool && meta.tool.name, meta.name]
+        .find((part) => typeof part === "string" && part.trim());
+    if (!name || !CHEAP_READ_SHELL_TOOLS.has(name.trim().toLowerCase())) return "";
     const input = meta.tool_input || meta.toolInput || (meta.tool && meta.tool.input)
         || meta.arguments || {};
     if (!input || typeof input !== "object") return "";

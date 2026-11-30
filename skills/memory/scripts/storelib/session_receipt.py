@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -140,27 +141,30 @@ def _acks_for_session(data_dir: str, session_key: str) -> dict[str, float]:
 
 
 def _timestamp(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    if isinstance(value, str):
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
         try:
-            return float(value)
+            stamp = float(value)
         except ValueError:
-            try:
-                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-            except (TypeError, ValueError):
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is None:
                 return None
-    return None
+            stamp = date.timestamp()
+        return stamp if math.isfinite(stamp) else None
+    except (OSError, OverflowError, ValueError):
+        return None
 
 
 def _text(value: Any) -> str:
     if isinstance(value, str):
         return value
-    if isinstance(value, list):
-        return " ".join(_text(x) for x in value)
-    if isinstance(value, dict):
-        return " ".join(_text(value.get(k)) for k in ("text", "content", "value", "output_text") if k in value)
-    return ""
+    blocks = value if isinstance(value, list) else [value]
+    return " ".join(
+        block["text"] for block in blocks
+        if isinstance(block, dict) and block.get("type") in (None, "text", "output_text")
+        and isinstance(block.get("text"), str)
+    )
 
 
 def _assistant_event(record: dict[str, Any], raw_session_id: str,
@@ -170,13 +174,18 @@ def _assistant_event(record: dict[str, Any], raw_session_id: str,
     meta = record.get("session_meta") if isinstance(record.get("session_meta"), dict) else {}
     payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
     message = record.get("message") if isinstance(record.get("message"), dict) else {}
+    record_type = record.get("type")
+    if record_type not in (None, "assistant", "message", "response_item"):
+        return None
     sid = (record.get("session_id") or record.get("sessionId") or meta.get("id")
            or payload.get("session_id") or payload.get("sessionId")
            or active_session_id)
     if sid != raw_session_id:
         return None
     item = (record.get("response_item") if isinstance(record.get("response_item"), dict)
-            else payload if record.get("type") == "response_item" else record)
+            else payload if record_type == "response_item" else record)
+    if record_type == "response_item" and item.get("type") not in (None, "message"):
+        return None
     role = item.get("role") or message.get("role") or record.get("role")
     if role != "assistant":
         return None
@@ -187,7 +196,8 @@ def _assistant_event(record: dict[str, Any], raw_session_id: str,
         message.get("text", record.get("text", ""))))))
 
 
-def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float], deadline: float) -> dict[str, float]:
+def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float],
+          deadline: float | None) -> dict[str, float]:
     found: dict[str, float] = {}
     try:
         source = os.stat(transcript_path)
@@ -198,7 +208,7 @@ def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float], dea
             records = 0
             active_session_id: str | None = None
             while True:
-                if records >= _MAX_RECORDS or time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     return {}
                 # Producer-side cap: readline(max+1) never allocates an
                 # unbounded JSONL record even while the transcript grows.
@@ -207,7 +217,8 @@ def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float], dea
                     break
                 records += 1
                 total += len(raw)
-                if len(raw) > _MAX_RECORD_BYTES or total > _MAX_TRANSCRIPT_BYTES:
+                if (records > _MAX_RECORDS or len(raw) > _MAX_RECORD_BYTES
+                        or total > _MAX_TRANSCRIPT_BYTES):
                     return {}
                 try:
                     record = json.loads(raw.decode("utf-8"))
@@ -240,26 +251,26 @@ def _scan(transcript_path: str, raw_session_id: str, acks: dict[str, float], dea
     return found
 
 
-def capture_terminal_receipt(data_dir: str, namespace: str, session_key: str,
-                             raw_session_id: str, *, transcript_path: str | None = None,
-                             receipt_budget_ms: int | None = None,
-                             receipt_ids: set[str] | Callable[[set[str]], set[str]] | None = None) -> dict[str, Any] | None:
-    """Create or return a stable terminal receipt, scanning only on opt-in."""
+def begin_terminal_receipt_locked(
+    data_dir: str, namespace: str, session_key: str, *,
+    transcript_path: str | None, receipt_budget_ms: int | None,
+    receipt_ids: set[str] | Callable[[set[str]], set[str]] | None,
+) -> tuple[dict[str, Any] | None, dict[str, float] | None]:
+    """Persist terminal ownership and snapshot acks before the caller scans."""
     path = receipt_path(data_dir, namespace)
     entries = _read(path, "receipts")
     session_token = _session_token(session_key)
     for entry in entries:
         if entry.get("session") == session_token:
-            return entry
-    budget = int(receipt_budget_ms or 0)
-    deadline = time.monotonic() + min(2500, budget) / 1000.0
-    citations: dict[str, float] = {}
-    status = "not-scanned"
+            return entry, None
     # The Codex terminal fast path deliberately does not even open the
     # acknowledgement journal: it must leave a stable no-credit receipt in a
     # sub-2.5s deadline without a store read.
     acks: dict[str, float] = {}
-    if budget >= _FAST_SCAN_FLOOR_MS:
+    scan_allowed = bool(transcript_path) and (
+        receipt_budget_ms is None or receipt_budget_ms >= _FAST_SCAN_FLOOR_MS
+    )
+    if scan_allowed:
         acks = _acks_for_session(data_dir, session_key)
         if isinstance(receipt_ids, set):
             acks = {k: v for k, v in acks.items() if k in receipt_ids}
@@ -269,18 +280,61 @@ def capture_terminal_receipt(data_dir: str, namespace: str, session_key: str,
                 acks = {k: v for k, v in acks.items() if k in set(allowed or ())}
             except Exception:
                 acks = {}
-    if transcript_path and budget >= _FAST_SCAN_FLOOR_MS:
-        status = "scanned"
-        if acks:
-            citations = _scan(transcript_path, raw_session_id, acks, deadline)
-    receipt = {"acknowledged_ids": sorted(acks), "cited_ids": sorted(citations),
-               # ``citations`` remains a compact private-compatible spelling
-               # for selector callers shipped during the rollout.
-               "citations": sorted(citations), "created_at": time.time(),
-               "session": session_token, "status": status}
+    receipt = {"acknowledged_ids": sorted(acks), "cited_ids": [], "citations": [],
+               "created_at": time.time(), "session": session_token, "status": "not-scanned"}
+    if acks:
+        from host import process_birth_identity
+        receipt.update(status="scanning", owner_pid=os.getpid(),
+                       owner_birth=process_birth_identity(os.getpid()))
     entries.append(receipt)
     entries = entries[-_MAX_RECEIPTS:]
-    return receipt if _write(path, "receipts", entries) else None
+    return (receipt, acks or None) if _write(path, "receipts", entries) else (None, None)
+
+
+def finish_terminal_receipt_locked(
+    data_dir: str, namespace: str, pending: dict[str, Any],
+    citations: dict[str, float], *, scanned: bool,
+) -> dict[str, Any] | None:
+    """Replace only this owner's pending receipt, preserving completed replays."""
+    path = receipt_path(data_dir, namespace)
+    entries = _read(path, "receipts")
+    for index, entry in enumerate(entries):
+        if entry.get("session") != pending["session"]:
+            continue
+        if entry.get("status") != "scanning":
+            return entry
+        if entry != pending:
+            return None
+        completed = {k: v for k, v in entry.items() if k not in {"owner_pid", "owner_birth"}}
+        completed.update(cited_ids=sorted(citations), citations=sorted(citations),
+                         status="scanned" if scanned else "not-scanned")
+        entries[index] = completed
+        return completed if _write(path, "receipts", entries) else None
+    return None
+
+
+def await_terminal_receipt(data_dir: str, namespace: str, pending: dict[str, Any],
+                           receipt_budget_ms: int | None) -> tuple[dict[str, Any] | None, bool]:
+    """Return a settled replay, or identify an abandoned scan without taking its result."""
+    from host import process_alive, process_birth_identity
+
+    if receipt_budget_ms is not None and receipt_budget_ms < _FAST_SCAN_FLOOR_MS:
+        return None, False
+    path = receipt_path(data_dir, namespace)
+    deadline = time.monotonic() + _FAST_SCAN_FLOOR_MS / 1000
+    while True:
+        for entry in _read(path, "receipts"):
+            if entry.get("session") == pending["session"] and entry.get("status") != "scanning":
+                return entry, False
+        pid, birth = pending.get("owner_pid"), pending.get("owner_birth")
+        live = process_alive(pid)
+        actual_birth = process_birth_identity(pid) if live and birth else None
+        if live is False or (actual_birth is not None and actual_birth != birth):
+            return None, True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, False
+        time.sleep(min(0.1, remaining))
 
 
 def citation_counts(data_dir: str, namespace: str) -> dict[str, int]:

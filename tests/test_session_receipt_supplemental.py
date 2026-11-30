@@ -8,11 +8,14 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "memory", "scripts"))
 
-from storelib import session_receipt
+from storelib import delivery_ledger, session_receipt
 
 
 class SessionReceiptSupplementalTest(unittest.TestCase):
@@ -30,10 +33,10 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
         return path
 
     def test_real_claude_and_codex_shapes_require_same_raw_session_and_later_ack(self):
-        sid, key, namespace = "raw-515", "key-515", "project:test"
-        session_receipt.record_acknowledgements_locked(self.data.name, key, {"m-a", "m-b"}, 100.0)
+        sid, namespace = "raw-515", "project:test"
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, {"m-a", "m-b"}, 100.0)
         # A later refresh must not rewrite an earlier acknowledgement.
-        session_receipt.record_acknowledgements_locked(self.data.name, key, {"m-a"}, 200.0)
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, {"m-a"}, 200.0)
         transcript = self._transcript([
             {"type": "assistant", "session_id": sid, "timestamp": 150.0,
              "role": "assistant", "content": "[m-a]"},
@@ -44,8 +47,8 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             {"type": "assistant", "session_id": sid, "timestamp": 270.0,
              "role": "user", "content": "m-a"},
         ])
-        receipt = session_receipt.capture_terminal_receipt(
-            self.data.name, namespace, key, sid, transcript_path=transcript,
+        receipt = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_namespace=namespace, transcript_path=transcript,
             receipt_budget_ms=2500)
         self.assertEqual(receipt["acknowledged_ids"], ["m-a", "m-b"])
         self.assertEqual(receipt["cited_ids"], ["m-a", "m-b"])
@@ -53,25 +56,101 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             self.assertNotIn("other", handle.read())
 
     def test_terminal_repeat_is_stable_and_missing_or_oversize_transcript_never_credits(self):
-        sid, key, namespace = "raw-repeat", "key-repeat", "project:repeat"
-        session_receipt.record_acknowledgements_locked(self.data.name, key, {"m-a"}, 1.0)
-        first = session_receipt.capture_terminal_receipt(
-            self.data.name, namespace, key, sid,
+        sid, namespace = "raw-repeat", "project:repeat"
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, {"m-a"}, 1.0)
+        first = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_namespace=namespace,
             transcript_path=os.path.join(self.data.name, "missing.jsonl"), receipt_budget_ms=2500)
         self.assertEqual(first["cited_ids"], [])
         transcript = self._transcript([{"session_id": sid, "timestamp": 2.0,
                                          "role": "assistant", "content": "m-a"}])
-        self.assertEqual(session_receipt.capture_terminal_receipt(
-            self.data.name, namespace, key, sid, transcript_path=transcript,
+        self.assertEqual(delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_namespace=namespace, transcript_path=transcript,
             receipt_budget_ms=2500), first)
         with open(transcript, "wb") as handle:
             handle.truncate(4 * 1024 * 1024 + 1)
         session_receipt.record_acknowledgements_locked(
             self.data.name, "key-oversize", {"m-a"}, 1.0)
-        later = session_receipt.capture_terminal_receipt(
-            self.data.name, namespace, "key-oversize", sid, transcript_path=transcript,
+        later = delivery_ledger.end_delivery_state(
+            self.data.name, "key-oversize", receipt_namespace=namespace, transcript_path=transcript,
             receipt_budget_ms=2500)
         self.assertEqual(later["cited_ids"], [])
+
+    def test_optional_scan_does_not_hold_the_global_delivery_lock(self):
+        sid = "scan-session"
+        namespace = "project:parallel"
+        delivery_ledger.record(self.data.name, sid, [{"id": "scan-memory"}], "pretool")
+        transcript = self._transcript([])
+
+        def scan(_path, _session, _acks, deadline):
+            self.assertIsNone(deadline)
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                unrelated = worker.submit(delivery_ledger.record_undelivered,
+                                          self.data.name, "other-session",
+                                          [{"id": "other-memory"}], "pretool")
+                self.assertEqual(unrelated.result(timeout=1.5), ["other-memory"])
+            return {"scan-memory": 2.0}
+
+        with patch.object(session_receipt, "_scan", side_effect=scan):
+            receipt = delivery_ledger.end_delivery_state(
+                self.data.name, sid, receipt_namespace=namespace,
+                transcript_path=transcript,
+            )
+        self.assertEqual(receipt["cited_ids"], ["scan-memory"])
+
+    def test_overlapping_terminal_clear_reuses_the_owner_receipt(self):
+        sid = "overlapping-clear"
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, {"m-id"}, 1.0)
+        transcript = self._transcript([])
+        entered, replaying, release = Event(), Event(), Event()
+        await_original = session_receipt.await_terminal_receipt
+
+        def scan(*_args):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return {"m-id": 2.0}
+
+        def await_replay(*args):
+            replaying.set()
+            return await_original(*args)
+
+        def clear():
+            return delivery_ledger.end_delivery_state(
+                self.data.name, sid, receipt_namespace="project:replay", transcript_path=transcript,
+            )
+
+        with patch.object(session_receipt, "_scan", side_effect=scan) as scanner, \
+                patch.object(session_receipt, "await_terminal_receipt", side_effect=await_replay), \
+                ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(clear)
+            try:
+                self.assertTrue(entered.wait(2))
+                second = workers.submit(clear)
+                self.assertTrue(replaying.wait(2))
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=3), second.result(timeout=3))
+            self.assertEqual(first.result()["cited_ids"], ["m-id"])
+            scanner.assert_called_once()
+
+    def test_receipt_counts_assistant_text_blocks_without_tool_or_thinking_blocks(self):
+        sid = "assistant-blocks"
+        memory_ids = {"m-prose", "m-tool", "m-thinking", "m-result"}
+        session_receipt.record_acknowledgements_locked(self.data.name, sid, memory_ids, 1.0)
+        transcript = self._transcript([
+            {"type": "assistant", "sessionId": sid, "timestamp": 2.0,
+             "message": {"role": "assistant", "content": [
+                 {"type": "text", "text": "[m-prose]"},
+                 {"type": "tool_result", "content": "[m-tool]"},
+                 {"type": "thinking", "text": "[m-thinking]"},
+             ]}},
+            {"type": "tool_result", "sessionId": sid, "timestamp": 2.0,
+             "role": "assistant", "text": "[m-result]"},
+        ])
+        receipt = delivery_ledger.end_delivery_state(
+            self.data.name, sid, receipt_namespace="project:blocks", transcript_path=transcript,
+        )
+        self.assertEqual(receipt["cited_ids"], ["m-prose"])
 
 
 if __name__ == "__main__":

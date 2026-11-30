@@ -1645,7 +1645,10 @@ def end_delivery_state(data_dir: str, session_id: str,
     key = _session_key(session_id, principal, harness)
     if not delivery_ended_path(data_dir, key):
         return
+    scan_deadline = (None if receipt_budget_ms is None
+                     else time.monotonic() + receipt_budget_ms / 1000)
     receipt = None
+    acknowledgements = None
     with _delivery_state_lock(data_dir):
         _write_delivery_ended_locked(data_dir, key)
         _clear_delivery_sidecars_locked(data_dir, key)
@@ -1663,19 +1666,30 @@ def end_delivery_state(data_dir: str, session_id: str,
         except OSError:
             pass
         if receipt_namespace:
-            # The first terminal caller owns attribution. Clear the delivery
-            # state before the bounded scan, and keep replays serialized.
-            budget = receipt_budget_ms
-            if budget is None and transcript_path:
-                budget = 2500
             try:
-                receipt = session_receipt.capture_terminal_receipt(
-                    data_dir, receipt_namespace, key, session_id,
-                    transcript_path=transcript_path, receipt_budget_ms=budget,
-                    receipt_ids=receipt_ids)
+                receipt, acknowledgements = session_receipt.begin_terminal_receipt_locked(
+                    data_dir, receipt_namespace, key, transcript_path=transcript_path,
+                    receipt_budget_ms=receipt_budget_ms, receipt_ids=receipt_ids)
             except (OSError, ValueError):
                 pass
-    return receipt
+    if receipt is None or receipt["status"] != "scanning" or not receipt_namespace:
+        return receipt
+    citations = {}
+    scanned = acknowledgements is not None and bool(transcript_path)
+    if scanned:
+        citations = session_receipt._scan(transcript_path, session_id,
+                                          acknowledgements, scan_deadline)
+    else:
+        replay, abandoned = session_receipt.await_terminal_receipt(
+            data_dir, receipt_namespace, receipt, receipt_budget_ms)
+        if not abandoned:
+            return replay
+    try:
+        with _delivery_state_lock(data_dir):
+            return session_receipt.finish_terminal_receipt_locked(
+                data_dir, receipt_namespace, receipt, citations, scanned=scanned)
+    except (OSError, ValueError, DeliveryStateLockError):
+        return None
 
 
 def citation_counts(data_dir: str, namespace: str) -> Dict[str, int]:

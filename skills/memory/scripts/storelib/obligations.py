@@ -60,7 +60,7 @@ def normalize_operation(operation: object) -> str:
     """
     if not isinstance(operation, str):
         return ""
-    text = " ".join(operation.split())
+    text = re.sub(r"[ \t]+", " ", operation.strip(" \t"))
     if not text or len(text) > _MAX_OPERATION or _UNSAFE_OPERATION_RE.search(text):
         return ""
     parts = text.split(" ")

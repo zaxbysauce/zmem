@@ -23,11 +23,11 @@ const hook = path.join(hookDir, "zmem-pretool-recall.sh");
 fs.writeFileSync(hook, "#!/usr/bin/env bash\nprintf child > \"$ZMEM_514_MARKER\"\nprintf '@@ZMEM@@{}\\n'\n", "utf8");
 try { fs.chmodSync(hook, 0o700); } catch { /* Windows is best effort */ }
 
-function invoke(command) {
+function invoke(command, tool = "Bash") {
     const env = { ...process.env, PLUGIN_ROOT: root, ZMEM_514_MARKER: marker,
         ZMEM_HOST: "codex", ZMEM_INJECT: "1", ZMEM_QUERY_CONTEXT: "1" };
     return spawnSync(process.execPath, [launcher, "pretool-recall"], {
-        input: JSON.stringify({ tool_name: "Bash", tool_input: { command } }),
+        input: JSON.stringify({ tool_name: tool, tool_input: { command } }),
         encoding: "utf8", env, timeout: 15000,
     });
 }
@@ -41,6 +41,13 @@ try {
     const hazard = invoke("git stash pop");
     assert.strictEqual(hazard.status, 0, hazard.stderr);
     assert.strictEqual(fs.existsSync(marker), true, "hazard did not reach hook child");
+
+    for (const [command, tool] of [["git status", "Write"], ["cat file\npwd", "Bash"]]) {
+        fs.unlinkSync(marker);
+        const event = invoke(command, tool);
+        assert.strictEqual(event.status, 0, event.stderr);
+        assert.strictEqual(fs.existsSync(marker), true, `${tool} event bypassed the hook child`);
+    }
 } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
 }

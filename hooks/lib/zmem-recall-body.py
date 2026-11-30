@@ -920,6 +920,7 @@ def _query_for(mode: str, event: dict) -> str:
     return value[:_POSTTOOLBATCH_QUERY_CAP]
 
 
+_CHEAP_READ_SHELL_TOOLS = {"bash", "exec_command", "functions.exec_command"}
 _CHEAP_LITERAL_RE = re.compile(r"^[-A-Za-z0-9_./:=]+$")
 _CHEAP_UNSAFE_RE = re.compile(r"[|&;<>`$(){}\[\]\\\r\n]|(?:^|\s)#[^\n]*$")
 
@@ -928,7 +929,7 @@ def _normalize_cheap_read_operation(operation: object) -> str:
     """Accept only simple, known read-only terminal commands."""
     if not isinstance(operation, str):
         return ""
-    text = " ".join(operation.split())
+    text = re.sub(r"[ \t]+", " ", operation.strip(" \t"))
     if (not text or len(text) > 512 or _CHEAP_UNSAFE_RE.search(text)
             or any("=" in part for part in text.split(" "))):
         return ""
@@ -950,7 +951,13 @@ def _normalize_cheap_read_operation(operation: object) -> str:
 
 
 def _pretool_cheap_read(event: dict) -> str:
-    tool_input = event.get("tool_input")
+    tool = event.get("tool") if isinstance(event.get("tool"), dict) else {}
+    name = next((value.strip().lower() for value in (
+        event.get("tool_name"), event.get("toolName"), tool.get("name"), event.get("name")
+    ) if isinstance(value, str) and value.strip()), "")
+    if name not in _CHEAP_READ_SHELL_TOOLS:
+        return ""
+    tool_input = event.get("tool_input") or event.get("toolInput") or tool.get("input") or event.get("arguments")
     if not isinstance(tool_input, dict):
         return ""
     return _normalize_cheap_read_operation(tool_input.get("command") or tool_input.get("cmd"))

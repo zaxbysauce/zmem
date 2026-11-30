@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import shutil
 import sqlite3
 import sys
@@ -79,6 +80,15 @@ class ObligationSupplementalTests(unittest.TestCase):
         expiry = datetime(2026, 1, 1, 12, 0, 1, tzinfo=timezone.utc)
         with patch.object(obligations, "_utc_now", return_value=expiry):
             self.assertIsNone(obligations.eligible_memory(self.conn, NS, "current-row"))
+
+    def test_standalone_gate_admits_only_known_single_command_tools(self):
+        body = runpy.run_path(str(ROOT / "hooks" / "lib" / "zmem-recall-body.py"))
+        gate = body["_pretool_cheap_read"]
+        self.assertEqual(gate({"tool_name": "Bash", "tool_input": {"command": "git status"}}),
+                         "git status")
+        self.assertEqual(gate({"tool_name": "Write", "tool_input": {"command": "git status"}}), "")
+        self.assertEqual(gate({"tool_name": "Bash", "tool_input": {"command": "cat file\npwd"}}), "")
+        self.assertEqual(obligations.normalize_operation("git stash pop\npwd"), "")
 
     def test_preview_backstop_rejects_expired_and_legacy_secret_rows(self):
         self._memory("safe-2", "ordinary recovery guidance")
