@@ -314,27 +314,31 @@ def finish_terminal_receipt_locked(
 
 
 def await_terminal_receipt(data_dir: str, namespace: str, pending: dict[str, Any],
-                           receipt_budget_ms: int | None) -> tuple[dict[str, Any] | None, bool]:
+                           deadline: float | None) -> tuple[dict[str, Any] | None, bool]:
     """Return a settled replay, or identify an abandoned scan without taking its result."""
     from host import process_alive, process_birth_identity
 
-    if receipt_budget_ms is not None and receipt_budget_ms < _FAST_SCAN_FLOOR_MS:
-        return None, False
     path = receipt_path(data_dir, namespace)
-    deadline = time.monotonic() + _FAST_SCAN_FLOOR_MS / 1000
     while True:
-        for entry in _read(path, "receipts"):
-            if entry.get("session") == pending["session"] and entry.get("status") != "scanning":
-                return entry, False
+        entries = _read(path, "receipts")
+        matching = next((entry for entry in entries
+                         if entry.get("session") == pending["session"]), None)
+        if matching is not None and matching.get("status") != "scanning":
+            return matching, False
+        if entries and matching != pending:
+            return None, False
         pid, birth = pending.get("owner_pid"), pending.get("owner_birth")
         live = process_alive(pid)
         actual_birth = process_birth_identity(pid) if live and birth else None
         if live is False or (actual_birth is not None and actual_birth != birth):
             return None, True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None, False
-        time.sleep(min(0.1, remaining))
+        delay = 0.1
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, False
+            delay = min(delay, remaining)
+        time.sleep(delay)
 
 
 def citation_counts(data_dir: str, namespace: str) -> dict[str, int]:

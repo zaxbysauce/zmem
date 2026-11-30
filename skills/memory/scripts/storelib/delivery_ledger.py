@@ -1645,8 +1645,7 @@ def end_delivery_state(data_dir: str, session_id: str,
     key = _session_key(session_id, principal, harness)
     if not delivery_ended_path(data_dir, key):
         return
-    scan_deadline = (None if receipt_budget_ms is None
-                     else time.monotonic() + receipt_budget_ms / 1000)
+    started = time.monotonic()
     receipt = None
     acknowledgements = None
     with _delivery_state_lock(data_dir):
@@ -1674,6 +1673,15 @@ def end_delivery_state(data_dir: str, session_id: str,
                 pass
     if receipt is None or receipt["status"] != "scanning" or not receipt_namespace:
         return receipt
+    scan_deadline = None
+    if receipt_budget_ms is not None:
+        if receipt_budget_ms < session_receipt._FAST_SCAN_FLOOR_MS:
+            return None
+        try:
+            scan_deadline = started + receipt_budget_ms / 1000
+        except OverflowError:
+            # A very large positive budget has no effective clock cutoff.
+            pass
     citations = {}
     scanned = acknowledgements is not None and bool(transcript_path)
     if scanned:
@@ -1681,7 +1689,7 @@ def end_delivery_state(data_dir: str, session_id: str,
                                           acknowledgements, scan_deadline)
     else:
         replay, abandoned = session_receipt.await_terminal_receipt(
-            data_dir, receipt_namespace, receipt, receipt_budget_ms)
+            data_dir, receipt_namespace, receipt, scan_deadline)
         if not abandoned:
             return replay
     try:

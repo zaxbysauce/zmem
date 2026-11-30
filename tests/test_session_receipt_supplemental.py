@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "skills", "memory", "scripts"))
@@ -132,6 +132,30 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             self.assertEqual(first.result(timeout=3), second.result(timeout=3))
             self.assertEqual(first.result()["cited_ids"], ["m-id"])
             scanner.assert_called_once()
+
+    def test_explicit_waiter_can_replay_owner_after_the_fast_hook_window(self):
+        pending = {"session": "opaque", "status": "scanning",
+                   "owner_pid": os.getpid(), "owner_birth": None}
+        completed = {"session": "opaque", "status": "scanned", "cited_ids": ["m-id"]}
+        clock = Mock()
+        clock.monotonic.side_effect = [0.0, 0.0, 3.0]
+        with patch.object(session_receipt, "time", clock), patch.object(
+            session_receipt, "_read", side_effect=[[], [], [completed]],
+        ):
+            receipt = session_receipt.await_terminal_receipt(
+                self.data.name, "project:replay", pending, None,
+            )
+        self.assertEqual(receipt, (completed, False))
+
+        clock.reset_mock(side_effect=True)
+        clock.monotonic.return_value = 3.0
+        with patch.object(session_receipt, "time", clock), patch.object(
+            session_receipt, "_read", return_value=[pending],
+        ):
+            self.assertEqual(session_receipt.await_terminal_receipt(
+                self.data.name, "project:replay", pending, 2.5,
+            ), (None, False))
+        clock.sleep.assert_not_called()
 
     def test_receipt_counts_assistant_text_blocks_without_tool_or_thinking_blocks(self):
         sid = "assistant-blocks"
