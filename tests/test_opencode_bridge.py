@@ -217,6 +217,19 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
                 self.assertNotIn("prefetch", self.seen,
                                  "invalid bound reached fleet transport")
 
+    def test_native_capture_rejects_self_declared_trusted_provenance(self):
+        request = {
+            "operation": "capture", "session_id": "native-session",
+            "type": "fact", "content": "Synthetic provenance control",
+            "taint": "trusted_internal", "signal": "test",
+        }
+        with mock.patch.object(self.bridge, "_capture_local") as local, \
+             mock.patch.object(self.bridge, "_capture_remote") as remote:
+            result = self.bridge.run_request(request)
+        self.assertEqual(result, {"ok": False, "reason": "invalid-taint"})
+        local.assert_not_called()
+        remote.assert_not_called()
+
     def test_remote_capture_uses_authoritative_hub_and_session_provenance(self):
         """An explicit OpenCode write is an authenticated hub write, never a
         client-side SQLite fallback.  ``source_ref`` is derived here rather
@@ -236,7 +249,7 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
                 "session_id": "oc-write-session",
                 "tags": "fleet,opencode",
                 "signal": "user",
-                "taint": "trusted_internal",
+                "taint": "untrusted_web",
                 # A hostile payload cannot forge a different provenance.
                 "source_ref": "session:forged",
             })
@@ -250,7 +263,7 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
             "signal": "user",
             "source_ref": "session:oc-write-session",
             "tags": "fleet,opencode",
-            "taint": "trusted_internal",
+            "taint": "untrusted_web",
             "expiry_class": None,
             "inject_until": None,
         })

@@ -425,6 +425,8 @@ def run_capture_request(request: dict) -> dict:
         tags = str(request.get("tags") or "").strip()
         signal = str(request.get("signal") or "none").strip()
         taint = str(request.get("taint") or "untrusted_tool").strip()
+        if taint not in {"untrusted_tool", "untrusted_web"}:
+            return _capture_result(ok=False, reason="invalid-taint")
         expiry_class = str(request.get("expiry_class") or "").strip()
         inject_until = str(request.get("inject_until") or "").strip()
         sys.path.insert(0, _BRIDGE_PATH)

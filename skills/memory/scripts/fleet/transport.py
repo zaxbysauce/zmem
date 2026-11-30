@@ -621,8 +621,9 @@ class McpHttp:
         if budget_tokens is not None:
             arguments["budget_tokens"] = budget_tokens
             custom_bounds = True
-        return self._envelope_call("prefetch", arguments,
-                                   custom_bounds=custom_bounds)
+        if custom_bounds:
+            return self._envelope_call("prefetch", arguments, custom_bounds=True)
+        return self._envelope_call("prefetch", arguments)
 
     def session_start(self, namespace: str, session_id: str,
                       lane: str = "hermes-provider",

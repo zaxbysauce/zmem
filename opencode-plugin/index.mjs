@@ -813,8 +813,8 @@ export default async function zmemPlugin(input, options = {}) {
           tags: z.string().optional().describe("comma-separated tags"),
           signal: z.enum(["test", "compile", "lint", "reviewer", "user", "none"])
             .optional().describe("grounding signal (default none)"),
-          taint: z.enum(["untrusted_tool", "untrusted_web", "trusted_internal"])
-            .optional().describe("provenance trust origin"),
+          taint: z.enum(["untrusted_tool", "untrusted_web"])
+            .optional().describe("untrusted provenance origin (default untrusted_tool)"),
           expiry_class: z.enum(["endpoint", "setting", "metric"]).optional()
             .describe("required when type is state"),
           inject_until: z.string().optional()

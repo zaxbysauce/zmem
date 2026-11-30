@@ -879,6 +879,11 @@ async function main() {
     const requireFromPlugin = require("module").createRequire(
       path.join(REPO, "opencode-plugin", "package.json"));
     const { z } = requireFromPlugin("zod");
+    const capture = z.object(hooks.tool.zmem_add.args);
+    const fact = { content: "Synthetic provenance control", type: "fact" };
+    ok("zod args: capture accepts untrusted provenance and rejects self-attested trust",
+      capture.safeParse({ ...fact, taint: "untrusted_web" }).success
+      && !capture.safeParse({ ...fact, taint: "trusted_internal" }).success);
     const shapes = [hooks.tool.zmem_recall.args,
       hooks.tool.zmem_session_start.args];
     const allZod = (shape) => Object.values(shape).every(
