@@ -1969,14 +1969,14 @@ and cannot be scheduled as obligations.
 Set `ZMEM_SESSION_RECEIPTS=1` to enable local terminal receipt capture.
 An explicit `store.py delivery-clear --session-id "$SID" --namespace "$NS"
 --transcript "$TRANSCRIPT" --json` also requests a receipt. Terminal cleanup
-finishes before transcript attribution. The Codex fast path keeps its
-existing deadline and records no automatic citation credit when the scan
-would exceed it. Receipts contain acknowledged and cited memory IDs,
-without transcript text.
+finishes before transcript attribution. When the Codex fast path lacks time
+to scan, it records a provisional receipt with no citation credit. The
+explicit command can then capture attribution for that session once. Receipts
+contain acknowledged and cited memory IDs and omit transcript text.
 
 `ZMEM_INJECT_RECEIPT_WEIGHTING=1` adds 0.06 per distinct completed session
 that cited an eligible local row after delivery, with a 0.20 cap. The bonus
-only changes final selection priority. Set `ZMEM_INJECT_ABSTAIN=1` with a
+changes selection priority within the existing result limits. Set `ZMEM_INJECT_ABSTAIN=1` with a
 positive `ZMEM_INJECT_MARGIN` to withhold ordinary candidates when their top
 scores are too close. Decisions and constraints remain eligible. The two
 switches default off. Local obligations and receipts stay outside fleet

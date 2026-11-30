@@ -514,7 +514,9 @@ def _clear_delivery_state(store_py: str, session_id: str,
                     if isinstance(project, str) and project.strip() and _lane() == "codex":
                         args.append("--receipt-project=" + project.strip())
                 args.append("--transcript=" + transcript.strip())
-                args.append("--receipt-budget-ms=" + ("2000" if _lane() == "codex" else "5000"))
+                # Leave headroom inside the existing five-second terminal
+                # child timeout for interpreter startup and cleanup.
+                args.append("--receipt-budget-ms=" + ("2000" if _lane() == "codex" else "3500"))
         subprocess.run(args,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=5, check=False, env=child_env)

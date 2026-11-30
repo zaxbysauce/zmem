@@ -287,6 +287,23 @@ async function testRealLauncher() {
             && recorded.data === dataDir && recorded.store === path.join(dataDir, "store.sqlite")
             && recorded.session === undefined);
 
+        const receiptEnv = baseEnv(pluginRoot, dataDir, marker);
+        receiptEnv.ZMEM_SESSION_RECEIPTS = "1";
+        const receiptResult = runLauncher(pluginRoot, {
+            session_id: "receipt-session", transcript_path: "C:\\tmp\\receipt.jsonl",
+            cwd: "C:\\project\\receipt",
+        }, receiptEnv);
+        const receiptRecords = fs.readFileSync(marker, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
+        const receiptArgv = receiptRecords.at(-1).argv;
+        const budgetArg = receiptArgv.find((arg) => arg.startsWith("--receipt-budget-ms="));
+        const budget = Number((budgetArg || "").slice("--receipt-budget-ms=".length));
+        check("real Codex receipt opt-in forwards transcript/project and bounded fast budget", () =>
+            receiptResult.status === 0 && receiptArgv.includes("delivery-clear")
+            && receiptArgv.includes("--session-id=receipt-session")
+            && receiptArgv.includes("--receipt-project=C:\\project\\receipt")
+            && receiptArgv.includes("--transcript=C:\\tmp\\receipt.jsonl")
+            && Number.isInteger(budget) && budget > 0 && budget < 2500);
+
         const timeoutEnv = baseEnv(pluginRoot, dataDir, marker);
         timeoutEnv.ZMEM_STUB_MODE = "timeout";
         const timeoutResult = runLauncher(pluginRoot, { session_id: "timeout-session" }, timeoutEnv);

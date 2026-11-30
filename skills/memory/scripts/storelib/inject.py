@@ -2193,25 +2193,42 @@ def _receipt_priority(score: float, observations: int) -> float:
     return score + min(0.20, 0.06 * max(0, observations))
 
 
-def _apply_passive_priority(rows, votes, namespace, limit):
-    """Reorder otherwise eligible local rows without changing their relevance."""
+def _apply_passive_priority(rows, votes, namespace, limit, project_namespaces=None):
+    """Reorder eligible ordinary project rows within the original tier cap."""
     if not votes:
         return rows
-    local, other = [], []
-    for row in rows:
-        if row.get("namespace") != namespace or row.get("type") in _PROTECTED_TYPES:
-            other.append(row)
-            continue
-        row = dict(row)
-        count = votes.get(row.get("id"), 0)
-        score = row.get("_score", row.get("confidence", 0))
-        if type(score) in (int, float) and math.isfinite(score) and count:
-            row["_delivery_priority"] = _receipt_priority(score, count)
-        local.append(row)
-    ordered_local = sorted(
-        enumerate(local), key=lambda pair: _row_priority(pair[1], pair[0])
-    )
-    return other + [row for _, row in ordered_local[:limit]]
+    project_namespaces = set(project_namespaces or (namespace,))
+    project = {
+        index: row for index, row in enumerate(rows)
+        if row.get("namespace") in project_namespaces and not row.get("link_of")
+        and not row.get("unfold_hop") and row.get("tier") not in ("cross", "cross_project")
+    }
+    baseline = dict(list(project.items())[:max(0, limit)])
+
+    def is_ordinary_local(row):
+        return row.get("namespace") == namespace and row.get("type") not in _PROTECTED_TYPES
+
+    # Protected and alias rows keep their original project slots. Extra
+    # protected candidates in the overfetch never mint additional slots.
+    kept = {index: row for index, row in baseline.items() if not is_ordinary_local(row)}
+    ordinary = []
+    has_voted_candidate = False
+    for index, row in project.items():
+        if is_ordinary_local(row):
+            count = votes.get(row.get("id"), 0)
+            score = row.get("_score", row.get("confidence", 0))
+            if type(score) in (int, float) and math.isfinite(score) and count:
+                row = {**row, "_delivery_priority": _receipt_priority(score, count)}
+                has_voted_candidate = True
+            ordinary.append((index, row))
+    if has_voted_candidate:
+        ordinary.sort(key=lambda pair: _row_priority(pair[1], pair[0]))
+        kept.update(ordinary[:max(0, limit - len(kept))])
+    else:
+        kept = baseline
+    omitted = {row["id"] for index, row in project.items() if index not in kept}
+    return [kept.get(index, row) for index, row in enumerate(rows)
+            if (index not in project or index in kept) and row.get("link_of") not in omitted]
 
 
 def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
@@ -2229,6 +2246,9 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
             mid = entry["memory_id"]
             if mid in excluded:
                 continue
+            memory = obligations.eligible_memory(conn, namespace, mid)
+            if memory is None:
+                continue
             headline = "READY obligation " + entry["operation"]
             cost = len(f"[{mid}] {headline}\n".encode("utf-8"))
             if cost > remaining:
@@ -2236,6 +2256,7 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
             remaining -= cost
             rows.append({
                 "id": mid, "namespace": namespace, "type": "fact",
+                "confidence": memory["confidence"], "signal": memory["signal"],
                 "content": headline, "_obligation_preview": True,
                 "_delivery_priority": 1.25,
             })
@@ -2254,7 +2275,8 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
             row = obligations.eligible_memory(conn, namespace, mid)
             if row is not None:
                 rows.append({
-                    **row, "_obligation_namespace": namespace, "_delivery_priority": 1.25,
+                    **row, "_obligation_namespace": namespace,
+                    "_obligation_operation": entry["operation"], "_delivery_priority": 1.25,
                 })
     return pending_ids, rows
 
@@ -2863,7 +2885,9 @@ def select_and_budget_for_injection(
         # and evidence membership; failures simply withhold the derived row.
         # This preserves the existing recall path for ordinary rows.
         if local_admission:
-            rows = _apply_passive_priority(rows, votes, namespace, limit)
+            if votes:
+                project_namespaces = recall_module._expand_namespace_aliases(conn, namespace)
+                rows = _apply_passive_priority(rows, votes, namespace, limit, project_namespaces)
             if obligation_rows:
                 recall_module._mask_legacy_card_rows(obligation_rows, conn)
                 secured = recall_module._withhold_credential_rows(obligation_rows)
@@ -3194,7 +3218,7 @@ def select_and_budget_for_injection(
         if local_admission:
             rows = [
                 {key: value for key, value in row.items()
-                 if key not in ("_delivery_priority", "_obligation_namespace",
+                 if key not in ("_delivery_priority", "_obligation_namespace", "_obligation_operation",
                                 "_obligation_preview")}
                 for row in rows
             ]

@@ -76,6 +76,47 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             receipt_budget_ms=2500)
         self.assertEqual(later["cited_ids"], [])
 
+    def test_fast_provisional_receipt_only_upgrades_for_explicit_unbounded_transcript(self):
+        sid, key, namespace = "raw-fast", "key-fast", "project:fast"
+        transcript = self._transcript([{
+            "type": "message", "sessionId": sid, "timestamp": 2.0,
+            "message": {"role": "assistant", "content": "m-fast"},
+        }])
+        session_receipt.record_acknowledgements_locked(
+            self.data.name, key, {"m-fast"}, 1.0)
+        fast, fast_acks = session_receipt.begin_terminal_receipt_locked(
+            self.data.name, namespace, key, transcript_path=transcript,
+            receipt_budget_ms=100, receipt_ids=None)
+        self.assertEqual(fast["status"], "provisional")
+        self.assertIsNone(fast_acks)
+        # A later deadline remains a stable low-budget replay.
+        replay, replay_acks = session_receipt.begin_terminal_receipt_locked(
+            self.data.name, namespace, key, transcript_path=transcript,
+            receipt_budget_ms=5000, receipt_ids=None)
+        self.assertEqual(replay, fast)
+        self.assertIsNone(replay_acks)
+        # Only an explicit no-deadline transcript capture atomically replaces
+        # provisional state with a fresh acknowledged snapshot.
+        pending, acks = session_receipt.begin_terminal_receipt_locked(
+            self.data.name, namespace, key, transcript_path=transcript,
+            receipt_budget_ms=None, receipt_ids=None)
+        self.assertEqual(pending["status"], "scanning")
+        self.assertEqual(set(acks), {"m-fast"})
+        receipt = session_receipt.finish_terminal_receipt_locked(
+            self.data.name, namespace, pending,
+            session_receipt._scan(transcript, sid, acks, float("inf")), scanned=True)
+        self.assertEqual(receipt["cited_ids"], ["m-fast"])
+        stable, stable_acks = session_receipt.begin_terminal_receipt_locked(
+            self.data.name, namespace, key, transcript_path=transcript,
+            receipt_budget_ms=None, receipt_ids=None)
+        self.assertEqual(stable, receipt)
+        self.assertIsNone(stable_acks)
+        foreign, foreign_acks = session_receipt.begin_terminal_receipt_locked(
+            self.data.name, "project:foreign", key, transcript_path=transcript,
+            receipt_budget_ms=None, receipt_ids=set())
+        self.assertEqual(foreign["acknowledged_ids"], [])
+        self.assertIsNone(foreign_acks)
+
     def test_optional_scan_does_not_hold_the_global_delivery_lock(self):
         sid = "scan-session"
         namespace = "project:parallel"

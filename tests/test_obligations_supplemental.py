@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,9 +20,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "memory" / "scripts"))
 
 from storelib.delivery_ledger import _hashed_name, _session_key  # noqa: E402
-from storelib import obligations  # noqa: E402
+from storelib.delivery_ledger import commit_reservation, delivered, record_undelivered, reserve  # noqa: E402
+from storelib import delivery_ledger, obligations  # noqa: E402
 
 NS = "project:obligation-supplemental"
+STORE = ROOT / "skills" / "memory" / "scripts" / "store.py"
+SESSION_START = ROOT / "hooks" / "lib" / "zmem-session-start-payload.py"
 
 
 class ObligationSupplementalTests(unittest.TestCase):
@@ -103,6 +108,141 @@ class ObligationSupplementalTests(unittest.TestCase):
         # This is the renderer backstop seam: an old sidecar bypassing `put`
         # still supplies no preview candidate for the renderer to disclose.
         self.assertEqual(obligations.preview_entries(self.conn, self.tmp, NS, sid), [])
+
+    def test_expired_entries_are_pruned_before_the_cap_is_applied(self):
+        self._memory("safe-cap", "ordinary recovery guidance")
+        sid = "expired-cap"
+        self._legacy_entries(sid, [
+            {"memory_id": "old-%d" % index, "namespace": NS,
+             "operation": "git stash pop", "expires_at": "2000-01-01T00:00:00Z"}
+            for index in range(64)
+        ])
+        obligations.put(self.conn, self.tmp, NS, sid, "safe-cap", "git stash pop",
+                        "2099-01-01T00:00:00Z")
+        self.assertEqual([row["memory_id"] for row in obligations.pending(
+            self.conn, self.tmp, NS, sid)], ["safe-cap"])
+
+    def test_due_marker_allows_one_ack_after_ordinary_delivery(self):
+        self._memory("safe-ack", "ordinary recovery guidance")
+        sid = "ordinary-first"
+        obligations.put(self.conn, self.tmp, NS, sid, "safe-ack", "git stash pop",
+                        "2099-01-01T00:00:00Z")
+        self.assertEqual(record_undelivered(self.tmp, sid, [{"id": "safe-ack", "content": "x"}],
+                                            "pretool"), ["safe-ack"])
+        marked = {"id": "safe-ack", "content": "x", "_obligation_namespace": NS,
+                  "_obligation_operation": "git stash pop"}
+        stale = reserve(self.tmp, sid, [marked], "pretool")
+        self.assertIsInstance(stale, str)
+        obligations.put(self.conn, self.tmp, NS, sid, "safe-ack", "git stash apply",
+                        "2099-01-01T00:00:00Z")
+        self.assertEqual(commit_reservation(self.tmp, stale)["committed"], [])
+        self.assertEqual([row["operation"] for row in obligations.pending(
+            self.conn, self.tmp, NS, sid)], ["git stash apply"])
+
+        obligations.put(self.conn, self.tmp, NS, sid, "safe-ack", "git stash pop",
+                        "2099-01-01T00:00:00Z")
+        reservation = reserve(self.tmp, sid, [marked], "pretool")
+        self.assertIsInstance(reservation, str)
+        second = reserve(self.tmp, sid, [marked], "pretool")
+        self.assertIsInstance(second, str)
+        with patch.object(delivery_ledger, "_publish_segment", return_value=None):
+            self.assertEqual(commit_reservation(self.tmp, reservation)["committed"], [])
+        self.assertEqual([row["memory_id"] for row in obligations.pending(
+            self.conn, self.tmp, NS, sid)], ["safe-ack"])
+        result = commit_reservation(self.tmp, second)
+        self.assertEqual(result["committed"], ["safe-ack"])
+        self.assertFalse(result["duplicate"], result)
+        self.assertEqual(obligations.pending(self.conn, self.tmp, NS, sid), [])
+        self.assertTrue(commit_reservation(self.tmp, second)["duplicate"])
+
+
+class ObligationSessionStartTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="zmem-obligation-start-")
+        self.addCleanup(scratch.cleanup)
+        self.data = Path(scratch.name)
+        self.sid = "preview-session"
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("ZMEM_")}
+        self.env.update(ZMEM_DATA=str(self.data), ZMEM_STORE=str(self.data / "store.sqlite"),
+                        ZMEM_MODELS_DIR=str(self.data / "no-models"),
+                        ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_REKEY="0",
+                        ZMEM_EMBED_PROFILE="fake", ZMEM_INJECT="1", PYTHONUTF8="1")
+
+    def _run(self, script, *args):
+        return subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(script), *args], env=self.env, cwd=ROOT,
+            capture_output=True, text=True, timeout=25,
+        )
+
+    def _cli(self, *args):
+        result = self._run(STORE, *args, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def _add(self):
+        return self._cli("add", "--namespace", NS, "--type", "fact",
+                         "--content", "stash recovery full instruction rare-tail-abalone",
+                         "--signal", "test", "--confidence", "0.9")["id"]
+
+    def _put_args(self, memory_id, operation):
+        return ("obligation", "put", "--namespace", NS, "--session-id", self.sid,
+                "--memory-id", memory_id, "--operation", operation,
+                "--expires-at", "2099-01-01T00:00:00Z")
+
+    def _preview(self):
+        absent = str(self.data / "absent")
+        result = self._run(
+            SESSION_START, absent, absent, str(STORE), str(self.data), str(self.data),
+            str(self.data), NS, "2000", "zcode", str(self.data), absent, self.sid,
+            "{}", "startup", "zcode",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payloads = [
+            json.loads(line.removeprefix("<<<ZMEM_JSON>>>").removesuffix("<<<END>>>"))
+            for line in result.stdout.splitlines()
+            if line.startswith("<<<ZMEM_JSON>>>") and line.endswith("<<<END>>>")
+        ]
+        self.assertTrue(payloads, result.stdout)
+        return "\n".join(
+            event.get("additionalContext", "") or event.get("hookSpecificOutput", {}).get("additionalContext", "")
+            for event in payloads
+        )
+
+    def test_session_start_preview_leaves_pending_and_body_available_by_id(self):
+        memory_id = self._add()
+        self._cli(*self._put_args(memory_id, "git stash pop"))
+        selector = self._cli(
+            "recent", "--namespace", NS, "--limit", "3", "--include-global",
+            "--global-limit", "2", "--no-bump", "--for-injection", "--session-id",
+            self.sid, "--moment", "session_start", "--lane", "zcode",
+        )
+        self.assertIn("READY obligation", selector["rendered"], selector)
+        context = self._preview()
+        self.assertIn("READY obligation", context)
+        self.assertIn(f"[{memory_id}]", context)
+        self.assertIn("git stash pop", context)
+        self.assertNotIn("rare-tail-abalone", context)
+        pending = self._cli("obligation", "list", "--namespace", NS, "--session-id", self.sid)
+        self.assertEqual([entry["memory_id"] for entry in pending["pending"]], [memory_id])
+        self.assertNotIn(memory_id, {entry["id"] for entry in delivered(str(self.data), self.sid)})
+        lookup = self._run(STORE, "get", "--id", memory_id)
+        self.assertEqual(lookup.returncode, 0, lookup.stderr)
+        self.assertIn("rare-tail-abalone", lookup.stdout)
+
+    def test_refused_cli_operation_leaves_existing_sidecar_and_preview_unchanged(self):
+        memory_id = self._add()
+        self._cli(*self._put_args(memory_id, "git stash pop"))
+        filename = _hashed_name(_session_key(self.sid), ".obligations")
+        sidecar = self.data / "ops" / filename
+        before = sidecar.read_bytes()
+        secret_shaped = "AKIAIOSFODNN7EXAMPLE"
+        result = self._run(STORE, *self._put_args(memory_id, f"git stash pop {secret_shaped}"), "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(secret_shaped, result.stdout + result.stderr)
+        self.assertEqual(sidecar.read_bytes(), before)
+        context = self._preview()
+        self.assertIn("READY obligation", context)
+        self.assertNotIn(secret_shaped, context)
 
 
 if __name__ == "__main__":

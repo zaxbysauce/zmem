@@ -197,6 +197,23 @@ def _live_entry(conn: Any, namespace: str, entry: dict[str, str]) -> Optional[di
     return dict(entry)
 
 
+def _unexpired_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
+    now = _utc_now()
+    return [entry for entry in entries
+            if (expiry := _parse_time(entry.get("expires_at"))) is not None and expiry > now]
+
+
+def pending_marker_locked(data_dir: str, namespace: str, session_key: str,
+                          memory_id: str, operation: Optional[str] = None) -> bool:
+    """Whether an unexpired exact pending marker exists (caller owns lock)."""
+    if not (_valid_namespace(namespace) and session_key and _ID_RE.fullmatch(memory_id or "")):
+        return False
+    entries = _unexpired_entries(_read_entries(_obligations_path(data_dir, session_key)))
+    return any(entry["namespace"] == namespace and entry["memory_id"] == memory_id
+               and (operation is None or entry["operation"] == operation)
+               for entry in entries)
+
+
 def put(conn: Any, data_dir: str, namespace: str, session_id: str, memory_id: str,
         operation: str, expires_at: str) -> dict:
     normalized = normalize_operation(operation)
@@ -212,9 +229,13 @@ def put(conn: Any, data_dir: str, namespace: str, session_id: str, memory_id: st
     session_key = _session_key(session_id)
     with _delivery_state_lock(data_dir):
         path = _obligations_path(data_dir, session_key)
-        entries = _read_entries(path)
+        # Expired historical entries never consume the fixed 64-reference
+        # budget.  An expired *new* request remains a successful no-op, which
+        # preserves the public lifecycle contract and C2's expiry fixture.
+        entries = _unexpired_entries(_read_entries(path))
         entries = [old for old in entries if not (old["namespace"] == namespace and old["memory_id"] == memory_id)]
-        entries.append(entry)
+        if expiry > _utc_now():
+            entries.append(entry)
         _write_entries(path, entries)
     return dict(entry)
 
@@ -240,9 +261,10 @@ def _remove_locked(data_dir: str, namespace: str, session_key: str, memory_id: s
         entry["namespace"] == namespace and entry["memory_id"] == memory_id)])
 
 
-def remove_confirmed_locked(data_dir: str, namespace: str, session_key: str, memory_id: str) -> None:
+def remove_confirmed_locked(data_dir: str, namespace: str, session_key: str,
+                            memory_id: str, operation: Optional[str] = None) -> None:
     """Remove a confirmed delivery while the caller already owns the lock."""
-    if _valid_namespace(namespace) and _ID_RE.fullmatch(memory_id or "") and session_key:
+    if pending_marker_locked(data_dir, namespace, session_key, memory_id, operation):
         _remove_locked(data_dir, namespace, session_key, memory_id)
 
 

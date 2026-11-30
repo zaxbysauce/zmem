@@ -260,9 +260,19 @@ def begin_terminal_receipt_locked(
     path = receipt_path(data_dir, namespace)
     entries = _read(path, "receipts")
     session_token = _session_token(session_key)
-    for entry in entries:
+    # A fast hook terminal is intentionally a *provisional* no-credit
+    # record.  It suppresses repeated fast captures, but an operator's later
+    # explicit no-deadline transcript request may replace exactly this state.
+    # Completed, scanning, missing/oversize, and abandoned outcomes never
+    # reopen: their first terminal result remains authoritative.
+    upgrade_provisional = bool(transcript_path) and receipt_budget_ms is None
+    existing_index = None
+    for index, entry in enumerate(entries):
         if entry.get("session") == session_token:
-            return entry, None
+            if entry.get("status") != "provisional" or not upgrade_provisional:
+                return entry, None
+            existing_index = index
+            break
     # The Codex terminal fast path deliberately does not even open the
     # acknowledgement journal: it must leave a stable no-credit receipt in a
     # sub-2.5s deadline without a store read.
@@ -281,12 +291,18 @@ def begin_terminal_receipt_locked(
             except Exception:
                 acks = {}
     receipt = {"acknowledged_ids": sorted(acks), "cited_ids": [], "citations": [],
-               "created_at": time.time(), "session": session_token, "status": "not-scanned"}
+               "created_at": time.time(), "session": session_token,
+               "status": "not-scanned" if scan_allowed else "provisional"}
     if acks:
         from host import process_birth_identity
         receipt.update(status="scanning", owner_pid=os.getpid(),
                        owner_birth=process_birth_identity(os.getpid()))
-    entries.append(receipt)
+    if existing_index is None:
+        entries.append(receipt)
+    else:
+        # This is one atomic rewrite under the caller's delivery-state lock;
+        # no second session can observe a gap or replace a completed result.
+        entries[existing_index] = receipt
     entries = entries[-_MAX_RECEIPTS:]
     return (receipt, acks or None) if _write(path, "receipts", entries) else (None, None)
 
