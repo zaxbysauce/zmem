@@ -5,8 +5,8 @@ plan-critic-required pins (05-fix-plan.md REVISION 3, A1/A2/A3):
 
   PatternParityTest   - the registry's patterns ARE the scrubber's family
                         globs (drift dies loudly).
-  SequencePinTest     - default family enumeration order is exactly the
-                        historical 8-phase scrub order.
+  SequencePinTest     - default family enumeration follows the scrub phases
+                        and preserves the order of the historical families.
   SeamOrderingTest    - a reduced ZMEM_TEST_LEDGER_FAMILIES set skips that
                         family's phase without reordering the rest; drives
                         scrub_ledgers DIRECTLY (cmd_purge's preflight would
@@ -85,11 +85,14 @@ def tearDownModule():  # noqa: N802 - unittest hook
 # silently reorder it).
 EXPECTED_FAMILY_ORDER = [
     "ledger.tmp", "tasktext.tmp", "signals.tmp", "reserve.tmp",
+    "obligations.tmp", "receipt.tmp", "obligations", "ack-history", "session-receipts",
     "reserve", "ledger", "tasktext", "ledger.seg",
 ]
 EXPECTED_PATTERNS = [
     "*.ledger.tmp.*", "*.tasktext.tmp.*", "*.signals.tmp.*",
-    "*.reserve.tmp.*", "resv-*.reserve", "*.ledger", "*.tasktext",
+    "*.reserve.tmp.*", "*.obligations.tmp.*", ".zmem-receipt-*",
+    "*.obligations", "*.ack-history", "*.session-receipts",
+    "resv-*.reserve", "*.ledger", "*.tasktext",
     "*.ledger.seg.*",
 ]
 
@@ -170,23 +173,20 @@ def _make_glob_recorder():
 
 
 class PatternParityTest(unittest.TestCase):
-    """Registry values are exactly the scrubber's historical family globs."""
+    """Every registered family is paired with its exact scrub glob."""
 
     def test_registry_patterns_match_historical_literals(self):
         _purge_storelib_modules()
         from storelib import purge as purge_mod
         try:
             reg = purge_mod.SUPPORTED_DELIVERY_FAMILIES
-            self.assertEqual(sorted(reg.values()),
-                             sorted(EXPECTED_PATTERNS))
-            self.assertEqual(sorted(reg.keys()),
-                             sorted(EXPECTED_FAMILY_ORDER))
+            self.assertEqual(list(reg.items()), list(zip(EXPECTED_FAMILY_ORDER, EXPECTED_PATTERNS)))
         finally:
             _purge_storelib_modules()
 
 
 class SequencePinTest(unittest.TestCase):
-    """Default enumeration order == the historical 8-phase scrub order."""
+    """The scrubber visits each known family in the pinned phase order."""
 
     def test_default_glob_sequence_is_historical_order(self):
         _purge_storelib_modules()

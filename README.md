@@ -1949,6 +1949,55 @@ cost of a recall (interpreter/imports, sqlite_vec, model/tokenizer read+hash,
 session construction, inference, SQL) against a fresh fixture store; it refuses
 to open an existing store and forces `ZMEM_MODEL_AUTODOWNLOAD=0`.
 
+#### Local obligations and passive recall receipts
+
+Use the local store CLI to schedule an existing memory for a related command.
+The namespace and session must match. Pick a future RFC 3339 timestamp and
+use the actual bounded operation, such as `git stash pop`.
+
+```bash
+python skills/memory/scripts/store.py obligation put --namespace "$NS" --session-id "$SID" --memory-id "$MID" --operation "git stash pop" --expires-at "$DEADLINE" --json
+python skills/memory/scripts/store.py obligation list --namespace "$NS" --session-id "$SID" --json
+```
+
+Use `complete` or `cancel` with the same scope and memory ID to remove the
+pending reference. SessionStart can show up to three ready headlines.
+`store.py get --id "$MID"` reads the associated memory. A headline or clipped
+row earns no delivery credit. Recognized cheap read operations are skipped
+and cannot be scheduled as obligations.
+
+A pending obligation reserves that memory for its matching operation in the
+session's passive recall. Explicit lookups remain available. The standard hook
+completes the marker when it publishes the delivery locally, before the host
+consumes the hook response. Callers that reserve delivery explicitly complete
+the marker when they acknowledge the reservation.
+
+Set `ZMEM_SESSION_RECEIPTS=1` to enable local terminal receipt capture.
+An explicit `store.py delivery-clear --session-id "$SID" --namespace "$NS"
+--transcript "$TRANSCRIPT" --json` also requests a receipt. Terminal cleanup
+finishes before transcript attribution. When the Codex fast path lacks time
+to scan, it records a provisional receipt with no citation credit. The
+explicit command can then capture attribution for that session once. Receipts
+contain acknowledged and cited memory IDs and omit transcript text.
+The store keeps bounded local acknowledgement IDs and timestamps so an
+explicit clear can attribute earlier deliveries even when automatic terminal
+receipts were disabled. Scheduled sidecar maintenance can remove idle receipt
+indexes after the configured age limit. An unexpired obligation survives that
+maintenance until its own deadline.
+
+If the transcript scan hits a limit, a partial receipt credits only verified
+citations. A receipt without a trustworthy scan reports `not-scanned`. If
+namespace lookup fails transiently, an explicit clear can retry attribution.
+
+`ZMEM_INJECT_RECEIPT_WEIGHTING=1` adds 0.06 per distinct completed session
+that cited an eligible local row after delivery, with a 0.20 cap. The bonus
+changes selection priority within the existing result limits. Set `ZMEM_INJECT_ABSTAIN=1` with a
+positive `ZMEM_INJECT_MARGIN` to withhold ordinary candidates when their top
+scores are too close. Decisions and constraints remain eligible. The two
+switches default off. Local obligations and receipts stay outside fleet
+and offline exchange. A configured abstention margin can apply to the
+selector's eligible results without any local receipt state.
+
 #### Recall reuse (issue #474, default OFF)
 
 Identical successful recall work can be reused in-process instead of

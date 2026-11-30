@@ -107,6 +107,8 @@ CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     ("ZMEM_INJECT_FLOOR_TRUST", "inject"),
     ("ZMEM_INJECT_FLOOR_USER_GLOBAL", "inject"),
     ("ZMEM_INJECT_MARGIN", "inject"),
+    ("ZMEM_INJECT_ABSTAIN", "inject"),
+    ("ZMEM_INJECT_RECEIPT_WEIGHTING", "inject"),
     ("ZMEM_CTX_BUDGET", "inject"),
     ("ZMEM_INJECT_TOKEN_BUDGET", "inject"),
     ("ZMEM_CAPTURE", "inject"),

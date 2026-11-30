@@ -32,7 +32,7 @@
 
 const { spawn, execFileSync } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
-const { existsSync, mkdirSync, appendFileSync, readFileSync } = require("fs");
+const { existsSync, mkdirSync, appendFileSync, readFileSync, statSync } = require("fs");
 const { join, dirname, basename, resolve, delimiter } = require("path");
 const { homedir } = require("os");
 const { performance } = require("perf_hooks");
@@ -468,6 +468,23 @@ function _decisionLogDir(env) {
         || join(homedir(), ".zmem");
 }
 
+function appendCheapReadDecision(meta, env = process.env) {
+    try {
+        const path = join(_decisionLogDir(env), "zmem-decisions.log");
+        const rawId = _firstNonEmptyString(meta.session_id, meta.sessionId, env.ZMEM_SESSION);
+        const sid = Array.from(rawId.slice(0, 256))
+            .slice(0, 128).join("").replace(/[^A-Za-z0-9._-]/gu, "_") || "unknown";
+        const line = `[${Math.floor(Date.now() / 1000)}] zmem-hook status=silent reason=cheap-read `
+            + `ids=[] all=[] sid=${sid} moment=pretool\n`;
+        const cap = readPositiveIntMs(env, "ZMEM_BG_LOG_MAX_BYTES", 262144, () => {});
+        const stat = statSync(path, { throwIfNoEntry: false });
+        // The normal hook owns rotation. This fast path only appends while
+        // the active file has room, and never spawns a logging child.
+        if ((stat && !stat.isFile()) || (stat?.size || 0) + Buffer.byteLength(line) > cap) return;
+        appendFileSync(path, line, "utf8");
+    } catch { /* Best-effort logging cannot change hook admission. */ }
+}
+
 // Append the launcher-side outer-timeout decision record. Returns the
 // structured record (the tests/fixtures/timeout/expected_timeout.json shape);
 // a log-write failure fails open (the record is still returned, the hook
@@ -675,6 +692,43 @@ function prepareHookPayload(host, hookName, stdinBuf, meta) {
         input: Buffer.from(JSON.stringify(normalized), "utf8"),
         meta: normalized,
     };
+}
+
+// Positive admission only: these commands cannot change repository state and
+// do not need a recall child.  This deliberately declines quoting, expansion,
+// redirection and every shell compound rather than attempting to parse Bash.
+const CHEAP_READ_SHELL_TOOLS = new Set(["bash", "exec_command", "functions.exec_command"]);
+
+function normalizeCheapReadOperation(value) {
+    if (typeof value !== "string" || /[\r\n]/.test(value)) return "";
+    const text = value.replace(/[ \t]+/g, " ").replace(/^ | $/g, "");
+    if (!text || text.length > 512 || /[|&;<>`$(){}[\]\\\r\n]/.test(text)
+        || /(^|\s)#[^\n]*$/.test(text)) return "";
+    const parts = text.split(" ");
+    if (parts.some((part) => !part || part.includes("="))) return "";
+    const literal = (part) => /^[-A-Za-z0-9_./:=]+$/.test(part);
+    if (parts[0] === "pwd") return parts.length === 1 ? "pwd" : "";
+    if (parts[0] === "ls") return parts.slice(1).every(literal) ? text : "";
+    if (parts[0] === "git") {
+        if (parts.length === 2 && parts[1] === "status") return text;
+        if (parts.length === 3 && parts[1] === "status"
+            && new Set(["--short", "--porcelain", "--branch", "-s"]).has(parts[2])) return text;
+        return "";
+    }
+    if (new Set(["cat", "head", "tail"]).has(parts[0])
+        && parts.length >= 2 && parts.slice(1).every(literal)) return text;
+    return "";
+}
+
+function cheapReadOperation(meta) {
+    if (!meta || typeof meta !== "object") return "";
+    const name = [meta.tool_name, meta.toolName, meta.tool && meta.tool.name, meta.name]
+        .find((part) => typeof part === "string" && part.trim());
+    if (!name || !CHEAP_READ_SHELL_TOOLS.has(name.trim().toLowerCase())) return "";
+    const input = meta.tool_input || meta.toolInput || (meta.tool && meta.tool.input)
+        || meta.arguments || {};
+    if (!input || typeof input !== "object") return "";
+    return normalizeCheapReadOperation(input.command || input.cmd || "");
 }
 
 // --- Detached evidence writer ------------------------------------------------
@@ -908,6 +962,18 @@ function runCodexSessionEndFastPath(meta, options = {}) {
         else if (typeof child.on === "function") child.on(event, handler);
         else throw new TypeError("store child is not an event emitter");
     };
+    // Receipt parsing is opt-in and local-only. Use a namespace already
+    // resolved by the hook, or let the store use the delivery history.
+    const receiptArgs = (() => {
+        if (childEnv.ZMEM_SESSION_RECEIPTS !== "1" || (childEnv.ZMEM_REMOTE_URL || "").trim()) return [];
+        const transcript = meta && typeof meta.transcript_path === "string" ? meta.transcript_path.trim() : "";
+        if (!transcript) return [];
+        const budget = Math.max(1, Math.min(2400, Math.floor(remaining - CODEX_SESSION_END_OUTPUT_MARGIN_MS)));
+        if (budget <= 0) return [];
+        const knownNamespace = typeof options.namespace === "string" ? options.namespace.trim() : "";
+        const scope = knownNamespace ? [`--namespace=${knownNamespace}`] : [];
+        return scope.concat([`--transcript=${transcript}`, `--receipt-budget-ms=${budget}`]);
+    })();
 
     return new Promise((resolvePromise) => {
         let child = null;
@@ -965,7 +1031,7 @@ function runCodexSessionEndFastPath(meta, options = {}) {
             activeCandidate = candidateIndex;
             try {
                 child = spawnFn(pythonCandidates[candidateIndex],
-                    [storePy, "delivery-clear", `--session-id=${sessionId}`], {
+                    [storePy, "delivery-clear", `--session-id=${sessionId}`, ...receiptArgs], {
                     env: childEnv,
                     stdio: "ignore",
                     cwd: root,
@@ -2052,11 +2118,24 @@ async function main() {
                 execFileSync, spawn, { deadline: CODEX_SESSION_END_TARGET_MS,
                     now: elapsedProcessMs });
         }
-        const fastPath = await runCodexSessionEndFastPath(meta, { onTimeout: emit });
+        const fastPath = await runCodexSessionEndFastPath(meta, {
+            onTimeout: emit,
+            namespace: captureEnv && captureEnv.ZMEM_NAMESPACE,
+        });
         if (fastPath.reason === "no-budget") {
             process.stderr.write("zmem: Codex SessionEnd fast path skipped: no remaining budget\n");
         }
         emit();
+        return;
+    }
+    // Do this before canonical environment construction: namespace resolution
+    // can launch an interpreter, so even an empty shell hook would defeat the
+    // admission guarantee.  Only the terminal pretool shape is eligible.
+    if ((hookName === "pretool" || hookName === "pre-tool-use" || hookName === "pretool-recall")
+        && cheapReadOperation(meta)) {
+        appendCheapReadDecision(meta);
+        process.stdout.write("{}\n");
+        process.exit(0);
         return;
     }
     const prepared = prepareHookPayload(host, hookName, stdinBuf, meta);
@@ -2312,6 +2391,8 @@ module.exports = {
     hookEventNameFor,
     normalizeCodexFailurePayload,
     prepareHookPayload,
+    normalizeCheapReadOperation,
+    cheapReadOperation,
     failureSignals,
     safeJsonStringify,
     resolvePython,

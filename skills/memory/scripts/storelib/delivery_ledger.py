@@ -770,6 +770,8 @@ def _reduce_entries(base: List[Dict[str, Any]],
                 by_id[eid] = e
                 continue
             if _entry_replaces(cur, e):
+                if cur.get("_obligation_namespace") and not e.get("_obligation_namespace"):
+                    e = {**e, "_obligation_namespace": cur["_obligation_namespace"]}
                 by_id[eid] = e
     cutoff = now - _window_s()
     merged: List[Dict[str, Any]] = []
@@ -1193,8 +1195,36 @@ def _entries_for(rows: List[Dict[str, Any]], moment: str, now: float,
         # that only ever recorded query-matched rows.
         if eligible is not None:
             entry["bump_eligible"] = rid in eligible
+        namespace = r.get("_obligation_namespace")
+        if isinstance(namespace, str) and namespace:
+            entry["_obligation_namespace"] = namespace
+            operation = r.get("_obligation_operation")
+            if isinstance(operation, str) and operation:
+                entry["_obligation_operation"] = operation
+            if (generation := r.get("_obligation_generation")) is not None:
+                entry["_obligation_generation"] = generation
         entries.append(entry)
     return entries
+
+
+def _confirm_publication_locked(data_dir: str, key: str,
+                                entries: List[Dict[str, Any]], now: float) -> None:
+    """Record credit for a successfully published segment under the terminal lock."""
+    if _delivery_state_ended(data_dir, key):
+        return
+    from storelib import obligations, session_receipt
+
+    try:
+        session_receipt.record_acknowledgements_locked(
+            data_dir, key, [entry["id"] for entry in entries], now)
+        for entry in entries:
+            namespace = entry.get("_obligation_namespace")
+            if namespace:
+                obligations.remove_confirmed_locked(
+                    data_dir, namespace, key, entry["id"], entry.get("_obligation_operation"),
+                    entry.get("_obligation_generation"))
+    except OSError:
+        pass
 
 
 def record(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
@@ -1242,6 +1272,12 @@ def record(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
     if not entries:
         return
     seg = _publish_segment(data_dir, key, entries)
+    if seg is not None:
+        try:
+            with _delivery_state_lock(data_dir):
+                _confirm_publication_locked(data_dir, key, entries, now)
+        except DeliveryStateLockError:
+            pass
     # Issue #320 (0.118.0): the compaction drain runs even when THIS call's
     # publication failed — a failed step cancels nothing else; segments
     # already on disk still merge. The lock-free reaper then bounds on-disk
@@ -1266,14 +1302,15 @@ def record_undelivered(data_dir: str, session_id: str,
                        bump_eligible_ids: Optional[Iterable[str]] = None,
                        principal: Optional[str] = None,
                        harness: Optional[str] = None,
-                       refresh_delivered: bool = False) -> List[str]:
+                       refresh_delivered: bool = False, *,
+                       _acknowledge_obligation: bool = False) -> List[str]:
     """Admit-once record (issue #362 via issue #284, T-05).
 
     Returns the ids THIS call admitted (first deliveries); a concurrent
     winner's ids come back as [] (the loser observes already-delivered).
     LOCKING CONTRACT: the delivery-state lock is acquired once and the
-    in-lock critical section is the delivered() read + `_publish_segment`
-    for the kept entries ONLY — never `_try_compact` (host.acquire_lock
+    in-lock critical section reads delivered(), publishes kept entries and
+    confirms their publication. It never calls `_try_compact` (host.acquire_lock
     is O_EXCL and non-reentrant; a nested acquire would burn the bounded
     wait). Compaction runs after release, exactly as record() does. On
     lock-timeout the acquire retries for up to 2 s total, then proceeds
@@ -1304,7 +1341,7 @@ def record_undelivered(data_dir: str, session_id: str,
     if not entries:
         return []
 
-    def _critical() -> List[str]:
+    def _critical(*, locked: bool) -> List[str]:
         current = {e["id"]: e
                    for e in delivered(data_dir, key, now=now)
                    if isinstance(e, dict) and isinstance(e.get("id"), str)}
@@ -1312,7 +1349,20 @@ def record_undelivered(data_dir: str, session_id: str,
         refresh: List[Dict[str, Any]] = []
         for e in entries:
             cur = current.get(e["id"])
-            if cur is None:
+            reserved_obligation = _acknowledge_obligation and e.get("_obligation_namespace")
+            if reserved_obligation:
+                if not locked or _delivery_state_ended(data_dir, key):
+                    continue
+                from storelib import obligations
+
+                if not obligations.pending_marker_locked(
+                        data_dir, reserved_obligation, key, e["id"], e.get("_obligation_operation"),
+                        e.get("_obligation_generation")):
+                    continue
+                # This acknowledges a new obligation even if the underlying
+                # memory previously had an ordinary delivery in this session.
+                fresh.append(e)
+            elif cur is None:
                 fresh.append(e)
             elif refresh_delivered and _entry_replaces(cur, e):
                 refresh.append(e)
@@ -1320,21 +1370,22 @@ def record_undelivered(data_dir: str, session_id: str,
         if not keep:
             return []
         seg = _publish_segment(data_dir, key, keep)
-        if seg is None:
-            # Publication failed (the module's fail-open posture): report
-            # the ids as admitted so the caller does not retry-record.
-            return [e["id"] for e in fresh]
-        return [e["id"] for e in fresh]
+        if seg is not None and locked:
+            _confirm_publication_locked(data_dir, key, keep, now)
+        # Preserve legacy fail-open admission for ordinary rows. Due markers
+        # require this call's confirmed publication before ACK reports success.
+        return [e["id"] for e in fresh
+                if seg is not None or not (_acknowledge_obligation and e.get("_obligation_namespace"))]
 
     deadline = time.monotonic() + 2.0
     while True:
         try:
             with _delivery_state_lock(data_dir):
-                admitted = _critical()
+                admitted = _critical(locked=True)
             break
         except DeliveryStateLockError:
             if time.monotonic() >= deadline:
-                admitted = _critical()  # lock-free fallback, fresh re-read
+                admitted = _critical(locked=False)
                 break
             time.sleep(0.05)
     # PR #396 review round 2: the drain runs on EVERY routed record call —
@@ -1449,13 +1500,42 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
     ttl = _reservation_ttl_s()
     _reap_expired_reservations(data_dir, now)
     current = {e["id"] for e in delivered(data_dir, key, now=now)}
+    # A due obligation is deliberately allowed through once even if the same
+    # row was ordinarily delivered earlier in this session.  This exception is
+    # narrow: under the shared lock an exact, unexpired marker must still be
+    # present.  It never broadens ordinary re-reservation behavior.
+    due_obligations = set()
+    obligation_rows = [r for r in rows if isinstance(r, dict)
+                       and isinstance(r.get("id"), str)
+                       and isinstance(r.get("_obligation_namespace"), str)]
+    if obligation_rows:
+        try:
+            from storelib import obligations
+            with _delivery_state_lock(data_dir):
+                for row in obligation_rows:
+                    if obligations.pending_marker_locked(
+                            data_dir, row["_obligation_namespace"], key, row["id"],
+                            row.get("_obligation_operation"), row.get("_obligation_generation")):
+                        due_obligations.add(row["id"])
+        except (DeliveryStateLockError, ImportError):
+            due_obligations.clear()
     eligible = (None if bump_eligible_ids is None
                 else set(bump_eligible_ids))
     fuel = []
     for r in rows:
         rid = r.get("id") if isinstance(r, dict) else None
-        if isinstance(rid, str) and rid and rid not in current:
+        if isinstance(rid, str) and rid:
+            obligation_namespace = r.get("_obligation_namespace")
+            if rid not in due_obligations and (obligation_namespace or rid in current):
+                continue
             entry = {"id": rid, "text": entry_text(r)}
+            if isinstance(obligation_namespace, str) and obligation_namespace:
+                entry["_obligation_namespace"] = obligation_namespace
+                operation = r.get("_obligation_operation")
+                if isinstance(operation, str) and operation:
+                    entry["_obligation_operation"] = operation
+                if (generation := r.get("_obligation_generation")) is not None:
+                    entry["_obligation_generation"] = generation
             if eligible is not None:
                 entry["bump"] = rid in eligible
             fuel.append(entry)
@@ -1539,7 +1619,10 @@ def commit_reservation(data_dir: str, reservation_id: str,
         # only mean the ids are already delivered). Exit-2 refusal
         # convention; the sidecar is NOT marked committed.
         raise ValueError("reservation has no committable rows")
-    rows = [{"id": row.get("id"), "content": row.get("text", "")}
+    rows = [{"id": row.get("id"), "content": row.get("text", ""),
+             "_obligation_namespace": row.get("_obligation_namespace"),
+             "_obligation_operation": row.get("_obligation_operation"),
+             "_obligation_generation": row.get("_obligation_generation")}
             for row in sidecar_rows]
     # Reconstruct the #136/#250 query-matched subset from the sidecar's
     # bump flags. A sidecar with no flag at all is a reserve() call that
@@ -1555,7 +1638,8 @@ def commit_reservation(data_dir: str, reservation_id: str,
         data_dir, str(data.get("session_id", "")), rows,
         str(data.get("moment", "")), now=now,
         bump_eligible_ids=bump_ids,
-        principal=data.get("principal"), harness=data.get("harness"))
+        principal=data.get("principal"), harness=data.get("harness"),
+        _acknowledge_obligation=True)
     # Issue #321 (0.118.0): an empty admission on an UNCOMMITTED sidecar can
     # only mean the ids are already delivered — a previous incarnation of
     # this same ack died (caller-deadline kill) between its ledger admission
@@ -1604,26 +1688,77 @@ def clear(data_dir: str, session_id: str,
 
 def end_delivery_state(data_dir: str, session_id: str,
                        principal: Optional[str] = None,
-                       harness: Optional[str] = None) -> None:
+                       harness: Optional[str] = None, *,
+                       receipt_namespace: Optional[str] = None,
+                       transcript_path: Optional[str] = None,
+                       receipt_budget_ms: Optional[int] = None,
+                       receipt_ids: Any = None) -> Optional[Dict[str, Any]]:
     """Terminal SessionEnd clear with an idempotent per-session marker."""
     key = _session_key(session_id, principal, harness)
     if not delivery_ended_path(data_dir, key):
         return
+    started = time.monotonic()
+    receipt = None
+    acknowledgements = None
     with _delivery_state_lock(data_dir):
         _write_delivery_ended_locked(data_dir, key)
         _clear_delivery_sidecars_locked(data_dir, key)
-    # Issue #336 AC1: the session is OVER, so the raw-id-keyed .tasktext
-    # stash dies with it. Keyed on the RAW session id (tasktext_path hashes
-    # the raw id at park time — cli passes args.session_id raw), NOT the
-    # composite ledger key above; a keyed-session clear that derived the
-    # hash from principal|harness|sid would silently miss the parked file.
-    # Fail-open: an unlink failure never fails the terminal clear.
+        from storelib import obligations, session_receipt
+
+        try:
+            obligations.clear_for_session_locked(data_dir, key)
+        except OSError:
+            pass
+        # Issue #336: .tasktext is keyed by the raw session id.
+        try:
+            tp = tasktext_path(data_dir, session_id)
+            if tp:
+                os.unlink(tp)
+        except OSError:
+            pass
+        if receipt_namespace:
+            try:
+                receipt, acknowledgements = session_receipt.begin_terminal_receipt_locked(
+                    data_dir, receipt_namespace, key, transcript_path=transcript_path,
+                    receipt_budget_ms=receipt_budget_ms, receipt_ids=receipt_ids)
+            except (OSError, ValueError):
+                pass
+    if receipt is None or receipt["status"] != "scanning" or not receipt_namespace:
+        return receipt
+    scan_deadline = None
+    if receipt_budget_ms is not None:
+        if receipt_budget_ms < session_receipt._FAST_SCAN_FLOOR_MS:
+            return None
+        try:
+            scan_deadline = started + receipt_budget_ms / 1000
+        except OverflowError:
+            # A very large positive budget has no effective clock cutoff.
+            pass
+    citations = {}
+    scanned = False
+    if acknowledgements is not None and transcript_path:
+        citations, scanned = session_receipt._scan(transcript_path, session_id,
+                                                   acknowledgements, scan_deadline)
+    else:
+        replay, abandoned = session_receipt.await_terminal_receipt(
+            data_dir, receipt_namespace, receipt, scan_deadline)
+        if not abandoned:
+            return replay
     try:
-        tp = tasktext_path(data_dir, session_id)
-        if tp and os.path.exists(tp):
-            os.unlink(tp)
-    except OSError:
-        pass
+        with _delivery_state_lock(data_dir):
+            return session_receipt.finish_terminal_receipt_locked(
+                data_dir, receipt_namespace, receipt, citations, scanned=scanned)
+    except (OSError, ValueError, DeliveryStateLockError):
+        return None
+
+
+def citation_counts(data_dir: str, namespace: str) -> Dict[str, int]:
+    """Completed receipt citation counts for the scoped selector bonus."""
+    try:
+        from storelib import session_receipt
+        return session_receipt.citation_counts(data_dir, namespace)
+    except (ImportError, OSError, ValueError):
+        return {}
 
 
 def _load_tasktext(path: Optional[str], now: float) -> List[Dict[str, Any]]:

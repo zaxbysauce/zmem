@@ -1,9 +1,9 @@
 """Single-process temporal-isolation canary (issue #389 item 4, collated
 trace 248-389-temporal-asof-integrity).
 
-Runs the affected temporal/env-writing test modules in ONE pytest
-invocation TWICE — the second time with the module order SWAPPED — and
-fails on any nonzero exit. The driver-level env below pins the
+Runs each related group of temporal or env-writing tests together twice,
+reverses its module order on the second run, and fails on any nonzero exit.
+The driver-level env below pins the
 IMPORT-FROZEN constants (the first storelib import in the process freezes
 them regardless of module order): the shared store path, the shared link
 threshold, and model-absence. ZMEM_EMBED_PROFILE is deliberately NOT
@@ -42,6 +42,17 @@ TEMPORAL_MODULES = [
     # ZMEM_TEST_REAL_MODELS_DIR provides the pinned minilm — the dedicated
     # test-real-model CI job). The one-process isolation contract does not
     # cover it; its env hygiene is exercised by the main per-file lane.
+]
+
+AUDIT_SUBPROCESS_MODULES = [
+    # These frozen acceptance fixtures each replace the process's guard
+    # paths at import and run their actual store work in isolated children.
+    # Exercise them together in both orders without replacing the shared
+    # in-process store pins needed by the temporal modules below.
+    "tests/test_audit_tool_gate.py",
+    "tests/test_audit_selection_policy.py",
+    "tests/test_obligations.py",
+    "tests/test_session_receipt.py",
 ]
 
 ENV_WRITING_MODULES = [
@@ -96,6 +107,7 @@ def _run_order(label: str, modules: list[str], scratch: str) -> int:
     env["ZMEM_DATA"] = scratch
     env["ZMEM_LINK_THRESHOLD"] = "1.01"
     env["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+    env["ZMEM_MODELS_DIR"] = os.path.join(scratch, "no-models")
     env.pop("ZMEM_TEST_NOW", None)      # no frozen clock
     env.pop("ZMEM_EMBED_PROFILE", None)  # per-class, call-time
     env["PYTHONUTF8"] = "1"
@@ -124,7 +136,8 @@ def main() -> int:
     # success with reduced coverage after a rename/removal.  (The trace
     # probe keeps a skip lane for its pre-implementation base leg; this
     # committed runner pins the shipped contract.)
-    missing = [m for m in PYTEST_MODULES if not (REPO_ROOT / m).is_file()]
+    missing = [m for m in PYTEST_MODULES + AUDIT_SUBPROCESS_MODULES
+               if not (REPO_ROOT / m).is_file()]
     if missing:
         print(f"[canary] FAIL: declared modules absent from the tree: "
               f"{missing}")
@@ -135,9 +148,11 @@ def main() -> int:
         return 1
 
     scratch = tempfile.mkdtemp(prefix="zmem-isolation-canary-")
-    rc_a = _run_order("order-A", modules, scratch)
-    rc_b = _run_order("order-B", list(reversed(modules)), scratch)
-    ok = rc_a == 0 and rc_b == 0
+    orders = [("order-A", modules), ("order-B", list(reversed(modules))),
+              ("audit-A", AUDIT_SUBPROCESS_MODULES),
+              ("audit-B", list(reversed(AUDIT_SUBPROCESS_MODULES)))]
+    results = [_run_order(label, order, scratch) for label, order in orders]
+    ok = all(result == 0 for result in results)
     print("ISOLATION-CANARY:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

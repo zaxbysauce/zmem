@@ -520,6 +520,19 @@ class DisabledWindowClassificationTest(_JoinFixture, unittest.TestCase):
     off", never a retrieval miss. Pre-#133 every disabled line collapsed
     into missed and a disabled box reported a false miss_rate=1.0."""
 
+    def test_cheap_read_does_not_extend_retrieval_window_or_mask_a_miss(self):
+        self._fixture()
+        earlier = self.now - 7200
+        self._bg_log([
+            _bg_line(earlier, [], reason="below-bar", status="silent"),
+            _bg_line(self.now, [], reason="cheap-read", status="silent"),
+        ])
+        report = self._run()
+        self.assertEqual(report["bg_log_decision_lines"], 2)
+        self.assertEqual(report["cheap_read_decisions"], 1)
+        self.assertEqual(report["bg_log_period"], [earlier, earlier])
+        self.assertEqual(report["counts"]["missed"], 1)
+
     def test_disabled_only_window_is_switch_off_not_miss(self):
         self._fixture()
         self._bg_log([

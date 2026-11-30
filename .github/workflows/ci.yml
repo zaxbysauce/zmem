@@ -630,7 +630,7 @@ jobs:
 
   # Issue #389 item 4 (AC9): the single-process isolation canary lane. The
   # per-file loop above proves every suite green STANDALONE; this lane
-  # proves the SAME 27 env-writing/temporal suites green in ONE pytest
+  # proves the same registered env-writing and temporal suites green in one pytest
   # process, TWICE — the second run with the module order SWAPPED — pinning
   # the one-process isolation contract: driver-pinned import-frozen
   # constants (shared ZMEM_STORE scratch, ZMEM_LINK_THRESHOLD=1.01,

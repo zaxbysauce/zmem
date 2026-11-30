@@ -1,0 +1,17 @@
+[
+  ["  pwd\t", "pwd"],
+  ["  git\t status\t --short  ", "git status --short"],
+  ["git status --branch", "git status --branch"],
+  ["git status --short --branch", ""],
+  ["ls -la docs/", "ls -la docs/"],
+  ["cat README.md", "cat README.md"],
+  ["head -n 3 README.md", "head -n 3 README.md"],
+  ["tail", ""],
+  ["cat \"some file\"", ""],
+  ["pwd docs", ""],
+  ["pwd\nls", ""],
+  ["ls # comment", ""],
+  ["ls option=value", ""],
+  ["git stash pop", ""],
+  [null, ""]
+]

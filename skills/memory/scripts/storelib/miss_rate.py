@@ -79,6 +79,11 @@ _ATTR_LANES = (
     "claude", "codex", "zcode", "deepseek", "hermes-provider", "hermes-compat",
 )
 _ATTR_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+try:
+    from schema_meta import INJECT_REASON_CHEAP_READ
+except ImportError:
+    INJECT_REASON_CHEAP_READ = "cheap-read"
 _ATTR_TOKEN_RE = re.compile(r"(?:^|\s)(?:lane|ver|t_ms)=")
 _REPORT_LANES = tuple(sorted(_ATTR_LANES))
 _REPORT_MOMENTS = tuple(sorted(
@@ -1007,6 +1012,12 @@ def run_miss_report(store_path, db_path=None, transcripts=(),
     # compatible: it still parses the active log (and its rotations) here.
     lines = (list(decision_lines) if decision_lines is not None
              else parse_bg_log(bg_log_path))
+    # A cheap read records a pretool skip with no retrieval opportunity.
+    # Count it separately so it neither dilutes retrieval telemetry nor
+    # masks an unrelated failed tool in the same session.
+    log_decision_count = len(lines)
+    lines = [ln for ln in lines if ln.get("reason") != INJECT_REASON_CHEAP_READ]
+    cheap_read_decisions = log_decision_count - len(lines)
     # An injection line is EITHER writer A's explicit reason=injected OR
     # writer B's legacy shape (status=injected with no reason field — the
     # session-start writer's pre-#114 form; it now emits reason= too, but
@@ -1442,7 +1453,8 @@ def run_miss_report(store_path, db_path=None, transcripts=(),
         "store": str(store.resolve()),
         "data_dir": data_dir,
         "bg_log_path": bg_log_path,
-        "bg_log_decision_lines": len(lines),
+        "bg_log_decision_lines": log_decision_count,
+        "cheap_read_decisions": cheap_read_decisions,
         "bg_log_period": period,
         "failures_examined": len(failures),
         "failures_truncated": failures_truncated,

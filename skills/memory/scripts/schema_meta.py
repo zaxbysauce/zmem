@@ -390,6 +390,8 @@ PROTECTED_INJECT_TYPES = ("decision", "constraint")
 # behavior, while operators can roll out the documented 0.05 threshold via
 # ``ZMEM_INJECT_MARGIN`` without changing the schema.
 INJECT_MARGIN_ENV = "ZMEM_INJECT_MARGIN"
+INJECT_ABSTAIN_ENV = "ZMEM_INJECT_ABSTAIN"
+INJECT_RECEIPT_WEIGHTING_ENV = "ZMEM_INJECT_RECEIPT_WEIGHTING"
 INJECT_MARGIN_DEFAULT = 0.0
 
 # Memory `signal` enum. All write surfaces validate against this tuple. Ordered
@@ -610,6 +612,9 @@ INJECT_REASON_INJECTED = "injected"
 # retrieval/gate/budget fact. Deliberately kept OUT of
 # INJECT_SILENT_REASONS so the classifier's closed set stays untouched.
 INJECT_REASON_DISABLED = "disabled"
+
+# Pretool admission shortcut. No retrieval or silent-pool classification ran.
+INJECT_REASON_CHEAP_READ = "cheap-read"
 
 # Vec0 KNN over-fetch factor (issue #58, 3.1). Default 8; the recall path
 # over-fetches by this factor before namespace-filtering so a foreign

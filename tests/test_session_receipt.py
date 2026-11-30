@@ -31,6 +31,7 @@ Run: python tests/test_session_receipt.py   (repo convention, no pytest)
 
 from __future__ import annotations
 import atexit
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import shutil
@@ -284,6 +285,98 @@ class SessionReceiptTest(unittest.TestCase):
             "must use DIFFERENT matched boundary markers (base signature: "
             "the two deliveries are byte-identical); both deliveries used "
             "%r" % (markers["delivery-a"],))
+
+    def test_delivery_clear_receipt_counts_acknowledged_same_session_assistant_only(self):
+        """#515 receipt IDs come from acked rows and later assistant use."""
+        def seed(label: str) -> tuple[str, str]:
+            marker = uuid.uuid4().hex[:8]
+            query = (
+                "receipt ledger acknowledged stash recovery %s marker %s"
+                % (label, marker)
+            )
+            result = self._cli(
+                "add", "--namespace", NS, "--type", "fact",
+                "--content", query,
+                "--signal", "test", "--confidence", "0.9", "--json",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[:300])
+            return str(json.loads(result.stdout)["id"]), query
+
+        cited_id, cited_query = seed("acknowledged")
+        quoted_id, quoted_query = seed("quoted")
+
+        sid = "audit515-receipt-" + uuid.uuid4().hex[:10]
+
+        def reserve(query: str, expected_id: str, exclude: tuple[str, ...] = ()) -> str:
+            exclusion_args = tuple(arg for mid in exclude for arg in ("--exclude", mid))
+            result = self._cli(
+                "prefetch", "--query", query, "--namespace", NS,
+                "--session-id", sid, "--moment", "user_prompt",
+                "--lane", "codex", "--for-injection", "--json", "--reserve",
+                "--global-limit", "0",
+                *exclusion_args,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[:300])
+            envelope = json.loads(result.stdout)
+            seen_ids = [
+                str(row.get("id")) for row in envelope.get("results", [])
+                if isinstance(row, dict) and row.get("id")
+            ]
+            seen_ids.extend(str(value) for value in envelope.get("candidate_ids", []))
+            self.assertIn(expected_id, seen_ids, "prefetch did not select its row")
+            reservation = envelope.get("reservation")
+            self.assertTrue(reservation, "prefetch --reserve did not mint a reservation")
+            return str(reservation)
+
+        for query, mid, other in (
+            (cited_query, cited_id, quoted_id),
+            (quoted_query, quoted_id, cited_id),
+        ):
+            reservation = reserve(query, mid, (other,))
+            ack = self._cli("prefetch-ack", "--reservation", reservation)
+            self.assertEqual(ack.returncode, 0, ack.stderr[:300])
+            self.assertEqual(json.loads(ack.stdout).get("committed"), [mid])
+        reserved_id, reserved_query = seed("unacknowledged")
+        reserve(reserved_query, reserved_id)
+
+        transcript = self.tmp / "claude-transcript.jsonl"
+        after_ack = datetime.now(timezone.utc)
+        earlier = (after_ack - timedelta(minutes=1)).isoformat()
+        later = after_ack.isoformat()
+        events = [
+            {"type": "message", "role": "assistant", "sessionId": sid,
+             "timestamp": earlier, "text": "early mention %s" % quoted_id},
+            {"type": "message", "role": "user", "sessionId": sid,
+             "timestamp": later, "text": "user mention %s" % quoted_id},
+            {"type": "message", "role": "assistant", "sessionId": sid,
+             "timestamp": later,
+             "text": "assistant used %s %s" % (cited_id, reserved_id)},
+            {"type": "message", "role": "assistant", "sessionId": "other-session",
+             "timestamp": later, "text": "other session used %s" % quoted_id},
+        ]
+        transcript.write_text(
+            "\n".join(json.dumps(event) for event in events) + "\n",
+            encoding="utf-8",
+        )
+
+        clear_args = (
+            "delivery-clear", "--session-id", sid, "--namespace", NS,
+            "--transcript", str(transcript), "--json",
+        )
+        first = self._cli(*clear_args)
+        self.assertEqual(
+            first.returncode, 0, "delivery clear exited %d: %.230s"
+            % (first.returncode, first.stderr)
+        )
+        first_payload = json.loads(first.stdout)
+        receipt = first_payload.get("receipt")
+        self.assertIsInstance(receipt, dict)
+        self.assertEqual(set(receipt.get("acknowledged_ids", [])), {cited_id, quoted_id})
+        self.assertEqual(receipt.get("cited_ids"), [cited_id])
+
+        repeat = self._cli(*clear_args)
+        self.assertEqual(repeat.returncode, 0, repeat.stderr[:300])
+        self.assertEqual(json.loads(repeat.stdout).get("receipt"), receipt)
 
 
 def test_prefetch_uses_a_fresh_matched_boundary_on_each_delivery():

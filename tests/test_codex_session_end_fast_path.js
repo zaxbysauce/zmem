@@ -243,7 +243,8 @@ function baseEnv(pluginRoot, dataDir, marker) {
     const env = { ...process.env };
     for (const key of ["ZMEM_HOST", "ZMEM_ROOT", "ZMEM_DATA", "ZMEM_STORE", "ZMEM_SESSION",
         "PLUGIN_ROOT", "PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR",
-        "ZCODE_PLUGIN_ROOT", "ZCODE_PROJECT_DIR", "ZMEM_PYTHON", "ZMEM_BASH_PATH"]) {
+        "ZCODE_PLUGIN_ROOT", "ZCODE_PROJECT_DIR", "ZMEM_PYTHON", "ZMEM_BASH_PATH",
+        "ZMEM_REMOTE_URL", "ZMEM_SESSION_RECEIPTS"]) {
         delete env[key];
     }
     Object.assign(env, {
@@ -286,6 +287,34 @@ async function testRealLauncher() {
             && recorded.argv[1] === "--session-id=live-session"
             && recorded.data === dataDir && recorded.store === path.join(dataDir, "store.sqlite")
             && recorded.session === undefined);
+
+        const receiptEnv = baseEnv(pluginRoot, dataDir, marker);
+        receiptEnv.ZMEM_SESSION_RECEIPTS = "1";
+        const receiptResult = runLauncher(pluginRoot, {
+            session_id: "receipt-session", transcript_path: "C:\\tmp\\receipt.jsonl",
+            cwd: "C:\\project\\receipt",
+        }, receiptEnv);
+        const receiptRecords = fs.readFileSync(marker, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
+        const receiptArgv = receiptRecords.at(-1).argv;
+        const budgetArg = receiptArgv.find((arg) => arg.startsWith("--receipt-budget-ms="));
+        const budget = Number((budgetArg || "").slice("--receipt-budget-ms=".length));
+        check("real Codex receipt opt-in forwards transcript and bounded fast budget", () =>
+            receiptResult.status === 0 && receiptArgv.includes("delivery-clear")
+            && receiptArgv.includes("--session-id=receipt-session")
+            && !receiptArgv.some((arg) => arg.startsWith("--receipt-project="))
+            && receiptArgv.includes("--transcript=C:\\tmp\\receipt.jsonl")
+            && Number.isInteger(budget) && budget > 0 && budget < 2500);
+
+        const remoteResult = runLauncher(pluginRoot, {
+            session_id: "remote-receipt-session", transcript_path: "C:\\tmp\\receipt.jsonl",
+            cwd: "C:\\project\\receipt",
+        }, { ...receiptEnv, ZMEM_REMOTE_URL: "https://example.invalid" });
+        const remoteRecords = fs.readFileSync(marker, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
+        const remoteArgv = remoteRecords.at(-1).argv;
+        check("real Codex remote cleanup omits local receipt arguments", () =>
+            remoteResult.status === 0 && remoteRecords.length === receiptRecords.length + 1
+            && remoteArgv.length === 2 && remoteArgv[0] === "delivery-clear"
+            && remoteArgv[1] === "--session-id=remote-receipt-session");
 
         const timeoutEnv = baseEnv(pluginRoot, dataDir, marker);
         timeoutEnv.ZMEM_STUB_MODE = "timeout";

@@ -797,6 +797,11 @@ SUPPORTED_DELIVERY_FAMILIES: dict[str, str] = {
     "tasktext.tmp": "*.tasktext.tmp.*",
     "signals.tmp": "*.signals.tmp.*",
     "reserve.tmp": "*.reserve.tmp.*",
+    "obligations.tmp": "*.obligations.tmp.*",
+    "receipt.tmp": ".zmem-receipt-*",
+    "obligations": "*.obligations",
+    "ack-history": "*.ack-history",
+    "session-receipts": "*.session-receipts",
     "reserve": "resv-*.reserve",
     "ledger": "*.ledger",
     "tasktext": "*.tasktext",
@@ -966,6 +971,73 @@ def scrub_ledgers(data_dir: Path, drop_ids: set[str],
             stats["tmp_removed"] += 1
         except OSError:
             pass
+
+    # Interrupted atomic writes have no committed state to preserve.
+    for token in ("obligations.tmp", "receipt.tmp"):
+        for path in _family(token):
+            try:
+                path.unlink()
+                stats["tmp_removed"] += 1
+            except FileNotFoundError:
+                pass
+
+    from storelib import obligations, session_receipt
+
+    folded_needles = tuple(_fold_needle(needle) for needle in needles)
+    for token, key, cap in (("obligations", None, obligations._MAX_BYTES),
+                            ("ack-history", "acks", session_receipt._MAX_ACK_BYTES),
+                            ("session-receipts", "receipts", session_receipt._MAX_RECEIPT_BYTES)):
+        for path in _family(token):
+            try:
+                with path.open("rb") as stream:
+                    data = stream.read(cap + 1)
+            except FileNotFoundError:
+                continue
+            if len(data) > cap:
+                raise ValueError(f"{token} sidecar exceeds its byte limit")
+            doc = json.loads(data)
+            rows = doc if key is None else doc.get(key) if isinstance(doc, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError(f"invalid {token} sidecar")
+            kept = []
+            changed = False
+            for row in rows:
+                if isinstance(row, dict):
+                    if token == "obligations":
+                        operation = _ascii_fold(str(row.get("operation") or ""))
+                        memory_id = row.get("memory_id")
+                        if ((isinstance(memory_id, str) and memory_id in drop_ids)
+                                or any(needle in operation for needle in folded_needles)):
+                            changed = True
+                            stats["entries_dropped"] += 1
+                            continue
+                    elif (token == "ack-history" and isinstance(row.get("id"), str)
+                          and row["id"] in drop_ids):
+                        changed = True
+                        stats["entries_dropped"] += 1
+                        continue
+                    elif token == "session-receipts":
+                        receipt_changed = False
+                        for field in ("acknowledged_ids", "cited_ids", "citations"):
+                            ids = row.get(field)
+                            if isinstance(ids, list):
+                                filtered = [value for value in ids if not isinstance(value, str) or value not in drop_ids]
+                                receipt_changed |= len(filtered) != len(ids)
+                                row[field] = filtered
+                        if receipt_changed and row.get("status") == "scanning":
+                            # The scan runs outside this lock. Retire its
+                            # pre-purge acknowledgement snapshot before replay.
+                            row["status"] = "provisional"
+                            row.pop("owner_pid", None)
+                            row.pop("owner_birth", None)
+                        changed |= receipt_changed
+                kept.append(row)
+            if changed:
+                if key is None:
+                    _atomic_write_json(str(path), kept)
+                elif not session_receipt._write(str(path), key, kept):
+                    raise OSError(f"failed to scrub {token} sidecar")
+                stats["files_scrubbed"] += 1
     # Issue #284 (T-05): reservation sidecars carry entry_text fuel, so
     # they follow the FULL ledger scrub law (drop_ids AND folded-needle
     # entries removed; an emptied reservation file is deleted) — otherwise
