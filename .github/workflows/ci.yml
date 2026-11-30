@@ -35,12 +35,11 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Successful-run durations 2026-09-29..10-18: windows max 151 min (median
-    # 58, p95 78, next-highest 104); ubuntu max 26 min. ubuntu gets 60 (>2x
-    # its max) so a hung leg fails in an hour; every other label, Windows
-    # included, gets 240 (1.5x the Windows max, rounded up), so a renamed
-    # runner label falls back to the generous bound, never the tight one.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 60 || 240 }}
+    # The Ubuntu leg reached the old 60-minute limit twice on PR #562,
+    # once in the Node suites after Python passed. Allow 90 minutes while
+    # retaining a finite limit. Windows and unrecognized runner labels
+    # retain 240 minutes (historical Windows maximum: 151 minutes).
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 90 || 240 }}
     # Least-privilege token scope (#37 L13). This workflow runs on push/PR
     # (never pull_request_target), uses no secrets, and only needs to read the
     # repo to check it out — so scope the GITHUB_TOKEN to read-only. `actions:
