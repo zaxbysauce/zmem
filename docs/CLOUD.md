@@ -625,6 +625,15 @@ original peer file is the only copy). Other refusals, such as a secret-like
 `source_ref`, keep their redacted quarantine record so they stay reviewable
 and replayable. `--strict` refuses the whole file on an unredactable value.
 
+Operator-side argument values stay out of the shell (issue #517): `update`
+reads its content and source reference from `--content-file` / `--source-ref-file`
+(strict UTF-8, byte-exact), the `hygiene` report passes each value through an
+`.owner`-marked sidecar next to the report instead of quoting it into a
+command, and its per-shell command updates the `none` row with that row's own
+content. Nothing here changes what a remote client sends: the queued-operation
+payload still carries the value itself, and `--content-file` is resolved by the
+local CLI before the operation is built.
+
 **A peer is never authoritative over a row it did not author.** Where the
 boundary is authorship rather than namespace, the summary counts it
 separately from the namespace gate: `authorship_refused=N` (on top of

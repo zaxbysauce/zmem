@@ -64,6 +64,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and backups are unchanged. A peer import now always applies the `auto`
   secret policy; a peer value that cannot be redacted is refused with no
   copy written, not even to the quarantine ledger (#505).
+- Operator commands no longer carry argument values as shell text. `update`
+  accepts `--content-file FILE` and `--source-ref-file FILE`, read as strict
+  UTF-8 with no newline translation (exit 2 before any write when the file is
+  missing or not UTF-8); `--content -` keeps its stdin form. The `hygiene`
+  action plan now targets each `signal=none` row with that row's own content
+  (it previously substituted the grounded row's content), writes the content
+  and the proof reference to `.owner`-marked UTF-8 sidecars beside the report
+  (or in `$ZMEM_DATA`, or the temp directory — the first plain-ASCII path)
+  and renders a command per shell (`cmd`, `PowerShell`, `both`); a pre-existing
+  file or marker that is not its own sidecar is refused. Restore's rollback
+  hints are rendered per shell the same way. `purge --scrub-backups` no longer
+  requires `--out-dir`: it scrubs the store's default backup directory
+  (`$ZMEM_BACKUP_DIR`, else `<store dir>/backups`) and prints the directory
+  first (#517).
 - Local and remote store adds and updates now exit 2 for whitespace-only or
   Unicode format-only content. Queued blank operations return `bad_op` on
   apply, including previously queued adds. Secret rescan can still repair a

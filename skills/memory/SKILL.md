@@ -1750,8 +1750,8 @@ Legacy rows already stranded under a near-miss namespace
 
 ### update / invalidate — append-only revision and contradiction corrections (v9, issue #59)
 ```
-<interpreter> <store.py> update --id <full-uuid> --content "<new content>" \
-  [--namespace NS] [--type ...] [--tags ...] [--source-ref ...] [--confidence F]
+<interpreter> <store.py> update --id <full-uuid> (--content "<new content>" | --content - | --content-file FILE) \
+  [--namespace NS] [--type ...] [--tags ...] [--source-ref ... | --source-ref-file FILE] [--confidence F]
   [--signal ...] [--taint ...] [--capture-mode manual|reviewed|auto]
   [--expiry-class <endpoint|setting|metric>] [--inject-until <UTC ISO8601>]
   [--no-dedup]
@@ -1760,6 +1760,14 @@ Legacy rows already stranded under a near-miss namespace
 - **`update`** is append-only knowledge revision: it creates a NEW live row with the
   new content, tombstones the target row (`superseded_at=now, valid_until=now,
   supersede_reason='updated'`), and links the new row back to it via `update_of`.
+  The new content and the source reference can come from files instead of the
+  command line (issue #517): `--content-file FILE` and `--source-ref-file FILE`
+  read a UTF-8 file byte-exactly (no newline translation, CRLF kept), so a value
+  that a shell would reshape — quotes, `%`, `!`, newlines, non-ASCII text, a
+  payload near the content cap — arrives unchanged. A missing or invalid UTF-8
+  file exits 2 before anything is written. `--content -` keeps its stdin form
+  (UTF-8, CRLF normalized to LF). Each pair is mutually exclusive and exactly
+  one of `--content`/`--content-file` is required.
   Namespace/type/tags/source_ref/confidence/signal inherit from the target unless
   overridden; the old row's content is NEVER mutated. An unknown or
   already-superseded id is refused (exit 2, nothing written). Dedup runs against
@@ -2792,7 +2800,7 @@ run.
 
 ### purge — durably remove a memory's content (issue #255)
 ```
-<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups --out-dir DIR] [--json]
+<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups [--out-dir DIR]] [--json]
 ```
 `update`/`invalidate` **tombstone** a row — the plaintext survives in the row,
 the FTS index, side tables, derived copies and ledger files. `purge` is the
@@ -2865,8 +2873,11 @@ What one purge does:
 Vector erasure is fail-closed: when a `memory_vec` table exists, purge must
 load sqlite-vec and verify that no vector rows remain for the deleted ids. If
 the extension cannot be loaded, the purge refuses rather than claiming the
-vectors were erased. `--scrub-backups --out-dir DIR` also requires DIR to be
-an existing local directory.
+vectors were erased. `--scrub-backups` scrubs the directory `--out-dir` names,
+or, when it is omitted, the store's default backup directory (`$ZMEM_BACKUP_DIR`,
+else `<store dir>/backups`) — the same directory `backup` and `restore` use
+(issue #517); the resolved directory is printed before anything is touched.
+That directory must be an existing local directory.
 
 Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
@@ -4217,8 +4228,20 @@ Operator workflow:
    **dry-run rekey** (`rekey-namespace --dry-run`) if namespaces must move.
 
 4. **Mutation boundary.** The action plan emits `store.py update ...`
-   commands as REVIEW ARTIFACTS — verbatim and unquoted by contract, so read
-   them before running anything; it executes nothing. Every proposed upgrade
+   commands as REVIEW ARTIFACTS, labelled per shell (`cmd`, `PowerShell`, or
+   `both`), so read them before running anything; it executes nothing. The
+   command updates the `none` row with THAT ROW'S OWN content and raises its
+   signal (issue #517) — it never writes the grounded row's content over it.
+   The content and the proof reference never appear as shell text: each is
+   written to a UTF-8 sidecar file (`.zmem-hygiene-<id>-content.txt` and
+   `.zmem-hygiene-<id>-source-ref.txt` beside the report, or in `$ZMEM_DATA`,
+   or the system temp directory — the first of those whose path is plain
+   ASCII) and the command reads them with `--content-file`/`--source-ref-file`.
+   Each sidecar carries an `.owner` marker; a pre-existing file or marker that
+   is not a sidecar this command wrote for the same id is refused (exit 2,
+   `[zmem] hygiene: refusing pre-existing unrelated sidecar ...`), and the
+   report's own directory must already exist. The report is still read-only
+   for the store: only these sidecars are written. Every proposed upgrade
    requires a live later grounded row, a live `supports`/`updates`/
    `extends`/`derives` link, a non-empty proof source reference, and a
    justification. A rerun omits a target whose current row is superseded.

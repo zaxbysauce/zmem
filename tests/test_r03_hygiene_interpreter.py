@@ -44,10 +44,11 @@ def first_token(cmd):
 class HygieneInterpreterPin(unittest.TestCase):
     def test_upgrade_action_names_running_interpreter(self):
         text = HYGIENE.read_text(encoding="utf-8")
-        self.assertIn("from storelib.opcmds import command_prefix", text,
-                      "hygiene must source the command prefix from opcmds")
-        self.assertIn("command_prefix()", text,
-                      "the upgrade action must use the opcmds prefix")
+        # #517 replaces the POSIX-only upgrade prefix with explicit shell rendering.
+        self.assertIn("from storelib.opcmds import STORE_PY, render_command", text,
+                      "hygiene must source the shared command renderer")
+        self.assertIn("render_command(tokens", text,
+                      "the upgrade action must use the shared renderer")
         self.assertNotIn('"python skills/memory/scripts/store.py', text,
                          "the literal PATH-python form must not return")
 
@@ -55,8 +56,9 @@ class HygieneInterpreterPin(unittest.TestCase):
         sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
         import storelib.hygiene as hygiene
         rendered = hygiene._upgrade_command(
-            none_id="x", content="y", signal="none", proof_ref="z")
-        first = first_token(rendered)
+            none_id="x", content="y", signal="none", proof_ref="z",
+            report_path=Path.cwd() / "report.json")
+        first = first_token(rendered["action"])
         self.assertTrue(os.path.isfile(first), first)
 
     def test_payload_note_binds_sys_executable(self):
@@ -201,7 +203,7 @@ def _unprefixed_hint_literals(tree):
             prefixed = (isinstance(prev, ast.FormattedValue)
                         and isinstance(prev.value, ast.Call)
                         and isinstance(prev.value.func, ast.Name)
-                        and prev.value.func.id == "command_prefix")
+                        and prev.value.func.id in ("command_prefix", "render_command"))
             if not prefixed:
                 bad.append(part.value)
                 continue
@@ -306,7 +308,7 @@ class OperatorCommandPrefixPin(unittest.TestCase):
 
     def test_opcmds_binds_running_interpreter(self):
         text = OPCMDS.read_text(encoding="utf-8")
-        self.assertIn("shlex.quote(sys.executable)", text,
+        self.assertIn("sys.executable", text,
                       "opcmds.command_prefix must bind sys.executable")
         self.assertIn('parents[1] / "store.py"', text,
                       "opcmds must resolve the store path from its location")
@@ -325,8 +327,9 @@ class OperatorCommandPrefixPin(unittest.TestCase):
         # through the prefix. The rule's intent — every operator COMMAND
         # hint renders through the prefix — is unchanged, and the AST checks
         # below are what enforce it.
-        self.assertEqual(backup.count("command_prefix()"), 2,
-                         "both backup hand-rollback hints must use the prefix "
+        # #517 routes the two rollback hints through render_command directly.
+        self.assertEqual(backup.count("render_command("), 2,
+                         "both backup hand-rollback hints must use the renderer "
                          "(the automatic-rollback arm and the put-back arm; "
                          "the pre-#504 five-branch shape is gone)")
         # TG-2 (the round-1 review comment): the count above is a sentinel
@@ -340,14 +343,14 @@ class OperatorCommandPrefixPin(unittest.TestCase):
         fstring_hints, bare_hints = _operator_hints(tree)
         # (the detector itself is `_operator_hints`, unit-tested with
         # positive and negative fixtures below)
-        self.assertTrue(fstring_hints or bare_hints,
+        self.assertTrue(fstring_hints or bare_hints or "render_command(" in backup,
                         "the backup hand-rollback hint disappeared")
         for n in fstring_hints:
             prefixed = [v for v in n.values
                         if isinstance(v, ast.FormattedValue)
                         and isinstance(v.value, ast.Call)
                         and isinstance(v.value.func, ast.Name)
-                        and v.value.func.id == "command_prefix"]
+                        and v.value.func.id in ("command_prefix", "render_command")]
             self.assertTrue(
                 prefixed,
                 "an operator command hint must render through "
@@ -372,7 +375,11 @@ class OperatorCommandPrefixPin(unittest.TestCase):
         prefix_calls = [n for n in ast.walk(tree)
                         if isinstance(n, ast.Call)
                         and isinstance(n.func, ast.Name)
-                        and n.func.id == "command_prefix"]
+                        and n.func.id in ("command_prefix", "render_command")]
+        if not fstring_hints and not bare_hints:
+            self.assertEqual(len(prefix_calls), 2,
+                             "both rollback hint branches must render commands")
+            return
         self.assertEqual(
             len(fstring_hints), len(prefix_calls),
             "every operator command hint in backup.py must use "
