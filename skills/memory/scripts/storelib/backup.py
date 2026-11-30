@@ -1372,6 +1372,18 @@ def _sqlite_column_names(staged, table):
         conn.close()
 
 
+def require_v1_memory_columns(conn: sqlite3.Connection) -> None:
+    """Reject stores missing columns that the migration chain assumes exist."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(memory)")}
+    required = ("id", "namespace", "type", "content", "tags", "source_ref",
+                "source_hash", "confidence", "signal", "valid_from",
+                "superseded_at", "ingestion_ts", "retrieval_count",
+                "last_retrieved")
+    missing = [name for name in required if name not in columns]
+    if missing:
+        raise RuntimeError("memory lacks the v1 columns: " + ", ".join(missing))
+
+
 def verify_staged_store_shape(staged: Path) -> None:
     """Verify a migrated private copy against an independently built store."""
     from storelib import schema
@@ -1842,15 +1854,7 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             if "memory" not in names or "meta" not in names:
                 raise RuntimeError("not a zmem store (no memory/meta tables)")
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(memory)")}
-            v1 = ("id", "namespace", "type", "content", "tags", "source_ref",
-                  "source_hash", "confidence", "signal", "valid_from",
-                  "superseded_at", "ingestion_ts", "retrieval_count",
-                  "last_retrieved")
-            missing = [c for c in v1 if c not in cols]
-            if missing:
-                raise RuntimeError(
-                    "memory lacks the v1 columns: %s" % ", ".join(missing))
+            require_v1_memory_columns(conn)
             stamp_row = conn.execute(
                 "SELECT value FROM meta WHERE key=?", (SCHEMA_VERSION_KEY,)).fetchone()
             if not stamp_row:

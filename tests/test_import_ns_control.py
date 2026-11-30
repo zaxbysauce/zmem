@@ -388,20 +388,16 @@ class ImportNamespaceControlRefusalTest(ImportNamespaceControlBase):
         src_dir = self.tmp / "srcstore-clean"
         src_dir.mkdir()
         src_store = src_dir / "store.sqlite"
+        from storelib.schema import init_db
+
         conn = sqlite3.connect(str(src_store))
         try:
-            conn.executescript(
-                "CREATE TABLE memory (id TEXT PRIMARY KEY, namespace TEXT, "
-                "type TEXT, content TEXT, tags TEXT, source_ref TEXT, "
-                "confidence REAL, signal TEXT, ingestion_ts TEXT, "
-                "superseded_at TEXT, source_hash TEXT, valid_from TEXT, "
-                "valid_until TEXT, update_of TEXT, content_norm TEXT, "
-                "merged_from TEXT, taint TEXT, trust_score REAL, "
-                "embedding BLOB, embedding_model TEXT)")
+            # Start with the real v1 schema, before migrate adds newer objects.
+            init_db(conn)
             conn.execute(
-                "INSERT INTO memory VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "NULL, '', '', '', '', '', NULL, 'trusted_internal', 1.0, "
-                "NULL, '')",
+                "INSERT INTO memory (id, namespace, type, content, tags, "
+                "source_ref, confidence, signal, ingestion_ts) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ("eeee5555-6666-4777-8888-99990000000b", "user:global",
                  "fact", "clean sqlite-lane probe row", "", "session:probe",
                  0.9, "none", "2026-01-01T00:00:00Z"))
@@ -415,6 +411,43 @@ class ImportNamespaceControlRefusalTest(ImportNamespaceControlBase):
         self.assertEqual(r.returncode, 0,
                          f"a clean-namespace source row must migrate; "
                          f"observed:\n{r.stdout[-400:]!r}\n{r.stderr[-400:]!r}")
+        conn = sqlite3.connect(str(dest / "store.sqlite"))
+        try:
+            self.assertEqual(
+                conn.execute("SELECT id, namespace FROM memory").fetchall(),
+                [("eeee5555-6666-4777-8888-99990000000b", CLEAN_NS)],
+            )
+        finally:
+            conn.close()
+
+    def test_sqlite_import_lane_refuses_partial_schema_before_publication(self):
+        from storelib.schema import init_db
+
+        src = self.tmp / "partial.sqlite"
+        conn = sqlite3.connect(str(src))
+        try:
+            init_db(conn)
+            conn.execute("ALTER TABLE memory DROP COLUMN retrieval_count")
+            conn.commit()
+        finally:
+            conn.close()
+        before = src.read_bytes()
+        dest = self.tmp / "dest-partial"
+        dest.mkdir()
+        existing = dest / "store.sqlite"
+        conn = sqlite3.connect(str(existing))
+        try:
+            init_db(conn)
+        finally:
+            conn.close()
+        dest_before = existing.read_bytes()
+        r = self._run_cli(
+            [str(IMPORT_STORE_PY), "--source", str(src),
+             "--dest-dir", str(dest), "--force"])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("memory lacks the v1 columns: retrieval_count", r.stderr)
+        self.assertEqual(src.read_bytes(), before)
+        self.assertEqual(existing.read_bytes(), dest_before)
 
     def test_refuses_trailing_tab_namespace(self):
         # Boundary: the control character is a trailing TAB. The validation

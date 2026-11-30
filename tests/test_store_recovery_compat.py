@@ -13,6 +13,9 @@ import unittest
 from unittest.mock import patch
 
 
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from storelib import pages, purge, schema  # noqa: E402
@@ -62,6 +65,14 @@ class StoreRecoveryCompatibilityTest(unittest.TestCase):
             conn.execute("UPDATE meta SET value='18' WHERE key='schema_version'")
             conn.commit()
         before = source.read_bytes()
+        with closing(sqlite3.connect(":memory:")) as probe:
+            try:
+                schema._load_vec(probe)
+                probe.execute("SELECT vec_version()").fetchone()
+            except (ImportError, sqlite3.Error, RuntimeError):
+                host_has_vec = False
+            else:
+                host_has_vec = True
 
         spec = importlib.util.spec_from_file_location("legacy_import", SCRIPTS / "import-store.py")
         importer = importlib.util.module_from_spec(spec)
@@ -82,6 +93,11 @@ class StoreRecoveryCompatibilityTest(unittest.TestCase):
                     ).fetchone()
                     self.assertEqual(stamp, (str(schema.SUPPORTED_SCHEMA_VERSION),))
                     self.assertEqual(conn.execute("SELECT id FROM memory").fetchone(), (ROW_ID,))
+                    self.assertEqual(
+                        conn.execute("SELECT name FROM sqlite_master "
+                                     "WHERE type='table' AND name='memory_vec'").fetchone(),
+                        ("memory_vec",) if name == "host" and host_has_vec else None,
+                    )
 
     def test_unknown_owner_liveness_blocks_page_refresh_and_retains_the_lease(self):
         lease_dir = self.root / ".zmem-writers"

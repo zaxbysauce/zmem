@@ -1339,21 +1339,25 @@ def _check_restore_artifacts(
         if strict:
             paths.extend(sorted(_restore_stash_dirs(STORE_PATH)))
     except OSError as exc:
-        print(f"[zmem] purge FAILED: could not inspect restore recovery artifacts: "
-              f"{_esc(exc)}", file=sys.stderr)
-        return 6
-    if not paths:
+        label = "FAILED" if strict else "WARNING"
+        print(f"[zmem] purge {label}: could not inspect restore recovery "
+              f"artifacts: {_esc(exc)}", file=sys.stderr)
+        status = 6
+    else:
+        if not paths:
+            return 0
+        print("[zmem] purge: WARNING: --scrub-backups found restore recovery "
+              "artifacts it does NOT scrub; they can hold pre-restore bytes of "
+              "purged content — inspect and remove them, then re-run:",
+              file=sys.stderr)
+        for path in paths:
+            print(f"  {_esc(path)}", file=sys.stderr)
+        status = 7
+    if not strict:
         return 0
-    print("[zmem] purge: WARNING: --scrub-backups found restore recovery "
-          "artifacts it does NOT scrub; they can hold pre-restore bytes of "
-          "purged content — inspect and remove them, then re-run:",
-          file=sys.stderr)
-    for path in paths:
-        print(f"  {_esc(path)}", file=sys.stderr)
-    if strict and live_purge_applied:
-        print("[zmem] purge: live purge was applied before strict scrub found "
-              "restore recovery artifacts", file=sys.stderr)
-    return 7 if strict else 0
+    phase = "was applied" if live_purge_applied else "was not applied"
+    print(f"[zmem] purge: live purge {phase} in this run", file=sys.stderr)
+    return status
 
 
 def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
@@ -1367,8 +1371,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     5 residue detected OR the delivery-state skew refusal (an ops file family this client cannot
     scrub — in that case NOTHING was deleted, the store was not even
     opened, and no purged_id rows exist); 6 compaction/scrub failure;
-    7 strict scrub found unsanitized restore recovery artifacts; stderr
-    states when the live purge was already applied."""
+    7 strict scrub found restore-forensic or restore-work directories in
+    the backup directory or restore-stash directories beside the store.
+    Strict recovery check failures report whether the live purge was applied."""
     from storelib import schema as schema_mod
 
     if not ids:
@@ -1607,6 +1612,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             return 5
 
         snapshots: list[dict[str, str]] = []
+        artifact_status = 0
         if bdir is not None:
             try:
                 snapshot_targets = list(dict.fromkeys(
@@ -1643,9 +1649,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 return 6
             # Recheck because a different store may share this backup dir.
             artifact_status = _check_restore_artifacts(
-                bdir, strict=strict_scrub, live_purge_applied=True)
-            if artifact_status:
-                return artifact_status
+                bdir, strict=strict_scrub, live_purge_applied=bool(applied["chain"]))
             if not snapshots:
                 # F-266-10: a typo'd or empty out-dir must not silently
                 # report a successful scrub of zero snapshots.
@@ -1700,6 +1704,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             "snapshots": snapshots,
             "survivors_still_quoting": warnings,
         }
+        if artifact_status:
+            payload["backup_scrub_exit_code"] = artifact_status
+            payload["live_purge_applied"] = bool(applied["chain"])
         if is_scrub_retry:
             payload["scrub_retry_ids"] = retry_ids
             payload["live_byte_verify"] = (
@@ -1742,7 +1749,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge: WARNING - surviving %s still quotes "
                       "purged-content tokens (kept by design; remove it too "
                       "if that is not intended)" % w)
-        return 0
+        return artifact_status
     finally:
         if c_token is not None:
             _release_lock("consolidate", c_token)

@@ -12,6 +12,9 @@ import unittest
 from unittest.mock import patch
 
 
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from storelib import backup, schema  # noqa: E402

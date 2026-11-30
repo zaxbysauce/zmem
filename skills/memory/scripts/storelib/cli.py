@@ -4592,7 +4592,7 @@ def main():
             "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
             "  5  residue detected after compaction (store or ledger)\n"
             "  6  compaction or backup-scrub step failed\n"
-            "  7  strict scrub incomplete (stderr states if the live purge was applied)\n"
+            "  7  strict scrub found restore recovery directories\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",
@@ -4603,8 +4603,10 @@ def main():
                               "(store-* AND prerestore-*) in --out-dir in "
                               "place; files are never deleted or truncated")
     p_purge.add_argument("--strict-scrub", action="store_true",
-                         help="requires --scrub-backups; return 7 when recovery "
-                              "artifacts prevent a complete scrub")
+                         help="requires --scrub-backups. Return 7 for "
+                              "restore-forensic-* or restore-work-* directories "
+                              "in --out-dir, or <store>.restore-stash-* directories "
+                              "beside the live store.")
     p_purge.add_argument("--out-dir", default=None,
                          help="backup directory for --scrub-backups")
     p_purge.add_argument("--json", dest="as_json", action="store_true",

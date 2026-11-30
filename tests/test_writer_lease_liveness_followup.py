@@ -8,6 +8,9 @@ import unittest
 from unittest import mock
 
 
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "memory" / "scripts"))
 from storelib import schema  # noqa: E402

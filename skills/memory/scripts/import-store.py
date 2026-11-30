@@ -107,7 +107,7 @@ except ImportError:
     _host = None
 
 from storelib.entity import relink_memory  # noqa: E402
-from storelib.backup import _esc, verify_staged_store_shape  # noqa: E402
+from storelib.backup import _esc, require_v1_memory_columns, verify_staged_store_shape  # noqa: E402
 from storelib.schema import (  # noqa: E402
     _active_vec0_dim, _clear_content_norm_dirty, _load_vec, _normalize_content,
     _vec0_create_sql, init_db, migrate,
@@ -589,6 +589,7 @@ def run_import(source_store: Path, dest_dir: Path, force: bool = False) -> dict:
                 staged_conn.execute("BEGIN IMMEDIATE")
                 counts, pending = _sanitize_staged_store(staged_conn,
                                                          source_conn)
+                require_v1_memory_columns(staged_conn)
                 # Issue #489: the online backup starts with the source schema,
                 # so a source with NULL content_norm — or a true pre-v8
                 # source whose memory table lacks the column entirely —

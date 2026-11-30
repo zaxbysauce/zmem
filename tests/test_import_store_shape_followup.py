@@ -10,6 +10,9 @@ import unittest
 from unittest.mock import patch
 
 
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))

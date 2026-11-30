@@ -942,12 +942,27 @@ def _wait_for_maintenance_clear(op: str, *, wait_seconds: float | None = None) -
         time.sleep(min(MAINTENANCE_POLL_SECONDS, remaining))
 
 def _writer_lease_expired(lease: Path, age: float) -> bool:
-    """An aged lease can be ignored only when its owner is confirmed dead."""
-    return (
-        age > WRITER_LEASE_STALE_SECONDS
-        and _host is not None
-        and _host.process_alive(lease.name.partition("-")[0]) is False
-    )
+    """An aged lease can be ignored only when its original owner is gone."""
+    if age <= WRITER_LEASE_STALE_SECONDS or _host is None:
+        return False
+    pid, _, suffix = lease.stem.partition("-")
+    if not pid.isascii() or not pid.isdecimal():
+        return False
+    process_id = int(pid)
+    alive = _host.process_alive(process_id)
+    if alive is not True:
+        return alive is False
+
+    # Older names place the UUID immediately after the PID. The marker
+    # contains an underscore, so it cannot be a legacy UUID.
+    identity, _, _ = suffix.partition("-")
+    if not identity.startswith("birth_"):
+        return False
+    birth = identity.removeprefix("birth_")
+    if not birth or len(birth) % 2 or any(c not in "0123456789abcdef" for c in birth):
+        return False
+    live_birth = _host.process_birth_identity(process_id)
+    return live_birth is not None and live_birth.encode("utf-8").hex() != birth
 
 
 def _cleanup_stale_writer_leases() -> list[Path]:
@@ -981,7 +996,10 @@ def _acquire_writer_lease(op: str, *, open_lease: Path | None = None) -> Path:
         _wait_for_maintenance_clear(op)
     writer_dir = _writer_dir()
     writer_dir.mkdir(parents=True, exist_ok=True)
-    lease = writer_dir / f"{os.getpid()}-{uuid.uuid4().hex}-{op}.lease"
+    pid = os.getpid()
+    birth = _host.process_birth_identity(pid) if _host is not None else None
+    identity = f"birth_{birth.encode('utf-8').hex()}-" if birth else ""
+    lease = writer_dir / f"{pid}-{identity}{uuid.uuid4().hex}-{op}.lease"
     lease.write_text(now_iso(), encoding="utf-8")
     try:
         if open_lease is None:
