@@ -431,11 +431,11 @@ def test_matrix_pins_supported_versions():
             where = (f"row ({harness}/{moment}/"
                      f"{row.get('hook_event')})")
             if moment in EXPLICIT_MOMENTS:
-                # Issue #66 split: OpenCode registers explicit recall through
-                # the plugin's zmem_* tools only — no write tool ships, so
-                # explicit-write stays a declared gap.
+                # OpenCode's native plugin owns both explicit surfaces.  Its
+                # recall and write labels must name registered zmem_* tools,
+                # never the generic store.py CLI.
                 if harness == "opencode":
-                    registered = moment == "explicit-recall"
+                    registered = True
                 else:
                     registered = True
             elif moment in callbacks:
@@ -451,10 +451,12 @@ def test_matrix_pins_supported_versions():
             if registered:
                 if moment in EXPLICIT_MOMENTS:
                     if harness == "opencode":
-                        assert launcher == (
-                            "zmem_recall/zmem_session_start tools"), (
+                        expected = ("zmem_recall/zmem_session_start tools"
+                                    if moment == "explicit-recall"
+                                    else "zmem_add tool")
+                        assert launcher == expected, (
                             f"{where} launcher {launcher!r} must honestly "
-                            f"name the zmem_* tool surface (issue #66)"
+                            f"name the zmem_* tool surface"
                         )
                     else:
                         assert launcher in ("store.py recall",
@@ -491,11 +493,9 @@ def test_matrix_pins_supported_versions():
             )
 
     # -- opencode carries exactly the issue-#66 split registration ------
-    # Three registered surfaces (the two passive moments the plugin's live
-    # SDK hooks deliver plus the zmem_* explicit-recall tool lane); every
-    # other row — session-start, capture/retention moments, explicit-write —
-    # stays a declared capability_gap (no SessionStart-equivalent hook and
-    # no write tool ship).
+    # Four registered surfaces: the two passive SDK hooks plus native
+    # zmem_* explicit recall and capture tools.  Session-start and automatic
+    # capture/retention moments remain declared gaps.
     oc_registered = sorted(
         f"{row.get('moment')}/{row.get('hook_event')}"
         for row in rows
@@ -504,13 +504,14 @@ def test_matrix_pins_supported_versions():
     )
     assert oc_registered == [
         "explicit-recall/None",
+        "explicit-write/None",
         "precompact/experimental.session.compacting",
         "recall/experimental.chat.system.transform",
     ], (
         f"opencode registered rows must be exactly the issue-#66 split "
         f"(recall via experimental.chat.system.transform, precompact via "
-        f"experimental.session.compacting, explicit-recall via the zmem_* "
-        f"tools); got {oc_registered}"
+        f"experimental.session.compacting, explicit tools via zmem_*); got "
+        f"{oc_registered}"
     )
 
 

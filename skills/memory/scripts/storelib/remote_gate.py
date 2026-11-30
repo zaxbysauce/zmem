@@ -421,6 +421,15 @@ def _expected_read_keys(cmd: str, envelope: dict[str, Any]) -> bool:
 
 
 
+def _custom_prefetch_bounds(args: Any) -> dict[str, int]:
+    bounds = {}
+    for name, default in (("limit", 5), ("global_limit", 3), ("budget_tokens", 1500)):
+        value = getattr(args, name, None)
+        if value is not None and value != default:
+            bounds[name] = value
+    return bounds
+
+
 def _forward_prefetch(args: Any, http: Any, remaining_ms: int) -> Any:
     """One hub prefetch call for the remote CLI lane (issue #339 review R2-1:
     extracted so the forwarding contract - the caller's consume grant rides
@@ -433,18 +442,21 @@ def _forward_prefetch(args: Any, http: Any, remaining_ms: int) -> Any:
         lane=args.lane, reserve=bool(args.reserve),
         deadline_ms=max(1, remaining_ms),
         consume_tasktext=bool(getattr(args, "consume_tasktext", False)),
-        prompt_timestamp=getattr(args, "prompt_timestamp", None))
+        prompt_timestamp=getattr(args, "prompt_timestamp", None),
+        **_custom_prefetch_bounds(args))
 
 
 def _route_prefetch(args: Any) -> None:
     """Remote prefetch (issue #374): forwarded = query, namespace,
+    optional nondefault row and token bounds,
     session-id, moment, lane, reserve, ops-token, prompt-timestamp (#389
     AC8 — the hub prefetch tool and the offline snapshot serve both carry
     it); REFUSED = --exclude (the
     hub prefetch tool accepts no exclusion parameter) and client-asserted
     --principal/--harness (remote identity is the AUTHENTICATED token); the
     refusal names the flag. Offline (hub unreachable) serves the FULL
-    injection envelope from the T-11 snapshot with no live reservation."""
+    injection envelope from the T-11 snapshot with no live reservation for
+    default bounds. Custom bounds require the live hub."""
     opqueue, transport = _import_fleet()
     for flag, value in (("--exclude", getattr(args, "exclude_ids", None)),
                         ("--principal", getattr(args, "principal", None)),
@@ -490,15 +502,18 @@ def _route_prefetch(args: Any) -> None:
     try:
         result = _forward_prefetch(args, http, remaining_ms)
     except Exception as exc:  # noqa: BLE001 - offline leg
-        envelope, state = _offline_prefetch(args)
-        if envelope is not None:
-            _emit_json(envelope)
-            return
+        if not _custom_prefetch_bounds(args):
+            envelope, state = _offline_prefetch(args)
+            if envelope is not None:
+                _emit_json(envelope)
+                return
         _refuse(f"hub-unreachable: {exc.__class__.__name__}")
         return
     # A dead/unreachable hub answers {ok: False, reason: hub-unreachable}
     # WITHOUT raising — the offline arm must engage on that shape too.
-    if isinstance(result, dict) and result.get("ok") is not True and result.get("reason") == "hub-unreachable":
+    if (isinstance(result, dict) and result.get("ok") is not True
+            and result.get("reason") == "hub-unreachable"
+            and not _custom_prefetch_bounds(args)):
         envelope, state = _offline_prefetch(args)
         if envelope is not None:
             _emit_json(envelope)

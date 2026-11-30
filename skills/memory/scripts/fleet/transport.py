@@ -72,6 +72,11 @@ _INVALID_TOKEN_FILE_WARNING = "transport: invalid token file\n"
 # the broker envelope and doctor, never in hub envelopes.
 REASON_HUB_UNREACHABLE = "hub-unreachable"
 REASON_EMPTY_POOL = "empty-pool"
+# A client requested bounded prefetch overrides and the hub rejected the
+# versioned optional fields.  This is deliberately distinct from an empty
+# healthy pool: callers can ask operators to update the hub instead of
+# silently treating a limit/budget override as the default contract.
+REASON_HUB_BOUNDS_UNSUPPORTED = "hub-bounds-unsupported"
 
 # The closed #158/#159 envelope contract (mirrors storelib/inject.py:45-52):
 # 14 required keys, three optional pass-through keys.  The transports return
@@ -549,7 +554,8 @@ class McpHttp:
             tool=tool, arguments=arguments)
         return self._executor.run(operation, self._deadline_s)
 
-    def _envelope_call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _envelope_call(self, tool: str, arguments: dict[str, Any], *,
+                       custom_bounds: bool = False) -> dict[str, Any]:
         """Envelope-tool call with the two-reason failure split."""
         try:
             payload = self._run_tool(tool, arguments)
@@ -557,6 +563,8 @@ class McpHttp:
             logger.debug("zmem transport: %s failed open: %s", tool, exc)
             if _is_unreachable_exception(exc):
                 return _unreachable_envelope()
+            if custom_bounds and getattr(exc, "prefetch_bounds_unsupported", False):
+                return _empty_envelope(REASON_HUB_BOUNDS_UNSUPPORTED)
             return _empty_envelope()
         if payload is None or not isinstance(payload, dict):
             logger.debug("zmem transport: %s returned no envelope", tool)
@@ -570,7 +578,10 @@ class McpHttp:
                  deadline_ms: int | None = None,
                  reserve: bool = False,
                  consume_tasktext: bool = False,
-                 prompt_timestamp: str | None = None) -> dict[str, Any]:
+                 prompt_timestamp: str | None = None,
+                 limit: int | None = None,
+                 global_limit: int | None = None,
+                 budget_tokens: int | None = None) -> dict[str, Any]:
         arguments: dict[str, Any] = {
             "query": query,
             "namespace": namespace,
@@ -595,6 +606,23 @@ class McpHttp:
         prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
         if prompt_ts:
             arguments["prompt_timestamp"] = prompt_ts
+        # Bounds are OPTIONAL protocol additions.  Existing harnesses omit
+        # them byte-for-byte; OpenCode supplies them only for a non-default
+        # caller override.  Old hubs reject the unknown fields, which becomes
+        # the visible ``hub-bounds-unsupported`` envelope below rather than a
+        # default-bound result that falsely claims the override was honored.
+        custom_bounds = False
+        if limit is not None:
+            arguments["limit"] = limit
+            custom_bounds = True
+        if global_limit is not None:
+            arguments["global_limit"] = global_limit
+            custom_bounds = True
+        if budget_tokens is not None:
+            arguments["budget_tokens"] = budget_tokens
+            custom_bounds = True
+        if custom_bounds:
+            return self._envelope_call("prefetch", arguments, custom_bounds=True)
         return self._envelope_call("prefetch", arguments)
 
     def session_start(self, namespace: str, session_id: str,
@@ -986,7 +1014,10 @@ class LocalSubprocess:
                  moment: str, ops_tokens: list[str],
                  lane: str = "hermes-provider",
                  consume_tasktext: bool = False,
-                 prompt_timestamp: str | None = None) -> dict[str, Any]:
+                 prompt_timestamp: str | None = None,
+                 limit: int | None = None,
+                 global_limit: int | None = None,
+                 budget_tokens: int | None = None) -> dict[str, Any]:
         argv = [sys.executable or "python", self._store_py, "prefetch"]
         argv.extend(_query_args(query))
         argv.extend(["--namespace", namespace, "--session-id", session_id,
@@ -1009,6 +1040,12 @@ class LocalSubprocess:
         prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
         if prompt_ts:
             argv.extend(["--prompt-timestamp", prompt_ts])
+        if limit is not None:
+            argv.extend(["--limit", str(limit)])
+        if global_limit is not None:
+            argv.extend(["--global-limit", str(global_limit)])
+        if budget_tokens is not None:
+            argv.extend(["--budget-tokens", str(budget_tokens)])
         argv.append("--json")
         child_env = os.environ.copy()
         child_env.setdefault("ZMEM_CAPTURE", "1")

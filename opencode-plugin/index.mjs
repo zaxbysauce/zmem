@@ -32,7 +32,11 @@ const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.dirname(PLUGIN_DIR);
 const BRIDGE = path.join(REPO_ROOT, "skills", "memory", "scripts",
                          "opencode_bridge.py");
-const PYTHON = process.platform === "win32" ? "python" : "python3";
+// Hosts may pin the interpreter explicitly (the fleet live proof uses the
+// same supported Python as the hub).  Keep the platform fallback for normal
+// standalone installs that do not configure one.
+const PYTHON = process.env.ZMEM_PYTHON
+  || (process.platform === "win32" ? "python" : "python3");
 
 // Pending-event buffer: the event observer stores at most this many events
 // per session (oldest dropped) and the next system transform drains them
@@ -117,6 +121,25 @@ function expandHome(p) {
 // drained and surfaced on abnormal exits.
 
 const BRIDGE_TIMEOUT_MS = 30000;
+// A bridge response is a small JSON envelope or a structured write receipt.
+// Never let a broken/malicious child turn its stdout pipe into unbounded host
+// memory; capture content itself is capped server-side well below this limit.
+const BRIDGE_MAX_STDOUT_BYTES = 1024 * 1024;
+
+function emptyCaptureResult(reason = "bridge-error") {
+  return { ok: false, reason };
+}
+
+function bridgeFallback(request, reason) {
+  return request && request.operation === "capture"
+    ? emptyCaptureResult(reason)
+    : emptyEnvelope(request && request.budget_tokens || 1500, reason);
+}
+
+function isCaptureResult(value) {
+  return value !== null && typeof value === "object"
+    && typeof value.ok === "boolean";
+}
 
 async function callBridge(request, spawnEnv) {
   return await new Promise((resolve) => {
@@ -131,6 +154,7 @@ async function callBridge(request, spawnEnv) {
     // pipe chunks would decode as U+FFFD pairs.
     const decoder = new TextDecoder("utf-8");
     let out = "";
+    let stdoutBytes = 0;
     let errTail = "";
     let settled = false;
     const finish = (value) => {
@@ -138,9 +162,15 @@ async function callBridge(request, spawnEnv) {
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* already gone */ }
-      finish(emptyEnvelope(request.budget_tokens || 1500));
+      finish(bridgeFallback(request, "bridge-timeout"));
     }, BRIDGE_TIMEOUT_MS);
     child.stdout.on("data", (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > BRIDGE_MAX_STDOUT_BYTES) {
+        try { child.kill(); } catch { /* already gone */ }
+        finish(bridgeFallback(request, "bridge-output-too-large"));
+        return;
+      }
       out += decoder.decode(chunk, { stream: true });
     });
     child.stderr.on("data", (chunk) => {
@@ -155,7 +185,7 @@ async function callBridge(request, spawnEnv) {
         process.stderr.write("[zmem-opencode] bridge spawn failed: "
           + String(exc && exc.message || exc) + "\n");
       } catch { /* best-effort */ }
-      finish(emptyEnvelope(request.budget_tokens || 1500));
+      finish(bridgeFallback(request, "bridge-error"));
     });
     child.on("close", (code) => {
       // decode() with NO options flushes the trailing partial codepoint
@@ -164,11 +194,13 @@ async function callBridge(request, spawnEnv) {
       out += decoder.decode();
       try {
         const parsed = JSON.parse(out);
-        if (isEnvelope(parsed)) {
+        if (request && request.operation === "capture" && isCaptureResult(parsed)) {
+          finish(parsed);
+        } else if ((!request || request.operation !== "capture") && isEnvelope(parsed)) {
           if (!Array.isArray(parsed.excluded)) parsed.excluded = [];
           finish(parsed);
         } else {
-          finish(emptyEnvelope(request.budget_tokens || 1500));
+          finish(bridgeFallback(request, "bridge-invalid-response"));
         }
       } catch {
         if (errTail.trim()) {
@@ -177,7 +209,7 @@ async function callBridge(request, spawnEnv) {
               + errTail.trim() + "\n");
           } catch { /* best-effort */ }
         }
-        finish(emptyEnvelope(request.budget_tokens || 1500));
+        finish(bridgeFallback(request, "bridge-error"));
       }
     });
     child.stdin.write(JSON.stringify(request), "utf-8");
@@ -193,6 +225,16 @@ export async function runInjection(request, spawnEnv) {
     return emptyEnvelope(req.budget_tokens || 1500, "no-session");
   }
   return await callBridge(req, spawnEnv || process.env);
+}
+
+export async function runCapture(request, spawnEnv) {
+  const req = request || {};
+  if (!req.session_id) {
+    // Writes, like injection, must not use an anonymous shared identity.
+    return emptyCaptureResult("no-session");
+  }
+  return await callBridge({ ...req, operation: "capture" },
+    spawnEnv || process.env);
 }
 
 // --- Pending event queue -----------------------------------------------------
@@ -707,10 +749,10 @@ export default async function zmemPlugin(input, options = {}) {
             .describe("optional namespace override"),
           session_id: z.string().optional()
             .describe("optional session id override"),
-          limit: z.number().int().optional().describe("rows (default 5)"),
-          global_limit: z.number().int().optional()
+          limit: z.number().int().min(0).max(50).optional().describe("rows (default 5)"),
+          global_limit: z.number().int().min(0).max(50).optional()
             .describe("user:global rows (default 3)"),
-          budget_tokens: z.number().int().optional()
+          budget_tokens: z.number().int().min(1).max(6000).optional()
             .describe("token budget (default 1500)"),
         },
         execute: async (args, ctx) => {
@@ -722,7 +764,7 @@ export default async function zmemPlugin(input, options = {}) {
             worktree: (ctx && ctx.worktree) || (input && input.worktree),
             limit: args.limit,
             global_limit: args.global_limit,
-            budget_tokens: args.budget_tokens || 1500,
+            budget_tokens: args.budget_tokens ?? 1500,
           }, bridgeEnv());
           // ToolResult string arm (plan F2): the JSON string directly.
           return JSON.stringify(envelope);
@@ -736,10 +778,10 @@ export default async function zmemPlugin(input, options = {}) {
             .describe("optional namespace override"),
           session_id: z.string().optional()
             .describe("optional session id override"),
-          limit: z.number().int().optional().describe("rows (default 5)"),
-          global_limit: z.number().int().optional()
+          limit: z.number().int().min(0).max(50).optional().describe("rows (default 5)"),
+          global_limit: z.number().int().min(0).max(50).optional()
             .describe("user:global rows (default 3)"),
-          budget_tokens: z.number().int().optional()
+          budget_tokens: z.number().int().min(1).max(6000).optional()
             .describe("token budget (default 1500)"),
         },
         execute: async (args, ctx) => {
@@ -751,10 +793,45 @@ export default async function zmemPlugin(input, options = {}) {
             worktree: (ctx && ctx.worktree) || (input && input.worktree),
             limit: args.limit,
             global_limit: args.global_limit,
-            budget_tokens: args.budget_tokens || 1500,
+            budget_tokens: args.budget_tokens ?? 1500,
           }, bridgeEnv());
           return JSON.stringify(envelope);
         },
+      }),
+      zmem_add: tool({
+        description: "Capture a reusable memory in the shared ZMem fleet. "
+          + "OpenCode records session provenance automatically; do not include "
+          + "credentials or private data. Check result for stored, deduped, or "
+          + "quarantined. A quarantined capture is held for review.",
+        args: {
+          type: z.enum(["fact", "lesson", "convention", "preference",
+            "decision", "constraint", "state"])
+            .describe("memory type"),
+          content: z.string().describe("durable, reusable memory content"),
+          namespace: z.string().optional()
+            .describe("optional authorized namespace override"),
+          tags: z.string().optional().describe("comma-separated tags"),
+          signal: z.enum(["test", "compile", "lint", "reviewer", "user", "none"])
+            .optional().describe("grounding signal (default none)"),
+          taint: z.enum(["untrusted_tool", "untrusted_web"])
+            .optional().describe("untrusted provenance origin (default untrusted_tool)"),
+          expiry_class: z.enum(["endpoint", "setting", "metric"]).optional()
+            .describe("required when type is state"),
+          inject_until: z.string().optional()
+            .describe("optional UTC expiry for a state memory"),
+        },
+        execute: async (args, ctx) => JSON.stringify(await runCapture({
+          type: args.type,
+          content: args.content,
+          namespace: args.namespace,
+          tags: args.tags,
+          signal: args.signal,
+          taint: args.taint,
+          expiry_class: args.expiry_class,
+          inject_until: args.inject_until,
+          session_id: (ctx && ctx.sessionID) || "",
+          worktree: (ctx && ctx.worktree) || (input && input.worktree),
+        }, bridgeEnv())),
       }),
     },
     dispose: async () => {

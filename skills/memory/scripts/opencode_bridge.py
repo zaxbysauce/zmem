@@ -1,17 +1,19 @@
 #!/usr/bin/env python
 """OpenCode store-side JSON bridge (issue #66 design step 3).
 
-The ONLY OpenCode-side store process: reads ONE JSON request on stdin,
-answers ONE JSON envelope on stdout. Never imports the host hook stack,
-never throws into the caller — a bridge failure writes exactly one stderr
-diagnostic and answers the EMPTY envelope (every required key present,
-``excluded=[]``) so the OpenCode plugin can fail open.
+The ONLY OpenCode-side store process: reads ONE JSON request on stdin and
+answers either one passive-injection envelope or one explicit-write receipt on
+stdout. Never imports the host hook stack, never throws into the caller — an
+injection bridge failure answers the EMPTY envelope (every required key
+present, ``excluded=[]``), while an explicit write reports ``ok: false``.
 
 Contract highlights (see the issue + trace plan):
-- The bridge is the only OpenCode-side consumer of #158's
-  ``select_and_budget_for_injection`` selector; OpenCode passes NO lane
-  (``opencode`` is not a permitted injection lane), so its decision log
-  omits ``lane=``.
+- The bridge is the only OpenCode-side selector client.  In local mode it
+  calls #158's ``select_and_budget_for_injection`` directly; in fleet mode
+  it calls the hub's ``prefetch`` MCP tool.  OpenCode passes NO lane
+  (``opencode`` is not a permitted injection lane), so both paths omit it.
+  A remote client must never open its own SQLite store just because the
+  OpenCode hook fired.
 - The selector is the sole budget owner: this bridge NEVER calls
   ``apply_token_budget`` a second time.
 - Moments are restricted to the selector's five; anything else is refused
@@ -24,12 +26,31 @@ Contract highlights (see the issue + trace plan):
 import io
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import threading
+import time
 
 _BRIDGE_PATH = os.path.dirname(os.path.abspath(__file__))
 
 PERMITTED_MOMENTS = ("session_start", "user_prompt", "pretool", "subagent",
                      "precompact")
+
+# MCP prefetch now carries these optional bounded fields.  Default values are
+# deliberately omitted so old hubs retain their byte-identical 5/3/1500
+# contract; a client sends fields only when the OpenCode caller overrides a
+# bound.  An old hub rejecting an override yields the shared transport's
+# visible ``hub-bounds-unsupported`` fail-open envelope (never a local-store
+# fallback).
+MCP_PREFETCH_LIMIT = 5
+MCP_PREFETCH_GLOBAL_LIMIT = 3
+MCP_PREFETCH_BUDGET_TOKENS = 1500
+MAX_REQUEST_BYTES = 300_000
+LOCAL_CAPTURE_TIMEOUT_S = 25
+LOCAL_CAPTURE_STDOUT_BYTES = 64 * 1024
+LOCAL_CAPTURE_STDERR_BYTES = 16 * 1024
 
 # Envelope keys the selector guarantees (storelib.inject
 # INJECTION_ENVELOPE_REQUIRED); the empty envelope answers every one.
@@ -84,14 +105,364 @@ def _resolve_namespace(request: dict) -> str:
     return "user:global"
 
 
+def _request_bound(request: dict, key: str, default: int) -> int:
+    """Read one optional numeric bridge field without erasing an explicit 0.
+
+    ``0`` is meaningful for the row caps (request no rows from that tier), so
+    the historic ``value or default`` idiom would silently change a valid
+    OpenCode override into the default.  Empty/missing remains backwards
+    compatible with the old bridge's default behavior.
+    """
+    value = request.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError("%s must be an integer" % key)
+    # Preserve the historic JSON/string bridge tolerance for ordinary decimal
+    # integer strings, but never silently truncate a JSON float (1.5 -> 1)
+    # before the hub's strict bounded-field validator sees it.
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]+", value):
+        value = int(value)
+    if not isinstance(value, int):
+        raise ValueError("%s must be an integer" % key)
+    minimum, maximum = (1, 6000) if key == "budget_tokens" else (0, 50)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _prefetch_remote(*, query: str, namespace: str, session_id: str,
+                     moment: str, limit: int, global_limit: int,
+                     budget_tokens: int) -> dict:
+    """Fetch one passive envelope from the configured fleet hub.
+
+    ``fleet.transport`` is the canonical MCP client boundary shared by the
+    other harnesses.  Keeping this small bridge on that boundary is
+    intentional: it preserves token-file handling, client-protocol and
+    deadline negotiation, and the transport's fail-open ``hub-unreachable``
+    envelope.  In particular, do not fall back to ``storelib`` after a remote
+    failure: a fallback would turn a temporary hub outage into a private,
+    divergent OpenCode store.  Bound fields are passed only when non-default;
+    this keeps calls to old hubs backwards-compatible while allowing updated
+    hubs to preserve the explicit OpenCode tool contract.
+    """
+    from fleet.transport import DeadlineExecutor, McpHttp, resolve_deadline_s
+
+    url = (os.environ.get("ZMEM_MCP_URL", "").strip()
+           or os.environ.get("ZMEM_REMOTE_URL", "").strip())
+    if not url:
+        raise ValueError("MCP transport selected without a hub URL")
+    client = McpHttp(
+        url=url,
+        executor=DeadlineExecutor(),
+        # None intentionally delegates to the shared token resolver, which
+        # honors ZMEM_MCP_TOKEN_FILE before ZMEM_MCP_TOKEN.
+        token=None,
+        deadline_s=resolve_deadline_s(),
+    )
+    kwargs = {}
+    if limit != MCP_PREFETCH_LIMIT:
+        kwargs["limit"] = limit
+    if global_limit != MCP_PREFETCH_GLOBAL_LIMIT:
+        kwargs["global_limit"] = global_limit
+    if budget_tokens != MCP_PREFETCH_BUDGET_TOKENS:
+        kwargs["budget_tokens"] = budget_tokens
+    return client.prefetch(
+        query,
+        namespace=namespace,
+        session_id=session_id,
+        moment=moment,
+        ops_tokens=[],
+        lane=None,
+        **kwargs,
+    )
+
+
+def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
+    """A small, agent-visible write receipt.
+
+    The hub's native ``add`` response already has this shape.  Keeping local
+    results identical makes a successful write, a dedup fold, policy
+    quarantine, authorization refusal, and an offline hub failure observable
+    without ever pretending that a local fallback reached the fleet.
+    """
+    out: dict = {"ok": bool(ok)}
+    if reason:
+        out["reason"] = reason
+    out.update(fields)
+    return out
+
+
+def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-refused") -> dict:
+    """Normalize current and older hub/CLI write receipts.
+
+    The hub's established ``_write_response`` success shape is
+    ``{result,id,warnings}``, while newer local CLI paths add ``ok``.  Accept
+    only those recognized durable outcomes: a stored/deduped receipt needs a
+    real id, and a policy-quarantined row is the one intentional no-id success.
+    In particular, a legacy raw/no-id ``stored`` response can never become a
+    false acknowledgement.
+    """
+    if not isinstance(payload, dict):
+        return _capture_result(ok=False, reason="capture-invalid-response")
+    explicit_ok = payload.get("ok")
+    if isinstance(explicit_ok, bool) and not explicit_ok:
+        return payload
+    if payload.get("error"):
+        # Do not reflect raw hub/store error text into model context.  Scoped
+        # authorization codes normally arrive through McpHttp as a typed
+        # ``ok:false, reason=<code>`` result and were handled above.
+        return _capture_result(ok=False, reason=refusal)
+    result = payload.get("result")
+    memory_id = payload.get("id")
+    if result in ("stored", "deduped") and isinstance(memory_id, str) \
+            and memory_id:
+        out = _capture_result(ok=True, id=memory_id, result=result)
+    elif result == "quarantined" and memory_id is None:
+        out = _capture_result(ok=True, id=None, result=result)
+    else:
+        return _capture_result(ok=False, reason="capture-invalid-response")
+    if isinstance(payload.get("warnings"), list):
+        out["warnings"] = payload["warnings"]
+    if isinstance(payload.get("created_new"), bool):
+        out["created_new"] = payload["created_new"]
+    return out
+
+
+def _capture_remote(*, content: str, type_: str, namespace: str,
+                    session_id: str, tags: str, signal: str, taint: str,
+                    expiry_class: str, inject_until: str) -> dict:
+    """Write directly to the authorized hub; never degrade into local state."""
+    from fleet.transport import DeadlineExecutor, McpHttp, resolve_deadline_s
+
+    url = (os.environ.get("ZMEM_MCP_URL", "").strip()
+           or os.environ.get("ZMEM_REMOTE_URL", "").strip())
+    if not url:
+        raise ValueError("MCP transport selected without a hub URL")
+    client = McpHttp(url=url, executor=DeadlineExecutor(), token=None,
+                     deadline_s=resolve_deadline_s())
+    return client.add(
+        content,
+        type_=type_, namespace=namespace, signal=signal,
+        # Provenance is host-owned.  The tool schema deliberately has no
+        # source_ref argument, so a model cannot claim another session.
+        source_ref="session:" + session_id,
+        tags=tags, taint=taint,
+        expiry_class=expiry_class or None,
+        inject_until=inject_until or None,
+    )
+
+
+def _drain_capture_pipe(pipe, sink: bytearray, cap: int,
+                        exceeded: threading.Event) -> None:
+    """Read one child pipe to a finite byte cap, then close it."""
+    try:
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                return
+            remaining = cap - len(sink)
+            if remaining <= 0:
+                exceeded.set()
+                return
+            sink.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                exceeded.set()
+                return
+    finally:
+        try:
+            pipe.close()
+        except Exception:  # noqa: BLE001 - reader cleanup is best effort
+            pass
+
+
+def _capture_local(*, content: str, type_: str, namespace: str,
+                   session_id: str, tags: str, signal: str, taint: str,
+                   expiry_class: str, inject_until: str) -> dict:
+    """Use the normal ``store.py add --capture-mode auto`` contract locally.
+
+    This intentionally does not reimplement capture policy or dedup in the
+    OpenCode adapter.  The CLI is the existing local writer: it owns redaction,
+    quarantine, dedup, provenance validation, and the structured receipt.
+    """
+    store_py = os.path.join(_BRIDGE_PATH, "store.py")
+    # Use store.py's stdin sentinel for every content payload.  This keeps
+    # memory text out of Windows argv/process inspection and avoids argv caps
+    # for otherwise-valid 32KiB+ captures.
+    argv = [
+        sys.executable, store_py, "add",
+        "--namespace", namespace, "--type", type_,
+        "--content", "-", "--signal", signal, "--taint", taint,
+        "--source-ref", "session:" + session_id,
+        "--capture-mode", "auto", "--json",
+    ]
+    if tags:
+        argv += ["--tags", tags]
+    if expiry_class:
+        argv += ["--expiry-class", expiry_class]
+    if inject_until:
+        argv += ["--inject-until", inject_until]
+    # store.py bounds persisted content; bridge input is independently capped
+    # below.  Read each pipe on its own bounded reader so an invalid child
+    # cannot deadlock on stderr or grow bridge memory without limit.  We do
+    # not expose stderr because it can contain policy diagnostics about the
+    # submitted content; the structured receipt is the public API.
+    stdout = bytearray()
+    stderr = bytearray()
+    exceeded = threading.Event()
+
+    try:
+        # A private, bounded request has already entered this bridge.  Feeding
+        # a TemporaryFile as stdin avoids an unbounded pipe-writer thread if
+        # the child exits early, while still preserving store.py's normal
+        # ``--content -`` contract.
+        with tempfile.TemporaryFile(mode="w+b") as content_input:
+            content_input.write(content.encode("utf-8"))
+            content_input.seek(0)
+            child = subprocess.Popen(
+                argv, stdin=content_input, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=False,
+            )
+            failure = _wait_capture_child(child, stdout, stderr, exceeded)
+    except OSError:
+        return _capture_result(ok=False, reason="local-capture-spawn-failed")
+    except UnicodeEncodeError:
+        return _capture_result(ok=False, reason="invalid-capture-request")
+    # Recheck AFTER pipe-reader joins: the final child chunk can overflow
+    # after poll observes its exit, and an overflow must never look successful.
+    if failure:
+        return _capture_result(ok=False, reason=failure)
+    if exceeded.is_set():
+        return _capture_result(ok=False, reason="local-capture-output-too-large")
+    if child.returncode is None:
+        return _capture_result(ok=False, reason="local-capture-timeout")
+    if child.returncode != 0:
+        return _capture_result(ok=False, reason="local-capture-failed")
+    raw = bytes(stdout).decode("utf-8", errors="replace").strip()
+    # A clean local CLI receipt includes ok=true even for the policy's
+    # successful quarantine outcome, so preserve it verbatim.
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        payload = None
+    normalized = _normalize_capture_response(payload, refusal="local-write-refused")
+    if normalized.get("reason") == "capture-invalid-response":
+        return _capture_result(ok=False, reason="local-capture-invalid-response")
+    return normalized
+
+
+def _wait_capture_child(child: subprocess.Popen, stdout: bytearray,
+                        stderr: bytearray, exceeded: threading.Event) -> str:
+    """Bounded completion for one local CLI writer and both output streams."""
+    assert child.stdout is not None and child.stderr is not None
+    readers = [
+        threading.Thread(target=_drain_capture_pipe,
+                         args=(child.stdout, stdout, LOCAL_CAPTURE_STDOUT_BYTES,
+                               exceeded),
+                         daemon=True),
+        threading.Thread(target=_drain_capture_pipe,
+                         args=(child.stderr, stderr, LOCAL_CAPTURE_STDERR_BYTES,
+                               exceeded),
+                         daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    deadline = time.monotonic() + LOCAL_CAPTURE_TIMEOUT_S
+    failure = ""
+    while child.poll() is None:
+        if exceeded.is_set():
+            failure = "local-capture-output-too-large"
+            child.kill()
+            break
+        if time.monotonic() >= deadline:
+            failure = "local-capture-timeout"
+            child.kill()
+            break
+        time.sleep(0.01)
+    try:
+        child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=1)
+        failure = failure or "local-capture-timeout"
+    for reader in readers:
+        reader.join(timeout=1)
+    if any(reader.is_alive() for reader in readers):
+        for pipe in (child.stdout, child.stderr):
+            try:
+                pipe.close()
+            except Exception:  # noqa: BLE001 - child has been reaped
+                pass
+        for reader in readers:
+            reader.join(timeout=1)
+        if any(reader.is_alive() for reader in readers):
+            return "local-capture-reader-timeout"
+    if failure:
+        # The child has been killed and reaped; callers reject any partial
+        # apparent-success JSON with this exact reason.
+        return failure
+    return ""
+
+
+def run_capture_request(request: dict) -> dict:
+    """Execute an explicit native OpenCode capture.
+
+    A configured MCP endpoint is authoritative.  In particular an auth or
+    network failure is returned as the hub transport receipt and never writes
+    into the client's SQLite path.  Standalone OpenCode uses the ordinary local
+    add path above.  Namespace authorization and hub provenance attribution
+    remain server-owned on the remote leg.
+    """
+    try:
+        session_id = str(request.get("session_id") or "").strip()
+        if not session_id:
+            return _capture_result(ok=False, reason="no-session")
+        content = str(request.get("content") or "").strip()
+        type_ = str(request.get("type") or "").strip()
+        if not content or not type_:
+            return _capture_result(ok=False, reason="invalid-capture-request")
+        namespace = _resolve_namespace(request)
+        tags = str(request.get("tags") or "").strip()
+        signal = str(request.get("signal") or "none").strip()
+        taint = str(request.get("taint") or "untrusted_tool").strip()
+        if taint not in {"untrusted_tool", "untrusted_web"}:
+            return _capture_result(ok=False, reason="invalid-taint")
+        expiry_class = str(request.get("expiry_class") or "").strip()
+        inject_until = str(request.get("inject_until") or "").strip()
+        sys.path.insert(0, _BRIDGE_PATH)
+        from fleet.transport import TransportMode, resolve_transport_mode
+        mode, reason = resolve_transport_mode(os.environ)
+        if mode is TransportMode.mcp:
+            result = _capture_remote(
+                content=content, type_=type_, namespace=namespace,
+                session_id=session_id, tags=tags, signal=signal, taint=taint,
+                expiry_class=expiry_class, inject_until=inject_until)
+        elif mode is TransportMode.local:
+            result = _capture_local(
+                content=content, type_=type_, namespace=namespace,
+                session_id=session_id, tags=tags, signal=signal, taint=taint,
+                expiry_class=expiry_class, inject_until=inject_until)
+        else:
+            return _capture_result(ok=False, reason="transport-unavailable:" + str(reason))
+        return _normalize_capture_response(result)
+    except Exception as exc:  # noqa: BLE001 - explicit writes report failure
+        try:
+            sys.stderr.write("[zmem-opencode] capture failure: %s\n" % (exc,))
+        except Exception:  # noqa: BLE001
+            pass
+        return _capture_result(ok=False, reason="bridge-error")
+
+
 def run_request(request: dict) -> dict:
     """Run one injection request through the #158 selector. Fail-open."""
+    if request.get("operation") == "capture":
+        return run_capture_request(request)
     budget = 1500  # safe default for the fail-open path
     try:
         # Cast inside the try (review R8/F-008): a hostile budget_tokens
         # ("abc", 1e999) must fail open into the empty envelope, not crash
         # the bridge before the guard can convert the failure.
-        budget = int(request.get("budget_tokens") or 1500)
+        budget = _request_bound(request, "budget_tokens", 1500)
         moment = str(request.get("moment") or "")
         if moment not in PERMITTED_MOMENTS:
             raise ValueError("moment not permitted for opencode: %r"
@@ -103,26 +474,47 @@ def run_request(request: dict) -> dict:
                              "shared identity)")
         query = str(request.get("query") or "")
         namespace = _resolve_namespace(request)
+        limit = _request_bound(request, "limit", MCP_PREFETCH_LIMIT)
+        global_limit = _request_bound(request, "global_limit",
+                                      MCP_PREFETCH_GLOBAL_LIMIT)
 
+        # Import only the transport selector before importing storelib.  That
+        # ordering is the fleet boundary: remote mode must not even connect to
+        # (and thereby create) a client-local SQLite database.
         sys.path.insert(0, _BRIDGE_PATH)
-        import storelib  # noqa: PLC0415 - env must be pinned by the caller
-
-        conn = storelib.connect()
-        try:
-            envelope = storelib.select_and_budget_for_injection(
-                conn,
+        from fleet.transport import TransportMode, resolve_transport_mode
+        mode, _reason = resolve_transport_mode(os.environ)
+        if mode is TransportMode.mcp:
+            envelope = _prefetch_remote(
                 query=query,
                 namespace=namespace,
-                moment=moment,
                 session_id=session_id,
-                lane=None,  # opencode is not a permitted injection lane
-                limit=int(request.get("limit") or 5),
-                global_limit=int(request.get("global_limit") or 3),
+                moment=moment,
+                limit=limit,
+                global_limit=global_limit,
                 budget_tokens=budget,
-                no_telemetry=True,
             )
-        finally:
-            conn.close()
+        elif mode is TransportMode.local:
+            import storelib  # noqa: PLC0415 - local path only
+
+            conn = storelib.connect()
+            try:
+                envelope = storelib.select_and_budget_for_injection(
+                    conn,
+                    query=query,
+                    namespace=namespace,
+                    moment=moment,
+                    session_id=session_id,
+                    lane=None,  # opencode is not a permitted injection lane
+                    limit=limit,
+                    global_limit=global_limit,
+                    budget_tokens=budget,
+                    no_telemetry=True,
+                )
+            finally:
+                conn.close()
+        else:
+            raise RuntimeError("OpenCode transport unavailable: %s" % _reason)
         # Optional selector keys ride along (injection_risk,
         # candidate_lanes, budget_note); `excluded` is [] when empty by the
         # selector's own contract. Normalize the one optional that may be
@@ -139,7 +531,9 @@ def run_request(request: dict) -> dict:
 
 def main() -> int:
     try:
-        raw = sys.stdin.buffer.read()
+        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise ValueError("request exceeds bridge input limit")
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write("[zmem-opencode] bridge stdin failure: %s\n" % (exc,))
         out = empty_envelope("bridge-error", 1500)

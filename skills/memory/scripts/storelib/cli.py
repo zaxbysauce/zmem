@@ -3773,6 +3773,18 @@ def main():
     p_prefetch.add_argument("--lane", dest="lane", type=str,
                             choices=INJECTION_LANES, default=None,
                             help="Injection lane")
+    # Optional protocol bounds: omitted values retain prefetch's historic
+    # 5/3/1500 contract.  The MCP hub validates the same finite ranges before
+    # forwarding these flags; keep direct CLI callers equally bounded.
+    p_prefetch.add_argument("--limit", dest="limit", type=nonnegative_int,
+                            default=None,
+                            help="optional project-row cap (0..50)")
+    p_prefetch.add_argument("--global-limit", dest="global_limit",
+                            type=nonnegative_int, default=None,
+                            help="optional user:global-row cap (0..50)")
+    p_prefetch.add_argument("--budget-tokens", dest="budget_tokens",
+                            type=positive_int, default=None,
+                            help="optional injection budget (1..6000)")
     p_prefetch.add_argument(
         "--state-hint", dest="state_hint", type=str,
         choices=("dirty", "clean"), default=None,
@@ -5473,6 +5485,14 @@ def main():
     args = ap.parse_args(parse_argv)
     if args.cmd == "consolidate" and args.lexical_safe and not (args.namespace or "").strip():
         p_consolidate.error("--lexical-safe requires --namespace")
+    if args.cmd == "prefetch":
+        for flag, value, maximum in (
+            ("--limit", args.limit, 50),
+            ("--global-limit", args.global_limit, 50),
+            ("--budget-tokens", args.budget_tokens, 6000),
+        ):
+            if value is not None and value > maximum:
+                p_prefetch.error(f"{flag} must be at most {maximum}")
 
     # v15 (#173) / #317: expiry coupling. ADD keeps the parse-time refusal —
     # a new row's type must be stated, and argparse cannot consult the store.
@@ -7608,6 +7628,11 @@ def main():
                         # evidence table is observed after the schema probe.
                         pass
             try:
+                prefetch_limit = (args.limit if args.limit is not None else 5)
+                prefetch_global_limit = (args.global_limit
+                                         if args.global_limit is not None else 3)
+                prefetch_budget = (args.budget_tokens
+                                   if args.budget_tokens is not None else 1500)
                 payload = select_and_budget_for_injection(
                     conn,
                     query=prefetch_query,
@@ -7618,9 +7643,9 @@ def main():
                     lane=args.lane,
                     exclude_ids=args.exclude_ids,
                     ops_tokens=args.ops_tokens,
-                    limit=5,
-                    global_limit=3,
-                    budget_tokens=1500,
+                    limit=prefetch_limit,
+                    global_limit=prefetch_global_limit,
+                    budget_tokens=prefetch_budget,
                     data_dir=None,
                     authorized_namespaces=(
                         frozenset(args.authorized_namespace)

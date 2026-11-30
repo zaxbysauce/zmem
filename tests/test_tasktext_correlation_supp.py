@@ -589,6 +589,7 @@ class RemoteBehaviorPinTest(unittest.TestCase):
             ops_tokens=["tok"], consume_tasktext=True, consume_agent_id="",
             exclude_ids=None, principal=None, harness=None, state_hint=None,
             for_injection=False, authorized_namespace=None,
+            limit=0, global_limit=7, budget_tokens=900,
             prompt_timestamp="2026-09-10T15:30:00Z")
         env = dict(os.environ)
         env.pop("ZMEM_STORE", None)
@@ -608,6 +609,7 @@ class RemoteBehaviorPinTest(unittest.TestCase):
             "session_id": "supp-sid", "moment": "subagent", "lane": None,
             "reserve": True, "ops_tokens": ["tok"], "consume_tasktext": True,
             "prompt_timestamp": "2026-09-10T15:30:00Z",
+            "limit": 0, "global_limit": 7, "budget_tokens": 900,
             "deadline_ms": 1000,
         })
 
@@ -717,6 +719,7 @@ class RemoteReadFlagCompletenessTest(unittest.TestCase):
             "consume_tasktext", "consume_agent_id", "exclude_ids",
             "principal", "harness", "state_hint", "for_injection",
             "authorized_namespace",
+            "limit", "global_limit", "budget_tokens",
             # --no-bump is an explicit no-op marker (cli.py help: "the
             # selector never bumps retrieval_count", issue #159): dropping
             # it remotely changes nothing, so it needs no hub parameter.
