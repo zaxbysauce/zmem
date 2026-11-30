@@ -4591,11 +4591,12 @@ def main():
             "\n"
             "Exit codes:\n"
             "  0  purged, compacted, byte-verified clean\n"
-            "  2  bad usage (missing --id / --scrub-backups without --out-dir)\n"
+            "  2  bad usage (missing --id or a required companion option)\n"
             "  3  unknown id (names the ids; nothing was changed)\n"
             "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
             "  5  residue detected after compaction (store or ledger)\n"
             "  6  compaction or backup-scrub step failed\n"
+            "  7  strict scrub found restore recovery directories\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",
@@ -4605,6 +4606,11 @@ def main():
                          help="also rewrite matching backup snapshots "
                               "(store-* AND prerestore-*) in --out-dir in "
                               "place; files are never deleted or truncated")
+    p_purge.add_argument("--strict-scrub", action="store_true",
+                         help="requires --scrub-backups. Return 7 for "
+                              "restore-forensic-* or restore-work-* directories "
+                              "in --out-dir, or <store>.restore-stash-* directories "
+                              "beside the live store.")
     p_purge.add_argument("--out-dir", default=None,
                          help="backup directory for --scrub-backups")
     p_purge.add_argument("--json", dest="as_json", action="store_true",
@@ -6002,6 +6008,7 @@ def main():
     if args.cmd == "purge":
         from storelib.purge import cmd_purge
         sys.exit(cmd_purge(ids=args.ids, scrub_backups=args.scrub_backups,
+                           strict_scrub=args.strict_scrub,
                            out_dir=args.out_dir, as_json=args.as_json))
 
     # `sweep` removes stale cooldown markers (pure file maintenance) PLUS —
