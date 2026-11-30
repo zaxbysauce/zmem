@@ -799,13 +799,13 @@ SUPPORTED_DELIVERY_FAMILIES: dict[str, str] = {
     "reserve.tmp": "*.reserve.tmp.*",
     "obligations.tmp": "*.obligations.tmp.*",
     "receipt.tmp": ".zmem-receipt-*",
+    "obligations": "*.obligations",
+    "ack-history": "*.ack-history",
+    "session-receipts": "*.session-receipts",
     "reserve": "resv-*.reserve",
     "ledger": "*.ledger",
     "tasktext": "*.tasktext",
     "ledger.seg": "*.ledger.seg.*",
-    "obligations": "*.obligations",
-    "ack-history": "*.ack-history",
-    "session-receipts": "*.session-receipts",
 }
 
 # The delivery-state scan scope: every pattern the scrubber owns (from the
