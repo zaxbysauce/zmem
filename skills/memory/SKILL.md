@@ -2126,6 +2126,11 @@ and never prints the token value.
 explicit gate that installs the reviewed skill into Codex, Claude Code, Zcode,
 and OpenCode skill directories. Promotion is never an unattended hook action.
 
+Issue #505: independently of the ladder below, an expired lesson or one whose
+`taint` is `untrusted_web` is never a candidate, and `promote --id` refuses
+such a row (exit 2, the reason on stderr, nothing written). `--id` overrides
+the candidate BAR, not this eligibility floor.
+
 The promote ladder (issue #64, schema v12) decides which lessons are
 candidates. A lesson is eligible only when its EXPLICIT usage feedback says it
 works and nothing says it doesn't:
@@ -2651,6 +2656,16 @@ re-runs are no-ops; a NEWER source schema is refused. doctor's
 outside it (rows already tombstoned in canonical are only a WARN — nothing
 to promote) and recommends this command.
 
+Issue #505: the merge covers every live source row whose expiry has not
+passed and whose `taint` is not `untrusted_web`. An expired or `untrusted_web`
+row is not carried, and neither is anything that depends on it: its
+`memory_expiry` record, any `memory_link` edge with that row as an endpoint,
+and its `episode_memory` memberships. An episode whose summary names such a
+row is carried with the summary pointer cleared, also when the destination
+already holds that episode. Nothing already in the destination is deleted.
+`--dry-run` projects the same exclusions; its `*_excluded_skipped` tallies
+count the associations not carried.
+
 ### backup — verified snapshot with retention
 ```
 <interpreter> <store.py> backup [--retention 7] [--out-dir DIR] [--if-due]
@@ -3135,6 +3150,20 @@ truncated), smaller rows behind it are still emitted, and only framing
 appended after the walk (an empty section's heading and the trailing
 omitted-count note) can exceed the budget. Refuses (exit 2) if
 both sections are empty.
+
+Issue #505: eligibility is applied BEFORE the limit. A row whose expiry has
+passed (its `memory_expiry` record) or whose `taint` is `untrusted_web` never
+takes a pack slot, however highly it ranks; a `untrusted_tool` row is
+eligible. A credential-shaped row is withheld (rendered as the shared
+`[WITHHELD: SECRET]` marker) and likewise takes no slot — the pack keeps
+looking until it has `--project-limit` eligible rows or the namespace is
+exhausted. The same content is not rendered in both sections (the project
+copy wins), and the header comment no longer names the local store path.
+`--project-limit 0` renders an empty project section without scanning the
+namespace. The pack, `page refresh`, training capture and `promote` all apply
+the one shared eligibility rule (`derived_lane_ineligible` in `recall.py`).
+`export-jsonl`, `export-dataset` and backups are round-trip lanes and keep
+carrying expired rows and their expiry records.
 
 ### export-jsonl — export Tier 3 sync JSONL
 ```

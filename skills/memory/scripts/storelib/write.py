@@ -923,7 +923,8 @@ def _quarantine_target(data_dir: str | Path, stamp: str) -> tuple[Path, Path]:
 
 
 def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
-                           now: str | None = None) -> Path:
+                           now: str | None = None,
+                           peer_import: bool = False) -> Path | None:
     """Append one refused import row to the deterministic quarantine JSONL.
 
     Issue #180: importers that catch a quarantineable ``CapturePolicyRefusal``
@@ -949,6 +950,8 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
     the buffered text-mode ``open("a")`` this whole design replaced was
     worse still.
     """
+    if peer_import and reason == REASON_UNREDACTABLE_SECRET:
+        return None
     stamp = now if now is not None else now_iso()
     quarantine_dir, target = _quarantine_target(data_dir, stamp)
     _append_locked(target, _quarantine_line(row, reason, stamp))
@@ -3832,7 +3835,7 @@ def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
                 f"no live memory with id {memory_id}"
             )
         row = conn.execute(
-            "SELECT applied_count, violated_count, trust_score "
+            "SELECT applied_count, violated_count, trust_score, confidence, tags "
             "FROM memory WHERE id = ?",
             (memory_id,),
         ).fetchone()

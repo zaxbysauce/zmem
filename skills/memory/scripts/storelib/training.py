@@ -897,18 +897,28 @@ def _candidate_rows(conn: sqlite3.Connection, *, namespace: str | None,
         label_status = None
         exclusion_reason = reason
         if reason is None:
-            trust_floor = _parse_float_env(TRUST_FLOOR_ENV, DEFAULT_TRUST_FLOOR)
-            negative = any(int(memory["violated_count"] or 0) >= 2 for memory in memory_rows)
-            below_trust = any(float(memory["trust_score"] if memory["trust_score"] is not None else 1.0) < trust_floor for memory in memory_rows)
-            positive = all(int(memory["applied_count"] or 0) >= 3 and int(memory["violated_count"] or 0) == 0 for memory in memory_rows)
-            if negative:
-                label_status, exclusion_reason = "candidate_negative", "violated_count"
-            elif below_trust:
-                label_status, exclusion_reason = None, "trust_floor"
-            elif positive:
-                label_status, exclusion_reason = "candidate_positive", None
+            from storelib.recall import _annotate_expiry, derived_lane_ineligible
+            eligibility_rows = [dict(memory) for memory in memory_rows]
+            _annotate_expiry(conn, eligibility_rows)
+            ineligible_reasons = [derived_lane_ineligible(memory)
+                                  for memory in eligibility_rows]
+            if "expired" in ineligible_reasons:
+                label_status, exclusion_reason = None, "expired"
+            elif "taint" in ineligible_reasons:
+                label_status, exclusion_reason = None, "taint"
             else:
-                label_status, exclusion_reason = "unlabeled", None
+                trust_floor = _parse_float_env(TRUST_FLOOR_ENV, DEFAULT_TRUST_FLOOR)
+                negative = any(int(memory["violated_count"] or 0) >= 2 for memory in memory_rows)
+                below_trust = any(float(memory["trust_score"] if memory["trust_score"] is not None else 1.0) < trust_floor for memory in memory_rows)
+                positive = all(int(memory["applied_count"] or 0) >= 3 and int(memory["violated_count"] or 0) == 0 for memory in memory_rows)
+                if negative:
+                    label_status, exclusion_reason = "candidate_negative", "violated_count"
+                elif below_trust:
+                    label_status, exclusion_reason = None, "trust_floor"
+                elif positive:
+                    label_status, exclusion_reason = "candidate_positive", None
+                else:
+                    label_status, exclusion_reason = "unlabeled", None
         if label_status is None:
             excluded[exclusion_reason] += 1
             continue

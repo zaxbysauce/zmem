@@ -134,11 +134,12 @@ def promote_memory(
     dirs. --description overrides the synthesized trigger line verbatim.
     """
     # Candidate query.
+    from storelib.recall import _annotate_expiry, derived_lane_ineligible
     ns_clause = "AND namespace = ?" if namespace else ""
     ns_params = [namespace] if namespace else []
     candidates = conn.execute(
         f"""SELECT id, namespace, type, content, tags, confidence, signal,
-                  applied_count, violated_count, valid_from
+                  applied_count, violated_count, valid_from, taint
            FROM memory
            WHERE superseded_at IS NULL
              AND type = 'lesson'
@@ -150,6 +151,10 @@ def promote_memory(
            ORDER BY applied_count DESC, confidence DESC""",
         [PROMOTE_CONFIDENCE_FLOOR, PROMOTE_APPLIED_FLOOR] + ns_params,
     ).fetchall()
+    candidates = [dict(row) for row in candidates]
+    _annotate_expiry(conn, candidates)
+    candidates = [row for row in candidates
+                 if derived_lane_ineligible(row) is None]
 
     if not candidates and not memory_id:
         # Only short-circuit when we're *surveying*. An explicit --id is a
@@ -187,6 +192,13 @@ def promote_memory(
         ).fetchone()
         if not row:
             print(f"[zmem] no live memory with id {memory_id}", file=sys.stderr)
+            return 2
+        row = dict(row)
+        _annotate_expiry(conn, [row])
+        ineligible_reason = derived_lane_ineligible(row)
+        if ineligible_reason:
+            print(f"[zmem] promote: refused ineligible memory {memory_id}: "
+                  f"{ineligible_reason}", file=sys.stderr)
             return 2
 
         skill_name = _slugify_skill_name(row["tags"], row["id"])

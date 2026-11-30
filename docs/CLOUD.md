@@ -616,6 +616,15 @@ forward (counters, confidence, tags, and `trust_score` when the exported
 counters prove the export is newer — see the `ingest-jsonl` section of the
 memory skill for the exact rule and its limitation).
 
+Peer mode also decides how secrets are handled (issue #505): a peer file is
+never treated as your own writing, so it always gets the `auto` secret
+policy whatever `--capture-mode` says. A credential-shaped value is redacted
+before it is stored; a value that cannot be redacted safely is refused and
+NO copy of it is written anywhere (not to the quarantine ledger either — the
+original peer file is the only copy). Other refusals, such as a secret-like
+`source_ref`, keep their redacted quarantine record so they stay reviewable
+and replayable. `--strict` refuses the whole file on an unredactable value.
+
 **A peer is never authoritative over a row it did not author.** Where the
 boundary is authorship rather than namespace, the summary counts it
 separately from the namespace gate: `authorship_refused=N` (on top of

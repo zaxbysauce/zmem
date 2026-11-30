@@ -48,6 +48,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (a contradiction or support link) does not converge. A peer file can no
   longer land a `type: event` row (default lane: refused and counted in
   `peer_type_refused`; `--strict`: whole file refused) (#503).
+- The derived lanes apply one shared eligibility rule before they select.
+  `export-pack` no longer spends a slot on an expired or `untrusted_web` row
+  or on a credential-withheld row: it pages the namespace in a fixed order
+  until it has the requested number of eligible rows, does not repeat the
+  same content in the project and cross-project sections, and its header no
+  longer names the local store path. `page refresh` drops expired and
+  `untrusted_web` rows (directly and through a belief head) before ranking;
+  training capture excludes them with the named reasons `expired` and
+  `taint`; `promote` never offers such a row and `promote --id` refuses it
+  (exit 2, nothing written). `promote-store` no longer carries an expired or
+  `untrusted_web` row or anything that depends on it (expiry record, link
+  edges, episode memberships), clears an episode summary that names one, and
+  reports the exclusions in `--dry-run`. `export-jsonl`, `export-dataset`
+  and backups are unchanged. A peer import now always applies the `auto`
+  secret policy; a peer value that cannot be redacted is refused with no
+  copy written, not even to the quarantine ledger (#505).
 - Local and remote store adds and updates now exit 2 for whitespace-only or
   Unicode format-only content. Queued blank operations return `bad_op` on
   apply, including previously queued adds. Secret rescan can still repair a
