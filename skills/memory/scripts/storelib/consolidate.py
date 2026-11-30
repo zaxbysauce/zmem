@@ -551,6 +551,28 @@ def _absorb_into_keeper(
     return decision
 
 
+def _lexical_safe_groups(
+    rows: list[sqlite3.Row],
+) -> dict[str, list[sqlite3.Row]]:
+    """Index exact statements with one explicit task subject per row."""
+    from storelib import subject
+
+    groups: dict[tuple, list[sqlite3.Row]] = {}
+    by_id: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        statement = row["content"]
+        explicit = subject.identities(
+            subject.without_derived_capture_tags(row["tags"] or "")
+        )
+        if not statement or not statement.strip() or len(explicit) != 1:
+            continue
+        key = (row["namespace"], row["type"], statement, explicit)
+        group = groups.setdefault(key, [])
+        group.append(row)
+        by_id[row["id"]] = group
+    return by_id
+
+
 def _gather_neighbors(
     conn: sqlite3.Connection,
     seed: sqlite3.Row,
@@ -1062,9 +1084,14 @@ def consolidate(
     belief_heads: bool = False,
     llm_local: bool = False,
     adapter=None,
+    lexical_safe: bool = False,
 ) -> dict:
     """Merge near-duplicate memories via embedding similarity (or a lexical
     token-overlap fallback when embeddings are unavailable — Phase 10).
+
+    ``lexical_safe`` explicitly selects exact statement matching within a
+    namespace. A pair must share a type and one explicit task subject. This
+    scoped operation runs independently of the global maintenance cadence.
 
     Returns a machine-readable report dict (issue #49): ``{mode, dry_run,
     merge_contested, threshold, skipped_by_cadence_gate, merged, pruned,
@@ -1160,8 +1187,10 @@ def consolidate(
     additionally qualify live rows whose ``last_surfaced`` is older than this
     many days (see the prune block).
     """
-    use_lexical = not (_embeddings and _embeddings.is_available())
-    if use_lexical:
+    if lexical_safe and (not namespace or not namespace.strip()):
+        raise ValueError("lexical-safe consolidation requires a namespace")
+    use_lexical = lexical_safe or not (_embeddings and _embeddings.is_available())
+    if use_lexical and not lexical_safe:
         print("[zmem] embeddings unavailable — consolidating via lexical token overlap", file=sys.stderr)
 
     # Machine-readable run report (issue #49). Returned from EVERY exit path;
@@ -1185,6 +1214,8 @@ def consolidate(
         "truncated": False,
         "knn_truncated": False,
     }
+    if lexical_safe:
+        report.update(mode="lexical-safe", threshold=1.0)
     consolidated_ids: list[str] = []
 
     # Issue #77: one run-wide NLI budget, created before any cluster work so
@@ -1223,7 +1254,9 @@ def consolidate(
     # CONSOLIDATE_DEFAULT_THRESHOLD` but for an UNRELATED purpose (picking the
     # Jaccard default in lexical fallback mode); the two predicates are fully
     # decoupled — do not "clean up" one expecting the other to follow.
-    if _cadence_gate_skipped(conn, force=force, dry_run=dry_run, label="consolidate"):
+    if not lexical_safe and _cadence_gate_skipped(
+        conn, force=force, dry_run=dry_run, label="consolidate"
+    ):
         report["skipped_by_cadence_gate"] = True
         return report  # gate declined — leave last_consolidation untouched
 
@@ -1234,7 +1267,7 @@ def consolidate(
     # write under contention — guard it the same way as the cluster loop so a
     # busy store produces a ruled skip line, never a raw OperationalError
     # traceback out of consolidate().
-    if not dry_run:
+    if not dry_run and not lexical_safe:
         try:
             ts = now_iso()
             conn.execute(
@@ -1351,7 +1384,7 @@ def consolidate(
 
     # Precompute lexical token sets once per row (only used in fallback mode).
     lexical_tokens = {}
-    if use_lexical:
+    if use_lexical and not lexical_safe:
         for r in rows:
             lexical_tokens[r["id"]] = _lexical_tokens(
                 (r["content"] or "") + " " + (r["tags"] or "")
@@ -1372,7 +1405,9 @@ def consolidate(
     # in lexical fallback, swap in the lexical default; an explicit override
     # is respected either way.
     effective_threshold = threshold
-    if use_lexical and threshold == CONSOLIDATE_DEFAULT_THRESHOLD:
+    if lexical_safe:
+        effective_threshold = 1.0
+    elif use_lexical and threshold == CONSOLIDATE_DEFAULT_THRESHOLD:
         effective_threshold = CONSOLIDATE_LEXICAL_THRESHOLD
     report["threshold"] = effective_threshold
 
@@ -1383,6 +1418,7 @@ def consolidate(
     # the auto-triggered background run (zmem-session-start.sh) passes no
     # --namespace at all. Without the seed-namespace check below, that run could
     # supersede one project's memory into an unrelated project's memory.
+    exact_groups = _lexical_safe_groups(rows) if lexical_safe else {}
     for seed in rows:
         if seed["id"] in absorbed or seed["id"] in contested_ids:
             continue
@@ -1392,21 +1428,23 @@ def consolidate(
         # (issue #62, 7.2): consolidate's cluster loop and organize's
         # related-graph must decide "related at this threshold" identically,
         # so the neighbor logic lives in _gather_neighbors (single source).
-        neighbors, knn_local = _gather_neighbors(
-            conn, seed, rows,
-            use_lexical=use_lexical,
-            lexical_tokens=lexical_tokens,
-            effective_threshold=effective_threshold,
-            absorbed=absorbed,
-            # Issue #62, 7.1 + editorial round (Claude Code F-001): when the
-            # episode is deliberately bounded to ``working_ids``, the vec0 KNN
-            # must not leak out-of-episode neighbors in — every neighbor must
-            # be a member of the bounded working set. Bare consolidate
-            # (working_ids=None) keeps the historical global-KNN behaviour.
-            restrict_ids=working_ids,
-        )
-        if knn_local:
-            knn_truncated = True
+        if lexical_safe:
+            neighbors = [
+                (row, 1.0) for row in exact_groups.get(seed["id"], ())
+                if row["id"] != seed["id"] and row["id"] not in absorbed
+            ]
+        else:
+            neighbors, knn_local = _gather_neighbors(
+                conn, seed, rows,
+                use_lexical=use_lexical,
+                lexical_tokens=lexical_tokens,
+                effective_threshold=effective_threshold,
+                absorbed=absorbed,
+                # Bound vec0 neighbors to the episode when a working set exists.
+                restrict_ids=working_ids,
+            )
+            if knn_local:
+                knn_truncated = True
 
         if not neighbors:
             continue

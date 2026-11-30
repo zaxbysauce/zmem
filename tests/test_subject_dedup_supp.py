@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="zmem376supp-")
 os.environ["ZMEM_STORE"] = str(Path(_TMP) / "store.sqlite")
@@ -32,6 +33,7 @@ _SCRIPTS = _REPO / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(_SCRIPTS))
 
 from storelib import subject  # noqa: E402
+from storelib import links as links_mod  # noqa: E402
 from storelib import sync as sync_mod  # noqa: E402
 from storelib import write as write_mod  # noqa: E402
 from storelib.schema import connect, init_db, migrate  # noqa: E402
@@ -99,6 +101,43 @@ class SubjectPredicateTest(unittest.TestCase):
 
 
 class AddPathSuppTest(unittest.TestCase):
+    def test_link_propagation_keeps_derived_capture_identity_on_source(self):
+        source = "Station 1101 reads 4.10 V."
+        neighbor = "Station 1102 reads 4.10 V."
+        source_tags = subject.derive_capture_identity("battery,inspection", source)
+        self.assertTrue(subject.capture_identities(source_tags))
+        with _fresh() as conn:
+            now = write_mod.now_iso()
+            conn.executemany(
+                """INSERT INTO memory
+                   (id, namespace, type, content, tags, source_ref, source_hash,
+                    confidence, signal, valid_from, ingestion_ts, retrieval_count)
+                   VALUES (?, ?, 'fact', ?, ?, '', '', 0.8, 'test', ?, ?, 0)""",
+                [
+                    ("capture-source", NS, source, source_tags, now, now),
+                    ("legacy-neighbor", NS, neighbor, "legacy", now, now),
+                ],
+            )
+            legacy_row = conn.execute(
+                "SELECT * FROM memory WHERE id='legacy-neighbor'"
+            ).fetchone()
+            # Pin the qualifying neighbor so link formation and propagation
+            # are exercised equally with or without an embedding model.
+            with mock.patch.object(
+                links_mod, "_link_neighbors_lexical", return_value=[(legacy_row, 0.9)]
+            ):
+                report = links_mod.generate_links_on_write(
+                    conn, "capture-source", content=source, namespace=NS,
+                    tags=source_tags, emb=None, type_="fact",
+                )
+            self.assertEqual(report["related"], 1)
+            tags = dict(conn.execute(
+                "SELECT id, tags FROM memory WHERE id IN ('capture-source', 'legacy-neighbor')"
+            ).fetchall())
+            self.assertEqual(tags["capture-source"], source_tags)
+            self.assertEqual(set(tags["legacy-neighbor"].split(",")),
+                             {"legacy", "battery", "inspection"})
+
     def test_update_inherits_explicit_tags_when_a_new_subject_is_mentioned(self):
         with _fresh() as conn:
             original = write_mod.add_memory(

@@ -124,7 +124,7 @@ def identities(tags: str | None) -> frozenset[str]:
     return frozenset(out)
 
 
-def _without_derived_capture_tags(tags: str) -> str:
+def without_derived_capture_tags(tags: str) -> str:
     """Drop only prior automatic identities while preserving caller tags."""
     if _CAPTURE_TAG_PREFIX not in tags.casefold():
         # Do not normalize separator bytes in a caller-owned tag string just
@@ -151,7 +151,7 @@ def derive_capture_identity(tags: str | None, content: str) -> str:
     # An update may retain an old automatic token in its tags while replacing
     # its content.  Strip such tokens before testing for caller authority, so
     # derived state can never become indistinguishable from an explicit tag.
-    current = _without_derived_capture_tags(tags or "")
+    current = without_derived_capture_tags(tags or "")
     current_identities = identities(current)
     if current_identities:
         return current

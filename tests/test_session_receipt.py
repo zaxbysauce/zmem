@@ -117,7 +117,7 @@ def _boundary_markers(rendered: str) -> tuple[list[str], str]:
 
 
 class SessionReceiptTest(unittest.TestCase):
-    """AC3 (#511): fresh matched boundary per prefetch delivery."""
+    """Public CLI receipts and their effects on a disposable store."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-511-case-"))
@@ -170,6 +170,45 @@ class SessionReceiptTest(unittest.TestCase):
             return json.loads(r.stdout)
         except json.JSONDecodeError:
             self.fail("prefetch stdout is not JSON: %r" % r.stdout[:300])
+
+    def test_lexical_safe_preserves_distinct_statements_and_subjects(self):
+        """#519: merge exact duplicates once and preserve scoped controls."""
+        statement = "Apply the blue seal before recording the result."
+        fixtures = {
+            "same-a": (NS, statement, "task:audit-519"),
+            "same-b": (NS, statement, "label,task:audit-519"),
+            "different-statement": (NS, statement.replace("blue", "red"), "task:audit-519"),
+            "different-subject": (NS, statement, "task:audit-other"),
+            "other-namespace": ("project:audit-other", statement, "task:audit-519"),
+            "untagged-subject": (NS, statement, "label"),
+        }
+        with sqlite3.connect(str(self.tmp / "store.sqlite")) as conn:
+            conn.executemany(
+                "INSERT INTO memory (id, namespace, type, content, tags,"
+                " ingestion_ts, confidence) VALUES (?, ?, 'fact', ?, ?, ?, ?)",
+                [(mid, ns, text, tags, "2026-11-20T10:00:00Z", 0.9)
+                 for mid, (ns, text, tags) in fixtures.items()],
+            )
+
+        for expected_merges in (1, 0):
+            result = self._cli(
+                "consolidate", "--lexical-safe", "--namespace", NS, "--json",
+                extra_env={"ZMEM_TRANSPORT": "local"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-600:])
+            report = json.loads(result.stdout)
+            self.assertEqual(report["mode"], "lexical-safe")
+            self.assertFalse(report["skipped_by_cadence_gate"])
+            self.assertEqual(report["merged"], expected_merges)
+            with sqlite3.connect(str(self.tmp / "store.sqlite")) as conn:
+                live = dict(conn.execute(
+                    "SELECT id, content FROM memory WHERE superseded_at IS NULL"
+                ))
+            duplicates = {"same-a", "same-b"} & live.keys()
+            self.assertEqual(len(duplicates), 1)
+            self.assertEqual(live[duplicates.pop()], statement)
+            for mid in fixtures.keys() - {"same-a", "same-b"}:
+                self.assertEqual(live.get(mid), fixtures[mid][1])
 
     def test_prefetch_uses_a_fresh_matched_boundary_on_each_delivery(self):
         """Two prefetch deliveries of the same delimiter-shaped row: each

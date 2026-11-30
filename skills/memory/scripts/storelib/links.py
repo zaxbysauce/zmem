@@ -413,6 +413,11 @@ def generate_links_on_write(
     # tags merge (function-local: _merge_tag_strings lives in write.py).
     from storelib.write import _merge_tag_strings
     from storelib.entity import relink_memory
+    from storelib.subject import without_derived_capture_tags
+
+    # Automatic capture identity describes the source row only. Use the full
+    # tags for compatibility checks, but never copy that identity to a neighbor.
+    new_tags = without_derived_capture_tags(tags or "").strip() if propagate_tags else ""
 
     import sys as _sys
     for row, sim in neighbors:
@@ -430,7 +435,6 @@ def generate_links_on_write(
         if propagate_tags and not _subject_incompatible_neighbor(
             tags, type_, row,
         ):
-            new_tags = (tags or "").strip()
             if new_tags:
                 merged = _merge_tag_strings(row["tags"] or "", new_tags)
                 if merged != (row["tags"] or ""):

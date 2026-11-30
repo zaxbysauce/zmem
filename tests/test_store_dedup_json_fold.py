@@ -41,7 +41,7 @@ BOILER = (
     "anchor receipt published on the target issue with semantics digest stable"
 )
 CONTENT_A = BOILER + " pr 467"
-CONTENT_B = BOILER + " pr 468 zetafold"
+CONTENT_B = BOILER + " pr 467 zetafold"
 NS = "project:dedupjson469"
 
 

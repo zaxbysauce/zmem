@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import _store_guard  # noqa: F401
+
 import sys
 import unittest
 from pathlib import Path
