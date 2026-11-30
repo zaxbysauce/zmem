@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "bc17a68d28dfefc43a3cba9c6f0e5566c749e3412c3209a38a640413a91e66bb",
+  "digest": "11f4d06d7b8918e863f517441f582f84d90853a5d7873a18fc57ff6417a1bbb2",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -66,9 +66,11 @@
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
     "scripts/check_work_pr_no_bump.py": "87bca951fb8fff96e32ce5fc49260c405ebdcb5d96b78b00a276fed57cbface7",
-    "scripts/eval_adapters.py": "8bc4bf51c74f23597c484eb5b2f7b9fb63cf531e2dc011dce3b5be5fc55a3094",
+    "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "8323141ca4044e90e51277e6b12e5763c7a0ac6b09d9790a27c75dc7db5181db",
+    "scripts/eval_locomo.py": "2d8d156da4a28a9d996537c7c8a5099db53f8ab39f986f3f77145f914306fd6f",
+    "scripts/eval_locomo_store.py": "308e1ecc5ade7ba51f1214187161937cbd20e5d68c4fe32e855b3b5ea564e143",
     "scripts/eval_replay.py": "9ae986efa10c6d991f0084cabe99656647e5aa2abb5526fcad8e4c12d27d208f",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",
