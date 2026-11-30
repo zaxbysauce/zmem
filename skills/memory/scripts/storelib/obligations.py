@@ -141,7 +141,7 @@ def eligible_memory(conn: Any, namespace: str, memory_id: str) -> Optional[dict]
     """Return only an exact, currently injectable memory row."""
     if not _valid_namespace(namespace) or not isinstance(memory_id, str) or not _ID_RE.fullmatch(memory_id):
         return None
-    now = _utc_now().isoformat().replace("+00:00", "Z")
+    now = _utc_now()
     try:
         row = conn.execute(
             "SELECT id,namespace,type,content,tags,source_ref,source_hash,confidence,signal,"
@@ -159,18 +159,23 @@ def eligible_memory(conn: Any, namespace: str, memory_id: str) -> Optional[dict]
             "taint": row[13], "trust_score": row[14], "applied_count": row[15],
             "violated_count": row[16],
         }
-        if value.get("superseded_at") or value.get("valid_until"):
+        if value.get("superseded_at"):
             return None
-        valid_from = value.get("valid_from") or ""
-        if valid_from and valid_from > now:
-            return None
+        if value.get("valid_from"):
+            valid_from = _parse_time(value["valid_from"])
+            if valid_from is None or valid_from > now:
+                return None
+        if value.get("valid_until"):
+            valid_until = _parse_time(value["valid_until"])
+            if valid_until is None or valid_until <= now:
+                return None
         try:
             expiry = conn.execute("SELECT inject_until FROM memory_expiry WHERE memory_id=?", (memory_id,)).fetchone()
         except Exception:
             return None
         if expiry is not None:
-            inject_until = expiry[0] if not hasattr(expiry, "keys") else expiry["inject_until"]
-            if not isinstance(inject_until, str) or inject_until <= now:
+            inject_until = _parse_time(expiry[0])
+            if inject_until is None or inject_until <= now:
                 return None
         from storelib.recall import _classify_credential
         if _classify_credential(value):

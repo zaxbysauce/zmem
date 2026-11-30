@@ -7,7 +7,9 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import _store_guard  # noqa: F401
 
@@ -60,6 +62,23 @@ class ObligationSupplementalTests(unittest.TestCase):
             obligations.put(self.conn, self.tmp, NS, "secret-op", "safe-1",
                             "git stash pop AKIAIOSFODNN7EXAMPLE", "2099-01-01T00:00:00Z")
         self.assertFalse((Path(self.tmp) / "ops").exists())
+
+    def test_same_second_valid_from_and_inject_expiry_use_utc_instants(self):
+        self._memory("current-row", "ordinary recovery guidance")
+        self.conn.execute(
+            "UPDATE memory SET valid_from=? WHERE id=?",
+            ("2026-01-01T12:00:00Z", "current-row"),
+        )
+        self.conn.execute(
+            "INSERT INTO memory_expiry VALUES (?,?)",
+            ("current-row", "2026-01-01T12:00:01Z"),
+        )
+        now = datetime(2026, 1, 1, 12, 0, 0, 500000, tzinfo=timezone.utc)
+        with patch.object(obligations, "_utc_now", return_value=now):
+            self.assertIsNotNone(obligations.eligible_memory(self.conn, NS, "current-row"))
+        expiry = datetime(2026, 1, 1, 12, 0, 1, tzinfo=timezone.utc)
+        with patch.object(obligations, "_utc_now", return_value=expiry):
+            self.assertIsNone(obligations.eligible_memory(self.conn, NS, "current-row"))
 
     def test_preview_backstop_rejects_expired_and_legacy_secret_rows(self):
         self._memory("safe-2", "ordinary recovery guidance")
