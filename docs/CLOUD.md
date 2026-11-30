@@ -605,10 +605,16 @@ ingest-jsonl --in FILE --trust untrusted-peer \
 Peer mode clamps every trust-bearing field the rows self-declare (taint,
 signal grounding, confidence, trust_score, usage counters), stamps
 caller-derived attribution and provenance, gates EVERY record kind against
-the allow-list (evidence records are refused outright), and refuses
+the allow-list (evidence records refused outright), refuses `type: event`
+rows (issue #503: the default lane refuses the row and ends its summary line
+with `peer_type_refused=N`; `--strict` refuses the whole file), and refuses
 tombstone authority. A corrupt row still never aborts the file (legacy
 lane); `--strict` makes violations fatal. Your own export/rebuild keeps the
-default `--trust authoritative` path byte-identical.
+default `--trust authoritative` path for NEW rows byte-identical; for a row
+whose id already exists locally an authoritative import now converges it
+forward (counters, confidence, tags, and `trust_score` when the exported
+counters prove the export is newer — see the `ingest-jsonl` section of the
+memory skill for the exact rule and its limitation).
 
 **A peer is never authoritative over a row it did not author.** Where the
 boundary is authorship rather than namespace, the summary counts it

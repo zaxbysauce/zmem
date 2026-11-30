@@ -3315,6 +3315,25 @@ row inserted this run (default: keep each row's own incoming source_ref).
 row with the same id — off by default; use it only when the file is an
 export of a store you trust as authoritative for those ids.
 
+Issue #503: a peer file may not carry a `type: event` row. The default lane
+refuses that row (the summary line ends with `peer_type_refused=N`) and lands
+the file's other rows; `--strict` refuses the whole file. An AUTHORITATIVE
+import of a row whose id already exists locally now converges it forward
+instead of skipping it: `applied_count` and `violated_count` take the larger
+value, `confidence` takes the larger value, and `trust_score` takes the
+exported value only when the exported counters are jointly at least as large
+with one strictly larger. A row whose content, namespace or type differs from
+the local row, or whose counters are mixed (one larger, one smaller), merges
+nothing. Tags are unioned and relinked. Content, namespace, type, `source_ref`
+and lineage are never overwritten. The stdout summary line is unchanged — a
+merged row still counts as `skipped` there — and real merges, conflict skips
+and episode closures are reported on stderr (`merged N existing row(s)
+forward`, `conflict_skipped=N`, `episodes_closed=N`). An open episode takes the
+exported close payload (`ended_at`, `token_count`, `summary_memory_id`) as one
+update; a closed episode is never reopened. Limitation: a trust change that
+arrives with unchanged counters (a contradiction or a support link) cannot be
+told from an older snapshot and does not converge.
+
 v11 (issue #61) notes: rows carry `trust_score` (restored verbatim, default
 1.0 for pre-v11 files; a PRESENT but non-numeric/non-finite value makes the
 row malformed — refused, counted, not stored) and outgoing `links` (validated fail-closed, applied

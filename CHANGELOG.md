@@ -37,6 +37,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   to receive exit 7 for restore forensic or work directories in the backup
   directory or restore stashes beside the live store. Stderr reports whether
   the live purge was applied, and late failures retain the JSON summary (#542).
+- An authoritative `ingest-jsonl` import now converges a row that already
+  exists locally instead of skipping it: counters and confidence take the
+  larger value, `trust_score` takes the exported value only when the exported
+  counters are jointly at least as large with one strictly larger (a mixed
+  counter vector or a different content, namespace or type merges nothing),
+  tags are unioned and relinked, and an open episode takes the exported close
+  payload as one update. The stdout summary line is unchanged; merges are
+  reported on stderr. A trust change that arrives with unchanged counters
+  (a contradiction or support link) does not converge. A peer file can no
+  longer land a `type: event` row (default lane: refused and counted in
+  `peer_type_refused`; `--strict`: whole file refused) (#503).
 - Local and remote store adds and updates now exit 2 for whitespace-only or
   Unicode format-only content. Queued blank operations return `bad_op` on
   apply, including previously queued adds. Secret rescan can still repair a

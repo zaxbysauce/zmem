@@ -26,7 +26,7 @@ from storelib.entity import link_memory_entities, relink_memory, split_tag_token
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
 from storelib.state_expiry import validate_inject_until
-from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
+from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
 # payloads. storelib.knowledge imports storelib.write only, so this import
 # introduces no cycle.
@@ -1564,7 +1564,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                  capture_mode: str | None = None,
                  dedup_cache: dict | None = None,
                  preserve_ids: bool = False,
-                 quarantine_ledger: bool = True) -> str:
+                 quarantine_ledger: bool = True,
+                 merge_existing: bool = False,
+                 peer_import: bool = False,
+                 merge_stats: dict | None = None) -> str:
     """Apply one VALIDATED JSONL sync row (a _validate_sync_row result) to the
     local store.
 
@@ -1633,15 +1636,74 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             started_tx = True
 
         local = conn.execute(
-            "SELECT superseded_at, source_ref FROM memory WHERE id=?",
+            "SELECT * FROM memory WHERE id=?",
             (mid,),
         ).fetchone()
 
         if local is not None:
-            # id already known locally: local content is NEVER overwritten by a
-            # sync import. The only mutation an existing row can receive here is
-            # a tombstone, and only if the incoming row is superseded and the
-            # local one is not already -- everything else is a no-op skip.
+            merge_written = False
+            # Issue #503: peer rows remain skips; authoritative existing ids
+            # converge only the approved state fields, never row identity or lineage.
+            if merge_existing and not peer_import and not superseded_at:
+                if (_normalize_content(content) !=
+                        _normalize_content(local["content"] or "")
+                        or namespace != local["namespace"]
+                        or type_ != local["type"]):
+                    if merge_stats is not None:
+                        merge_stats["conflict_skipped"] = merge_stats.get(
+                            "conflict_skipped", 0) + 1
+                else:
+                    incoming_applied = applied_count
+                    incoming_violated = violated_count
+                    local_applied = local["applied_count"] or 0
+                    local_violated = local["violated_count"] or 0
+                    mixed = ((incoming_applied > local_applied
+                              and incoming_violated < local_violated)
+                             or (incoming_applied < local_applied
+                                 and incoming_violated > local_violated))
+                    if mixed:
+                        if merge_stats is not None:
+                            merge_stats["conflict_skipped"] = merge_stats.get(
+                                "conflict_skipped", 0) + 1
+                    else:
+                        proven_newer = (
+                            incoming_applied >= local_applied
+                            and incoming_violated >= local_violated
+                            and (incoming_applied > local_applied
+                                 or incoming_violated > local_violated))
+                        local_tags = local["tags"] or ""
+                        local_tag_set = {tag.strip() for tag in local_tags.split(",")
+                                         if tag.strip()}
+                        incoming_tag_set = {tag.strip() for tag in (tags or "").split(",")
+                                            if tag.strip()}
+                        merged_tags = _merge_tag_strings(local_tags, tags or "")
+                        tags_changed = not incoming_tag_set.issubset(local_tag_set)
+                        values = (
+                            incoming_applied if proven_newer else
+                            max(local_applied, incoming_applied),
+                            incoming_violated if proven_newer else
+                            max(local_violated, incoming_violated),
+                            trust_score if proven_newer else local["trust_score"],
+                            max(local["confidence"] or 0.0, confidence or 0.0),
+                            merged_tags if tags_changed else local_tags,
+                        )
+                        current = (local_applied, local_violated,
+                                   local["trust_score"],
+                                   local["confidence"] or 0.0, local_tags)
+                        if values != current:
+                            from storelib.write import feedback_memory
+                            feedback_memory(conn, memory_id=mid,
+                                            verdict="applied",
+                                            merged_state=dict(zip(
+                                                ("applied_count", "violated_count",
+                                                 "trust_score", "confidence", "tags"),
+                                                values)))
+                            merge_written = True
+                            if tags_changed:
+                                relink_memory(conn, mid)
+                            if merge_stats is not None:
+                                merge_stats["merged"] = merge_stats.get("merged", 0) + 1
+            # Existing row tombstone handling is retained after convergence.
             if superseded_at and local["superseded_at"] is None:
                 # PR1 (knowledge companion): a remote tombstone can never
                 # remove an authoritative knowledge pointer — that is a
@@ -1669,7 +1731,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     _commit(conn)
                 return "tombstoned" if ok else "skipped"
             if started_tx and conn.in_transaction:
-                conn.rollback()
+                if merge_written:
+                    _commit(conn)
+                else:
+                    conn.rollback()
             return "skipped"
 
         # Issue #255: the purge deny-list. An id that is absent because it was
@@ -2273,6 +2338,9 @@ def _strict_ingest_staged(
         staged_ep_ns = {o["id"]: o.get("namespace") for t, o in rows
                         if t == "episode"}
         for table, obj in rows:
+            if table == "memory" and obj.get("type") == "event":
+                raise ValueError(
+                    f"peer file row {obj['id']} has refused type 'event'")
             if table in ("memory", "episode"):
                 if not trust_policy.namespace_allowed(obj.get("namespace")):
                     raise ValueError(
@@ -2529,6 +2597,7 @@ def _strict_ingest_staged(
         conn.execute(f"SAVEPOINT {savepoint}")
     try:
         strict_diagnostics: list[str] = []
+        strict_merge_count = strict_conflict_count = strict_episodes_closed = 0
         pending_links: list[tuple[str, list[dict]]] = []
         # Preserve locally pending contradictions across an import.  Pair
         # inference performed while ingesting new rows, by contrast, must not
@@ -2558,10 +2627,14 @@ def _strict_ingest_staged(
                 warn_reserved_source_ref(obj.get("source_ref"))
                 obj["source_ref"] = source_ref
             diagnostic = io.StringIO()
+            strict_row_merge_stats = {"merged": 0, "conflict_skipped": 0}
             with contextlib.redirect_stdout(diagnostic), contextlib.redirect_stderr(diagnostic):
                 outcome = _ingest_row(
                     conn, obj, allow_tombstones=allow_tombstones,
                     capture_mode=capture_mode, preserve_ids=True,
+                    merge_existing=True,
+                    peer_import=trust_policy is not None,
+                    merge_stats=strict_row_merge_stats,
                     # Strict never persists a ledger entry: the run raises on
                     # this row below, and a re-run would duplicate the entry.
                     quarantine_ledger=False,
@@ -2572,6 +2645,8 @@ def _strict_ingest_staged(
                 raise ValueError(f"strict import refused memory row {obj['id']}")
             # purged_denied rows are skipped, never fatal (issue #255): their
             # links are dropped with them rather than added from a dead src.
+            strict_merge_count += strict_row_merge_stats["merged"]
+            strict_conflict_count += strict_row_merge_stats["conflict_skipped"]
             if (obj.get("_links")
                     and outcome != "purged_denied"
                     and (trust_policy is None
@@ -2599,14 +2674,29 @@ def _strict_ingest_staged(
                     (summary_id,),
                 ).fetchone() is None:
                     raise ValueError("episode summary reference disappeared during import")
-                conn.execute(
-                    "INSERT OR IGNORE INTO episode "
-                    "(id, namespace, started_at, ended_at, summary_memory_id, token_count) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (obj["id"], obj["namespace"], obj["started_at"],
-                     obj["ended_at"], summary_id, obj["token_count"]),
-                )
-                _store_generation.bump_mutation_generation(conn)  # issue #474 census
+                existing_episode = conn.execute(
+                    "SELECT ended_at FROM episode WHERE id=?", (obj["id"],)
+                ).fetchone()
+                if existing_episode is None:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO episode "
+                        "(id, namespace, started_at, ended_at, summary_memory_id, token_count) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (obj["id"], obj["namespace"], obj["started_at"],
+                         obj["ended_at"], summary_id, obj["token_count"]),
+                    )
+                    if cur.rowcount:
+                        _store_generation.bump_mutation_generation(conn)  # issue #474 census
+                elif (trust_policy is None and not existing_episode["ended_at"]
+                      and obj["ended_at"]):
+                    conn.execute(
+                        "UPDATE episode SET ended_at=?, token_count=?, summary_memory_id=? "
+                        "WHERE id=? AND (ended_at IS NULL OR ended_at='')",
+                        (obj["ended_at"], obj["token_count"], summary_id, obj["id"]),
+                    )
+                    if conn.execute("SELECT changes()").fetchone()[0]:
+                        _store_generation.bump_mutation_generation(conn)  # issue #474 census
+                        strict_episodes_closed += 1
 
         for table, obj in rows:
             if table == "episode_memory":
@@ -2759,6 +2849,15 @@ def _strict_ingest_staged(
         raise
     for diagnostic in strict_diagnostics:
         sys.stderr.write(diagnostic)
+    if strict_merge_count:
+        print(f"[zmem] ingest-jsonl: merged {strict_merge_count} existing row(s) forward",
+              file=sys.stderr)
+    if strict_conflict_count:
+        print(f"[zmem] ingest-jsonl: conflict_skipped={strict_conflict_count}",
+              file=sys.stderr)
+    if strict_episodes_closed:
+        print(f"[zmem] ingest-jsonl: episodes_closed={strict_episodes_closed}",
+              file=sys.stderr)
     if expiry_applied or expiry_identical or expiry_purged_skipped:
         # stderr only: the stdout summary line keeps its byte contract.
         print(
@@ -2971,6 +3070,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     f = io.TextIOWrapper(staged_source, encoding="utf-8", newline="\n")
 
     added = tombstoned = tombstones_refused = deduped = skipped = malformed = 0
+    peer_type_refused = 0
+    merge_stats = {"merged": 0, "conflict_skipped": 0}
     # #347: the expiry counters are hoisted out of the EOF phase so pair-time
     # applies count against the same totals (each consumed record counted
     # exactly once; the EOF phase never re-counts a consumed record).
@@ -3188,6 +3289,9 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 malformed += 1
                 continue
 
+            if trust_policy is not None and obj.get("type") == "event":
+                peer_type_refused += 1
+                continue
             if trust_policy is not None:
                 # Issue #282: the namespace allow-list rejects (never clamps)
                 # and the row's links carriage dies with the row.
@@ -3328,7 +3432,10 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                                       capture_mode=capture_mode,
                                       dedup_cache=dedup_cache,
                                       pair_expiry=_pair,
-                                      pair_outcome=_pair_out)
+                                      pair_outcome=_pair_out,
+                                      merge_existing=True,
+                                      peer_import=trust_policy is not None,
+                                      merge_stats=merge_stats)
             except Exception as e:
                 # A row that raises mid-apply must not abort the file and silently
                 # drop every row after it. Roll back first: _ingest_row commits at
@@ -3537,7 +3644,7 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     # every memory row has landed. Episodes are skip-if-exists by id (the
     # memory-row idempotency primitive); memberships INSERT OR IGNORE on the
     # composite PK so re-ingesting the same file is an exact no-op.
-    episodes_added = episodes_skipped = episode_malformed = 0
+    episodes_added = episodes_skipped = episode_malformed = episodes_closed = 0
     if pending_episodes or pending_memberships:
         try:
             for lineno, e in pending_episodes:
@@ -3553,10 +3660,25 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                         if (trow is None
                                 or not trust_policy.namespace_allowed(trow[0])):
                             e["summary_memory_id"] = ""
-                exists = conn.execute(
-                    "SELECT 1 FROM episode WHERE id=?", (e["id"],)
+                existing_episode = conn.execute(
+                    "SELECT ended_at FROM episode WHERE id=?", (e["id"],)
                 ).fetchone()
-                if exists:
+                if existing_episode:
+                    if (trust_policy is None and not existing_episode["ended_at"]
+                            and e.get("ended_at")):
+                        sid = e.get("summary_memory_id") or ""
+                        if sid and conn.execute(
+                            "SELECT 1 FROM memory WHERE id=?", (sid,)
+                        ).fetchone() is None:
+                            sid = ""
+                        conn.execute(
+                            "UPDATE episode SET ended_at=?, token_count=?, summary_memory_id=? "
+                            "WHERE id=? AND (ended_at IS NULL OR ended_at='')",
+                            (e["ended_at"], e["token_count"], sid, e["id"]),
+                        )
+                        if conn.execute("SELECT changes()").fetchone()[0]:
+                            _store_generation.bump_mutation_generation(conn)  # issue #474 census
+                            episodes_closed += 1
                     episodes_skipped += 1
                     continue
                 conn.execute(
@@ -3686,6 +3808,14 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
             malformed += len(_remaining_expiry)
             expiry_malformed += len(_remaining_expiry)
 
+    if merge_stats["merged"]:
+        print(f"[zmem] ingest-jsonl: merged {merge_stats['merged']} existing row(s) forward",
+              file=sys.stderr)
+    if merge_stats["conflict_skipped"]:
+        print(f"[zmem] ingest-jsonl: conflict_skipped={merge_stats['conflict_skipped']}",
+              file=sys.stderr)
+    if episodes_closed:
+        print(f"[zmem] ingest-jsonl: episodes_closed={episodes_closed}", file=sys.stderr)
     print(f"[zmem] ingest-jsonl: added={added} tombstoned={tombstoned} "
           f"tombstones_refused={tombstones_refused} capture_refused={capture_refused} "
           f"quarantined={quarantined} quarantine_failed={quarantine_failed} "
@@ -3697,6 +3827,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
           + (f" namespace_refused={namespace_refused} "
              f"authorship_refused={authorship_refused} "
              f"trust_clamped={trust_clamped}"
+             if trust_policy is not None else "")
+          + (f" peer_type_refused={peer_type_refused}"
              if trust_policy is not None else ""))
     if decode_error is not None:
         return 2

@@ -3766,13 +3766,15 @@ _FEEDBACK_COLUMNS = {"applied": "applied_count", "violated": "violated_count"}
 
 
 def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
-                    verdict: str) -> dict:
+                    verdict: str, merged_state: dict | None = None) -> dict:
     """Record explicit usage feedback on one memory row (issue #64, 9.4).
 
-    The ONLY writer of memory.applied_count / violated_count anywhere in the
-    codebase — hooks, --no-bump recall, PreCompact, Hermes prefetch, and
-    ingest never advance them (retrieval_count/surfaced_count remain the
-    passive telemetry; source-scan ratcheted by tests/test_feedback_promote.py).
+    This is the only SQL writer of memory.applied_count and violated_count.
+    An authoritative ingest-jsonl forward merge of an existing row reaches
+    these columns only through ``merged_state`` here; it sets merged values,
+    does not increment them, and never applies the violation trust drop. Hooks,
+    --no-bump recall, PreCompact and Hermes prefetch use only the separate
+    retrieval_count/surfaced_count telemetry.
 
     Semantics:
     - The target must be a LIVE row (superseded_at IS NULL); tombstoned or
@@ -3808,11 +3810,21 @@ def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
             conn.execute("BEGIN IMMEDIATE")
             started_tx = True
         _store_generation.bump_mutation_generation(conn)  # issue #474: mutation invalidates recall reuse
-        cur = conn.execute(
-            f"UPDATE memory SET {column} = {column} + 1 "
-            "WHERE id = ? AND superseded_at IS NULL",
-            (memory_id,),
-        )
+        if merged_state is None:
+            cur = conn.execute(
+                f"UPDATE memory SET {column} = {column} + 1 "
+                "WHERE id = ? AND superseded_at IS NULL",
+                (memory_id,),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE memory SET applied_count=?, violated_count=?, "
+                "trust_score=?, confidence=?, tags=? "
+                "WHERE id=? AND superseded_at IS NULL",
+                (merged_state["applied_count"], merged_state["violated_count"],
+                 merged_state["trust_score"], merged_state["confidence"],
+                 merged_state["tags"], memory_id),
+            )
         if cur.rowcount == 0:
             if started_tx and conn.in_transaction:
                 conn.rollback()
