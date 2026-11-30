@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -73,6 +76,14 @@ def read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def official_cli_args(source, questions, history, answers, report):
+    return [
+        "--adapter", "locomo-official", "--input", str(source),
+        "--out", str(questions), "--history-out", str(history),
+        "--answers-out", str(answers), "--report-out", str(report),
+    ]
+
+
 class OfficialLoCoMoTest(unittest.TestCase):
     def test_conversion_keeps_history_and_question_alignment(self):
         from scripts.eval_adapters import convert_locomo_official
@@ -117,7 +128,70 @@ class OfficialLoCoMoTest(unittest.TestCase):
         indexed_payload = json.dumps([history, questions])
         for key in original["answers"]:
             self.assertNotIn(key["answer"], indexed_payload)
-        self.assertIsInstance(original["report"], dict)
+
+    def test_report_separates_corpus_totals_from_selected_question_counts(self):
+        from scripts.eval_adapters import convert_locomo_official
+
+        data = official_fixture()
+        data[0]["conversation"]["session_2"].extend([
+            {"dia_id": "D2:2", "speaker": "Casey", "text": "", "blip_caption": "A pine tree"},
+            {"dia_id": "D2:3", "speaker": "Jordan", "text": ""},
+        ])
+        data[0]["qa"][0]["evidence"].extend(["D99:1", "D2:3"])
+        data[1]["qa"].append({"question": "Who sent a parcel?", "category": 5, "evidence": []})
+        with tempfile.TemporaryDirectory(prefix="zmem-locomo-report-") as tmp:
+            source = Path(tmp) / "source.json"
+            write_source(source, data)
+            full = convert_locomo_official(source)["report"]
+            limited = convert_locomo_official(source, max_items=1)["report"]
+
+        for report in (full, limited):
+            self.assertEqual(report["samples"], 2)
+            self.assertEqual(report["history_turns"], 4)
+            self.assertEqual(report["unavailable_turns"], 1)
+            self.assertEqual(report["captioned_turns"], 1)
+            self.assertEqual(report["total_questions"], 4)
+            self.assertEqual(report["questions_with_missing_evidence"], 1)
+            self.assertEqual(report["unresolved_references"], 2)
+        self.assertEqual(full["evaluated_questions"], 4)
+        self.assertEqual(full["questions"], 4)
+        self.assertIsNone(full["max_items"])
+        self.assertFalse(full["truncated"])
+        self.assertEqual(full["categories"], {"1": 2, "2": 1, "5": 1})
+        self.assertEqual(full["questions_without_evidence"], 1)
+        self.assertEqual(limited["evaluated_questions"], 1)
+        self.assertEqual(limited["questions"], 1)
+        self.assertEqual(limited["max_items"], 1)
+        self.assertTrue(limited["truncated"])
+        self.assertEqual(limited["categories"], {"1": 1})
+        self.assertEqual(limited["questions_without_evidence"], 0)
+
+    def test_rejects_invalid_official_data(self):
+        from scripts.eval_adapters import convert_locomo_official
+
+        duplicate_sample = official_fixture()
+        duplicate_sample[1]["sample_id"] = duplicate_sample[0]["sample_id"]
+        duplicate_turn = official_fixture()
+        duplicate_turn[0]["conversation"]["session_10"][0]["dia_id"] = "D2:1"
+        invalid_qa = official_fixture()
+        invalid_qa[0]["qa"][0] = "not a question object"
+        category_out_of_range = official_fixture()
+        category_out_of_range[0]["qa"][0]["category"] = 6
+        category_bool = official_fixture()
+        category_bool[0]["qa"][0]["category"] = True
+        with tempfile.TemporaryDirectory(prefix="zmem-locomo-invalid-") as tmp:
+            source = Path(tmp) / "source.json"
+            for data, message in (
+                (duplicate_sample, "duplicate LoCoMo sample_id"),
+                (duplicate_turn, "duplicate dialogue"),
+                (invalid_qa, "QA entry 0 must be an object"),
+                (category_out_of_range, "malformed QA entry 0"),
+                (category_bool, "malformed QA entry 0"),
+            ):
+                with self.subTest(message=message):
+                    write_source(source, data)
+                    with self.assertRaisesRegex(ValueError, message):
+                        convert_locomo_official(source)
 
     def test_public_cli_writes_answer_keys_separately(self):
         with tempfile.TemporaryDirectory(prefix="zmem-locomo-cli-") as tmp:
@@ -130,9 +204,7 @@ class OfficialLoCoMoTest(unittest.TestCase):
             write_source(source, official_fixture())
             command = [
                 sys.executable, "-X", "utf8", str(ROOT / "scripts" / "eval_adapters.py"),
-                "--adapter", "locomo-official", "--input", str(source),
-                "--out", str(questions), "--history-out", str(history),
-                "--answers-out", str(answers), "--report-out", str(report),
+                *official_cli_args(source, questions, history, answers, report),
                 "--max-items", "1",
             ]
             # Adapter status and logs are small, but the checked output files
@@ -149,6 +221,60 @@ class OfficialLoCoMoTest(unittest.TestCase):
             self.assertNotIn("alpha-answer-key-only", history.read_text(encoding="utf-8"))
             self.assertNotIn("alpha-answer-key-only", questions.read_text(encoding="utf-8"))
             self.assertIsInstance(json.loads(report.read_text(encoding="utf-8")), dict)
+
+    def test_cli_rejects_aliases_without_modifying_source_or_writing_sidecars(self):
+        from scripts.eval_adapters import main
+
+        with tempfile.TemporaryDirectory(prefix="zmem-locomo-alias-") as tmp:
+            directory = Path(tmp)
+            source = directory / "source.json"
+            alias = directory / "source-alias.json"
+            questions, history, answers, report = (
+                directory / name for name in ("questions", "history", "answers", "report")
+            )
+            write_source(source, official_fixture())
+            alias.hardlink_to(source)
+            original = source.read_bytes()
+            for outputs in ((alias, history, answers, report), (questions, questions, answers, report)):
+                stderr = io.StringIO()
+                argv = ["eval_adapters.py", *official_cli_args(source, *outputs)]
+                with (
+                    self.subTest(outputs=outputs),
+                    patch.object(sys, "argv", argv),
+                    redirect_stderr(stderr),
+                ):
+                    with self.assertRaises(SystemExit) as failure:
+                        main()
+                    self.assertEqual(failure.exception.code, 2)
+                    self.assertIn("must all be distinct files", stderr.getvalue())
+                    self.assertEqual(source.read_bytes(), original)
+                    self.assertEqual(alias.read_bytes(), original)
+                    self.assertFalse(any(path.exists() for path in (questions, history, answers, report)))
+
+    def test_cli_rejects_unencodable_official_rows_before_creating_outputs(self):
+        from scripts.eval_adapters import main
+
+        with tempfile.TemporaryDirectory(prefix="zmem-locomo-surrogate-") as tmp:
+            directory = Path(tmp)
+            source = directory / "source.json"
+            output_dir = directory / "output"
+            outputs = tuple(output_dir / name for name in ("questions", "history", "answers", "report"))
+            argv = ["eval_adapters.py", *official_cli_args(source, *outputs)]
+            for field in ("question", "text", "answer", "evidence"):
+                data = official_fixture()
+                if field == "text":
+                    data[0]["conversation"]["session_2"][0][field] = "\ud800"
+                elif field == "evidence":
+                    data[0]["qa"][0][field] = ["\ud800"]
+                else:
+                    data[0]["qa"][0][field] = "\ud800"
+                write_source(source, data)
+                stderr = io.StringIO()
+                with self.subTest(field=field), patch.object(sys, "argv", argv), redirect_stderr(stderr):
+                    self.assertEqual(main(), 2)
+                    self.assertIn("cannot convert", stderr.getvalue())
+                    self.assertIn("surrogates not allowed", stderr.getvalue())
+                    self.assertFalse(output_dir.exists())
 
 
 if __name__ == "__main__":

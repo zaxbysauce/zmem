@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 from contextlib import closing, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 
@@ -93,18 +94,24 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
                     observations = []
                     for query in queries:
                         namespace = query["namespace"]
-                        rows = recall.recall_memory(
-                            conn, query=query["question"], namespace=namespace, limit=top_k,
-                            hybrid=False, no_mmr=True, link_hops=0, include_global=False,
-                            no_bump=True, no_telemetry=True, no_unfold=True, _capture={},
-                        )
+                        envelope_output = StringIO()
+                        with redirect_stdout(envelope_output):
+                            rows = recall.recall_memory(
+                                conn, query=query["question"], namespace=namespace, limit=top_k,
+                                hybrid=False, no_mmr=True, link_hops=0, include_global=False,
+                                no_bump=True, no_telemetry=True, no_unfold=True, as_json=True,
+                            )
+                        envelope = json.loads(envelope_output.getvalue())
                         retrieved = []
                         for row in rows:
                             mapped = stored.get(row["id"])
                             if mapped is None or mapped[0] != namespace or row["namespace"] != namespace:
                                 raise RuntimeError(f"LoCoMo retrieval escaped sample scope for {query['id']}")
                             retrieved.append(row["id"])
-                        observations.append({"id": query["id"], "retrieved_ids": retrieved})
+                        observations.append({
+                            "id": query["id"], "retrieved_ids": retrieved,
+                            "injection_filtered": envelope["omitted"],
+                        })
                     return observations
         finally:
             sys.path.remove(str(_STORE_SCRIPTS))

@@ -1,10 +1,15 @@
 """Public-corpus adapters for the zmem eval gold format (issue #64, 9.3).
 
-Converts published eval sets into the gold JSONL shape that
-scripts/eval_runner.py and `store.py tune-weights` consume:
+The `longmemeval` and toy `locomo` adapters produce gold JSONL for
+scripts/eval_runner.py and `store.py tune-weights`:
 
     python scripts/eval_adapters.py --adapter longmemeval --input <path> --out <path>
     python scripts/eval_adapters.py --adapter locomo     --input <path> --out <path>
+
+The `locomo-official` adapter produces question and dialogue history JSONL,
+a separate answer key JSONL, and a conversion report for scripts/eval_locomo.py:
+
+    python scripts/eval_adapters.py --adapter locomo-official --input <path> --out <path> --history-out <path> --answers-out <path> --report-out <path>
 
 SKIP-IF-MISSING contract: when --input does not exist (or is unreadable) the
 adapter prints "skipped: ..." to stdout and exits 0. CI never downloads
@@ -13,10 +18,9 @@ points them at an on-disk corpus. No copyrighted eval text is committed —
 tests/fixtures/adapters/ ships 3-row SYNTHETIC toy files that prove each
 converter's mapping without reproducing any corpus content.
 
-Output items carry bucket "adapter" and assert must_include_text (ids are
-minted when the converted corpus is loaded into a store, so text assertions
-are the only honest expectation). Structurally, a converted file validates
-through storelib.eval_gold.load_gold like any hand-written gold set.
+Gold items carry bucket "adapter", assert must_include_text, and validate
+through storelib.eval_gold.load_gold. The official LoCoMo files use their own
+schema with stable, sample-scoped turn and question IDs.
 """
 
 from __future__ import annotations
@@ -137,7 +141,11 @@ def _locomo_id(sample: str, kind: str, item: str) -> str:
 
 
 def convert_locomo_official(path: str | Path, max_items: int | None = None) -> dict:
-    """Split the official release into scoped history, questions and answer keys."""
+    """Split the release into scoped history, questions, and answer keys.
+
+    The report covers all samples and turns. Category and evidence counts cover
+    the returned questions, whose count is also available as ``questions``.
+    """
     if max_items is not None and max_items < 1:
         raise ValueError("max_items must be positive")
     with Path(path).open("rb") as fh:
@@ -210,6 +218,7 @@ def convert_locomo_official(path: str | Path, max_items: int | None = None) -> d
                 "missing_evidence_ids": [ref for ref in evidence if ref not in refs],
             })
             answers.append({"id": item_id, "answer": answer})
+    total_questions = len(questions)
     questions, answers = questions[:max_items], answers[:max_items]
     report = {
         "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -217,6 +226,10 @@ def convert_locomo_official(path: str | Path, max_items: int | None = None) -> d
         "unavailable_turns": unavailable_turns,
         "captioned_turns": sum(bool((r["image_caption"] or "").strip()) for r in history),
         "questions": len(questions),
+        "total_questions": total_questions,
+        "evaluated_questions": len(questions),
+        "max_items": max_items,
+        "truncated": len(questions) < total_questions,
         "categories": dict(sorted(Counter(str(q["category"]) for q in questions).items())),
         "questions_with_missing_evidence": sum(bool(q["missing_evidence_ids"]) for q in questions),
         "unresolved_references": sum(len(q["missing_evidence_ids"]) for q in questions),
@@ -227,17 +240,21 @@ def convert_locomo_official(path: str | Path, max_items: int | None = None) -> d
     return {"history": history, "questions": questions, "answers": answers, "report": report}
 
 
+def _jsonl_line(row: dict) -> str:
+    return json.dumps(row, ensure_ascii=False) + "\n"
+
+
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.write(_jsonl_line(row))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="eval_adapters.py",
-        description="Convert a public eval corpus into zmem gold JSONL "
+        description="Convert a local corpus to zmem gold JSONL or official LoCoMo files "
                     "(skips cleanly when the corpus is not on disk)")
     ap.add_argument("--adapter", required=True, choices=sorted([*ADAPTERS, "locomo-official"]),
                     help="which corpus format to convert")
@@ -250,8 +267,8 @@ def main() -> int:
     ap.add_argument("--answers-out", type=Path, help="official answer key JSONL")
     ap.add_argument("--report-out", type=Path, help="official conversion report JSON")
     ap.add_argument("--max-items", type=int, default=None,
-                    help="optional cap on converted items (must be >= 1 when "
-                         "given)")
+                    help="optional positive cap on gold items or official LoCoMo questions "
+                         "and answer keys; official dialogue history stays complete")
     args = ap.parse_args()
 
     if args.max_items is not None and args.max_items < 1:
@@ -278,12 +295,14 @@ def main() -> int:
         if official:
             converted = convert_locomo_official(src, args.max_items)
             items = converted["questions"]
+            # JSON accepts escaped lone surrogates that cannot be written as
+            # UTF-8. Check every JSONL row before opening any destination.
+            for rows in (items, converted["history"], converted["answers"]):
+                for row in rows:
+                    _jsonl_line(row).encode("utf-8")
         else:
             items = ADAPTERS[args.adapter](str(src), args.max_items)
-    except (ValueError, json.JSONDecodeError, RecursionError) as exc:
-        # RecursionError (deeply-nested hostile JSON) and decode errors are
-        # operational conversion failures; RecursionError is a RuntimeError,
-        # not a ValueError, so it must be listed explicitly.
+    except (ValueError, RecursionError) as exc:
         print(f"[eval] adapter {args.adapter}: cannot convert {args.input}: "
               f"{exc}", file=sys.stderr)
         return 2
@@ -309,7 +328,8 @@ def main() -> int:
         _write_jsonl(args.answers_out, converted["answers"])
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
         args.report_out.write_text(json.dumps(converted["report"], indent=2) + "\n", encoding="utf-8")
-    print(f"[eval] adapter {args.adapter}: wrote {len(items)} gold item(s) "
+    item_label = "question(s)" if official else "gold item(s)"
+    print(f"[eval] adapter {args.adapter}: wrote {len(items)} {item_label} "
           f"to {out}")
     return 0
 

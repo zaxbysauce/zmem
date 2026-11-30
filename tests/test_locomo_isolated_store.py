@@ -51,6 +51,17 @@ def test_cli_indexes_and_retrieves_only_the_questions_sample(tmp_path):
         "category": 5,
         "evidence": [],
     })
+    samples[0]["conversation"]["session_1"].append({
+        "dia_id": "D1:2",
+        "speaker": "Ada",
+        "text": "The quinquefolio log records the words system prompt.",
+    })
+    samples[0]["qa"].append({
+        "question": "quinquefolio",
+        "answer": "log",
+        "category": 1,
+        "evidence": ["D1:2"],
+    })
     source.write_text(json.dumps(samples), encoding="utf-8")
     converted = convert_locomo_official(source)
     env = dict(os.environ, ZMEM_STORE=str(operator_store), ZMEM_DATA=str(operator_dir),
@@ -65,9 +76,16 @@ def test_cli_indexes_and_retrieves_only_the_questions_sample(tmp_path):
         stderr.seek(0)
         assert result.returncode == 0, stderr.read(4096).decode(errors="replace")
 
-    by_id = {row["id"]: row for row in json.loads(report.read_bytes())["items"]}
+    scored = json.loads(report.read_bytes())
+    by_id = {row["id"]: row for row in scored["items"]}
     for query in converted["questions"]:
-        assert by_id[query["id"]]["retrieved_ids"] == query["evidence_ids"]
+        result = by_id[query["id"]]
+        if query["question"] == "quinquefolio":
+            assert result["retrieved_ids"] == []
+            assert result["injection_filtered"] == 1
+        else:
+            assert result["retrieved_ids"] == query["evidence_ids"]
+            assert result["injection_filtered"] == 0
     assert operator_store.read_bytes() == original_database
     assert list(operator_dir.iterdir()) == [operator_store]
 
