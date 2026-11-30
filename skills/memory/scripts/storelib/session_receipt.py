@@ -297,12 +297,11 @@ def begin_terminal_receipt_locked(
         from host import process_birth_identity
         receipt.update(status="scanning", owner_pid=os.getpid(),
                        owner_birth=process_birth_identity(os.getpid()))
-    if existing_index is None:
-        entries.append(receipt)
-    else:
+    if existing_index is not None:
         # This is one atomic rewrite under the caller's delivery-state lock;
-        # no second session can observe a gap or replace a completed result.
-        entries[existing_index] = receipt
+        # keep the updated entry newest so byte-cap eviction cannot discard it.
+        del entries[existing_index]
+    entries.append(receipt)
     entries = entries[-_MAX_RECEIPTS:]
     return (receipt, acks or None) if _write(path, "receipts", entries) else (None, None)
 
@@ -324,7 +323,8 @@ def finish_terminal_receipt_locked(
         completed = {k: v for k, v in entry.items() if k not in {"owner_pid", "owner_birth"}}
         completed.update(cited_ids=sorted(citations), citations=sorted(citations),
                          status="scanned" if scanned else "not-scanned")
-        entries[index] = completed
+        del entries[index]
+        entries.append(completed)
         return completed if _write(path, "receipts", entries) else None
     return None
 

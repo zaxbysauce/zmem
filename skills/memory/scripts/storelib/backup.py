@@ -859,6 +859,7 @@ def cmd_sweep(marker_dir: str | None = None,
                         and ".ledger.seg." not in rname
                         and ".ledger.tmp." not in rname
                         and ".reserve.tmp." not in rname
+                        and not rname.startswith(".zmem-receipt-")
                         # issue #336 AC3: killed-write orphans of the
                         # tasktext stash; the age sweep reaps them like the
                         # ledger tmp shapes (purge also scrubs them).

@@ -2235,7 +2235,7 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
                                query, pretool_input, exclude_ids):
     from storelib import obligations
 
-    pending = obligations.pending(conn, data_dir, namespace, session_id)
+    pending = obligations.pending(conn, data_dir, namespace, session_id, include_generation=True)
     pending_ids = [entry["memory_id"] for entry in pending]
     excluded = set(exclude_ids or ())
     rows = []
@@ -2276,7 +2276,8 @@ def _obligation_injection_rows(conn, data_dir, namespace, session_id, moment,
             if row is not None:
                 rows.append({
                     **row, "_obligation_namespace": namespace,
-                    "_obligation_operation": entry["operation"], "_delivery_priority": 1.25,
+                    "_obligation_operation": entry["operation"],
+                    "_obligation_generation": entry.get("generation"), "_delivery_priority": 1.25,
                 })
     return pending_ids, rows
 
@@ -2889,6 +2890,14 @@ def select_and_budget_for_injection(
                 project_namespaces = recall_module._expand_namespace_aliases(conn, namespace)
                 rows = _apply_passive_priority(rows, votes, namespace, limit, project_namespaces)
             if obligation_rows:
+                obligation_rows = [
+                    row for row in obligation_rows
+                    if row.get("_obligation_preview") or (
+                        row.get("taint") != "untrusted_web"
+                        and _row_trust(row) >= _trust_floor()
+                        and not recall_module._classify_injection(row)
+                    )
+                ]
                 recall_module._mask_legacy_card_rows(obligation_rows, conn)
                 secured = recall_module._withhold_credential_rows(obligation_rows)
                 scheduled_ids = {row["id"] for row in secured}
@@ -3219,7 +3228,7 @@ def select_and_budget_for_injection(
             rows = [
                 {key: value for key, value in row.items()
                  if key not in ("_delivery_priority", "_obligation_namespace", "_obligation_operation",
-                                "_obligation_preview")}
+                                "_obligation_generation", "_obligation_preview")}
                 for row in rows
             ]
         return build_injection_envelope(

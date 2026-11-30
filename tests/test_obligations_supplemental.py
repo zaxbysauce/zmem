@@ -122,6 +122,12 @@ class ObligationSupplementalTests(unittest.TestCase):
         self.assertEqual([row["memory_id"] for row in obligations.pending(
             self.conn, self.tmp, NS, sid)], ["safe-cap"])
 
+    def _marked_row(self, sid):
+        marker, = obligations.pending(self.conn, self.tmp, NS, sid, include_generation=True)
+        return {"id": marker["memory_id"], "content": "x", "_obligation_namespace": NS,
+                "_obligation_operation": marker["operation"],
+                "_obligation_generation": marker.get("generation")}
+
     def test_due_marker_allows_one_ack_after_ordinary_delivery(self):
         self._memory("safe-ack", "ordinary recovery guidance")
         sid = "ordinary-first"
@@ -129,8 +135,7 @@ class ObligationSupplementalTests(unittest.TestCase):
                         "2099-01-01T00:00:00Z")
         self.assertEqual(record_undelivered(self.tmp, sid, [{"id": "safe-ack", "content": "x"}],
                                             "pretool"), ["safe-ack"])
-        marked = {"id": "safe-ack", "content": "x", "_obligation_namespace": NS,
-                  "_obligation_operation": "git stash pop"}
+        marked = self._marked_row(sid)
         stale = reserve(self.tmp, sid, [marked], "pretool")
         self.assertIsInstance(stale, str)
         obligations.put(self.conn, self.tmp, NS, sid, "safe-ack", "git stash apply",
@@ -141,6 +146,7 @@ class ObligationSupplementalTests(unittest.TestCase):
 
         obligations.put(self.conn, self.tmp, NS, sid, "safe-ack", "git stash pop",
                         "2099-01-01T00:00:00Z")
+        marked = self._marked_row(sid)
         reservation = reserve(self.tmp, sid, [marked], "pretool")
         self.assertIsInstance(reservation, str)
         second = reserve(self.tmp, sid, [marked], "pretool")
@@ -154,6 +160,39 @@ class ObligationSupplementalTests(unittest.TestCase):
         self.assertFalse(result["duplicate"], result)
         self.assertEqual(obligations.pending(self.conn, self.tmp, NS, sid), [])
         self.assertTrue(commit_reservation(self.tmp, second)["duplicate"])
+
+    def test_same_operation_ack_requires_the_current_registration(self):
+        mid, sid = "safe-reput", "replaced-marker"
+        self._memory(mid, "ordinary recovery guidance")
+        expires = "2099-01-01T00:00:00Z"
+        legacy = {"memory_id": mid, "namespace": NS, "operation": "git stash pop",
+                  "expires_at": expires}
+        self._legacy_entries(sid, [legacy])
+        legacy_reservation = reserve(self.tmp, sid, [self._marked_row(sid)], "pretool")
+        self.assertIsInstance(legacy_reservation, str)
+        obligations.remove(self.tmp, NS, sid, mid)
+
+        public_row = obligations.put(self.conn, self.tmp, NS, sid, mid, "git stash pop", expires)
+        self.assertEqual(public_row, legacy)
+        original_row = self._marked_row(sid)
+        original = reserve(self.tmp, sid, [original_row], "pretool")
+        self.assertIsInstance(original, str)
+        obligations.remove(self.tmp, NS, sid, mid)
+        obligations.put(self.conn, self.tmp, NS, sid, mid, "git stash pop", expires)
+
+        current = self._marked_row(sid)
+        self.assertNotEqual(current["_obligation_generation"], original_row["_obligation_generation"])
+        for stale in (legacy_reservation, original):
+            self.assertEqual(commit_reservation(self.tmp, stale)["committed"], [])
+        self.assertEqual(obligations.pending(self.conn, self.tmp, NS, sid), [legacy])
+        reservation = reserve(self.tmp, sid, [current], "pretool")
+        self.assertIsInstance(reservation, str)
+        obligations.put(self.conn, self.tmp, NS, sid, mid, "git stash pop", "2098-01-01T00:00:00Z")
+        obligations.put(self.conn, self.tmp, NS, sid, mid, "git stash apply", "2000-01-01T00:00:00Z")
+        self.assertEqual(obligations.pending(self.conn, self.tmp, NS, sid),
+                         [{**legacy, "expires_at": "2098-01-01T00:00:00Z"}])
+        self.assertEqual(commit_reservation(self.tmp, reservation)["committed"], [mid])
+        self.assertEqual(obligations.pending(self.conn, self.tmp, NS, sid), [])
 
 
 class ObligationSessionStartTest(unittest.TestCase):
@@ -243,6 +282,29 @@ class ObligationSessionStartTest(unittest.TestCase):
         context = self._preview()
         self.assertIn("READY obligation", context)
         self.assertNotIn(secret_shaped, context)
+
+    def test_due_obligation_respects_passive_trust_taint_and_risk(self):
+        memory_id = self._add()
+        self._cli(*self._put_args(memory_id, "git stash pop"))
+        for taint, trust, tags in (
+            ("trusted_internal", 0.0, ""),
+            ("untrusted_web", 1.0, ""),
+            ("trusted_internal", 1.0, "prompt-injection-risk"),
+        ):
+            conn = sqlite3.connect(self.data / "store.sqlite")
+            try:
+                conn.execute("UPDATE memory SET taint=?, trust_score=?, tags=? WHERE id=?",
+                             (taint, trust, tags, memory_id))
+                conn.commit()
+            finally:
+                conn.close()
+            result = self._cli("prefetch", "--namespace", NS, "--session-id", self.sid,
+                               "--query", "git stash pop", "--moment", "pretool",
+                               "--for-injection", "--lane", "zcode")
+            self.assertNotIn("rare-tail-abalone", result["rendered"])
+            self.assertNotIn(memory_id, {entry["id"] for entry in delivered(str(self.data), self.sid)})
+        pending = self._cli("obligation", "list", "--namespace", NS, "--session-id", self.sid)
+        self.assertEqual([entry["memory_id"] for entry in pending["pending"]], [memory_id])
 
 
 if __name__ == "__main__":

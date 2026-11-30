@@ -211,6 +211,54 @@ class SessionReceiptSupplementalTest(unittest.TestCase):
             ), (None, False))
         clock.sleep.assert_not_called()
 
+    def test_receipt_rewrites_keep_the_updated_entry_under_the_byte_cap(self):
+        data_dir = self.data.name
+        sid, namespace = "old-session", "project:byte-cap"
+        path = session_receipt.receipt_path(data_dir, namespace)
+        memory_id = "m-" + "x" * 100
+        newer = {"session": "newer", "status": "scanned", "padding": "x" * 300}
+        provisional, _ = session_receipt.begin_terminal_receipt_locked(
+            data_dir, namespace, sid, transcript_path=None,
+            receipt_budget_ms=1000, receipt_ids=None,
+        )
+        self.assertTrue(session_receipt._write(path, "receipts", [provisional, newer]))
+        session_receipt.record_acknowledgements_locked(data_dir, sid, {memory_id}, 1.0)
+
+        with patch.object(session_receipt, "_MAX_RECEIPT_BYTES", os.path.getsize(path) + 16):
+            pending, acknowledgements = session_receipt.begin_terminal_receipt_locked(
+                data_dir, namespace, sid, transcript_path="fixture.jsonl",
+                receipt_budget_ms=None, receipt_ids=None,
+            )
+        self.assertEqual(acknowledgements, {memory_id: 1.0})
+        self.assertEqual(session_receipt._read(path, "receipts"), [pending])
+
+        # A different session can write while this session scans its transcript.
+        self.assertTrue(session_receipt._write(path, "receipts", [pending, newer]))
+        with patch.object(session_receipt, "_MAX_RECEIPT_BYTES", os.path.getsize(path)):
+            completed = session_receipt.finish_terminal_receipt_locked(
+                data_dir, namespace, pending, {memory_id: 2.0}, scanned=True,
+            )
+        self.assertEqual(completed["cited_ids"], [memory_id])
+        self.assertEqual(session_receipt._read(path, "receipts"), [completed])
+
+    def test_oversize_receipt_cannot_replace_persisted_state(self):
+        data_dir = self.data.name
+        sid, namespace = "oversize-session", "project:oversize"
+        path = session_receipt.receipt_path(data_dir, namespace)
+        provisional, _ = session_receipt.begin_terminal_receipt_locked(
+            data_dir, namespace, sid, transcript_path=None,
+            receipt_budget_ms=1000, receipt_ids=None,
+        )
+        session_receipt.record_acknowledgements_locked(data_dir, sid, {"m-id"}, 1.0)
+
+        with patch.object(session_receipt, "_MAX_RECEIPT_BYTES", os.path.getsize(path)):
+            result = session_receipt.begin_terminal_receipt_locked(
+                data_dir, namespace, sid, transcript_path="fixture.jsonl",
+                receipt_budget_ms=None, receipt_ids=None,
+            )
+        self.assertEqual(result, (None, None))
+        self.assertEqual(session_receipt._read(path, "receipts"), [provisional])
+
     def test_receipt_counts_assistant_text_blocks_without_tool_or_thinking_blocks(self):
         sid = "assistant-blocks"
         memory_ids = {"m-prose", "m-tool", "m-thinking", "m-result"}

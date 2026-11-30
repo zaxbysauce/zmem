@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -23,6 +24,7 @@ _MAX_ENTRIES = 64
 _MAX_BYTES = 64 * 1024
 _MAX_OPERATION = 512
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
+_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
 _UNSAFE_OPERATION_RE = re.compile(r"[|&;<>`$(){}\[\]\\\r\n]|(?:^|\s)#[^\n]*$")
 
 
@@ -117,8 +119,14 @@ def _read_entries(path: Optional[str]) -> list[dict[str, str]]:
                 or normalize_operation(operation) != operation
                 or _parse_time(expires_at) is None):
             return []
-        result.append({"memory_id": memory_id, "namespace": namespace,
-                       "operation": operation, "expires_at": expires_at})
+        entry = {"memory_id": memory_id, "namespace": namespace,
+                 "operation": operation, "expires_at": expires_at}
+        if "generation" in item:
+            generation = item["generation"]
+            if not isinstance(generation, str) or not _GENERATION_RE.fullmatch(generation):
+                return []
+            entry["generation"] = generation
+        result.append(entry)
     return result
 
 
@@ -197,20 +205,20 @@ def _live_entry(conn: Any, namespace: str, entry: dict[str, str]) -> Optional[di
     return dict(entry)
 
 
-def _unexpired_entries(entries: list[dict[str, str]]) -> list[dict[str, str]]:
-    now = _utc_now()
+def _unexpired_entries(entries: list[dict[str, str]], now: datetime) -> list[dict[str, str]]:
     return [entry for entry in entries
             if (expiry := _parse_time(entry.get("expires_at"))) is not None and expiry > now]
 
 
 def pending_marker_locked(data_dir: str, namespace: str, session_key: str,
-                          memory_id: str, operation: Optional[str] = None) -> bool:
+                          memory_id: str, operation: Optional[str],
+                          generation: Optional[str]) -> bool:
     """Whether an unexpired exact pending marker exists (caller owns lock)."""
     if not (_valid_namespace(namespace) and session_key and _ID_RE.fullmatch(memory_id or "")):
         return False
-    entries = _unexpired_entries(_read_entries(_obligations_path(data_dir, session_key)))
+    entries = _unexpired_entries(_read_entries(_obligations_path(data_dir, session_key)), _utc_now())
     return any(entry["namespace"] == namespace and entry["memory_id"] == memory_id
-               and (operation is None or entry["operation"] == operation)
+               and entry["operation"] == operation and entry.get("generation") == generation
                for entry in entries)
 
 
@@ -232,19 +240,36 @@ def put(conn: Any, data_dir: str, namespace: str, session_id: str, memory_id: st
         # Expired historical entries never consume the fixed 64-reference
         # budget.  An expired *new* request remains a successful no-op, which
         # preserves the public lifecycle contract and C2's expiry fixture.
-        entries = _unexpired_entries(_read_entries(path))
-        entries = [old for old in entries if not (old["namespace"] == namespace and old["memory_id"] == memory_id)]
-        if expiry > _utc_now():
-            entries.append(entry)
+        now = _utc_now()
+        entries = _unexpired_entries(_read_entries(path), now)
+        if expiry > now:
+            previous = next((old for old in entries if old["namespace"] == namespace
+                             and old["memory_id"] == memory_id), None)
+            if previous is not None:
+                entries.remove(previous)
+            stored = dict(entry)
+            if previous is not None and previous["operation"] == normalized:
+                # Legacy markers retain their absent generation on refresh so
+                # an in-flight legacy ACK can still settle that same marker.
+                if "generation" in previous:
+                    stored["generation"] = previous["generation"]
+            else:
+                stored["generation"] = uuid.uuid4().hex
+            entries.append(stored)
         _write_entries(path, entries)
     return dict(entry)
 
 
-def pending(conn: Any, data_dir: str, namespace: str, session_id: str) -> list[dict]:
+def pending(conn: Any, data_dir: str, namespace: str, session_id: str, *,
+            include_generation: bool = False) -> list[dict]:
     if not _valid_namespace(namespace) or not session_id:
         return []
     path = _obligations_path(data_dir, _session_key(session_id))
-    return [entry for entry in _read_entries(path) if _live_entry(conn, namespace, entry)]
+    entries = [entry for entry in _read_entries(path) if _live_entry(conn, namespace, entry)]
+    if not include_generation:
+        for entry in entries:
+            entry.pop("generation", None)
+    return entries
 
 
 def preview_entries(conn: Any, data_dir: str, namespace: str, session_id: str,
@@ -262,9 +287,10 @@ def _remove_locked(data_dir: str, namespace: str, session_key: str, memory_id: s
 
 
 def remove_confirmed_locked(data_dir: str, namespace: str, session_key: str,
-                            memory_id: str, operation: Optional[str] = None) -> None:
+                            memory_id: str, operation: Optional[str],
+                            generation: Optional[str]) -> None:
     """Remove a confirmed delivery while the caller already owns the lock."""
-    if pending_marker_locked(data_dir, namespace, session_key, memory_id, operation):
+    if pending_marker_locked(data_dir, namespace, session_key, memory_id, operation, generation):
         _remove_locked(data_dir, namespace, session_key, memory_id)
 
 

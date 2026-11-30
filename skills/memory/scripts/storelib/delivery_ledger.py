@@ -1201,6 +1201,8 @@ def _entries_for(rows: List[Dict[str, Any]], moment: str, now: float,
             operation = r.get("_obligation_operation")
             if isinstance(operation, str) and operation:
                 entry["_obligation_operation"] = operation
+            if (generation := r.get("_obligation_generation")) is not None:
+                entry["_obligation_generation"] = generation
         entries.append(entry)
     return entries
 
@@ -1219,7 +1221,8 @@ def _confirm_publication_locked(data_dir: str, key: str,
             namespace = entry.get("_obligation_namespace")
             if namespace:
                 obligations.remove_confirmed_locked(
-                    data_dir, namespace, key, entry["id"], entry.get("_obligation_operation"))
+                    data_dir, namespace, key, entry["id"], entry.get("_obligation_operation"),
+                    entry.get("_obligation_generation"))
     except OSError:
         pass
 
@@ -1353,7 +1356,8 @@ def record_undelivered(data_dir: str, session_id: str,
                 from storelib import obligations
 
                 if not obligations.pending_marker_locked(
-                        data_dir, reserved_obligation, key, e["id"], e.get("_obligation_operation")):
+                        data_dir, reserved_obligation, key, e["id"], e.get("_obligation_operation"),
+                        e.get("_obligation_generation")):
                     continue
                 # This acknowledges a new obligation even if the underlying
                 # memory previously had an ordinary delivery in this session.
@@ -1511,7 +1515,7 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
                 for row in obligation_rows:
                     if obligations.pending_marker_locked(
                             data_dir, row["_obligation_namespace"], key, row["id"],
-                            row.get("_obligation_operation")):
+                            row.get("_obligation_operation"), row.get("_obligation_generation")):
                         due_obligations.add(row["id"])
         except (DeliveryStateLockError, ImportError):
             due_obligations.clear()
@@ -1530,6 +1534,8 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
                 operation = r.get("_obligation_operation")
                 if isinstance(operation, str) and operation:
                     entry["_obligation_operation"] = operation
+                if (generation := r.get("_obligation_generation")) is not None:
+                    entry["_obligation_generation"] = generation
             if eligible is not None:
                 entry["bump"] = rid in eligible
             fuel.append(entry)
@@ -1615,7 +1621,8 @@ def commit_reservation(data_dir: str, reservation_id: str,
         raise ValueError("reservation has no committable rows")
     rows = [{"id": row.get("id"), "content": row.get("text", ""),
              "_obligation_namespace": row.get("_obligation_namespace"),
-             "_obligation_operation": row.get("_obligation_operation")}
+             "_obligation_operation": row.get("_obligation_operation"),
+             "_obligation_generation": row.get("_obligation_generation")}
             for row in sidecar_rows]
     # Reconstruct the #136/#250 query-matched subset from the sidecar's
     # bump flags. A sidecar with no flag at all is a reserve() call that
