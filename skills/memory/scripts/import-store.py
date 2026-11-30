@@ -107,7 +107,11 @@ except ImportError:
     _host = None
 
 from storelib.entity import relink_memory  # noqa: E402
-from storelib.schema import _clear_content_norm_dirty, _load_vec, _normalize_content, init_db, migrate  # noqa: E402
+from storelib.backup import _esc, require_v1_memory_columns, verify_staged_store_shape  # noqa: E402
+from storelib.schema import (  # noqa: E402
+    _active_vec0_dim, _clear_content_norm_dirty, _load_vec, _normalize_content,
+    _vec0_create_sql, init_db, migrate,
+)
 from storelib.purge import _ID_SIDE_TABLES, _head_surviving_source  # noqa: E402
 from storelib.sync import (  # noqa: E402
     _INGEST_ID_RE,
@@ -580,11 +584,13 @@ def run_import(source_store: Path, dest_dir: Path, force: bool = False) -> dict:
                 except Exception:
                     if _table_exists(staged_conn, "memory_vec"):
                         raise
+                else:
+                    staged_conn.execute(_vec0_create_sql(_active_vec0_dim()))
                 staged_conn.execute("BEGIN IMMEDIATE")
                 counts, pending = _sanitize_staged_store(staged_conn,
                                                          source_conn)
-                # Issue #489: the sqlite lane copies the source schema
-                # verbatim (online backup; no migrate on the staged store),
+                require_v1_memory_columns(staged_conn)
+                # Issue #489: the online backup starts with the source schema,
                 # so a source with NULL content_norm — or a true pre-v8
                 # source whose memory table lacks the column entirely —
                 # leaves the destination equally hollow and every
@@ -635,6 +641,13 @@ def run_import(source_store: Path, dest_dir: Path, force: bool = False) -> dict:
                       f"redacted={counts['redacted']} "
                       f"quarantined={counts['quarantined']} "
                       f"quarantine_failed={counts['quarantine_failed']}")
+
+                # Validate the upgraded schema while changes are still
+                # confined to the sanitized private copy.
+                init_db(staged_conn)
+                migrate(staged_conn)
+                staged_conn.commit()
+                verify_staged_store_shape(staged_path)
 
                 # --- Compact the staged database (FTS optimize clears
                 # tombstone segments that could retain pre-redaction bytes;
@@ -1108,6 +1121,7 @@ def run_hindsight_import(input_path: Path, dest_dir: Path,
             staged_conn.commit()
         finally:
             staged_conn.close()
+        verify_staged_store_shape(staged_store)
         # Accept (run_import's guarded-seam precedent, review round: the two
         # replaces are not jointly atomic). The destination's stale
         # -wal/-shm/-journal sidecars are stashed aside FIRST — left in place,
@@ -1204,7 +1218,7 @@ def main() -> None:
             run_import(Path(args.source).expanduser(),
                        Path(args.dest_dir).expanduser(), force=args.force)
     except Exception as e:
-        print(f"[import] FAILED: {e}", file=sys.stderr)
+        print(f"[import] FAILED: {_esc(e)}", file=sys.stderr)
         sys.exit(1)
 
 

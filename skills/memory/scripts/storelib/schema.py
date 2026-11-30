@@ -11,12 +11,14 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import time
 import uuid
 import glob
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -939,6 +941,30 @@ def _wait_for_maintenance_clear(op: str, *, wait_seconds: float | None = None) -
             )
         time.sleep(min(MAINTENANCE_POLL_SECONDS, remaining))
 
+def _writer_lease_expired(lease: Path, age: float) -> bool:
+    """An aged lease can be ignored only when its original owner is gone."""
+    if age <= WRITER_LEASE_STALE_SECONDS or _host is None:
+        return False
+    pid, _, suffix = lease.stem.partition("-")
+    if not pid.isascii() or not pid.isdecimal():
+        return False
+    process_id = int(pid)
+    alive = _host.process_alive(process_id)
+    if alive is not True:
+        return alive is False
+
+    # Older names place the UUID immediately after the PID. The marker
+    # contains an underscore, so it cannot be a legacy UUID.
+    identity, _, _ = suffix.partition("-")
+    if not identity.startswith("birth_"):
+        return False
+    birth = identity.removeprefix("birth_")
+    if not birth or len(birth) % 2 or any(c not in "0123456789abcdef" for c in birth):
+        return False
+    live_birth = _host.process_birth_identity(process_id)
+    return live_birth is not None and live_birth.encode("utf-8").hex() != birth
+
+
 def _cleanup_stale_writer_leases() -> list[Path]:
     """Drop obviously-stale writer leases and return the live ones."""
     writer_dir = _writer_dir()
@@ -953,7 +979,7 @@ def _cleanup_stale_writer_leases() -> list[Path]:
             age = now - lease.stat().st_mtime
         except OSError:
             continue
-        if age > WRITER_LEASE_STALE_SECONDS:
+        if _writer_lease_expired(lease, age):
             try:
                 lease.unlink()
             except OSError:
@@ -970,7 +996,10 @@ def _acquire_writer_lease(op: str, *, open_lease: Path | None = None) -> Path:
         _wait_for_maintenance_clear(op)
     writer_dir = _writer_dir()
     writer_dir.mkdir(parents=True, exist_ok=True)
-    lease = writer_dir / f"{os.getpid()}-{uuid.uuid4().hex}-{op}.lease"
+    pid = os.getpid()
+    birth = _host.process_birth_identity(pid) if _host is not None else None
+    identity = f"birth_{birth.encode('utf-8').hex()}-" if birth else ""
+    lease = writer_dir / f"{pid}-{identity}{uuid.uuid4().hex}-{op}.lease"
     lease.write_text(now_iso(), encoding="utf-8")
     try:
         if open_lease is None:
@@ -995,6 +1024,46 @@ def _open_lease_dir() -> Path:
     return STORE_PATH.parent / ".zmem-open-connections"
 
 
+def _restore_stash_dirs(store: Path) -> Iterator[Path]:
+    """Find this store's recovery directories without following aliases."""
+    prefix = os.path.normcase(f"{store.name}.restore-stash-")
+    try:
+        entries = os.scandir(store.parent)
+    except FileNotFoundError:
+        return
+    with entries:
+        for entry in entries:
+            if not os.path.normcase(entry.name).startswith(prefix):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISDIR(info.st_mode) and not
+                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                yield Path(entry.path)
+
+
+def _report_restore_stashes(store: Path) -> None:
+    """Name leftover recovery directories without opening or replaying them."""
+    try:
+        for stash in _restore_stash_dirs(store):
+            wal = stash / f"{store.name}-wal"
+            detail = ""
+            try:
+                wal_info = wal.lstat()
+            except OSError:
+                pass
+            else:
+                if stat.S_ISREG(wal_info.st_mode) and wal_info.st_size > 32:
+                    detail = f"; {wal.name!r} may contain recoverable committed WAL frames"
+            print(f"[zmem] restore: leftover recovery stash at {stash.as_posix()!r}"
+                  f"{detail}; inspect it before removing it", file=sys.stderr)
+    except OSError:
+        # Browsing the directory is advisory and must not prevent an open.
+        pass
+
+
 def _acquire_open_lease(op: str) -> Path:
     """Register an ordinary CLI connection before it can open the SQLite file."""
     if _host is None:
@@ -1015,6 +1084,7 @@ def _acquire_open_lease(op: str) -> Path:
     try:
         if _lock_path("maintenance").exists():
             _wait_for_maintenance_clear(op, wait_seconds=0.0)
+        _report_restore_stashes(STORE_PATH)
     except BaseException:
         _release_writer_lease(lease)
         raise

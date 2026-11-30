@@ -54,6 +54,7 @@ from storelib.schema import (
     _normalize_content,
     _load_vec,
     _release_named_lock,
+    _restore_stash_dirs,
     _strict_acquire_lock,
     _wait_for_open_connections,
     now_iso,
@@ -62,6 +63,7 @@ from storelib.backup import (
     BACKUP_LOCK_STALE_SECONDS,
     CONSOLIDATE_LOCK_STALE_SECONDS,
     _acquire_lock,
+    _esc,
     _release_lock,
 )
 from storelib import generation as _store_generation
@@ -1326,8 +1328,41 @@ def _purge_has_active_writers() -> bool:
     return True
 
 
+def _check_restore_artifacts(
+    backup_dir: Path, *, strict: bool, live_purge_applied: bool = False
+) -> int:
+    try:
+        paths = sorted(
+            path for pattern in ("restore-forensic-*", "restore-work-*")
+            for path in backup_dir.glob(pattern) if path.is_dir()
+        )
+        if strict:
+            paths.extend(sorted(_restore_stash_dirs(STORE_PATH)))
+    except OSError as exc:
+        label = "FAILED" if strict else "WARNING"
+        print(f"[zmem] purge {label}: could not inspect restore recovery "
+              f"artifacts: {_esc(exc)}", file=sys.stderr)
+        status = 6
+    else:
+        if not paths:
+            return 0
+        print("[zmem] purge: WARNING: --scrub-backups found restore recovery "
+              "artifacts it does NOT scrub; they can hold pre-restore bytes of "
+              "purged content — inspect and remove them, then re-run:",
+              file=sys.stderr)
+        for path in paths:
+            print(f"  {_esc(path)}", file=sys.stderr)
+        status = 7
+    if not strict:
+        return 0
+    phase = "was applied" if live_purge_applied else "was not applied"
+    print(f"[zmem] purge: live purge {phase} in this run", file=sys.stderr)
+    return status
+
+
 def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
-              out_dir: str | None = None, as_json: bool = False) -> int:
+              strict_scrub: bool = False, out_dir: str | None = None,
+              as_json: bool = False) -> int:
     """`store.py purge --id <id> [...] [--scrub-backups --out-dir DIR]`.
 
     Exit ladder: 0 clean; 2 bad usage (incl. an invalid
@@ -1335,7 +1370,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     backup, consolidate, live-connection, or live-writer refusal;
     5 residue detected OR the delivery-state skew refusal (an ops file family this client cannot
     scrub — in that case NOTHING was deleted, the store was not even
-    opened, and no purged_id rows exist); 6 compaction/scrub failure."""
+    opened, and no purged_id rows exist); 6 compaction/scrub failure;
+    7 strict scrub found restore-forensic or restore-work directories in
+    the backup directory or restore-stash directories beside the store.
+    Strict recovery check failures report whether the live purge was applied."""
     from storelib import schema as schema_mod
 
     if not ids:
@@ -1343,17 +1381,21 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
               "never secret text - hooked sessions record tool input into "
               "evidence rows", file=sys.stderr)
         return 2
+    if strict_scrub and not scrub_backups:
+        print("[zmem] purge: --strict-scrub requires --scrub-backups", file=sys.stderr)
+        return 2
     if scrub_backups and not out_dir:
         print("[zmem] purge: --scrub-backups requires --out-dir", file=sys.stderr)
         return 2
-    if scrub_backups:
+    bdir = Path(out_dir) if scrub_backups else None
+    if bdir is not None:
         # PRR-006/F3: validate the backup dir BEFORE any lock or mutation so
         # a UNC/network/OneDrive path is a clean pre-flight refusal (matching
         # cmd_restore's overwrite guard) instead of a post-mutation failure.
         from storelib.schema import _host
         if _host is not None:
             try:
-                _host.assert_local_fs(Path(out_dir))
+                _host.assert_local_fs(bdir)
             except ValueError as e:
                 print("[zmem] purge REFUSED: %s" % e, file=sys.stderr)
                 return 4
@@ -1369,6 +1411,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         return 4
     s_token = b_token = c_token = None
     try:
+        # Restore and purge share the maintenance lock for this store.
+        # Refuse an incomplete strict scrub before touching live data.
+        if strict_scrub and bdir is not None:
+            artifact_status = _check_restore_artifacts(bdir, strict=True)
+            if artifact_status:
+                return artifact_status
         if _purge_has_active_writers():
             return 4
         if not _wait_for_open_connections():
@@ -1564,8 +1612,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             return 5
 
         snapshots: list[dict[str, str]] = []
-        if scrub_backups:
-            bdir = Path(out_dir)
+        artifact_status = 0
+        if bdir is not None:
             try:
                 snapshot_targets = list(dict.fromkeys(
                     list(applied["chain"])
@@ -1599,25 +1647,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     print("  %s: %s" % (s["snapshot"], s["detail"]),
                           file=sys.stderr)
                 return 6
-            # F-005 (swarm-pr-review MV-003): restore's forensic and work
-            # dirs hold byte-copies of the pre-restore store and its -wal
-            # (WAL page images can carry purged-content bytes the restored
-            # store no longer has). Leaving them silently behind would
-            # violate --scrub-backups' completeness surface — WARN loudly
-            # on stderr (they are operator recovery artifacts, so deleting
-            # them automatically is not this flag's call; the operator
-            # inspects and removes them, then re-runs). The distinct exit
-            # code for rc-keying automation is issue #542's AC5.
-            restore_artifacts = sorted(
-                d for d in bdir.glob("restore-forensic-*") if d.is_dir()
-            ) + sorted(d for d in bdir.glob("restore-work-*") if d.is_dir())
-            if restore_artifacts:
-                print("[zmem] purge: WARNING: --scrub-backups found restore "
-                      "recovery artifacts it does NOT scrub; they can hold "
-                      "pre-restore bytes of purged content — inspect and "
-                      "remove them, then re-run:", file=sys.stderr)
-                for d in restore_artifacts:
-                    print("  %s" % d, file=sys.stderr)
+            # Recheck because a different store may share this backup dir.
+            artifact_status = _check_restore_artifacts(
+                bdir, strict=strict_scrub, live_purge_applied=bool(applied["chain"]))
             if not snapshots:
                 # F-266-10: a typo'd or empty out-dir must not silently
                 # report a successful scrub of zero snapshots.
@@ -1672,6 +1704,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             "snapshots": snapshots,
             "survivors_still_quoting": warnings,
         }
+        if artifact_status:
+            payload["backup_scrub_exit_code"] = artifact_status
+            payload["live_purge_applied"] = bool(applied["chain"])
         if is_scrub_retry:
             payload["scrub_retry_ids"] = retry_ids
             payload["live_byte_verify"] = (
@@ -1714,7 +1749,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge: WARNING - surviving %s still quotes "
                       "purged-content tokens (kept by design; remove it too "
                       "if that is not intended)" % w)
-        return 0
+        return artifact_status
     finally:
         if c_token is not None:
             _release_lock("consolidate", c_token)

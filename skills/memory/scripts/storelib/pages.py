@@ -709,7 +709,8 @@ def _wait_for_writers(store_parent: Path) -> None:
         try:
             for lease in leases.glob("*.lease"):
                 try:
-                    if time.time() - lease.stat().st_mtime <= getattr(schema, "WRITER_LEASE_STALE_SECONDS", 300.0):
+                    age = time.time() - lease.stat().st_mtime
+                    if not schema._writer_lease_expired(lease, age):
                         live.append(lease)
                 except FileNotFoundError:
                     # A writer can release a lease between directory enumeration
