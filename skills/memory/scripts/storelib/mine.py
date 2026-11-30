@@ -2178,7 +2178,7 @@ _PROMOTE_COLUMNS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "confidence",
     "signal", "ingestion_ts", "valid_from", "valid_until", "update_of",
     "taint", "superseded_at", "supersede_reason",
-    "merged_from", "trust_score", "applied_count", "violated_count",
+    "merged_from", "trust_score", "applied_count", "violated_count", "state_rev",
 )
 
 # PRR-015: associated (non-derivable) tables promoted alongside memory rows —

@@ -1,35 +1,33 @@
-"""Issue #503 AC21 acceptance check: the convergence EDGES of an
-authoritative import (mixed vectors, identity conflicts, identical replay,
-tag union + entity rebuild).
+"""Issue #503 AC21 acceptance check: the convergence EDGES of an authoritative
+import (state revisions, identity conflicts, replay, the tag set + rebuild).
 
 AC21 (``test_replay_identity_and_vectors``) -- #503 AC1 through the REAL
 ``store.py`` CLI.  Two stores: A (the exporter) and B (the importer) hold
 rows under the SAME id; A's export is imported into B and B's live rows are
 read back:
 
-  (a) MIXED COUNTER VECTOR -- B holds ``applied_count=0 / violated_count=2``,
-      A's later export holds ``applied_count=2 / violated_count=0``.  The two
-      vectors DIVERGE (one counter up, the other down): that is a conflict,
-      not a newer snapshot, so B's counters AND trust must not move;
+  (a) THE STATE REVISION DECIDES -- the counter vector no longer decides
+      anything (B holds ``applied_count=0 / violated_count=2``, A's export
+      ``applied_count=2 / violated_count=0`` -- the vectors DIVERGE):
+      (a1) at the SAME state revision nothing merges (an identical replay),
+      (a2) at a LATER state revision the later state wins -- the local row
+      takes the incoming trust, counters and revision (trust goes DOWN);
   (b) NAMESPACE-ONLY CONFLICT -- same id, same content and type, a DIFFERENT
       namespace: B's row must stay byte-unchanged;
   (c) TYPE-ONLY CONFLICT -- same id, same content, a different ``type``:
       B's row must stay byte-unchanged;
-  (d) STRICT IDENTICAL REPLAY -- importing the same authoritative file twice
-      with ``--strict`` must print the SAME summary line both times and leave
-      the store's live rows unchanged;
-  (e) TAG UNION + ENTITY REBUILD -- A's later export carries a NEW tag and
-      STRICTLY NEWER counters (so the merge is allowed by the recency rule):
-      B's row must carry BOTH tags afterwards, and the tag-derived
-      structures must be REBUILT the way the existing dedup merge rebuilds
-      them (``relink_memory``: the memory->entity links are re-derived), so
-      the NEW tag is observable through the public ``get`` / ``entity-list``
-      reads.
+  (d) STRICT IDENTICAL REPLAY -- the same file imported twice with
+      ``--strict`` prints the SAME summary line both times; rows unchanged;
+  (e) THE TAG SET + ENTITY REBUILD -- A's export carries a NEW tag and the
+      LATER state revision (so the merge is allowed by the revision rule):
+      the LATER state's tag set REPLACES the local one (B's local-only tag
+      must NOT survive the merge), and the tag-derived structures must be
+      REBUILT the way the dedup merge rebuilds them (``relink_memory``), so
+      the NEW tag is observable through ``get`` / ``entity-list``.
 
-(a), (b), (c) and (d) are GREEN guard legs at base (nothing merges today);
-(e) is RED at base.  The guards are not vacuous: they are the half of the
-contract a fix that merges too eagerly (unconditional merge, the plan's
-``max()`` trust rule, or the OR-gated recency rule) breaks.
+The state revision is the owner decision of 2026-11-29 ("do the migration
+now."): it replaced the counter-based recency gate.  (a2), (b), (c) and (e)
+are RED at the current base; (a1) and (d) are GREEN guard legs.
 
 Run: python -X utf8 tests/test_audit_convergence_edges.py
 """
@@ -57,12 +55,13 @@ ROW_ID = "c5100000-0000-4000-8000-000000000001"
 CONTENT = "audit503 convergence edge row content"
 TAGS_LOCAL = "alpha"
 TAGS_NEW = "alpha,beta"
+# The (e) fixture: B's LOCAL tag set carries a tag A never had ("gamma"),
+# so a wholesale replacement and a tag UNION produce DIFFERENT rows.
+TAGS_LOCAL_ONLY = "alpha,gamma"
 
-# ---------------------------------------------------------------------------
 # Module-top env pin (before ANY storelib import -- storelib freezes
-# STORE_PATH at first import).  The shared helper captures the ORIGINAL
-# values once per process and restores them at module teardown.
-# ---------------------------------------------------------------------------
+# STORE_PATH at first import); the shared helper restores the ORIGINAL
+# values at module teardown.
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-503-convergence-edges-"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _store_env_pin  # noqa: E402  (shared pin/restore helper)
@@ -94,14 +93,13 @@ for _k in ("ZMEM_SESSION", "ZMEM_SESSION_ID", "ZMEM_TIER0", "ZMEM_SKILLS_DIRS",
     os.environ.pop(_k, None)
 sys.path.insert(0, str(SCRIPTS_DIR))
 import _store_guard  # noqa: E402,F401  (issue #244 isolation guard; the
-#                      wiring census requires it in every test file that
-#                      names storelib/store.py -- after the env pin)
+#                      wiring census requires it in every storelib test file)
 
 _STRIP_ENV = (
     "ZMEM_STORE", "ZMEM_DATA", "ZMEM_HOME", "ZMEM_NAMESPACE", "ZMEM_HOST",
     "ZMEM_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "ZCODE_PROJECT_DIR",
-    "ZMEM_SESSION", "ZMEM_SESSION_ID", "CLAUDE_SESSION_ID",
-    "ZCODE_SESSION_ID", "ZMEM_INJECT", "ZMEM_INJECT_TOKEN_BUDGET",
+    "ZMEM_SESSION", "ZMEM_SESSION_ID", "CLAUDE_SESSION_ID", "ZCODE_SESSION_ID",
+    "ZMEM_INJECT", "ZMEM_INJECT_TOKEN_BUDGET",
     "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_MODELS_DIR", "ZMEM_EMBED_PROFILE",
     "ZMEM_QUERY_CONTEXT", "ZMEM_TRANSCRIPT", "ZMEM_TIER0",
     "ZMEM_SKILLS_DIRS", "ZMEM_PYTHON", "ZMEM_CROSS_PROJECT",
@@ -149,11 +147,9 @@ def _summary_line(stdout: str) -> str:
 
 
 def _json_out(stdout: str):
-    """Parse the JSON document a command printed on stdout.
-
-    Several surfaces print a multi-line JSON document; the LAST LINE is not
-    the document, so the whole stdout is parsed from its first '{' or '['.
-    """
+    """Parse the JSON document a command printed on stdout (the whole
+    stdout is parsed from its first '{' or '[' -- the LAST LINE is not the
+    document on the multi-line surfaces)."""
     text = (stdout or "").strip()
     start = min([i for i in (text.find("{"), text.find("[")) if i >= 0] or [-1])
     if start < 0:
@@ -228,45 +224,77 @@ class _ConvergenceEdgeCase(unittest.TestCase):
         b.mkdir(parents=True, exist_ok=True)
         return a, b
 
-    # -- (a) mixed counter vector ---------------------------------------
-    def test_mixed_counter_vector_is_a_conflict_not_a_newer_snapshot(self):
-        """A divergent counter vector (one counter up, the other down) is a
-        CONFLICT: neither the counters nor the trust score may move."""
+    # -- (a) the state revision decides ---------------------------------
+    def test_mixed_vector_follows_the_revision_not_the_counters(self):
+        """The counter vector no longer decides anything: the STATE
+        REVISION does.  (a1) a divergent counter vector at the SAME state
+        revision merges NOTHING (an identical replay); (a2) the same
+        divergent vector at a LATER state revision is accepted -- the later
+        state wins (the local row takes the incoming trust and counters,
+        even though the trust goes DOWN)."""
         for strict in (False, True):
             lane = "strict" if strict else "default"
-            a, b = self._two_stores("mixed-" + lane)
+            # (a1) the SAME state revision on both sides.
+            a, b = self._two_stores("mixed-equal-" + lane)
             # B: applied 0, violated 2 (trust 0.9).
             self._seed(b, [_row(trust_score=0.9, applied_count=0,
                                 violated_count=2)])
-            # A's LATER export: applied 2, violated 0 (trust 0.6).
+            # A: applied 2, violated 0 (trust 0.6) -- the same revision.
             self._seed(a, [_row(trust_score=0.6, applied_count=2,
                                 violated_count=0)])
             export = self._export(a)
             before = self._live_row(b)
-            self.assertIsNotNone(before, "AC21 (a): the fixture must start "
-                                       "with the row present in B")
+            self.assertIsNotNone(before, "AC21 (a1): the fixture must start "
+                                        "with the row present in B")
             self._ingest(b, export, strict=strict)
             after = self._live_row(b)
             self.assertEqual(
-                after["applied_count"], 0,
-                "AC21 (a, %s lane): a MIXED counter vector (incoming "
-                "applied 2 / violated 0 against local applied 0 / violated 2) "
-                "DIVERGES -- it is not a newer snapshot, so the local "
-                "applied_count must not move; B holds %r"
-                % (lane, after))
+                after, before,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (a1, %s lane): a divergent counter vector at the SAME "
+                "state revision is an identical replay -- nothing merges, so "
+                "B's row must stay byte-unchanged; B changed from %r to %r"
+                % (lane, before, after))
+            # (a2) A's row carries the LATER state revision (one public
+            # write after the seed).
+            a, b = self._two_stores("mixed-later-" + lane)
+            self._seed(b, [_row(trust_score=0.9, applied_count=0,
+                                violated_count=2)])
+            self._seed(a, [_row(trust_score=0.6, applied_count=2,
+                                violated_count=0)])
+            self._feedback_applied(a)
+            export = self._export(a)
+            before = self._live_row(b)
+            self._ingest(b, export, strict=strict)
+            after = self._live_row(b)
             self.assertEqual(
-                after["violated_count"], 2,
-                "AC21 (a, %s lane): a MIXED counter vector must not move the "
-                "local violated_count either; B holds %r" % (lane, after))
+                after["trust_score"], 0.6,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (a2, %s lane): the LATER state revision wins even when "
+                "the trust goes DOWN -- the local row takes the incoming "
+                "trust score; B holds %r" % (lane, after))
             self.assertEqual(
-                after["trust_score"], 0.9,
-                "AC21 (a, %s lane): a MIXED counter vector is not proof that "
-                "the export is newer, so the local trust score must be kept; "
-                "B holds %r" % (lane, after))
+                after["applied_count"], 3,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (a2, %s lane): the later state wins on the counters "
+                "too -- the local row takes the incoming applied_count; B "
+                "holds %r" % (lane, after))
+            self.assertEqual(
+                after["violated_count"], 0,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (a2, %s lane): the later state wins on the counters "
+                "too -- the local row takes the incoming violated_count; B "
+                "holds %r" % (lane, after))
             self.assertEqual(
                 after["content"], CONTENT,
-                "AC21 (a, %s lane): the row's content must not change; B "
+                "AC21 (a2, %s lane): the row's content must not change; B "
                 "holds %r" % (lane, after))
+
+    def _feedback_applied(self, store):
+        """One PUBLIC ``feedback --applied`` write: it moves the row's
+        state revision forward (and its applied counter)."""
+        r = self._run(store, "feedback", "--id", ROW_ID, "--applied")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     # -- (b) namespace-only conflict -------------------------------------
     def test_namespace_only_conflict_is_never_merged(self):
@@ -278,15 +306,20 @@ class _ConvergenceEdgeCase(unittest.TestCase):
             self._seed(b, [_row()])
             self._seed(a, [_row(namespace=NS_OTHER, applied_count=9,
                                 trust_score=0.2)])
+            # A's row carries the LATER state revision (one public write
+            # after the seed), so only the IDENTITY check can keep the
+            # merge from happening.
+            self._feedback_applied(a)
             export = self._export(a)
             before = self._live_row(b)
             self._ingest(b, export, strict=strict)
             after = self._live_row(b)
             self.assertEqual(
                 after, before,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
                 "AC21 (b, %s lane): a same-id row whose NAMESPACE differs is "
                 "a conflicting identity and must never be merged -- even "
-                "with strictly newer counters; B changed from %r to %r"
+                "with the LATER state revision; B changed from %r to %r"
                 % (lane, before, after))
             self.assertEqual(
                 len(self._q(b, "SELECT id FROM memory")), 1,
@@ -302,15 +335,20 @@ class _ConvergenceEdgeCase(unittest.TestCase):
             a, b = self._two_stores("type-conflict-" + lane)
             self._seed(b, [_row()])
             self._seed(a, [_row(type="fact", applied_count=9, trust_score=0.2)])
+            # A's row carries the LATER state revision (one public write
+            # after the seed), so only the IDENTITY check can keep the
+            # merge from happening.
+            self._feedback_applied(a)
             export = self._export(a)
             before = self._live_row(b)
             self._ingest(b, export, strict=strict)
             after = self._live_row(b)
             self.assertEqual(
                 after, before,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
                 "AC21 (c, %s lane): a same-id row whose TYPE differs is a "
                 "conflicting identity and must never be merged -- even with "
-                "strictly newer counters; B changed from %r to %r"
+                "the LATER state revision; B changed from %r to %r"
                 % (lane, before, after))
             self.assertEqual(
                 len(self._q(b, "SELECT id FROM memory")), 1,
@@ -352,19 +390,20 @@ class _ConvergenceEdgeCase(unittest.TestCase):
             "AC21 (d): the replay must not duplicate the row; the store holds "
             "%r" % (rows_after_second,))
 
-    # -- (e) tag union + entity rebuild ----------------------------------
+    # -- (e) the tag set + entity rebuild --------------------------------
     def test_tag_union_rebuilds_the_tag_derived_structures(self):
-        """A later export with a NEW tag and STRICTLY NEWER counters merges:
-        the row carries both tags and the tag-derived entity links are
-        rebuilt (the new tag is observable through the public reads)."""
+        """A later export with a NEW tag and the LATER state revision merges:
+        the LATER state's tag set REPLACES the local one (the local-only tag
+        must not survive) and the tag-derived entity links are rebuilt."""
         for strict in (False, True):
             lane = "strict" if strict else "default"
             a, b = self._two_stores("tags-" + lane)
-            # B: tags "alpha", no feedback yet.
-            self._seed(b, [_row()])
-            # A's LATER export: tags "alpha,beta" and strictly newer
-            # counters (applied 5 > 0, violated 0 == 0).
+            # B: the LOCAL tag set "alpha,gamma" -- "gamma" is local-only.
+            self._seed(b, [_row(tags=TAGS_LOCAL_ONLY)])
+            # A's LATER export: tags "alpha,beta" and the LATER state
+            # revision (one public write after the seed).
             self._seed(a, [_row(tags=TAGS_NEW, applied_count=5)])
+            self._feedback_applied(a)
             export = self._export(a)
             self._ingest(b, export, strict=strict)
             after = self._live_row(b)
@@ -374,12 +413,23 @@ class _ConvergenceEdgeCase(unittest.TestCase):
             tags = {t.strip() for t in (after["tags"] or "").split(",") if t.strip()}
             self.assertIn(
                 "alpha", tags,
-                "AC21 (e, %s lane): the merge must KEEP the local tag; the "
-                "row holds %r" % (lane, after["tags"]))
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (e, %s lane): the merged row must carry the LATER "
+                "state's tag set (the later state's tag set replaces the "
+                "local one); the row holds %r" % (lane, after["tags"]))
             self.assertIn(
                 "beta", tags,
-                "AC21 (e, %s lane): the incoming tag must be UNIONED onto the "
-                "local row; the row holds %r" % (lane, after["tags"]))
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (e, %s lane): the later state's tag set replaces the "
+                "local one -- the incoming tag must land on the local row; "
+                "the row holds %r" % (lane, after["tags"]))
+            self.assertNotIn(
+                "gamma", tags,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC21 (e, %s lane): the later state's tag set REPLACES the "
+                "local one -- the LOCAL-ONLY tag must not survive the merge "
+                "(a tag UNION would keep it); the row holds %r" % (lane,
+                after["tags"]))
             # The rebuild is observable through the public reads: the row's
             # entity links carry the new tag, and the entity table exposes
             # the new tag as a linked entity.
@@ -389,10 +439,11 @@ class _ConvergenceEdgeCase(unittest.TestCase):
             names = {str(e.get("name")) for e in (got.get("entities") or [])}
             self.assertIn(
                 "beta", names,
+                "CORRECTED (owner decision 2026-11-29, state revision): "
                 "AC21 (e, %s lane): the tag-derived structures must be "
-                "REBUILT after the tag union -- the row's entity links must "
-                "carry the new tag; `get` reports the entities %r"
-                % (lane, sorted(names)))
+                "REBUILT after the later state's tag set replaced the local "
+                "one -- the row's entity links must carry the new tag; `get` "
+                "reports the entities %r" % (lane, sorted(names)))
             r = self._run(b, "entity-list", "--json")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             listed = _json_out(r.stdout)
@@ -429,13 +480,13 @@ def _run_cases(cases) -> None:
 
 def test_replay_identity_and_vectors():
     """AC21 (#503) pytest entry point; the spec lives on the
-    _ConvergenceEdgeCase legs (mixed counter vector, namespace-only and
-    type-only conflicts, strict identical replay, tag union + entity
-    rebuild).  Legs (a)-(d) are GREEN guards at base; leg (e) is RED at
-    base."""
+    _ConvergenceEdgeCase legs (the state revision decides, namespace-only
+    and type-only conflicts, strict identical replay, the tag set + entity
+    rebuild).  Legs (a2), (b), (c) and (e) are RED at base; (a1) and (d)
+    are GREEN guards."""
     _run_cases([
         (_ConvergenceEdgeCase,
-         "test_mixed_counter_vector_is_a_conflict_not_a_newer_snapshot"),
+         "test_mixed_vector_follows_the_revision_not_the_counters"),
         (_ConvergenceEdgeCase, "test_namespace_only_conflict_is_never_merged"),
         (_ConvergenceEdgeCase, "test_type_only_conflict_is_never_merged"),
         (_ConvergenceEdgeCase, "test_strict_identical_replay_changes_nothing"),

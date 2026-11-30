@@ -69,7 +69,7 @@ MEMORY_COLUMNS = (
     "confidence", "signal", "valid_from", "valid_until", "superseded_at",
     "supersede_reason", "update_of", "merged_from", "applied_count",
     "violated_count", "retrieval_count", "surfaced_count", "ingestion_ts",
-    "last_retrieved", "last_surfaced", "taint", "trust_score",
+    "last_retrieved", "last_surfaced", "taint", "trust_score", "state_rev",
 )
 # Governance fields the canonical store does not persist; the dataset layer
 # serializes them as JSON null and never invents values.
@@ -82,7 +82,7 @@ MEMORY_DATASET_COLUMNS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "source_hash",
     "signal", "confidence", "taint", "trust_score", "valid_from",
     "valid_until", "superseded_at", "supersede_reason", "update_of",
-    "merged_from", "applied_count", "violated_count", "retrieval_count",
+    "merged_from", "applied_count", "violated_count", "state_rev", "retrieval_count",
     "surfaced_count", "ingestion_ts", "last_retrieved", "last_surfaced",
 ) + MEMORY_GOVERNANCE_FIELDS + ("export_snapshot_id", "generator_revision",
                                 "row_checksum")
@@ -179,7 +179,7 @@ def _compute_snapshot_hash(families: dict[str, list[dict]],
 
 _MEMORY_PARQUET_TYPES = {
     "confidence": "double", "trust_score": "double",
-    "applied_count": "int64", "violated_count": "int64",
+    "applied_count": "int64", "violated_count": "int64", "state_rev": "int64",
     "retrieval_count": "int64", "surfaced_count": "int64",
     "token_count": "int64", "score": "double",
 }

@@ -362,7 +362,7 @@ def _cmd_export_jsonl_body(
         f"""SELECT id, namespace, type, content, tags, source_ref, confidence, signal,
                    valid_from, valid_until, update_of, taint,
                    ingestion_ts, superseded_at, supersede_reason, merged_from,
-                   trust_score, applied_count, violated_count
+                   trust_score, applied_count, violated_count, state_rev
             FROM memory {where}
             ORDER BY ingestion_ts, id""",
         params,
@@ -497,6 +497,7 @@ def _cmd_export_jsonl_body(
             # verbatim (usage event history, not derivable state).
             "applied_count": r["applied_count"],
             "violated_count": r["violated_count"],
+            "state_rev": r["state_rev"],
             "links": link_map.get(r["id"], []),
         }
         _emit(obj)
@@ -1380,6 +1381,14 @@ def _validate_sync_row(obj: dict, lineno: int | None = None) -> dict:
     # trust_score, because a coercible string still declares the wrong TYPE
     # for a counter and counters feed a promote security decision), or a
     # negative value makes the row malformed — counted, not stored.
+    raw_state_rev = obj.get("state_rev")
+    if raw_state_rev is None:
+        state_rev = 0
+    elif isinstance(raw_state_rev, bool) or not isinstance(raw_state_rev, int) or raw_state_rev < 0:
+        raise ValueError("field 'state_rev' must be a non-negative integer")
+    else:
+        state_rev = raw_state_rev
+
     validated_counters: dict[str, int] = {}
     for counter in ("applied_count", "violated_count"):
         raw_counter = obj.get(counter)
@@ -1487,6 +1496,7 @@ def _validate_sync_row(obj: dict, lineno: int | None = None) -> dict:
         # history); the promote-ladder side effect is ingest's business NOT.
         "applied_count": validated_counters["applied_count"],
         "violated_count": validated_counters["violated_count"],
+        "state_rev": state_rev,
         "_links": validated_links,
     }
 
@@ -1677,6 +1687,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
     # restores event history; it does not re-run the events).
     applied_count = obj.get("applied_count", 0)
     violated_count = obj.get("violated_count", 0)
+    state_rev = obj.get("state_rev", 0)
 
     # Existing-local-row short-circuit FIRST (issue #35 refinement): an id
     # already present locally is NEVER content-overwritten by a sync import --
@@ -1711,53 +1722,38 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         merge_stats["conflict_skipped"] = merge_stats.get(
                             "conflict_skipped", 0) + 1
                 else:
-                    incoming_applied = applied_count
-                    incoming_violated = violated_count
-                    local_applied = local["applied_count"] or 0
-                    local_violated = local["violated_count"] or 0
-                    mixed = ((incoming_applied > local_applied
-                              and incoming_violated < local_violated)
-                             or (incoming_applied < local_applied
-                                 and incoming_violated > local_violated))
-                    if mixed:
-                        if merge_stats is not None:
-                            merge_stats["conflict_skipped"] = merge_stats.get(
-                                "conflict_skipped", 0) + 1
-                    else:
-                        proven_newer = (
-                            incoming_applied >= local_applied
-                            and incoming_violated >= local_violated
-                            and (incoming_applied > local_applied
-                                 or incoming_violated > local_violated))
+                    incoming_rev = state_rev
+                    local_rev = local["state_rev"] or 0
+                    if incoming_rev > local_rev:
                         local_tags = local["tags"] or ""
-                        local_tag_set = {tag.strip() for tag in local_tags.split(",")
-                                         if tag.strip()}
-                        incoming_tag_set = {tag.strip() for tag in (tags or "").split(",")
-                                            if tag.strip()}
-                        merged_tags = _merge_tag_strings(local_tags, tags or "")
-                        tags_changed = not incoming_tag_set.issubset(local_tag_set)
+                        incoming_tags = tags or ""
                         values = (
-                            incoming_applied if proven_newer else
-                            max(local_applied, incoming_applied),
-                            incoming_violated if proven_newer else
-                            max(local_violated, incoming_violated),
-                            trust_score if proven_newer else local["trust_score"],
-                            max(local["confidence"] or 0.0, confidence or 0.0),
-                            merged_tags if tags_changed else local_tags,
+                            applied_count,
+                            violated_count,
+                            trust_score,
+                            confidence,
+                            incoming_tags,
+                            incoming_rev,
                         )
-                        current = (local_applied, local_violated,
-                                   local["trust_score"],
-                                   local["confidence"] or 0.0, local_tags)
+                        current = (
+                            local["applied_count"] or 0,
+                            local["violated_count"] or 0,
+                            local["trust_score"],
+                            local["confidence"] or 0.0,
+                            local_tags,
+                            local_rev,
+                        )
                         if values != current:
                             from storelib.write import feedback_memory
-                            feedback_memory(conn, memory_id=mid,
-                                            verdict="applied",
-                                            merged_state=dict(zip(
-                                                ("applied_count", "violated_count",
-                                                 "trust_score", "confidence", "tags"),
-                                                values)))
+                            feedback_memory(
+                                conn, memory_id=mid, verdict="applied",
+                                merged_state=dict(zip(
+                                    ("applied_count", "violated_count",
+                                     "trust_score", "confidence", "tags",
+                                     "state_rev"), values)),
+                            )
                             merge_written = True
-                            if tags_changed:
+                            if incoming_tags != local_tags:
                                 relink_memory(conn, mid)
                             if merge_stats is not None:
                                 merge_stats["merged"] = merge_stats.get("merged", 0) + 1
@@ -1921,13 +1917,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     superseded_at, supersede_reason,
                     ingestion_ts, retrieval_count, last_retrieved,
                     embedding, embedding_model, embedded_at, merged_from, content_norm,
-                    trust_score, applied_count, violated_count)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,'',NULL,?,?,?,?,?)""",
+                    trust_score, applied_count, violated_count, state_rev)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,'',NULL,?,?,?,?,?,?)""",
                 (mid, namespace, type_, content, tags, source_ref, shash,
                  confidence, signal, valid_from, valid_until, update_of, taint,
                  superseded_at, supersede_reason,
                  ingestion_ts, merged_from, _normalize_content(content),
-                 trust_score, applied_count, violated_count),
+                 trust_score, applied_count, violated_count, state_rev),
             )
             _clear_content_norm_dirty(conn, mid)
             _store_generation.bump_mutation_generation(conn)  # issue #474 census
@@ -2130,13 +2126,14 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 confidence, signal, valid_from, valid_until, update_of, taint,
                 superseded_at, ingestion_ts,
                 retrieval_count, last_retrieved, embedding, embedding_model, embedded_at,
-                merged_from, content_norm, trust_score, applied_count, violated_count)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,0,NULL,?,?,?,?,?,?,?,?)""",
+                merged_from, content_norm, trust_score, applied_count, violated_count,
+                state_rev)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,0,NULL,?,?,?,?,?,?,?,?,?)""",
             (mid, namespace, type_, content, tags, source_ref, shash,
              confidence, signal, valid_from, valid_until, update_of, taint,
              ingestion_ts, emb, emb_model, embedded_at,
              merged_from, _normalize_content(content), trust_score,
-             applied_count, violated_count),
+             applied_count, violated_count, state_rev),
         )
         _clear_content_norm_dirty(conn, mid)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
@@ -2394,6 +2391,22 @@ def _strict_ingest_staged(
         # the store, mirroring the legacy lane's landed-set rule.
         pre_existing = {r[0] for r in conn.execute("SELECT id FROM memory")}
         strict_peer_authored = set(staged_mem_ns) - pre_existing
+        strict_authority_link_refused = False
+        authority_relations = {"contradicts", "supports", "updates"}
+        for table, obj in rows:
+            if table != "memory":
+                continue
+            for entry in obj.get("_links", []):
+                if (entry["relation"] in authority_relations
+                        and (obj["id"] not in strict_peer_authored
+                             or entry["dst"] not in strict_peer_authored)):
+                    strict_authority_link_refused = True
+                    break
+        if strict_authority_link_refused:
+            raise ValueError(
+                "authorship_refused: peer authority-bearing link targets a row "
+                "the file did not author"
+            )
         staged_ep_ns = {o["id"]: o.get("namespace") for t, o in rows
                         if t == "episode"}
         for table, obj in rows:
@@ -2822,6 +2835,16 @@ def _strict_ingest_staged(
                             strict_peer_ns.get(src))):
                     continue  # refused src: carriage died with its row
                 for entry in entries:
+                    if (trust_policy is not None
+                            and entry["relation"] in {
+                                "contradicts", "supports", "updates"
+                            }
+                            and (src not in strict_peer_authored
+                                 or entry["dst"] not in strict_peer_authored)):
+                        raise ValueError(
+                            "authorship_refused: peer authority-bearing link "
+                            f"{entry['relation']} targets a row the file did not author"
+                        )
                     if entry["dst"] in purged_ids:
                         continue  # issue #255: link to a purged row is dropped
                     if (trust_policy is not None
@@ -3679,6 +3702,17 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 links_skipped += len(entries)
                 continue
             for e in entries:
+                if (trust_policy is not None
+                        and e["relation"] in {"contradicts", "supports", "updates"}
+                        and (src not in peer_ingest_state["landed"]
+                             or e["dst"] not in peer_ingest_state["landed"])):
+                    authorship_refused += 1
+                    print(
+                        f"[zmem] ingest-jsonl: refused peer {e['relation']} link "
+                        f"{src} -> {e['dst']}: the peer file did not author both endpoints",
+                        file=sys.stderr,
+                    )
+                    continue
                 if e["dst"] not in known:
                     links_skipped += 1
                     continue

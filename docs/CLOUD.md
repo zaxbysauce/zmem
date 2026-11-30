@@ -611,10 +611,15 @@ with `peer_type_refused=N`; `--strict` refuses the whole file), and refuses
 tombstone authority. A corrupt row still never aborts the file (legacy
 lane); `--strict` makes violations fatal. Your own export/rebuild keeps the
 default `--trust authoritative` path for NEW rows byte-identical; for a row
-whose id already exists locally an authoritative import now converges it
-forward (counters, confidence, tags, and `trust_score` when the exported
-counters prove the export is newer — see the `ingest-jsonl` section of the
-memory skill for the exact rule and its limitation).
+whose id already exists locally an authoritative import converges it forward
+when the exported row's `state_rev` (schema 20's per-row state revision) is
+greater than the local row's — the exported counters, confidence, tags and
+`trust_score` then replace the local values in one write; an equal or lower
+revision, or a pre-schema-20 export that carries none, merges nothing (see
+the `ingest-jsonl` section of the memory skill). A peer file also may not aim
+an authority-bearing link (`contradicts`, `supports`, `updates`) at a row it
+did not author: the default lane refuses the edge and counts it in
+`authorship_refused`, `--strict` refuses the whole file.
 
 Peer mode also decides how secrets are handled (issue #505): a peer file is
 never treated as your own writing, so it always gets the `auto` secret

@@ -22,6 +22,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (`ZMEM_INJECT_ABSTAIN=1`, `ZMEM_INJECT_MARGIN`) are opt-in. Abstention
   preserves decisions and constraints (#515).
 
+### Changed
+- Schema 20 (UPGRADE-REQUIRED): every `memory` row carries `state_rev`, a
+  per-row state revision that one database trigger raises by exactly 1
+  whenever a write changes its `trust_score`, `confidence`, `applied_count`,
+  `violated_count` or `tags`; recall telemetry and rekeys do not move it.
+  `SUPPORTED_SCHEMA_VERSION` and `FORWARD_COMPAT_SCHEMA_VERSION` are both
+  20. OPERATOR NOTE: a client whose forward ceiling is 19 refuses a v20
+  store — update every zmem client that shares a store before the first
+  v20 client opens it (`ZMEM_ALLOW_NEWER_SCHEMA=1` remains the stopgap). An
+  export written before schema 20 carries no `state_rev` and reads as
+  revision 0, so it no longer converges a local row forward even when its
+  usage counters are larger; re-export it from an updated client (#503).
+
 ### Fixed
 - Redact the value in a bare `pass` assignment at the start of a line.
   Mid-line status prose such as `all checks pass: ...` stays intact (#545).
@@ -38,16 +51,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   directory or restore stashes beside the live store. Stderr reports whether
   the live purge was applied, and late failures retain the JSON summary (#542).
 - An authoritative `ingest-jsonl` import now converges a row that already
-  exists locally instead of skipping it: counters and confidence take the
-  larger value, `trust_score` takes the exported value only when the exported
-  counters are jointly at least as large with one strictly larger (a mixed
-  counter vector or a different content, namespace or type merges nothing),
-  tags are unioned and relinked, and an open episode takes the exported close
-  payload as one update. The stdout summary line is unchanged; merges are
-  reported on stderr. A trust change that arrives with unchanged counters
-  (a contradiction or support link) does not converge. A peer file can no
-  longer land a `type: event` row (default lane: refused and counted in
-  `peer_type_refused`; `--strict`: whole file refused) (#503).
+  exists locally instead of skipping it: when the exported row's
+  `state_rev` is greater than the local row's, the exported counters,
+  confidence, `trust_score` and tags replace the local values in one write
+  and the row is relinked; an equal or lower revision, or a different
+  content, namespace or type, merges nothing. A peer import never raises a
+  local row's revision. An open episode takes the exported close payload as
+  one update. The stdout summary line is unchanged; merges are reported on
+  stderr. A peer file can no longer land a `type: event` row (default lane:
+  refused and counted in `peer_type_refused`; `--strict`: whole file
+  refused), nor aim a `contradicts`, `supports` or `updates` link at a row
+  it did not author (default lane: the edge is refused and counted in
+  `authorship_refused`; `--strict`: whole file refused) (#503).
 - The derived lanes apply one shared eligibility rule before they select.
   `export-pack` no longer spends a slot on an expired or `untrusted_web` row
   or on a credential-withheld row: it pages the namespace in a fixed order

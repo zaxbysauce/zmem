@@ -8,13 +8,18 @@ export into B must follow the recency/conflict rule:
 
   (a) LATER-LOWER TRUST WITH NEWER COUNTERS -- A's row has MORE applied
       feedback but a LOWER trust score (a contradiction penalty applied
-      after more feedback).  The counters prove the export is newer, so B's
-      row converges on BOTH the counters and the lower trust;
-  (b) EQUAL COUNTERS -- an equal-counter snapshot is not proven newer, so B
-      keeps its own trust;
-  (c) MONOTONE COUNTERS -- an OLDER snapshot never lowers local state;
+      after more feedback), and A's row carries the LATER STATE REVISION
+      (one public write after the seed).  The later revision is what
+      converges, so B's row converges on BOTH the counters and the lower
+      trust;
+  (b) EQUAL COUNTERS -- A's export carries the SAME state revision as B's
+      row (an identical replay), so nothing merges and B keeps its own
+      trust;
+  (c) MONOTONE COUNTERS -- A's export is an OLDER snapshot (its state
+      revision is behind B's), so it never lowers local state;
   (d) SAME-ID CONFLICT -- a row with the same id but different
-      content/namespace/type is a CONFLICTING identity and is never merged;
+      content/namespace/type is a CONFLICTING identity and is never merged,
+      even when it carries the later state revision;
   (e) IDENTICAL REPLAY -- importing a byte-identical export twice leaves the
       store unchanged and the ingest summary line identical on both runs
       (the tallies guard);
@@ -230,30 +235,51 @@ class _ConvergenceCase(_StoreCase):
         b.mkdir(parents=True, exist_ok=True)
         return a, b
 
-    def _counter_leg(self, tag, strict, a_row):
+    def _counter_leg(self, tag, strict, a_row, a_write=None, b_write=None):
         """B holds the default row; A holds ``a_row``; A's export is imported
-        into B and B's state is read back."""
+        into B and B's state is read back.
+
+        ``a_write`` / ``b_write`` are optional PUBLIC writes run in the
+        respective store after the seed.  They are how a fixture states the
+        STATE REVISION relationship between the two rows: the owner decision
+        of 2026-11-29 replaced the counter-based recency gate with a
+        per-row state revision, so a fixture that wants A to be LATER (or
+        OLDER) must say so through a public write."""
         a, b = self._two_stores("counters-" + tag)
         self._seed(a, [a_row])
+        if a_write is not None:
+            a_write(a)
         self._seed(b, [_row()])
+        if b_write is not None:
+            b_write(b)
         export = self._export(a, "v.jsonl")
         self._ingest(b, export, strict=strict)
         return self._state(b), self._content(b)
+
+    def _feedback_applied(self, store):
+        """One PUBLIC ``feedback --applied`` write: it moves the row's
+        state revision forward (and its applied counter)."""
+        r = self._run(store, "feedback", "--id", ROW_ID, "--applied")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_later_lower_trust_with_newer_counters_converges(self):
         for strict in (False, True):
             lane = "strict" if strict else "default"
             state, _ = self._counter_leg(
                 "newer-" + lane, strict,
-                _row(trust_score=0.9, applied_count=5))
+                _row(trust_score=0.9, applied_count=4, state_rev=0),
+                a_write=self._feedback_applied)
             self.assertEqual(
                 state,
                 {"trust_score": 0.9, "applied_count": 5, "violated_count": 0,
                  "confidence": 0.8},
-                "AC16 (a, %s lane): a LATER export with MORE applied feedback "
-                "proves it is newer, so the row must converge on BOTH the "
-                "counters and the LOWER trust score; B holds %r instead of "
-                "trust_score=0.9 / applied_count=5" % (lane, state))
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC16 (a, %s lane): A's export carries a LATER state revision "
+                "(A's row took one `feedback --applied` write after the "
+                "seed) and a LOWER trust score, so the row must converge on "
+                "BOTH the counters and the LOWER trust score; B holds %r "
+                "instead of trust_score=0.9 / applied_count=5"
+                % (lane, state))
 
     def test_equal_counters_preserve_local_trust(self):
         for strict in (False, True):
@@ -264,8 +290,10 @@ class _ConvergenceCase(_StoreCase):
                 state,
                 {"trust_score": 1.0, "applied_count": 3, "violated_count": 0,
                  "confidence": 0.8},
-                "AC16 (b, %s lane): an EQUAL-counter snapshot is not proven "
-                "newer, so B must keep its own trust score and counters; B "
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC16 (b, %s lane): A's export carries the SAME state "
+                "revision as B's row (an identical replay), so nothing "
+                "merges and B must keep its own trust score and counters; B "
                 "holds %r" % (lane, state))
 
     def test_monotone_counters_do_not_regress(self):
@@ -273,37 +301,46 @@ class _ConvergenceCase(_StoreCase):
             lane = "strict" if strict else "default"
             state, _ = self._counter_leg(
                 "older-" + lane, strict,
-                _row(trust_score=0.99, applied_count=2))
+                _row(trust_score=0.99, applied_count=2, state_rev=0),
+                b_write=self._feedback_applied)
             self.assertEqual(
                 state,
-                {"trust_score": 1.0, "applied_count": 3, "violated_count": 0,
+                {"trust_score": 1.0, "applied_count": 4, "violated_count": 0,
                  "confidence": 0.8},
-                "AC16 (c, %s lane): an OLDER snapshot (fewer applied "
-                "feedbacks) must not lower B's counters or trust; B holds %r"
-                % (lane, state))
+                "CORRECTED (owner decision 2026-11-29, state revision): "
+                "AC16 (c, %s lane): A's export is an OLDER snapshot -- its "
+                "state revision is behind B's, which took one `feedback "
+                "--applied` write after the seed -- so it must not lower B's "
+                "counters or trust; B holds %r" % (lane, state))
 
     def test_same_id_conflict_is_never_merged(self):
         for strict in (False, True):
             lane = "strict" if strict else "default"
             a, b = self._two_stores("conflict-" + lane)
-            # The conflicting row carries STRICTLY NEWER counters, so a
+            # The conflicting row carries STRICTLY NEWER counters and a
+            # LATER state revision (one public write after the seed), so a
             # merge that ignores the identity would move B's counters and
             # this guard would see it.
             self._seed(a, [_row(content="audit503 conflicting content",
                                  type="fact", applied_count=7,
-                                 violated_count=1, trust_score=0.2)])
+                                 violated_count=1, trust_score=0.2,
+                                 state_rev=0)])
+            self._feedback_applied(a)
             self._seed(b, [_row()])
             export = self._export(a, "v.jsonl")
             self._ingest(b, export, strict=strict)
             self.assertEqual(
                 self._content(b), (CONTENT, "lesson", NS),
+                "CORRECTED (owner decision 2026-11-29, state revision): "
                 "AC16 (d, %s lane): a same-id row with DIFFERENT content and "
-                "type is a CONFLICTING identity and must never be merged; B "
-                "holds %r" % (lane, self._content(b)))
+                "type is a CONFLICTING identity and must never be merged, "
+                "even when it carries the LATER state revision; B holds %r"
+                % (lane, self._content(b)))
             self.assertEqual(
                 self._state(b),
                 {"trust_score": 1.0, "applied_count": 3, "violated_count": 0,
                  "confidence": 0.8},
+                "CORRECTED (owner decision 2026-11-29, state revision): "
                 "AC16 (d, %s lane): a conflicting identity must not move B's "
                 "counters or trust either; B holds %r"
                 % (lane, self._state(b)))

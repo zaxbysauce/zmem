@@ -118,7 +118,7 @@ store or host config. Checks:
 - Python version (supported floor 3.11) + SQLite FTS5
 - Node and a usable Git Bash/Cygwin shell on Windows
 - best-effort read/write access to the store path
-- schema compatibility against current v19
+- schema compatibility against current v20
 - v9 append-only lineage columns present (`valid_until`/`update_of`/`taint`)
 - v10 entity identity tables present and non-vacuous (`entity`/`entity_alias`/
   `memory_entity`); inspect deeper with `store.py entity-list`
@@ -1242,6 +1242,13 @@ gate refuses any store newer than the client's FORWARD ceiling: a
 `ZMEM_ALLOW_NEWER_SCHEMA=1` message — update all zmem clients on
 shared-store machines before the first v19 client opens the store
 (a FORWARD-15 client refuses it the same way).
+
+Schema 20 (issue #503) adds the per-row `memory.state_rev` column and one
+trigger that raises it — purely additive, so SUPPORTED and FORWARD both
+moved to 20. The compat gate refuses any store newer than the client's
+FORWARD ceiling: a client still at FORWARD 19 REFUSES a v20 store with the
+standard `ZMEM_ALLOW_NEWER_SCHEMA=1` message — update ALL zmem clients on
+shared-store machines before the first v20 client opens the store.
 NUMBERING: #179's `entity_card` bump owns schema 17 as a STAMP-ONLY step
 (no DDL); this PR's `memory_occurrence` DDL therefore renumbered to 18 at
 rebase — one integer can never carry two schema definitions, or the
@@ -3357,22 +3364,38 @@ export of a store you trust as authoritative for those ids.
 
 Issue #503: a peer file may not carry a `type: event` row. The default lane
 refuses that row (the summary line ends with `peer_type_refused=N`) and lands
-the file's other rows; `--strict` refuses the whole file. An AUTHORITATIVE
-import of a row whose id already exists locally now converges it forward
-instead of skipping it: `applied_count` and `violated_count` take the larger
-value, `confidence` takes the larger value, and `trust_score` takes the
-exported value only when the exported counters are jointly at least as large
-with one strictly larger. A row whose content, namespace or type differs from
-the local row, or whose counters are mixed (one larger, one smaller), merges
-nothing. Tags are unioned and relinked. Content, namespace, type, `source_ref`
-and lineage are never overwritten. The stdout summary line is unchanged — a
-merged row still counts as `skipped` there — and real merges, conflict skips
-and episode closures are reported on stderr (`merged N existing row(s)
-forward`, `conflict_skipped=N`, `episodes_closed=N`). An open episode takes the
-exported close payload (`ended_at`, `token_count`, `summary_memory_id`) as one
-update; a closed episode is never reopened. Limitation: a trust change that
-arrives with unchanged counters (a contradiction or a support link) cannot be
-told from an older snapshot and does not converge.
+the file's other rows; `--strict` refuses the whole file. A peer file may not
+aim an authority-bearing link (`contradicts`, `supports`, `updates`) at a row
+it did not author: such a link is admitted only when the file authored BOTH
+endpoints. The default lane refuses the edge and counts it
+(`authorship_refused=N`; the row itself still lands); `--strict` refuses the
+whole file. `related`, `extends` and `derives` are not affected.
+
+Every row carries a state revision, `state_rev` (schema 20). A database
+trigger raises it by exactly 1 whenever a write changes a row's
+`trust_score`, `confidence`, `applied_count`, `violated_count` or `tags`; a
+write that touches none of them (recall telemetry, a rekey) leaves it alone.
+An AUTHORITATIVE import of a row whose id already exists locally converges it
+forward instead of skipping it when the exported row's `state_rev` is
+GREATER than the local row's: the exported `applied_count`, `violated_count`,
+`confidence`, `trust_score`, `tags` and `state_rev` then replace the local
+values in one write (tags are replaced, not unioned) and the row is
+relinked. An equal or lower revision merges nothing, and a peer import never
+raises a local row's revision. A row whose content, namespace or type differs
+from the local row merges nothing. Content, namespace, type, `source_ref`
+and lineage are never overwritten. `state_rev` is carried in `export-jsonl`
+output; on import a missing field reads as 0 and a value that is not a
+non-negative integer makes the row malformed (refused, counted, not stored).
+The stdout summary line is unchanged — a merged row still counts as
+`skipped` there — and real merges, conflict skips and episode closures are
+reported on stderr (`merged N existing row(s) forward`,
+`conflict_skipped=N`, `episodes_closed=N`). An open episode takes the
+exported close payload (`ended_at`, `token_count`, `summary_memory_id`) as
+one update; a closed episode is never reopened. Limitation: a file exported
+before schema 20 carries no `state_rev`, so it reads as revision 0 and
+converges nothing — an older export can no longer move a local row forward
+even when its usage counters are larger; re-export it from an updated
+client.
 
 v11 (issue #61) notes: rows carry `trust_score` (restored verbatim, default
 1.0 for pre-v11 files; a PRESENT but non-numeric/non-finite value makes the
