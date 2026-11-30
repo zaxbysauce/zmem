@@ -99,6 +99,19 @@ class SubjectPredicateTest(unittest.TestCase):
 
 
 class AddPathSuppTest(unittest.TestCase):
+    def test_update_inherits_explicit_tags_when_a_new_subject_is_mentioned(self):
+        with _fresh() as conn:
+            original = write_mod.add_memory(
+                conn, namespace=NS, type_="fact", tags="calibration,task:operator",
+                content="Station 1101 uses the brass reference.", capture_mode="manual")
+            successor, created = write_mod.update_memory(
+                conn, mid=str(original), content="Station 1102 uses the silver reference.",
+                capture_mode="manual")
+            self.assertTrue(created)
+            tags = conn.execute("SELECT tags FROM memory WHERE id=?", (str(successor),)).fetchone()[0]
+            self.assertIn("calibration", tags.split(","))
+            self.assertEqual(subject.identities(tags), {"operator"})
+
     def test_polarity_nearest_terminates_despite_compatible_runner_up(self):
         with _fresh() as conn:
             a = write_mod.add_memory(

@@ -793,6 +793,12 @@ def apply_capture_policy(
         warnings = [
             {"type": "advisory", "message": w} for w in secret_hits
         ]
+    # Every normal capture surface routes through this policy. Preserve an
+    # explicit task tag, otherwise derive one only from one clearly labelled
+    # identifier in the post-redaction content. This runs before write-side
+    # semantic deduplication on add, update and sync imports.
+    from storelib import subject as _subject
+    out_tags = _subject.derive_capture_identity(out_tags, out_content)
     # Scan content, source_ref, AND tags for injection risk: tags are free-form
     # text that is FTS-indexed and surfaced verbatim into model context via
     # recall, so injection text confined to tags must also be tagged. (Symmetric
@@ -1177,7 +1183,7 @@ def _detect_duplicate(
         # first window entry is the nearest — byte-identical to the old
         # single-nearest behavior.
         raw_ranked = _find_semantic_duplicate(conn, emb, namespace, window=True)
-        ranked = _subject_admit(raw_ranked, tags, type_, emit=emit)
+        ranked = _subject_admit(raw_ranked, tags, type_, emit=emit, content=content)
         if ranked:
             existing, dedup_sim = ranked[0]
     # F-09: run the exact lane whenever no semantic candidate was ADMITTED —
@@ -1217,7 +1223,7 @@ def _detect_duplicate(
                 ).fetchall() if ids else []
                 by_id = {r["id"]: r for r in rows}
                 ordered = [(by_id[i], 1.0) for i in ids if i in by_id]
-                admitted = _subject_admit(ordered, tags, type_, emit=emit)
+                admitted = _subject_admit(ordered, tags, type_, emit=emit, content=content)
                 if admitted:
                     existing, dedup_sim = admitted[0]
             # else: cache miss ⇒ no exact-match duplicate; skip the scan.
@@ -1246,7 +1252,7 @@ def _detect_duplicate(
                 ).fetchall()
                 admitted = _subject_admit(
                     [(r, 1.0) for r in rows[:SUBJECT_MAX_EXACT_CANDIDATES]],
-                    tags, type_, emit=emit)
+                    tags, type_, emit=emit, content=content)
                 if admitted:
                     existing, dedup_sim = admitted[0]
             except sqlite3.OperationalError:
@@ -1279,7 +1285,7 @@ def _detect_duplicate(
                 ).fetchall() if eq else []
                 by_id = {r["id"]: r for r in full}
                 ordered = [(by_id[r["id"]], 1.0) for r, _ in eq if r["id"] in by_id]
-                admitted = _subject_admit(ordered, tags, type_, emit=emit)
+                admitted = _subject_admit(ordered, tags, type_, emit=emit, content=content)
                 if admitted:
                     existing, dedup_sim = admitted[0]
     return existing, dedup_sim, emb
@@ -1998,7 +2004,7 @@ def add_memory(
                     # exactly like the detector lanes (a vetoed row is not a
                     # fold target and never licenses the "already stored"
                     # wording); _subject_admit falls through vetoed rows.
-                    admitted = _subject_admit(exact_ranked, tags, type_)
+                    admitted = _subject_admit(exact_ranked, tags, type_, content=content)
                     if admitted:
                         exact_row = admitted[0][0]
                         if exact_row["id"] != existing["id"]:
@@ -2303,7 +2309,8 @@ SUBJECT_MAX_EXACT_CANDIDATES = 32
 _SIGNAL_RANK = {"test": 5, "compile": 4, "lint": 3, "reviewer": 2, "user": 2, "none": 1}
 
 
-def _subject_admit(ranked, tags, type_, emit: bool = True):
+def _subject_admit(ranked, tags, type_, emit: bool = True,
+                   content: str | None = None):
     """Issue #376: filter ranked ``(row, sim)`` candidates by task-subject
     compatibility, in rank order, falling through vetoed candidates.
 
@@ -2326,20 +2333,31 @@ def _subject_admit(ranked, tags, type_, emit: bool = True):
         keys = row.keys()
         cand_tags = row["tags"] if "tags" in keys else None
         cand_type = row["type"] if "type" in keys else None
+        cand_content = row["content"] if "content" in keys else None
         if cand_tags is None or cand_type is None:
-            # Legacy projection (id, content only): identity is unknowable,
-            # treat as absent identity — compatible (never veto what we
-            # cannot read; the sync legacy path re-fetches full rows before
-            # calling here).
             out.append((row, sim))
             continue
-        if _subject.identities(tags) and _subject.identities(cand_tags):
+        # These helpers receive raw ``cand_tags`` so inherited stored automatic
+        # metadata survives a generic keeper's transient re-derivation.
+        both_identified = bool(
+            _subject._identities_for_merge(tags, content)
+            and _subject._identities_for_merge(cand_tags, cand_content)
+        )
+        if _subject.merge_inadmissible(
+            tags, type_, content, cand_tags, cand_type, cand_content,
+        ):
             if emit:
-                SUBJECT_COMPAT_EVALS += 1
-            if _subject.incompatible(tags, type_, cand_tags, cand_type):
-                if emit:
-                    print(_subject.veto_line(row["id"], sim))
-                continue
+                # Keep the frozen observability seam for ordinary explicit
+                # subject checks and for the narrow automatic-value guard.
+                if both_identified or (
+                    _subject._capture_identities_for_merge(tags, content)
+                    & _subject._capture_identities_for_merge(cand_tags, cand_content)
+                ):
+                    SUBJECT_COMPAT_EVALS += 1
+                print(_subject.veto_line(row["id"], sim))
+            continue
+        if both_identified and emit:
+            SUBJECT_COMPAT_EVALS += 1
         out.append((row, sim))
     return out
 
@@ -2417,7 +2435,7 @@ def _find_semantic_duplicate(
         similarity = 1 - distance
         if similarity >= threshold:
             row = conn.execute(
-                "SELECT id, confidence, signal, tags, type FROM memory "
+                "SELECT id, confidence, signal, tags, type, content FROM memory "
                 "WHERE id=? AND superseded_at IS NULL AND namespace=? "
                 # PR1 (knowledge companion): pointer rows are excluded from
                 # the SEMANTIC dedup lane too — the vec0 KNN is namespace-
@@ -3158,7 +3176,7 @@ def update_memory(
                     # review round 2: a notice that promises a fold before
                     # the guard decides can contradict a subsequent decline).
                     admitted = _subject_admit(
-                        exact_ranked, tags_eff, type_eff)
+                        exact_ranked, tags_eff, type_eff, content=content_eff)
                     if admitted:
                         exact_row = admitted[0][0]
                         existing = {"id": exact_row["id"]}

@@ -735,7 +735,26 @@ def _admitted_neighbors(seed, neighbors):
             # on the consolidation decision path.
             import storelib.write as _write_mod
             _write_mod.SUBJECT_COMPAT_EVALS += 1
-        if not _subject.incompatible(keeper_tags, keeper_type, nb_tags, nb_type):
+        compatible_with_keeper = not _subject.merge_inadmissible(
+            keeper_tags, keeper_type, _fld(seed, "content"),
+            nb_tags, nb_type, _fld(nb, "content"),
+        ) and not _subject.maintenance_capture_conflict(
+            keeper_tags, keeper_type, _fld(seed, "content"),
+            nb_tags, nb_type, _fld(nb, "content"),
+        )
+        # A generic keeper can absorb the first member of a same-subject
+        # measurement conflict without making that conflict visible in its
+        # original content. Check only the automatic-capture guard against
+        # admitted members. Applying the broader task-identity rule here
+        # would break the established simulated tag-growth contract.
+        compatible_with_admitted = all(
+            not _subject.maintenance_capture_conflict(
+                _fld(prior, "tags") or "", _fld(prior, "type"),
+                _fld(prior, "content"), nb_tags, nb_type, _fld(nb, "content"),
+            )
+            for prior, _ in admitted
+        )
+        if compatible_with_keeper and compatible_with_admitted:
             admitted.append((nb, sim))
             # Simulate the tag growth the real absorb would apply.
             keeper_tags = _merge_tag_strings(keeper_tags, nb_tags)
@@ -1713,11 +1732,13 @@ def consolidate(
                 # skips the absorb and leaves the neighbor live.
                 from storelib import subject as _subject
                 _krow = conn.execute(
-                    "SELECT tags, type FROM memory WHERE id=?", (seed["id"],)
+                    "SELECT tags, type, content FROM memory WHERE id=?", (seed["id"],)
                 ).fetchone()
-                if _krow is not None and _subject.incompatible(
-                    _krow["tags"] or "", _krow["type"], nb_row["tags"] or "",
+                if _krow is not None and _subject.merge_inadmissible(
+                    _krow["tags"] or "", _krow["type"], _krow["content"],
+                    nb_row["tags"] or "",
                     nb_row["type"] if "type" in nb_row.keys() else None,
+                    nb_row["content"] if "content" in nb_row.keys() else None,
                 ):
                     print(_subject.veto_line(nb_row["id"], nb_sim))
                     continue
