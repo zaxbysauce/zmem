@@ -358,6 +358,64 @@ def test_dual_scope_filter_excludes_dormant():
             "an UNAUTHORIZED namespace left the builder")
 
 
+# -- Procedure metadata is host-local and never belongs in a snapshot ------
+
+def test_scoped_snapshot_removes_procedure_tables_and_payloads():
+    with t11._pinned_env("procedure-scope") as data_dir:
+        snap = _load_snapshot_module()
+        marker = "procedure-path-canary-" + _marker()
+        src = t11._seed_store(
+            os.path.join(data_dir, "src"),
+            [("user:global", "snapshot row " + _marker()),
+             ("project:procedure-denied", "denied row " + _marker())])
+        import sqlite3
+        table_names = (
+            "procedure_install_root", "procedure", "procedure_source",
+            "procedure_source_revision", "procedure_source_proof", "procedure_approval",
+            "procedure_installation")
+        conn = sqlite3.connect(src)
+        try:
+            conn.executescript("""
+                CREATE TABLE procedure_install_root (procedure_id TEXT, root TEXT);
+                CREATE TABLE procedure (id TEXT, namespace TEXT, title TEXT);
+                CREATE TABLE procedure_source (procedure_id TEXT, memory_id TEXT);
+                CREATE TABLE procedure_source_revision (procedure_id TEXT, digest TEXT);
+                CREATE TABLE procedure_source_proof (procedure_id TEXT, evidence_id TEXT);
+                CREATE TABLE procedure_approval (procedure_id TEXT, artifact_sha256 TEXT);
+                CREATE TABLE procedure_installation (path TEXT, manifest_json TEXT);
+            """)
+            conn.execute(
+                "INSERT INTO procedure_install_root VALUES ('p1', ?)",
+                ("C:/host/" + marker,))
+            conn.execute(
+                "INSERT INTO procedure VALUES ('p1', ?, ?)",
+                ("project:procedure-denied", "title " + marker))
+            conn.execute("INSERT INTO procedure_source VALUES ('p1', ?)", (marker,))
+            conn.execute("INSERT INTO procedure_source_revision VALUES ('p1', ?)", (marker,))
+            conn.execute("INSERT INTO procedure_source_proof VALUES ('p1', ?)", (marker,))
+            conn.execute("INSERT INTO procedure_approval VALUES ('p1', ?)", (marker,))
+            conn.execute(
+                "INSERT INTO procedure_installation VALUES (?, ?)",
+                ("C:/host/" + marker, marker))
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = snap.build_snapshot(
+            source_store=src, env=dict(os.environ), revision=1,
+            authorized_namespaces=frozenset({"user:global"}))
+        conn = sqlite3.connect(f"file:{out.resolve()}?mode=ro", uri=True)
+        try:
+            remaining = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+        assert not (set(table_names) & remaining), (
+            "procedure tables remained in the scoped snapshot")
+        assert marker.encode("utf-8") not in out.read_bytes(), (
+            "procedure payload bytes remained in the scoped snapshot")
+
+
 # -- S7: the label is broker-emitted, never row content ---------------------
 
 def test_label_never_forged_by_row_content():

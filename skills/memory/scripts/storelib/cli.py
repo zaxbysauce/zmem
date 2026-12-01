@@ -4551,6 +4551,9 @@ def main():
                             action="store_true", default=False,
                             help="run the local maintenance action adapter")
 
+    from storelib import procedure_cli
+
+    procedure_cli.add_arguments(_add_parser)
     p_promote = _add_parser("promote", help="promote high-confidence lessons to SKILL.md files")
     # Issue #71 E: merge a leftover second store into this (canonical) one.
     p_promote_store = _add_parser(
@@ -7460,6 +7463,7 @@ def main():
                 sys.exit(2)
             if ok:
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
             try:
@@ -7502,6 +7506,7 @@ def main():
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
                 _session_write_marker(args.source_ref)
+                procedure_cli.reconcile_after_source_change(conn, args.id)
                 if args.json:
                     print(json.dumps({
                         "id": str(res),
@@ -7840,6 +7845,7 @@ def main():
                 print(json.dumps(result, ensure_ascii=False,
                                  separators=(",", ":")))
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
                 sys.exit(0)
             try:
                 ok = supersede_memory(conn, args.id, args.reason,
@@ -7854,6 +7860,7 @@ def main():
             # — stamp ONLY after a successful supersede, mirroring invalidate.
             if ok:
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "get":
             sys.exit(0 if get_memory(conn, args.id) else 1)
@@ -8152,6 +8159,8 @@ def main():
             except Exception as exc:  # noqa: BLE001 — F-002: RekeyKnowledgeBusy
                 print(f"[zmem] rekey-namespace: {exc}", file=sys.stderr)
                 sys.exit(2)
+        elif args.cmd == "procedure":
+            sys.exit(procedure_cli.run(conn, args))
         elif args.cmd == "promote":
             # --confirm is a REAL gate, not decoration. Promotion writes a SKILL.md
             # into the review-candidate area, and live installation now needs the
@@ -8204,6 +8213,9 @@ def main():
                     KeyError, RuntimeError, sqlite3.Error) as exc:
                 print(f"[zmem] operation-feedback: {exc}", file=sys.stderr)
                 sys.exit(1)
+            for row in rows:
+                if row["verdict"] == "violated":
+                    procedure_cli.reconcile_after_source_change(conn, row["memory_id"])
             print(json.dumps(rows, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False))
         elif args.cmd == "tune-weights":

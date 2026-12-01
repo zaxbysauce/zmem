@@ -1826,6 +1826,14 @@ restored value again.
   Run restores when no session is actively writing.
 - Review skill promotion before writing it. `promote --confirm` writes into the
   host skill surfaces and should stay a reviewed step, not an automatic one.
+- For procedures backed by repeated successful use and a counterexample,
+  use `store.py procedure create`. Inspect the rendered skill and its source
+  IDs with `procedure show --id ID`, approve the displayed digest with
+  `procedure approve --id ID --sha256 DIGEST`, and install with
+  `procedure install --id ID --confirm`. Feedback needs a linked evidence ID
+  from its session. Use `procedure inventory` to find stale or revoked copies.
+  Retirement moves only owned, unchanged directories to a recoverable location
+  and preserves operator edits and extra files.
 
 ### Disabling passive injection & rolling a host back (issue #110)
 

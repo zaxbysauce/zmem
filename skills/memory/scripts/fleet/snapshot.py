@@ -207,6 +207,16 @@ def build_snapshot(*, source_store: str | None = None,
     finally:
         src_copy.close()
     try:
+        # Procedure metadata is local to the installing host and may contain
+        # artifact paths or titles from namespaces outside this snapshot's
+        # scope.  Scrub freed payloads before removing the tables.
+        out.execute("PRAGMA secure_delete=ON")
+        for table in (
+                "procedure_install_root", "procedure", "procedure_source",
+            "procedure_source_revision", "procedure_source_proof", "procedure_approval",
+                "procedure_installation"):
+            out.execute(f'DROP TABLE IF EXISTS "{table}"')
+
         placeholders = ",".join("?" * len(params))
         out.execute(
             f"DELETE FROM memory WHERE namespace NOT IN ({placeholders})",
