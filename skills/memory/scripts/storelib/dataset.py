@@ -1182,6 +1182,12 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
     for row in memories:
         if row.get("state_rev") is None:
             row["state_rev"] = 0
+        state_rev = row["state_rev"]
+        if (isinstance(state_rev, bool) or not isinstance(state_rev, int)
+                or state_rev < 0):
+            raise DatasetError(
+                f"dataset refused: memory id {row.get('id')!r} carries "
+                "state_rev that is not a non-negative integer; import refused")
     available = {row["namespace"] for row in memories}
     if namespace is not None and namespace not in available:
         raise DatasetError("namespace absent")

@@ -2300,8 +2300,6 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     finally:
         sconn.close()
 
-    carried_ids = {row["id"] for row in rows} - excluded_ids
-
     # Destination table columns (for the associated-table intersection).
     dst_tables: dict[str, list[str]] = {}
     for table, _pk in _ASSOCIATED_TABLES:

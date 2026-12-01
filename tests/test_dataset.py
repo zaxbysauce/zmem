@@ -615,6 +615,90 @@ class DatasetExportTest(_StoreCase):
         finally:
             conn.close()
 
+    def _rewrite_dataset_state_rev(self, export_dir, state_rev):
+        manifest = self.manifest(export_dir)
+        families = ds._read_export_families(
+            export_dir, manifest["format"], ds.DatasetError)
+        families["memories"][0]["state_rev"] = state_rev
+        for row in families["memories"]:
+            row["row_checksum"] = ds.row_checksum(row)
+        revision = ds._compute_snapshot_hash(families, True)
+        for row in families["memories"]:
+            row["export_snapshot_id"] = revision
+            row["row_checksum"] = ds.row_checksum(row)
+        for family, rows in families.items():
+            path = Path(export_dir) / "data" / \
+                f"{ds._FAMILY_FILES[family]}.jsonl"
+            with open(path, "wb") as fh:
+                for row in rows:
+                    fh.write(ds.canonical_row_bytes(row))
+        manifest["format"] = ds.DATASET_FORMAT_JSONL
+        manifest["source_snapshot_hash"] = revision
+        manifest["export_snapshot_id"] = revision
+        with open(Path(export_dir) / "manifest.json", "wb") as fh:
+            fh.write(ds.canonical_row_bytes(manifest))
+        return revision
+
+    def test_import_rejects_invalid_state_rev_without_writing(self):
+        self.seed_row(_rid(225), "project:state-rev", "state revision row")
+        baseline = self.export("state-rev-exp", "--namespace",
+                               "project:state-rev")
+        for index, invalid in enumerate(("abc", -1, True, 1.5)):
+            with self.subTest(state_rev=invalid):
+                dataset = os.path.join(self.tmp, f"invalid-state-rev-{index}")
+                shutil.copytree(baseline, dataset)
+                revision = self._rewrite_dataset_state_rev(dataset, invalid)
+                dest = os.path.join(self.tmp, f"invalid-state-rev-snap-{index}")
+                os.mkdir(dest)
+                existing_snapshot = os.path.join(dest, "snapshot.sqlite")
+                shutil.copy2(self.store, existing_snapshot)
+                conn = sqlite3.connect(existing_snapshot)
+                try:
+                    conn.execute(
+                        "INSERT INTO memory (id, namespace, type, content, "
+                        "ingestion_ts) VALUES (?, ?, 'fact', ?, ?)",
+                        (_rid(226), "project:destination-only",
+                         "destination sentinel", TS))
+                    conn.commit()
+                    count_before = conn.execute(
+                        "SELECT COUNT(*) FROM memory").fetchone()[0]
+                finally:
+                    conn.close()
+
+                result = run_cli(
+                    self.env, "import-dataset", dataset, "--revision",
+                    revision, "--dest", dest)
+
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+                self.assertIn("state_rev", result.stderr)
+                self.assertTrue(os.path.isfile(existing_snapshot))
+                conn = sqlite3.connect(existing_snapshot)
+                try:
+                    self.assertEqual(conn.execute(
+                        "SELECT COUNT(*) FROM memory").fetchone()[0],
+                        count_before)
+                finally:
+                    conn.close()
+
+        for index, valid in enumerate((0, 7)):
+            with self.subTest(valid_state_rev=valid):
+                dataset = os.path.join(self.tmp, f"valid-state-rev-{index}")
+                shutil.copytree(baseline, dataset)
+                revision = self._rewrite_dataset_state_rev(dataset, valid)
+                dest = os.path.join(self.tmp, f"valid-state-rev-snap-{index}")
+                result = run_cli(
+                    self.env, "import-dataset", dataset, "--revision",
+                    revision, "--dest", dest)
+                self.assertEqual(result.returncode, 0,
+                                 result.stdout + result.stderr)
+                conn = sqlite3.connect(os.path.join(dest, "snapshot.sqlite"))
+                try:
+                    self.assertEqual(conn.execute(
+                        "SELECT state_rev FROM memory").fetchall(), [(valid,)])
+                finally:
+                    conn.close()
+
     def test_import_legacy_dataset_defaults_state_rev_to_zero(self):
         """Datasets exported before state_rev existed import at revision 0."""
         self.seed_row(_rid(223), "project:legacy-rev", "missing revision row")

@@ -214,6 +214,46 @@ class _SyncMergeCase(unittest.TestCase):
                 self.assertEqual(result.stderr.strip(),
                                  "[zmem] ingest-jsonl: conflict_skipped=1")
 
+    def test_authoritative_newer_revision_skips_superseded_local_row(self):
+        other_id = "c5300000-0000-4000-8000-000000000005"
+        incoming = _row(applied_count=8, violated_count=2, trust_score=0.25,
+                        tags="incoming", state_rev=3)
+        other = _row(id=other_id, content="other row lands in strict lane")
+
+        for lane in ("default", "strict"):
+            with self.subTest(lane=lane):
+                local = self.dir / (lane + "-superseded-local")
+                local.mkdir()
+                self._seed(local, [_row(applied_count=2, violated_count=1,
+                                        trust_score=0.75, tags="local",
+                                        state_rev=1)])
+                superseded = self._run(local, "supersede", "--id", ROW_ID,
+                                       "--reason", "sync merge regression")
+                self.assertEqual(superseded.returncode, 0,
+                                 superseded.stdout + superseded.stderr)
+                before = self._query(local,
+                    "SELECT trust_score, applied_count, violated_count, tags, "
+                    "state_rev, superseded_at FROM memory WHERE id=?",
+                    (ROW_ID,))
+                self.assertIsNotNone(before[0][-1])
+                path = self._write(local, "authoritative.jsonl", [incoming, other])
+                args = ["ingest-jsonl", "--in", path]
+                if lane == "strict":
+                    args.append("--strict")
+                result = self._run(local, *args)
+
+                self.assertEqual(result.returncode, 0,
+                                 result.stdout + result.stderr)
+                self.assertNotIn("malformed", result.stderr.lower())
+                if lane == "default":
+                    self.assertIn("skipped=1", _summary_line(result.stdout))
+                self.assertEqual(self._query(local,
+                    "SELECT trust_score, applied_count, violated_count, tags, "
+                    "state_rev, superseded_at FROM memory WHERE id=?",
+                    (ROW_ID,)), before)
+                self.assertEqual(self._query(local,
+                    "SELECT id FROM memory WHERE id=?", (other_id,)), [(other_id,)])
+
     def test_merge_stderr_only_for_a_real_merge(self):
         source = self.dir / "merge-source"
         local = self.dir / "merge-local"

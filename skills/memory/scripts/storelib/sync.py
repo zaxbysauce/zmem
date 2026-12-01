@@ -1713,7 +1713,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             merge_written = False
             # Issue #503: peer rows remain skips; authoritative existing ids
             # converge only the approved state fields, never row identity or lineage.
-            if merge_existing and not peer_import and not superseded_at:
+            if (merge_existing and not peer_import and not superseded_at
+                    and local["superseded_at"] is None):
                 if (_normalize_content(content) !=
                         _normalize_content(local["content"] or "")
                         or namespace != local["namespace"]
@@ -1735,28 +1736,19 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                             incoming_tags,
                             incoming_rev,
                         )
-                        current = (
-                            local["applied_count"] or 0,
-                            local["violated_count"] or 0,
-                            local["trust_score"],
-                            local["confidence"] or 0.0,
-                            local_tags,
-                            local_rev,
+                        from storelib.write import feedback_memory
+                        feedback_memory(
+                            conn, memory_id=mid, verdict="applied",
+                            merged_state=dict(zip(
+                                ("applied_count", "violated_count",
+                                 "trust_score", "confidence", "tags",
+                                 "state_rev"), values)),
                         )
-                        if values != current:
-                            from storelib.write import feedback_memory
-                            feedback_memory(
-                                conn, memory_id=mid, verdict="applied",
-                                merged_state=dict(zip(
-                                    ("applied_count", "violated_count",
-                                     "trust_score", "confidence", "tags",
-                                     "state_rev"), values)),
-                            )
-                            merge_written = True
-                            if incoming_tags != local_tags:
-                                relink_memory(conn, mid)
-                            if merge_stats is not None:
-                                merge_stats["merged"] = merge_stats.get("merged", 0) + 1
+                        merge_written = True
+                        if incoming_tags != local_tags:
+                            relink_memory(conn, mid)
+                        if merge_stats is not None:
+                            merge_stats["merged"] = merge_stats.get("merged", 0) + 1
             # Existing row tombstone handling is retained after convergence.
             if superseded_at and local["superseded_at"] is None:
                 # PR1 (knowledge companion): a remote tombstone can never
