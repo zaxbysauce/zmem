@@ -109,6 +109,105 @@ def test_deepseek_legacy_dedup_is_scoped_to_project(tmp_path, monkeypatch, event
         assert not other["deduped"] and other["id"] != old["id"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_remote_capture_expiry_precedes_dedup_and_preserves_sequence(tmp_path, monkeypatch, legacy):
+    from fleet import opqueue
+
+    env = {"ZMEM_STORE": str(tmp_path / "store.sqlite"), "ZMEM_OPQUEUE_MAX_AGE_DAYS": "1"}
+    clock = [1_000_000.0]
+    monkeypatch.setattr(opqueue.time, "time", lambda: clock[0])
+    args = {"namespace": "project:one", "content": "capture"}
+    old_key = "legacy" if legacy else "current"
+    old = opqueue.enqueue("local", "capture", args, env=env, dedup_key=old_key)
+    clock[0] += 86_401
+    new = opqueue.enqueue("local", "capture", args, env=env, dedup_key="current",
+                          legacy_dedup_key="legacy")
+    assert new["op_id"] != old["op_id"]
+    assert new["client_seq"] == old["client_seq"] + 1
+    assert [entry["op_id"] for entry in opqueue._read_entries(opqueue.queue_path("local", env))] == [new["op_id"]]
+
+
+def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_path, monkeypatch):
+    import stat
+
+    from fleet import opqueue
+
+    env = {"ZMEM_STORE": str(tmp_path / "store.sqlite"), "ZMEM_OPQUEUE_MAX_AGE_DAYS": "1"}
+    clock = [1_000_000.0]
+    monkeypatch.setattr(opqueue.time, "time", lambda: clock[0])
+    args = {"namespace": "project:one", "content": "same capture"}
+    queue_file = opqueue.queue_path("local", env)
+    expired = opqueue.enqueue("local", "capture", args, client_seq=10,
+                              env=env, dedup_key="same-key")
+    assert expired["client_seq"] == 10
+
+    clock[0] += 86_401
+    original_bytes = queue_file.read_bytes()
+    with pytest.raises(ValueError, match="not monotonic"):
+        opqueue.enqueue("local", "capture", args, client_seq=1,
+                        env=env, dedup_key="same-key")
+    assert queue_file.read_bytes() == original_bytes
+
+    def fail_sync(_fd):
+        raise OSError("queue fsync failed")
+
+    with monkeypatch.context() as write:
+        write.setattr(opqueue.os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="queue fsync failed"):
+            opqueue.enqueue("local", "capture", args, env=env, dedup_key="same-key")
+    assert queue_file.read_bytes() == original_bytes
+
+    syncs = []
+    sync = opqueue.os.fsync
+
+    def record_sync(fd):
+        syncs.append(stat.S_ISDIR(opqueue.os.fstat(fd).st_mode))
+        sync(fd)
+
+    with monkeypatch.context() as write:
+        write.setattr(opqueue.os, "fsync", record_sync)
+        accepted = opqueue.enqueue("local", "capture", args,
+                                   env=env, dedup_key="same-key")
+    assert syncs == ([False, True] if hasattr(opqueue.os, "O_DIRECTORY") else [False])
+    assert accepted["client_seq"] == 11
+    assert [entry["op_id"] for entry in opqueue._read_entries(queue_file)] == [
+        accepted["op_id"]]
+
+
+def test_live_dedup_does_not_prune_later_expired_sequence_until_append(tmp_path, monkeypatch):
+    from fleet import opqueue
+
+    env = {"ZMEM_STORE": str(tmp_path / "store.sqlite"), "ZMEM_OPQUEUE_MAX_AGE_DAYS": "1"}
+    clock = [2_000_000.0]
+    monkeypatch.setattr(opqueue.time, "time", lambda: clock[0])
+    args = {"namespace": "project:one", "content": "same capture"}
+    queue_file = opqueue.queue_path("local", env)
+    live = opqueue.enqueue("local", "capture", args, client_seq=10,
+                           env=env, dedup_key="live-key")
+
+    # Simulate a clock moving backward for the later sequence, then forward:
+    # seq=11 is now expired while the earlier seq=10 duplicate is still live.
+    clock[0] -= 172_802
+    stale = opqueue.enqueue("local", "capture", args, env=env,
+                            dedup_key="stale-key")
+    assert stale["client_seq"] == 11
+    clock[0] = 2_000_001.0
+    before_dedup = queue_file.read_bytes()
+
+    duplicate = opqueue.enqueue("local", "capture", args, env=env,
+                                dedup_key="live-key")
+    assert duplicate["op_id"] == live["op_id"]
+    assert queue_file.read_bytes() == before_dedup
+    assert [entry["op_id"] for entry in opqueue._read_entries(queue_file)] == [
+        live["op_id"], stale["op_id"]]
+
+    appended = opqueue.enqueue("local", "capture", args, env=env,
+                               dedup_key="accepted-key")
+    assert appended["client_seq"] == 12
+    assert [entry["op_id"] for entry in opqueue._read_entries(queue_file)] == [
+        live["op_id"], appended["op_id"]]
+
+
 def test_queue_contention_and_capacity(tmp_path, monkeypatch):
     monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
     monkeypatch.setenv("ZMEM_DATA", str(tmp_path))

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "64b18bbf3ae1e9003cc142457a6efccffed83e08f28885816cd65e40d34fb480",
+  "digest": "f06f458e9815ce25147035b58f3a46adabe57ddde7335989ad5a9937f56cba6e",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -110,7 +110,7 @@
     "skills/memory/scripts/fleet/broker.py": "e5728b1257138fd48e3c5e941b01b37f2c7dc6f81a89ee5e0264e4e291087bfd",
     "skills/memory/scripts/fleet/broker_cli.py": "3fff83f4fe59922cb3b5bedc4ad7fa4e0fdec25c506e3ba584f95754efba6e2d",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
-    "skills/memory/scripts/fleet/opqueue.py": "86bd9f03d83293487245b8cba65cfaf562ec732131b24f4937b3b7c4ee6fddcf",
+    "skills/memory/scripts/fleet/opqueue.py": "f64258e3a4e8a0190f610884001e31e9f97d7950fdccf1e01d052a313019b6f9",
     "skills/memory/scripts/fleet/snapshot.py": "6d3ef623302e1e077d734f4460a2ec358d9edb2ab1477c000ac8168b4c3e0614",
     "skills/memory/scripts/fleet/transport.py": "5a03ba3502f6131788d3e160435a3bc6778370c1b021e5f2cc7102af9e1d6ba5",
     "skills/memory/scripts/history_mining.py": "83cf4930a502fb581818ef174a17753bc525e28e7295cf7d3d48292ca42f6672",

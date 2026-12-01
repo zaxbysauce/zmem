@@ -180,24 +180,42 @@ def _read_entries(path: Path) -> list[dict[str, Any]]:
 
 
 def _write_entries(path: Path, entries: list[dict[str, Any]],
-                   torn_tail: str = "") -> None:
-    tmp = path.with_name(path.name + ".tmp." + uuid.uuid4().hex[:8])
+                   torn_tail: str = "", *, max_bytes: int | None = None) -> None:
     body = "".join(json.dumps(e, ensure_ascii=True) + "\n" for e in entries)
     if torn_tail:
         body += ("" if torn_tail.startswith("\n") else "\n") + torn_tail
-    tmp.write_text(body, encoding="utf-8")
-    _harden(tmp)
-    os.replace(tmp, path)
+    if max_bytes is not None:
+        _check_queue_size(path, len(body.replace("\n", os.linesep).encode("utf-8")), max_bytes)
+    tmp = path.with_name(path.name + ".tmp." + uuid.uuid4().hex[:8])
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _harden(tmp)
+        os.replace(tmp, path)
+        if max_bytes is not None and hasattr(os, "O_DIRECTORY"):
+            # An accepted enqueue needs the renamed directory entry to
+            # survive a crash as well as the replacement file contents.
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    finally:
+        tmp.unlink(missing_ok=True)
     _harden(path)
 
 
-def _reap_expired(path: Path, max_age_days: float) -> bool:
-    """Drop entries older than the age bound (atomic rewrite). True if the
-    file changed. The CALLER must hold the queue lock (enqueue is the only
-    caller and holds it; re-entering msvcrt.locking on Windows deadlocks)."""
-    entries, torn = _read_file(path)
-    if not entries:
-        return False
+def _check_queue_size(path: Path, projected_bytes: int, max_bytes: int) -> None:
+    if projected_bytes > max_bytes:
+        raise QueueOverflowError(
+            f"op queue {path.name} is at the {max_bytes}-byte "
+            "bound; enqueue refused (never silently dropped)")
+
+
+def _unexpired_entries(entries: list[dict[str, Any]], max_age_days: float) -> list[dict[str, Any]]:
+    """Select live entries without modifying the queue."""
     cutoff = time.time() - max_age_days * 86400.0
     kept = []
     for entry in entries:
@@ -207,10 +225,7 @@ def _reap_expired(path: Path, max_age_days: float) -> bool:
             ts = 0.0
         if ts >= cutoff:
             kept.append(entry)
-    if len(kept) == len(entries):
-        return False
-    _write_entries(path, kept, torn)
-    return True
+    return kept
 
 
 def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -231,28 +246,6 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _dedup_live(queue_path, dedup_key):
-    """True when a live queue entry already carries this dedup key
-    (issue #374 capture replay suppression)."""
-    if not dedup_key:
-        return False
-    try:
-        with open(queue_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or dedup_key not in line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if entry.get("dedup_key") == dedup_key:
-                    return True
-    except OSError:
-        pass
-    return False
-
-
 def enqueue(principal: str, op: str, args: Mapping[str, Any],
             depends_on: Optional[str] = None, client_seq: Optional[int] = None,
             env=None, dedup_key: Optional[str] = None,
@@ -270,11 +263,16 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
     _harden(path.parent, 0o700)
 
     with _queue_lock(path):
-        if dedup_key and _dedup_live(path, dedup_key):
-            for e in _read_entries(path):
-                if isinstance(e, dict) and e.get("dedup_key") == dedup_key:
+        # Preserve the pre-reap sequence high-water mark even if every prior
+        # entry has expired, but never deduplicate against an expired entry.
+        prior_entries, torn_tail = _read_file(path)
+        seqs = [int(e.get("client_seq", 0)) for e in prior_entries
+                if isinstance(e.get("client_seq"), int)]
+        entries = _unexpired_entries(prior_entries, _max_age_days(env))
+        if dedup_key:
+            for e in entries:
+                if e.get("dedup_key") == dedup_key:
                     return e
-        entries = _read_entries(path)
         # Legacy capture keys were shared across all project namespaces in
         # this principal's queue. Match them only when the stored operation
         # proves it belongs to the requested namespace, under the same lock
@@ -288,8 +286,6 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                         and isinstance(stored_args, dict)
                         and stored_args.get("namespace") == namespace):
                     return e
-        seqs = [int(e.get("client_seq", 0)) for e in entries
-                if isinstance(e.get("client_seq"), int)]
         next_seq = (seqs[-1] + 1) if seqs else 1
         if client_seq is None:
             client_seq = next_seq
@@ -298,7 +294,6 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                 f"client_seq {client_seq} is not monotonic "
                 f"(last is {seqs[-1] if seqs else 0})")
 
-        _reap_expired(path, _max_age_days(env))
         entry = {
             "op_id": uuid.uuid4().hex,
             "op": op,
@@ -310,16 +305,19 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         }
         if dedup_key:
             entry["dedup_key"] = dedup_key
+        max_bytes = _max_bytes(env)
+        if len(entries) != len(prior_entries):
+            # Commit pruning together with the new sequence. A refusal or a
+            # dedup return leaves the on-disk high-water mark intact.
+            _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)
+            return entry
         size_before = path.stat().st_size if path.exists() else 0
         # PROJECTED bound: refuse when THIS entry would carry the file past
         # its cap (a check-before-append can be overshot by the entry's own
         # size — the docstring promises the bound, so enforce it).
         entry_bytes = len(json.dumps(entry, ensure_ascii=True)
                           .encode("utf-8")) + 1
-        if size_before + entry_bytes > _max_bytes(env):
-            raise QueueOverflowError(
-                f"op queue {path.name} is at the {_max_bytes(env)}-byte "
-                "bound; enqueue refused (never silently dropped)")
+        _check_queue_size(path, size_before + entry_bytes, max_bytes)
         with path.open("a", encoding="utf-8") as handle:
             # Torn-tail fusion guard: a crash mid-append can leave the file
             # without its trailing newline — appending would fuse the new
