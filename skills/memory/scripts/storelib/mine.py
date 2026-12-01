@@ -998,7 +998,7 @@ def _redact_error_pattern_samples(error_patterns) -> None:
             e["secret_warning"] = True
         e["sample_errors"] = out
 
-def _queue_mined(report, host: str, as_json: bool = False) -> int:
+def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None) -> int:
     """Append mined candidates to the #47 sidecar review queue (source
     'history-mine') under the canonical namespace of the box's current
     project. Idempotent: an item whose dedup_key already exists is skipped so a
@@ -1012,7 +1012,8 @@ def _queue_mined(report, host: str, as_json: bool = False) -> int:
     stderr so stdout stays a pure ``json.loads``-able report (PRR-004)."""
     try:
         import correction_queue as _cq
-        namespace = _host.resolve_namespace(os.getcwd()) if _host else "user:global"
+        if not namespace:
+            raise ValueError("project namespace unavailable")
     except Exception as exc:
         _sanitized = _sanitize_exc_text(str(exc))
         print("[zmem] mine-history: --queue failed (queue unavailable): %s" % _sanitized,
@@ -1054,13 +1055,15 @@ def _queue_mined(report, host: str, as_json: bool = False) -> int:
             except Exception:
                 pass
         try:
-            if _cq.append_queue(namespace, it):
+            if _cq.append_queue(namespace, it, allow_eviction=False):
                 added += 1
                 existing_keys.add(key)
             else:
                 failed += 1
+                print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % it.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
+            print("[zmem] mine-history: candidate %s not admitted; retry" % it.get("id"), file=sys.stderr)
     already = len(items) - added - failed - harvest_skipped
     summary = ("[zmem] mine-history: queued %d candidate(s) to %s (source=history-mine); "
                "%d already present" % (added, namespace, already))
@@ -1476,6 +1479,7 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                             "confidence": confidence,
                             "decay_days": decay,
                             "source": source_name,
+                            "project_workdir": turn.get("workdir"),
                             "dedup_key": hashlib.sha1(
                                 (item_type + "\x00" + user_text)
                                 .encode("utf-8", "replace")).hexdigest(),
@@ -1508,6 +1512,7 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                     candidate = {
                         "type": "error_pattern",
                         "source": source_name,
+                        "project_workdir": turn.get("workdir"),
                         "message": (redacted if (n and mode == "auto")
                                     else sample),
                         "dedup_key": "err|%s|%s" % (
@@ -1571,23 +1576,57 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
                                      c["message"][:100]))
     if not queue:
         return 0
+    # Only OpenCode currently carries an explicit per-turn workdir. Other
+    # adapters expose reports but lack an authoritative project identity.
+    if candidates and source != "opencode":
+        print("[zmem] mine-history: --queue requires project origin metadata; "
+              "this source currently supports report-only mining", file=sys.stderr)
+        return 2
     try:
         import correction_queue as _cq
-        namespace = _host.resolve_namespace(os.getcwd()) if _host \
-            else "user:global"
+        if _host is None:
+            raise ValueError("project namespace resolver unavailable")
+        namespaces = []
+        queue_candidates = []
+        unresolved_skipped = 0
+        namespace_by_cwd = {}
+        for c in candidates:
+            workdir = c.get("project_workdir")
+            try:
+                resolved_workdir = (isinstance(workdir, str)
+                                    and Path(workdir).is_absolute()
+                                    and Path(workdir).is_dir())
+            except (OSError, TypeError, ValueError):
+                resolved_workdir = False
+            if not resolved_workdir:
+                unresolved_skipped += 1
+                continue
+            if workdir not in namespace_by_cwd:
+                try:
+                    namespace_by_cwd[workdir] = _host.resolve_namespace(workdir)
+                except Exception:
+                    namespace_by_cwd[workdir] = None
+            namespace = namespace_by_cwd[workdir]
+            if (not isinstance(namespace, str) or not namespace
+                    or namespace == "user:global"):
+                unresolved_skipped += 1
+                continue
+            queue_candidates.append(c)
+            namespaces.append(namespace)
     except Exception as exc:
         print("[zmem] mine-history: --queue failed (queue unavailable): %s"
               % _sanitize_exc_text(str(exc)), file=sys.stderr)
         return 2
     try:
-        existing = {it.get("dedup_key") for it in _cq.load_queue(namespace)
-                    if isinstance(it, dict) and it.get("dedup_key")}
+        existing = {ns: {it.get("dedup_key") for it in _cq.load_queue(ns)
+                         if isinstance(it, dict) and it.get("dedup_key")}
+                    for ns in set(namespaces)}
     except Exception:
-        existing = set()
+        existing = {ns: set() for ns in namespaces}
     added = failed = 0
     harvest_skipped = 0
-    for c in candidates:
-        if c["dedup_key"] in existing:
+    for c, namespace in zip(queue_candidates, namespaces):
+        if c["dedup_key"] in existing[namespace]:
             continue
         # Issue #247 parity (PR #407 review F6-1): the hermes/codex adapters
         # lane is a third transcript-driven queue writer — the same harvest
@@ -1621,17 +1660,21 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
             )
             item["dedup_key"] = c["dedup_key"]
             item["source"] = "history-mine"
-            if _cq.append_queue(namespace, item):
+            if _cq.append_queue(namespace, item, allow_eviction=False):
                 added += 1
-                existing.add(c["dedup_key"])
+                existing[namespace].add(c["dedup_key"])
             else:
                 failed += 1
+                print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
-    summary = ("[zmem] mine-history: queued %d candidate(s) to %s "
+            print("[zmem] mine-history: candidate not admitted; retry", file=sys.stderr)
+    summary = ("[zmem] mine-history: queued %d candidate(s) to originating projects "
                "(source=%s); %d already present"
-               % (added, namespace, source,
-                  len(candidates) - added - failed - harvest_skipped))
+               % (added, source,
+                  len(queue_candidates) - added - failed - harvest_skipped))
+    if unresolved_skipped:
+        summary += "; %d unresolved-origin candidate(s) skipped" % unresolved_skipped
     if harvest_skipped:
         summary += "; %d harvest-paste skipped" % harvest_skipped
     if failed:
@@ -1701,6 +1744,9 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     errors = []  # raw classified errors awaiting aggregation
     skipped = 0
     pending_checkpoints = []
+    folder_namespaces = {}
+    unresolved_folders = set()
+    namespace_by_cwd = {}
     for path, folder in files:
         if not _hm.is_cc_transcript(path):
             skipped += 1
@@ -1714,26 +1760,65 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             skipped += 1
             continue
         cleaned_suffix = _capture_quality.strip_zmem_fence(suffix)
-        corrections.extend(_mine_corrections_from_transcript(
-            path, folder, text=cleaned_suffix))
+        file_corrections = _mine_corrections_from_transcript(
+            path, folder, text=cleaned_suffix)
+        corrections.extend(file_corrections)
         details, rejs = _failures_from_transcript(
             str(path), text=cleaned_suffix)
-        pending_checkpoints.append((path, session, next_checkpoint))
+        pending_checkpoints.append((path, session, next_checkpoint, folder))
         for r in rejs:
             r["project_folder"] = folder
             r["transcript"] = str(path)
             rejections.append(r)
+        file_errors = []
         for d in details:
             etext = d.get("error")
             etype, guideline = _classify_error_type(etext) if etext else (None, None)
             if not etype:
                 continue
-            errors.append({
+            file_errors.append({
                 "error_type": etype,
                 "content": _sanitize_error_text(etext, _SAMPLE_EXTRACT_LIMIT),
                 "project_folder": folder,
                 "suggested_guideline": guideline,
             })
+        errors.extend(file_errors)
+        if queue and (file_corrections or file_errors):
+            # Provenance can be inherited within one transcript, including
+            # metadata before a suffix checkpoint, never across sessions.
+            # Refuse an oversized/unreadable transcript rather than guessing.
+            origins = set()
+            invalid_origin = False
+            try:
+                if path.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError("transcript too large for origin check")
+                # Only LF delimits JSONL records. str.splitlines() also treats
+                # Unicode separators inside JSON strings as record boundaries.
+                for line in path.read_text(encoding="utf-8").split("\n"):
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(record, dict) or "cwd" not in record:
+                        continue
+                    cwd = record["cwd"]
+                    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir() or not _host:
+                        invalid_origin = True
+                        continue
+                    if cwd not in namespace_by_cwd:
+                        namespace_by_cwd[cwd] = _host.resolve_namespace(cwd)
+                    ns = namespace_by_cwd[cwd]
+                    if (not isinstance(ns, str) or not ns
+                            or ns == "user:global"):
+                        invalid_origin = True
+                    else:
+                        origins.add(ns)
+            except (ValueError, TypeError, OSError, UnicodeDecodeError):
+                invalid_origin = True
+            if invalid_origin or len(origins) != 1:
+                unresolved_folders.add(folder)
+            else:
+                folder_namespaces.setdefault(folder, set()).update(origins)
 
     corrections = _hm.dedupe_corrections(corrections)
     error_patterns = _aggregate_errors(errors, min_occurrences=min_count)
@@ -1777,21 +1862,43 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                   % (e.get("error_type"), e.get("count"), e.get("review_priority"),
                      e.get("project_folder"), (e.get("suggested_guideline") or "")))
 
+    queue_origin_failed = False
     if queue:
-        queue_result = _queue_mined(
-            report, host=os.environ.get("ZMEM_HOST") or "cli",
-            as_json=as_json)
-        if queue_result != 0:
-            return queue_result
+        folders = {str(row.get("project_folder") or "") for key in ("corrections", "error_patterns") for row in report[key]}
+        if not folders:
+            print("[zmem] mine-history: no new candidates", file=sys.stderr if as_json else sys.stdout)
+        skipped_folders = {
+            folder for folder in folders
+            if folder in unresolved_folders or len(folder_namespaces.get(folder, set())) != 1
+        }
+        for folder in sorted(skipped_folders):
+            print("[zmem] mine-history: skipping unresolved project folder %s; "
+                  "its checkpoint was not advanced" % folder, file=sys.stderr)
+        eligible_folders = folders - skipped_folders
+        if skipped_folders and not eligible_folders:
+            queue_origin_failed = True
+            print("[zmem] mine-history: project namespace unresolved or ambiguous; "
+                  "retry with valid origin metadata", file=sys.stderr)
+        for folder in sorted(eligible_folders):
+            scoped = dict(report)
+            for key in ("corrections", "error_patterns"):
+                scoped[key] = [row for row in report[key] if str(row.get("project_folder") or "") == folder]
+            queue_result = _queue_mined(
+                scoped, host=os.environ.get("ZMEM_HOST") or "cli",
+                as_json=as_json, namespace=next(iter(folder_namespaces[folder])))
+            if queue_result != 0:
+                return queue_result
         try:
-            for path, session, checkpoint in pending_checkpoints:
+            for path, session, checkpoint, folder in pending_checkpoints:
+                if folder in unresolved_folders or folder in skipped_folders:
+                    continue
                 _hm.write_suffix_checkpoint(
                     checkpoint_root, path, session, checkpoint)
         except (OSError, TimeoutError, ValueError):
             print("[zmem] mine-history: checkpoint update failed; progress not advanced",
                   file=sys.stderr)
             return 2
-    return 0
+    return 2 if queue_origin_failed else 0
 
 def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     """List a namespace's live-capture correction candidates (issue #47).
@@ -1851,27 +1958,28 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
     items (closeout clears processed ones and leaves deferred in place);
     --all empties the whole namespace queue; --drop-stale prunes stale items
     with confidence < 0.6. The three are mutually exclusive (argparse group),
-    so --all is never silently dropped. Fail-open: a write failure leaves the
-    file untouched and reports 0 removed.
+    so --all is never silently dropped. Contention and write failures return
+    a retryable error without reporting removals.
     """
     try:
         import correction_queue as _cq
         if clear_all:
-            before = len(_cq.load_queue(namespace))
-            # Use the return value: clear_queue reports 0 when the whole-queue
-            # unlink FAILED (and 0 when the queue was already empty). Distinguish
-            # the two via the pre-count so an unlink failure routes to the
-            # honest "failed (queue untouched)" message instead of fabricating a
-            # "cleared N" that never deleted anything.
+            # Report the atomic clear operation's result. A separate pre-count
+            # races with concurrent writers and can misreport the removed count.
             removed = _cq.clear_queue(namespace)
-            if removed != before:
-                print("[zmem] queue-clear: failed (queue untouched)")
-                return 0
             print("[zmem] queue-clear: cleared %s (%d item(s))" % (namespace, removed))
             return 0
         removed = _cq.clear_queue(namespace, ids=ids or None, drop_stale=drop_stale)
         print("[zmem] queue-clear: removed %d item(s) from %s" % (removed, namespace))
         return 0
+    except TimeoutError:
+        print("[zmem] queue-clear: queue is busy; no items were removed; "
+              "retry after the active writer finishes")
+        return 2
+    except OSError as exc:
+        print("[zmem] queue-clear: write failed; no items were removed; "
+              "retry after checking storage (%s)" % _sanitize_exc_text(str(exc)))
+        return 2
     except Exception:
         print("[zmem] queue-clear: failed (queue untouched)")
         return 0
@@ -1957,18 +2065,24 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
                 item["_message_secret_checked"] = True
             item["secret_warning"] = True
         item["source"] = QUEUE_ADD_SOURCE
-        ok = _cq.append_queue(namespace, item)
+        admission = _cq.admit_queue(namespace, item)
+        ok = admission["ok"]
     except Exception:
         ok = False
     if not ok:
         print("[zmem] queue-add: failed (queue untouched)", file=sys.stderr)
         return 1
     if as_json:
-        print(json.dumps({"ok": True, "id": item["id"],
-                          "namespace": namespace, "source": QUEUE_ADD_SOURCE}))
+        result = {"ok": True, "id": item["id"],
+                  "namespace": namespace, "source": QUEUE_ADD_SOURCE}
+        if admission.get("evicted_id") is not None:
+            result["evicted_id"] = admission["evicted_id"]
+        print(json.dumps(result))
     else:
         print("[zmem] queue-add: queued note %s to %s (source=%s)"
               % (item["id"][:8], namespace, QUEUE_ADD_SOURCE))
+        if admission.get("evicted_id") is not None:
+            print("[zmem] queue-add: evicted queue item %s" % admission["evicted_id"])
     return 0
 
 

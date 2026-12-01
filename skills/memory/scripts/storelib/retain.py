@@ -34,7 +34,7 @@ try:
         is_harvest_paste as _is_harvest_paste,
         should_include_message as _should_include_message,
     )
-    from correction_queue import append_queue as _append_queue
+    from correction_queue import _append_queue_locked
     from correction_queue import make_item as _make_item
     from capture_quality import strip_zmem_fence as _strip_zmem_fence
 except ImportError:  # pragma: no cover - direct-module loads in tests
@@ -47,11 +47,19 @@ except ImportError:  # pragma: no cover - direct-module loads in tests
         is_harvest_paste as _is_harvest_paste,
         should_include_message as _should_include_message,
     )
-    from correction_queue import append_queue as _append_queue  # type: ignore
+    from correction_queue import _append_queue_locked  # type: ignore
     from correction_queue import make_item as _make_item  # type: ignore
     from capture_quality import strip_zmem_fence as _strip_zmem_fence  # type: ignore
 
 QueueItem = dict[str, Any]
+
+
+def _append_queue(namespace, item, queue_dir=None):
+    """Append while the enclosing retention batch owns the queue lock."""
+    result = _append_queue_locked(namespace, item, queue_dir, allow_eviction=False)
+    if not result["ok"] and result.get("reason") in ("queue_full", "queue_oversized"):
+        print("[zmem] retain: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
+    return result["ok"]
 
 # The closed host vocabulary (CLI --host choices and row lane stamps).
 RETAIN_HOSTS = ("claude", "codex", "zcode", "deepseek",
@@ -617,6 +625,8 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
     """
     from correction_queue import load_queue  # type: ignore
 
+    if not namespace or any(item.get("namespace") != namespace for item in candidates):
+        return 0, 0, False
     with _queue_write_lock(namespace) as acquired:
         if not acquired:
             return 0, 0, True
@@ -667,30 +677,6 @@ def _queue_write_lock(namespace: str):
     The wait is deliberately short: this runs inside a hook stage bounded to
     3s, and a long lock wait silently eats the whole budget.
     """
-    token = None
-    lock_name = None
-    acquired = True
-    try:
-        from correction_queue import encode_namespace  # type: ignore
-        from storelib.schema import _strict_acquire_lock  # type: ignore
-
-        lock_name = "retain-queue-%s" % encode_namespace(namespace)
-        token = _strict_acquire_lock(lock_name, 30.0, wait_seconds=0.5)
-        acquired = token is not None
-    except Exception:
-        # Lock support unavailable: degrade to the unlocked single-process
-        # path rather than failing the whole retention stage. This handler
-        # deliberately covers ONLY the acquisition — wrapping the yield would
-        # swallow an exception from the caller's body and re-yield, which
-        # turns a real error into "generator didn't stop".
-        acquired = True
-    try:
+    from correction_queue import queue_lock
+    with queue_lock(namespace) as acquired:
         yield acquired
-    finally:
-        if token is not None and lock_name is not None:
-            try:
-                from storelib.schema import _release_named_lock  # type: ignore
-
-                _release_named_lock(lock_name, token)
-            except Exception:
-                pass

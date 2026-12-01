@@ -329,7 +329,9 @@ def _hermes_capture_correction(namespace: str, session_id: str,
             confidence=confidence, sentiment=sentiment, decay_days=decay_days,
             session=session_id, namespace=namespace, host="hermes",
         )
-        ok = cq.append_queue(namespace, item)
+        ok = cq.append_queue(namespace, item, allow_eviction=False)
+        if not ok:
+            print("[zmem] hermes: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
     except Exception:
         return False
     if ok:
@@ -8189,11 +8191,8 @@ def main():
             # Issue #124: operational failures exit 1 with the stable
             # envelope and NO stdout; argparse owns usage errors (exit 2).
             # Success writes one compact sorted-key JSON list plus LF.
-            data_dir = os.environ.get("ZMEM_DATA")
-            if not data_dir:
-                print("[zmem] operation-feedback: ZMEM_DATA is not set",
-                      file=sys.stderr)
-                sys.exit(1)
+            # Read the same ledger directory as the injection selector.
+            data_dir = _injection_data_dir(None)
             try:
                 rows = apply_operation_feedback(
                     conn, data_dir=data_dir,

@@ -385,21 +385,19 @@ class MineAdaptersTest(_StoreCase):
         self.assertNotIn(
             "this section is not in the allowlist and must be skipped",
             by_content)
-        # Queue it: host=codex, dedup-key idempotent.
+        # Curated MEMORY.md has no originating project. Refuse queueing rather
+        # than placing its candidates in the miner process's project.
         r2 = _run(self.env, "mine-history", "--source", "codex",
                   "--transcript-dir", mem, "--queue")
-        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("origin", r2.stderr)
         q = os.path.join(self.tmp, "queue")
-        files = [f for f in os.listdir(q) if f.endswith(".json")]
-        items = json.loads(Path(q, files[0]).read_text(encoding="utf-8"))
-        self.assertEqual(len(items), 3)
-        self.assertEqual(items[0]["host"], "codex")
-        # Re-run: nothing new appended.
+        self.assertFalse(os.path.isdir(q) and list(Path(q).glob("*.json")))
+        # Retry is also a refusal and cannot create a queue.
         r3 = _run(self.env, "mine-history", "--source", "codex",
                   "--transcript-dir", mem, "--queue")
-        self.assertEqual(r3.returncode, 0, r3.stderr)
-        items2 = json.loads(Path(q, files[0]).read_text(encoding="utf-8"))
-        self.assertEqual(len(items2), 3, "dedup_key idempotency")
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertFalse(os.path.isdir(q) and list(Path(q).glob("*.json")))
 
     def test_raw_memories_refused(self):
         mem = os.path.join(self.tmp, "raw_memories.md")

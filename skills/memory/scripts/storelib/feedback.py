@@ -22,14 +22,16 @@ target raises the existing ``FeedbackTargetError`` and rolls back too.
 A matched failed operation increments ``violated_count``; a matched success
 increments ``applied_count``. An unmatched event that is inside the matcher
 window of at least one delivered row is recorded once with
-``memory_id=""``/``overlap=0``/``verdict="unmatched"``; an event outside the
-window of every delivered row (or a session with no ledger) writes nothing.
+``memory_id=""``/``overlap=0``/``verdict="unmatched"``. An event with no
+available delivery also records this marker, preventing later replay from
+attributing it to a subsequently delivered memory.
 """
 
 from __future__ import annotations
 
 import calendar
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -45,6 +47,15 @@ __all__ = ["FeedbackTargetError", "FeedbackSidecarError",
 
 _MATCHER_WINDOW_S = 1800
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# A prohibition is directional guidance, not merely negative polarity.  In
+# particular, "stop service nginx" and "use pytest not unittest" describe
+# permitted actions and must remain eligible for positive feedback.
+_PROHIBITION = re.compile(
+    r"\b(?:never|avoid|forbidden|prohibited|disallow|without|"
+    r"refrain\s+from|(?:do|does|can|must|should|will)\s+not|cannot|"
+    r"(?:don|doesn|can|mustn|shouldn|won)['\u2019]?t|no\s+\w+)\b",
+    re.IGNORECASE)
 
 
 def _validate_now(now: str | None) -> str:
@@ -146,9 +157,12 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
     now = _validate_now(now)
     event_epoch = _now_epoch(now)
 
-    delivered_rows = _delivered_matcher_rows(data_dir, session_id, event_epoch)
-    if not delivered_rows:
+    # An unmatched event is final even if subsequent recall adds deliveries.
+    if delivery_ledger.feedback_seen(
+            data_dir, session_id, event_id, "", "unmatched"):
         return []
+
+    delivered_rows = _delivered_matcher_rows(data_dir, session_id, event_epoch)
 
     horizon = False
     for row in delivered_rows:
@@ -161,9 +175,6 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
         if 0 < elapsed <= _MATCHER_WINDOW_S:
             horizon = True
             break
-    if not horizon:
-        return []
-
     evidence_row = {
         "event_id": event_id,
         "evidence_id": evidence_id,
@@ -172,12 +183,36 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
         "event_kind": "success" if outcome == "success" else "failure",
         "operation": " ".join(operation_tokens),
     }
-    replay = _matcher()
-    try:
-        results = replay.match_observational_actions(
-            delivered_rows, [evidence_row])
-    except replay.ReplayError as exc:
-        raise ValueError(str(exc).strip()) from exc
+    results = []
+    if horizon:
+        # Keep all deliveries for window accounting; only the matcher input
+        # excludes prohibitions, whose compliance overlap cannot establish.
+        match_rows = [row for row in delivered_rows
+                      if outcome != "success" or not _PROHIBITION.search(
+                          row["operation"])]
+        if match_rows:
+            replay = _matcher()
+            try:
+                results = replay.match_observational_actions(
+                    match_rows, [evidence_row])
+            except replay.ReplayError as exc:
+                raise ValueError(str(exc).strip()) from exc
+            # The shared operation tokenizer intentionally drops bare words
+            # for unknown command heads. Exact command equality supplies
+            # directional evidence for those commands without broadening
+            # token-overlap matching or crediting prohibited guidance.
+            operation = " ".join(operation_tokens).strip().casefold()
+            for row in match_rows:
+                elapsed = event_epoch - calendar.timegm(
+                    time.strptime(row["timestamp"], _TS_FORMAT))
+                if (0 < elapsed <= _MATCHER_WINDOW_S
+                        and row["operation"].strip().casefold() == operation
+                        and not any(r.get("delivered_id") == row["id"]
+                                    and r.get("action") in ("applied", "violated")
+                                    for r in results)):
+                    results.append({"action": "applied" if outcome == "success" else "violated",
+                                    "session_id": session_id,
+                                    "delivered_id": row["id"], "overlap_count": 0})
 
     survivors = []
     for result in results:
@@ -199,6 +234,13 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
         conn.execute("BEGIN IMMEDIATE")
         started_tx = True
     try:
+        # A caller can finish matching while another writer finalizes this
+        # event as unmatched. Recheck after taking the database write lock.
+        if survivors and delivery_ledger.feedback_seen(
+                data_dir, session_id, event_id, "", "unmatched"):
+            if started_tx:
+                conn.commit()
+            return []
         out_rows = []
         pending = []
         if survivors:
@@ -225,8 +267,11 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
                     "session_id": session_id,
                 })
         else:
-            if not delivery_ledger.feedback_seen(
-                    data_dir, session_id, event_id, "", "unmatched"):
+            # A previously matched event remains eligible for later distinct
+            # deliveries. Do not finalize it as unmatched just because its
+            # original deliveries are currently absent or out of window.
+            if not delivery_ledger.feedback_event_seen(
+                    data_dir, session_id, event_id):
                 pending.append(("", "unmatched", 0))
         for memory_id, verdict, overlap in pending:
             try:

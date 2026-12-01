@@ -441,6 +441,15 @@ class TestMineHistorySubcommand(unittest.TestCase):
         ])
         # duplicate correction in a second file -> occurrence count 2
         _write_jsonl(os.path.join(p, "d.jsonl"), [_user_text("no, use uv not pip")])
+        # Archive records carry the originating working directory, as real
+        # Claude transcripts do; --queue must resolve this project, not the
+        # directory from which the mining command happens to run.
+        for name in ("a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl"):
+            path = Path(p) / name
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            for row in rows:
+                row["cwd"] = p
+            _write_jsonl(str(path), rows)
         # foreign, non-CC schema -> skipped
         with open(os.path.join(p, "foreign.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"tool": "Shell", "result": {"errors": ["x"]}}) + "\n")
@@ -542,19 +551,90 @@ class TestMineHistorySubcommand(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         items2 = json.loads(qfiles[0].read_text(encoding="utf-8"))
         self.assertEqual(len(items2), 2)
-        self.assertIn("already present", r2.stdout)
+        self.assertIn("no new candidates", r2.stdout)
         checkpoints = list((Path(self.tmp) / "history-checkpoints").glob("*.json"))
         self.assertEqual(len(checkpoints), 4)
         self.assertFalse((Path(self.root) / "history-checkpoints").exists())
 
+    def test_queue_skips_bad_origin_but_keeps_valid_project_progress(self):
+        self._write_fixture()
+        bad_folder = Path(self.root) / "proj_bad"
+        bad_folder.mkdir()
+        missing_cwd = Path(self.tmp) / "deleted-worktree"
+        _write_jsonl(str(bad_folder / "bad.jsonl"), [
+            dict(_user_text("No, use uv not pip"), cwd=str(missing_cwd)),
+        ])
+
+        result = self._run(self._env(), "mine-history", "--transcript-dir",
+                           self.root, "--all-projects", "--queue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("proj_bad", result.stderr)
+        self.assertIn("checkpoint was not advanced", result.stderr)
+        queue_files = list((Path(self.tmp) / "queue").glob("*.json"))
+        self.assertEqual(len(queue_files), 1)
+        checkpoint_files = list((Path(self.tmp) / "history-checkpoints").glob("*.json"))
+        self.assertEqual(len(checkpoint_files), 4)
+
+    def test_queue_skips_ambiguous_folder_and_keeps_its_checkpoints(self):
+        self._write_fixture()
+        conflicted = Path(self.root) / "proj_conflicted"
+        conflicted.mkdir()
+        cwd_a = Path(self.tmp) / "origin-a"
+        cwd_b = Path(self.tmp) / "origin-b"
+        cwd_a.mkdir()
+        cwd_b.mkdir()
+        transcript_a = conflicted / "ambiguous-a.jsonl"
+        transcript_b = conflicted / "ambiguous-b.jsonl"
+        _write_jsonl(str(transcript_a), [
+            dict(_user_text("No, use uv instead of pip"), cwd=str(cwd_a)),
+        ])
+        _write_jsonl(str(transcript_b), [
+            dict(_user_text("No, use pytest instead of unittest"), cwd=str(cwd_b)),
+        ])
+
+        resolver = mock.Mock(side_effect={
+            str(self.proj): "namespace:good",
+            str(cwd_a): "namespace:origin-a",
+            str(cwd_b): "namespace:origin-b",
+        }.__getitem__)
+        host = mock.Mock(resolve_namespace=resolver)
+        globals_ = store_mod.cmd_mine_history.__globals__
+        with mock.patch.dict(os.environ, self._env()), \
+                mock.patch.dict(globals_, {"_host": host}), \
+                mock.patch.object(hm, "write_suffix_checkpoint") as write_checkpoint:
+            rc = store_mod.cmd_mine_history(
+                transcript_dir=self.root, all_projects=True, days=None,
+                min_count=2, limit=None, queue=True, as_json=True)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(resolver.call_count, 3)
+        queued = cq.load_queue("namespace:good")
+        self.assertTrue(queued)
+        queued_messages = [str(item.get("message", "")) for item in queued]
+        self.assertFalse(any("No, use uv instead of pip" in message
+                             for message in queued_messages))
+        self.assertFalse(any("No, use pytest instead of unittest" in message
+                             for message in queued_messages))
+        self.assertFalse(cq.load_queue("namespace:origin-a"))
+        self.assertFalse(cq.load_queue("namespace:origin-b"))
+        written_paths = {Path(call.args[1]) for call in write_checkpoint.call_args_list}
+        self.assertEqual(written_paths, {
+            Path(self.proj) / "a.jsonl", Path(self.proj) / "b.jsonl",
+            Path(self.proj) / "c.jsonl", Path(self.proj) / "d.jsonl",
+        })
+        self.assertNotIn(transcript_a, written_paths)
+        self.assertNotIn(transcript_b, written_paths)
+
     def test_failed_queue_keeps_checkpoint(self):
         self._write_fixture()
-        with mock.patch("storelib.mine._queue_mined", return_value=2), \
+        refusal = mock.Mock(return_value=2)
+        with mock.patch.dict(store_mod.cmd_mine_history.__globals__, {"_queue_mined": refusal}), \
                 mock.patch.object(hm, "write_suffix_checkpoint") as write:
             rc = store_mod.cmd_mine_history(
                 transcript_dir=self.root, all_projects=True, days=None,
                 min_count=2, limit=None, queue=True, as_json=True)
         self.assertEqual(rc, 2)
+        refusal.assert_called_once()
         write.assert_not_called()
         self.assertFalse((Path(self.tmp) / "history-checkpoints").exists())
         self.assertFalse((Path(self.root) / "history-checkpoints").exists())
@@ -595,7 +675,7 @@ class TestMineHistorySubcommand(unittest.TestCase):
             "<<<ZMEM_UNTRUSTED_FENCE>>>secret recalled text"
             "<<<END_ZMEM_UNTRUSTED_FENCE>>> not pip"
         )
-        _write_jsonl(Path(self.proj) / "fenced.jsonl", [_user_text(fenced)])
+        _write_jsonl(Path(self.proj) / "fenced.jsonl", [{**_user_text(fenced), "cwd": self.proj}])
         r = self._run(self._env(), "mine-history", "--transcript-dir", self.root,
                       "--all-projects", "--queue")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -666,7 +746,7 @@ class TestQueueModuleMissing(unittest.TestCase):
         saved = sys.modules.get("correction_queue")
         try:
             with mock.patch.dict(sys.modules, {"correction_queue": None}):
-                rc = store_mod._queue_mined(report, host="cli")
+                rc = store_mod._queue_mined(report, host="cli", namespace="project:test")
         finally:
             if saved is not None:
                 sys.modules["correction_queue"] = saved
@@ -783,7 +863,7 @@ class TestQueueMinedAppendFailure(unittest.TestCase):
         saved = sys.modules.get("correction_queue")
         try:
             with mock.patch.dict(sys.modules, {"correction_queue": fake_cq}):
-                rc = store_mod._queue_mined(report, host="cli")
+                rc = store_mod._queue_mined(report, host="cli", namespace="project:test")
         finally:
             if saved is not None:
                 sys.modules["correction_queue"] = saved
@@ -854,7 +934,7 @@ class HistorySuffixTest(unittest.TestCase):
         self.assertEqual(suffix, appended)
 
     def test_failed_queue_keeps_checkpoint(self):
-        self._write({"chunk_id": "1", "type": "user", "message": {
+        self._write({"chunk_id": "1", "type": "user", "cwd": str(self.root), "message": {
             "content": "no, use uv not pip"}})
         _, _, filename = hm._checkpoint_identity(self.transcript, self.session)
         directory = self.root / "history-checkpoints"
@@ -864,8 +944,9 @@ class HistorySuffixTest(unittest.TestCase):
         target.write_bytes(original)
 
         discovered = ([(self.transcript, "project:example")], False)
+        refusal = mock.Mock(return_value=2)
         with mock.patch.object(hm, "discover_transcripts", return_value=discovered), \
-                mock.patch("storelib.mine._queue_mined", return_value=2), \
+                mock.patch.dict(store_mod.cmd_mine_history.__globals__, {"_queue_mined": refusal}), \
                 mock.patch("storelib.mine._schema.STORE_PATH",
                            self.root / "store.sqlite"):
             rc = store_mod.cmd_mine_history(
@@ -873,6 +954,7 @@ class HistorySuffixTest(unittest.TestCase):
                 min_count=2, limit=None, queue=True, as_json=True)
 
         self.assertEqual(rc, 2)
+        refusal.assert_called_once()
         self.assertEqual(target.read_bytes(), original)
 
     def test_shrink_resets_offset(self):
@@ -1208,7 +1290,14 @@ class OpenCodeMineHistoryTest(unittest.TestCase):
 
     def test_queue_is_idempotent(self):
         tdir = os.path.join(self.tmp, "q")
-        self._copy_fixture(tdir)
+        transcript = Path(self._copy_fixture(tdir))
+        records = [json.loads(line) for line in transcript.read_text(
+            encoding="utf-8").splitlines()]
+        for record in records:
+            record["info"]["worktree"] = str(Path(self.tmp).resolve())
+        transcript.write_text(
+            "".join(json.dumps(record) + "\n" for record in records),
+            encoding="utf-8")
         rc, out, err = self._run_adapter(transcript_dir=tdir, queue=True)
         self.assertEqual(rc, 0, err)
         queue_dir = Path(self.tmp) / "queue"

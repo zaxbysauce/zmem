@@ -236,6 +236,13 @@ def build_snapshot(*, source_store: str | None = None,
                 f"(SELECT id FROM memory)")
         except sqlite3.OperationalError:
             pass
+        if out.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='contradiction_authority'").fetchone():
+            out.execute(
+                "DELETE FROM contradiction_authority "
+                "WHERE NOT EXISTS (SELECT 1 FROM memory WHERE id = a) "
+                "OR NOT EXISTS (SELECT 1 FROM memory WHERE id = b)")
         try:
             # Scope law (final-critic B4): purged ids are unnamespaced
             # post-purge, so copying them would leak OTHER principals'

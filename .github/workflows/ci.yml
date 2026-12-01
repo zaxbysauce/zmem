@@ -397,7 +397,7 @@ jobs:
             log="$(mktemp)"
             command=(python "$f")
             case "$f" in
-              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py)
+              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;
             esac
@@ -411,6 +411,14 @@ jobs:
                 echo "::error::$f ran zero tests (collection failure or no-op)"
                 failed=1; failed_list="$failed_list $f(zero-tests)"
               fi
+              case "$f" in
+                tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
+                  if grep -Eq '[1-9][0-9]* skipped' "$log"; then
+                    echo "::error::$f skipped an acceptance check"
+                    failed=1; failed_list="$failed_list $f(skipped)"
+                  fi
+                  ;;
+              esac
               # Zero-skip gate for the three knowledge policy suites
               # (round-3 FB-026): the pinned dsh runtime IS installed in this
               # job, so every policy leg must RUN — a skip here is a silent

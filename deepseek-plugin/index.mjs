@@ -93,6 +93,13 @@ export function plugin(ctx, config = {}) {
       fs.writeFileSync(statePath(), JSON.stringify(state, null, 1));
     } catch { /* fail-open observability */ }
   };
+  const recordCaptureSuccess = (result) => {
+    const status = { ok: true, namespace: String(result.namespace || "") };
+    if (typeof result.id === "string") status.id = result.id;
+    if (typeof result.op_id === "string") status.op_id = result.op_id;
+    if (typeof result.evicted_id === "string") status.evicted_id = result.evicted_id;
+    state.lastCaptureResult = status;
+  };
   // Effective auto-retain (issue #375 AC2), mirroring retain.py's
   // _retention_enabled + _config_gate_value semantics: exact env "0"/"1"
   // wins; unset falls to the store-side <data>/config.json auto_retain
@@ -199,18 +206,27 @@ export function plugin(ctx, config = {}) {
           const sid = String(agent?.id || "");
           trackCapture(backend.runCapture("correction", ctext, {
             session: sid,
-            namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+            namespace: (process.env.ZMEM_NAMESPACE || ""),
+            cwd: path.isAbsolute(process.env.ZMEM_CWD || "") ? path.resolve(process.env.ZMEM_CWD) : "",
             event_id: (m.source.captureEventId || null),
           })).then((r) => {
-            if (r.result && r.result.ok && !r.result.deduped) {
-              state.captureQueue = boundCaptureQueue(
-                [...state.captureQueue, {
-                  kind: "correction", redacted: true,
-                  deduped: Boolean(r.result.deduped),
-                  text: String(r.result.text || ctext.slice(0, 120)),
-                  host: "deepseek", session: sid,
-                  namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
-                }], CAPS.captureQueue, sid);
+            if (r.result && r.result.ok) {
+              recordCaptureSuccess(r.result);
+              if (!r.result.deduped) {
+                state.captureQueue = boundCaptureQueue(
+                  [...state.captureQueue, {
+                    kind: "correction", redacted: true,
+                    deduped: Boolean(r.result.deduped),
+                    text: String(r.result.text || ""),
+                    host: "deepseek", session: sid,
+                    namespace: String(r.result.namespace || ""),
+                  }], CAPS.captureQueue, sid);
+              }
+              writeState();
+            } else if (r.result && r.result.retryable) {
+              state.lastCaptureResult = { ok: false, retryable: true,
+                reason: String(r.result.reason || "capture_unavailable"),
+                hint: String(r.result.hint || "") };
               writeState();
             }
           }).catch(() => { /* fail-open */ });
@@ -385,10 +401,13 @@ export function plugin(ctx, config = {}) {
     const sid = String(exec?.agent?.id || "");
     trackCapture(backend.runCapture("failure", text, {
       session: sid,
-      namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+      namespace: (process.env.ZMEM_NAMESPACE || ""),
+      cwd: path.isAbsolute(process.env.ZMEM_CWD || "") ? path.resolve(process.env.ZMEM_CWD) : "",
     })).then((r) => {
       if (r.result && r.result.ok) {
-        state.captureQueue = boundCaptureQueue(
+        recordCaptureSuccess(r.result);
+        if (!r.result.deduped) {
+          state.captureQueue = boundCaptureQueue(
           [...state.captureQueue, {
             kind: "failure", redacted: true, deduped: Boolean(r.result.deduped),
             // FB-016a: the queued text is the capture entry's REDACTED
@@ -400,8 +419,14 @@ export function plugin(ctx, config = {}) {
             // empty string, never to the raw text.
             text: String(r.result.text || ""),
             host: "deepseek", session: sid,
-            namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+            namespace: String(r.result.namespace || ""),
           }], CAPS.captureQueue, sid);
+        }
+        writeState();
+      } else if (r.result && r.result.retryable) {
+        state.lastCaptureResult = { ok: false, retryable: true,
+          reason: String(r.result.reason || "capture_unavailable"),
+          hint: String(r.result.hint || "") };
         writeState();
       }
     }).catch(() => { /* fail-open */ });

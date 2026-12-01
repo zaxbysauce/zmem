@@ -273,7 +273,13 @@ class GenerationTest(_Store):
             "SELECT count(*) FROM memory WHERE superseded_at IS NULL"
         ).fetchone()[0]
         self.assertEqual(live, 2)
-        # One contradicts event = -0.10 per endpoint, from 1.0.
+        # Inference alone does not penalize either endpoint. Explicit
+        # confirmation is one event and applies -0.10 to each.
+        self.assertEqual(self.trust(a), 1.0)
+        self.assertEqual(self.trust(b), 1.0)
+        confirmed = self.run_store("contradict", "--id", a, "--id", b,
+                                   "--reason", "confirmed")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
         self.assertAlmostEqual(self.trust(a), 0.9)
         self.assertAlmostEqual(self.trust(b), 0.9)
 
@@ -290,7 +296,11 @@ class GenerationTest(_Store):
 
     def test_corroboration_restores_trust_after_contradiction(self):
         a = self.add(_POS_A)
-        self.add(_NEG_B)            # contradicts -> both 0.9
+        b = self.add(_NEG_B)
+        self.assertEqual(self.trust(a), 1.0)
+        confirmed = self.run_store("contradict", "--id", a, "--id", b,
+                                   "--reason", "confirmed")
+        self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
         self.assertAlmostEqual(self.trust(a), 0.9)
         # Re-adding the SAME content as `a` dedup-merges into a (polarity
         # agrees with itself) -> corroborating +0.05.
@@ -305,7 +315,9 @@ class GenerationTest(_Store):
             b = self.add(
                 f"the release pipeline never gates deploys on the green full "
                 f"integration suite run variant {i}")
-            del b
+            confirmed = self.run_store("contradict", "--id", a, "--id", b,
+                                       "--reason", "confirmed")
+            self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
         self.assertEqual(self.trust(a), 0.0,
                          "ten contradicts must land at exactly 0.0, "
                          "clamped, never negative")

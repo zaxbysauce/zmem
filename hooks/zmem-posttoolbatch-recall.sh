@@ -112,11 +112,9 @@ if [ ! -f "$RECALL_BODY" ]; then
     exit 0
 fi
 
-OUT="$(printf '%s' "$INPUT" | "$PYTHON_BIN" "$RECALL_BODY" "$STORE_PY_PY" "$NS" "$BUDGET" "posttoolbatch" 2>/dev/null || echo '{}')"
-
 # Issue #124: report the successful batch to the observational feedback loop
-# after the selector decision and before the next delivery moment. The
-# selector invocation above remains the sole delivery decision and keeps its
+# before selecting the next delivery, so this batch cannot receive credit for
+# a memory it has not yet seen. The selector remains the sole delivery decision and keeps its
 # required --namespace. Event/evidence ids are derived deterministically
 # from the payload bytes (evidence_id/tool_use_id wins when present); the
 # call is fail-open and inherits ZMEM_STORE/ZMEM_DATA.
@@ -181,6 +179,8 @@ for tok in seen[:8]:
 subprocess.call(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 raise SystemExit(0)
 ' "$STORE_PY_PY" 2>/dev/null || true
+
+OUT="$(printf '%s' "$INPUT" | "$PYTHON_BIN" "$RECALL_BODY" "$STORE_PY_PY" "$NS" "$BUDGET" "posttoolbatch" 2>/dev/null || echo '{}')"
 
 # Neutralize sentinel/fence tokens a memory's own content might contain
 # (same defense as zmem-pretool-recall.sh — the launcher locates the payload

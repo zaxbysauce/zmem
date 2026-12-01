@@ -1694,17 +1694,22 @@ the agent-assigned *honest* signal — repeated errors do not auto-qualify as
 `test`/`compile` grounding.
 
 Notes:
-- **Input is Claude Code history only** (the sole transcript substrate zmem
-  reads); ZCode/Codex/Hermes are out of scope for mining and gain coverage
-  going forward via live capture. A box with no `~/.claude` exits cleanly with
-  a message, not a crash.
+- The default source is Claude Code history. Other sources can be selected
+  with `--source`; report mode remains available for each supported source.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
 - `mine-history` is read-only against transcripts AND the store; `--queue` is
-  its only write surface (the sidecar review queue). `--queue` resolves the
-  store namespace from the current project's git origin, so it may spawn one
-  short `git` subprocess. `ZMEM_CAPTURE_MODE` applies to mined candidates too:
+  its only write surface (the sidecar review queue). Claude archive records
+  must identify their original working directory; OpenCode candidates need an
+  absolute per-turn workdir. Each is routed to its originating project.
+  Candidates from folders with unresolved or ambiguous origins are skipped and
+  named; resolvable folders still queue, while skipped folders keep their
+  transcript checkpoints for a later retry. Codex MEMORY.md, Hermes, and
+  DeepSeek exports currently lack supported project provenance and are report
+  only. Namespace resolution may spawn a short `git` subprocess; repeated cwd
+  values within a scan share one resolution.
+  `ZMEM_CAPTURE_MODE` applies to mined candidates too:
   `auto` redacts secret-like text in correction messages, error_pattern
   messages, and repeated-error samples; `manual`/`reviewed` keeps wording
   verbatim and flags those candidates with `secret_warning` for the reviewer.
@@ -1761,7 +1766,9 @@ Notes:
   one host is reviewable from any other host on the same box (same single-brain
   model as the store). `ZMEM_CAPTURE_FEEDBACK=1` makes the hook emit a one-line
   acknowledgment; `ZMEM_CAPTURE_MODE=auto` redacts secrets at capture time
-  (default `manual` keeps the original wording and flags `secret_warning`). The
+  (default `manual` keeps the original wording and flags `secret_warning`).
+  Set `ZMEM_CWD` to the agent project's absolute path or set `ZMEM_NAMESPACE`
+  explicitly for live DeepSeek correction capture. The
   queue is capped at 100 items (oldest first) and stale items are flagged, never
   auto-deleted. **Hermes captures corrections live** (issue #71 D): the compat
   hook runs one store-owned capture/prepare call before passive delivery on

@@ -210,7 +210,7 @@ class TestQueueRoundTrip(unittest.TestCase):
         # Use an artificially tiny cap via monkeypatch to exercise the FIFO rule.
         with mock.patch.object(cq, "MAX_QUEUE_SIZE", 3):
             for i in range(5):
-                cq.append_queue(ns, _make_item(message="m%d" % i), queue_dir=d)
+                cq.append_queue(ns, _make_item(message="m%d" % i, type_="lesson"), queue_dir=d)
             items = cq.load_queue(ns, queue_dir=d)
             self.assertEqual(len(items), 3)
             self.assertEqual([it["message"] for it in items], ["m2", "m3", "m4"])
@@ -544,8 +544,8 @@ class TestStoreSubcommands(unittest.TestCase):
         try:
             env = self._env(d)
             r = self._run(env, "queue-clear", "--namespace", ns, "--all")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("failed (queue untouched)", r.stdout)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("no items were removed", r.stdout)
             self.assertNotIn("cleared", r.stdout)
             # The candidate must still be queued.
             self.assertEqual(len(cq.load_queue(ns, queue_dir=qdir)), 1)
