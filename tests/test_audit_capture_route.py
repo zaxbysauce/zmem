@@ -208,6 +208,59 @@ def test_live_dedup_does_not_prune_later_expired_sequence_until_append(tmp_path,
         live["op_id"], appended["op_id"]]
 
 
+def test_directory_fsync_failure_keeps_committed_prune_and_append(tmp_path, monkeypatch, caplog):
+    from fleet import opqueue
+
+    env = {"ZMEM_STORE": str(tmp_path / "store.sqlite"), "ZMEM_OPQUEUE_MAX_AGE_DAYS": "1"}
+    clock = [3_000_000.0]
+    monkeypatch.setattr(opqueue.time, "time", lambda: clock[0])
+    args = {"namespace": "project:one", "content": "same capture"}
+    queue_file = opqueue.queue_path("local", env)
+    expired = opqueue.enqueue("local", "capture", args, env=env,
+                              dedup_key="old-key")
+    clock[0] += 86_401
+
+    directory_flag = getattr(opqueue.os, "O_DIRECTORY", 1 << 29)
+    directory_fd = 1 << 29
+    open_fd, sync_fd, close_fd = opqueue.os.open, opqueue.os.fsync, opqueue.os.close
+
+    def open_queue_directory(path, flags, *args, **kwargs):
+        if Path(path) == queue_file.parent and flags & directory_flag:
+            return directory_fd
+        return open_fd(path, flags, *args, **kwargs)
+
+    def sync_queue_directory(fd):
+        if fd == directory_fd:
+            raise OSError("directory fsync unavailable")
+        sync_fd(fd)
+
+    def close_queue_directory(fd):
+        if fd != directory_fd:
+            close_fd(fd)
+
+    # Keep the actual file sync and atomic rename, even on the Windows lane.
+    with monkeypatch.context() as write:
+        write.setattr(opqueue.os, "O_DIRECTORY", directory_flag, raising=False)
+        write.setattr(opqueue.os, "open", open_queue_directory)
+        write.setattr(opqueue.os, "fsync", sync_queue_directory)
+        write.setattr(opqueue.os, "close", close_queue_directory)
+        committed = opqueue.enqueue("local", "capture", args, env=env,
+                                    dedup_key="accepted-key")
+
+    assert committed["op_id"] != expired["op_id"]
+    entries = opqueue._read_entries(queue_file)
+    assert [entry["op_id"] for entry in entries] == [committed["op_id"]]
+    retry = opqueue.enqueue("local", "capture", args, env=env,
+                            dedup_key="accepted-key")
+    assert retry["op_id"] == committed["op_id"]
+    assert [entry["op_id"] for entry in opqueue._read_entries(queue_file)] == [
+        committed["op_id"]]
+    assert any(
+        record.levelname == "WARNING"
+        and any(word in record.getMessage().lower() for word in ("directory", "sync"))
+        for record in caplog.records)
+
+
 def test_queue_contention_and_capacity(tmp_path, monkeypatch):
     monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
     monkeypatch.setenv("ZMEM_DATA", str(tmp_path))

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sys
 import time
@@ -179,6 +180,16 @@ def _read_entries(path: Path) -> list[dict[str, Any]]:
     return _read_file(path)[0]
 
 
+def _sync_parent_directory(path: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def _write_entries(path: Path, entries: list[dict[str, Any]],
                    torn_tail: str = "", *, max_bytes: int | None = None) -> None:
     body = "".join(json.dumps(e, ensure_ascii=True) + "\n" for e in entries)
@@ -194,14 +205,14 @@ def _write_entries(path: Path, entries: list[dict[str, Any]],
             os.fsync(handle.fileno())
         _harden(tmp)
         os.replace(tmp, path)
-        if max_bytes is not None and hasattr(os, "O_DIRECTORY"):
-            # An accepted enqueue needs the renamed directory entry to
-            # survive a crash as well as the replacement file contents.
-            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        if max_bytes is not None:
             try:
-                os.fsync(parent_fd)
-            finally:
-                os.close(parent_fd)
+                _sync_parent_directory(path)
+            except OSError as exc:
+                # The replacement is already visible. Return the committed
+                # operation identity and report uncertain crash durability.
+                logging.getLogger(__name__).warning(
+                    "fleet queue replaced but directory sync failed: %s", exc)
     finally:
         tmp.unlink(missing_ok=True)
     _harden(path)
