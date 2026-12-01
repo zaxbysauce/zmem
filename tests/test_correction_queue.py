@@ -210,7 +210,7 @@ class TestQueueRoundTrip(unittest.TestCase):
         # Use an artificially tiny cap via monkeypatch to exercise the FIFO rule.
         with mock.patch.object(cq, "MAX_QUEUE_SIZE", 3):
             for i in range(5):
-                cq.append_queue(ns, _make_item(message="m%d" % i), queue_dir=d)
+                cq.append_queue(ns, _make_item(message="m%d" % i, type_="lesson"), queue_dir=d)
             items = cq.load_queue(ns, queue_dir=d)
             self.assertEqual(len(items), 3)
             self.assertEqual([it["message"] for it in items], ["m2", "m3", "m4"])

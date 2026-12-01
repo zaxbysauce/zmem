@@ -1694,17 +1694,20 @@ the agent-assigned *honest* signal — repeated errors do not auto-qualify as
 `test`/`compile` grounding.
 
 Notes:
-- **Input is Claude Code history only** (the sole transcript substrate zmem
-  reads); ZCode/Codex/Hermes are out of scope for mining and gain coverage
-  going forward via live capture. A box with no `~/.claude` exits cleanly with
-  a message, not a crash.
+- The default source is Claude Code history. Other sources can be selected
+  with `--source`; report mode remains available for each supported source.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
 - `mine-history` is read-only against transcripts AND the store; `--queue` is
-  its only write surface (the sidecar review queue). `--queue` resolves the
-  store namespace from the current project's git origin, so it may spawn one
-  short `git` subprocess. `ZMEM_CAPTURE_MODE` applies to mined candidates too:
+  its only write surface (the sidecar review queue). Claude archive records
+  must identify their original working directory; OpenCode candidates need an
+  absolute per-turn workdir. Each is routed to its originating project. If any
+  candidate in a batch lacks an unambiguous origin, queueing refuses the batch
+  before writing so it can be retried safely. Codex MEMORY.md, Hermes, and
+  DeepSeek exports currently lack supported project provenance and are report
+  only. Namespace resolution may spawn a short `git` subprocess.
+  `ZMEM_CAPTURE_MODE` applies to mined candidates too:
   `auto` redacts secret-like text in correction messages, error_pattern
   messages, and repeated-error samples; `manual`/`reviewed` keeps wording
   verbatim and flags those candidates with `secret_warning` for the reviewer.

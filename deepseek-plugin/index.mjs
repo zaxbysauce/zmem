@@ -199,7 +199,8 @@ export function plugin(ctx, config = {}) {
           const sid = String(agent?.id || "");
           trackCapture(backend.runCapture("correction", ctext, {
             session: sid,
-            namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+            namespace: (process.env.ZMEM_NAMESPACE || ""),
+            cwd: path.isAbsolute(identity(agent).cwd) ? path.resolve(identity(agent).cwd) : "",
             event_id: (m.source.captureEventId || null),
           })).then((r) => {
             if (r.result && r.result.ok && !r.result.deduped) {
@@ -207,10 +208,14 @@ export function plugin(ctx, config = {}) {
                 [...state.captureQueue, {
                   kind: "correction", redacted: true,
                   deduped: Boolean(r.result.deduped),
-                  text: String(r.result.text || ctext.slice(0, 120)),
+                  text: String(r.result.text || ""),
                   host: "deepseek", session: sid,
-                  namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+                  namespace: String(r.result.namespace || ""),
                 }], CAPS.captureQueue, sid);
+              writeState();
+            } else if (r.result && r.result.retryable) {
+              state.lastCaptureResult = { ok: false, retryable: true,
+                reason: String(r.result.reason || "capture_unavailable") };
               writeState();
             }
           }).catch(() => { /* fail-open */ });
@@ -385,7 +390,8 @@ export function plugin(ctx, config = {}) {
     const sid = String(exec?.agent?.id || "");
     trackCapture(backend.runCapture("failure", text, {
       session: sid,
-      namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+      namespace: (process.env.ZMEM_NAMESPACE || ""),
+      cwd: path.isAbsolute(identity(exec?.agent).cwd) ? path.resolve(identity(exec?.agent).cwd) : "",
     })).then((r) => {
       if (r.result && r.result.ok) {
         state.captureQueue = boundCaptureQueue(
@@ -400,8 +406,12 @@ export function plugin(ctx, config = {}) {
             // empty string, never to the raw text.
             text: String(r.result.text || ""),
             host: "deepseek", session: sid,
-            namespace: (process.env.ZMEM_NAMESPACE || "user:global"),
+            namespace: String(r.result.namespace || ""),
           }], CAPS.captureQueue, sid);
+        writeState();
+      } else if (r.result && r.result.retryable) {
+        state.lastCaptureResult = { ok: false, retryable: true,
+          reason: String(r.result.reason || "capture_unavailable") };
         writeState();
       }
     }).catch(() => { /* fail-open */ });

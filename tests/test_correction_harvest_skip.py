@@ -273,7 +273,8 @@ class CaptureHookWiringTest(_PinnedEnvTestCase):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def _run_hook(self, prompt: str) -> subprocess.CompletedProcess:
-        bash = shutil.which("bash")
+        from test_recall_hook_behavior import _resolve_bash
+        bash = _resolve_bash()
         if not bash:
             raise unittest.SkipTest("no bash on PATH")
         event = json.dumps({"prompt": prompt,
@@ -441,7 +442,7 @@ class QueueLaneParityTest(unittest.TestCase):
             lines = src.splitlines()
             sites = [i for i, ln in enumerate(lines)
                      if "append_queue(" in ln and "import" not in ln
-                     and not ln.lstrip().startswith("#")]
+                     and not ln.lstrip().startswith(("#", "def "))]
             self.assertTrue(sites, f"{rel}: no append_queue sites found")
             non_exempt = [
                 i for i in sites
@@ -517,7 +518,7 @@ class QueueLaneParityTest(unittest.TestCase):
             import contextlib as _contextlib
             buf = _io.StringIO()
             with _contextlib.redirect_stdout(buf):
-                rc = mine._queue_mined(report, host="claude")
+                rc = mine._queue_mined(report, host="claude", namespace="project:x")
             self.assertEqual(rc, 0)
             summary = buf.getvalue()
             self.assertIn("1 harvest-paste skipped", summary,

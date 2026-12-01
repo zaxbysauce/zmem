@@ -109,13 +109,6 @@ SCRIPTS_DIR_PY="$(join_path "$(to_py_path "$PLUGIN_ROOT")" skills memory scripts
 # launcher sets ZMEM_NAMESPACE for this hook (it is a NEEDS_NAMESPACE consumer).
 # Legacy fallback matches the other hooks for manual invocation.
 NS="${ZMEM_NAMESPACE:-}"
-if [ -z "$NS" ]; then
-  if [ -n "$PROJECT" ]; then
-    NS="project:$(basename "$PROJECT")"
-  else
-    NS="user:global"
-  fi
-fi
 SESSION="${ZMEM_SESSION:-}"
 HOST="${ZMEM_HOST:-}"
 
@@ -170,6 +163,10 @@ if not item_type:
     print("{}")
     sys.exit(0)
 
+if not sys.argv[3]:
+    print(json.dumps({"additionalContext": "zmem: capture could not resolve the project namespace; retry the correction."}))
+    sys.exit(0)
+
 item = cq.make_item(
     message=prompt,
     type_=item_type,
@@ -181,6 +178,7 @@ item = cq.make_item(
     namespace=sys.argv[3],
     host=sys.argv[4],
 )
+item["explicit_correction"] = item_type in ("explicit", "guardrail", "auto")
 if os.environ.get("ZMEM_REMOTE_URL", "").strip():
     # issue #288: in remote mode the correction candidate feeds the
     # durable op queue (capture intent = auto) instead of the local
@@ -211,20 +209,28 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
         # stderr carries the reason (the 2>/dev/null below keeps it out of
         # the model context; the hook log shows it to an operator).
         try:
-            _ok = cq.append_queue(sys.argv[3], item)
+            with cq.queue_lock(sys.argv[3]) as _acquired:
+                _result = cq._append_queue_locked(sys.argv[3], item) if _acquired else {"ok": False, "reason": "lock_held"}
+            _ok = _result["ok"]
         except Exception:
             _ok = False
         print("zmem capture-correction: op-queue enqueue failed ("
               + type(_exc).__name__ + "); fell back to the local "
               "correction queue", file=sys.stderr)
 else:
-    _ok = cq.append_queue(sys.argv[3], item)
+    with cq.queue_lock(sys.argv[3]) as _acquired:
+        _result = cq._append_queue_locked(sys.argv[3], item) if _acquired else {"ok": False, "reason": "lock_held"}
+    _ok = _result["ok"]
 
 # Silent by default (empty {} — preserve the context budget). ZMEM_CAPTURE_FEEDBACK=1
 # emits a one-line acknowledgment (the claude-reflect "Learning captured" behavior);
 # the launcher rewraps additionalContext per host. Only ack when the append actually
 # persisted — a failed write must not claim the candidate was captured.
-if os.environ.get("ZMEM_CAPTURE_FEEDBACK", "") == "1" and _ok:
+if not _ok:
+    print(json.dumps({"additionalContext": "zmem: correction was not captured; retry after queue contention or capacity is resolved."}))
+elif locals().get("_result", {}).get("evicted_id") is not None:
+    print(json.dumps({"additionalContext": "zmem: correction captured; evicted queue item " + str(_result["evicted_id"])}))
+elif os.environ.get("ZMEM_CAPTURE_FEEDBACK", "") == "1":
     print(json.dumps({"additionalContext": "zmem: correction candidate captured (will be reviewed at closeout)."}))
 else:
     print("{}")

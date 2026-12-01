@@ -33,7 +33,7 @@
 const { spawn, execFileSync } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
 const { existsSync, mkdirSync, appendFileSync, readFileSync, statSync } = require("fs");
-const { join, dirname, basename, resolve, delimiter } = require("path");
+const { join, dirname, basename, resolve, delimiter, isAbsolute } = require("path");
 const { homedir } = require("os");
 const { performance } = require("perf_hooks");
 
@@ -276,6 +276,13 @@ function namespaceCacheStats() {
 // actually resolving the namespace; on failure we fall back to 'user:global'.
 function resolveNamespace(projectDir, opts = {}) {
     if (!projectDir) return "user:global";
+    if (opts.requireResolved) {
+        try {
+            if (!isAbsolute(projectDir) || !statSync(projectDir).isDirectory()) return "";
+        } catch {
+            return "";
+        }
+    }
     const clock = typeof opts.clock === "function" ? opts.clock : _nsClock;
     const warn = opts.warn;
     const ttlMs = opts.ttlMs !== undefined
@@ -292,6 +299,7 @@ function resolveNamespace(projectDir, opts = {}) {
     if (cached) {
         if (now - cached.at < ttlMs) {
             _nsStats.hits++;
+            if (opts.requireResolved && cached.ns === "user:global") return "";
             return cached.ns;
         }
         namespaceCache.delete(key); // expired at exactly TTL
@@ -342,6 +350,11 @@ function resolveNamespace(projectDir, opts = {}) {
                     // A pre-JSON resolver build printing the bare key: treat
                     // the non-empty result as cacheable (fail-safe).
                 }
+                if (opts.requireResolved && resolved === "user:global") {
+                    warnOnce(warn, "namespace_resolution_error",
+                        "zmem: namespace resolution failed; retry capture.\n");
+                    return "";
+                }
                 if (resolved) {
                     if (cacheable) {
                         namespaceCache.set(key, { ns: resolved, at: now });
@@ -358,7 +371,8 @@ function resolveNamespace(projectDir, opts = {}) {
         }
     }
     warnOnce(warn, "namespace_resolution_error",
-        "zmem: namespace_resolution_error=1 (falling back to user:global)\n");
+        opts.requireResolved ? "zmem: namespace resolution failed; retry capture.\n" :
+            "zmem: namespace_resolution_error=1 (falling back to user:global)\n");
     return opts.requireResolved ? "" : "user:global";
 }
 
@@ -1572,7 +1586,7 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
     env.ZMEM_NAMESPACE = !hookName || NEEDS_NAMESPACE.has(hookName)
         ? resolveNamespace(project, {
             resolveMs: options.namespaceResolveMs,
-            requireResolved: options.requireResolvedNamespace === true,
+            requireResolved: options.requireResolvedNamespace === true || hookName === "capture-correction",
         }) : "";
     env.ZMEM_SKILLS_DIRS = skillsDirs;
     env.ZMEM_TIER0 = tier0;

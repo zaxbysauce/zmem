@@ -8189,11 +8189,8 @@ def main():
             # Issue #124: operational failures exit 1 with the stable
             # envelope and NO stdout; argparse owns usage errors (exit 2).
             # Success writes one compact sorted-key JSON list plus LF.
-            data_dir = os.environ.get("ZMEM_DATA")
-            if not data_dir:
-                print("[zmem] operation-feedback: ZMEM_DATA is not set",
-                      file=sys.stderr)
-                sys.exit(1)
+            # Read the same ledger directory as the injection selector.
+            data_dir = _injection_data_dir(None)
             try:
                 rows = apply_operation_feedback(
                     conn, data_dir=data_dir,

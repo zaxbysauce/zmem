@@ -441,6 +441,15 @@ class TestMineHistorySubcommand(unittest.TestCase):
         ])
         # duplicate correction in a second file -> occurrence count 2
         _write_jsonl(os.path.join(p, "d.jsonl"), [_user_text("no, use uv not pip")])
+        # Archive records carry the originating working directory, as real
+        # Claude transcripts do; --queue must resolve this project, not the
+        # directory from which the mining command happens to run.
+        for name in ("a.jsonl", "b.jsonl", "c.jsonl", "d.jsonl"):
+            path = Path(p) / name
+            rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+            for row in rows:
+                row["cwd"] = p
+            _write_jsonl(str(path), rows)
         # foreign, non-CC schema -> skipped
         with open(os.path.join(p, "foreign.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"tool": "Shell", "result": {"errors": ["x"]}}) + "\n")
@@ -542,7 +551,7 @@ class TestMineHistorySubcommand(unittest.TestCase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         items2 = json.loads(qfiles[0].read_text(encoding="utf-8"))
         self.assertEqual(len(items2), 2)
-        self.assertIn("already present", r2.stdout)
+        self.assertIn("no new candidates", r2.stdout)
         checkpoints = list((Path(self.tmp) / "history-checkpoints").glob("*.json"))
         self.assertEqual(len(checkpoints), 4)
         self.assertFalse((Path(self.root) / "history-checkpoints").exists())
@@ -595,7 +604,7 @@ class TestMineHistorySubcommand(unittest.TestCase):
             "<<<ZMEM_UNTRUSTED_FENCE>>>secret recalled text"
             "<<<END_ZMEM_UNTRUSTED_FENCE>>> not pip"
         )
-        _write_jsonl(Path(self.proj) / "fenced.jsonl", [_user_text(fenced)])
+        _write_jsonl(Path(self.proj) / "fenced.jsonl", [{**_user_text(fenced), "cwd": self.proj}])
         r = self._run(self._env(), "mine-history", "--transcript-dir", self.root,
                       "--all-projects", "--queue")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -666,7 +675,7 @@ class TestQueueModuleMissing(unittest.TestCase):
         saved = sys.modules.get("correction_queue")
         try:
             with mock.patch.dict(sys.modules, {"correction_queue": None}):
-                rc = store_mod._queue_mined(report, host="cli")
+                rc = store_mod._queue_mined(report, host="cli", namespace="project:test")
         finally:
             if saved is not None:
                 sys.modules["correction_queue"] = saved
@@ -783,7 +792,7 @@ class TestQueueMinedAppendFailure(unittest.TestCase):
         saved = sys.modules.get("correction_queue")
         try:
             with mock.patch.dict(sys.modules, {"correction_queue": fake_cq}):
-                rc = store_mod._queue_mined(report, host="cli")
+                rc = store_mod._queue_mined(report, host="cli", namespace="project:test")
         finally:
             if saved is not None:
                 sys.modules["correction_queue"] = saved

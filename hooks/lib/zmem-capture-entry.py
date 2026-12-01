@@ -47,17 +47,30 @@ def main() -> int:
     kind = str(payload.get("kind") or "")
     text = str(payload.get("text") or "")
     session = str(payload.get("session") or "")
-    namespace = str(payload.get("namespace") or "user:global")
+    namespace = str(payload.get("namespace") or "").strip()
     event_id = payload.get("event_id")
     if kind not in ("correction", "failure") or not text.strip():
         return 0
     sys.path.insert(0, _store_scripts_dir())
+    if not namespace:
+        try:
+            from pathlib import Path
+            import host
+            cwd = payload.get("cwd")
+            if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+                raise ValueError("project cwd unavailable")
+            namespace = host.resolve_namespace(cwd)
+            if not namespace or namespace == "user:global":
+                raise ValueError("project namespace unavailable")
+        except (OSError, ValueError, TypeError, ImportError):
+            print(json.dumps({"ok": False, "retryable": True, "reason": "namespace_unresolved"}))
+            return 0
     try:
         import redaction
         redacted, _n = redaction.redact_secret_like_text(text)
         redacted = redaction.redact_training_text(redacted)[0]
     except Exception:
-        redacted = text[:2000]
+        return 0
     # Capture-entry fallback (issue #375 AC1): the shared pattern set keys
     # AKIA on exactly 16 trailing chars (AKIA[0-9A-Z]{16}); longer
     # uppercase runs (e.g. synthetic fixture tokens) survive it. The
@@ -75,6 +88,9 @@ def main() -> int:
                 return 0
             if corrections.is_harvest_paste(text):
                 return 0
+            detected = corrections.detect_patterns(text)
+            if not detected[0]:
+                return 0
         else:
             # classify_error_type returns a TUPLE — (None, None) for
             # unclassified/excluded text is truthy. Test the type element.
@@ -82,7 +98,7 @@ def main() -> int:
             if not (_etype and _etype[0]):
                 return 0
     except Exception:
-        pass
+        return 0
     key = (str(event_id) if event_id else
            _dedup_key(kind, session, redacted))
     if (os.environ.get("ZMEM_REMOTE_URL", "") or "").strip():
@@ -104,9 +120,10 @@ def main() -> int:
                 env=dict(os.environ), dedup_key=key)
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",
-                              "text": redacted[:120]}))
+                              "namespace": namespace, "text": redacted[:120]}))
         except Exception:
-            pass
+            print(json.dumps({"ok": False, "retryable": True,
+                              "reason": "remote_queue_unavailable"}))
         return 0
     try:
         import correction_queue as cq
@@ -116,13 +133,16 @@ def main() -> int:
         # The read-check-append window is under the SAME O_EXCL lock every
         # queue writer takes: two concurrent captures of one (kind, text)
         # pair collapse to one entry (the frozen content+session contract).
-        with cq.queue_lock(namespace):
+        with cq.queue_lock(namespace) as acquired:
+            if not acquired:
+                print(json.dumps({"ok": False, "retryable": True, "reason": "lock_held"}))
+                return 0
             existing = cq.load_queue(namespace)
             for item in existing:
                 if isinstance(item, dict) and item.get("dedup_key") == key:
                     print(json.dumps({"ok": True, "deduped": True,
-                                      "text": str(item.get("message")
-                                                  or "")[:120]}))
+                                      "id": item.get("id"), "namespace": namespace,
+                                      "text": str(item.get("message") or "")[:120]}))
                     return 0
             item = cq.make_item(
                 namespace=namespace, message=redacted,
@@ -132,11 +152,15 @@ def main() -> int:
                 confidence=0.6, sentiment="neutral", decay_days=90)
             item["dedup_key"] = key
             item["source"] = "live-capture"
-            cq.append_queue(namespace, item)
-        print(json.dumps({"ok": True, "deduped": False,
-                          "text": redacted[:120]}))
+            item["explicit_correction"] = kind == "correction"
+            result = cq._append_queue_locked(namespace, item)
+        result["deduped"] = False
+        if result["ok"]:
+            result["namespace"] = namespace
+            result["text"] = redacted[:120]
+        print(json.dumps(result))
     except Exception:
-        pass
+        print(json.dumps({"ok": False, "retryable": True, "reason": "queue_unavailable"}))
     return 0
 
 

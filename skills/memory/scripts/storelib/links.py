@@ -14,7 +14,7 @@ Design contracts (issue #61):
 - No self-links, no cross-namespace links — enforced in SQL AND re-validated
   here (fail-closed on writes).
 - trust_score is the contradiction ledger, clamped to [0.0, 1.0] and
-  INDEPENDENT of confidence/signal: one ``contradicts`` EVENT = one −0.10 per
+  INDEPENDENT of confidence/signal: one explicit ``contradicts`` EVENT = one −0.10 per
   endpoint; one ``supports`` EVENT = one +0.05 per endpoint. A delta applies
   only when a NEW edge row was actually inserted (idempotent re-runs never
   double-drain trust), which is why the delta lives in ``add_link_pair`` — a
@@ -186,24 +186,68 @@ def add_link(
     return bool(cur.rowcount)
 
 
+def _ensure_pending_contradictions(conn: sqlite3.Connection) -> None:
+    """Install the local authority marker and remove it with either edge.
+
+    Old and JSONL-imported edges have no marker and are conservatively
+    treated as already accounted for. SQLite backups preserve the marker.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pending_contradiction "
+        "(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b), CHECK (a < b))"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS pending_contradiction_edge_delete "
+        "AFTER DELETE ON memory_link WHEN OLD.relation = 'contradicts' BEGIN "
+        "DELETE FROM pending_contradiction WHERE "
+        "(a = OLD.src_id AND b = OLD.dst_id) OR "
+        "(a = OLD.dst_id AND b = OLD.src_id); END"
+    )
+
+
 def add_link_pair(
     conn: sqlite3.Connection, a: str, b: str, relation: str,
     score: float = LINK_THRESHOLD, *, apply_trust: bool = True,
+    inferred: bool = False,
 ) -> bool:
     """Insert a symmetric pair (a->b AND b->a) as ONE logical event.
 
-    The trust delta (contradicts −0.10 / supports +0.05) is applied ONCE per
-    endpoint, and only when at least one direction was newly inserted —
-    re-running the same contradict (or re-generating the same edge from a
-    later write) is an exact no-op, so trust can only drain through DISTINCT
-    contradiction events. ``apply_trust=False`` is the sync/ingest path:
-    restored rows carry their exported trust_score verbatim, so re-applying
-    event deltas would double-count history.
+    Explicit contradictions apply −0.10 once per endpoint; an inferred pair
+    is recorded without a delta until explicitly confirmed. Existing unmarked
+    pairs are treated as already accounted for. Supports still apply +0.05
+    only for a newly inserted pair. ``apply_trust=False`` also supports
+    restoration, where imported scores must not be charged again.
     """
+    if inferred and (relation != "contradicts" or apply_trust):
+        raise ValueError("inferred requires an uncharged contradiction")
+    if relation == "contradicts" and (inferred or apply_trust):
+        # Serialize the evidence check, edge changes and trust update.  The
+        # caller owns commit/rollback, including when we open the transaction.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        _ensure_pending_contradictions(conn)
+        pair = tuple(sorted((a, b)))
+        prior = conn.execute(
+            "SELECT 1 FROM memory_link WHERE relation='contradicts' AND "
+            "((src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?)) LIMIT 1",
+            (a, b, b, a),
+        ).fetchone()
+    else:
+        pair = None
+        prior = None
     inserted_fwd = add_link(conn, a, b, relation, score)
     inserted_rev = add_link(conn, b, a, relation, score)
     inserted = inserted_fwd or inserted_rev
-    if inserted and apply_trust:
+    pending = False
+    if inferred and not prior and inserted:
+        conn.execute("INSERT INTO pending_contradiction (a, b) VALUES (?, ?)", pair)
+    elif relation == "contradicts" and apply_trust:
+        pending = bool(conn.execute(
+            "DELETE FROM pending_contradiction WHERE a=? AND b=?", pair
+        ).rowcount)
+    charge_event = ((inserted and not prior) or pending
+                    if relation == "contradicts" else inserted)
+    if charge_event and apply_trust:
         delta = _TRUST_EVENT_DELTAS.get(relation)
         if delta:
             adjust_trust(conn, a, delta)
@@ -364,7 +408,7 @@ def generate_links_on_write(
     Runs INSIDE the caller's add/update transaction (never commits): a failed
     link pass rolls back the whole write, same guarantee as entity linking.
     Neighbors above LINK_THRESHOLD link as ``related`` (both directions) — or
-    as ``contradicts`` (both directions, with the −0.10 trust event) when the
+    as ``contradicts`` (both directions, without a trust penalty) when the
     consolidate polarity signatures disagree, in which case the rows NEVER
     auto-merge (the write path's dedup check makes the same call before this
     ever runs).
@@ -378,7 +422,7 @@ def generate_links_on_write(
     onto user rows would poison them (organize's own topic scope is never keyed
     on mutable tags, so the pollution would be cosmetic at best — but it is
     still suppressed at the summary-write call site to keep user rows clean).
-    Link EDGES and polarity/trust events are unaffected; only the neighbor
+    Link EDGES and inferred polarity are unaffected; only the neighbor
     tag-union + relink are skipped.
 
     Issue #376: the tag-union is ALSO suppressed for a neighbor whose task
@@ -423,7 +467,9 @@ def generate_links_on_write(
     for row, sim in neighbors:
         neighbor_pol = _polarity_signature(row["content"])
         relation = "related" if neighbor_pol == new_polarity else "contradicts"
-        if add_link_pair(conn, mid, row["id"], relation, score=sim):
+        if add_link_pair(conn, mid, row["id"], relation, score=sim,
+                         apply_trust=relation != "contradicts",
+                         inferred=relation == "contradicts"):
             report[relation] += 1
         if propagate_tags and _subject_incompatible_neighbor(tags, type_, row):
             # ST-4: the suppressed tag-union is visible (stderr summary) and

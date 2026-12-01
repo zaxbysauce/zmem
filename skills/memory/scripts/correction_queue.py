@@ -365,31 +365,39 @@ def _atomic_write(path: Path, items: List[dict]) -> bool:
         return False
 
 
-def append_queue(namespace: str, item: dict, queue_dir: Optional[Path] = None) -> bool:
-    """Append a queue item, capping the queue at MAX_QUEUE_SIZE by dropping the
-    OLDEST (by timestamp). Atomic: temp + os.replace.
-
-    NOTE (concurrency): load-modify-write means two concurrent writers can lose
-    one item — one clobbers the other's append. This is ACCEPTED for the fail-open
-    sidecar (a lost candidate, never a corrupt file: os.replace is atomic). The
-    closeout/capture paths do not need serialization; if a future caller does,
-    add a per-namespace O_EXCL lock (host.acquire_lock pattern).
-    """
+def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] = None) -> dict:
+    """Admit under queue_lock; protect explicit instructions from eviction."""
     items = load_queue(namespace, queue_dir)
-    items.append(item)
-    if len(items) > MAX_QUEUE_SIZE:
-        # Drop oldest by timestamp (chronological FIFO). Items without a valid
-        # timestamp sort to the front (oldest).
-        def _ts_key(it: dict):
+    evicted_id = None
+    if len(items) >= MAX_QUEUE_SIZE:
+        eligible = [it for it in items if not (it.get("explicit_correction")
+                    or it.get("type") in ("explicit", "guardrail", "correction")
+                    or it.get("class") in ("explicit", "correction"))]
+        if not eligible:
+            return {"ok": False, "retryable": True, "reason": "queue_full"}
+        def _ts_key(it):
             ts = it.get("timestamp")
             parsed = _parse_iso_ts(ts) if isinstance(ts, str) else None
             return parsed if parsed is not None else 0.0
-        sorted_items = sorted(items, key=_ts_key)
-        items = sorted_items[-MAX_QUEUE_SIZE:]
-    return _atomic_write(queue_path_for(namespace, queue_dir), items)
+        victim = min(eligible, key=_ts_key)
+        evicted_id = victim.get("id")
+        items.remove(victim)
+    items.append(item)
+    if not _atomic_write(queue_path_for(namespace, queue_dir), items):
+        return {"ok": False, "retryable": True, "reason": "write_failed"}
+    result = {"ok": True, "id": item.get("id")}
+    if evicted_id is not None:
+        result["evicted_id"] = evicted_id
+    return result
 
 
-def clear_queue(
+def append_queue(namespace: str, item: dict, queue_dir: Optional[Path] = None) -> bool:
+    """Append under the shared lock, preserving the historical boolean API."""
+    with queue_lock(namespace, queue_dir) as acquired:
+        return bool(acquired and _append_queue_locked(namespace, item, queue_dir)["ok"])
+
+
+def _clear_queue_locked(
     namespace: str,
     ids: Optional[list] = None,
     drop_stale: bool = False,
@@ -434,6 +442,15 @@ def clear_queue(
         # Fail-open: if the write failed, report 0 removed (nothing persisted).
         return 0
     return removed
+
+
+def clear_queue(namespace: str, ids: Optional[list] = None, drop_stale: bool = False,
+                queue_dir: Optional[Path] = None) -> int:
+    """Remove queue items while holding the same lock used by admissions."""
+    with queue_lock(namespace, queue_dir) as acquired:
+        if not acquired:
+            return 0
+        return _clear_queue_locked(namespace, ids, drop_stale, queue_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -490,48 +507,26 @@ def make_item(
 
 
 def queue_lock(namespace: str, queue_dir: Optional[Path] = None):
-    """O_EXCL advisory lock for the capture admission path (issue #374):
-    serializes concurrent capture writes to one namespace's queue. Other
-    queue writers (CLI queue-add, the ops paths) do NOT take this lock.
-    Context manager; stale locks are reclaimed after 30s. Never raises."""
+    """Acquire the shared queue lock or yield False for a retryable refusal."""
     import contextlib
-    import time as _time
+    import host
     path = queue_path_for(namespace, queue_dir)
     lock = path.with_suffix(path.suffix + ".lock")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
 
     @contextlib.contextmanager
     def _cm():
-        import os as _os
-        fd = None
-        deadline = _time.time() + 30
-        acquired = False
-        while not acquired and _time.time() < deadline:
-            try:
-                fd = _os.open(str(lock), _os.O_CREAT | _os.O_EXCL |
-                              _os.O_WRONLY)
-                acquired = True
-            except (FileExistsError, OSError):
-                try:
-                    if _time.time() - lock.stat().st_mtime > 30:
-                        lock.unlink(missing_ok=True)
-                        continue
-                except OSError:
-                    pass
-                _time.sleep(0.05)
+        # Disable age-only reclaim: a live writer can hold the lock longer
+        # than 30 seconds. Reclaim only a provably dead, exact token.
+        token = host.acquire_lock(lock, float("inf"))
+        if token is None:
+            holder = host.read_lock_holder_pid(lock)
+            if holder and ((holder[0] and host.process_alive(holder[1]) is False) or not holder[0]):
+                if host.break_phantom_lock(lock, holder[0], 30):
+                    token = host.acquire_lock(lock, float("inf"))
+        acquired = bool(token and token != host._NO_LOCK_TOKEN)
         try:
-            yield
+            yield acquired
         finally:
-            if fd is not None:
-                try:
-                    _os.close(fd)
-                except OSError:
-                    pass
-            try:
-                lock.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if acquired:
+                host.release_lock(lock, token)
     return _cm()

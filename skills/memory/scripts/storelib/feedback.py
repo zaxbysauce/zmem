@@ -150,6 +150,16 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
     if not delivered_rows:
         return []
 
+    # Token overlap cannot prove that a successful operation complied with a
+    # prohibition: it may instead have performed the forbidden action.  Keep
+    # such rows out of positive feedback until there is directional evidence.
+    if outcome == "success":
+        from storelib.consolidate import _polarity_signature
+        delivered_rows = [row for row in delivered_rows
+                          if not _polarity_signature(row["operation"])]
+        if not delivered_rows:
+            return []
+
     horizon = False
     for row in delivered_rows:
         try:
