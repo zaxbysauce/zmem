@@ -102,6 +102,23 @@ class _FixtureRepoTest(unittest.TestCase):
 
 
 class DiagnosticDisplayTest(unittest.TestCase):
+    def test_fixture_failure_displays_inert_captured_output(self) -> None:
+        from unittest.mock import patch
+
+        captured = subprocess.CompletedProcess(
+            [], 1, "ordinary output\n  ::error::fixture error",
+            "::notice::fixture notice\r\n")
+        fixture = _FixtureRepoTest()
+        with patch.object(subprocess, "run", return_value=captured):
+            with self.assertRaises(AssertionError) as raised:
+                fixture._emit(REPO_ROOT)
+        diagnostic = str(raised.exception)
+        self.assertIn("ordinary output", diagnostic)
+        self.assertIn(": :error: :fixture error", diagnostic)
+        self.assertIn(": :notice: :fixture notice", diagnostic)
+        self.assertFalse(any(line.lstrip().startswith("::")
+                             for line in diagnostic.splitlines()))
+
     def test_display_diagnostic_neutralizes_workflow_commands(self) -> None:
         raw_output = (
             "ordinary output\n::error::spoofed failure\n"

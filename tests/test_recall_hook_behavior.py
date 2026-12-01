@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -37,7 +38,16 @@ def _resolve_windows_bash(
     candidates: list[Path] = []
     git = shutil.which("git", path=path_value)
     if git:
-        git_root = Path(git).resolve().parent.parent
+        git_dir = Path(git).resolve().parent
+        # Git for Windows can put git.exe in <Git>/mingw64/bin. Recognize
+        # that documented layout explicitly; do not walk arbitrary parents.
+        if (
+            git_dir.name.casefold() == "bin"
+            and git_dir.parent.name.casefold() == "mingw64"
+        ):
+            git_root = git_dir.parent.parent
+        else:
+            git_root = git_dir.parent
         candidates.extend((
             git_root / "usr" / "bin" / "bash.exe",
             git_root / "bin" / "bash.exe",
@@ -60,10 +70,26 @@ def _resolve_windows_bash(
     system_dirs = tuple(
         (Path(system_root) / name).resolve()
         for name in ("System32", "SysWOW64", "Sysnative"))
+    windows_apps = (
+        Path(local_app_data) / "Microsoft" / "WindowsApps"
+        if local_app_data else None
+    )
+    resolved_windows_apps = windows_apps.resolve() if windows_apps else None
     for candidate in candidates:
         if candidate.is_file():
             resolved = candidate.resolve()
-            if any(resolved.is_relative_to(system_dir) for system_dir in system_dirs):
+            if any(
+                path.is_relative_to(root)
+                for path in (candidate, resolved)
+                for root in system_dirs
+            ):
+                continue
+            if windows_apps and any(
+                path.is_relative_to(root)
+                for path in (candidate, resolved)
+                for root in (windows_apps, resolved_windows_apps)
+                if root is not None
+            ):
                 continue
             return str(resolved)
     return None
@@ -116,6 +142,80 @@ class WindowsBashResolverTests(unittest.TestCase):
             resolved = self._resolve(str(system_bin), system_root)
 
             self.assertIsNone(resolved)
+
+    def test_windowsapps_alias_is_skipped_with_no_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            local_app_data = root / "AppData" / "Local"
+            windows_apps = local_app_data / "Microsoft" / "WindowsApps"
+            windows_apps.mkdir(parents=True)
+            (windows_apps / "bash.exe").touch()
+
+            resolved = _resolve_windows_bash(
+                path_value=str(windows_apps),
+                system_root=str(system_root),
+                program_files=str(root / "no-program-files"),
+                program_files_x86=str(root / "no-program-files-x86"),
+                local_app_data=str(local_app_data),
+            )
+
+            self.assertIsNone(resolved)
+
+    def test_redirected_local_app_data_windowsapps_root_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            local_app_data = root / "AppData" / "Local"
+            windows_apps = local_app_data / "Microsoft" / "WindowsApps"
+            redirected_windows_apps = root / "redirected" / "WindowsApps"
+            redirected_windows_apps.mkdir(parents=True)
+            (redirected_windows_apps / "bash.exe").touch()
+            original_resolve = Path.resolve
+
+            def resolve_redirected_windows_apps(path, *args, **kwargs):
+                if path == windows_apps:
+                    return redirected_windows_apps
+                return original_resolve(path, *args, **kwargs)
+
+            with mock.patch.object(
+                Path, "resolve", autospec=True,
+                side_effect=resolve_redirected_windows_apps,
+            ):
+                resolved = _resolve_windows_bash(
+                    path_value=str(redirected_windows_apps),
+                    system_root=str(system_root),
+                    program_files=str(root / "no-program-files"),
+                    program_files_x86=str(root / "no-program-files-x86"),
+                    local_app_data=str(local_app_data),
+                )
+
+            self.assertIsNone(resolved)
+
+    def test_mingw64_git_layout_finds_git_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            git_root = root / "Git"
+            git_bin = git_root / "mingw64" / "bin"
+            bash = git_root / "usr" / "bin" / "bash.exe"
+            git_bin.mkdir(parents=True)
+            bash.parent.mkdir(parents=True)
+            (git_bin / "git.exe").touch()
+            bash.touch()
+
+            with mock.patch(
+                "shutil.which", return_value=str(git_bin / "git.exe")
+            ):
+                resolved = _resolve_windows_bash(
+                    path_value="",
+                    system_root=str(system_root),
+                    program_files=str(root / "no-program-files"),
+                    program_files_x86=str(root / "no-program-files-x86"),
+                    local_app_data=str(root / "no-local-app-data"),
+                )
+
+            self.assertEqual(resolved, str(bash.resolve()))
 
 
 class HookBehaviorSmokeTests(unittest.TestCase):
