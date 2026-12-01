@@ -10,10 +10,215 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
+
+
+def _resolve_windows_bash(
+    *,
+    path_value: str | None = None,
+    system_root: str | None = None,
+    program_files: str | None = None,
+    program_files_x86: str | None = None,
+    local_app_data: str | None = None,
+) -> str | None:
+    """Find Git Bash without probing PATH entries that may launch WSL."""
+    path_value = path_value if path_value is not None else os.environ.get("PATH", "")
+    system_root = system_root or os.environ.get("SystemRoot") or os.environ.get(
+        "WINDIR", r"C:\Windows")
+    program_files = program_files or os.environ.get(
+        "ProgramFiles", r"C:\Program Files")
+    program_files_x86 = program_files_x86 or os.environ.get(
+        "ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local_app_data = local_app_data or os.environ.get("LOCALAPPDATA")
+
+    candidates: list[Path] = []
+    git = shutil.which("git", path=path_value)
+    if git:
+        git_dir = Path(git).resolve().parent
+        # Git for Windows can put git.exe in <Git>/mingw64/bin. Recognize
+        # that documented layout explicitly; do not walk arbitrary parents.
+        if (
+            git_dir.name.casefold() == "bin"
+            and git_dir.parent.name.casefold()
+            in {"mingw32", "mingw64", "ucrt64", "clangarm64"}
+        ):
+            git_root = git_dir.parent.parent
+        else:
+            git_root = git_dir.parent
+        candidates.extend((
+            git_root / "usr" / "bin" / "bash.exe",
+            git_root / "bin" / "bash.exe",
+        ))
+
+    candidates.extend((
+        Path(program_files) / "Git" / "usr" / "bin" / "bash.exe",
+        Path(program_files) / "Git" / "bin" / "bash.exe",
+        Path(program_files_x86) / "Git" / "usr" / "bin" / "bash.exe",
+    ))
+    if local_app_data:
+        candidates.append(
+            Path(local_app_data) / "Programs" / "Git" / "usr" / "bin" /
+            "bash.exe")
+
+    path_dirs = (Path(entry) for entry in path_value.split(os.pathsep) if entry)
+    candidates.extend(
+        path_dir / "bash.exe" for path_dir in path_dirs if path_dir.is_absolute())
+
+    system_dirs = tuple(
+        (Path(system_root) / name).resolve()
+        for name in ("System32", "SysWOW64", "Sysnative"))
+    windows_apps = (
+        Path(local_app_data) / "Microsoft" / "WindowsApps"
+        if local_app_data else None
+    )
+    resolved_windows_apps = windows_apps.resolve() if windows_apps else None
+    for candidate in candidates:
+        if candidate.is_file():
+            resolved = candidate.resolve()
+            if any(
+                path.is_relative_to(root)
+                for path in (candidate, resolved)
+                for root in system_dirs
+            ):
+                continue
+            if windows_apps and any(
+                path.is_relative_to(root)
+                for path in (candidate, resolved)
+                for root in (windows_apps, resolved_windows_apps)
+                if root is not None
+            ):
+                continue
+            return str(resolved)
+    return None
+
+
+def _resolve_bash() -> str | None:
+    if os.name == "nt":
+        return _resolve_windows_bash()
+    return shutil.which("bash")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows Git Bash resolver regression")
+class WindowsBashResolverTests(unittest.TestCase):
+    def _resolve(self, path_value: str, system_root: Path) -> str | None:
+        root = system_root.parent
+        return _resolve_windows_bash(
+            path_value=path_value,
+            system_root=str(system_root),
+            program_files=str(root / "no-program-files"),
+            program_files_x86=str(root / "no-program-files-x86"),
+            local_app_data=str(root / "no-local-app-data"),
+        )
+
+    def test_system_wsl_shim_is_skipped_for_portable_path_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            system_bin = system_root / "System32"
+            portable_bin = root / "portable" / "bin"
+            system_bin.mkdir(parents=True)
+            portable_bin.mkdir(parents=True)
+            (system_bin / "bash.exe").touch()
+            portable_bash = portable_bin / "bash.exe"
+            portable_bash.touch()
+
+            resolved = self._resolve(
+                os.pathsep.join((str(system_bin), str(portable_bin))),
+                system_root)
+
+            self.assertEqual(resolved, str(portable_bash.resolve()))
+
+    def test_returns_none_without_compatible_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            system_bin = system_root / "System32"
+            system_bin.mkdir(parents=True)
+            (system_bin / "bash.exe").touch()
+
+            resolved = self._resolve(str(system_bin), system_root)
+
+            self.assertIsNone(resolved)
+
+    def test_windowsapps_alias_is_skipped_with_no_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            local_app_data = root / "AppData" / "Local"
+            windows_apps = local_app_data / "Microsoft" / "WindowsApps"
+            windows_apps.mkdir(parents=True)
+            (windows_apps / "bash.exe").touch()
+
+            resolved = _resolve_windows_bash(
+                path_value=str(windows_apps),
+                system_root=str(system_root),
+                program_files=str(root / "no-program-files"),
+                program_files_x86=str(root / "no-program-files-x86"),
+                local_app_data=str(local_app_data),
+            )
+
+            self.assertIsNone(resolved)
+
+    def test_redirected_local_app_data_windowsapps_root_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            local_app_data = root / "AppData" / "Local"
+            windows_apps = local_app_data / "Microsoft" / "WindowsApps"
+            redirected_windows_apps = root / "redirected" / "WindowsApps"
+            redirected_windows_apps.mkdir(parents=True)
+            (redirected_windows_apps / "bash.exe").touch()
+            original_resolve = Path.resolve
+
+            def resolve_redirected_windows_apps(path, *args, **kwargs):
+                if path == windows_apps:
+                    return redirected_windows_apps
+                return original_resolve(path, *args, **kwargs)
+
+            with mock.patch.object(
+                Path, "resolve", autospec=True,
+                side_effect=resolve_redirected_windows_apps,
+            ):
+                resolved = _resolve_windows_bash(
+                    path_value=str(redirected_windows_apps),
+                    system_root=str(system_root),
+                    program_files=str(root / "no-program-files"),
+                    program_files_x86=str(root / "no-program-files-x86"),
+                    local_app_data=str(local_app_data),
+                )
+
+            self.assertIsNone(resolved)
+
+    def test_architecture_git_layouts_find_git_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system_root = root / "Windows"
+            for architecture in ("mingw32", "mingw64", "ucrt64", "clangarm64"):
+                with self.subTest(architecture=architecture):
+                    git_root = root / "Git" / architecture
+                    git_bin = git_root / "bin"
+                    bash = root / "Git" / "usr" / "bin" / "bash.exe"
+                    git_bin.mkdir(parents=True)
+                    bash.parent.mkdir(parents=True, exist_ok=True)
+                    (git_bin / "git.exe").touch()
+                    bash.touch()
+
+                    with mock.patch(
+                        "shutil.which", return_value=str(git_bin / "git.exe")
+                    ):
+                        resolved = _resolve_windows_bash(
+                            path_value="",
+                            system_root=str(system_root),
+                            program_files=str(root / "no-program-files"),
+                            program_files_x86=str(root / "no-program-files-x86"),
+                            local_app_data=str(root / "no-local-app-data"),
+                        )
+
+                    self.assertEqual(resolved, str(bash.resolve()))
 
 
 class HookBehaviorSmokeTests(unittest.TestCase):
@@ -87,9 +292,12 @@ class HookBehaviorSmokeTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def _run_hook(self, script: str, stdin_data: str) -> str:
-        bash_path = shutil.which("bash")
+        bash_path = _resolve_bash()
         if not bash_path:
-            self.skipTest("no bash on PATH")
+            if os.name == "nt":
+                self.skipTest(
+                    "Git for Windows Bash not found in standard install locations")
+            self.skipTest("bash is required on PATH")
         r = subprocess.run(
             [bash_path, str(REPO_ROOT / "hooks" / script)],
             input=stdin_data, env=self.env,
