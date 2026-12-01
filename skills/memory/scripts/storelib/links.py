@@ -186,22 +186,17 @@ def add_link(
     return bool(cur.rowcount)
 
 
-def _ensure_pending_contradictions(conn: sqlite3.Connection) -> None:
-    """Install the local authority marker and remove it with either edge.
+def _ensure_contradiction_authority(conn: sqlite3.Connection) -> None:
+    """Install durable pair authority, independent of deletable link rows.
 
-    Old and JSONL-imported edges have no marker and are conservatively
-    treated as already accounted for. SQLite backups preserve the marker.
+    Old and JSONL-imported edges have no authority and are conservatively
+    treated as already accounted for. SQLite backups preserve this table.
     """
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS pending_contradiction "
-        "(a TEXT NOT NULL, b TEXT NOT NULL, PRIMARY KEY (a, b), CHECK (a < b))"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS pending_contradiction_edge_delete "
-        "AFTER DELETE ON memory_link WHEN OLD.relation = 'contradicts' BEGIN "
-        "DELETE FROM pending_contradiction WHERE "
-        "(a = OLD.src_id AND b = OLD.dst_id) OR "
-        "(a = OLD.dst_id AND b = OLD.src_id); END"
+        "CREATE TABLE IF NOT EXISTS contradiction_authority "
+        "(a TEXT NOT NULL, b TEXT NOT NULL, state TEXT NOT NULL "
+        "CHECK (state IN ('pending', 'confirmed')), "
+        "PRIMARY KEY (a, b), CHECK (a < b))"
     )
 
 
@@ -225,27 +220,32 @@ def add_link_pair(
         # caller owns commit/rollback, including when we open the transaction.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        _ensure_pending_contradictions(conn)
+        _ensure_contradiction_authority(conn)
         pair = tuple(sorted((a, b)))
         prior = conn.execute(
             "SELECT 1 FROM memory_link WHERE relation='contradicts' AND "
             "((src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?)) LIMIT 1",
             (a, b, b, a),
         ).fetchone()
+        authority = conn.execute(
+            "SELECT state FROM contradiction_authority WHERE a=? AND b=?", pair
+        ).fetchone()
     else:
         pair = None
         prior = None
+        authority = None
     inserted_fwd = add_link(conn, a, b, relation, score)
     inserted_rev = add_link(conn, b, a, relation, score)
     inserted = inserted_fwd or inserted_rev
-    pending = False
-    if inferred and not prior and inserted:
-        conn.execute("INSERT INTO pending_contradiction (a, b) VALUES (?, ?)", pair)
+    pending = authority is not None and authority[0] == "pending"
+    if inferred and not prior and inserted and authority is None:
+        conn.execute("INSERT INTO contradiction_authority (a, b, state) "
+                     "VALUES (?, ?, 'pending')", pair)
     elif relation == "contradicts" and apply_trust:
-        pending = bool(conn.execute(
-            "DELETE FROM pending_contradiction WHERE a=? AND b=?", pair
-        ).rowcount)
-    charge_event = ((inserted and not prior) or pending
+        conn.execute("INSERT INTO contradiction_authority (a, b, state) "
+                     "VALUES (?, ?, 'confirmed') ON CONFLICT(a, b) "
+                     "DO UPDATE SET state='confirmed'", pair)
+    charge_event = ((authority is None and inserted and not prior) or pending
                     if relation == "contradicts" else inserted)
     if charge_event and apply_trust:
         delta = _TRUST_EVENT_DELTAS.get(relation)

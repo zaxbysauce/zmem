@@ -365,11 +365,23 @@ def _atomic_write(path: Path, items: List[dict]) -> bool:
         return False
 
 
-def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] = None) -> dict:
+def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] = None,
+                         *, allow_eviction: bool = True) -> dict:
     """Admit under queue_lock; protect explicit instructions from eviction."""
     items = load_queue(namespace, queue_dir)
+    key = item.get("dedup_key")
+    if key:
+        for existing in items:
+            if existing.get("dedup_key") == key:
+                return {"ok": True, "deduped": True, "id": existing.get("id")}
+    # Do not silently discard multiple existing entries to repair a previously
+    # oversized queue. The caller can prune it explicitly and retry.
+    if len(items) > MAX_QUEUE_SIZE:
+        return {"ok": False, "retryable": True, "reason": "queue_oversized"}
     evicted_id = None
     if len(items) >= MAX_QUEUE_SIZE:
+        if not allow_eviction:
+            return {"ok": False, "retryable": True, "reason": "queue_full"}
         eligible = [it for it in items if not (it.get("explicit_correction")
                     or it.get("type") in ("explicit", "guardrail", "correction")
                     or it.get("class") in ("explicit", "correction"))]
@@ -381,6 +393,8 @@ def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] =
             return parsed if parsed is not None else 0.0
         victim = min(eligible, key=_ts_key)
         evicted_id = victim.get("id")
+        if not isinstance(evicted_id, str) or not evicted_id:
+            return {"ok": False, "retryable": True, "reason": "eviction_identity_unavailable"}
         items.remove(victim)
     items.append(item)
     if not _atomic_write(queue_path_for(namespace, queue_dir), items):
@@ -391,10 +405,19 @@ def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] =
     return result
 
 
-def append_queue(namespace: str, item: dict, queue_dir: Optional[Path] = None) -> bool:
-    """Append under the shared lock, preserving the historical boolean API."""
+def admit_queue(namespace: str, item: dict, queue_dir: Optional[Path] = None,
+                *, allow_eviction: bool = True) -> dict:
+    """Return admission and eviction identities under the shared lock."""
     with queue_lock(namespace, queue_dir) as acquired:
-        return bool(acquired and _append_queue_locked(namespace, item, queue_dir)["ok"])
+        if not acquired:
+            return {"ok": False, "retryable": True, "reason": "lock_held"}
+        return _append_queue_locked(namespace, item, queue_dir, allow_eviction=allow_eviction)
+
+
+def append_queue(namespace: str, item: dict, queue_dir: Optional[Path] = None,
+                 *, allow_eviction: bool = True) -> bool:
+    """Append under the shared lock, preserving the historical boolean API."""
+    return bool(admit_queue(namespace, item, queue_dir, allow_eviction=allow_eviction)["ok"])
 
 
 def _clear_queue_locked(
@@ -520,7 +543,7 @@ def queue_lock(namespace: str, queue_dir: Optional[Path] = None):
         token = host.acquire_lock(lock, float("inf"))
         if token is None:
             holder = host.read_lock_holder_pid(lock)
-            if holder and ((holder[0] and host.process_alive(holder[1]) is False) or not holder[0]):
+            if holder and holder[0] and host.process_alive(holder[1]) is False:
                 if host.break_phantom_lock(lock, holder[0], 30):
                     token = host.acquire_lock(lock, float("inf"))
         acquired = bool(token and token != host._NO_LOCK_TOKEN)

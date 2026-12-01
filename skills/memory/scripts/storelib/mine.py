@@ -1055,13 +1055,15 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
             except Exception:
                 pass
         try:
-            if _cq.append_queue(namespace, it):
+            if _cq.append_queue(namespace, it, allow_eviction=False):
                 added += 1
                 existing_keys.add(key)
             else:
                 failed += 1
+                print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % it.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
+            print("[zmem] mine-history: candidate %s not admitted; retry" % it.get("id"), file=sys.stderr)
     already = len(items) - added - failed - harvest_skipped
     summary = ("[zmem] mine-history: queued %d candidate(s) to %s (source=history-mine); "
                "%d already present" % (added, namespace, already))
@@ -1640,13 +1642,15 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
             )
             item["dedup_key"] = c["dedup_key"]
             item["source"] = "history-mine"
-            if _cq.append_queue(namespace, item):
+            if _cq.append_queue(namespace, item, allow_eviction=False):
                 added += 1
                 existing[namespace].add(c["dedup_key"])
             else:
                 failed += 1
+                print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
+            print("[zmem] mine-history: candidate not admitted; retry", file=sys.stderr)
     summary = ("[zmem] mine-history: queued %d candidate(s) to originating projects "
                "(source=%s); %d already present"
                % (added, source,
@@ -1721,6 +1725,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     skipped = 0
     pending_checkpoints = []
     folder_namespaces = {}
+    unresolved_folders = set()
     for path, folder in files:
         if not _hm.is_cc_transcript(path):
             skipped += 1
@@ -1734,19 +1739,9 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             skipped += 1
             continue
         cleaned_suffix = _capture_quality.strip_zmem_fence(suffix)
-        if queue:
-            for line in suffix.splitlines():
-                try:
-                    record = json.loads(line)
-                    cwd = record.get("cwd") if isinstance(record, dict) else None
-                    if isinstance(cwd, str) and Path(cwd).is_absolute() and Path(cwd).is_dir() and _host:
-                        ns = _host.resolve_namespace(cwd)
-                        if ns and ns != "user:global":
-                            folder_namespaces.setdefault(folder, set()).add(ns)
-                except (ValueError, TypeError, OSError):
-                    continue
-        corrections.extend(_mine_corrections_from_transcript(
-            path, folder, text=cleaned_suffix))
+        file_corrections = _mine_corrections_from_transcript(
+            path, folder, text=cleaned_suffix)
+        corrections.extend(file_corrections)
         details, rejs = _failures_from_transcript(
             str(path), text=cleaned_suffix)
         pending_checkpoints.append((path, session, next_checkpoint))
@@ -1754,17 +1749,50 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             r["project_folder"] = folder
             r["transcript"] = str(path)
             rejections.append(r)
+        file_errors = []
         for d in details:
             etext = d.get("error")
             etype, guideline = _classify_error_type(etext) if etext else (None, None)
             if not etype:
                 continue
-            errors.append({
+            file_errors.append({
                 "error_type": etype,
                 "content": _sanitize_error_text(etext, _SAMPLE_EXTRACT_LIMIT),
                 "project_folder": folder,
                 "suggested_guideline": guideline,
             })
+        errors.extend(file_errors)
+        if queue and (file_corrections or file_errors):
+            # Provenance can be inherited within one transcript, including
+            # metadata before a suffix checkpoint, never across sessions.
+            # Refuse an oversized/unreadable transcript rather than guessing.
+            origins = set()
+            invalid_origin = False
+            try:
+                if path.stat().st_size > 16 * 1024 * 1024:
+                    raise ValueError("transcript too large for origin check")
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or "cwd" not in record:
+                        continue
+                    cwd = record["cwd"]
+                    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir() or not _host:
+                        invalid_origin = True
+                        continue
+                    ns = _host.resolve_namespace(cwd)
+                    if not ns or ns == "user:global":
+                        invalid_origin = True
+                    else:
+                        origins.add(ns)
+            except (ValueError, TypeError, OSError, UnicodeDecodeError):
+                invalid_origin = True
+            if invalid_origin or len(origins) != 1:
+                unresolved_folders.add(folder)
+            else:
+                folder_namespaces.setdefault(folder, set()).update(origins)
 
     corrections = _hm.dedupe_corrections(corrections)
     error_patterns = _aggregate_errors(errors, min_occurrences=min_count)
@@ -1812,7 +1840,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         folders = {str(row.get("project_folder") or "") for key in ("corrections", "error_patterns") for row in report[key]}
         if not folders:
             print("[zmem] mine-history: no new candidates", file=sys.stderr if as_json else sys.stdout)
-        if any(len(folder_namespaces.get(folder, set())) != 1 for folder in folders):
+        if any(folder in unresolved_folders or len(folder_namespaces.get(folder, set())) != 1 for folder in folders):
             print("[zmem] mine-history: project namespace unresolved or ambiguous; retry with origin metadata", file=sys.stderr)
             return 2
         for folder in sorted(folders):
@@ -1998,18 +2026,24 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
                 item["_message_secret_checked"] = True
             item["secret_warning"] = True
         item["source"] = QUEUE_ADD_SOURCE
-        ok = _cq.append_queue(namespace, item)
+        admission = _cq.admit_queue(namespace, item)
+        ok = admission["ok"]
     except Exception:
         ok = False
     if not ok:
         print("[zmem] queue-add: failed (queue untouched)", file=sys.stderr)
         return 1
     if as_json:
-        print(json.dumps({"ok": True, "id": item["id"],
-                          "namespace": namespace, "source": QUEUE_ADD_SOURCE}))
+        result = {"ok": True, "id": item["id"],
+                  "namespace": namespace, "source": QUEUE_ADD_SOURCE}
+        if admission.get("evicted_id") is not None:
+            result["evicted_id"] = admission["evicted_id"]
+        print(json.dumps(result))
     else:
         print("[zmem] queue-add: queued note %s to %s (source=%s)"
               % (item["id"][:8], namespace, QUEUE_ADD_SOURCE))
+        if admission.get("evicted_id") is not None:
+            print("[zmem] queue-add: evicted queue item %s" % admission["evicted_id"])
     return 0
 
 

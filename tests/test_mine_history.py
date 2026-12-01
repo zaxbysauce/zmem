@@ -558,12 +558,14 @@ class TestMineHistorySubcommand(unittest.TestCase):
 
     def test_failed_queue_keeps_checkpoint(self):
         self._write_fixture()
-        with mock.patch("storelib.mine._queue_mined", return_value=2), \
+        refusal = mock.Mock(return_value=2)
+        with mock.patch.dict(store_mod.cmd_mine_history.__globals__, {"_queue_mined": refusal}), \
                 mock.patch.object(hm, "write_suffix_checkpoint") as write:
             rc = store_mod.cmd_mine_history(
                 transcript_dir=self.root, all_projects=True, days=None,
                 min_count=2, limit=None, queue=True, as_json=True)
         self.assertEqual(rc, 2)
+        refusal.assert_called_once()
         write.assert_not_called()
         self.assertFalse((Path(self.tmp) / "history-checkpoints").exists())
         self.assertFalse((Path(self.root) / "history-checkpoints").exists())
@@ -863,7 +865,7 @@ class HistorySuffixTest(unittest.TestCase):
         self.assertEqual(suffix, appended)
 
     def test_failed_queue_keeps_checkpoint(self):
-        self._write({"chunk_id": "1", "type": "user", "message": {
+        self._write({"chunk_id": "1", "type": "user", "cwd": str(self.root), "message": {
             "content": "no, use uv not pip"}})
         _, _, filename = hm._checkpoint_identity(self.transcript, self.session)
         directory = self.root / "history-checkpoints"
@@ -873,8 +875,9 @@ class HistorySuffixTest(unittest.TestCase):
         target.write_bytes(original)
 
         discovered = ([(self.transcript, "project:example")], False)
+        refusal = mock.Mock(return_value=2)
         with mock.patch.object(hm, "discover_transcripts", return_value=discovered), \
-                mock.patch("storelib.mine._queue_mined", return_value=2), \
+                mock.patch.dict(store_mod.cmd_mine_history.__globals__, {"_queue_mined": refusal}), \
                 mock.patch("storelib.mine._schema.STORE_PATH",
                            self.root / "store.sqlite"):
             rc = store_mod.cmd_mine_history(
@@ -882,6 +885,7 @@ class HistorySuffixTest(unittest.TestCase):
                 min_count=2, limit=None, queue=True, as_json=True)
 
         self.assertEqual(rc, 2)
+        refusal.assert_called_once()
         self.assertEqual(target.read_bytes(), original)
 
     def test_shrink_resets_offset(self):
@@ -1217,7 +1221,14 @@ class OpenCodeMineHistoryTest(unittest.TestCase):
 
     def test_queue_is_idempotent(self):
         tdir = os.path.join(self.tmp, "q")
-        self._copy_fixture(tdir)
+        transcript = Path(self._copy_fixture(tdir))
+        records = [json.loads(line) for line in transcript.read_text(
+            encoding="utf-8").splitlines()]
+        for record in records:
+            record["info"]["worktree"] = str(Path(self.tmp).resolve())
+        transcript.write_text(
+            "".join(json.dumps(record) + "\n" for record in records),
+            encoding="utf-8")
         rc, out, err = self._run_adapter(transcript_dir=tdir, queue=True)
         self.assertEqual(rc, 0, err)
         queue_dir = Path(self.tmp) / "queue"

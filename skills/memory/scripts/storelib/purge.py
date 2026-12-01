@@ -80,6 +80,8 @@ _MIN_TOKEN_LEN = 8
 _ID_SIDE_TABLES = (
     ("memory_link", "src_id"),
     ("memory_link", "dst_id"),
+    ("contradiction_authority", "a"),
+    ("contradiction_authority", "b"),
     ("memory_entity", "memory_id"),
     ("episode_memory", "memory_id"),
     ("memory_evidence", "memory_id"),

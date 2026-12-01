@@ -329,7 +329,9 @@ def _hermes_capture_correction(namespace: str, session_id: str,
             confidence=confidence, sentiment=sentiment, decay_days=decay_days,
             session=session_id, namespace=namespace, host="hermes",
         )
-        ok = cq.append_queue(namespace, item)
+        ok = cq.append_queue(namespace, item, allow_eviction=False)
+        if not ok:
+            print("[zmem] hermes: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
     except Exception:
         return False
     if ok:

@@ -3,10 +3,12 @@ import _store_guard  # noqa: F401
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import shutil
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +69,12 @@ def test_lock_retry(tmp_path, monkeypatch):
     result = _capture(tmp_path, namespace)
     assert result.get("ok") is False and result.get("retryable") is True
     assert lock.exists() and not path.exists()
+    # A legacy tokenless lock may still belong to another process.
+    lock.write_bytes(b"")
+    os.utime(lock, (1, 1))
+    result = _capture(tmp_path, namespace)
+    assert result.get("ok") is False and result.get("retryable") is True
+    assert lock.is_file() and not path.exists()
     lock.unlink()
     assert _capture(tmp_path, namespace).get("ok") is True
     assert len(json.loads(path.read_text(encoding="utf-8"))) == 1
@@ -197,6 +205,9 @@ def test_launcher_reports_lock_contention(tmp_path, monkeypatch):
     retry = subprocess.run(cmd, input=json.dumps({"prompt": "No, always use the project setting.", "cwd": str(project), "session_id": "audit"}), env=env, capture_output=True, text=True, timeout=30)
     assert retry.returncode == 0
     assert len(json.loads(path.read_text(encoding="utf-8"))) == 1
+    replay = subprocess.run(cmd, input=json.dumps({"prompt": "No, always use the project setting.", "cwd": str(project), "session_id": "audit"}), env=env, capture_output=True, text=True, timeout=30)
+    assert replay.returncode == 0
+    assert len(json.loads(path.read_text(encoding="utf-8"))) == 1
 
 
 def test_launcher_refuses_failed_project_lookup(tmp_path, monkeypatch):
@@ -306,7 +317,8 @@ const until = Date.now() + 15000;
 while (globalThis.__zmemDsPluginState.captureQueue.length < 2 && Date.now() < until) await new Promise(r => setTimeout(r, 50));
 process.env.ZMEM_CWD = process.argv[2];
 handlers['tools/result'][0]({agent}, {isError:true, error:{message:'connection refused for missing project'}});
-while (!globalThis.__zmemDsPluginState.lastCaptureResult && Date.now() < until) await new Promise(r => setTimeout(r, 50));
+const refusalDeadline = Date.now() + 15000;
+while (globalThis.__zmemDsPluginState.lastCaptureResult?.retryable !== true && Date.now() < refusalDeadline) await new Promise(r => setTimeout(r, 50));
 console.log(JSON.stringify({entries:globalThis.__zmemDsPluginState.captureQueue, refusal:globalThis.__zmemDsPluginState.lastCaptureResult}));
 """
     proc = subprocess.run([node, "--experimental-loader", loader.as_uri(), "--input-type=module", "-e", script, (ROOT / "deepseek-plugin/index.mjs").as_uri(), str(tmp_path / "missing-project")], env=env, cwd=project, capture_output=True, text=True, timeout=60)
@@ -364,3 +376,203 @@ def test_remote_capture_capacity_is_retryable(tmp_path):
     result = json.loads(proc.stdout)
     assert proc.returncode == 0 and result["ok"] is False and result["retryable"] is True
     assert not list((tmp_path / "queue").glob("*.json"))
+
+
+def test_oversized_queue_refuses_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    namespace = "project:oversized"
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE + 1)]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    result = _capture(tmp_path, namespace)
+    assert result["ok"] is False and result["retryable"] is True
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_history_does_not_borrow_another_sessions_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    project = tmp_path / "project"
+    project.mkdir()
+    folder = tmp_path / "archive" / "same-folder"
+    folder.mkdir(parents=True)
+    def row(text, cwd=None):
+        record = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+        if cwd is not None:
+            record["cwd"] = str(cwd)
+        return record
+    (folder / "a.jsonl").write_text(json.dumps(row("No, use option A instead.", project)) + "\n", encoding="utf-8")
+    (folder / "b.jsonl").write_text(json.dumps(row("No, use option B instead.")) + "\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "mine-history", "--transcript-dir", str(folder.parent), "--all-projects", "--queue"], cwd=tmp_path, env=os.environ.copy(), capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0 and "namespace" in proc.stderr.lower()
+    assert not list((tmp_path / "queue").glob("*.json"))
+
+
+def test_history_inherits_origin_within_one_session(tmp_path, monkeypatch):
+    import host
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    project = tmp_path / "project"
+    project.mkdir()
+    folder = tmp_path / "archive" / "session"
+    folder.mkdir(parents=True)
+    records = [
+        {"type": "user", "cwd": str(project), "message": {"role": "user", "content": [{"type": "text", "text": "Hello there"}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "No, use the safer option instead."}]}},
+    ]
+    (folder / "a.jsonl").write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "mine-history", "--transcript-dir", str(folder.parent), "--all-projects", "--queue"], cwd=tmp_path, env=os.environ.copy(), capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert len(json.loads(cq.queue_path_for(host.resolve_namespace(project)).read_text(encoding="utf-8"))) == 1
+
+
+def test_dedup_key_is_checked_during_locked_admission(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    namespace = "project:dedup"
+    first = {"id": "first", "message": "ordinary", "dedup_key": "shared"}
+    second = {"id": "second", "message": "ordinary", "dedup_key": "shared"}
+    assert cq.append_queue(namespace, first)
+    assert cq.append_queue(namespace, second)
+    assert [item["id"] for item in cq.load_queue(namespace)] == ["first"]
+    assert cq.append_queue(namespace, {"id": "manual-1", "message": "same"})
+    assert cq.append_queue(namespace, {"id": "manual-2", "message": "same"})
+    assert len(cq.load_queue(namespace)) == 3
+
+
+def test_concurrent_dedup_retries_preserve_one_item(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    namespace = "project:concurrent-dedup"
+    barrier = threading.Barrier(2)
+    outcomes = []
+    def writer(item_id):
+        barrier.wait()
+        outcomes.append(cq.append_queue(namespace, {"id": item_id, "message": "same", "dedup_key": "event"}))
+    threads = [threading.Thread(target=writer, args=(str(i),)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert any(outcomes)
+    assert cq.append_queue(namespace, {"id": "retry", "message": "same", "dedup_key": "event"})
+    assert len(cq.load_queue(namespace)) == 1
+
+
+def test_mining_full_queue_refuses_without_eviction(tmp_path, monkeypatch):
+    import host
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    project = tmp_path / "project"
+    project.mkdir()
+    namespace = host.resolve_namespace(project)
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE)]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    folder = tmp_path / "archive" / "session"
+    folder.mkdir(parents=True)
+    record = {"type": "user", "cwd": str(project), "message": {"role": "user", "content": [{"type": "text", "text": "No, use the safer option instead."}]}}
+    (folder / "a.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "mine-history", "--transcript-dir", str(folder.parent), "--all-projects", "--queue"], cwd=tmp_path, env=os.environ.copy(), capture_output=True, text=True, timeout=60)
+    assert proc.returncode != 0 and re.search(r"candidate [0-9a-f]+ not admitted; retry", proc.stderr)
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_retention_full_queue_refuses_without_eviction(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    env = os.environ.copy()
+    env.update(ZMEM_AUTO_RETAIN="1", ZMEM_CAPTURE="1")
+    namespace = "project:retain-full"
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE)]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    row = {"evidence_id": "audit-full", "text": "Remember: use the correct deployment setting", "timestamp": "2026-09-10T10:00:00Z", "session": "s", "namespace": namespace, "host": "claude", "kind": "explicit"}
+    cmd = [sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "retain", "--namespace", namespace, "--session", "s", "--host", "claude"]
+    proc = subprocess.run(cmd, input=json.dumps(row) + "\n", env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0 and re.search(r"candidate [0-9a-f]+ not admitted; retry", proc.stderr)
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_hermes_full_queue_refuses_without_eviction(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    namespace = "project:hermes-full"
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE)]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    payload = {"namespace": namespace, "session_id": "s", "user_message": "No, use the safer option instead."}
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "hermes-reflect", "--json"], input=json.dumps(payload), env=os.environ.copy(), capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0 and json.loads(proc.stdout)["correction_captured"] is False
+    assert re.search(r"candidate [0-9a-f]+ not admitted; retry", proc.stderr)
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+
+
+def test_manual_queue_add_reports_evicted_id(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    namespace = "project:manual-full"
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = [{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE)]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "queue-add", "--namespace", namespace, "--message", "manual review note", "--type", "lesson", "--json"], env=os.environ.copy(), capture_output=True, text=True, timeout=30)
+    result = json.loads(proc.stdout)
+    assert proc.returncode == 0 and result["evicted_id"] == "old-0"
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    assert len(entries) == cq.MAX_QUEUE_SIZE and all(item["id"] != "old-0" for item in entries)
+
+
+def test_deepseek_plugin_persists_eviction_identities(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    monkeypatch.setenv("ZMEM_CAPTURE", "1")
+    monkeypatch.setenv("ZMEM_INJECT", "1")
+    monkeypatch.delenv("ZMEM_REMOTE_URL", raising=False)
+    namespace = "project:deepseek-full"
+    monkeypatch.setenv("ZMEM_NAMESPACE", namespace)
+    state_file = tmp_path / "state.json"
+    monkeypatch.setenv("ZMEM_DEEPSEEK_STATE", str(state_file))
+    path = cq.queue_path_for(namespace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"id": f"old-{i}", "message": "ordinary"} for i in range(cq.MAX_QUEUE_SIZE)]), encoding="utf-8")
+    node = shutil.which("node")
+    assert node
+    stub = tmp_path / "dsh-stub.mjs"
+    stub.write_text("export function createUserMessage(init) { return init; }\n", encoding="utf-8")
+    loader = tmp_path / "loader.mjs"
+    loader.write_text("export async function resolve(s,c,n) { if (s === '@deepseek-ai/dsh-llm') return {url:process.env.DSH_STUB, shortCircuit:true}; return n(s,c); }\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["DSH_STUB"] = stub.as_uri()
+    script = """
+import fs from 'node:fs';
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); }, tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+const state = globalThis.__zmemDsPluginState;
+const wait = async (predicate) => { const until = Date.now() + 15000; while (!predicate() && Date.now() < until) await new Promise(r => setTimeout(r, 50)); };
+const agent = {id:'audit'};
+handlers['tools/result'][0]({agent}, {isError:true, error:{message:'connection refused'}});
+await wait(() => state.lastCaptureResult?.evicted_id === 'old-0');
+const failure = JSON.parse(fs.readFileSync(process.env.ZMEM_DEEPSEEK_STATE, 'utf8')).lastCaptureResult;
+await handlers['agent/pre-step'][0]({agent, messages:[]}, async () => ({kind:'enter', messages:[{source:{kind:'user'}, content:[{type:'text', text:'No, always use the project setting.'}]}]}));
+await wait(() => state.lastCaptureResult?.evicted_id === 'old-1');
+const correction = JSON.parse(fs.readFileSync(process.env.ZMEM_DEEPSEEK_STATE, 'utf8')).lastCaptureResult;
+console.log(JSON.stringify({failure, correction}));
+"""
+    proc = subprocess.run([node, "--experimental-loader", loader.as_uri(), "--input-type=module", "-e", script, (ROOT / "deepseek-plugin/index.mjs").as_uri()], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    for kind, victim in (("failure", "old-0"), ("correction", "old-1")):
+        status = result[kind]
+        assert status["ok"] is True and status["evicted_id"] == victim
+        assert any(item["id"] == status["id"] for item in entries)
+        assert all(item["id"] != victim for item in entries)

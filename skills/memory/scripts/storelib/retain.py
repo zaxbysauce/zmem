@@ -56,7 +56,10 @@ QueueItem = dict[str, Any]
 
 def _append_queue(namespace, item, queue_dir=None):
     """Append while the enclosing retention batch owns the queue lock."""
-    return _append_queue_locked(namespace, item, queue_dir)["ok"]
+    result = _append_queue_locked(namespace, item, queue_dir, allow_eviction=False)
+    if not result["ok"] and result.get("reason") in ("queue_full", "queue_oversized"):
+        print("[zmem] retain: candidate %s not admitted; retry after queue space is available" % item.get("id"), file=sys.stderr)
+    return result["ok"]
 
 # The closed host vocabulary (CLI --host choices and row lane stamps).
 RETAIN_HOSTS = ("claude", "codex", "zcode", "deepseek",

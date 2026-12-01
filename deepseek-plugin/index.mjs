@@ -93,6 +93,13 @@ export function plugin(ctx, config = {}) {
       fs.writeFileSync(statePath(), JSON.stringify(state, null, 1));
     } catch { /* fail-open observability */ }
   };
+  const recordCaptureSuccess = (result) => {
+    const status = { ok: true, namespace: String(result.namespace || "") };
+    if (typeof result.id === "string") status.id = result.id;
+    if (typeof result.op_id === "string") status.op_id = result.op_id;
+    if (typeof result.evicted_id === "string") status.evicted_id = result.evicted_id;
+    state.lastCaptureResult = status;
+  };
   // Effective auto-retain (issue #375 AC2), mirroring retain.py's
   // _retention_enabled + _config_gate_value semantics: exact env "0"/"1"
   // wins; unset falls to the store-side <data>/config.json auto_retain
@@ -203,15 +210,18 @@ export function plugin(ctx, config = {}) {
             cwd: path.isAbsolute(identity(agent).cwd) ? path.resolve(identity(agent).cwd) : "",
             event_id: (m.source.captureEventId || null),
           })).then((r) => {
-            if (r.result && r.result.ok && !r.result.deduped) {
-              state.captureQueue = boundCaptureQueue(
-                [...state.captureQueue, {
-                  kind: "correction", redacted: true,
-                  deduped: Boolean(r.result.deduped),
-                  text: String(r.result.text || ""),
-                  host: "deepseek", session: sid,
-                  namespace: String(r.result.namespace || ""),
-                }], CAPS.captureQueue, sid);
+            if (r.result && r.result.ok) {
+              recordCaptureSuccess(r.result);
+              if (!r.result.deduped) {
+                state.captureQueue = boundCaptureQueue(
+                  [...state.captureQueue, {
+                    kind: "correction", redacted: true,
+                    deduped: Boolean(r.result.deduped),
+                    text: String(r.result.text || ""),
+                    host: "deepseek", session: sid,
+                    namespace: String(r.result.namespace || ""),
+                  }], CAPS.captureQueue, sid);
+              }
               writeState();
             } else if (r.result && r.result.retryable) {
               state.lastCaptureResult = { ok: false, retryable: true,
@@ -394,6 +404,7 @@ export function plugin(ctx, config = {}) {
       cwd: path.isAbsolute(identity(exec?.agent).cwd) ? path.resolve(identity(exec?.agent).cwd) : "",
     })).then((r) => {
       if (r.result && r.result.ok) {
+        recordCaptureSuccess(r.result);
         state.captureQueue = boundCaptureQueue(
           [...state.captureQueue, {
             kind: "failure", redacted: true, deduped: Boolean(r.result.deduped),

@@ -176,12 +176,13 @@ def _trust_scores(store_path: Path, memory_ids: tuple[str, str]) -> tuple[float,
     return rows[memory_ids[0]], rows[memory_ids[1]]
 
 
-def _pending_pair_exists(store_path: Path, memory_ids: tuple[str, str]) -> bool:
+def _pair_authority(store_path: Path, memory_ids: tuple[str, str]) -> str | None:
     a, b = sorted(memory_ids)
     with sqlite3.connect(store_path) as conn:
-        return conn.execute(
-            "SELECT 1 FROM pending_contradiction WHERE a=? AND b=?", (a, b)
-        ).fetchone() is not None
+        row = conn.execute(
+            "SELECT state FROM contradiction_authority WHERE a=? AND b=?", (a, b)
+        ).fetchone()
+        return row[0] if row else None
 
 
 def _remove_one_contradiction_edge(store_path: Path,
@@ -194,7 +195,6 @@ def _remove_one_contradiction_edge(store_path: Path,
             "DELETE FROM memory_link WHERE src_id=? AND dst_id=? "
             "AND relation='contradicts'", (src_id, dst_id)
         )
-    assert not _pending_pair_exists(store_path, memory_ids)
 
 
 def test_batch_attribution(tmp_path: Path) -> None:
@@ -313,12 +313,12 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     # The real write path infers the polarity conflict. Replaying that inferred
     # write must not penalize test-grounded trust before explicit confirmation.
     assert _trust_scores(store_path, pair) == (1.0, 1.0)
-    assert _pending_pair_exists(store_path, pair)
+    assert _pair_authority(store_path, pair) == "pending"
 
     backup_path = store_dir / "backup.sqlite"
     with sqlite3.connect(store_path) as source, sqlite3.connect(backup_path) as backup:
         source.backup(backup)
-    assert _pending_pair_exists(backup_path, pair)
+    assert _pair_authority(backup_path, pair) == "pending"
 
     replay = _run_store(
         env, "update", "--id", negative_id, "--content", INFERRED_NEGATION
@@ -332,6 +332,7 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     )
     assert confirmed.returncode == 0, confirmed.stderr
     assert _trust_scores(store_path, pair) == (0.9, 0.9)
+    assert _pair_authority(store_path, pair) == "confirmed"
 
     # Replaying the explicit confirmation is idempotent: the inferred edge's
     # authorized penalty is applied only once.
@@ -342,18 +343,48 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     assert repeated_confirmation.returncode == 0, repeated_confirmation.stderr
     assert _trust_scores(store_path, pair) == (0.9, 0.9)
 
-    # Removing either directed edge clears the shared marker. Replaying an
-    # inference that finds the remaining historical half must stay grandfathered
-    # as already-accounted; it cannot safely recreate pending authority.
+    # Deleting one direction cannot erase pending evidence: confirmation of
+    # the surviving half still charges once. Deleting and re-inferring both
+    # directions after confirmation cannot create a second charge.
     for direction, (positive, negative) in enumerate(DELETE_CONTROL_PAIRS):
         control_positive_id = _add_rule(env, positive)
         control_negative_id = _add_rule(env, negative)
         control_pair = (control_positive_id, control_negative_id)
-        assert _pending_pair_exists(store_path, control_pair)
+        assert _pair_authority(store_path, control_pair) == "pending"
         _remove_one_contradiction_edge(store_path, control_pair, direction)
+        assert _pair_authority(store_path, control_pair) == "pending"
+        confirmation = _run_store(
+            env, "contradict", "--id", control_positive_id, "--id", control_negative_id,
+            "--reason", "confirm surviving edge",
+        )
+        assert confirmation.returncode == 0, confirmation.stderr
+        assert _trust_scores(store_path, control_pair) == (0.9, 0.9)
+        assert _pair_authority(store_path, control_pair) == "confirmed"
+        _remove_one_contradiction_edge(store_path, control_pair, 0)
+        _remove_one_contradiction_edge(store_path, control_pair, 1)
         recreated = _run_store(
             env, "update", "--id", control_negative_id, "--content", negative
         )
         assert recreated.returncode == 0, recreated.stderr
-        assert not _pending_pair_exists(store_path, control_pair)
-        assert _trust_scores(store_path, control_pair) == (1.0, 1.0)
+        assert _pair_authority(store_path, control_pair) == "confirmed"
+        confirmation = _run_store(
+            env, "contradict", "--id", control_positive_id, "--id", control_negative_id,
+            "--reason", "repeat after edge recreation",
+        )
+        assert confirmation.returncode == 0, confirmation.stderr
+        assert _trust_scores(store_path, control_pair) == (0.9, 0.9)
+
+    # An unmarked historical/imported pair is assumed already charged.
+    a, b = sorted(pair)
+    with sqlite3.connect(store_path) as conn:
+        conn.execute("DELETE FROM contradiction_authority WHERE a=? AND b=?", (a, b))
+    legacy = _run_store(env, "contradict", "--id", a, "--id", b,
+                        "--reason", "legacy pair")
+    assert legacy.returncode == 0, legacy.stderr
+    assert _trust_scores(store_path, pair) == (0.9, 0.9)
+    assert _pair_authority(store_path, pair) == "confirmed"
+
+    # Purge removes the durable pair record as well as the link rows.
+    purged = _run_store(env, "purge", "--id", positive_id)
+    assert purged.returncode == 0, purged.stderr
+    assert _pair_authority(store_path, pair) is None
