@@ -8195,6 +8195,8 @@ def main():
             except FeedbackTargetError as exc:
                 print(f"[zmem] {exc}", file=sys.stderr)
                 sys.exit(1)
+            if not args.applied:
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             print(json.dumps(result, ensure_ascii=False))
         elif args.cmd == "operation-feedback":
             # Issue #124: operational failures exit 1 with the stable
