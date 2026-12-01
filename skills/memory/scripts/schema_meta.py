@@ -308,6 +308,12 @@ SCHEMA_VERSION_KEY = "schema_version"
 # path enforce it). Edit HERE and every consumer stays in sync.
 MAX_CONTENT_CHARS = 65536
 
+# Largest per-row state revision (`memory.state_rev`, schema v20) any lane
+# accepts. A revision is stored in a SQLite INTEGER column, so a larger value
+# cannot be stored: the JSONL wire validator and the dataset import both
+# refuse it as malformed here rather than letting it overflow at bind time.
+STATE_REV_MAX = (1 << 63) - 1
+
 # Issue #98 cross-project hazard tier. The tier is precision-gated: a foreign
 # project:* row is admitted only when its grounded signal is one of these four
 # (signals that saw the lesson actually work or actually fail), and the running

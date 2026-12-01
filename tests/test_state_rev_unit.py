@@ -107,10 +107,16 @@ class StateRevisionUnitTest(unittest.TestCase):
         self.assertEqual(absent["state_rev"], 0)
         present = sync._validate_sync_row(dict(row, state_rev=17))
         self.assertEqual(present["state_rev"], 17)
-        for invalid in (True, 1.0, "1", -1):
+        # 1 << 64 is an integer but cannot be stored in a SQLite INTEGER column:
+        # the wire lane refuses it as malformed rather than letting it overflow at bind time.
+        for invalid in (True, 1.0, "1", -1, 1 << 64):
             with self.subTest(state_rev=invalid):
                 with self.assertRaisesRegex(ValueError, "state_rev"):
                     sync._validate_sync_row(dict(row, state_rev=invalid))
+        # The largest storable revision is valid.
+        self.assertEqual(
+            sync._validate_sync_row(dict(row, state_rev=(1 << 63) - 1))["state_rev"],
+            (1 << 63) - 1)
 
 
 if __name__ == "__main__":

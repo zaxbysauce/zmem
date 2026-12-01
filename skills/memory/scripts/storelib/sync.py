@@ -32,6 +32,7 @@ from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNRE
 # introduces no cycle.
 from storelib.knowledge import demote_imported_payload
 from storelib.write import SUBJECT_MAX_EXACT_CANDIDATES as _CAP
+from schema_meta import STATE_REV_MAX  # noqa: F401
 from schema_meta import worse_taint  # noqa: F401
 from storelib.evidence import (
     EVIDENCE_KINDS,
@@ -1384,8 +1385,11 @@ def _validate_sync_row(obj: dict, lineno: int | None = None) -> dict:
     raw_state_rev = obj.get("state_rev")
     if raw_state_rev is None:
         state_rev = 0
-    elif isinstance(raw_state_rev, bool) or not isinstance(raw_state_rev, int) or raw_state_rev < 0:
-        raise ValueError("field 'state_rev' must be a non-negative integer")
+    elif (isinstance(raw_state_rev, bool) or not isinstance(raw_state_rev, int)
+          or not 0 <= raw_state_rev <= STATE_REV_MAX):
+        # bool, non-int, negative, or larger than a SQLite INTEGER can hold.
+        raise ValueError("field 'state_rev' must be a non-negative integer "
+                         f"no greater than {STATE_REV_MAX}")
     else:
         state_rev = raw_state_rev
 
