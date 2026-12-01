@@ -458,6 +458,12 @@ def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Pat
     ("Refrain from deploying production", ["deploying", "production"], False),
     ("Disallow deploy production", ["deploy", "production"], False),
     ("You shouldn’t deploy production", ["deploy", "production"], False),
+    ("git stash pop mustn't run here", ["git", "stash", "pop"], False),
+    ("git stash pop mustn’t run here", ["git", "stash", "pop"], False),
+    ("git stash pop can't run here", ["git", "stash", "pop"], False),
+    ("git stash pop cannot run here", ["git", "stash", "pop"], False),
+    ("git stash pop won't run here", ["git", "stash", "pop"], False),
+    ("git stash pop doesn't belong here", ["git", "stash", "pop"], False),
     ("Without sudo deploy production", ["sudo", "deploy", "production"], False),
     ("stop service nginx", ["stop", "service", "nginx"], True),
     ("use pytest not unittest", ["use", "pytest", "not", "unittest"], True),
@@ -525,6 +531,43 @@ def test_no_delivery_replay_cannot_credit_later_delivery(tmp_path: Path, racing_
             assert feedback_seen(str(tmp_path), SESSION_ID, "event-no-delivery", "", "unmatched")
             assert conn.execute("SELECT applied_count FROM memory WHERE id=?",
                                 (POSITIVE_ID,)).fetchone()[0] == 0
+    finally:
+        sys.path.remove(scripts_dir)
+
+
+@pytest.mark.parametrize("outcome,verdict", [("success", "applied"), ("failure", "violated")])
+def test_matched_event_is_not_finalized_unmatched_after_clear(
+        tmp_path: Path, outcome: str, verdict: str) -> None:
+    scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from storelib.delivery_ledger import clear, feedback_seen
+        from storelib.feedback import apply_operation_feedback
+        store_path = tmp_path / "store.sqlite"
+        initialized = _run_store(_isolated_env(store_path, tmp_path), "init")
+        assert initialized.returncode == 0, initialized.stderr
+        with sqlite3.connect(store_path) as conn:
+            conn.row_factory = sqlite3.Row
+            _insert_memory(conn, POSITIVE_ID, POSITIVE_OPERATION)
+            _insert_memory(conn, UNRELATED_ID, POSITIVE_OPERATION)
+            conn.commit()
+            args = dict(data_dir=str(tmp_path), session_id=SESSION_ID,
+                        event_id="event-replayed", operation_tokens=["git", "stash", "pop"],
+                        outcome=outcome, now="2026-11-30T10:00:00Z")
+            _record_deliveries(tmp_path, SESSION_ID,
+                               [{"id": POSITIVE_ID, "content": POSITIVE_OPERATION}],
+                               now=1796032770.0)
+            assert [r["memory_id"] for r in apply_operation_feedback(conn, **args)] == [POSITIVE_ID]
+            clear(str(tmp_path), SESSION_ID)
+            assert apply_operation_feedback(conn, **args) == []
+            assert not feedback_seen(str(tmp_path), SESSION_ID, "event-replayed", "", "unmatched")
+            _record_deliveries(tmp_path, SESSION_ID,
+                               [{"id": POSITIVE_ID, "content": POSITIVE_OPERATION},
+                                {"id": UNRELATED_ID, "content": POSITIVE_OPERATION}],
+                               now=1796032770.0)
+            assert [r["memory_id"] for r in apply_operation_feedback(conn, **args)] == [UNRELATED_ID]
+            assert feedback_seen(str(tmp_path), SESSION_ID, "event-replayed", POSITIVE_ID, verdict)
+            assert feedback_seen(str(tmp_path), SESSION_ID, "event-replayed", UNRELATED_ID, verdict)
     finally:
         sys.path.remove(scripts_dir)
 

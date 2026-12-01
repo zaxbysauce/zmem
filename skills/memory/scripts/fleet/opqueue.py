@@ -255,7 +255,8 @@ def _dedup_live(queue_path, dedup_key):
 
 def enqueue(principal: str, op: str, args: Mapping[str, Any],
             depends_on: Optional[str] = None, client_seq: Optional[int] = None,
-            env=None, dedup_key: Optional[str] = None) -> dict[str, Any]:
+            env=None, dedup_key: Optional[str] = None,
+            legacy_dedup_key: Optional[str] = None) -> dict[str, Any]:
     """Append one redacted op entry; returns the entry as queued.
 
     ``dedup_key`` (issue #374 capture replay suppression): when a live
@@ -274,6 +275,19 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                 if isinstance(e, dict) and e.get("dedup_key") == dedup_key:
                     return e
         entries = _read_entries(path)
+        # Legacy capture keys were shared across all project namespaces in
+        # this principal's queue. Match them only when the stored operation
+        # proves it belongs to the requested namespace, under the same lock
+        # as the append. Other operation types retain their existing behavior.
+        namespace = args.get("namespace")
+        if (op == "capture" and legacy_dedup_key and isinstance(namespace, str)
+                and namespace):
+            for e in entries:
+                stored_args = e.get("args")
+                if (e.get("op") == "capture" and e.get("dedup_key") == legacy_dedup_key
+                        and isinstance(stored_args, dict)
+                        and stored_args.get("namespace") == namespace):
+                    return e
         seqs = [int(e.get("client_seq", 0)) for e in entries
                 if isinstance(e.get("client_seq"), int)]
         next_seq = (seqs[-1] + 1) if seqs else 1

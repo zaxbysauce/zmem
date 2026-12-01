@@ -53,8 +53,9 @@ _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 # permitted actions and must remain eligible for positive feedback.
 _PROHIBITION = re.compile(
     r"\b(?:never|avoid|forbidden|prohibited|disallow|without|"
-    r"refrain\s+from|do\s+not|don['\u2019]t|must\s+not|should\s+not|"
-    r"shouldn['\u2019]t|no\s+\w+)\b", re.IGNORECASE)
+    r"refrain\s+from|(?:do|does|can|must|should|will)\s+not|cannot|"
+    r"(?:don|doesn|can|mustn|shouldn|won)['\u2019]?t|no\s+\w+)\b",
+    re.IGNORECASE)
 
 
 def _validate_now(now: str | None) -> str:
@@ -266,8 +267,11 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
                     "session_id": session_id,
                 })
         else:
-            if not delivery_ledger.feedback_seen(
-                    data_dir, session_id, event_id, "", "unmatched"):
+            # A previously matched event remains eligible for later distinct
+            # deliveries. Do not finalize it as unmatched just because its
+            # original deliveries are currently absent or out of window.
+            if not delivery_ledger.feedback_event_seen(
+                    data_dir, session_id, event_id):
                 pending.append(("", "unmatched", 0))
         for memory_id, verdict, overlap in pending:
             try:

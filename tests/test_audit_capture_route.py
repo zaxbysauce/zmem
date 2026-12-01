@@ -2,6 +2,7 @@
 import _store_guard  # noqa: F401
 
 import json
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -59,11 +60,15 @@ def test_deepseek_captures_unmatched_user_message(tmp_path):
     assert unrelated == {}
 
 
-def _capture(tmp_path, namespace, text="No, always use the project-specific setting."):
+def _capture(tmp_path, namespace, text="No, always use the project-specific setting.", *, event_id=None, remote=False):
     env = os.environ.copy()
     env.update(ZMEM_STORE=str(tmp_path / "store.sqlite"), ZMEM_DATA=str(tmp_path))
     env.pop("ZMEM_REMOTE_URL", None)
+    if remote:
+        env["ZMEM_REMOTE_URL"] = "https://example.invalid"
     payload = {"kind": "correction", "text": text, "session": "audit"}
+    if event_id is not None:
+        payload["event_id"] = event_id
     if namespace is not None:
         payload["namespace"] = namespace
     proc = subprocess.run(
@@ -72,6 +77,36 @@ def _capture(tmp_path, namespace, text="No, always use the project-specific sett
     )
     assert proc.returncode == 0
     return json.loads(proc.stdout or "{}")
+
+
+@pytest.mark.parametrize("event_id", [None, "legacy-event"])
+@pytest.mark.parametrize("remote", [False, True])
+def test_deepseek_legacy_dedup_is_scoped_to_project(tmp_path, monkeypatch, event_id, remote):
+    text = "No, always use the project-specific setting."
+    legacy_key = event_id or hashlib.sha256(
+        "\0".join(("correction", "audit", " ".join(text.split()).lower())).encode("utf8")
+    ).hexdigest()
+    monkeypatch.setenv("ZMEM_STORE", str(tmp_path / "store.sqlite"))
+    monkeypatch.setenv("ZMEM_DATA", str(tmp_path))
+    monkeypatch.delenv("ZMEM_REMOTE_URL", raising=False)
+    if remote:
+        from fleet import opqueue
+        env = dict(os.environ, ZMEM_REMOTE_URL="https://example.invalid")
+        old = opqueue.enqueue("local", "capture", {"namespace": "project:one", "content": text},
+                              env=env, dedup_key=legacy_key)
+    else:
+        old = {"id": "legacy-id", "dedup_key": legacy_key, "namespace": "project:one", "message": text}
+        assert cq.admit_queue("project:one", old)["ok"]
+
+    same = _capture(tmp_path, "project:one", text, event_id=event_id, remote=remote)
+    other = _capture(tmp_path, "project:two", text, event_id=event_id, remote=remote)
+    assert same["ok"] and other["ok"]
+    if remote:
+        assert same["op_id"] == old["op_id"]
+        assert other["op_id"] != old["op_id"]
+    else:
+        assert same["deduped"] and same["id"] == old["id"]
+        assert not other["deduped"] and other["id"] != old["id"]
 
 
 def test_queue_contention_and_capacity(tmp_path, monkeypatch):

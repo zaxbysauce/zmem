@@ -2305,6 +2305,18 @@ def feedback_seen(data_dir: str, session_id: str, event_id: str,
     return any(_feedback_record_tuple(r) == wanted for r in records)
 
 
+def feedback_event_seen(data_dir: str, session_id: str, event_id: str) -> bool:
+    """Whether this session's event already has an unmatched or matched verdict."""
+    records = _load_feedback_records(feedback_event_path(data_dir, session_id))
+    return any(
+        r.get("session_id") == session_id and r.get("event_id") == event_id
+        and ((r.get("verdict") == "unmatched" and r.get("memory_id") == "")
+             or (r.get("verdict") in ("applied", "violated")
+                 and isinstance(r.get("memory_id"), str) and r["memory_id"]))
+        for r in records
+    )
+
+
 def record_feedback_event(data_dir: str, session_id: str, event_id: str,
                           memory_id: str, verdict: str, overlap: int,
                           evidence_id: str | None,

@@ -134,7 +134,7 @@ def main() -> int:
                 {"namespace": namespace, "type": "fact",
                  "content": redacted, "capture_mode": "auto",
                  "session": session, "kind": kind},
-                env=dict(os.environ), dedup_key=key)
+                env=dict(os.environ), dedup_key=key, legacy_dedup_key=identity)
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",
                               "namespace": namespace, "text": redacted[:120]}))
@@ -157,7 +157,9 @@ def main() -> int:
                 return 0
             existing = cq.load_queue(namespace)
             for item in existing:
-                if isinstance(item, dict) and item.get("dedup_key") == key:
+                # This file is already scoped to the requested namespace, so
+                # a pre-upgrade unsalted key is safe to match here.
+                if isinstance(item, dict) and item.get("dedup_key") in (key, identity):
                     if not isinstance(item.get("id"), str) or not item["id"]:
                         print(json.dumps({"ok": False, "retryable": True, "reason": "identity_unavailable"}))
                         return 0

@@ -610,6 +610,11 @@ class TestMineHistorySubcommand(unittest.TestCase):
         self.assertEqual(resolver.call_count, 3)
         queued = cq.load_queue("namespace:good")
         self.assertTrue(queued)
+        queued_messages = [str(item.get("message", "")) for item in queued]
+        self.assertFalse(any("No, use uv instead of pip" in message
+                             for message in queued_messages))
+        self.assertFalse(any("No, use pytest instead of unittest" in message
+                             for message in queued_messages))
         self.assertFalse(cq.load_queue("namespace:origin-a"))
         self.assertFalse(cq.load_queue("namespace:origin-b"))
         written_paths = {Path(call.args[1]) for call in write_checkpoint.call_args_list}

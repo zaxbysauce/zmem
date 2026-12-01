@@ -317,6 +317,9 @@ def test_dual_scope_filter_excludes_dormant():
                 "INSERT INTO contradiction_authority VALUES (?, ?, 'confirmed')",
                 [kept_pair, (ids["project:t11s6-denied"], kept_pair[0]),
                  (kept_pair[0], ids["project:t11s6-dormant"])])
+            survivor_authority_before = conn.execute(
+                "SELECT a, b, state FROM contradiction_authority "
+                "WHERE a = ? AND b = ?", kept_pair).fetchone()
             conn.commit()
         finally:
             conn.close()
@@ -325,17 +328,29 @@ def test_dual_scope_filter_excludes_dormant():
             authorized_namespaces=frozenset({
                 "user:global", "project:t11s6-active",
                 "project:t11s6-dormant"}))
+        source_conn = sqlite3.connect(src)
+        try:
+            survivor_authority_after = source_conn.execute(
+                "SELECT a, b, state FROM contradiction_authority "
+                "WHERE a = ? AND b = ?", kept_pair).fetchone()
+        finally:
+            source_conn.close()
+        assert survivor_authority_before == (*kept_pair, "confirmed")
+        assert survivor_authority_after == survivor_authority_before, (
+            "scoped snapshot construction changed source survivor authority")
         conn = sqlite3.connect(f"file:{out.resolve()}?mode=ro", uri=True)
         try:
             got = {r[0] for r in conn.execute(
                 "SELECT DISTINCT namespace FROM memory").fetchall()}
-            assert conn.execute(
-                "SELECT a, b FROM contradiction_authority").fetchall() == [kept_pair]
+            survivor_authority_in_snapshot = conn.execute(
+                "SELECT a, b, state FROM contradiction_authority").fetchall()
         finally:
             conn.close()
         assert "user:global" in got, "user:global was filtered out"
         assert "project:t11s6-active" in got, (
             "an authorized, ACTIVE namespace was filtered out")
+        assert survivor_authority_in_snapshot == [survivor_authority_before], (
+            "the surviving authority pair was not preserved as confirmed")
         assert "project:t11s6-dormant" not in got, (
             "a DORMANT authorized namespace left the builder (the 30-day "
             "activity filter is load-bearing)")
