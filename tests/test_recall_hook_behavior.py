@@ -43,7 +43,8 @@ def _resolve_windows_bash(
         # that documented layout explicitly; do not walk arbitrary parents.
         if (
             git_dir.name.casefold() == "bin"
-            and git_dir.parent.name.casefold() == "mingw64"
+            and git_dir.parent.name.casefold()
+            in {"mingw32", "mingw64", "ucrt64", "clangarm64"}
         ):
             git_root = git_dir.parent.parent
         else:
@@ -192,30 +193,32 @@ class WindowsBashResolverTests(unittest.TestCase):
 
             self.assertIsNone(resolved)
 
-    def test_mingw64_git_layout_finds_git_bash(self):
+    def test_architecture_git_layouts_find_git_bash(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             system_root = root / "Windows"
-            git_root = root / "Git"
-            git_bin = git_root / "mingw64" / "bin"
-            bash = git_root / "usr" / "bin" / "bash.exe"
-            git_bin.mkdir(parents=True)
-            bash.parent.mkdir(parents=True)
-            (git_bin / "git.exe").touch()
-            bash.touch()
+            for architecture in ("mingw32", "mingw64", "ucrt64", "clangarm64"):
+                with self.subTest(architecture=architecture):
+                    git_root = root / "Git" / architecture
+                    git_bin = git_root / "bin"
+                    bash = root / "Git" / "usr" / "bin" / "bash.exe"
+                    git_bin.mkdir(parents=True)
+                    bash.parent.mkdir(parents=True, exist_ok=True)
+                    (git_bin / "git.exe").touch()
+                    bash.touch()
 
-            with mock.patch(
-                "shutil.which", return_value=str(git_bin / "git.exe")
-            ):
-                resolved = _resolve_windows_bash(
-                    path_value="",
-                    system_root=str(system_root),
-                    program_files=str(root / "no-program-files"),
-                    program_files_x86=str(root / "no-program-files-x86"),
-                    local_app_data=str(root / "no-local-app-data"),
-                )
+                    with mock.patch(
+                        "shutil.which", return_value=str(git_bin / "git.exe")
+                    ):
+                        resolved = _resolve_windows_bash(
+                            path_value="",
+                            system_root=str(system_root),
+                            program_files=str(root / "no-program-files"),
+                            program_files_x86=str(root / "no-program-files-x86"),
+                            local_app_data=str(root / "no-local-app-data"),
+                        )
 
-            self.assertEqual(resolved, str(bash.resolve()))
+                    self.assertEqual(resolved, str(bash.resolve()))
 
 
 class HookBehaviorSmokeTests(unittest.TestCase):
