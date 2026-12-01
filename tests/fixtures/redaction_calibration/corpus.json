@@ -113,6 +113,13 @@
       "credential_value": "CorrectHorse9!"
     },
     {
+      "label": "bare-pass-line-key",
+      "kind": "credential",
+      "expected": "redacted",
+      "text": "pass = CorrectHorse9!",
+      "credential_value": "CorrectHorse9!"
+    },
+    {
       "label": "sshpass-value",
       "kind": "credential",
       "expected": "redacted",

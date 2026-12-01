@@ -97,6 +97,10 @@ _BASIC_CREDENTIAL_SCANNER = _BasicCredentialScannerPattern()
 
 SECRET_CREDENTIAL_PATTERNS = [
     re.compile(r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)\s*[:=]\s*(\S{8,})"),
+    # A bare pass key is limited to a logical-line assignment. This closes
+    # the residual bare-key shape without treating prose such as CI pass=
+    # or all checks pass: as a credential label.
+    re.compile(r"(?im)^[ \t]*pass[ \t]*[:=][ \t]*(\S{8,})"),
     # Authorization headers occur in prompts, rendered fences, and operation
     # transcripts.  Keep this ahead of the generic token patterns so the whole
     # credential (rather than an arbitrary suffix) is replaced consistently.
