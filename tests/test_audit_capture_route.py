@@ -9,12 +9,54 @@ import subprocess
 import sys
 import shutil
 import threading
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import correction_queue as cq  # noqa: E402
+
+
+def test_queue_identity_and_heuristic_eviction(tmp_path, monkeypatch):
+    monkeypatch.setattr(cq, "MAX_QUEUE_SIZE", 1)
+    ns = "project:identity"
+    assert cq.admit_queue(ns, {"type": "correction"}, tmp_path)["reason"] == "identity_unavailable"
+    assert cq.admit_queue(ns, {"id": "old", "type": "correction", "dedup_key": "old"}, tmp_path)["ok"]
+    result = cq.admit_queue(ns, {"id": "new", "type": "explicit"}, tmp_path)
+    assert result["ok"] and result["evicted_id"] == "old"
+    assert not cq.admit_queue(ns, {"id": "third", "type": "correction"}, tmp_path)["ok"]
+    assert not cq._protected_item({"type": "auto", "explicit_correction": True})
+    assert not cq._protected_item({"type": "correction", "explicit_correction": True,
+                                   "message": "Please use the project setting for this."})
+    assert cq._protected_item({"type": "correction", "explicit_correction": True,
+                               "message": "Remember: always use the project setting."})
+
+
+def test_queue_clear_reports_contention(tmp_path):
+    ns = "project:locked"
+    with cq.queue_lock(ns, tmp_path) as acquired:
+        assert acquired
+        with pytest.raises(TimeoutError, match="retry"):
+            cq.clear_queue(ns, queue_dir=tmp_path)
+
+
+def test_legacy_queue_lock_fails_closed_with_recovery_guidance(tmp_path, capsys):
+    ns = "project:legacy"
+    lock = cq.queue_path_for(ns, tmp_path).with_suffix(".json.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.write_text("")
+    with cq.queue_lock(ns, tmp_path) as acquired:
+        assert not acquired
+    assert lock.exists()
+    assert "stop all writers" in capsys.readouterr().err
+
+
+def test_deepseek_captures_unmatched_user_message(tmp_path):
+    result = _capture(tmp_path, "project:plain", "Please use the project setting for this.")
+    assert result["ok"] and result["id"]
+    unrelated = _capture(tmp_path, "project:plain", "Please summarize the current test results.")
+    assert unrelated == {}
 
 
 def _capture(tmp_path, namespace, text="No, always use the project-specific setting."):

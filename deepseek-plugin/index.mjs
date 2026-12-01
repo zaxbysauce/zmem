@@ -207,7 +207,7 @@ export function plugin(ctx, config = {}) {
           trackCapture(backend.runCapture("correction", ctext, {
             session: sid,
             namespace: (process.env.ZMEM_NAMESPACE || ""),
-            cwd: path.isAbsolute(identity(agent).cwd) ? path.resolve(identity(agent).cwd) : "",
+            cwd: path.isAbsolute(process.env.ZMEM_CWD || "") ? path.resolve(process.env.ZMEM_CWD) : "",
             event_id: (m.source.captureEventId || null),
           })).then((r) => {
             if (r.result && r.result.ok) {
@@ -225,7 +225,8 @@ export function plugin(ctx, config = {}) {
               writeState();
             } else if (r.result && r.result.retryable) {
               state.lastCaptureResult = { ok: false, retryable: true,
-                reason: String(r.result.reason || "capture_unavailable") };
+                reason: String(r.result.reason || "capture_unavailable"),
+                hint: String(r.result.hint || "") };
               writeState();
             }
           }).catch(() => { /* fail-open */ });
@@ -401,11 +402,12 @@ export function plugin(ctx, config = {}) {
     trackCapture(backend.runCapture("failure", text, {
       session: sid,
       namespace: (process.env.ZMEM_NAMESPACE || ""),
-      cwd: path.isAbsolute(identity(exec?.agent).cwd) ? path.resolve(identity(exec?.agent).cwd) : "",
+      cwd: path.isAbsolute(process.env.ZMEM_CWD || "") ? path.resolve(process.env.ZMEM_CWD) : "",
     })).then((r) => {
       if (r.result && r.result.ok) {
         recordCaptureSuccess(r.result);
-        state.captureQueue = boundCaptureQueue(
+        if (!r.result.deduped) {
+          state.captureQueue = boundCaptureQueue(
           [...state.captureQueue, {
             kind: "failure", redacted: true, deduped: Boolean(r.result.deduped),
             // FB-016a: the queued text is the capture entry's REDACTED
@@ -419,10 +421,12 @@ export function plugin(ctx, config = {}) {
             host: "deepseek", session: sid,
             namespace: String(r.result.namespace || ""),
           }], CAPS.captureQueue, sid);
+        }
         writeState();
       } else if (r.result && r.result.retryable) {
         state.lastCaptureResult = { ok: false, retryable: true,
-          reason: String(r.result.reason || "capture_unavailable") };
+          reason: String(r.result.reason || "capture_unavailable"),
+          hint: String(r.result.hint || "") };
         writeState();
       }
     }).catch(() => { /* fail-open */ });

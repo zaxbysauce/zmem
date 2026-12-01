@@ -11,9 +11,8 @@ Contract (05-fix-plan.md D1-quartic / R2-6):
 - redaction is ALWAYS auto-mode (redact_secret_like_text +
   redact_training_text) — the passive path never preserves secret-bearing
   originals (manual-mode preservation can never engage here);
-- dedup key = sha256 over (kind, session, normalized_text) joined with the
-  NUL byte; an identical (kind, text) pair for the same session collapses to
-  ONE queue entry (tests/test_t14_deepseek_learning.py pins this);
+- dedup key includes the namespace and event identity, or a hash of
+  (kind, session, normalized_text) when no event identity is available;
 - remote mode (ZMEM_REMOTE_URL): enqueue an opqueue `capture` op carrying
   the same dedup key (admit-once replay suppression); local mode: append a
   review candidate to the correction queue under the O_EXCL queue lock.
@@ -63,13 +62,15 @@ def main() -> int:
             if not namespace or namespace == "user:global":
                 raise ValueError("project namespace unavailable")
         except (OSError, ValueError, TypeError, ImportError):
-            print(json.dumps({"ok": False, "retryable": True, "reason": "namespace_unresolved"}))
+            print(json.dumps({"ok": False, "retryable": True, "reason": "namespace_unresolved",
+                              "hint": "Set ZMEM_CWD to the project directory or ZMEM_NAMESPACE explicitly."}))
             return 0
     try:
         import redaction
         redacted, _n = redaction.redact_secret_like_text(text)
         redacted = redaction.redact_training_text(redacted)[0]
     except Exception:
+        print(json.dumps({"ok": False, "retryable": True, "reason": "redaction_unavailable"}))
         return 0
     # Capture-entry fallback (issue #375 AC1): the shared pattern set keys
     # AKIA on exactly 16 trailing chars (AKIA[0-9A-Z]{16}); longer
@@ -88,8 +89,23 @@ def main() -> int:
                 return 0
             if corrections.is_harvest_paste(text):
                 return 0
-            detected = corrections.detect_patterns(text)
-            if not detected[0]:
+            detected_type = corrections.detect_patterns(text)[0]
+            # DeepSeek sends original user messages through this entry point.
+            # Keep ordinary task messages out of the queue, while recognizing
+            # a polite directive to use the existing project configuration.
+            if not detected_type and not _re.fullmatch(
+                r"please use (?:the|our|this) (?:project|repo|repository|workspace)"
+                r"(?:-specific)? (?:settings?|config(?:uration)?)(?: for this)?[.!]?",
+                text.strip(), _re.IGNORECASE,
+            ):
+                return 0
+            # Quoted examples are source material, not instructions to adopt.
+            # Evaluate any surrounding instruction separately so a correction
+            # that refers to an example can still be captured.
+            unquoted = _re.sub(r'"[^"\n]+"|\u201c[^\u201d\n]+\u201d', ' ', text)
+            if (unquoted != text
+                    and _re.search(r'\b(?:quotes?|quoted|quotation|example)\b', unquoted, _re.IGNORECASE)
+                    and not corrections.detect_patterns(unquoted)[0]):
                 return 0
         else:
             # classify_error_type returns a TUPLE — (None, None) for
@@ -98,9 +114,10 @@ def main() -> int:
             if not (_etype and _etype[0]):
                 return 0
     except Exception:
+        print(json.dumps({"ok": False, "retryable": True, "reason": "classification_unavailable"}))
         return 0
-    key = (str(event_id) if event_id else
-           _dedup_key(kind, session, redacted))
+    identity = str(event_id) if event_id else _dedup_key(kind, session, redacted)
+    key = hashlib.sha256(chr(0).join((namespace, identity)).encode("utf-8")).hexdigest()
     if (os.environ.get("ZMEM_REMOTE_URL", "") or "").strip():
         try:
             sys.path.insert(
@@ -128,6 +145,7 @@ def main() -> int:
     try:
         import correction_queue as cq
     except Exception:
+        print(json.dumps({"ok": False, "retryable": True, "reason": "queue_unavailable"}))
         return 0
     try:
         # The read-check-append window is under the SAME O_EXCL lock every
@@ -140,6 +158,9 @@ def main() -> int:
             existing = cq.load_queue(namespace)
             for item in existing:
                 if isinstance(item, dict) and item.get("dedup_key") == key:
+                    if not isinstance(item.get("id"), str) or not item["id"]:
+                        print(json.dumps({"ok": False, "retryable": True, "reason": "identity_unavailable"}))
+                        return 0
                     print(json.dumps({"ok": True, "deduped": True,
                                       "id": item.get("id"), "namespace": namespace,
                                       "text": str(item.get("message") or "")[:120]}))
@@ -152,7 +173,7 @@ def main() -> int:
                 confidence=0.6, sentiment="neutral", decay_days=90)
             item["dedup_key"] = key
             item["source"] = "live-capture"
-            item["explicit_correction"] = kind == "correction"
+            item["explicit_correction"] = kind == "correction" and detected_type in ("explicit", "guardrail")
             result = cq._append_queue_locked(namespace, item)
         result["deduped"] = False
         if result["ok"]:

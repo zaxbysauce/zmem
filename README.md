@@ -1702,11 +1702,13 @@ Notes:
 - `mine-history` is read-only against transcripts AND the store; `--queue` is
   its only write surface (the sidecar review queue). Claude archive records
   must identify their original working directory; OpenCode candidates need an
-  absolute per-turn workdir. Each is routed to its originating project. If any
-  candidate in a batch lacks an unambiguous origin, queueing refuses the batch
-  before writing so it can be retried safely. Codex MEMORY.md, Hermes, and
+  absolute per-turn workdir. Each is routed to its originating project.
+  Candidates from folders with unresolved or ambiguous origins are skipped and
+  named; resolvable folders still queue, while skipped folders keep their
+  transcript checkpoints for a later retry. Codex MEMORY.md, Hermes, and
   DeepSeek exports currently lack supported project provenance and are report
-  only. Namespace resolution may spawn a short `git` subprocess.
+  only. Namespace resolution may spawn a short `git` subprocess; repeated cwd
+  values within a scan share one resolution.
   `ZMEM_CAPTURE_MODE` applies to mined candidates too:
   `auto` redacts secret-like text in correction messages, error_pattern
   messages, and repeated-error samples; `manual`/`reviewed` keeps wording
@@ -1764,7 +1766,9 @@ Notes:
   one host is reviewable from any other host on the same box (same single-brain
   model as the store). `ZMEM_CAPTURE_FEEDBACK=1` makes the hook emit a one-line
   acknowledgment; `ZMEM_CAPTURE_MODE=auto` redacts secrets at capture time
-  (default `manual` keeps the original wording and flags `secret_warning`). The
+  (default `manual` keeps the original wording and flags `secret_warning`).
+  Set `ZMEM_CWD` to the agent project's absolute path or set `ZMEM_NAMESPACE`
+  explicitly for live DeepSeek correction capture. The
   queue is capped at 100 items (oldest first) and stale items are flagged, never
   auto-deleted. **Hermes captures corrections live** (issue #71 D): the compat
   hook runs one store-owned capture/prepare call before passive delivery on

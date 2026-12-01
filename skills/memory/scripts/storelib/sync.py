@@ -2530,6 +2530,23 @@ def _strict_ingest_staged(
     try:
         strict_diagnostics: list[str] = []
         pending_links: list[tuple[str, list[dict]]] = []
+        # Preserve locally pending contradictions across an import.  Pair
+        # inference performed while ingesting new rows, by contrast, must not
+        # override the imported edge's already-accounted trust scores.
+        prior_pending = set()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='contradiction_authority'").fetchone():
+            for table, obj in rows:
+                if table != "memory":
+                    continue
+                for edge in obj.get("_links", []):
+                    if edge.get("relation") != "contradicts":
+                        continue
+                    pair = tuple(sorted((obj["id"], edge["dst"])))
+                    if conn.execute(
+                            "SELECT 1 FROM contradiction_authority "
+                            "WHERE a=? AND b=? AND state='pending'", pair).fetchone():
+                        prior_pending.add(pair)
         for table, obj in rows:
             if table != "memory":
                 continue
@@ -2668,6 +2685,7 @@ def _strict_ingest_staged(
                     add_link(
                         conn, src, entry["dst"], entry["relation"],
                         _score, created_at=entry["created_at"] or None,
+                        _imported=tuple(sorted((src, entry["dst"]))) not in prior_pending,
                     )
 
         for table, obj in rows:
@@ -2882,6 +2900,10 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     # with N identical-expiry records for one id made the any() form
     # quadratic (feedback round: N=40000 -> 41s).
     indexed_expiry_lines: set[int] = set()
+    prior_pending_links = set()
+    has_authority = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='contradiction_authority'").fetchone() is not None
     _pre = io.TextIOWrapper(staged_source, encoding="utf-8",
                             errors="replace", newline="\n")
     try:
@@ -2920,6 +2942,19 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 _o = json.loads(_s)
             except (ValueError, RecursionError):
                 continue
+            if (has_authority and isinstance(_o, dict)
+                    and isinstance(_o.get("id"), str)
+                    and isinstance(_o.get("links"), list)):
+                for edge in _o["links"]:
+                    if (not isinstance(edge, dict)
+                            or edge.get("relation") != "contradicts"
+                            or not isinstance(edge.get("dst"), str)):
+                        continue
+                    pair = tuple(sorted((_o["id"], edge["dst"])))
+                    if conn.execute(
+                            "SELECT 1 FROM contradiction_authority "
+                            "WHERE a=? AND b=? AND state='pending'", pair).fetchone():
+                        prior_pending_links.add(pair)
             if isinstance(_o, dict) and _o.get("kind") == "memory_expiry":
                 try:
                     _rec = _validate_expiry_record(_o, _ln)
@@ -3487,6 +3522,7 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                     if add_link(
                         conn, src, e["dst"], e["relation"], _score,
                         created_at=e["created_at"] or None,
+                        _imported=tuple(sorted((src, e["dst"]))) not in prior_pending_links,
                     ):
                         links_added += 1
                 except ValueError:

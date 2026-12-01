@@ -275,7 +275,7 @@ function namespaceCacheStats() {
 // Windows: prefer `python` (python3 is often a no-op Store stub). Verified by
 // actually resolving the namespace; on failure we fall back to 'user:global'.
 function resolveNamespace(projectDir, opts = {}) {
-    if (!projectDir) return "user:global";
+    if (!projectDir) return opts.requireResolved ? "" : "user:global";
     if (opts.requireResolved) {
         try {
             if (!isAbsolute(projectDir) || !statSync(projectDir).isDirectory()) return "";
@@ -1586,7 +1586,7 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
     env.ZMEM_NAMESPACE = !hookName || NEEDS_NAMESPACE.has(hookName)
         ? resolveNamespace(project, {
             resolveMs: options.namespaceResolveMs,
-            requireResolved: options.requireResolvedNamespace === true || hookName === "capture-correction",
+            requireResolved: options.requireResolvedNamespace === true || hookName === "capture-correction" || hookName === "capture-failure",
         }) : "";
     env.ZMEM_SKILLS_DIRS = skillsDirs;
     env.ZMEM_TIER0 = tier0;

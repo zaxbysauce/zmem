@@ -178,7 +178,7 @@ item = cq.make_item(
     namespace=sys.argv[3],
     host=sys.argv[4],
 )
-item["explicit_correction"] = item_type in ("explicit", "guardrail", "auto")
+item["explicit_correction"] = item_type in ("explicit", "guardrail")
 # A replay of the same host event (or, for hosts without event IDs, the same
 # correction in one session) is admitted only once. Explicit queue-add has no
 # dedup key, so intentional manual duplicate notes remain possible.
@@ -188,7 +188,7 @@ if event_id or sys.argv[2]:
     safe_text = redact_training_text(redact_secret_like_text(prompt)[0])[0]
     identity = str(event_id) if event_id else " ".join(safe_text.split()).lower()
     item["dedup_key"] = hashlib.sha256(
-        ("hook\0" + sys.argv[2] + "\0" + identity).encode("utf-8")).hexdigest()
+        ("hook\0" + sys.argv[3] + "\0" + sys.argv[2] + "\0" + identity).encode("utf-8")).hexdigest()
 if os.environ.get("ZMEM_REMOTE_URL", "").strip():
     # issue #288: in remote mode the correction candidate feeds the
     # durable op queue (capture intent = auto) instead of the local

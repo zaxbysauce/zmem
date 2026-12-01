@@ -309,6 +309,14 @@ def test_dual_scope_filter_excludes_dormant():
                 "UPDATE memory SET ingestion_ts = ?, last_retrieved = '', "
                 "last_surfaced = '' WHERE namespace = "
                 "'project:t11s6-dormant'", (old,))
+            ids = dict(conn.execute("SELECT namespace, id FROM memory"))
+            conn.execute(
+                "CREATE TABLE contradiction_authority (a TEXT, b TEXT, state TEXT)")
+            kept_pair = (ids["user:global"], ids["project:t11s6-active"])
+            conn.executemany(
+                "INSERT INTO contradiction_authority VALUES (?, ?, 'confirmed')",
+                [kept_pair, (ids["project:t11s6-denied"], kept_pair[0]),
+                 (kept_pair[0], ids["project:t11s6-dormant"])])
             conn.commit()
         finally:
             conn.close()
@@ -321,6 +329,8 @@ def test_dual_scope_filter_excludes_dormant():
         try:
             got = {r[0] for r in conn.execute(
                 "SELECT DISTINCT namespace FROM memory").fetchall()}
+            assert conn.execute(
+                "SELECT a, b FROM contradiction_authority").fetchall() == [kept_pair]
         finally:
             conn.close()
         assert "user:global" in got, "user:global was filtered out"

@@ -365,14 +365,36 @@ def _atomic_write(path: Path, items: List[dict]) -> bool:
         return False
 
 
+def _protected_item(item: dict) -> bool:
+    """Preserve explicit instructions, including legacy DeepSeek entries."""
+    kind = item.get("type")
+    if kind in ("explicit", "guardrail") or item.get("class") in ("explicit", "guardrail"):
+        return True
+    if not item.get("explicit_correction"):
+        return False
+    if kind == "auto":  # Older hooks marked every heuristic match explicit.
+        return False
+    if kind == "correction":
+        try:
+            import corrections
+            return corrections.detect_patterns(str(item.get("message") or ""))[0] in ("explicit", "guardrail")
+        except Exception:
+            return True  # An unclassifiable legacy entry is protected.
+    return True
+
+
 def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] = None,
                          *, allow_eviction: bool = True) -> dict:
     """Admit under queue_lock; protect explicit instructions from eviction."""
+    if not isinstance(item.get("id"), str) or not item["id"]:
+        return {"ok": False, "retryable": True, "reason": "identity_unavailable"}
     items = load_queue(namespace, queue_dir)
     key = item.get("dedup_key")
     if key:
         for existing in items:
             if existing.get("dedup_key") == key:
+                if not isinstance(existing.get("id"), str) or not existing["id"]:
+                    return {"ok": False, "retryable": True, "reason": "identity_unavailable"}
                 return {"ok": True, "deduped": True, "id": existing.get("id")}
     # Do not silently discard multiple existing entries to repair a previously
     # oversized queue. The caller can prune it explicitly and retry.
@@ -382,9 +404,7 @@ def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] =
     if len(items) >= MAX_QUEUE_SIZE:
         if not allow_eviction:
             return {"ok": False, "retryable": True, "reason": "queue_full"}
-        eligible = [it for it in items if not (it.get("explicit_correction")
-                    or it.get("type") in ("explicit", "guardrail", "correction")
-                    or it.get("class") in ("explicit", "correction"))]
+        eligible = [it for it in items if not _protected_item(it)]
         if not eligible:
             return {"ok": False, "retryable": True, "reason": "queue_full"}
         def _ts_key(it):
@@ -431,19 +451,13 @@ def _clear_queue_locked(
     - drop_stale True -> also remove stale items with confidence < 0.6
       (low-confidence manual candidates past their decay window).
     - ids None and not drop_stale -> clear the whole queue (removes the file).
-    Atomic + fail-open (a write failure leaves the file untouched)."""
+    Writes are atomic. An unsuccessful write raises OSError."""
     if ids is None and not drop_stale:
         path = queue_path_for(namespace, queue_dir)
         # Count what is being removed for a symmetric API (whole-queue clear
         # returns the number of items cleared, like the id/stale path).
         before = len([it for it in _load_raw(path) if isinstance(it, dict)])
-        try:
-            if path.exists():
-                path.unlink()
-        except OSError:
-            # Fail-open: report 0 removed (nothing was actually deleted) so the
-            # CLI cannot print a fabricated "cleared N" when the unlink failed.
-            return 0
+        path.unlink(missing_ok=True)
         return before
 
     items = load_queue(namespace, queue_dir)
@@ -462,8 +476,7 @@ def _clear_queue_locked(
         else:
             kept.append(it)
     if removed and not _atomic_write(queue_path_for(namespace, queue_dir), kept):
-        # Fail-open: if the write failed, report 0 removed (nothing persisted).
-        return 0
+        raise OSError("queue update failed; no items removed")
     return removed
 
 
@@ -472,7 +485,7 @@ def clear_queue(namespace: str, ids: Optional[list] = None, drop_stale: bool = F
     """Remove queue items while holding the same lock used by admissions."""
     with queue_lock(namespace, queue_dir) as acquired:
         if not acquired:
-            return 0
+            raise TimeoutError("queue lock held; retry clearing the queue")
         return _clear_queue_locked(namespace, ids, drop_stale, queue_dir)
 
 
@@ -543,6 +556,9 @@ def queue_lock(namespace: str, queue_dir: Optional[Path] = None):
         token = host.acquire_lock(lock, float("inf"))
         if token is None:
             holder = host.read_lock_holder_pid(lock)
+            if not holder or not holder[0]:
+                import sys
+                print(f"zmem: queue lock {lock} has no verifiable owner; stop all writers before removing it, then retry", file=sys.stderr)
             if holder and holder[0] and host.process_alive(holder[1]) is False:
                 if host.break_phantom_lock(lock, holder[0], 30):
                     token = host.acquire_lock(lock, float("inf"))

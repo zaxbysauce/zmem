@@ -333,6 +333,9 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     assert confirmed.returncode == 0, confirmed.stderr
     assert _trust_scores(store_path, pair) == (0.9, 0.9)
     assert _pair_authority(store_path, pair) == "confirmed"
+    with sqlite3.connect(store_path) as source, sqlite3.connect(backup_path) as backup:
+        source.backup(backup)
+    assert _pair_authority(backup_path, pair) == "confirmed"
 
     # Replaying the explicit confirmation is idempotent: the inferred edge's
     # authorized penalty is applied only once.
@@ -390,7 +393,8 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     assert _pair_authority(store_path, pair) is None
 
 
-def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Path) -> None:
+@pytest.mark.parametrize("strict", [False, True])
+def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Path, strict: bool) -> None:
     """Upgrade and JSONL ingestion retain grandfathering after links vanish."""
     source_dir = tmp_path / "source"
     imported_dir = tmp_path / "imported"
@@ -414,7 +418,8 @@ def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Pat
     export_path = tmp_path / "export.jsonl"
     exported = _run_store(source_env, "export-jsonl", "--out", str(export_path))
     assert exported.returncode == 0, exported.stderr
-    ingested = _run_store(imported_env, "ingest-jsonl", "--in", str(export_path))
+    mode = ["--strict"] if strict else []
+    ingested = _run_store(imported_env, "ingest-jsonl", "--in", str(export_path), *mode)
     assert ingested.returncode == 0, ingested.stderr
     assert _pair_authority(imported, pair) == "confirmed"
     _remove_one_contradiction_edge(imported, pair, 0)
@@ -441,3 +446,127 @@ def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Pat
                         "--reason", "replay grandfathered pair")
     assert replay.returncode == 0, replay.stderr
     assert _trust_scores(source, other) == before
+
+
+@pytest.mark.parametrize("guidance,command,credited", [
+    ("never run git push --force main", ["git", "push", "main"], False),
+    ("No force pushes to main", ["force", "pushes", "main"], False),
+    ("Forbidden: deploy production", ["deploy", "production"], False),
+    ("Prohibited: deploy production", ["deploy", "production"], False),
+    ("Refrain from deploying production", ["deploying", "production"], False),
+    ("Disallow deploy production", ["deploy", "production"], False),
+    ("You shouldn’t deploy production", ["deploy", "production"], False),
+    ("Without sudo deploy production", ["sudo", "deploy", "production"], False),
+    ("stop service nginx", ["stop", "service", "nginx"], True),
+    ("use pytest not unittest", ["use", "pytest", "not", "unittest"], True),
+])
+def test_directional_feedback_and_unmatched(tmp_path: Path, guidance: str,
+                                            command: list[str], credited: bool) -> None:
+    scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from storelib.delivery_ledger import feedback_seen
+        from storelib.feedback import apply_operation_feedback
+        store_path = tmp_path / "store.sqlite"
+        env = _isolated_env(store_path, tmp_path)
+        initialized = _run_store(env, "init")
+        assert initialized.returncode == 0, initialized.stderr
+        with sqlite3.connect(store_path) as conn:
+            conn.row_factory = sqlite3.Row
+            _insert_memory(conn, POSITIVE_ID, guidance)
+            conn.commit()
+            _record_deliveries(tmp_path, SESSION_ID,
+                               [{"id": POSITIVE_ID, "content": guidance}],
+                               now=1796032770.0)
+            result = apply_operation_feedback(
+                conn, data_dir=str(tmp_path), session_id=SESSION_ID,
+                event_id="event-direction", operation_tokens=command,
+                outcome="success", now="2026-11-30T10:00:00Z")
+            assert bool(result) is credited
+            assert feedback_seen(str(tmp_path), SESSION_ID, "event-direction",
+                                 "", "unmatched") is (not credited)
+    finally:
+        sys.path.remove(scripts_dir)
+
+
+@pytest.mark.parametrize("racing_writer", [False, True])
+def test_no_delivery_replay_cannot_credit_later_delivery(tmp_path: Path, racing_writer: bool) -> None:
+    scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from storelib.delivery_ledger import feedback_seen, record_feedback_event
+        from storelib.feedback import apply_operation_feedback
+        store_path = tmp_path / "store.sqlite"
+        initialized = _run_store(_isolated_env(store_path, tmp_path), "init")
+        assert initialized.returncode == 0, initialized.stderr
+        with sqlite3.connect(store_path) as conn:
+            conn.row_factory = sqlite3.Row
+            _insert_memory(conn, POSITIVE_ID, POSITIVE_OPERATION)
+            conn.commit()
+            args = dict(data_dir=str(tmp_path), session_id=SESSION_ID,
+                        event_id="event-no-delivery", operation_tokens=["git", "stash", "pop"],
+                        outcome="success", now="2026-11-30T10:00:00Z")
+            if not racing_writer:
+                assert apply_operation_feedback(conn, **args) == []
+                assert feedback_seen(str(tmp_path), SESSION_ID, "event-no-delivery", "", "unmatched")
+            _record_deliveries(tmp_path, SESSION_ID,
+                               [{"id": POSITIVE_ID, "content": POSITIVE_OPERATION}],
+                               now=1796032770.0)
+            if racing_writer:
+                def finalize_before_write_lock(statement):
+                    if statement == "BEGIN IMMEDIATE":
+                        record_feedback_event(str(tmp_path), SESSION_ID, "event-no-delivery",
+                                              "", "unmatched", 0, None, now=args["now"])
+
+                conn.set_trace_callback(finalize_before_write_lock)
+            assert apply_operation_feedback(conn, **args) == []
+            assert feedback_seen(str(tmp_path), SESSION_ID, "event-no-delivery", "", "unmatched")
+            assert conn.execute("SELECT applied_count FROM memory WHERE id=?",
+                                (POSITIVE_ID,)).fetchone()[0] == 0
+    finally:
+        sys.path.remove(scripts_dir)
+
+
+def test_direct_contradiction_confirmation_charges_once(tmp_path: Path) -> None:
+    scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from storelib.links import add_link, add_link_pair
+        store_path = tmp_path / "store.sqlite"
+        initialized = _run_store(_isolated_env(store_path, tmp_path), "init")
+        assert initialized.returncode == 0, initialized.stderr
+        with sqlite3.connect(store_path) as conn:
+            conn.row_factory = sqlite3.Row
+            _insert_memory(conn, POSITIVE_ID, POSITIVE_RULE)
+            _insert_memory(conn, PROHIBITION_ID, INFERRED_NEGATION)
+            add_link(conn, POSITIVE_ID, PROHIBITION_ID, "contradicts")
+            add_link_pair(conn, POSITIVE_ID, PROHIBITION_ID, "contradicts")
+            add_link_pair(conn, POSITIVE_ID, PROHIBITION_ID, "contradicts")
+            conn.commit()
+        assert _trust_scores(store_path, (POSITIVE_ID, PROHIBITION_ID)) == (0.9, 0.9)
+    finally:
+        sys.path.remove(scripts_dir)
+
+
+@pytest.mark.parametrize("direction", [0, 1])
+def test_purge_clears_authority_at_either_endpoint(tmp_path: Path, direction: int) -> None:
+    scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from storelib.links import add_link_pair
+        store_path = tmp_path / "store.sqlite"
+        env = _isolated_env(store_path, tmp_path)
+        initialized = _run_store(env, "init")
+        assert initialized.returncode == 0, initialized.stderr
+        pair = (POSITIVE_ID, PROHIBITION_ID)
+        with sqlite3.connect(store_path) as conn:
+            conn.row_factory = sqlite3.Row
+            _insert_memory(conn, pair[0], "quartz pelican xylophone equinox")
+            _insert_memory(conn, pair[1], "thunder voyage maple constellation")
+            add_link_pair(conn, *pair, "contradicts")
+            conn.commit()
+        purged = _run_store(env, "purge", "--id", sorted(pair)[direction])
+        assert purged.returncode == 0, purged.stderr
+        assert _pair_authority(store_path, pair) is None
+    finally:
+        sys.path.remove(scripts_dir)

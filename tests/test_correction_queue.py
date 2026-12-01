@@ -544,8 +544,8 @@ class TestStoreSubcommands(unittest.TestCase):
         try:
             env = self._env(d)
             r = self._run(env, "queue-clear", "--namespace", ns, "--all")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("failed (queue untouched)", r.stdout)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("no items were removed", r.stdout)
             self.assertNotIn("cleared", r.stdout)
             # The candidate must still be queued.
             self.assertEqual(len(cq.load_queue(ns, queue_dir=qdir)), 1)

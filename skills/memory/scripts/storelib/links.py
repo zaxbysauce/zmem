@@ -154,7 +154,7 @@ def _link_row(conn: sqlite3.Connection, mid: str) -> sqlite3.Row:
 def add_link(
     conn: sqlite3.Connection, src_id: str, dst_id: str, relation: str,
     score: float = LINK_THRESHOLD, created_at: str | None = None,
-    *, _pair_managed: bool = False,
+    *, _pair_managed: bool = False, _imported: bool = False,
 ) -> bool:
     """Insert ONE directed edge. No trust logic lives here (see module doc:
     the mirror row has a different UNIQUE key, so the event delta belongs to
@@ -176,15 +176,27 @@ def add_link(
             "links never cross namespaces"
         )
     if relation == "contradicts" and not _pair_managed:
-        # JSONL ingest restores directed edges without replaying trust events.
-        # Persist that conservative authority before an edge can disappear.
+        # New direct edges have not applied trust. Imported edges restore
+        # historical scores and are grandfathered instead.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         _ensure_contradiction_authority(conn)
+        prior = conn.execute(
+            "SELECT 1 FROM memory_link WHERE relation='contradicts' AND "
+            "((src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?)) LIMIT 1",
+            (src_id, dst_id, dst_id, src_id),
+        ).fetchone()
         conn.execute(
             "INSERT OR IGNORE INTO contradiction_authority (a, b, state) "
-            "VALUES (?, ?, 'confirmed')", tuple(sorted((src_id, dst_id)))
+            "VALUES (?, ?, ?)",
+            (*sorted((src_id, dst_id)),
+             "confirmed" if _imported or prior else "pending")
         )
+        if _imported:
+            conn.execute(
+                "UPDATE contradiction_authority SET state='confirmed' WHERE a=? AND b=?",
+                tuple(sorted((src_id, dst_id))),
+            )
     if not math.isfinite(score):
         score = LINK_THRESHOLD
     score = max(0.0, min(1.0, float(score)))
