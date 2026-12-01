@@ -388,3 +388,56 @@ def test_confirmed_trust(tmp_path: Path) -> None:
     purged = _run_store(env, "purge", "--id", positive_id)
     assert purged.returncode == 0, purged.stderr
     assert _pair_authority(store_path, pair) is None
+
+
+def test_existing_and_imported_links_keep_authority_after_deletion(tmp_path: Path) -> None:
+    """Upgrade and JSONL ingestion retain grandfathering after links vanish."""
+    source_dir = tmp_path / "source"
+    imported_dir = tmp_path / "imported"
+    source_dir.mkdir()
+    imported_dir.mkdir()
+    source = source_dir / "store.sqlite"
+    imported = imported_dir / "store.sqlite"
+    source_env = _isolated_env(source, source_dir)
+    imported_env = _isolated_env(imported, imported_dir)
+    for env in (source_env, imported_env):
+        initialized = _run_store(env, "init")
+        assert initialized.returncode == 0, initialized.stderr
+
+    a, b = _add_rule(source_env, POSITIVE_RULE), _add_rule(source_env, INFERRED_NEGATION)
+    pair = (a, b)
+    confirmed = _run_store(source_env, "contradict", "--id", a, "--id", b,
+                           "--reason", "confirmed before export")
+    assert confirmed.returncode == 0, confirmed.stderr
+    assert _trust_scores(source, pair) == (0.9, 0.9)
+
+    export_path = tmp_path / "export.jsonl"
+    exported = _run_store(source_env, "export-jsonl", "--out", str(export_path))
+    assert exported.returncode == 0, exported.stderr
+    ingested = _run_store(imported_env, "ingest-jsonl", "--in", str(export_path))
+    assert ingested.returncode == 0, ingested.stderr
+    assert _pair_authority(imported, pair) == "confirmed"
+    _remove_one_contradiction_edge(imported, pair, 0)
+    _remove_one_contradiction_edge(imported, pair, 1)
+    replay = _run_store(imported_env, "contradict", "--id", a, "--id", b,
+                        "--reason", "replay imported pair")
+    assert replay.returncode == 0, replay.stderr
+    assert _trust_scores(imported, pair) == (0.9, 0.9)
+
+    # Simulate a pre-upgrade store containing two unmarked pairs. Touching one
+    # initializes authority for both, before either pair is deleted.
+    positive, negative = DELETE_CONTROL_PAIRS[0]
+    other = (_add_rule(source_env, positive), _add_rule(source_env, negative))
+    with sqlite3.connect(source) as conn:
+        conn.execute("DROP TABLE contradiction_authority")
+    initialized = _run_store(source_env, "contradict", "--id", a, "--id", b,
+                             "--reason", "initialize authority")
+    assert initialized.returncode == 0, initialized.stderr
+    assert _pair_authority(source, other) == "confirmed"
+    before = _trust_scores(source, other)
+    _remove_one_contradiction_edge(source, other, 0)
+    _remove_one_contradiction_edge(source, other, 1)
+    replay = _run_store(source_env, "contradict", "--id", other[0], "--id", other[1],
+                        "--reason", "replay grandfathered pair")
+    assert replay.returncode == 0, replay.stderr
+    assert _trust_scores(source, other) == before

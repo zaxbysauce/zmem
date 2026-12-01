@@ -154,6 +154,7 @@ def _link_row(conn: sqlite3.Connection, mid: str) -> sqlite3.Row:
 def add_link(
     conn: sqlite3.Connection, src_id: str, dst_id: str, relation: str,
     score: float = LINK_THRESHOLD, created_at: str | None = None,
+    *, _pair_managed: bool = False,
 ) -> bool:
     """Insert ONE directed edge. No trust logic lives here (see module doc:
     the mirror row has a different UNIQUE key, so the event delta belongs to
@@ -174,6 +175,16 @@ def add_link(
             f"(ns={src['namespace']}) -> {dst_id} (ns={dst['namespace']}); "
             "links never cross namespaces"
         )
+    if relation == "contradicts" and not _pair_managed:
+        # JSONL ingest restores directed edges without replaying trust events.
+        # Persist that conservative authority before an edge can disappear.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        _ensure_contradiction_authority(conn)
+        conn.execute(
+            "INSERT OR IGNORE INTO contradiction_authority (a, b, state) "
+            "VALUES (?, ?, 'confirmed')", tuple(sorted((src_id, dst_id)))
+        )
     if not math.isfinite(score):
         score = LINK_THRESHOLD
     score = max(0.0, min(1.0, float(score)))
@@ -189,15 +200,27 @@ def add_link(
 def _ensure_contradiction_authority(conn: sqlite3.Connection) -> None:
     """Install durable pair authority, independent of deletable link rows.
 
-    Old and JSONL-imported edges have no authority and are conservatively
-    treated as already accounted for. SQLite backups preserve this table.
+    Existing edges are backfilled as confirmed on first creation; JSONL
+    imports also record confirmed authority. SQLite backups preserve it.
     """
+    existed = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='contradiction_authority'"
+    ).fetchone() is not None
     conn.execute(
         "CREATE TABLE IF NOT EXISTS contradiction_authority "
         "(a TEXT NOT NULL, b TEXT NOT NULL, state TEXT NOT NULL "
         "CHECK (state IN ('pending', 'confirmed')), "
         "PRIMARY KEY (a, b), CHECK (a < b))"
     )
+    if not existed:
+        # Existing directed or symmetric pairs predate authority tracking and
+        # may already have affected trust. Never charge them on later replay.
+        conn.execute(
+            "INSERT OR IGNORE INTO contradiction_authority (a, b, state) "
+            "SELECT MIN(src_id, dst_id), MAX(src_id, dst_id), 'confirmed' "
+            "FROM memory_link WHERE relation='contradicts'"
+        )
 
 
 def add_link_pair(
@@ -215,7 +238,7 @@ def add_link_pair(
     """
     if inferred and (relation != "contradicts" or apply_trust):
         raise ValueError("inferred requires an uncharged contradiction")
-    if relation == "contradicts" and (inferred or apply_trust):
+    if relation == "contradicts":
         # Serialize the evidence check, edge changes and trust update.  The
         # caller owns commit/rollback, including when we open the transaction.
         if not conn.in_transaction:
@@ -234,8 +257,8 @@ def add_link_pair(
         pair = None
         prior = None
         authority = None
-    inserted_fwd = add_link(conn, a, b, relation, score)
-    inserted_rev = add_link(conn, b, a, relation, score)
+    inserted_fwd = add_link(conn, a, b, relation, score, _pair_managed=True)
+    inserted_rev = add_link(conn, b, a, relation, score, _pair_managed=True)
     inserted = inserted_fwd or inserted_rev
     pending = authority is not None and authority[0] == "pending"
     if inferred and not prior and inserted and authority is None:
@@ -245,6 +268,9 @@ def add_link_pair(
         conn.execute("INSERT INTO contradiction_authority (a, b, state) "
                      "VALUES (?, ?, 'confirmed') ON CONFLICT(a, b) "
                      "DO UPDATE SET state='confirmed'", pair)
+    elif relation == "contradicts" and not inferred:
+        conn.execute("INSERT OR IGNORE INTO contradiction_authority (a, b, state) "
+                     "VALUES (?, ?, 'confirmed')", pair)
     charge_event = ((authority is None and inserted and not prior) or pending
                     if relation == "contradicts" else inserted)
     if charge_event and apply_trust:
