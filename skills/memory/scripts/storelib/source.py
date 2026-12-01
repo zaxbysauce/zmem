@@ -914,6 +914,28 @@ def _bind_block_candidate(
     return span, kind
 
 
+_ADJACENT_CREDENTIAL_LABEL_RE = re.compile(
+    r"^[ \t]*(?:api[ _-]*key|secret|token|password|passwd|pwd|pass|"
+    r"private[ _-]*key|bearer|credential|passphrase|auth|authorization|"
+    r"hmac|signing[ _-]*key|session[ _-]*(?:key|token|cookie)|cookie|"
+    r"(?:ssh|gpg|pgp|aes|master|encryption|decryption|access|cipher|secret)"
+    r"[ _-]*key)[ \t]*(?:[:=]|$)",
+    re.IGNORECASE,
+)
+
+
+def _check_source_adjacent_lines(raw_lines: list[str], start: int, end: int) -> None:
+    """Refuse credential labels on the nearest nonblank line on either side."""
+    for indices in (range(start - 1, -1, -1), range(end, len(raw_lines))):
+        for index in indices:
+            line = raw_lines[index].rstrip()
+            if not line:
+                continue
+            if _ADJACENT_CREDENTIAL_LABEL_RE.match(line):
+                raise SourceRefusal("trusted source has a credential label adjacent to the excerpt")
+            break
+
+
 def _resolve_project_file_candidate(
     ref_path: str, anchor: sqlite3.Row, excerpt: str,
 ) -> tuple[str, str]:
@@ -947,8 +969,10 @@ def _resolve_project_file_candidate(
         raise SourceRefusal("trusted source unavailable")
     block_raw = "".join(raw_lines[off:off + block_len])
     redacted, count = redact_text(block_raw)
-    return _bind_block_candidate(block_raw, redacted, count, excerpt,
-                                 "project-file")
+    candidate = _bind_block_candidate(block_raw, redacted, count, excerpt,
+                                      "project-file")
+    _check_source_adjacent_lines(raw_lines, off, off + block_len)
+    return candidate
 
 
 def _scan_bind_in_text(
@@ -975,12 +999,14 @@ def _scan_bind_in_text(
         block_raw = "".join(raw_lines[i:i + block_len])
         red, count = redact_text(block_raw)
         if _normalise(red).splitlines() == _normalise(excerpt).splitlines():
-            matches.append((block_raw, red, count))
+            matches.append((i, block_raw, red, count))
     if len(matches) != 1:
         raise SourceRefusal(
             "trusted source must quote the excerpt exactly once")
-    block_raw, red, count = matches[0]
-    return _bind_block_candidate(block_raw, red, count, excerpt, kind)
+    start, block_raw, red, count = matches[0]
+    candidate = _bind_block_candidate(block_raw, red, count, excerpt, kind)
+    _check_source_adjacent_lines(raw_lines, start, start + block_len)
+    return candidate
 
 
 def _resolve_zcode_candidate(
@@ -1385,11 +1411,15 @@ def repair_from_evidence(
             (f"source_repair:{memory_id}", _json.dumps(entries)))
         if owns_tx:
             conn.commit()
-        return {"memory_id": memory_id, "evidence_id": evidence_id,
-                "mode": "apply", "restore_value": candidate,
-                "resolver": resolver_kind,
-                "verification_kind": verification_kind,
-                "verified": True, "applied": True}
+        result = {"memory_id": memory_id, "evidence_id": evidence_id,
+                  "mode": "apply", "restore_value": candidate,
+                  "resolver": resolver_kind,
+                  "verification_kind": verification_kind,
+                  "verified": True, "applied": True}
+        if verification_kind == "trusted_source":
+            result["warning"] = (
+                "A later rescan-secrets --apply can redact the restored value again.")
+        return result
     except BaseException:
         if owns_tx and conn.in_transaction:
             conn.rollback()

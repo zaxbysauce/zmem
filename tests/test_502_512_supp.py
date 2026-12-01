@@ -649,23 +649,36 @@ class BasicDecodeColonTests(unittest.TestCase):
         self.assertTrue(_classify_credential(
             {"content": "Authorization: Basic dXNlcjpwYXNzd29yZA=="}))
 
+    def test_bare_pass_preserves_assignment_across_line_boundaries(self) -> None:
+        from storelib.write import redact_text
+
+        for separator in ("\n", "\r\n", "\r", "\f", "\u2028", "\u2029"):
+            with self.subTest(separator=repr(separator)):
+                prefix = f"Release notes{separator}\tPASS : "
+                out, count = redact_text(prefix + "fixture12345")
+                self.assertEqual(count, 1)
+                self.assertEqual(out, prefix + "[REDACTED_SECRET]")
+                self.assertEqual(redact_text(out)[0], out)
+
     def test_pass_keyword_anchored(self) -> None:
-        # Final-critic finding 5 + r2 finding 4: the pass keyword is
-        # COMPOUND-KEY ONLY ((?<=[_-])pass) - ordinary words containing
-        # 'pass' survive, including the prose key shapes ('all checks
-        # pass: <8+ chars>', 'CI pass=') that the bare-key form redacted.
+        # The compound-key rule keeps its broad historic coverage. The
+        # bare-key extension is deliberately limited to an assignment at the
+        # start of a logical line, so prose-shaped status text still survives.
         from redaction import redact_secret_like_text
         for text in ("bypass=enabled_always", "compass: northbound",
                      "surpass=expected_values",
                      "all checks pass: test_suite_green",
-                     "CI pass=everything-ok",
-                     "pass=whatever123"):
+                      "CI pass=everything-ok",
+                      "  all checks pass: test_suite_green",
+                      "\tCI pass=everything-ok"):
             out, count = redact_secret_like_text(text)
             with self.subTest(text=text):
                 self.assertEqual(count, 0)
                 self.assertEqual(out, text)
         # Compound-key credentials still redact.
-        for text in ("DB_PASS=Sup3rSecret!99", "MY_PASS=abc12345"):
+        for text in ("DB_PASS=Sup3rSecret!99", "MY_PASS=abc12345",
+                     "pass=whatever123", " pass : CorrectHorse9!",
+                     "\tpass=anotherSecret9"):
             out, count = redact_secret_like_text(text)
             with self.subTest(text=text):
                 self.assertGreaterEqual(count, 1)
@@ -807,6 +820,8 @@ class TrustedSourceResolverTests(unittest.TestCase):
                 applied.stdout.strip().splitlines()[-1])
             self.assertEqual(payload["resolver"], "project-file")
             self.assertEqual(payload["verification_kind"], "trusted_source")
+            self.assertIn("rescan-secrets --apply", payload["warning"])
+            self.assertIn(payload["warning"], applied.stderr)
             self.assertIn(self.CANARY, _memory_content(db, memory_id))
             # The trusted_source meta entry carries NO raw value.
             pred_entries = json.loads(_meta(
@@ -854,6 +869,44 @@ class TrustedSourceResolverTests(unittest.TestCase):
             self.assertIsNotNone(successor)
             self.assertIn("restored_sha256", successor)
             self.assertNotIn("restored", successor)
+
+    def test_project_file_refuses_credential_labels_adjacent_to_excerpt(self) -> None:
+        for before, after in (("Password", self.LINE3), (self.LINE1, "Password")):
+            with self.subTest(before=before, after=after), tempfile.TemporaryDirectory(
+                    prefix="zmem-supp-resolver-label-") as temp:
+                root = Path(temp)
+                excerpt = f"canary fails rollback {self.CANARY} immediately"
+                env, memory_id = self._seed_source(root, [before, excerpt, after], excerpt)
+                db = root / "store.sqlite"
+                evidence_id = self._write_production_evidence(
+                    db, memory_id, excerpt, "notes.md", 1, "sess-supp")
+                initial = _memory_content(db, memory_id)
+                for mode in ("--preview", "--apply"):
+                    repaired = _run(root, "source", "repair", "--id", memory_id,
+                                    "--evidence-id", evidence_id, mode, extra_env=env)
+                    self.assertEqual(repaired.returncode, 1, repaired.stderr)
+                    self.assertIn("adjacent", repaired.stderr)
+                    self.assertNotIn(self.CANARY, repaired.stdout + repaired.stderr)
+                    self.assertEqual(_memory_content(db, memory_id), initial)
+
+    def test_transcript_gate_checks_only_adjacent_lines(self) -> None:
+        from storelib.source import SourceRefusal, _scan_bind_in_text
+
+        line = f"canary fails rollback {self.CANARY} immediately"
+        excerpt = "canary fails rollback [REDACTED_SECRET] immediately"
+        with self.assertRaisesRegex(SourceRefusal, "adjacent"):
+            _scan_bind_in_text(f"{self.LINE1}\n{line}\nPassword", excerpt, "zcode")
+        for label in ("Password", "Password:", "Session token:", "Token:\n "):
+            with self.subTest(label=label), self.assertRaisesRegex(SourceRefusal, "adjacent"):
+                _scan_bind_in_text(f"{label}\n{line}", excerpt, "zcode")
+        for context in ("Authored by the release team", "Use the bypass lane",
+                        "Session starts at noon", "[REDACTED_SECRET]"):
+            with self.subTest(context=context):
+                value, _ = _scan_bind_in_text(f"{context}\n{line}", excerpt, "zcode")
+                self.assertEqual(value, self.CANARY)
+        value, _ = _scan_bind_in_text(
+            f"{line}\n{self.LINE3}\nPassword", excerpt, "zcode")
+        self.assertEqual(value, self.CANARY)
 
     def test_apply_refuses_when_source_changes_under_lock(self) -> None:
         # R4-v2: apply re-resolves under the lock; a changed source refuses

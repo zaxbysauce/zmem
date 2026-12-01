@@ -2824,6 +2824,8 @@ def _dispatch_source_repair(args: "argparse.Namespace") -> None:
     except (SourceRefusal, ValueError, OSError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"[zmem] source repair: refused ({exc})", file=sys.stderr)
         sys.exit(1)
+    if "warning" in result:
+        print(f"[zmem] source repair: {result['warning']}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
     sys.exit(0)
 
@@ -3650,7 +3652,9 @@ def main():
                                help="context lines/turns (0..20; default: the parent --context, itself defaulting to 2)")
     # Issue #502 AC2: evidence-backed repair of a verified identifier.
     p_source_repair = source_sub.add_parser(
-        "repair", help="repair a redacted identifier from linked evidence")
+        "repair", help="repair a redacted identifier from linked evidence",
+        description="Trusted-source repair checks the quote and the nearest nonblank "
+                    "line on either side within the same file or transcript message.")
     p_source_repair.add_argument("--id", dest="memory_id", type=str,
                                  required=True, help="memory UUID")
     p_source_repair.add_argument("--evidence-id", dest="evidence_id",
@@ -3662,7 +3666,8 @@ def main():
                              help="report the proposed restoration; no write")
     repair_mode.add_argument("--apply", dest="repair_mode",
                              action="store_const", const="apply",
-                             help="restore the verified value")
+                             help="restore the verified value. Trusted-source repairs "
+                                  "can be redacted again by rescan-secrets --apply")
     # Issue #512 CF-4: persist a passage-verification record for the recall
     # hint. INTENTIONALLY WRITES (one meta record + generation bump).
     p_source_verify = source_sub.add_parser(

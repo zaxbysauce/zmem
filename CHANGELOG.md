@@ -20,6 +20,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   preserves decisions and constraints (#515).
 
 ### Fixed
+- Redact the value in a bare `pass` assignment at the start of a line.
+  Mid-line status prose such as `all checks pass: ...` stays intact (#545).
+- Trusted-source repair refuses credential labels in the source excerpt or
+  the nearest nonblank line before or after it in the same source
+  file or transcript message. A successful trusted-source
+  apply warns that a later `rescan-secrets --apply` can redact the value
+  again (#547).
 - Both store import paths verify the staged schema before replacing the
   destination. Restore rebuilds the staged search index from all rows,
   retains aged leases owned by live writers, and reports leftover recovery
