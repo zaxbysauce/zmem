@@ -94,13 +94,17 @@ class _BasicCredentialScannerPattern:
 
 
 _BASIC_CREDENTIAL_SCANNER = _BasicCredentialScannerPattern()
+_BARE_PASS_VALUE_SPAN_PATTERN = re.compile(
+    r"(?i)(?:\A|(?<=[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]))"
+    r"[ \t]*pass[ \t]*[:=][ \t]*(\S{8,})"
+)
 
 SECRET_CREDENTIAL_PATTERNS = [
     re.compile(r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)\s*[:=]\s*(\S{8,})"),
     # A bare pass key is limited to a logical-line assignment. This closes
     # the residual bare-key shape without treating prose such as CI pass=
     # or all checks pass: as a credential label.
-    re.compile(r"(?im)^[ \t]*pass[ \t]*[:=][ \t]*(\S{8,})"),
+    _BARE_PASS_VALUE_SPAN_PATTERN,
     # Authorization headers occur in prompts, rendered fences, and operation
     # transcripts.  Keep this ahead of the generic token patterns so the whole
     # credential (rather than an arbitrary suffix) is replaced consistently.
@@ -395,8 +399,8 @@ SECRET_PATTERNS = (
 # source_ref_unsafe_path) plus the shape names documented in SKILL.md's
 # capture-policy table; no parallel label mapping is kept here.
 
-# The key=value pattern is the ONE credential pattern with a captured VALUE
-# span (group 1). Reference it by this named constant, never by list position:
+# The broad key=value pattern has a captured VALUE span (group 1).
+# Reference it by this named constant at use sites:
 # a positional slice like ``SECRET_CREDENTIAL_PATTERNS[:1]`` would silently
 # change span semantics if the list were reordered (cubic review round).
 KEYVALUE_VALUE_SPAN_PATTERN = SECRET_CREDENTIAL_PATTERNS[0]
@@ -407,7 +411,8 @@ KEYVALUE_VALUE_SPAN_PATTERN = SECRET_CREDENTIAL_PATTERNS[0]
 # positional slice, which would silently flip span semantics when the
 # credential list is reordered.
 _VALUE_SPAN_PATTERNS = frozenset(
-    (KEYVALUE_VALUE_SPAN_PATTERN,) + tuple(SECRET_COMMAND_PATTERNS))
+    (KEYVALUE_VALUE_SPAN_PATTERN, _BARE_PASS_VALUE_SPAN_PATTERN)
+    + tuple(SECRET_COMMAND_PATTERNS))
 
 
 def _value_span_replacement(match: "re.Match[str]") -> str:

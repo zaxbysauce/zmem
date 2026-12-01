@@ -3653,8 +3653,8 @@ def main():
     # Issue #502 AC2: evidence-backed repair of a verified identifier.
     p_source_repair = source_sub.add_parser(
         "repair", help="repair a redacted identifier from linked evidence",
-        description="Trusted-source repair checks the quote and one adjacent source "
-                    "line on either side for credential labels.")
+        description="Trusted-source repair checks the quote and the nearest nonblank "
+                    "line on either side within the same file or transcript message.")
     p_source_repair.add_argument("--id", dest="memory_id", type=str,
                                  required=True, help="memory UUID")
     p_source_repair.add_argument("--evidence-id", dest="evidence_id",

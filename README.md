@@ -1786,6 +1786,15 @@ committed snapshot up to a full sync-repo read/write loop: see
 
 ## Security notes
 
+Use `store.py source repair --id <memory-id> --evidence-id <evidence-id>
+--preview` to inspect an evidence-backed identifier repair before applying it.
+Use `--apply` in place of `--preview` to write the repair. Trusted-source repair
+checks the quoted excerpt and the nearest nonblank line on each side in the
+same file or transcript message. The neighboring-line check recognizes
+standalone labels and fields starting with a credential label. A successful trusted-source
+apply warns that a later `store.py rescan-secrets --apply` can redact the
+restored value again.
+
 - The store is a **local plaintext SQLite file**. Do not store secrets, credentials,
   or PII in it. The write-time secret scanner is an advisory heuristic (regex +
   entropy), **not a guarantee**.

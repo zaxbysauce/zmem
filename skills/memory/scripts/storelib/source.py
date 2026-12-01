@@ -914,11 +914,26 @@ def _bind_block_candidate(
     return span, kind
 
 
+_ADJACENT_CREDENTIAL_LABEL_RE = re.compile(
+    r"^[ \t]*(?:api[ _-]*key|secret|token|password|passwd|pwd|pass|"
+    r"private[ _-]*key|bearer|credential|passphrase|auth|authorization|"
+    r"hmac|signing[ _-]*key|session[ _-]*(?:key|token|cookie)|cookie|"
+    r"(?:ssh|gpg|pgp|aes|master|encryption|decryption|access|cipher|secret)"
+    r"[ _-]*key)[ \t]*(?:[:=]|$)",
+    re.IGNORECASE,
+)
+
+
 def _check_source_adjacent_lines(raw_lines: list[str], start: int, end: int) -> None:
-    """Refuse credential labels one physical line either side of the quote."""
-    adjacent = raw_lines[max(0, start - 1):start] + raw_lines[end:end + 1]
-    if any(_CREDENTIAL_PROSE_RE.search(line.replace(MARKER, " ")) for line in adjacent):
-        raise SourceRefusal("trusted source has a credential label adjacent to the excerpt")
+    """Refuse credential labels on the nearest nonblank line on either side."""
+    for indices in (range(start - 1, -1, -1), range(end, len(raw_lines))):
+        for index in indices:
+            line = raw_lines[index].rstrip()
+            if not line:
+                continue
+            if _ADJACENT_CREDENTIAL_LABEL_RE.match(line):
+                raise SourceRefusal("trusted source has a credential label adjacent to the excerpt")
+            break
 
 
 def _resolve_project_file_candidate(

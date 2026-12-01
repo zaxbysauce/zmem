@@ -649,6 +649,17 @@ class BasicDecodeColonTests(unittest.TestCase):
         self.assertTrue(_classify_credential(
             {"content": "Authorization: Basic dXNlcjpwYXNzd29yZA=="}))
 
+    def test_bare_pass_preserves_assignment_across_line_boundaries(self) -> None:
+        from storelib.write import redact_text
+
+        for separator in ("\n", "\r\n", "\r", "\f", "\u2028", "\u2029"):
+            with self.subTest(separator=repr(separator)):
+                prefix = f"Release notes{separator}\tPASS : "
+                out, count = redact_text(prefix + "fixture12345")
+                self.assertEqual(count, 1)
+                self.assertEqual(out, prefix + "[REDACTED_SECRET]")
+                self.assertEqual(redact_text(out)[0], out)
+
     def test_pass_keyword_anchored(self) -> None:
         # The compound-key rule keeps its broad historic coverage. The
         # bare-key extension is deliberately limited to an assignment at the
@@ -885,6 +896,14 @@ class TrustedSourceResolverTests(unittest.TestCase):
         excerpt = "canary fails rollback [REDACTED_SECRET] immediately"
         with self.assertRaisesRegex(SourceRefusal, "adjacent"):
             _scan_bind_in_text(f"{self.LINE1}\n{line}\nPassword", excerpt, "zcode")
+        for label in ("Password", "Password:", "Session token:", "Token:\n "):
+            with self.subTest(label=label), self.assertRaisesRegex(SourceRefusal, "adjacent"):
+                _scan_bind_in_text(f"{label}\n{line}", excerpt, "zcode")
+        for context in ("Authored by the release team", "Use the bypass lane",
+                        "Session starts at noon", "[REDACTED_SECRET]"):
+            with self.subTest(context=context):
+                value, _ = _scan_bind_in_text(f"{context}\n{line}", excerpt, "zcode")
+                self.assertEqual(value, self.CANARY)
         value, _ = _scan_bind_in_text(
             f"{line}\n{self.LINE3}\nPassword", excerpt, "zcode")
         self.assertEqual(value, self.CANARY)
