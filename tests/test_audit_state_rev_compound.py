@@ -9,13 +9,16 @@ throwaway child-process store; the revision is read from its ``memory``
 table.
 
   (a) LINK + TAG PROPAGATION -- ``store.py add`` a row that links to an
-      existing neighbour by a TRUST-BEARING relation (``contradicts``: the
-      rows disagree on negation polarity) and whose tags propagate into it:
-      TWO statements on the neighbour today (the trust delta, then the tag
-      merge) -> +2.  The neighbour's revision must rise by EXACTLY 1, and
-      its trust value AND its merged tags must both be correct (a fold that
-      drops either half fails).  The NEW row's own endpoint takes ONE state
-      write of its own, so its revision must be exactly 1.
+      existing neighbour by an automatic ``contradicts`` relation (the rows
+      disagree on negation polarity) and whose tags propagate into it.  AMENDED
+      at the rebase onto main ``c8ef40fb``: upstream #509 made an automatic
+      contradiction INFERRED -- recorded with a ``pending`` authority row and
+      NO trust event on either endpoint -- so the fold under test is the tag
+      merge alone.  The neighbour's revision must rise by EXACTLY 1 with its
+      merged tags correct, its trust UNCHANGED and the authority row
+      ``pending``; the NEW row's revision must not move at all (the pass
+      writes none of its watched fields).  A pass that re-introduces the
+      trust charge, or that splits the tag merge, fails here.
   (b) EPISODE CLOSE, dedup-into-member -- ``store.py episode-close
       --summary`` whose generated summary dedups INTO an existing MEMBER:
       the dedup fold (its metadata UPDATE and the support trust delta) plus
@@ -75,8 +78,8 @@ MEMBER_ID = "d4000000-0000-4000-8000-00000000c001"
 # The link-pass neighbour pair: 11 shared content tokens, one new one
 # ("never") and one new tag ("beta") -> lexical Jaccard 11/14 = 0.786 (above
 # the 0.75 link threshold, below the 0.85 dedup threshold); the rows
-# disagree on negation polarity, so the link is TRUST-BEARING ("contradicts",
-# -0.10 on each endpoint).
+# disagree on negation polarity, so the link is an automatic "contradicts"
+# (inferred, uncharged).
 NEIGHBOR_CONTENT = ("alpha bravo charlie delta echo foxtrot golf hotel india "
                     "juliet kilo mike")
 NEW_CONTENT = ("alpha bravo charlie delta echo foxtrot golf hotel india "
@@ -279,36 +282,41 @@ class _CompoundWriteCase(unittest.TestCase):
         rev_before = self._rev(tmp, neighbour)
         self._eq(rev_before, 0, "a",
                  "a fresh row must start at revision 0")
-        # The new row links to the neighbour by a TRUST-BEARING relation and
-        # carries a tag the neighbour does not have yet.
+        # AMENDED (CHECK_WRONG, rebase onto main c8ef40fb): upstream #509 made an
+        # AUTOMATIC contradiction INFERRED -- the edge is recorded and its
+        # authority row left 'pending'; no trust is charged on either endpoint
+        # until it is confirmed. The fold under test is therefore the tag merge
+        # alone, and this leg pins BOTH halves of that rule.
         new_id = self._add(tmp, NEW_CONTENT, tags="alpha,beta")
         relations = [r[0] for r in self._q(
             tmp, "SELECT relation FROM memory_link WHERE src_id=? AND "
                  "dst_id=?", (new_id, neighbour))]
         self._in("contradicts", relations, "a",
-                 "the fixture must create a TRUST-BEARING link (the relation "
-                 "carries the -0.10 trust event)")
+                 "the fixture must create an automatic contradiction link")
+        self._eq(self._q(
+            tmp, "SELECT state FROM contradiction_authority WHERE a=? AND b=?",
+            tuple(sorted((new_id, neighbour))))[0][0], "pending", "a",
+            "an automatic contradiction must be recorded as PENDING authority "
+            "(inferred: uncharged until confirmed)")
         after = self._state(tmp, neighbour)
-        self._eq(after["trust_score"], 0.9, "a",
-                 "the neighbour's trust must carry the -0.10 contradiction "
-                 "event (1.0 -> 0.90)", places=9)
+        self._eq(after["trust_score"], 1.0, "a",
+                 "the neighbour's trust must be UNCHANGED: an inferred "
+                 "contradiction carries no trust event", places=9)
         neighbour_tags = self._tag_set(after["tags"])
         self._in("beta", neighbour_tags, "a",
                  "the neighbour's tags must carry the propagated tag 'beta'")
         self._in("alpha", neighbour_tags, "a",
                  "the neighbour's own tag must survive the merge")
         self._expect_rev(tmp, neighbour, rev_before + 1, "a",
-            "ONE logical write (the link pass: the neighbour's trust delta "
-            "AND its tag merge)")
-        # The NEW row's own endpoint: ONE state write of its own (its single
-        # adjust_trust statement for the contradiction event).
+            "ONE logical write (the link pass: the neighbour's tag merge)")
+        # The NEW row's own endpoint: the pass writes none of its watched
+        # fields, so its revision does not move at all.
         new_state = self._state(tmp, new_id)
-        self._eq(new_state["trust_score"], 0.9, "a",
-                 "the new row must carry its own -0.10 contradiction event",
-                 places=9)
-        self._expect_rev(tmp, new_id, 1, "a",
-            "the NEW row's own endpoint (ONE state write: its single "
-            "adjust_trust statement for the contradiction event)")
+        self._eq(new_state["trust_score"], 1.0, "a",
+                 "the new row must carry no trust event for an inferred "
+                 "contradiction", places=9)
+        self._expect_rev(tmp, new_id, 0, "a",
+            "the NEW row's own endpoint (no state write in the link pass)")
 
     # -- (b) episode close, dedup into a member -------------------------
     def test_episode_close_dedup(self):
