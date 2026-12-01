@@ -109,7 +109,10 @@ class StateRevisionUnitTest(unittest.TestCase):
         self.assertEqual(present["state_rev"], 17)
         # 1 << 64 is an integer but cannot be stored in a SQLite INTEGER column:
         # the wire lane refuses it as malformed rather than letting it overflow at bind time.
-        for invalid in (True, 1.0, "1", -1, 1 << 64):
+        # 1 << 63 is exactly one above the storable maximum: the bound must be EXACT, so the
+        # boundary is pinned as a literal here, never derived from STATE_REV_MAX (a derived
+        # value would drift with the constant and let an off-by-one bound survive).
+        for invalid in (True, 1.0, "1", -1, 1 << 63, 1 << 64):
             with self.subTest(state_rev=invalid):
                 with self.assertRaisesRegex(ValueError, "state_rev"):
                     sync._validate_sync_row(dict(row, state_rev=invalid))

@@ -643,10 +643,12 @@ class DatasetExportTest(_StoreCase):
         self.seed_row(_rid(225), "project:state-rev", "state revision row")
         baseline = self.export("state-rev-exp", "--namespace",
                                "project:state-rev")
-        # 1 << 64 is an integer that cannot be stored in a SQLite INTEGER column:
-        # the dataset lane refuses it cleanly (a DatasetError) instead of
-        # escaping as an OverflowError at bind time.
-        for index, invalid in enumerate(("abc", -1, True, 1.5, 1 << 64)):
+        # 1 << 63 is exactly one above the storable maximum (the bound must be EXACT; the
+        # boundary is a literal, never derived from STATE_REV_MAX), and 1 << 64 is an
+        # integer that cannot be stored in a SQLite INTEGER column: the dataset lane
+        # refuses both cleanly (a DatasetError) instead of escaping as an OverflowError
+        # at bind time.
+        for index, invalid in enumerate(("abc", -1, True, 1.5, 1 << 63, 1 << 64)):
             with self.subTest(state_rev=invalid):
                 dataset = os.path.join(self.tmp, f"invalid-state-rev-{index}")
                 shutil.copytree(baseline, dataset)
