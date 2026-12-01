@@ -49,6 +49,11 @@ gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gate)
 
 
+def _display_diagnostic(output: str) -> str:
+    """Keep captured text from being parsed as a GitHub workflow command."""
+    return output.replace("::", ": :")
+
+
 class _FixtureRepoTest(unittest.TestCase):
     """Shared synthetic-fixture plumbing: temp dir + pinned-identity git."""
 
@@ -63,7 +68,8 @@ class _FixtureRepoTest(unittest.TestCase):
             cwd=str(repo), capture_output=True, text=True, timeout=60)
         self.assertEqual(
             r.returncode, 0,
-            f"fixture git {' '.join(args)} failed:\n{r.stderr}")
+            f"fixture git {' '.join(args)} failed:\n"
+            f"{_display_diagnostic(r.stderr)}")
 
     def _git_out(self, repo: Path, *args: str) -> str:
         r = subprocess.run(
@@ -71,7 +77,8 @@ class _FixtureRepoTest(unittest.TestCase):
             cwd=str(repo), capture_output=True, text=True, timeout=60)
         self.assertEqual(
             r.returncode, 0,
-            f"fixture git {' '.join(args)} failed:\n{r.stderr}")
+            f"fixture git {' '.join(args)} failed:\n"
+            f"{_display_diagnostic(r.stderr)}")
         return r.stdout
 
     def _emit(self, repo: Path) -> None:
@@ -83,13 +90,31 @@ class _FixtureRepoTest(unittest.TestCase):
             capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT))
         self.assertEqual(
             r.returncode, 0,
-            f"fixture --emit-manifest failed:\n{r.stdout}\n{r.stderr}")
+            f"fixture --emit-manifest failed:\n"
+            f"{_display_diagnostic(r.stdout)}\n"
+            f"{_display_diagnostic(r.stderr)}")
 
     def _freshness(self, repo: Path, base: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [PYTHON, str(GATE_PY), "--check-manifest-freshness",
              "--base", base, "--repo-root", str(repo)],
             capture_output=True, text=True, timeout=120, cwd=str(REPO_ROOT))
+
+
+class DiagnosticDisplayTest(unittest.TestCase):
+    def test_display_diagnostic_neutralizes_workflow_commands(self) -> None:
+        raw_output = (
+            "ordinary output\n::error::spoofed failure\n"
+            "::notice::spoofed notice")
+
+        displayed = _display_diagnostic(raw_output)
+
+        self.assertEqual(
+            displayed.splitlines(),
+            ["ordinary output", ": :error: :spoofed failure",
+             ": :notice: :spoofed notice"])
+        self.assertFalse(
+            any(line.startswith("::") for line in displayed.splitlines()))
 
 
 class EqualVersionStaleManifestTest(_FixtureRepoTest):
@@ -156,7 +181,8 @@ class EqualVersionStaleManifestTest(_FixtureRepoTest):
             r.returncode, 1,
             "an equal-version change that re-emits release-manifest.json "
             "and leaves the tree out of sync with the recorded digests "
-            f"must fail the gate:\n{r.stdout}\n{r.stderr}")
+            f"must fail the gate:\n{_display_diagnostic(r.stdout)}\n"
+            f"{_display_diagnostic(r.stderr)}")
 
 
 class NewManifestAtHeadTest(_FixtureRepoTest):
@@ -219,11 +245,13 @@ class NewManifestAtHeadTest(_FixtureRepoTest):
         self.assertEqual(
             r.returncode, 0,
             "a release-prep change that ADDS a canonical manifest must "
-            f"pass the freshness gate:\n{combined}")
+            f"pass the freshness gate:\n{_display_diagnostic(combined)}")
         self.assertIn(
             "counted as bumped", combined,
             "the new manifest must be disclosed as a counted bump")
-        self.assertIn("release manifest fresh", combined)
+        self.assertIn(
+            "release manifest fresh", combined,
+            _display_diagnostic(combined))
         self.assertNotIn(
             "failing closed", combined,
             "absent-at-base is an addition, not a version-read failure")
@@ -293,7 +321,7 @@ class RealRepoEqualVersionVerifyTest(unittest.TestCase):
         self.assertEqual(
             r.returncode, 0,
             "the real repo's manifest is fresh, so the equal-version "
-            f"verify must pass:\n{combined}")
+            f"verify must pass:\n{_display_diagnostic(combined)}")
         self.assertNotIn(
             "not a release-prep change", combined,
             "an equal-version base must not take the skip path — the "
