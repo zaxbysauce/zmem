@@ -1783,6 +1783,15 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             if started_tx and conn.in_transaction:
                 if merge_written:
                     _commit(conn)
+                    # #568 installed procedures fingerprint the trust, confidence
+                    # and tags of their source rows. The forward merge above is the
+                    # one ingest write that changes those fields on an EXISTING row,
+                    # so the source changed: reconcile the installations that cite
+                    # it, as the update command does. Only after the commit, so a
+                    # rolled-back merge retires nothing. The helper reports its
+                    # own failures on stderr and never raises.
+                    from storelib.procedure_cli import reconcile_after_source_change
+                    reconcile_after_source_change(conn, mid)
                 else:
                     conn.rollback()
             return "skipped"

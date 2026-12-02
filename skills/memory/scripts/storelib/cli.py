@@ -7546,7 +7546,14 @@ def main():
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
                 _session_write_marker(source_ref)
+                # #568 binds an installation to the substantive fields of its
+                # source rows. A dedup fold tombstones args.id and merges the
+                # change into a DIFFERENT live row (write.py: the keeper's
+                # confidence, signal, tags and taint are rewritten), so the
+                # keeper's installations must be reconciled as well.
                 procedure_cli.reconcile_after_source_change(conn, args.id)
+                if str(res) != args.id:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     print(json.dumps({
                         "id": str(res),
