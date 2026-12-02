@@ -124,7 +124,11 @@ def _require_text(name: str, value: object, *, max_length: int = 2000) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > max_length:
         raise ProcedureError(f"{name} must be non-empty text up to {max_length} characters")
     if (
-        any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in value)
+        any(
+            unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}
+            or (unicodedata.category(char) == "Cf" and char not in {"\u200c", "\u200d"})
+            for char in value
+        )
         or redact_secret_like_text(value)[1]
     ):
         raise ProcedureError(f"{name} contains control characters or credential-like text")
@@ -828,7 +832,14 @@ def inventory_installed_procedures(
                     {"path": str(child), "procedure_id": procedure_id, "status": "missing_skill"}
                 )
                 continue
-            if not _matches_installation(child, recorded):
+            try:
+                matches = _matches_installation(child, recorded)
+            except OSError:
+                # Inventory is best-effort: an unreadable owned path must not
+                # prevent later entries from being inspected. Retirement keeps
+                # this error as a failed/retryable operation instead.
+                matches = False
+            if not matches:
                 records.append(
                     {"path": str(child), "procedure_id": procedure_id, "status": "modified"}
                 )

@@ -1827,10 +1827,11 @@ restored value again.
 - Review skill promotion before writing it. `promote --confirm` writes into the
   host skill surfaces and should stay a reviewed step, not an automatic one.
 - For procedures backed by repeated successful use and a counterexample,
-  record successful uses with `store.py operation-feedback --session-id SESSION_ID
+  record each use with `store.py operation-feedback --session-id SESSION_ID
   --event-id EVENT_ID --operation-token OPERATION_TOKEN --outcome success
-  --evidence-id EVIDENCE_ID`. The evidence ID must come from the same session
-  as its feedback. Create a draft with
+  --evidence-id EVIDENCE_ID`. Record counterexamples with the same command
+  and `--outcome failure`. Each evidence ID must come from the session
+  that produced its outcome. Create a draft with
   `store.py procedure create --namespace project:my-project --title "Run the tests"
   --trigger "After editing the project" --step "Run pytest" --verification
   "All tests pass" --source-memory-id SOURCE_ID --counterexample-memory-id COUNTEREXAMPLE_ID`.

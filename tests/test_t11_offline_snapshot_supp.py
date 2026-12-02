@@ -419,18 +419,33 @@ def test_scoped_snapshot_compacts_real_vector_schema_and_preserves_pair_on_load_
         from storelib.schema import _vec0_create_sql
 
         src = t11._seed_store(
-            os.path.join(data_dir, "src"), [("user:global", "vector row " + _marker())])
+            os.path.join(data_dir, "src"),
+            [("user:global", "vector row " + _marker()),
+             ("project:denied", "denied vector row " + _marker())])
+        denied_vector = struct.pack("3f", 0.1234567, -0.7654321, 0.3141592)
+        orphan_vector = struct.pack("3f", -0.456789, 0.271828, 0.987654)
         conn = sqlite3.connect(src)
         try:
             rekey.load_vec_extension(conn)
             conn.execute("DROP TABLE IF EXISTS memory_vec")
             conn.execute(_vec0_create_sql(3))
-            (memory_id,) = conn.execute("SELECT id FROM memory").fetchone()
+            (memory_id,) = conn.execute(
+                "SELECT id FROM memory WHERE namespace='user:global'").fetchone()
+            (denied_id,) = conn.execute(
+                "SELECT id FROM memory WHERE namespace='project:denied'").fetchone()
             conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (1, ?, ?)",
                          (struct.pack("3f", 1.0, 0.0, 0.0), memory_id))
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (2, ?, ?)",
+                         (denied_vector, denied_id))
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (3, ?, ?)",
+                         (orphan_vector, "orphan-vector-id"))
+            (ddl,) = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone()
             conn.commit()
         finally:
             conn.close()
+        source_bytes = Path(src).read_bytes()
+        assert denied_vector in source_bytes and orphan_vector in source_bytes
 
         options = dict(source_store=src, env=dict(os.environ),
                        authorized_namespaces=frozenset({"user:global"}))
@@ -438,9 +453,14 @@ def test_scoped_snapshot_compacts_real_vector_schema_and_preserves_pair_on_load_
         conn = sqlite3.connect(output)
         try:
             rekey.load_vec_extension(conn)
-            assert conn.execute("SELECT memory_id FROM memory_vec WHERE rowid=1").fetchone() == (memory_id,)
+            assert conn.execute("SELECT rowid, memory_id FROM memory_vec").fetchall() == [(1, memory_id)]
+            assert conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone() == (ddl,)
         finally:
             conn.close()
+        snapshot_bytes = output.read_bytes()
+        assert denied_vector not in snapshot_bytes
+        assert orphan_vector not in snapshot_bytes
         meta = output.with_name("snapshot.meta.json")
         old_pair = output.read_bytes(), meta.read_bytes()
 

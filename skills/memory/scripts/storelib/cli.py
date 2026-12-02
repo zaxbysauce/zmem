@@ -8073,6 +8073,9 @@ def main():
                 else:
                     try:
                         cadence_report = organize(conn, force=False)
+                        if not (cadence_report.get("skipped_by_cadence_gate") or
+                                cadence_report.get("idle_skipped")):
+                            procedure_cli.reconcile_after_source_change(conn)
                         cadence_card_counts = (
                             cadence_report.get("entity_cards")
                             if isinstance(cadence_report, dict) else None)

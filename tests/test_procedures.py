@@ -213,13 +213,14 @@ class ProcedureLifecycleTests(unittest.TestCase):
         reconcile_installed_procedures(self.conn, procedure.id)
         self.assertEqual(procedure_status(self.conn, procedure.id)[0], "revoked")
 
-    def test_rekey_cli_retires_linked_install_after_the_namespace_commit(self) -> None:
+    def _seed_cli_installed_procedure(self):
         db = self.root / "maintenance.sqlite"
         command = [sys.executable, str(STORE_SCRIPTS / "store.py")]
         env = dict(
             os.environ, ZMEM_STORE=str(db), ZMEM_DATA=str(self.root),
             ZMEM_MODELS_DIR=str(self.root / "no-models"), ZMEM_MODEL_AUTODOWNLOAD="0",
-            ZMEM_CAPTURE_MODE="manual", ZMEM_AUTO_REKEY="0",
+            ZMEM_CAPTURE_MODE="manual", ZMEM_AUTO_REKEY="0", ZMEM_ORGANIZE_IDLE_HOURS="0",
+            ZMEM_BACKUP_DIR=str(self.root / "backups"),
         )
         subprocess.run(
             [*command, "add", "--content", "Initialize the maintenance test database.",
@@ -240,7 +241,10 @@ class ProcedureLifecycleTests(unittest.TestCase):
             with patch.object(self, "conn", conn):
                 procedure = self.make_procedure()
                 [installed] = self.approve_and_install(procedure, self.root / "skills-rekey")
+        return command, env, db, procedure.id, installed
 
+    def test_rekey_cli_retires_linked_install_after_the_namespace_commit(self) -> None:
+        command, env, db, procedure_id, installed = self._seed_cli_installed_procedure()
         rekey = [*command, "rekey-namespace", "--from", "project:alpha", "--to", "project:beta"]
         subprocess.run([*rekey, "--dry-run"], env=env, check=True, timeout=60)
         self.assertTrue(installed.is_dir())
@@ -252,7 +256,24 @@ class ProcedureLifecycleTests(unittest.TestCase):
             ).fetchone()[0], "project:beta")
             (archive,) = conn.execute(
                 "SELECT retired_path FROM procedure_installation_history WHERE procedure_id=?",
-                (procedure.id,),
+                (procedure_id,),
+            ).fetchone()
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+
+    def test_session_cadence_retires_linked_stale_install(self) -> None:
+        command, env, db, procedure_id, installed = self._seed_cli_installed_procedure()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "UPDATE memory SET content='changed before organize' WHERE id='success-one'",
+            )
+            conn.commit()
+        self.assertTrue(installed.is_dir())
+        subprocess.run([*command, "session-cadence"], env=env, check=True, timeout=60)
+        self.assertFalse(installed.exists())
+        with closing(sqlite3.connect(db)) as conn:
+            (archive,) = conn.execute(
+                "SELECT retired_path FROM procedure_installation_history WHERE procedure_id=?",
+                (procedure_id,),
             ).fetchone()
         self.assertTrue((Path(archive) / "SKILL.md").is_file())
 
@@ -550,6 +571,46 @@ class ProcedureLifecycleTests(unittest.TestCase):
                         source_memory_ids=["success-one"],
                         counterexample_memory_ids=["counterexample"],
                     )
+
+    def test_script_join_controls_are_preserved(self) -> None:
+        title = "श‌क्ति‍ मार्ग"
+        procedure = create_procedure(
+            self.conn,
+            namespace="project:alpha",
+            title=title,
+            trigger="When a deployment changes the persisted schema",
+            steps=["Inspect the schema delta."],
+            verification="Confirm the rollback and read paths in staging.",
+            source_memory_ids=["success-one", "success-two"],
+            counterexample_memory_ids=["counterexample"],
+        )
+        self.assertIn(title, render_procedure_skill(procedure))
+        skill_name = procedures._safe_skill_name(title, procedure.id)
+        self.assertNotIn("\u200c", skill_name)
+        self.assertNotIn("\u200d", skill_name)
+
+    def test_inventory_continues_after_unreadable_owned_path(self) -> None:
+        procedure = self.make_procedure()
+        first_root = self.root / "skills-inventory-first"
+        second_root = self.root / "skills-inventory-second"
+        self.approve_and_install(procedure, first_root)
+        self.approve_and_install(procedure, second_root)
+        original = procedures._matches_installation
+        calls = 0
+
+        def unreadable_once(path, recorded):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("simulated locked manifest")
+            return original(path, recorded)
+
+        with patch.object(procedures, "_matches_installation", side_effect=unreadable_once):
+            records = inventory_installed_procedures(
+                self.conn, skills_dirs=[first_root, second_root]
+            )
+        self.assertEqual([item["status"] for item in records], ["modified", "current"])
+        self.assertEqual(calls, 2)
 
     def test_extra_file_alone_blocks_retirement_without_touching_skill(self) -> None:
         procedure = self.make_procedure()

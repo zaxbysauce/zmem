@@ -271,16 +271,35 @@ def build_snapshot(*, source_store: str | None = None,
         # VACUUM; load it when present so vector-compatible stores keep their
         # existing schema. If a vector store cannot load its module, fail the
         # refresh rather than publishing an uncompacted privacy downgrade.
-        has_vec = out.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
+        vec_schema = out.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
             "AND name='memory_vec'").fetchone()
-        if has_vec:
+        if vec_schema:
             from storelib.rekey import load_vec_extension  # noqa: PLC0415
             try:
                 load_vec_extension(out)
             except Exception as exc:
                 raise ValueError(
                     "snapshot vector schema could not be loaded for compaction") from exc
+            # sqlite-vec can leave deleted embeddings in its live chunk BLOBs,
+            # even after VACUUM. Recreate the original virtual table using only
+            # vectors belonging to surviving memory rows, then compact away the
+            # old shadow tables. Preserve rowids and the original dimension/DDL.
+            try:
+                out.execute(
+                    "CREATE TEMP TABLE snapshot_vectors AS "
+                    "SELECT v.rowid AS vector_rowid, v.embedding, v.memory_id "
+                    "FROM memory_vec AS v WHERE EXISTS "
+                    "(SELECT 1 FROM memory AS m WHERE m.id = v.memory_id)")
+                out.execute("DROP TABLE memory_vec")
+                out.execute(vec_schema[0])
+                out.execute(
+                    "INSERT INTO memory_vec(rowid, embedding, memory_id) "
+                    "SELECT vector_rowid, embedding, memory_id FROM snapshot_vectors")
+                out.execute("DROP TABLE snapshot_vectors")
+                out.commit()
+            except sqlite3.Error as exc:
+                raise ValueError("snapshot vector scope rebuild failed") from exc
         try:
             out.execute("VACUUM")
         except sqlite3.Error as exc:
