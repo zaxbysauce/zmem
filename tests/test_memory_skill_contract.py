@@ -1,0 +1,168 @@
+"""Keep the compact memory entry point and active CLI examples coherent."""
+from __future__ import annotations
+
+import ast
+import re
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills" / "memory" / "SKILL.md"
+REFERENCES = SKILL.parent / "references"
+CLI_REFERENCE = REFERENCES / "cli-reference.md"
+HISTORICAL_OVERLAY = REFERENCES / "historical-overlay.md"
+FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
+FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]*)")
+INVOCATION_RE = re.compile(
+    r"^\s*<interpreter>\s+<(?P<script>store|doctor)\.py>\s+(?P<args>.+?)\s*$"
+)
+STORE_CLI = SKILL.parent / "scripts" / "storelib" / "cli.py"
+DOCTOR_CLI = SKILL.parent / "scripts" / "doctor.py"
+
+
+def _literal_long_options(tree: ast.AST, parser_name: str) -> set[str]:
+    """Collect literal long options attached to one argparse parser variable."""
+    options: set[str] = set()
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_argument"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == parser_name
+        ):
+            continue
+        for argument in node.args:
+            if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                if argument.value.startswith("--"):
+                    options.add(argument.value)
+    return options
+
+
+def _recall_long_options() -> set[str]:
+    """Options on the recall subparser, including its shared parent flags."""
+    tree = ast.parse(STORE_CLI.read_text(encoding="utf-8"), filename=str(STORE_CLI))
+    recall_parser: str | None = None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        if not (
+            isinstance(call.func, ast.Name)
+            and call.func.id == "_add_parser"
+            and call.args
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value == "recall"
+        ):
+            continue
+        recall_parser = next(
+            (target.id for target in node.targets if isinstance(target, ast.Name)), None
+        )
+        if recall_parser:
+            break
+    if recall_parser is None:
+        raise AssertionError("store.py recall parser declaration was not found")
+    return (
+        {"--help"}
+        | _literal_long_options(tree, recall_parser)
+        | _literal_long_options(tree, "_auto_rekey_parent")
+    )
+
+
+def _doctor_long_options() -> set[str]:
+    """Options on the standalone doctor parser."""
+    tree = ast.parse(DOCTOR_CLI.read_text(encoding="utf-8"), filename=str(DOCTOR_CLI))
+    return {"--help"} | _literal_long_options(tree, "ap")
+
+
+def _documented_invocations() -> dict[str, list[set[str]]]:
+    """Map each active example to the actual entrypoint/subcommand it calls."""
+    text = CLI_REFERENCE.read_text(encoding="utf-8")
+    result: dict[str, list[set[str]]] = {"store.py recall": [], "doctor.py": []}
+    for block in FENCE_RE.findall(text):
+        for line in block.splitlines():
+            invocation = INVOCATION_RE.match(line)
+            if invocation is None:
+                continue
+            script = invocation.group("script")
+            args = invocation.group("args")
+            if script == "store":
+                tokens = args.split()
+                if not tokens or tokens[0] != "recall":
+                    raise AssertionError("documented store.py example must name its subcommand")
+                result["store.py recall"].append(set(FLAG_RE.findall(args)))
+            else:
+                result["doctor.py"].append(set(FLAG_RE.findall(args)))
+    return result
+
+
+class MemorySkillContractTests(unittest.TestCase):
+    def test_front_door_stays_compact_and_links_existing_references(self) -> None:
+        text = SKILL.read_text(encoding="utf-8")
+        self.assertLess(
+            len(text.splitlines()),
+            500,
+            "SKILL.md is the short entry point; keep detailed guidance in references",
+        )
+        self.assertTrue(CLI_REFERENCE.is_file())
+        self.assertTrue(HISTORICAL_OVERLAY.is_file())
+        self.assertIn("references/cli-reference.md", text)
+        self.assertIn("references/historical-overlay.md", text)
+
+    def test_schema_16_contract_remains_in_the_front_door(self) -> None:
+        text = SKILL.read_text(encoding="utf-8")
+        self.assertIn("Schema 16", text)
+        self.assertIn("UPGRADE-REQUIRED", text)
+        self.assertIn("entity kinds v2", text)
+        for kind in (
+            "person", "project", "tool", "preference", "host", "service",
+            "model", "repo", "file", "command", "error_class", "other",
+        ):
+            self.assertIn(f"`{kind}`", text)
+        self.assertIn("ZMEM_ALLOW_NEWER_SCHEMA=1", text)
+        self.assertRegex(text, r"`entity_card`[^.]{0,160}?REJECT")
+        self.assertIn("FORWARD_COMPAT_SCHEMA_VERSION", text)
+        self.assertIn("deliberately stays 15", text)
+
+    def test_active_cli_examples_use_argparse_options(self) -> None:
+        examples = _documented_invocations()
+        self.assertEqual(
+            {owner for owner, invocations in examples.items() if invocations},
+            set(examples),
+            "document read-only recall and doctor diagnostics",
+        )
+        expectations = {
+            "store.py recall": {
+                "--query", "--explain", "--target", "--as-of",
+                "--min-confidence", "--include-global", "--global-limit",
+            },
+            "doctor.py": {
+                "--project", "--repo-root", "--format", "--miss-rate",
+                "--store", "--miss-db", "--miss-limit",
+            },
+        }
+        declared = {
+            "store.py recall": _recall_long_options(),
+            "doctor.py": _doctor_long_options(),
+        }
+        for owner, invocations in examples.items():
+            used = set().union(*invocations)
+            self.assertTrue(expectations[owner] <= used, f"{owner} examples lack options")
+            self.assertLessEqual(
+                used,
+                declared[owner],
+                f"{owner} example has options absent from its owning argparse parser",
+            )
+        for invocation in examples["store.py recall"]:
+            self.assertIn("--query", invocation, "each recall needs its required query")
+        for invocation in examples["doctor.py"]:
+            if "--miss-rate" in invocation:
+                self.assertIn(
+                    "--store", invocation,
+                    "miss-rate diagnostics must use an explicit snapshot store",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

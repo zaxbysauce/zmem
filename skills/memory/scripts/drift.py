@@ -80,7 +80,7 @@ ALGORITHM = "sha256-crlf-norm"
 # drift-detectable the same way; VERSION_MANIFEST_RE and release_gate's
 # manifest discovery are deliberately untouched (the release workstream
 # re-emits the manifest).
-_SURFACE_DIRS = ("hooks/", "skills/memory/scripts/",
+_SURFACE_DIRS = ("hooks/", "skills/memory/scripts/", "skills/memory/references/",
                  "hermes-plugin/", "scripts/", "deepseek-plugin/",
                  "opencode-plugin/")
 # skills/**/SKILL.md — any depth under skills/, but only there (an unrelated

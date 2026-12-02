@@ -5010,6 +5010,9 @@ def _check_embeddings_health(resolved_store: Path) -> dict:
     st = embeddings.availability_status()
     details: dict = {
         "active_profile": st.get("profile"),
+        "requested_profile": st.get("requested_profile"),
+        "effective_lane": st.get("effective_lane"),
+        "lane_reason": st.get("lane_reason"),
         "dim": st.get("dim"),
         "checksum_ok": st.get("checksum_ok"),
     }

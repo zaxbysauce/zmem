@@ -3231,6 +3231,8 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         eh = next(c for c in rep["checks"] if c["id"] == "embeddings_health")
         self.assertIn("unembedded_backlog", eh["details"], eh)
         self.assertIn("last_successful_embed", eh["details"], eh)
+        self.assertEqual(eh["details"]["effective_lane"], "lexical", eh)
+        self.assertEqual(eh["details"]["lane_reason"], vector["reason"], eh)
         self.assertIn("last_successful_index", eh["details"], eh)
 
     def test_degraded_lane_is_not_top_level_fail(self):
