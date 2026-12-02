@@ -2859,9 +2859,8 @@ class TrainingOperatorDocsTest(unittest.TestCase):
 
     def test_docs_state_local_privacy_and_optional_dependency_boundary(self):
         docs = (REPO_ROOT / "docs" / "CLOUD.md").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
+        skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                 "historical-overlay.md").read_text(encoding="utf-8")
         for text in (docs, skill):
             for token in (
                 "capture-training-review", "ZMEM_TRAINING_CALLER_ID",

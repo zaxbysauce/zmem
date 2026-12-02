@@ -527,15 +527,16 @@ class RegistrationNeedleTest(unittest.TestCase):
         text = (REPO_ROOT / "hooks" / "zmem-launch.js").read_text("utf-8")
         self.assertIn("ZMEM_SESSION_SOURCE", text)
 
-    def test_skill_carries_dated_compact_entry(self):
+    def test_historical_overlay_carries_dated_compact_entry(self):
         import re
-        text = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text("utf-8")
+        text = (REPO_ROOT / "skills" / "memory" / "references" /
+                "historical-overlay.md").read_text("utf-8")
         # Dated (>= 2026-09-10) #118 entry naming PostCompact + compact,
         # including the open PreCompact-survival question owned by #96.
         pat = r"2026-09-1[0-9].*?#118.*?PostCompact.*?compact.*?#96"
         self.assertIsNotNone(
             re.search(pat, text, re.DOTALL),
-            "SKILL.md must carry the dated #118 compact entry with the "
+            "historical overlay must carry the dated #118 compact entry with the "
             "open #96 survival question")
 
     def test_session_start_branches_on_source(self):

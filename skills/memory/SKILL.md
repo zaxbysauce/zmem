@@ -53,7 +53,8 @@ request. Do not promote a procedure from a single unverified observation.
 
 ## Schema 16 and forward compatibility
 
-Schema 16 is **UPGRADE-REQUIRED** for older stores. The entity kinds v2 are
+The current v19 store format includes the Schema 16 upgrade boundary.
+Stores below Schema 16 are **UPGRADE-REQUIRED**. The entity kinds v2 are
 `person`, `project`, `tool`, `preference`, `host`, `service`, `model`, `repo`,
 `file`, `command`, `error_class`, and `other`. `entity_card` uses a REJECT
 decision when the disclosure contract is not met. `ZMEM_ALLOW_NEWER_SCHEMA=1`
