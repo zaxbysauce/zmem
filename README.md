@@ -1827,11 +1827,19 @@ restored value again.
 - Review skill promotion before writing it. `promote --confirm` writes into the
   host skill surfaces and should stay a reviewed step, not an automatic one.
 - For procedures backed by repeated successful use and a counterexample,
-  use `store.py procedure create`. Inspect the rendered skill and its source
-  IDs with `procedure show --id ID`, approve the displayed digest with
-  `procedure approve --id ID --sha256 DIGEST`, and install with
-  `procedure install --id ID --confirm`. Feedback needs a linked evidence ID
-  from its session. Use `procedure inventory` to find stale or revoked copies.
+  record successful uses with `store.py operation-feedback --session-id SESSION_ID
+  --event-id EVENT_ID --operation-token OPERATION_TOKEN --outcome success
+  --evidence-id EVIDENCE_ID`. The evidence ID must come from the same session
+  as its feedback. Create a draft with
+  `store.py procedure create --namespace project:my-project --title "Run the tests"
+  --trigger "After editing the project" --step "Run pytest" --verification
+  "All tests pass" --source-memory-id SOURCE_ID --counterexample-memory-id COUNTEREXAMPLE_ID`.
+  Repeat the source and counterexample options for additional memories.
+  Inspect the skill and its sources with `store.py procedure show --id ID`,
+  approve the displayed digest with `store.py procedure approve --id ID --sha256 DIGEST`,
+  and install with `store.py procedure install --id ID --confirm`. Use
+  `store.py procedure inventory` to find stale or revoked copies, and
+  `store.py procedure reconcile --confirm` to retry incomplete retirement.
   Retirement moves only owned, unchanged directories to a recoverable location
   and preserves operator edits and extra files.
 

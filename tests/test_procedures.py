@@ -1,8 +1,15 @@
 """Regression tests for source-backed procedure promotion lifecycle."""
 from __future__ import annotations
 
+import argparse
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
+import io
+import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,6 +36,7 @@ from storelib.procedures import (
     retire_installed_procedure,
     revoke_procedure,
 )
+from storelib import procedure_cli, procedures
 
 
 class ProcedureLifecycleTests(unittest.TestCase):
@@ -180,7 +188,7 @@ class ProcedureLifecycleTests(unittest.TestCase):
         procedure = self.make_procedure()
         rendered = render_procedure_skill(procedure)
         wrong_hash = hashlib.sha256((rendered + "\nchanged").encode("utf-8")).hexdigest()
-        with self.assertRaises(ProcedureError):
+        with self.assertRaisesRegex(ProcedureError, "approval digest does not match"):
             approve_procedure(self.conn, procedure.id, wrong_hash)
 
         approved_hash = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
@@ -205,6 +213,49 @@ class ProcedureLifecycleTests(unittest.TestCase):
         reconcile_installed_procedures(self.conn, procedure.id)
         self.assertEqual(procedure_status(self.conn, procedure.id)[0], "revoked")
 
+    def test_rekey_cli_retires_linked_install_after_the_namespace_commit(self) -> None:
+        db = self.root / "maintenance.sqlite"
+        command = [sys.executable, str(STORE_SCRIPTS / "store.py")]
+        env = dict(
+            os.environ, ZMEM_STORE=str(db), ZMEM_DATA=str(self.root),
+            ZMEM_MODELS_DIR=str(self.root / "no-models"), ZMEM_MODEL_AUTODOWNLOAD="0",
+            ZMEM_CAPTURE_MODE="manual", ZMEM_AUTO_REKEY="0",
+        )
+        subprocess.run(
+            [*command, "add", "--content", "Initialize the maintenance test database.",
+             "--type", "fact", "--namespace", "project:bootstrap"], env=env, check=True, timeout=60,
+        )
+        with closing(sqlite3.connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("ATTACH DATABASE ? AS fixture", (str(self.db_path),))
+            conn.execute("""
+                INSERT INTO memory(id, namespace, type, content, confidence, signal, valid_from, ingestion_ts,
+                                   applied_count, violated_count, taint, trust_score, tags)
+                SELECT id, namespace, type, content, confidence, signal, valid_from, valid_from,
+                       applied_count, violated_count, taint, trust_score, tags FROM fixture.memory
+            """)
+            conn.execute("INSERT INTO evidence SELECT * FROM fixture.evidence")
+            conn.execute("INSERT INTO memory_evidence SELECT * FROM fixture.memory_evidence")
+            conn.commit()
+            with patch.object(self, "conn", conn):
+                procedure = self.make_procedure()
+                [installed] = self.approve_and_install(procedure, self.root / "skills-rekey")
+
+        rekey = [*command, "rekey-namespace", "--from", "project:alpha", "--to", "project:beta"]
+        subprocess.run([*rekey, "--dry-run"], env=env, check=True, timeout=60)
+        self.assertTrue(installed.is_dir())
+        subprocess.run([*rekey, "--confirm"], env=env, check=True, timeout=60)
+        self.assertFalse(installed.exists())
+        with closing(sqlite3.connect(db)) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT namespace FROM memory WHERE id='success-one'",
+            ).fetchone()[0], "project:beta")
+            (archive,) = conn.execute(
+                "SELECT retired_path FROM procedure_installation_history WHERE procedure_id=?",
+                (procedure.id,),
+            ).fetchone()
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+
     def test_install_does_not_replace_a_concurrently_created_directory(self) -> None:
         from storelib import procedures
 
@@ -222,13 +273,43 @@ class ProcedureLifecycleTests(unittest.TestCase):
             return original(source, target)
 
         with patch.object(procedures, "_rename_no_replace", side_effect=contest_publish):
-            with self.assertRaises(ProcedureError):
+            with self.assertRaisesRegex(ProcedureError, "exclusive rename failed"):
                 install_procedure(self.conn, procedure.id, skills_dirs=[root])
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].is_dir())
         self.assertEqual(list(created[0].iterdir()), [])
-        with self.assertRaises(ProcedureError):
+        with self.assertRaisesRegex(ProcedureError, "skill target already exists"):
             install_procedure(self.conn, procedure.id, skills_dirs=[root])
+
+    def test_install_rechecks_reservation_before_filesystem_publish(self) -> None:
+        class InterleavedConnection(sqlite3.Connection):
+            after_commit = None
+
+            def commit(self):
+                super().commit()
+                if self.after_commit is not None:
+                    callback, self.after_commit = self.after_commit, None
+                    callback()
+
+        item = self.make_procedure()
+        approve_procedure(self.conn, item.id, hashlib.sha256(
+            render_procedure_skill(item).encode("utf-8"),
+        ).hexdigest())
+        self.conn.commit()
+        root = self.root / "skills-interleaved"
+
+        def replace_reservation():
+            self.conn.execute(
+                "UPDATE procedure_installation SET procedure_id='different-reservation'",
+            )
+            self.conn.commit()
+
+        with closing(sqlite3.connect(self.db_path, factory=InterleavedConnection)) as installing:
+            installing.row_factory = sqlite3.Row
+            installing.after_commit = replace_reservation
+            with self.assertRaisesRegex(ProcedureError, "skill target reservation changed"):
+                install_procedure(installing, item.id, skills_dirs=[root])
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_new_success_does_not_stale_original_proof(self) -> None:
         procedure = self.make_procedure()
@@ -279,11 +360,196 @@ class ProcedureLifecycleTests(unittest.TestCase):
 
         records = inventory_installed_procedures(self.conn, skills_dirs=[skills_root])
         self.assertEqual(records[0]["status"], "modified")
-        with self.assertRaises(ProcedureError):
+        revoke_procedure(self.conn, procedure.id, "operator edit")
+        self.conn.commit()
+        with self.assertRaisesRegex(ProcedureError, "modified procedure directory"):
             retire_installed_procedure(self.conn, installed)
         self.assertIn("operator-maintained annotation", skill.read_text(encoding="utf-8"))
         self.assertEqual(extra.read_text(encoding="utf-8"), "keep this file\n")
         self.assertTrue(installed.is_dir())
+
+    def test_install_accepts_lexical_alias_but_keeps_target_under_skills_root(self) -> None:
+        procedure = self.make_procedure()
+        skills_root = self.root / "aliased-skills"
+        skills_root.mkdir()
+        aliased_root = skills_root / "nested" / ".."
+
+        [installed] = self.approve_and_install(procedure, aliased_root)
+
+        self.assertTrue(installed.is_dir())
+        self.assertEqual(installed.resolve().parent, skills_root.resolve())
+
+    def test_retirement_and_stale_absence_release_title_reservations(self) -> None:
+        first = self.make_procedure()
+        skills_root = self.root / "skills-title"
+        [installed] = self.approve_and_install(first, skills_root)
+        revoke_procedure(self.conn, first.id, "retire title reservation")
+        self.conn.commit()
+
+        outcome = reconcile_installed_procedures(self.conn, first.id)
+        [archive] = outcome["retired"]
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+        self.assertFalse(installed.exists())
+
+        second = self.make_procedure()
+        second_artifact = render_procedure_skill(second)
+        approve_procedure(
+            self.conn, second.id, hashlib.sha256(second_artifact.encode("utf-8")).hexdigest()
+        )
+        self.conn.commit()
+        self.assertEqual(len(install_procedure(self.conn, second.id, skills_dirs=[skills_root])), 1)
+
+        shutil.rmtree(installed)
+        revoke_procedure(self.conn, second.id, "target removed manually")
+        self.conn.commit()
+        absent = reconcile_installed_procedures(self.conn, second.id)
+        self.assertEqual(absent, {"retired": [], "preserved": [], "failed": []})
+
+        third = self.make_procedure()
+        third_artifact = render_procedure_skill(third)
+        approve_procedure(
+            self.conn, third.id, hashlib.sha256(third_artifact.encode("utf-8")).hexdigest()
+        )
+        self.conn.commit()
+        self.assertEqual(len(install_procedure(self.conn, third.id, skills_dirs=[skills_root])), 1)
+
+    def test_transient_retirement_error_is_reported_and_retry_succeeds(self) -> None:
+        procedure = self.make_procedure()
+        skills_root = self.root / "skills-transient"
+        [installed] = self.approve_and_install(procedure, skills_root)
+        revoke_procedure(self.conn, procedure.id, "retry transient retirement")
+        self.conn.commit()
+
+        original = procedures._rename_no_replace
+        calls = 0
+
+        def fail_once(source, target):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("simulated transient filesystem failure")
+            return original(source, target)
+
+        warning = io.StringIO()
+        with patch.object(procedures, "_rename_no_replace", side_effect=fail_once), redirect_stderr(warning):
+            procedure_cli.reconcile_after_source_change(self.conn, "success-one")
+        self.assertIn("procedure retirement incomplete", warning.getvalue())
+        self.assertIn("simulated transient filesystem failure", warning.getvalue())
+        self.assertTrue(installed.exists())
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = procedure_cli.run(self.conn, argparse.Namespace(procedure_action="reconcile"))
+        self.assertEqual(code, 0)
+        second = json.loads(output.getvalue())
+        [archive] = second["retired"]
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+        self.assertFalse(installed.exists())
+
+    def test_install_cli_returns_controlled_error_during_database_contention(self) -> None:
+        item = self.make_procedure()
+        root = self.root / "skills"
+        approved_hash = hashlib.sha256(render_procedure_skill(item).encode("utf-8")).hexdigest()
+        approve_procedure(self.conn, item.id, approved_hash)
+        self.conn.commit()
+        self.conn.execute("PRAGMA busy_timeout=0")
+        args = argparse.Namespace(procedure_action="install", id=item.id, skills_dir=[root])
+        with closing(sqlite3.connect(self.db_path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(procedure_cli.run(self.conn, args), 2)
+            self.assertEqual(stderr.getvalue(), "[zmem] procedure: database is locked\n")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(procedure_cli.run(self.conn, args), 0)
+        [installed] = json.loads(output.getvalue())
+        self.assertEqual(install_procedure(self.conn, item.id, skills_dirs=[root]), [Path(installed)])
+
+    def test_retirement_recovers_archive_location_after_history_write_failure(self) -> None:
+        item = self.make_procedure()
+        [installed] = self.approve_and_install(item, self.root / "skills-recovery")
+        revoke_procedure(self.conn, item.id, "archive recovery")
+        self.conn.execute("""
+            CREATE TRIGGER refuse_history BEFORE INSERT ON procedure_installation_history
+            BEGIN SELECT RAISE(ABORT, 'simulated history write failure'); END
+        """)
+        self.conn.commit()
+
+        failed = reconcile_installed_procedures(self.conn, item.id)
+        self.assertIn("simulated history write failure", failed["failed"][0])
+        self.assertFalse(installed.exists())
+        self.conn.execute("DROP TRIGGER refuse_history")
+        self.conn.commit()
+
+        retried = reconcile_installed_procedures(self.conn, item.id)
+        self.assertEqual(retried["failed"], [])
+        [archive] = retried["retired"]
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+        history = self.conn.execute(
+            "SELECT retired_path FROM procedure_installation_history WHERE procedure_id=?",
+            (item.id,),
+        ).fetchone()
+        self.assertEqual(history[0], archive)
+        self.assertIsNone(self.conn.execute(
+            "SELECT path FROM procedure_installation WHERE procedure_id=?", (item.id,),
+        ).fetchone())
+
+    def test_install_retire_and_reconcile_cli_require_confirm(self) -> None:
+        parser = argparse.ArgumentParser()
+        procedure_cli.add_arguments(parser.add_subparsers().add_parser)
+        for action, options in (
+            ("install", ["--id", "approved-procedure"]),
+            ("retire", ["--path", "owned-skill"]),
+            ("reconcile", []),
+        ):
+            with self.subTest(action=action), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    parser.parse_args(["procedure", action, *options])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertTrue(parser.parse_args(["procedure", action, *options, "--confirm"]).confirm)
+
+    def test_reconcile_retains_ownership_when_skills_root_is_unavailable(self) -> None:
+        item = self.make_procedure()
+        root = self.root / "skills-disconnect"
+        [installed] = self.approve_and_install(item, root)
+        revoke_procedure(self.conn, item.id, "reconnect old root")
+        self.conn.commit()
+        disconnected = root.with_name("disconnected")
+        root.rename(disconnected)
+
+        result = reconcile_installed_procedures(self.conn, item.id)
+        self.assertIn("skills root unavailable", result["failed"][0])
+        self.assertEqual(self.conn.execute(
+            "SELECT path FROM procedure_installation WHERE procedure_id=?", (item.id,),
+        ).fetchone()[0], str(installed))
+
+        root.mkdir()
+        replaced = reconcile_installed_procedures(self.conn, item.id)
+        self.assertIn("cannot verify original skills root", replaced["failed"][0])
+        self.assertEqual(self.conn.execute(
+            "SELECT path FROM procedure_installation WHERE procedure_id=?", (item.id,),
+        ).fetchone()[0], str(installed))
+        root.rmdir()
+        disconnected.rename(root)
+        [archive] = reconcile_installed_procedures(self.conn, item.id)["retired"]
+        self.assertTrue((Path(archive) / "SKILL.md").is_file())
+        self.assertFalse(installed.exists())
+
+    def test_text_controls_are_rejected(self) -> None:
+        for control in ("\u0085", "\u2028", "\u202e", "\u200b", "\udcff"):
+            with self.subTest(control=hex(ord(control))):
+                with self.assertRaisesRegex(ProcedureError, "title contains control characters"):
+                    create_procedure(
+                        self.conn,
+                        namespace="project:alpha",
+                        title=f"bad{control}title",
+                        trigger="When a deployment changes the persisted schema",
+                        steps=["Inspect the schema delta."],
+                        verification="Confirm rollback and read paths in staging.",
+                        source_memory_ids=["success-one"],
+                        counterexample_memory_ids=["counterexample"],
+                    )
 
     def test_extra_file_alone_blocks_retirement_without_touching_skill(self) -> None:
         procedure = self.make_procedure()
@@ -296,7 +562,9 @@ class ProcedureLifecycleTests(unittest.TestCase):
 
         records = inventory_installed_procedures(self.conn, skills_dirs=[skills_root])
         self.assertEqual(records[0]["status"], "modified")
-        with self.assertRaises(ProcedureError):
+        revoke_procedure(self.conn, procedure.id, "operator added file")
+        self.conn.commit()
+        with self.assertRaisesRegex(ProcedureError, "modified procedure directory"):
             retire_installed_procedure(self.conn, installed)
         self.assertEqual(skill.read_bytes(), original)
         self.assertEqual(extra.read_text(encoding="utf-8"), "keep this file\n")

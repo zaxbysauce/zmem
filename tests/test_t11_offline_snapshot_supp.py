@@ -362,45 +362,37 @@ def test_dual_scope_filter_excludes_dormant():
 
 def test_scoped_snapshot_removes_procedure_tables_and_payloads():
     with t11._pinned_env("procedure-scope") as data_dir:
+        import sqlite3
         snap = _load_snapshot_module()
-        marker = "procedure-path-canary-" + _marker()
+        from storelib.procedures import PROCEDURE_TABLES, ensure_procedure_schema
+
+        live_marker = "live-procedure-payload-" + _marker()
+        freed_marker = "freed-procedure-payload-" + _marker()
         src = t11._seed_store(
             os.path.join(data_dir, "src"),
             [("user:global", "snapshot row " + _marker()),
              ("project:procedure-denied", "denied row " + _marker())])
-        import sqlite3
-        table_names = (
-            "procedure_install_root", "procedure", "procedure_source",
-            "procedure_source_revision", "procedure_source_proof", "procedure_approval",
-            "procedure_installation")
         conn = sqlite3.connect(src)
         try:
-            conn.executescript("""
-                CREATE TABLE procedure_install_root (procedure_id TEXT, root TEXT);
-                CREATE TABLE procedure (id TEXT, namespace TEXT, title TEXT);
-                CREATE TABLE procedure_source (procedure_id TEXT, memory_id TEXT);
-                CREATE TABLE procedure_source_revision (procedure_id TEXT, digest TEXT);
-                CREATE TABLE procedure_source_proof (procedure_id TEXT, evidence_id TEXT);
-                CREATE TABLE procedure_approval (procedure_id TEXT, artifact_sha256 TEXT);
-                CREATE TABLE procedure_installation (path TEXT, manifest_json TEXT);
-            """)
+            ensure_procedure_schema(conn)
+            conn.execute("PRAGMA secure_delete=OFF")
             conn.execute(
-                "INSERT INTO procedure_install_root VALUES ('p1', ?)",
-                ("C:/host/" + marker,))
+                "INSERT INTO procedure_installation VALUES ('live', 'p1', 'digest', ?)",
+                (live_marker,))
             conn.execute(
-                "INSERT INTO procedure VALUES ('p1', ?, ?)",
-                ("project:procedure-denied", "title " + marker))
-            conn.execute("INSERT INTO procedure_source VALUES ('p1', ?)", (marker,))
-            conn.execute("INSERT INTO procedure_source_revision VALUES ('p1', ?)", (marker,))
-            conn.execute("INSERT INTO procedure_source_proof VALUES ('p1', ?)", (marker,))
-            conn.execute("INSERT INTO procedure_approval VALUES ('p1', ?)", (marker,))
+                "INSERT INTO procedure_installation_history VALUES ('live', 'p1', 'digest', ?, NULL, '2026-01-01')",
+                (live_marker,))
             conn.execute(
-                "INSERT INTO procedure_installation VALUES (?, ?)",
-                ("C:/host/" + marker, marker))
+                "INSERT INTO procedure_installation VALUES ('freed', 'p1', 'digest', ?)",
+                (freed_marker * 512,))
             conn.commit()
+            conn.execute("DELETE FROM procedure_installation WHERE path='freed'")
+            conn.commit()
+            assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
         finally:
             conn.close()
 
+        assert freed_marker.encode() in Path(src).read_bytes(), "fixture did not retain freed bytes"
         out = snap.build_snapshot(
             source_store=src, env=dict(os.environ), revision=1,
             authorized_namespaces=frozenset({"user:global"}))
@@ -410,10 +402,58 @@ def test_scoped_snapshot_removes_procedure_tables_and_payloads():
                 "SELECT name FROM sqlite_master WHERE type='table'")}
         finally:
             conn.close()
-        assert not (set(table_names) & remaining), (
-            "procedure tables remained in the scoped snapshot")
-        assert marker.encode("utf-8") not in out.read_bytes(), (
-            "procedure payload bytes remained in the scoped snapshot")
+        assert not (set(PROCEDURE_TABLES) & remaining), "procedure tables remained in the scoped snapshot"
+        payload = out.read_bytes()
+        assert live_marker.encode() not in payload, "live procedure payload bytes remained"
+        assert freed_marker.encode() not in payload, "previously freed procedure payload bytes remained"
+
+
+def test_scoped_snapshot_compacts_real_vector_schema_and_preserves_pair_on_load_failure():
+    import sqlite3
+    import struct
+    from unittest.mock import patch
+
+    with t11._pinned_env("vector-compaction") as data_dir:
+        snap = _load_snapshot_module()
+        from storelib import rekey
+        from storelib.schema import _vec0_create_sql
+
+        src = t11._seed_store(
+            os.path.join(data_dir, "src"), [("user:global", "vector row " + _marker())])
+        conn = sqlite3.connect(src)
+        try:
+            rekey.load_vec_extension(conn)
+            conn.execute("DROP TABLE IF EXISTS memory_vec")
+            conn.execute(_vec0_create_sql(3))
+            (memory_id,) = conn.execute("SELECT id FROM memory").fetchone()
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (1, ?, ?)",
+                         (struct.pack("3f", 1.0, 0.0, 0.0), memory_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        options = dict(source_store=src, env=dict(os.environ),
+                       authorized_namespaces=frozenset({"user:global"}))
+        output = snap.build_snapshot(**options, revision=1)
+        conn = sqlite3.connect(output)
+        try:
+            rekey.load_vec_extension(conn)
+            assert conn.execute("SELECT memory_id FROM memory_vec WHERE rowid=1").fetchone() == (memory_id,)
+        finally:
+            conn.close()
+        meta = output.with_name("snapshot.meta.json")
+        old_pair = output.read_bytes(), meta.read_bytes()
+
+        with patch("storelib.rekey.load_vec_extension",
+                   side_effect=RuntimeError("simulated unavailable sqlite-vec module")):
+            try:
+                snap.build_snapshot(**options, revision=2)
+            except ValueError as exc:
+                assert "snapshot vector schema could not be loaded" in str(exc)
+            else:
+                raise AssertionError("built a snapshot without the required vector module")
+        assert (output.read_bytes(), meta.read_bytes()) == old_pair
+        assert not output.with_suffix(output.suffix + ".tmp").exists()
 
 
 # -- S7: the label is broker-emitted, never row content ---------------------

@@ -37,6 +37,8 @@ def add_arguments(add_parser):
     retire = actions.add_parser("retire")
     retire.add_argument("--path", type=Path, required=True)
     retire.add_argument("--confirm", action="store_true", required=True)
+    reconcile = actions.add_parser("reconcile")
+    reconcile.add_argument("--confirm", action="store_true", required=True)
     for action in actions.choices.values():
         action.add_argument("--json", action="store_true", help="emit JSON (the default)")
 
@@ -89,21 +91,32 @@ def run(conn, args):
             result = _payload(conn, item)
             try:
                 result["retirement"] = procedures.reconcile_installed_procedures(conn, item.id)
-            except (procedures.ProcedureError, OSError) as exc:
+            except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
                 result["retirement_error"] = str(exc)
+        elif action == "reconcile":
+            result = procedures.reconcile_all_installed_procedures(conn)
+            print(json.dumps(result, ensure_ascii=True))
+            return 2 if result["failed"] else 0
         else:
             result = {"retired_path": procedures.retire_installed_procedure(conn, args.path)}
         print(json.dumps(result, default=str, ensure_ascii=True))
         return 0
-    except (procedures.ProcedureError, OSError) as exc:
+    except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
         print(f"[zmem] procedure: {exc}", file=sys.stderr)
         return 2
 
 
-def reconcile_after_source_change(conn, memory_id):
+def reconcile_after_source_change(conn, memory_id=None):
     from storelib import procedures
 
     try:
-        procedures.reconcile_for_memory(conn, memory_id)
+        result = (
+            procedures.reconcile_all_installed_procedures(conn)
+            if memory_id is None
+            else procedures.reconcile_for_memory(conn, memory_id)
+        )
     except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
         print(f"[zmem] evidence updated; procedure retirement incomplete: {exc}", file=sys.stderr)
+    else:
+        for failure in result["failed"]:
+            print(f"[zmem] evidence updated; procedure retirement incomplete: {failure}", file=sys.stderr)

@@ -2817,6 +2817,10 @@ def _dispatch_source_repair(args: "argparse.Namespace") -> None:
                     result = repair_from_evidence(
                         conn, memory_id=args.memory_id,
                         evidence_id=args.evidence_id, mode="apply")
+                    if result["applied"]:
+                        from storelib import procedure_cli
+
+                        procedure_cli.reconcile_after_source_change(conn, args.memory_id)
                 finally:
                     conn.close()
             finally:
@@ -6953,6 +6957,10 @@ def main():
                      "capture-training-completion", "capture-training-review",
                      "capture-training-revoke", "purge-training-captures"}
         or (args.cmd == "evidence" and args.evidence_cmd == "write")
+        or (
+            args.cmd == "procedure"
+            and args.procedure_action in {"create", "approve", "install", "revoke", "retire", "reconcile"}
+        )
         or args.cmd == "hermes-convention"
         # Issue #179: entity-card build/refresh writes card rows (a
         # below-threshold no_card write takes the lease harmlessly).
@@ -7355,6 +7363,8 @@ def main():
                 # CapturePolicyRefusal above exits 2 without reaching here,
                 # so refused writes leave no marker).
                 _session_write_marker(args.source_ref)
+                if res.deduped:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     # Structured write result (issue #65, 10.8): consumed by
                     # the MCP/Hermes add surfaces so remote write warnings
@@ -7932,6 +7942,8 @@ def main():
                             force=args.force, merge_contested=args.merge_contested,
                             belief_heads=args.belief_heads,
                             llm_local=args.llm_local, lexical_safe=args.lexical_safe)
+                        if not args.dry_run:
+                            procedure_cli.reconcile_after_source_change(conn)
                     except (_beliefs.BeliefActionError,
                             _beliefs.BeliefAdapterError) as _bexc:
                         _release_lock("consolidate", c_token)
@@ -7986,6 +7998,8 @@ def main():
                             conn, dry_run=args.dry_run, force=args.force,
                             prune=args.prune, belief_heads=args.belief_heads,
                             llm_local=args.llm_local)
+                        if not args.dry_run:
+                            procedure_cli.reconcile_after_source_change(conn)
                     except ValueError as _vexc:
                         # PR #485 review: organize's compression/summary
                         # calls into update_memory can hit the strict
@@ -8153,6 +8167,8 @@ def main():
                     to_namespace=args.to_namespace,
                     near_miss_global=args.near_miss_global, dry_run=args.dry_run,
                 )
+                if not args.dry_run:
+                    procedure_cli.reconcile_after_source_change(conn)
             except ValueError as exc:
                 print(f"[zmem] rekey-namespace: {exc}", file=sys.stderr)
                 sys.exit(2)

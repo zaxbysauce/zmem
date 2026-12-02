@@ -1610,6 +1610,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     "deleted_evidence": [], "gone_entities": [],
                     "meta_scrubs": [], "retry_ids": retry_ids,
                 }
+            from storelib import procedure_cli
+
+            affected_procedures = set(applied["chain"]) | set(retry_ids)
+            affected_procedures.update(item["summary_id"] for item in applied["summary_deletes"])
+            for memory_id in sorted(affected_procedures):
+                procedure_cli.reconcile_after_source_change(conn, memory_id)
             needles = _needles(conn, applied)
             applied["retry_ids"] = retry_ids
         finally:

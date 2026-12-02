@@ -14,6 +14,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,6 +39,10 @@ class PreservedArchive(ProcedureError):
     def __init__(self, path: Path):
         self.preserved_path = path
         super().__init__(f"changed procedure preserved at {path}")
+
+
+class PreservedContent(ProcedureError):
+    """The installed path contains changed or unowned content."""
 
 
 @dataclass(frozen=True)
@@ -118,7 +123,10 @@ def _require_text(name: str, value: object, *, max_length: int = 2000) -> str:
     from redaction import redact_secret_like_text
     if not isinstance(value, str) or not value.strip() or len(value) > max_length:
         raise ProcedureError(f"{name} must be non-empty text up to {max_length} characters")
-    if any(ord(char) < 32 for char in value) or redact_secret_like_text(value)[1]:
+    if (
+        any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in value)
+        or redact_secret_like_text(value)[1]
+    ):
         raise ProcedureError(f"{name} contains control characters or credential-like text")
     return value.strip()
 
@@ -143,15 +151,13 @@ def _normalize_ids(name: str, values: Iterable[object]) -> tuple[str, ...]:
     return result
 
 
-def ensure_procedure_schema(conn: sqlite3.Connection) -> None:
-    """Create the independent procedure tables for existing and new stores."""
-    ddl = """
-        CREATE TABLE IF NOT EXISTS procedure_install_root (
+_PROCEDURE_SCHEMA = {
+    "procedure_install_root": """
             procedure_id TEXT NOT NULL,
             root TEXT NOT NULL,
             PRIMARY KEY(procedure_id, root)
-        );
-        CREATE TABLE IF NOT EXISTS procedure (
+        """,
+    "procedure": """
             id TEXT PRIMARY KEY,
             namespace TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -161,39 +167,48 @@ def ensure_procedure_schema(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             revoked_at TEXT,
             revoke_reason TEXT
-        );
-        CREATE TABLE IF NOT EXISTS procedure_source (
+        """,
+    "procedure_source": """
             procedure_id TEXT NOT NULL,
             memory_id TEXT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('success', 'counterexample')),
             PRIMARY KEY(procedure_id, memory_id),
             FOREIGN KEY(procedure_id) REFERENCES procedure(id) ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_procedure_namespace
-            ON procedure(namespace, revoked_at, created_at DESC);
-        CREATE INDEX IF NOT EXISTS idx_procedure_source_memory
-            ON procedure_source(memory_id);
-        CREATE TABLE IF NOT EXISTS procedure_source_revision (
+        """,
+    "procedure_source_revision": """
             procedure_id TEXT NOT NULL, memory_id TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(procedure_id, memory_id)
-        );
-        CREATE TABLE IF NOT EXISTS procedure_source_proof (
+        """,
+    "procedure_source_proof": """
             procedure_id TEXT NOT NULL, memory_id TEXT NOT NULL, session_id TEXT NOT NULL,
             event_id TEXT NOT NULL, evidence_id TEXT NOT NULL,
             evidence_digest TEXT NOT NULL, outcome_digest TEXT NOT NULL,
             PRIMARY KEY(procedure_id, memory_id, session_id, event_id)
-        );
-        CREATE TABLE IF NOT EXISTS procedure_approval (
+        """,
+    "procedure_approval": """
             procedure_id TEXT PRIMARY KEY, artifact_sha256 TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS procedure_installation (
+        """,
+    "procedure_installation": """
             path TEXT PRIMARY KEY, procedure_id TEXT NOT NULL, skill_sha256 TEXT NOT NULL,
             manifest_json TEXT NOT NULL
-        );
-        """
-    for statement in ddl.split(";"):
-        if statement.strip():
-            conn.execute(statement)
+        """,
+    "procedure_installation_history": """
+            path TEXT NOT NULL, procedure_id TEXT NOT NULL, skill_sha256 TEXT NOT NULL,
+            manifest_json TEXT NOT NULL, retired_path TEXT, retired_at TEXT NOT NULL
+        """,
+}
+PROCEDURE_TABLES = tuple(_PROCEDURE_SCHEMA)
+
+
+def ensure_procedure_schema(conn: sqlite3.Connection) -> None:
+    """Create the independent procedure tables for existing and new stores."""
+    for table, columns in _PROCEDURE_SCHEMA.items():
+        conn.execute(f'CREATE TABLE IF NOT EXISTS "{table}" ({columns})')
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_procedure_namespace "
+        "ON procedure(namespace, revoked_at, created_at DESC)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_procedure_source_memory ON procedure_source(memory_id)")
 
 
 def _memory_rows(conn: sqlite3.Connection, memory_ids: tuple[str, ...]) -> dict[str, sqlite3.Row]:
@@ -608,19 +623,30 @@ def render_procedure_skill(procedure: Procedure) -> str:
 
 
 def _target_directory(root: Path, skill_name: str) -> Path:
-    root = root.absolute()
-    target = root / skill_name
-    if target.parent != root or target.resolve() != target or root.resolve() != root:
-        raise ProcedureError("unsafe skill target")
-    return target
+    # Resolve aliases in the root, but never follow a link at the target itself.
+    try:
+        root = root.resolve()
+        target = root / skill_name
+        if target.parent == root and target.resolve() == target:
+            return target
+    except RuntimeError as exc:
+        raise ProcedureError("unsafe skill target") from exc
+    raise ProcedureError("unsafe skill target")
 
 
-def _manifest_payload(procedure: Procedure, skill_bytes: bytes) -> dict[str, object]:
+def _root_identity(root: Path) -> str | None:
+    info = root.stat()
+    return f"{info.st_dev}:{info.st_ino}" if info.st_ino else None
+
+
+def _manifest_payload(procedure: Procedure, skill_bytes: bytes, root: Path) -> dict[str, object]:
     return {
         "schema_version": PROCEDURE_SCHEMA_VERSION,
         "procedure_id": procedure.id,
         "skill_sha256": _sha256_bytes(skill_bytes),
         "installed_at": _now(),
+        "installation_id": uuid.uuid4().hex,
+        "root_identity": _root_identity(root),
     }
 
 
@@ -674,7 +700,7 @@ def install_procedure(conn: sqlite3.Connection, procedure_id: str, *, skills_dir
     pending = []
     for target in targets:
         recorded = conn.execute("SELECT procedure_id,skill_sha256,manifest_json FROM procedure_installation WHERE path=?", (str(target),)).fetchone()
-        if target.exists():
+        if os.path.lexists(target):
             if verified_existing(target, recorded):
                 installed.append(target)
                 continue
@@ -693,7 +719,8 @@ def install_procedure(conn: sqlite3.Connection, procedure_id: str, *, skills_dir
                 or render_procedure_skill(current).encode("utf-8") != skill_bytes):
             raise ProcedureError("procedure or approval changed during installation")
         for target in pending:
-            manifest = _canonical_json(_manifest_payload(procedure, skill_bytes))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            manifest = _canonical_json(_manifest_payload(procedure, skill_bytes, target.parent))
             conn.execute("INSERT OR IGNORE INTO procedure_installation VALUES (?,?,?,?)",
                          (str(target), procedure.id, digest, manifest))
             record = conn.execute("SELECT procedure_id,skill_sha256 FROM procedure_installation WHERE path=?", (str(target),)).fetchone()
@@ -712,12 +739,20 @@ def install_procedure(conn: sqlite3.Connection, procedure_id: str, *, skills_dir
         if status != "current" or approval is None or approval[0] != digest:
             raise ProcedureError("procedure or approval changed during installation")
         for target in pending:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            reservation = conn.execute(
+                "SELECT procedure_id,skill_sha256,manifest_json FROM procedure_installation WHERE path=?",
+                (str(target),),
+            ).fetchone()
+            if reservation is None or reservation[0] != procedure_id or reservation[1] != digest:
+                raise ProcedureError(f"skill target reservation changed: {target}")
+            manifest = reservation[2]
+            reserved_root = json.loads(manifest).get("root_identity")
+            if reserved_root is not None and reserved_root != _root_identity(target.parent):
+                raise ProcedureError(f"skills root has changed: {target.parent}")
             temporary = target.parent / (target.name + ".new-" + uuid.uuid4().hex)
             temporary.mkdir()
             try:
                 (temporary / SKILL_NAME).write_bytes(skill_bytes)
-                manifest = conn.execute("SELECT manifest_json FROM procedure_installation WHERE path=?", (str(target),)).fetchone()[0]
                 (temporary / MANIFEST_NAME).write_text(manifest + "\n", encoding="utf-8")
                 _rename_no_replace(temporary, target)
             except BaseException:
@@ -732,10 +767,14 @@ def install_procedure(conn: sqlite3.Connection, procedure_id: str, *, skills_dir
     return targets
 
 
-def _read_manifest(path: Path) -> dict[str, object] | None:
+def _read_manifest(path: Path, *, strict_io: bool = False) -> dict[str, object] | None:
     try:
         payload = json.loads(_read_bounded(path / MANIFEST_NAME, 16384).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except OSError as exc:
+        if strict_io and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+            raise
+        return None
+    except (UnicodeDecodeError, ValueError, ProcedureError):
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != PROCEDURE_SCHEMA_VERSION:
         return None
@@ -751,7 +790,7 @@ def inventory_installed_procedures(
     ensure_procedure_schema(conn)
     records: list[dict[str, object]] = []
     for root in skills_dirs:
-        root = Path(root)
+        root = Path(root).resolve()
         if not root.is_dir():
             continue
         for child in sorted(root.iterdir(), key=lambda item: item.name):
@@ -823,19 +862,27 @@ def _matches_installation(path: Path, recorded: sqlite3.Row | tuple) -> bool:
         expected_manifest = (recorded[2] + os.linesep).encode("utf-8")
         return (_read_bounded(manifest, 16384) == expected_manifest
                 and _sha256_bytes(_read_bounded(skill, 131072)) == recorded[1])
-    except (OSError, ProcedureError):
+    except (FileNotFoundError, NotADirectoryError, ProcedureError):
         return False
 
 
-def retire_installed_procedure(conn: sqlite3.Connection, path: Path) -> Path:
-    """Move a verified installed copy aside without deleting user data."""
-    path = Path(path).absolute()
-    if path.resolve() != path or not path.name.startswith("zmem-procedure-"):
+def _retirement_target(path: Path, recorded: sqlite3.Row | tuple) -> Path:
+    """Derive the archive name from the durable reservation for crash recovery."""
+    archive = _target_directory(path.parent.parent, path.parent.name + "-retired")
+    identity = _canonical_json([str(path), recorded[0], recorded[1], recorded[2]])
+    return archive / (path.name + ".retired-" + _sha256_bytes(identity.encode("utf-8")))
+
+
+def _retire_locked(conn: sqlite3.Connection, path: Path) -> Path:
+    """Move and record an owned copy while the caller holds the write lock."""
+    path = Path(path)
+    path = _target_directory(path.parent, path.name)
+    if not path.name.startswith("zmem-procedure-"):
         raise ProcedureError("unsafe installed procedure path")
-    manifest = _read_manifest(path)
+    manifest = _read_manifest(path, strict_io=True)
     skill_path = path / SKILL_NAME
     if manifest is None or not skill_path.is_file():
-        raise ProcedureError("path is not a manifest-backed ZMem procedure")
+        raise PreservedContent("path is not a manifest-backed ZMem procedure")
     recorded = conn.execute(
         "SELECT procedure_id,skill_sha256,manifest_json FROM procedure_installation WHERE path=?",
         (str(path),),
@@ -843,27 +890,51 @@ def retire_installed_procedure(conn: sqlite3.Connection, path: Path) -> Path:
     if (recorded is None or recorded[0] != manifest["procedure_id"]
             or recorded[1] != manifest["skill_sha256"]
             or recorded[2] != _canonical_json(manifest)):
-        raise ProcedureError("path is not owned by this store")
+        raise PreservedContent("path is not owned by this store")
     status, _ = procedure_status(conn, recorded[0])
     if status == "current":
         raise ProcedureError("cannot retire a current procedure")
     if not _matches_installation(path, recorded):
-        raise ProcedureError("refusing to retire a modified procedure directory")
-    archive = path.parent.parent / (path.parent.name + "-retired")
+        raise PreservedContent("refusing to retire a modified procedure directory")
+    target = _retirement_target(path, recorded)
+    archive = target.parent
     archive.mkdir(exist_ok=True)
-    if archive.resolve() != archive:
-        raise ProcedureError("unsafe retirement directory")
-    target = archive / (path.name + ".retired-" + uuid.uuid4().hex)
-    if target.exists():
+    _target_directory(path.parent.parent, archive.name)
+    if os.path.lexists(target):
         raise ProcedureError(f"retired target already exists: {target}")
     _rename_no_replace(path, target)
-    if not _matches_installation(target, recorded):
+    verify_error = None
+    try:
+        matches = _matches_installation(target, recorded)
+    except OSError as exc:
+        verify_error = exc
+        matches = False
+    if not matches:
         try:
             _rename_no_replace(target, path)
         except (ProcedureError, OSError) as exc:
             raise PreservedArchive(target) from exc
-        raise ProcedureError(f"modified procedure restored to {path}")
+        if verify_error is not None:
+            raise verify_error
+        raise PreservedContent(f"modified procedure restored to {path}")
+    conn.execute("INSERT INTO procedure_installation_history VALUES (?,?,?,?,?,?)",
+                 (str(path), *tuple(recorded), str(target), _now()))
+    conn.execute("DELETE FROM procedure_installation WHERE path=?", (str(path),))
     return target
+
+
+def retire_installed_procedure(conn: sqlite3.Connection, path: Path) -> Path:
+    """Move a verified installed copy aside and release its ownership."""
+    if conn.in_transaction:
+        raise ProcedureError("commit pending store changes before retirement")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        target = _retire_locked(conn, path)
+        conn.commit()
+        return target
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def reconcile_installed_procedures(conn: sqlite3.Connection, procedure_id: str) -> dict[str, list[str]]:
@@ -872,22 +943,80 @@ def reconcile_installed_procedures(conn: sqlite3.Connection, procedure_id: str) 
     Call after the invalidation or revocation is committed. Missing paths are
     harmless, making interrupted reconciliations safe to repeat.
     """
+    if conn.in_transaction:
+        raise ProcedureError("commit pending store changes before reconciliation")
     status, _ = procedure_status(conn, procedure_id)
-    result: dict[str, list[str]] = {"retired": [], "preserved": []}
+    result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     if status == "current":
         return result
     paths = conn.execute("SELECT path FROM procedure_installation WHERE procedure_id=? ORDER BY path",
                          (procedure_id,)).fetchall()
     for (raw_path,) in paths:
         path = Path(raw_path)
-        if not path.exists():
-            continue
         try:
-            result["retired"].append(str(retire_installed_procedure(conn, path)))
+            conn.execute("BEGIN IMMEDIATE")
+            # Recheck both ownership and status after taking the lock. An install
+            # holds this lock through publication, so an absent path here is a
+            # stale reservation rather than an in-flight installation.
+            record = conn.execute(
+                "SELECT procedure_id,skill_sha256,manifest_json FROM procedure_installation WHERE path=?",
+                (raw_path,),
+            ).fetchone()
+            if record is None or record[0] != procedure_id or procedure_status(conn, procedure_id)[0] == "current":
+                conn.commit()
+                continue
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if not path.parent.is_dir() or path.parent.resolve() != path.parent:
+                    raise ProcedureError(f"skills root unavailable: {path.parent}")
+                # A prior rename may have succeeded before its database commit
+                # failed or the process stopped. Recover only the exact reserved
+                # tree; never adopt or delete an occupied, changed archive.
+                archived = _retirement_target(path, record)
+                try:
+                    archived.lstat()
+                except FileNotFoundError:
+                    archived = None
+                if archived is not None:
+                    try:
+                        safe_archive = archived.resolve() == archived
+                    except RuntimeError:  # symlink loop
+                        safe_archive = False
+                    if not safe_archive or not _matches_installation(archived, record):
+                        raise PreservedArchive(archived)
+                else:
+                    # A disconnected filesystem can leave an empty directory
+                    # at the same canonical path. Legacy manifests cannot
+                    # prove this is the root on which ZMem reserved the target.
+                    reserved_root = json.loads(record[2]).get("root_identity")
+                    if reserved_root is None or reserved_root != _root_identity(path.parent):
+                        raise ProcedureError(f"cannot verify original skills root: {path.parent}")
+                conn.execute("INSERT INTO procedure_installation_history VALUES (?,?,?,?,?,?)",
+                             (raw_path, *tuple(record), str(archived) if archived else None, _now()))
+                conn.execute("DELETE FROM procedure_installation WHERE path=?", (raw_path,))
+                conn.commit()
+                if archived is not None:
+                    result["retired"].append(str(archived))
+                continue
+            try:
+                safe_path = path.resolve() == path.parent.resolve() / path.name
+            except RuntimeError:  # symlink loop
+                safe_path = False
+            if not safe_path:
+                raise PreservedContent("installed target is a link or junction")
+            retired = _retire_locked(conn, path)
+            conn.commit()
+            result["retired"].append(str(retired))
         except PreservedArchive as exc:
+            conn.rollback()
             result["preserved"].append(str(exc.preserved_path))
-        except (ProcedureError, OSError):
+        except PreservedContent:
+            conn.rollback()
             result["preserved"].append(str(path))
+        except (ProcedureError, OSError, sqlite3.Error) as exc:
+            conn.rollback()
+            result["failed"].append(f"{path}: {str(exc)[:500]}")
     return result
 
 
@@ -896,7 +1025,7 @@ def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dic
     ensure_procedure_schema(conn)
     ids = conn.execute("SELECT DISTINCT procedure_id FROM procedure_source WHERE memory_id=? ORDER BY procedure_id",
                        (memory_id,)).fetchall()
-    result: dict[str, list[str]] = {"retired": [], "preserved": []}
+    result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     for (procedure_id,) in ids:
         item = reconcile_installed_procedures(conn, procedure_id)
         for key in result:
@@ -908,5 +1037,23 @@ def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str) -> dict[str, 
     """Reconcile linked installs without creating procedure schema on old stores."""
     present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='procedure_source'").fetchone()
     if present is None:
-        return {"retired": [], "preserved": []}
+        return {"retired": [], "preserved": [], "failed": []}
     return reconcile_memory_procedures(conn, memory_id)
+
+
+def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """Recheck owned installations after a bulk edit or on operator request."""
+    result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='procedure_installation'"
+    ).fetchone() is None:
+        return result
+    ensure_procedure_schema(conn)
+    ids = conn.execute(
+        "SELECT DISTINCT procedure_id FROM procedure_installation ORDER BY procedure_id"
+    ).fetchall()
+    for (procedure_id,) in ids:
+        item = reconcile_installed_procedures(conn, procedure_id)
+        for key in result:
+            result[key].extend(item[key])
+    return result
