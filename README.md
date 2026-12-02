@@ -106,6 +106,21 @@ storage is documented below.
   The next session shows a pending count, and the closeout skill reviews the
   queue and writes only what clears the bar as `--signal user` rows.
 
+Quoted spans and text after the first paste marker are not considered when deciding
+whether a correction is the user's own instruction. A correction before a marker is
+queued as the whole original message, pasted portion included. The rule deliberately
+refuses a self-quoted restatement of an earlier instruction (including a
+non-`remember:` correction), a marker phrase in the user's own lead-in, a correction
+on a line after pasted material, and a correction following prose after a quote with
+no line break. Text that begins directly after the closing quote mark on the same
+line and whose only correction signal is the `no` opener written without a comma
+(`no matter ...`, `no doubt ...`, or a bare `No ...`) is treated as commentary on the
+quoted text and refused. A comma-backed `No, ...` and every other opener after a
+quote are kept; a comma-less `no` correction before the first quote or on a line of
+its own after a quote is kept as before. Declared residual: a genuine correction
+written directly after a quote on the same line as a bare `No ...` is refused, so
+write `No, ...` or put it on its own line.
+
 Signal tiers set how trustworthy a memory is: `test/compile/lint` (high, grounded
 in deterministic verification) > `reviewer/user` (medium) > `none` (low, below the
 retrieval floor by default). This follows the finding that intrinsic self-correction
