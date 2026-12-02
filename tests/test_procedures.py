@@ -586,8 +586,22 @@ class ProcedureLifecycleTests(unittest.TestCase):
         )
         self.assertIn(title, render_procedure_skill(procedure))
         skill_name = procedures._safe_skill_name(title, procedure.id)
+        self.assertEqual(skill_name, "zmem-procedure-शक्ति-मार्ग")
         self.assertNotIn("\u200c", skill_name)
         self.assertNotIn("\u200d", skill_name)
+
+    def test_joiner_cannot_mask_credential_like_title(self) -> None:
+        with self.assertRaisesRegex(ProcedureError, "credential-like text"):
+            create_procedure(
+                self.conn,
+                namespace="project:alpha",
+                title="pass\u200dword: hunter2hunter2",
+                trigger="When a deployment changes the persisted schema",
+                steps=["Inspect the schema delta."],
+                verification="Confirm the rollback and read paths in staging.",
+                source_memory_ids=["success-one", "success-two"],
+                counterexample_memory_ids=["counterexample"],
+            )
 
     def test_inventory_continues_after_unreadable_owned_path(self) -> None:
         procedure = self.make_procedure()

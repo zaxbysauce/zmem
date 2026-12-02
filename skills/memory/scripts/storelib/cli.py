@@ -8073,9 +8073,6 @@ def main():
                 else:
                     try:
                         cadence_report = organize(conn, force=False)
-                        if not (cadence_report.get("skipped_by_cadence_gate") or
-                                cadence_report.get("idle_skipped")):
-                            procedure_cli.reconcile_after_source_change(conn)
                         cadence_card_counts = (
                             cadence_report.get("entity_cards")
                             if isinstance(cadence_report, dict) else None)
@@ -8084,6 +8081,18 @@ def main():
                     except Exception as exc:  # never abort the other cadence ops
                         steps.append(f"organize: error - {type(exc).__name__}: {exc}")
                         failures += 1
+                    else:
+                        if isinstance(cadence_report, dict) and not (
+                            cadence_report.get("skipped_by_cadence_gate") or cadence_report.get("idle_skipped")
+                        ):
+                            try:
+                                procedure_cli.reconcile_after_source_change(conn)
+                            except Exception as exc:  # keep the successful organize result
+                                detail = f"procedure retirement: error - {type(exc).__name__}: {exc}"
+                                steps.append(detail)
+                                failures += 1
+                                if args.as_json:
+                                    print(f"[zmem] session-cadence: {detail}", file=sys.stderr)
                     finally:
                         _release_lock("consolidate", o_token)
                 # 2) bounded local capture retention. This is independent of

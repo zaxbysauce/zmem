@@ -13,6 +13,7 @@ Run: python tests/test_session_cadence.py
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import json
 import os
 import shutil
 import sqlite3
@@ -316,6 +317,38 @@ class SessionCadenceTests(unittest.TestCase):
             self.assertEqual(exit_code, 1,
                              f"expected exit code 1 on op failure, got {exit_code}. "
                              f"output: {output!r}")
+
+
+    def test_retirement_error_keeps_successful_organize_counts(self):
+        import contextlib
+        import importlib.util
+        import io
+        from unittest.mock import patch
+
+        seed = self._run("init")
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        spec = importlib.util.spec_from_file_location("_zmem_cadence_retirement_err", str(STORE_PY))
+        mod = importlib.util.module_from_spec(spec)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True):
+            spec.loader.exec_module(mod)
+            from storelib import procedure_cli
+
+            with (patch.object(_cli_mod, "organize", return_value={"entity_cards": {"created": 7}}),
+                  patch.object(procedure_cli, "reconcile_after_source_change",
+                               side_effect=RuntimeError("injected retirement failure")),
+                  patch.object(sys, "argv", ["store.py", "session-cadence", "--json"]),
+                  contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr),
+                  self.assertRaises(SystemExit) as finished):
+                mod.main()
+
+        self.assertEqual(finished.exception.code, 1)
+        report = json.loads(stdout.getvalue())
+        self.assertTrue(report["organized"])
+        self.assertTrue(report["backed_up"])
+        self.assertEqual(report["entity_cards"]["created"], 7)
+        self.assertIn("procedure retirement: error - RuntimeError: injected retirement failure", stderr.getvalue())
+        self.assertNotIn("organize: error", stderr.getvalue())
 
 
 if __name__ == "__main__":

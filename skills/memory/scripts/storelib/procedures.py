@@ -123,13 +123,16 @@ def _require_text(name: str, value: object, *, max_length: int = 2000) -> str:
     from redaction import redact_secret_like_text
     if not isinstance(value, str) or not value.strip() or len(value) > max_length:
         raise ProcedureError(f"{name} must be non-empty text up to {max_length} characters")
+    # Join controls are meaningful in scripts such as Devanagari, but must
+    # not be allowed to split credential-like tokens for the detector.
+    redaction_value = value.replace("\u200c", "").replace("\u200d", "")
     if (
         any(
             unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}
             or (unicodedata.category(char) == "Cf" and char not in {"\u200c", "\u200d"})
             for char in value
         )
-        or redact_secret_like_text(value)[1]
+        or redact_secret_like_text(redaction_value)[1]
     ):
         raise ProcedureError(f"{name} contains control characters or credential-like text")
     return value.strip()
@@ -575,9 +578,21 @@ def procedure_status(conn: sqlite3.Connection, procedure_id: str) -> tuple[str, 
 
 
 def _safe_skill_name(title: str, procedure_id: str) -> str:
-    normalized = "".join(
-        character.lower() if character.isalnum() else "-" for character in title
-    ).strip("-")
+    normalized_parts: list[str] = []
+    has_base = False
+    for character in title:
+        if character in {"\u200c", "\u200d"}:
+            continue
+        category = unicodedata.category(character)
+        if character.isalnum():
+            normalized_parts.append(character.lower())
+            has_base = True
+        elif category.startswith("M") and has_base:
+            normalized_parts.append(character)
+        else:
+            normalized_parts.append("-")
+            has_base = False
+    normalized = "".join(normalized_parts).strip("-")
     normalized = "-".join(part for part in normalized.split("-") if part)
     return "zmem-procedure-" + (normalized[:48] or procedure_id[:8])
 

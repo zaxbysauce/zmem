@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "db7d659237787a341593246f603592518c1629db04398e5881776480856da826",
+  "digest": "9905fde36e774802db1f904d0515c3ed6c444fecbe9a186b3d6a066bbde57653",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -133,7 +133,7 @@
     "skills/memory/scripts/storelib/__init__.py": "a0935a47debc89e06f9b8f82c830870ed8ba3c898503b8759757aab9a47aa99a",
     "skills/memory/scripts/storelib/backup.py": "623c7614adcbbd20272a55e16788cb3d196f0646706a2eb910b25ec7909b0ce2",
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
-    "skills/memory/scripts/storelib/cli.py": "dab2b7ba1381912ce452dd940217441a96e7ace177022d594365ce080197c519",
+    "skills/memory/scripts/storelib/cli.py": "eb36a1e347b4c596b7745c27911faaa9155a840c445820d84460fb8b6525894e",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "147e5fb6bb1298c82ecc8b19e44c884339a46d7cba0498c2f5e4751cc83c497b",
     "skills/memory/scripts/storelib/cross_encoder.py": "5903c34b4086668c750ac1712cc29cffc0054dc7fbb4b10f7a9143a2a3a01b1c",
@@ -162,7 +162,7 @@
     "skills/memory/scripts/storelib/organize.py": "998f985c9684bd245d98b2e14b8c678ecb589bab3b87cec2148a262ecf2bc851",
     "skills/memory/scripts/storelib/pages.py": "221aebefa84a579b87fe5468f2e3c3b5e9bcb39309029f63adce04d448185ee8",
     "skills/memory/scripts/storelib/procedure_cli.py": "2fd0971c47981c655611dd38396734cddcbd95ee0698354814a68c8b43b3ee02",
-    "skills/memory/scripts/storelib/procedures.py": "371c7ae3063327479d3353d43b8d5ff2cf226c8e8664d5077ffb707b994b9b41",
+    "skills/memory/scripts/storelib/procedures.py": "fe5b1fab70aa459e4ab98000e638dacc8a892d1e4727d88b8b1750252b114e98",
     "skills/memory/scripts/storelib/promote.py": "d6f7eb5b82c31761ef53ec5f07003d23ea23edfd439474f1ea7688377cfe3022",
     "skills/memory/scripts/storelib/purge.py": "a95326ce9f7e0343203f478ec855792f42e1d5a98a9bc3e26ad6d46b99de99e9",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
