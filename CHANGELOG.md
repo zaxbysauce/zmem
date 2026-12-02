@@ -36,6 +36,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   usage counters are larger; re-export it from an updated client (#503).
 
 ### Fixed
+- Writers that change the digest fields of an existing row (the ingest
+  forward merge and dedup fold, a permitted ingest tombstone, the `update`
+  dedup fold, the `episode-close` summary fold) now retire installed
+  procedures backed by that row, as the `add` command already did (#568).
 - Redact the value in a bare `pass` assignment at the start of a line.
   Mid-line status prose such as `all checks pass: ...` stays intact (#545).
 - Trusted-source repair refuses credential labels in the source excerpt or

@@ -1628,6 +1628,22 @@ def _is_purged(conn: sqlite3.Connection, mid: str) -> bool:
         "SELECT 1 FROM purged_id WHERE id=?", (mid,)).fetchone() is not None
 
 
+def _record_source_change(source_changes, memory_id):
+    """Remember an EXISTING row whose #568 procedure-digest fields a writer
+    changed (see `_ingest_row`). A no-op when the caller passed no list."""
+    if source_changes is not None:
+        source_changes.append(memory_id)
+
+
+def _reconcile_changed_sources(conn, memory_ids):
+    """Reconcile the installed procedures citing each row, once, after the
+    writer's commit. The helper refuses inside an open transaction and reports
+    its own ProcedureError / OSError / sqlite3.Error failures on stderr."""
+    from storelib.procedure_cli import reconcile_after_source_change
+    for memory_id in dict.fromkeys(memory_ids):
+        reconcile_after_source_change(conn, memory_id)
+
+
 def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                  pair_expiry: dict | None = None,
                  pair_outcome: dict | None = None,
@@ -1636,16 +1652,23 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                  preserve_ids: bool = False,
                  quarantine_ledger: bool = True,
                  merge_existing: bool = False,
-                 peer_import: bool = False,
-                 merge_stats: dict | None = None) -> str:
+    peer_import: bool = False,
+    merge_stats: dict | None = None,
+    source_changes: list | None = None) -> str:
     """Apply one VALIDATED JSONL sync row (a _validate_sync_row result) to the
     local store.
 
     Returns 'added', 'tombstoned', 'tombstone_refused', 'deduped',
-    'capture_refused', 'quarantined', 'quarantine_failed', or 'skipped' -- the caller tallies these into the
-    ingest-jsonl summary line. Malformed-row handling lives in the caller, so
+    'capture_refused', 'quarantined', 'quarantine_failed', or 'skipped' -- the caller tallies these into
+    the ingest-jsonl summary line. Malformed-row handling lives in the caller, so
     a bad row never reaches this function; the caller also catches anything
     raised here (a row that blows up must not abort the rest of the file).
+
+    `source_changes`, when a list is given, receives the id of every EXISTING
+    row whose procedure-digest fields this call changed (#568: the forward
+    merge, the dedup fold's keeper, a permitted tombstone). A caller that
+    owns the transaction around this call reconciles those rows itself after
+    its commit; when this call owns the transaction it reconciles them here.
 
     `allow_tombstones` gates the ONLY destructive thing an import can do to an
     existing local row (see cmd_ingest_jsonl's flag docs).
@@ -1751,8 +1774,11 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         merge_written = True
                         if incoming_tags != local_tags:
                             relink_memory(conn, mid)
+                        # Counted and recorded only after the newer-revision
+                        # write: an identical replay writes nothing.
                         if merge_stats is not None:
                             merge_stats["merged"] = merge_stats.get("merged", 0) + 1
+                        _record_source_change(source_changes, mid)
             # Existing row tombstone handling is retained after convergence.
             if superseded_at and local["superseded_at"] is None:
                 # PR1 (knowledge companion): a remote tombstone can never
@@ -1777,21 +1803,24 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         conn.rollback()
                     return "tombstone_refused"
                 ok = supersede_memory(conn, mid, supersede_reason, at=superseded_at)
+                if ok:
+                    _record_source_change(source_changes, mid)
                 if started_tx and conn.in_transaction:
                     _commit(conn)
+                    if ok:
+                        _reconcile_changed_sources(conn, (mid,))
                 return "tombstoned" if ok else "skipped"
             if started_tx and conn.in_transaction:
                 if merge_written:
                     _commit(conn)
-                    # #568 installed procedures fingerprint the trust, confidence
-                    # and tags of their source rows. The forward merge above is the
-                    # one ingest write that changes those fields on an EXISTING row,
-                    # so the source changed: reconcile the installations that cite
-                    # it, as the update command does. Only after the commit, so a
-                    # rolled-back merge retires nothing. The helper reports its
-                    # own failures on stderr and never raises.
-                    from storelib.procedure_cli import reconcile_after_source_change
-                    reconcile_after_source_change(conn, mid)
+                    # #568 installed procedures fingerprint the substantive fields
+                    # of their source rows. The forward merge above changed some of
+                    # them on an EXISTING row, so the installations that cite it are
+                    # reconciled, as the update command does. Only after the commit,
+                    # so a rolled-back merge retires nothing. The helper reports
+                    # its own ProcedureError / OSError / sqlite3.Error failures on
+                    # stderr.
+                    _reconcile_changed_sources(conn, (mid,))
                 else:
                     conn.rollback()
             return "skipped"
@@ -2109,8 +2138,12 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     f"normalized-equal live row {existing['id']} instead",
                     file=sys.stderr,
                 )
+            # The fold above rewrote the keeper's confidence, signal, tags and
+            # taint (#568 digest fields): its installations are reconciled.
+            _record_source_change(source_changes, existing["id"])
             if started_tx:
                 _commit(conn)
+                _reconcile_changed_sources(conn, (existing["id"],))
             return "deduped"
 
         shash = ""
@@ -2378,6 +2411,9 @@ def _strict_ingest_staged(
     allow_tombstones: bool,
     capture_mode: str | None,
     trust_policy=None,
+    # Receives the ids whose installations still need reconciling when this
+    # call ran inside a caller's transaction (see below).
+    source_changes: list | None = None,
 ) -> int:
     rows = _strict_staged_rows(spool)
     if trust_policy is not None:
@@ -2674,6 +2710,10 @@ def _strict_ingest_staged(
         conn.execute(f"SAVEPOINT {savepoint}")
     try:
         strict_diagnostics: list[str] = []
+        # Existing rows whose #568 digest fields the rows below change. The
+        # handler never commits inside this transaction, so it only records
+        # them; reconciliation runs once the transaction has landed.
+        strict_source_changes: list[str] = []
         strict_merge_count = strict_conflict_count = strict_episodes_closed = 0
         pending_links: list[tuple[str, list[dict]]] = []
         # Preserve locally pending contradictions across an import.  Pair
@@ -2712,6 +2752,7 @@ def _strict_ingest_staged(
                     merge_existing=True,
                     peer_import=trust_policy is not None,
                     merge_stats=strict_row_merge_stats,
+                    source_changes=strict_source_changes,
                     # Strict never persists a ledger entry: the run raises on
                     # this row below, and a re-run would duplicate the entry.
                     quarantine_ledger=False,
@@ -2934,6 +2975,14 @@ def _strict_ingest_staged(
             finally:
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         raise
+    if strict_source_changes:
+        if conn.in_transaction:
+            # A caller's transaction is still open: reconciliation must wait
+            # for its commit, so hand the ids back.
+            if source_changes is not None:
+                source_changes.extend(strict_source_changes)
+        else:
+            _reconcile_changed_sources(conn, strict_source_changes)
     for diagnostic in strict_diagnostics:
         sys.stderr.write(diagnostic)
     if strict_merge_count:

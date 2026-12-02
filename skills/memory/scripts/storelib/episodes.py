@@ -223,6 +223,7 @@ def episode_close(
         token_count = sum(row_token_cost({"content": r["content"]}) for r in members)
 
         summary_memory_id = ""
+        folded_keeper = None  # an EXISTING row the summary dedup-folded into
         if with_summary and members:
             # Member ids for the fold rule below.
             member_ids = {
@@ -255,6 +256,10 @@ def episode_close(
                     for w in res.warnings:
                         print(f"[zmem] episode summary: {w['message']}",
                               file=sys.stderr)
+                if res.deduped:
+                    # The fold rewrote that row's confidence, signal, tags and
+                    # taint (#568 digest fields); reconciled after the commit.
+                    folded_keeper = str(res)
                 if res.deduped and str(res) in member_ids:
                     summary_memory_id = str(res)
                     print(
@@ -299,6 +304,9 @@ def episode_close(
         if started_tx and conn.in_transaction:
             conn.rollback()
         raise
+    if folded_keeper is not None:
+        from storelib.procedure_cli import reconcile_after_source_change
+        reconcile_after_source_change(conn, folded_keeper)
     return episode_get(conn, episode_id)
 
 
