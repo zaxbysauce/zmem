@@ -358,6 +358,124 @@ def test_dual_scope_filter_excludes_dormant():
             "an UNAUTHORIZED namespace left the builder")
 
 
+# -- Procedure metadata is host-local and never belongs in a snapshot ------
+
+def test_scoped_snapshot_removes_procedure_tables_and_payloads():
+    with t11._pinned_env("procedure-scope") as data_dir:
+        import sqlite3
+        snap = _load_snapshot_module()
+        from storelib.procedures import PROCEDURE_TABLES, ensure_procedure_schema
+
+        live_marker = "live-procedure-payload-" + _marker()
+        freed_marker = "freed-procedure-payload-" + _marker()
+        src = t11._seed_store(
+            os.path.join(data_dir, "src"),
+            [("user:global", "snapshot row " + _marker()),
+             ("project:procedure-denied", "denied row " + _marker())])
+        conn = sqlite3.connect(src)
+        try:
+            ensure_procedure_schema(conn)
+            conn.execute("PRAGMA secure_delete=OFF")
+            conn.execute(
+                "INSERT INTO procedure_installation VALUES ('live', 'p1', 'digest', ?)",
+                (live_marker,))
+            conn.execute(
+                "INSERT INTO procedure_installation_history VALUES ('live', 'p1', 'digest', ?, NULL, '2026-01-01')",
+                (live_marker,))
+            conn.execute(
+                "INSERT INTO procedure_installation VALUES ('freed', 'p1', 'digest', ?)",
+                (freed_marker * 512,))
+            conn.commit()
+            conn.execute("DELETE FROM procedure_installation WHERE path='freed'")
+            conn.commit()
+            assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+        finally:
+            conn.close()
+
+        assert freed_marker.encode() in Path(src).read_bytes(), "fixture did not retain freed bytes"
+        out = snap.build_snapshot(
+            source_store=src, env=dict(os.environ), revision=1,
+            authorized_namespaces=frozenset({"user:global"}))
+        conn = sqlite3.connect(f"file:{out.resolve()}?mode=ro", uri=True)
+        try:
+            remaining = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+        assert not (set(PROCEDURE_TABLES) & remaining), "procedure tables remained in the scoped snapshot"
+        payload = out.read_bytes()
+        assert live_marker.encode() not in payload, "live procedure payload bytes remained"
+        assert freed_marker.encode() not in payload, "previously freed procedure payload bytes remained"
+
+
+def test_scoped_snapshot_compacts_real_vector_schema_and_preserves_pair_on_load_failure():
+    import sqlite3
+    import struct
+    from unittest.mock import patch
+
+    with t11._pinned_env("vector-compaction") as data_dir:
+        snap = _load_snapshot_module()
+        from storelib import rekey
+        from storelib.schema import _vec0_create_sql
+
+        src = t11._seed_store(
+            os.path.join(data_dir, "src"),
+            [("user:global", "vector row " + _marker()),
+             ("project:denied", "denied vector row " + _marker())])
+        denied_vector = struct.pack("3f", 0.1234567, -0.7654321, 0.3141592)
+        orphan_vector = struct.pack("3f", -0.456789, 0.271828, 0.987654)
+        conn = sqlite3.connect(src)
+        try:
+            rekey.load_vec_extension(conn)
+            conn.execute("DROP TABLE IF EXISTS memory_vec")
+            conn.execute(_vec0_create_sql(3))
+            (memory_id,) = conn.execute(
+                "SELECT id FROM memory WHERE namespace='user:global'").fetchone()
+            (denied_id,) = conn.execute(
+                "SELECT id FROM memory WHERE namespace='project:denied'").fetchone()
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (1, ?, ?)",
+                         (struct.pack("3f", 1.0, 0.0, 0.0), memory_id))
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (2, ?, ?)",
+                         (denied_vector, denied_id))
+            conn.execute("INSERT INTO memory_vec(rowid, embedding, memory_id) VALUES (3, ?, ?)",
+                         (orphan_vector, "orphan-vector-id"))
+            (ddl,) = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone()
+            conn.commit()
+        finally:
+            conn.close()
+        source_bytes = Path(src).read_bytes()
+        assert denied_vector in source_bytes and orphan_vector in source_bytes
+
+        options = dict(source_store=src, env=dict(os.environ),
+                       authorized_namespaces=frozenset({"user:global"}))
+        output = snap.build_snapshot(**options, revision=1)
+        conn = sqlite3.connect(output)
+        try:
+            rekey.load_vec_extension(conn)
+            assert conn.execute("SELECT rowid, memory_id FROM memory_vec").fetchall() == [(1, memory_id)]
+            assert conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone() == (ddl,)
+        finally:
+            conn.close()
+        snapshot_bytes = output.read_bytes()
+        assert denied_vector not in snapshot_bytes
+        assert orphan_vector not in snapshot_bytes
+        meta = output.with_name("snapshot.meta.json")
+        old_pair = output.read_bytes(), meta.read_bytes()
+
+        with patch("storelib.rekey.load_vec_extension",
+                   side_effect=RuntimeError("simulated unavailable sqlite-vec module")):
+            try:
+                snap.build_snapshot(**options, revision=2)
+            except ValueError as exc:
+                assert "snapshot vector schema could not be loaded" in str(exc)
+            else:
+                raise AssertionError("built a snapshot without the required vector module")
+        assert (output.read_bytes(), meta.read_bytes()) == old_pair
+        assert not output.with_suffix(output.suffix + ".tmp").exists()
+
+
 # -- S7: the label is broker-emitted, never row content ---------------------
 
 def test_label_never_forged_by_row_content():

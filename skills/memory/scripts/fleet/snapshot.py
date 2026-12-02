@@ -198,15 +198,26 @@ def build_snapshot(*, source_store: str | None = None,
     if tmp.exists():
         tmp.unlink()
     out = sqlite3.connect(str(tmp))
-    src_copy = sqlite3.connect(f"file:{src.resolve()}?mode=ro", uri=True,
-                               timeout=5.0)
+    prepared = False
     try:
+        os.chmod(tmp, 0o600)
         out.execute("PRAGMA foreign_keys=OFF")
-        src_copy.backup(out)
-        out.commit()
-    finally:
-        src_copy.close()
-    try:
+        src_copy = sqlite3.connect(f"file:{src.resolve()}?mode=ro", uri=True,
+                                   timeout=5.0)
+        try:
+            src_copy.backup(out)
+            out.commit()
+        finally:
+            src_copy.close()
+        # Procedure metadata is local to the installing host and may contain
+        # artifact paths or titles from namespaces outside this snapshot's
+        # scope. Scrub the drop operations and compact the freelist below.
+        from storelib.procedures import PROCEDURE_TABLES  # noqa: PLC0415
+
+        out.execute("PRAGMA secure_delete=ON")
+        for table in PROCEDURE_TABLES:
+            out.execute(f'DROP TABLE IF EXISTS "{table}"')
+
         placeholders = ",".join("?" * len(params))
         out.execute(
             f"DELETE FROM memory WHERE namespace NOT IN ({placeholders})",
@@ -253,8 +264,51 @@ def build_snapshot(*, source_store: str | None = None,
         except sqlite3.OperationalError:
             pass
         out.commit()
+        # DELETE + secure_delete removes the rows from the live b-tree, but a
+        # full-schema backup can still retain their old bytes in freelist
+        # pages. Compact the scrubbed copy before it becomes publishable.
+        # sqlite-vec virtual tables require their module to be registered for
+        # VACUUM; load it when present so vector-compatible stores keep their
+        # existing schema. If a vector store cannot load its module, fail the
+        # refresh rather than publishing an uncompacted privacy downgrade.
+        vec_schema = out.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='memory_vec'").fetchone()
+        if vec_schema:
+            from storelib.rekey import load_vec_extension  # noqa: PLC0415
+            try:
+                load_vec_extension(out)
+            except Exception as exc:
+                raise ValueError(
+                    "snapshot vector schema could not be loaded for compaction") from exc
+            # sqlite-vec can leave deleted embeddings in its live chunk BLOBs,
+            # even after VACUUM. Recreate the original virtual table using only
+            # vectors belonging to surviving memory rows, then compact away the
+            # old shadow tables. Preserve rowids and the original dimension/DDL.
+            try:
+                out.execute(
+                    "CREATE TEMP TABLE snapshot_vectors AS "
+                    "SELECT v.rowid AS vector_rowid, v.embedding, v.memory_id "
+                    "FROM memory_vec AS v WHERE EXISTS "
+                    "(SELECT 1 FROM memory AS m WHERE m.id = v.memory_id)")
+                out.execute("DROP TABLE memory_vec")
+                out.execute(vec_schema[0])
+                out.execute(
+                    "INSERT INTO memory_vec(rowid, embedding, memory_id) "
+                    "SELECT vector_rowid, embedding, memory_id FROM snapshot_vectors")
+                out.execute("DROP TABLE snapshot_vectors")
+                out.commit()
+            except sqlite3.Error as exc:
+                raise ValueError("snapshot vector scope rebuild failed") from exc
+        try:
+            out.execute("VACUUM")
+        except sqlite3.Error as exc:
+            raise ValueError("snapshot compaction failed") from exc
+        prepared = True
     finally:
         out.close()
+        if not prepared:
+            tmp.unlink(missing_ok=True)
     if tmp.stat().st_size > MAX_SNAPSHOT_BYTES:
         tmp.unlink()
         raise ValueError(
@@ -296,6 +350,10 @@ def build_snapshot(*, source_store: str | None = None,
             os.replace(prev, snap)
         raise
     os.chmod(meta_path, 0o600)
+    # The rollback copy is only needed until the new sqlite + metadata pair
+    # has committed. Retaining it would preserve a prior snapshot's sensitive
+    # rows (and its freelist) outside the scoped, compacted pair.
+    prev.unlink(missing_ok=True)
     return snap
 
 

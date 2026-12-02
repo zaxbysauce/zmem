@@ -2817,6 +2817,10 @@ def _dispatch_source_repair(args: "argparse.Namespace") -> None:
                     result = repair_from_evidence(
                         conn, memory_id=args.memory_id,
                         evidence_id=args.evidence_id, mode="apply")
+                    if result["applied"]:
+                        from storelib import procedure_cli
+
+                        procedure_cli.reconcile_after_source_change(conn, args.memory_id)
                 finally:
                     conn.close()
             finally:
@@ -4551,6 +4555,9 @@ def main():
                             action="store_true", default=False,
                             help="run the local maintenance action adapter")
 
+    from storelib import procedure_cli
+
+    procedure_cli.add_arguments(_add_parser)
     p_promote = _add_parser("promote", help="promote high-confidence lessons to SKILL.md files")
     # Issue #71 E: merge a leftover second store into this (canonical) one.
     p_promote_store = _add_parser(
@@ -6950,6 +6957,10 @@ def main():
                      "capture-training-completion", "capture-training-review",
                      "capture-training-revoke", "purge-training-captures"}
         or (args.cmd == "evidence" and args.evidence_cmd == "write")
+        or (
+            args.cmd == "procedure"
+            and args.procedure_action in {"create", "approve", "install", "revoke", "retire", "reconcile"}
+        )
         or args.cmd == "hermes-convention"
         # Issue #179: entity-card build/refresh writes card rows (a
         # below-threshold no_card write takes the lease harmlessly).
@@ -7352,6 +7363,8 @@ def main():
                 # CapturePolicyRefusal above exits 2 without reaching here,
                 # so refused writes leave no marker).
                 _session_write_marker(args.source_ref)
+                if res.deduped:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     # Structured write result (issue #65, 10.8): consumed by
                     # the MCP/Hermes add surfaces so remote write warnings
@@ -7460,6 +7473,7 @@ def main():
                 sys.exit(2)
             if ok:
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
             try:
@@ -7502,6 +7516,7 @@ def main():
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
                 _session_write_marker(args.source_ref)
+                procedure_cli.reconcile_after_source_change(conn, args.id)
                 if args.json:
                     print(json.dumps({
                         "id": str(res),
@@ -7840,6 +7855,7 @@ def main():
                 print(json.dumps(result, ensure_ascii=False,
                                  separators=(",", ":")))
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
                 sys.exit(0)
             try:
                 ok = supersede_memory(conn, args.id, args.reason,
@@ -7854,6 +7870,7 @@ def main():
             # — stamp ONLY after a successful supersede, mirroring invalidate.
             if ok:
                 _session_write_marker("")
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "get":
             sys.exit(0 if get_memory(conn, args.id) else 1)
@@ -7925,6 +7942,8 @@ def main():
                             force=args.force, merge_contested=args.merge_contested,
                             belief_heads=args.belief_heads,
                             llm_local=args.llm_local, lexical_safe=args.lexical_safe)
+                        if not args.dry_run:
+                            procedure_cli.reconcile_after_source_change(conn)
                     except (_beliefs.BeliefActionError,
                             _beliefs.BeliefAdapterError) as _bexc:
                         _release_lock("consolidate", c_token)
@@ -7979,6 +7998,8 @@ def main():
                             conn, dry_run=args.dry_run, force=args.force,
                             prune=args.prune, belief_heads=args.belief_heads,
                             llm_local=args.llm_local)
+                        if not args.dry_run:
+                            procedure_cli.reconcile_after_source_change(conn)
                     except ValueError as _vexc:
                         # PR #485 review: organize's compression/summary
                         # calls into update_memory can hit the strict
@@ -8060,6 +8081,18 @@ def main():
                     except Exception as exc:  # never abort the other cadence ops
                         steps.append(f"organize: error - {type(exc).__name__}: {exc}")
                         failures += 1
+                    else:
+                        if isinstance(cadence_report, dict) and not (
+                            cadence_report.get("skipped_by_cadence_gate") or cadence_report.get("idle_skipped")
+                        ):
+                            try:
+                                procedure_cli.reconcile_after_source_change(conn)
+                            except Exception as exc:  # keep the successful organize result
+                                detail = f"procedure retirement: error - {type(exc).__name__}: {exc}"
+                                steps.append(detail)
+                                failures += 1
+                                if args.as_json:
+                                    print(f"[zmem] session-cadence: {detail}", file=sys.stderr)
                     finally:
                         _release_lock("consolidate", o_token)
                 # 2) bounded local capture retention. This is independent of
@@ -8146,12 +8179,16 @@ def main():
                     to_namespace=args.to_namespace,
                     near_miss_global=args.near_miss_global, dry_run=args.dry_run,
                 )
+                if not args.dry_run:
+                    procedure_cli.reconcile_after_source_change(conn)
             except ValueError as exc:
                 print(f"[zmem] rekey-namespace: {exc}", file=sys.stderr)
                 sys.exit(2)
             except Exception as exc:  # noqa: BLE001 — F-002: RekeyKnowledgeBusy
                 print(f"[zmem] rekey-namespace: {exc}", file=sys.stderr)
                 sys.exit(2)
+        elif args.cmd == "procedure":
+            sys.exit(procedure_cli.run(conn, args))
         elif args.cmd == "promote":
             # --confirm is a REAL gate, not decoration. Promotion writes a SKILL.md
             # into the review-candidate area, and live installation now needs the
@@ -8186,6 +8223,8 @@ def main():
             except FeedbackTargetError as exc:
                 print(f"[zmem] {exc}", file=sys.stderr)
                 sys.exit(1)
+            if not args.applied:
+                procedure_cli.reconcile_after_source_change(conn, args.id)
             print(json.dumps(result, ensure_ascii=False))
         elif args.cmd == "operation-feedback":
             # Issue #124: operational failures exit 1 with the stable
@@ -8204,6 +8243,9 @@ def main():
                     KeyError, RuntimeError, sqlite3.Error) as exc:
                 print(f"[zmem] operation-feedback: {exc}", file=sys.stderr)
                 sys.exit(1)
+            for row in rows:
+                if row["verdict"] == "violated":
+                    procedure_cli.reconcile_after_source_change(conn, row["memory_id"])
             print(json.dumps(rows, sort_keys=True, separators=(",", ":"),
                              ensure_ascii=False))
         elif args.cmd == "tune-weights":

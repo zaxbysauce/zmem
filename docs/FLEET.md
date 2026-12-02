@@ -589,9 +589,9 @@ counts, so a remote read prints the same key set as its local twin.
 ## T-11 delivery: declared offline mode — the revisioned, expiring, revocable broker snapshot (issue #290)
 
 `skills/memory/scripts/fleet/snapshot.py` owns the offline artifacts under
-`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json` (one rollover
-pair `snapshot.prev.sqlite` kept; a meta-write failure after a successful
-sqlite replace restores the previous pair). The PUBLIC build seam is
+`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json`. The local-store
+builder keeps `snapshot.prev.sqlite` until it publishes the new metadata.
+A metadata write failure restores the previous pair. The PUBLIC build seam is
 `build_snapshot` — the only `…snapshot…`-named public callable in fleet
 (the T-10 probe shape); it reads a source store read-only, applies the AC5
 dual scope law IN THE BUILDER (`user:global` unconditionally plus

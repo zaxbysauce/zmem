@@ -8,6 +8,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Local procedures can pin evidence from successful use and counterexamples,
+  require approval of the exact rendered skill before installation, and archive
+  stale or revoked copies while preserving operator edits (#513).
 - Local session obligations can point to an existing memory and deliver it
   when a registered tool operation matches. SessionStart previews ready
   obligations without acknowledging them. Simple read events skip passive

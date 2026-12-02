@@ -1826,6 +1826,23 @@ restored value again.
   Run restores when no session is actively writing.
 - Review skill promotion before writing it. `promote --confirm` writes into the
   host skill surfaces and should stay a reviewed step, not an automatic one.
+- For procedures backed by repeated successful use and a counterexample,
+  record each use with `store.py operation-feedback --session-id SESSION_ID
+  --event-id EVENT_ID --operation-token OPERATION_TOKEN --outcome success
+  --evidence-id EVIDENCE_ID`. Record counterexamples with the same command
+  and `--outcome failure`. Each evidence ID must come from the session
+  that produced its outcome. Create a draft with
+  `store.py procedure create --namespace project:my-project --title "Run the tests"
+  --trigger "After editing the project" --step "Run pytest" --verification
+  "All tests pass" --source-memory-id SOURCE_ID --counterexample-memory-id COUNTEREXAMPLE_ID`.
+  Repeat the source and counterexample options for additional memories.
+  Inspect the skill and its sources with `store.py procedure show --id ID`,
+  approve the displayed digest with `store.py procedure approve --id ID --sha256 DIGEST`,
+  and install with `store.py procedure install --id ID --confirm`. Use
+  `store.py procedure inventory` to find stale or revoked copies, and
+  `store.py procedure reconcile --confirm` to retry incomplete retirement.
+  Retirement moves only owned, unchanged directories to a recoverable location
+  and preserves operator edits and extra files.
 
 ### Disabling passive injection & rolling a host back (issue #110)
 
