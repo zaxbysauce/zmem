@@ -2,9 +2,12 @@
 
 The per-row STATE REVISION (schema v20, plan 3-U) rises by EXACTLY 1 every
 time a code path changes a row's ``trust_score``, ``confidence``,
-``applied_count``, ``violated_count`` or ``tags``.  Two compound writers
-issue TWO UPDATEs on the SAME row today, so an unfolded implementation
-rises by 2 and lets an OLDER snapshot win the merge.  Every store here is a
+``applied_count``, ``violated_count`` or ``tags``.  At the anchor the plan
+named TWO compound writers that issued TWO UPDATEs on the SAME row, so an
+unfolded implementation rose by 2 and let an OLDER snapshot win the merge.
+Upstream #509 (merged before this change) removed the trust charge from the
+automatic link pass, which leaves ONE compound writer (leg b) and turns the
+link pass into a single write (leg a).  Every store here is a
 throwaway child-process store; the revision is read from its ``memory``
 table.
 
@@ -13,12 +16,16 @@ table.
       disagree on negation polarity) and whose tags propagate into it.  AMENDED
       at the rebase onto main ``c8ef40fb``: upstream #509 made an automatic
       contradiction INFERRED -- recorded with a ``pending`` authority row and
-      NO trust event on either endpoint -- so the fold under test is the tag
-      merge alone.  The neighbour's revision must rise by EXACTLY 1 with its
-      merged tags correct, its trust UNCHANGED and the authority row
-      ``pending``; the NEW row's revision must not move at all (the pass
-      writes none of its watched fields).  A pass that re-introduces the
-      trust charge, or that splits the tag merge, fails here.
+      NO trust event on either endpoint -- so this pass no longer has a trust
+      charge to fold: the neighbour receives ONE tags UPDATE and nothing else.
+      The neighbour's revision must rise by EXACTLY 1 with its merged tags
+      correct, its trust UNCHANGED and the authority row ``pending``; the NEW
+      row's revision must not move at all (the pass writes none of its watched
+      fields).  This leg is therefore a single-write guard, NOT the compound
+      trust-and-tags witness: that witness is leg (b), the only compound writer
+      left after upstream's change (mutation M5, which re-splits it, is killed
+      there).  A pass that re-introduces a trust charge here, or that splits
+      the tag merge, fails this leg.
   (b) EPISODE CLOSE, dedup-into-member -- ``store.py episode-close
       --summary`` whose generated summary dedups INTO an existing MEMBER:
       the dedup fold (its metadata UPDATE and the support trust delta) plus

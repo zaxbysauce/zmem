@@ -366,7 +366,7 @@ def _link_neighbors_lexical(
     if not seed:
         return []
     rows = conn.execute(
-        "SELECT id, content, tags, type, namespace, confidence, signal, trust_score "
+        "SELECT id, content, tags, type, namespace, confidence, signal "
         "FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL AND id != ? "
         # PR1 (knowledge companion): pointer rows are never link NEIGHBORS —
@@ -407,7 +407,7 @@ def _link_neighbors_vec(
         if sim < threshold:
             continue
         row = conn.execute(
-            "SELECT id, content, tags, type, namespace, confidence, signal, trust_score "
+            "SELECT id, content, tags, type, namespace, confidence, signal "
             "FROM memory WHERE id=? AND superseded_at IS NULL AND namespace=? "
             # PR1 (knowledge companion): same reserved-ref exclusion as the
             # lexical lane above — the vec0 KNN window is prefix-blind.
@@ -505,49 +505,28 @@ def generate_links_on_write(
     for row, sim in neighbors:
         neighbor_pol = _polarity_signature(row["content"])
         relation = "related" if neighbor_pol == new_polarity else "contradicts"
-        inserted = add_link_pair(conn, mid, row["id"], relation, score=sim,
-                                 apply_trust=relation != "contradicts",
-                                 inferred=relation == "contradicts")
-        if inserted:
+        if add_link_pair(conn, mid, row["id"], relation, score=sim,
+                         apply_trust=relation != "contradicts",
+                         inferred=relation == "contradicts"):
             report[relation] += 1
-        # Trust is charged inside add_link_pair (an automatic contradiction is
-        # INFERRED there: no charge until confirmed). The fold below applies a
-        # delta only for a relation this pass actually charges; none is defined
-        # today, so in practice the neighbor gets one tags UPDATE.
-        delta = (_TRUST_EVENT_DELTAS.get(relation, 0.0)
-                 if inserted and relation != "contradicts" else 0.0)
-        tag_folded = False
         if propagate_tags and _subject_incompatible_neighbor(tags, type_, row):
             # ST-4: the suppressed tag-union is visible (stderr summary) and
             # counted in the report — never a silent suppression.
             report["subject_suppressed"] += 1
         # Attribute evolution: tags (and, via relink, entity links) flow into
         # the neighbor. First-seen tags win; empty new tags are a no-op.
+        # Suppressed for structural-marker writes (``propagate_tags=False``).
         if propagate_tags and not _subject_incompatible_neighbor(
             tags, type_, row,
         ):
             if new_tags:
                 merged = _merge_tag_strings(row["tags"] or "", new_tags)
                 if merged != (row["tags"] or ""):
-                    trusted = round(max(0.0, min(
-                        1.0, row["trust_score"] + delta)), 10)
-                    if delta:
-                        conn.execute(
-                            "UPDATE memory SET tags=?, trust_score=? WHERE id=?",
-                            (merged, trusted, row["id"]),
-                        )
-                    else:
-                        conn.execute(
-                            "UPDATE memory SET tags=? WHERE id=?",
-                            (merged, row["id"]),
-                        )
+                    conn.execute(
+                        "UPDATE memory SET tags=? WHERE id=?", (merged, row["id"])
+                    )
                     _store_generation.bump_mutation_generation(conn)  # issue #474 census
                     relink_memory(conn, row["id"])
-                    tag_folded = True
-        if delta:
-            if not tag_folded:
-                adjust_trust(conn, row["id"], delta)
-            adjust_trust(conn, mid, delta)
     if report["subject_suppressed"]:
         from storelib import subject as _veto_subject
         print(
