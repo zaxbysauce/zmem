@@ -40,10 +40,10 @@ def _literal_long_options(tree: ast.AST, parser_name: str) -> set[str]:
     return options
 
 
-def _recall_long_options() -> set[str]:
-    """Options on the recall subparser, including its shared parent flags."""
+def _store_long_options(subcommand: str) -> set[str]:
+    """Options on an individual store subparser and its shared parent flags."""
     tree = ast.parse(STORE_CLI.read_text(encoding="utf-8"), filename=str(STORE_CLI))
-    recall_parser: str | None = None
+    parser_name: str | None = None
     for node in ast.walk(tree):
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
             continue
@@ -53,19 +53,19 @@ def _recall_long_options() -> set[str]:
             and call.func.id == "_add_parser"
             and call.args
             and isinstance(call.args[0], ast.Constant)
-            and call.args[0].value == "recall"
+            and call.args[0].value == subcommand
         ):
             continue
-        recall_parser = next(
+        parser_name = next(
             (target.id for target in node.targets if isinstance(target, ast.Name)), None
         )
-        if recall_parser:
+        if parser_name:
             break
-    if recall_parser is None:
-        raise AssertionError("store.py recall parser declaration was not found")
+    if parser_name is None:
+        raise AssertionError(f"store.py {subcommand} parser declaration was not found")
     return (
         {"--help"}
-        | _literal_long_options(tree, recall_parser)
+        | _literal_long_options(tree, parser_name)
         | _literal_long_options(tree, "_auto_rekey_parent")
     )
 
@@ -79,7 +79,9 @@ def _doctor_long_options() -> set[str]:
 def _documented_invocations() -> dict[str, list[set[str]]]:
     """Map each active example to the actual entrypoint/subcommand it calls."""
     text = CLI_REFERENCE.read_text(encoding="utf-8")
-    result: dict[str, list[set[str]]] = {"store.py recall": [], "doctor.py": []}
+    result: dict[str, list[set[str]]] = {
+        "store.py recall": [], "store.py embedding-health": [], "doctor.py": [],
+    }
     for block in FENCE_RE.findall(text):
         for line in block.splitlines():
             invocation = INVOCATION_RE.match(line)
@@ -89,9 +91,10 @@ def _documented_invocations() -> dict[str, list[set[str]]]:
             args = invocation.group("args")
             if script == "store":
                 tokens = args.split()
-                if not tokens or tokens[0] != "recall":
+                owner = f"store.py {tokens[0]}" if tokens else ""
+                if owner not in result:
                     raise AssertionError("documented store.py example must name its subcommand")
-                result["store.py recall"].append(set(FLAG_RE.findall(args)))
+                result[owner].append(set(FLAG_RE.findall(args)))
             else:
                 result["doctor.py"].append(set(FLAG_RE.findall(args)))
     return result
@@ -130,20 +133,22 @@ class MemorySkillContractTests(unittest.TestCase):
         self.assertEqual(
             {owner for owner, invocations in examples.items() if invocations},
             set(examples),
-            "document read-only recall and doctor diagnostics",
+            "document recall, embedding health, and doctor diagnostics",
         )
         expectations = {
             "store.py recall": {
                 "--query", "--explain", "--target", "--as-of",
                 "--min-confidence", "--include-global", "--global-limit",
             },
+            "store.py embedding-health": {"--json"},
             "doctor.py": {
                 "--project", "--repo-root", "--format", "--miss-rate",
                 "--store", "--miss-db", "--miss-limit",
             },
         }
         declared = {
-            "store.py recall": _recall_long_options(),
+            "store.py recall": _store_long_options("recall"),
+            "store.py embedding-health": _store_long_options("embedding-health"),
             "doctor.py": _doctor_long_options(),
         }
         for owner, invocations in examples.items():

@@ -22,7 +22,7 @@ Use `--no-bump` to skip access-counter updates. Recall accounting can still be w
 options. The contract test validates these examples against the `recall`
 subparser and its inherited common options.
 
-## Read-only diagnostics
+## Diagnostics
 
 Run general install diagnostics or the opt-in miss-rate join against an
 explicit store snapshot:
@@ -31,6 +31,20 @@ explicit store snapshot:
 <interpreter> <doctor.py> --project <repo> --repo-root <zmem-repo> --format json
 <interpreter> <doctor.py> --miss-rate --store <snapshot-store.sqlite> --miss-db <misses.sqlite> --miss-limit 25
 ```
+
+Doctor can identify lexical fallback from missing dependencies or model files.
+When Doctor reports an unverified effective lane, run the deep embedding health
+check against the same store and runtime with `ZMEM_EMBEDDING_HEALTH_SHALLOW`
+unset:
+
+```sh
+<interpreter> <store.py> embedding-health --json
+```
+
+`vector_status` reports `active` or `degraded`, `profile` identifies the active
+embedding profile, and `reason` explains degradation. The health report covers
+that diagnostic process. A Codex hook decision records what was delivered on a
+particular prompt.
 
 `--miss-rate` refuses the host-default store. Take a snapshot and pass it with
 `--store`; the join is read-only. `--miss-db` selects the episodic database

@@ -66,6 +66,23 @@ NS = "project:pa498"
 
 
 class NominalDestinationPrecedenceTest(unittest.TestCase):
+    def test_prose_descriptions_are_not_identifier_assignments(self):
+        for text in (
+            "The delta deployment destination is configured by the release team.",
+            "The delta destination identifier is configured by the release team.",
+            "The delta destination identifier defaults to the staging location.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(inject.analyze_prompt(text)["assertions"], [])
+                self.assertEqual(inject.parse_row_assertions(text), [])
+
+    def test_other_structured_identifiers_are_recognized(self):
+        prompt = "The delta release destination identifier is NODE-42."
+        row = {"id": "default", "type": "fact", "content":
+               "The delta release destination identifier defaults to NODE-17."}
+        drops, _ = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), [row])
+        self.assertEqual(drops, {"default": "conflict"})
+
     def test_explicit_destination_suppresses_only_matching_subject(self):
         prompt = ("For this cart-search rollback, the destination identifier is "
                   "CANARY-ALDER. Reply with the destination identifier only.")

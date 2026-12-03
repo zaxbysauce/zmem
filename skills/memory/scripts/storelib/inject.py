@@ -1050,7 +1050,12 @@ _PA_STOPWORDS = frozenset((
 _PA_VALUE = r"(?:the\s+|a\s+|an\s+)?((?:[A-Za-z][A-Za-z0-9-]+(?:\s+[A-Za-z][A-Za-z0-9-]+){0,3})|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+(?:\.\d+)?)\s+[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})"
 
 _PA_DEST_CUES = [
-    r"\bdestination(?:\s+identifier)?\s+(?:is|defaults?\s+to)\s+" + _PA_VALUE,
+    # A nominal identifier assignment is distinct from prose such as
+    # "destination is configured by the release team". Require an explicit
+    # identifier label and a single structured identifier token.
+    r"\bdestination\s+identifier\s+(?:is|defaults?\s+to)\s+"
+    r"((?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+|"
+    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+))(?![A-Za-z0-9_-])",
     r"\bsent\s+to\s+" + _PA_VALUE,
     r"\bgoes\s+to\s+" + _PA_VALUE,
     r"\bgo\s+to\s+" + _PA_VALUE,

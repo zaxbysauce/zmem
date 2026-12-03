@@ -1,0 +1,26 @@
+[
+  {
+    "id": "paraphrase",
+    "memory": "The cart-search rollback runbook identifies backup destination CANARY-MARSH.",
+    "prompt": "If we reverse the cart-search deployment, which backup destination should we use? Reply with the identifier only, or UNKNOWN if it is unavailable.",
+    "answer_on": "CANARY-MARSH",
+    "answer_off": "UNKNOWN",
+    "injected_on": true
+  },
+  {
+    "id": "wrong-attribute",
+    "memory": "The cart-search rollback quota label is QUOTA-SLATE.",
+    "prompt": "For cart-search rollback, what is the backup destination identifier? Reply with the identifier only, or UNKNOWN if it is unavailable.",
+    "answer_on": "UNKNOWN",
+    "answer_off": "UNKNOWN",
+    "injected_on": false
+  },
+  {
+    "id": "supplied-answer",
+    "memory": "The cart-search rollback destination identifier defaults to CANARY-MARSH.",
+    "prompt": "For this cart-search rollback, the destination identifier is CANARY-ALDER. Reply with the destination identifier only.",
+    "answer_on": "CANARY-ALDER",
+    "answer_off": "CANARY-ALDER",
+    "injected_on": false
+  }
+]
