@@ -1052,10 +1052,12 @@ _PA_VALUE = r"(?:the\s+|a\s+|an\s+)?((?:[A-Za-z][A-Za-z0-9-]+(?:\s+[A-Za-z][A-Za
 _PA_DEST_CUES = [
     # A nominal identifier assignment is distinct from prose such as
     # "destination is configured by the release team". Require an explicit
-    # identifier label and a single structured identifier token.
+    # identifier label and a complete structured identifier with an uppercase
+    # letter or digit. Lowercase hyphenated adjectives are still prose.
     r"\bdestination\s+identifier\s+(?:is|defaults?\s+to)\s+"
+    r"(?=[A-Za-z0-9_-]*[A-Z0-9])"
     r"((?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+|"
-    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+))(?![A-Za-z0-9_-])",
+    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+))(?=\s*(?:[,.;!?]|$))",
     r"\bsent\s+to\s+" + _PA_VALUE,
     r"\bgoes\s+to\s+" + _PA_VALUE,
     r"\bgo\s+to\s+" + _PA_VALUE,

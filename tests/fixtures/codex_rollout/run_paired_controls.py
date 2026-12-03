@@ -94,12 +94,15 @@ def run_case(args, cases_dir, store_entry, model_dir, case, expected_lane, enabl
     if not decisions:
         raise ValueError('Codex did not record a UserPromptSubmit decision')
     injected = any('status=injected' in line for line in decisions)
+    decision_reasons = sorted({line.split(' reason=', 1)[1].split(' ', 1)[0][:64]
+                               for line in decisions if ' reason=' in line})[:10]
     if not enabled and not any('reason=disabled' in line for line in decisions):
         raise ValueError('No explicit passive-off decision was recorded')
     answer = bounded_text(answer_path, 8192).strip()
     return {'case': case['id'], 'effective_lane': effective_lane, 'enabled': enabled,
             'answer_correct': answer == case['answer_on' if enabled else 'answer_off'],
             'answer_matches_unknown_control': answer == case['answer_off'],
+            'decision_reasons': decision_reasons,
             'injected': injected, 'injection_correct': injected == (enabled and case['injected_on'])}
 
 

@@ -71,6 +71,10 @@ class NominalDestinationPrecedenceTest(unittest.TestCase):
             "The delta deployment destination is configured by the release team.",
             "The delta destination identifier is configured by the release team.",
             "The delta destination identifier defaults to the staging location.",
+            "The delta destination identifier is pre-configured by the release team.",
+            "The delta destination identifier is auto-generated.",
+            "The delta destination identifier defaults to per-environment.",
+            "The delta destination identifier is QA-managed by the release team.",
         ):
             with self.subTest(text=text):
                 self.assertEqual(inject.analyze_prompt(text)["assertions"], [])
