@@ -24,9 +24,8 @@ workflow runs on every push to main:
      CHANGELOG notes so the workflow can publish the tag + GitHub Release
      at the MAIN commit that carries the version (never a PR-branch head —
      squash merges orphan branch-head tags). Tag existence is reported
-     informationally only; publish idempotency is RELEASE existence, checked
-     by the workflow's `gh release view` step (a bare tag without a Release
-     heals on the next merge).
+     informationally only. The publisher verifies the exact tag target and
+     the uploaded manifest digest before treating publication as complete.
 
 Issue #106 adds a second mode, `--check-unreleased-drift`, wired into ci.yml
 for pushes to main only: fail when `## [Unreleased]` carries content on a
@@ -1100,10 +1099,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if tag_exists(version):
-        print(f"[release-gate] v{version} is already tagged (merges without "
-              f"a version bump never re-release). The publish step's "
-              f"`gh release view` check remains the sole idempotency guard "
-              f"so a bare tag without a Release still heals.")
+        print(f"[release-gate] v{version} is already tagged. "
+              "The publisher verifies the target and manifest asset.")
     else:
         print(f"[release-gate] v{version} is not tagged yet — the publish "
               f"step will cut it if the Release is missing.")

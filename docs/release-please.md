@@ -1,17 +1,18 @@
 # Preparing a managed release
 
 Release Please maintains a single pending release pull request from `main`.
-The proposal workflow uses the repository's Release App and is called by the
-successful publisher workflow. It only opens or updates that pull request; the
-separate `Release` workflow remains the sole publisher of tags and GitHub
+The proposal job uses the repository's Release App to open or update that pull
+request. It runs after the publication job finishes, including when
+publication fails. The publication job in `Release` owns tags and GitHub
 release assets.
 
 ## Configure the release App
 
-Complete the App setup before merging the migration PR so release proposals
-can run as soon as the workflow changes land. If a legacy release ships
-before cutover, refresh the migration's bootstrap version from that published
-tag and revalidate the PR before merging.
+Complete the App setup to enable release proposals. With neither App ID
+configured, proposals are paused and new releases cannot be prepared. During
+migration, close or retarget open legacy release PRs. If a legacy release ships
+before the migration merges, refresh its bootstrap version from that
+published tag and revalidate the migration PR.
 
 Install the dedicated GitHub App on this repository with Contents and Pull
 requests write permissions. Add the App's client ID as
@@ -25,6 +26,10 @@ publisher can verify past merges while reconciling main.
 The CI exemption requires the exact `autorelease: pending` label and the
 configured App bot as PR author. GitHub reruns CI on label changes, including
 when the App adds the label just after opening the PR.
+App provenance identifies the PR. Maintainers can push preparation commits
+to its branch, so require review of the final revision and restrict branch
+write access to trusted release maintainers. Prepare releases through this
+App PR even when a legacy PR still carries the `release` label.
 
 ## Prepare the release PR
 
@@ -46,7 +51,8 @@ proposal updates.
    current main commit with the proposed runtime bytes applied. Record that
    base and the actual tested working-tree state, including any version
    difference between the base commit and the tested bytes. The recorded
-   `git_sha` must remain an ancestor after the release PR is squash-merged.
+   `git_sha` must be reachable from the PR's main base commit. CI checks this
+   before merge to ensure the evidence survives a squash merge.
 4. Regenerate `release-manifest.json` with
    `python scripts/release_gate.py --emit-manifest` after those changes.
    Review the final bytes and wait for required CI before merging.
@@ -66,3 +72,18 @@ identity, and can finish a draft whose bytes match. If it reports a tag or
 digest collision, investigate the existing reference or asset before retrying.
 Preserve published tags and artifacts. The hub updater still applies its
 schema-floor gate independently when it considers a published release.
+
+### Recover an unpublished candidate
+
+Candidates publish in first-parent order. For a transient failure, restore the
+failing dependency or permission and dispatch `Release` again. For an
+irreparably invalid merge, pause proposals and record the exact full commit
+SHA and version in `RETIRED_CANDIDATES` in `scripts/release_candidates.py`
+through a reviewed recovery PR. In that PR, record the failure, why a retry
+cannot recover it, and the verified GitHub tag and release state. Confirm that
+the abandoned version was never published. Escalate mismatched published
+bytes as a release incident and preserve them for investigation.
+
+The retired version stays consumed. Leave both manifests at the managed
+version, resume proposals, and prepare a higher version with fresh evidence.
+The publisher logs each retirement and rejects stale or ambiguous entries.

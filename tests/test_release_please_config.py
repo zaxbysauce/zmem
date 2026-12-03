@@ -116,6 +116,30 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         self.assertFalse(_release_app_authorized("12345", "67890", ["autorelease: pending"]))
         self.assertFalse(_release_app_authorized("12345", "", ["autorelease: pending"]))
 
+    def test_check_reserves_stable_and_prerelease_changelog_headings(self):
+        before = "## [Unreleased]\n\n## [1.2.2] - 2026-11-01\n"
+        changed = SimpleNamespace(returncode=0, stdout="CHANGELOG.md\n")
+        merge_base = SimpleNamespace(returncode=0, stdout="abcd\n")
+        old = SimpleNamespace(returncode=0, stdout=before)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            changelog = root / "CHANGELOG.md"
+            with patch.object(check_release_please_pr, "ROOT", root):
+                for heading in ("[1.2.3]", "1.2.3", "[1.2.3-rc.1]", "1.2.3-rc.1"):
+                    changelog.write_text(f"## {heading}\n" + before, encoding="utf-8")
+                    for labels, expected in ((["release"], 1), (["autorelease: pending"], 0)):
+                        with self.subTest(heading=heading, labels=labels), patch.object(
+                            check_release_please_pr, "_git", side_effect=[merge_base, changed, old]
+                        ):
+                            self.assertEqual(
+                                check_release_please_pr.check("base", "123", "123", labels), expected
+                            )
+                changelog.unlink()
+                with patch.object(
+                    check_release_please_pr, "_git", side_effect=[merge_base, changed, old]
+                ):
+                    self.assertEqual(check_release_please_pr.check("base", "123", "123", []), 2)
+
     def test_only_first_manifest_at_the_existing_version_bootstraps(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -167,7 +191,14 @@ class ReleasePleaseConfigTests(unittest.TestCase):
     def test_candidate_reader_uses_a_separate_descriptor(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("while read -r -u 3 target version; do", workflow)
-        self.assertIn('done 3< "$RUNNER_TEMP/zmem-release-candidates"', workflow)
+        self.assertIn('done 3< "$scratch/pending"', workflow)
+
+    def test_candidate_gate_has_no_publisher_token_in_its_step_environment(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        gate = workflow.split("- name: Verify candidate bytes without publisher credentials", 1)[1]
+        verify, publish = gate.split("- name: Reconcile verified tags and releases", 1)
+        self.assertNotIn("GH_TOKEN", verify)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", publish)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,9 @@
 """Publish one immutable release through the GitHub API.
 
 Only a new tag ref is created; existing refs and assets are never replaced.
-New releases remain drafts until their asset and tag have been verified.
+New releases remain drafts until their asset and tag have been verified. An
+existing published release can be repaired only by uploading its missing
+manifest asset for the exact tag and target; it is never draft-gated again.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -66,6 +69,15 @@ def _matching_asset(release, path):
     return True
 
 
+def _validate_draft_metadata(release, title, notes_path):
+    try:
+        intended_notes = _bytes(notes_path, MAX_RESPONSE).decode("utf-8")
+    except UnicodeError as exc:
+        raise ReleaseError("Release notes are not UTF-8") from exc
+    if release.get("name") != title or release.get("body") != intended_notes:
+        raise ReleaseError("Existing release draft title or body differs from the intended release")
+
+
 def publish_release(client, tag, target, title, notes_path, asset_path):
     """Reserve a tag and publish or safely resume its release."""
     if not TAG.fullmatch(tag) or not SHA.fullmatch(target):
@@ -84,12 +96,14 @@ def publish_release(client, tag, target, title, notes_path, asset_path):
     if release is None:
         client.create_release(tag, title, notes_path, asset_path)
         client.upload_asset(tag, asset_path)
-    elif not _matching_asset(release, asset_path):
-        client.upload_asset(tag, asset_path)
-    # The real client rechecks both the remote digest and tag and promotes a
-    # draft. The narrow fake-client seam deliberately has no finalization call.
-    if hasattr(client, "finalize"):
-        client.finalize(tag, asset_path)
+    else:
+        if release.get("draft") is True:
+            _validate_draft_metadata(release, title, notes_path)
+        if not _matching_asset(release, asset_path):
+            client.upload_asset(tag, asset_path)
+    # Finalization rechecks the remote digest, draft metadata, and tag before
+    # promoting.
+    client.finalize(tag, title, notes_path, asset_path)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -123,15 +137,29 @@ class GitHubClient:
         if content_type:
             headers["Content-Type"] = content_type
         req = Request(base + relative_path, data=payload, headers=headers, method=method)
-        try:
-            with self.opener.open(req, timeout=TIMEOUT) as response:
-                data = response.read(MAX_RESPONSE + 1)
-        except HTTPError as exc:
-            if exc.code == 404 and missing_ok:
-                return None
-            raise GitHubAPIError(f"GitHub API {method} {relative_path.split('?')[0]} failed (HTTP {exc.code})", exc.code) from exc
-        except (URLError, OSError, TimeoutError) as exc:
-            raise ReleaseError(f"GitHub API {method} failed due to a network error") from exc
+        for attempt in range(2):
+            try:
+                with self.opener.open(req, timeout=TIMEOUT) as response:
+                    data = response.read(MAX_RESPONSE + 1)
+                break
+            except HTTPError as exc:
+                if exc.code == 404 and missing_ok:
+                    return None
+                retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+                delay = None
+                if re.fullmatch(r"[0-9]", retry_after):
+                    delay = max(1, int(retry_after))
+                elif not retry_after and exc.code in (500, 502, 503, 504):
+                    delay = 1
+                if attempt == 0 and method == "GET" and delay is not None and exc.code in (429, 500, 502, 503, 504):
+                    time.sleep(delay)
+                    continue
+                raise GitHubAPIError(
+                    f"GitHub API {method} {relative_path.split('?')[0]} failed (HTTP {exc.code})",
+                    exc.code,
+                ) from exc
+            except (URLError, OSError, TimeoutError) as exc:
+                raise ReleaseError(f"GitHub API {method} failed due to a network error") from exc
         if len(data) > MAX_RESPONSE:
             raise ReleaseError("GitHub API response exceeded size limit")
         if not data:
@@ -173,6 +201,8 @@ class GitHubClient:
                 break
         else:
             raise ReleaseError("Release listing exceeds the safety limit")
+        # GitHub's matching-refs endpoint has no page parameter. If the
+        # bounded snapshot cannot prove a tag, verify it individually.
         refs = self.request(f"/repos/{self.repo}/git/matching-refs/tags/v")
         if not isinstance(refs, list):
             raise ReleaseError("Invalid tag listing")
@@ -332,12 +362,13 @@ class GitHubClient:
         name = quote(Path(asset_path).name, safe="")
         self.request(f"/repos/{self.repo}/releases/{release_id}/assets?name={name}", "POST", _bytes(asset_path, MAX_ASSET), upload=True, content_type="application/octet-stream")
 
-    def finalize(self, tag, asset_path):
+    def finalize(self, tag, title, notes_path, asset_path):
         release = self.get_release(tag)
         if release is None or not self._uploaded_asset(release, asset_path):
             raise ReleaseError("Uploaded asset is missing")
         self._check_target(tag)
         if release.get("draft") is True:
+            _validate_draft_metadata(release, title, notes_path)
             release_id = release.get("id")
             if not isinstance(release_id, int) or isinstance(release_id, bool) or release_id < 1:
                 raise ReleaseError("Invalid release ID")

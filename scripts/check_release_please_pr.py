@@ -29,7 +29,12 @@ JSON_VERSION_PATHS = {
 }
 YAML_VERSION_PATHS = {"hermes-plugin/plugin.yaml"}
 RELEASE_HEADING_RE = re.compile(
-    r"^## \[(?!Unreleased\b)([0-9]+\.[0-9]+\.[0-9]+)\]", re.MULTILINE
+    r"^##[ \t]+(?P<bracket>\[)?"
+    r"(?P<version>[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)"
+    r"(?(bracket)\]|(?=[ \t\r]|$))",
+    re.MULTILINE,
 )
 
 
@@ -116,7 +121,11 @@ def check(base: str, author_id: str, app_bot_id: str, labels: list[str]) -> int:
         if old.returncode:
             managed_changes.add("CHANGELOG.md")
         else:
-            new = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+            try:
+                new = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                print(f"[release-pr-guard] FAIL: cannot inspect CHANGELOG.md: {exc}", file=sys.stderr)
+                return 2
             if RELEASE_HEADING_RE.findall(old.stdout) != RELEASE_HEADING_RE.findall(new):
                 managed_changes.add("CHANGELOG.md")
 

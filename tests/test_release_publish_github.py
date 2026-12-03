@@ -1,11 +1,13 @@
 """Offline contract checks for the concrete GitHub release workflow client."""
 
 import hashlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -48,6 +50,28 @@ class ReleasePublishGitHubTests(unittest.TestCase):
             [call(REF, missing_ok=True), call(PUBLISHED, missing_ok=True), call(ASSETS)],
         )
 
+    def test_only_reads_retry_short_transient_errors(self):
+        for status, headers, delay in ((503, {}, 1), (429, {"Retry-After": "3"}, 3)):
+            with self.subTest(status=status), patch("scripts.release_publish.time.sleep") as sleep:
+                client = GitHubClient("owner/repo", "test-placeholder")
+                client.opener.open = Mock(side_effect=[
+                    HTTPError("https://api.github.com" + REF, status, "retry", headers, None),
+                    io.BytesIO(b"{}"),
+                ])
+                self.assertEqual(client.request(REF), {})
+                sleep.assert_called_once_with(delay)
+
+        for method, status, headers in (("POST", 503, {}), ("GET", 429, {"Retry-After": "60"})):
+            with self.subTest(method=method), patch("scripts.release_publish.time.sleep") as sleep:
+                client = GitHubClient("owner/repo", "test-placeholder")
+                client.opener.open = Mock(side_effect=HTTPError(
+                    "https://api.github.com" + REF, status, "fail fast", headers, None
+                ))
+                with self.assertRaises(GitHubAPIError):
+                    client.request(REF, method)
+                client.opener.open.assert_called_once()
+                sleep.assert_not_called()
+
     def test_published_fast_path_refuses_a_different_target(self):
         self.request.return_value = {"object": {"type": "commit", "sha": ANNOTATED}}
         with self.assertRaisesRegex(ReleaseError, "does not resolve"):
@@ -88,7 +112,7 @@ class ReleasePublishGitHubTests(unittest.TestCase):
             self.client.create_tag(TAG, TARGET)
 
     def test_resume_already_uploaded_draft_promotes_without_uploading_again(self):
-        draft = {**self.published, "draft": True}
+        draft = {**self.published, "draft": True, "name": "Release", "body": "Release notes"}
         self.request.side_effect = [
             self.ref, None, [draft.copy()], [self.uploaded],
             None, [draft.copy()], [self.uploaded], self.ref, self.published, self.ref,
@@ -101,9 +125,25 @@ class ReleasePublishGitHubTests(unittest.TestCase):
         )
         self.assertEqual(self.request.call_args_list[2], call(DRAFTS))
 
+    def test_resume_draft_refuses_a_different_title_or_body_before_mutation(self):
+        for changes in ({"name": "Unexpected title"}, {"body": "Unexpected body"}):
+            with self.subTest(changes=changes):
+                draft = {
+                    **self.published,
+                    "draft": True,
+                    "name": "Release",
+                    "body": "Release notes",
+                    **changes,
+                }
+                self.request.side_effect = [self.ref, None, [draft], []]
+                with self.assertRaisesRegex(ReleaseError, "title or body differs"):
+                    publish_release(self.client, TAG, TARGET, "Release", self.notes, self.asset)
+                self.assertTrue(all(len(c.args) == 1 for c in self.request.call_args_list))
+                self.request.reset_mock()
+
     def test_starter_asset_refuses_promotion_without_mutation(self):
         self.request.side_effect = [
-            self.ref, None, [{**self.published, "draft": True}],
+            self.ref, None, [{**self.published, "draft": True, "name": "Release", "body": "Release notes"}],
             [{**self.uploaded, "state": "starter"}],
         ]
         with self.assertRaisesRegex(ReleaseError, "not uploaded"):

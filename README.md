@@ -1289,15 +1289,12 @@ is omitted for legacy callers.
 
 The host tool (ZCode / Claude Code / Codex) discovers new versions by comparing
 the `version` field in your installed plugin manifest against the marketplace
-entry. Releases are **cut automatically**: whenever a version bump merges to
-main, the [Release workflow](.github/workflows/release.yml) verifies that every
-host-facing manifest agrees on the version and that
-[`CHANGELOG.md`](CHANGELOG.md) carries the matching section, then tags the
-merge commit and publishes the GitHub Release with those notes. A merge
-without a version bump publishes nothing; a partial bump, a bump without
-its changelog section, or a CHANGELOG whose dated release headings violate
-the heading contract (a duplicated release version, or headings that are not
-strictly descending newest-first) fails the workflow.
+entry. The configured Release App opens a release PR for maintainers to
+[prepare and review](docs/release-please.md). After merge, the
+[Release workflow](.github/workflows/release.yml) checks manifest parity,
+the matching [CHANGELOG section](CHANGELOG.md), and the release evidence on
+the exact main commit. It then publishes the tag, notes, and verified
+manifest asset.
 
 To pick up a new release:
 

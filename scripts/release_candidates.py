@@ -13,6 +13,9 @@ from scripts.release_publish import GitHubClient, ReleaseError
 
 MANAGED_MANIFEST = ".release-please-manifest.json"
 BOOTSTRAP_VERSION = "0.165.0"
+# A reviewed recovery PR may record an abandoned version and its exact
+# first-parent commit here. The version remains consumed in managed history.
+RETIRED_CANDIDATES: tuple[tuple[str, str], ...] = ()
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_METADATA_BYTES = 1024 * 1024
@@ -114,7 +117,7 @@ def pending_candidates(client: GitHubClient, releases: list[tuple[str, str]]) ->
     return pending
 
 
-def verify_evidence(version: str, head: str = "HEAD") -> None:
+def verify_evidence(version: str, head: str = "HEAD", *, ancestor_of: str | None = None) -> None:
     evidence = "docs/host-gate-evidence/deepseek"
     canary = read_json_at(head, f"{evidence}/canary-report.json")
     support = read_json_at(head, f"{evidence}/support-report.json")
@@ -125,11 +128,20 @@ def verify_evidence(version: str, head: str = "HEAD") -> None:
         raise ReleaseError("dsh canary report has no valid Git SHA")
     commit = git("rev-parse", "--verify", f"{recorded}^{{commit}}")
     try:
-        git("merge-base", "--is-ancestor", commit, head)
+        git("merge-base", "--is-ancestor", commit, ancestor_of or head)
     except subprocess.CalledProcessError as exc:
         if exc.returncode != 1:
             raise
-        raise ReleaseError("dsh canary commit is not an ancestor of the release") from exc
+        raise ReleaseError("dsh canary commit is not an ancestor of the release base") from exc
+
+
+def active_candidates(releases: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    retired = set(RETIRED_CANDIDATES)
+    if len(retired) != len(RETIRED_CANDIDATES) or retired.difference(releases):
+        raise ReleaseError("retired releases must match unique first-parent candidates")
+    for commit, version in RETIRED_CANDIDATES:
+        print(f"release candidates: skipping retired v{version} at {commit}", file=sys.stderr)
+    return [release for release in releases if release not in retired]
 
 
 def main() -> int:
@@ -139,9 +151,18 @@ def main() -> int:
                 raise ReleaseError("expected a full release commit SHA")
             verify_evidence(sys.argv[2], sys.argv[3])
             return 0
+        if len(sys.argv) == 3 and sys.argv[1] == "--verify-pr-evidence":
+            base = sys.argv[2]
+            if not SHA.fullmatch(base):
+                raise ReleaseError("expected the full pull request base SHA")
+            version = version_at("HEAD", MANAGED_MANIFEST, ".")
+            verify_evidence(version, ancestor_of=base)
+            return 0
         if len(sys.argv) != 1:
-            raise ReleaseError("usage: release_candidates [--verify-evidence VERSION SHA]")
-        releases = candidates()
+            raise ReleaseError(
+                "usage: release_candidates [--verify-evidence VERSION SHA | --verify-pr-evidence BASE]"
+            )
+        releases = active_candidates(candidates())
         if not releases:
             return 0
         raw_id = os.environ.get("RELEASE_APP_BOT_ID", "")

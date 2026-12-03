@@ -36,28 +36,23 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Verify the current main manifest
+        run: python scripts/release_gate.py --verify-manifest
+
       - name: Select exact release App merges
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
-        run: python -m scripts.release_candidates > "$RUNNER_TEMP/zmem-release-candidates"
-
-      - name: Verify candidate bytes and reconcile tag and release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          env -u GH_TOKEN python scripts/release_gate.py --verify-manifest
-          scratch=$(mktemp -d)
-          gate_outputs="$scratch/gate-outputs"
-          asset="$scratch/release-manifest.json"
-          candidate="$scratch/checkout"
-          mkdir "$scratch/zmem"
-          trap 'rm -f "$gate_outputs" "$asset"' EXIT
-          while read -r -u 3 target version; do
+          scratch="$RUNNER_TEMP/zmem-release"
+          mkdir "$scratch"
+          python -m scripts.release_candidates > "$scratch/candidates"
+          : > "$scratch/pending"
+          while read -r target version; do
+            mkdir "$scratch/$target"
+            asset="$scratch/$target/release-manifest.json"
             manifest_blob="$target:release-manifest.json"
             manifest_size=$(git cat-file -s "$manifest_blob")
             if [[ "$manifest_size" -gt 1048576 ]]; then
@@ -68,18 +63,31 @@ jobs:
             if python -m scripts.release_publish --verify-published --tag "v$version" \
               --target "$target" --asset "$asset"; then
               echo "Verified published v$version at $target"
-              continue
             else
               status=$?
               if [[ "$status" -ne 3 ]]; then
                 exit "$status"
               fi
+              printf '%s %s\n' "$target" "$version" >> "$scratch/pending"
             fi
+          done < "$scratch/candidates"
+
+      - name: Verify candidate bytes without publisher credentials
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/zmem-release"
+          gate_outputs="$scratch/gate-outputs"
+          candidate="$scratch/checkout"
+          mkdir "$scratch/zmem"
+          while read -r -u 3 target version; do
             git worktree add --detach "$candidate" "$target"
             : > "$gate_outputs"
             (
               cd "$candidate"
-              unset GH_TOKEN
+              unset GITHUB_ENV GITHUB_PATH GITHUB_OUTPUT GITHUB_STATE
               export ZMEM_STORE="$scratch/zmem/store.sqlite"
               python scripts/release_gate.py --verify-manifest
               GITHUB_OUTPUT="$gate_outputs" python scripts/release_gate.py
@@ -93,17 +101,39 @@ jobs:
               echo "::error::Release gate did not resolve v$version at $target"
               exit 1
             fi
+            if [[ "$(wc -c < "$notes")" -gt 4194304 ]]; then
+              echo "::error::Release notes exceed the size limit at $target"
+              exit 1
+            fi
             python -m scripts.release_candidates --verify-evidence "$version" "$target"
-            python -m scripts.release_publish --tag "v$version" --target "$target" \
-              --title "$title" --notes "$notes" --asset "$asset"
+            printf '%s\n' "$title" > "$scratch/$target.title"
+            cp -- "$notes" "$scratch/$target.notes"
             git worktree remove "$candidate"
+          done 3< "$scratch/pending"
+
+      - name: Reconcile verified tags and releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/zmem-release"
+          while read -r target version; do
+            if [[ ! "$target" =~ ^[0-9a-f]{40}$ || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Invalid verified release target or version"
+              exit 1
+            fi
+            asset="$scratch/$target/release-manifest.json"
+            git show "$target:release-manifest.json" > "$asset"
+            python -m scripts.release_publish --tag "v$version" --target "$target" \
+              --title "$(<"$scratch/$target.title")" --notes "$scratch/$target.notes" --asset "$asset"
             echo "Reconciled v$version at $target"
-          done 3< "$RUNNER_TEMP/zmem-release-candidates"
+          done < "$scratch/pending"
 
   propose:
     name: Propose the next release PR
     needs: release
-    if: github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     uses: ./.github/workflows/release-please.yml
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.ZMEM_RELEASE_APP_PRIVATE_KEY }}

@@ -44,7 +44,7 @@ class FakeClient:
 
     def create_release(self, tag, title, notes_path, asset_path):
         self.calls.append(("create_release", tag, title, notes_path, asset_path))
-        self.release = {"assets": []}
+        self.release = {"assets": [], "draft": True}
 
     def upload_asset(self, tag, asset_path):
         self.calls.append(("upload_asset", tag, asset_path))
@@ -52,6 +52,11 @@ class FakeClient:
         self.release.setdefault("assets", []).append(
             {"name": Path(asset_path).name, "digest": f"sha256:{digest}"}
         )
+
+    def finalize(self, tag, title, notes_path, asset_path):
+        self.calls.append(("finalize", tag, title, notes_path, asset_path))
+        if self.release.get("draft"):
+            self.release["draft"] = False
 
 
 class ReleasePublishAcceptanceTests(unittest.TestCase):
@@ -90,8 +95,9 @@ class ReleasePublishAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual(
             [call[0] for call in client.calls],
-            ["resolve_tag", "get_release", "create_release", "upload_asset"],
+            ["resolve_tag", "get_release", "create_release", "upload_asset", "finalize"],
         )
+        self.assertFalse(client.release["draft"])
 
     def test_missing_tag_is_reserved_then_reread_before_release_operations(self):
         client = FakeClient(tag_target=None)
@@ -137,7 +143,7 @@ class ReleasePublishAcceptanceTests(unittest.TestCase):
 
         self.publish(client)
 
-        self.assertEqual([call[0] for call in client.calls], ["resolve_tag", "get_release"])
+        self.assertEqual([call[0] for call in client.calls], ["resolve_tag", "get_release", "finalize"])
 
     def test_existing_release_without_asset_heals_by_uploading(self):
         client = FakeClient(release={"assets": []})
@@ -146,7 +152,7 @@ class ReleasePublishAcceptanceTests(unittest.TestCase):
 
         self.assertEqual(
             [call[0] for call in client.calls],
-            ["resolve_tag", "get_release", "upload_asset"],
+            ["resolve_tag", "get_release", "upload_asset", "finalize"],
         )
 
 

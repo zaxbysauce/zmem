@@ -173,37 +173,85 @@ class WorkflowContractTest(unittest.TestCase):
                       "creating the tag + Release needs contents: write")
 
     def test_actions_are_sha_pinned(self):
-        """Unlike ci.yml's documented tag-pinning waiver (read-only token),
-        this workflow holds a contents:write token — a repointed major tag
-        must not execute with write scope. Both actions are SHA-pinned."""
+        """External actions in both release workflows are SHA-pinned; the
+        local reusable workflow ref must resolve to the expected checked-in file."""
         import re
-        uses = re.findall(r"uses:\s*(\S+)", self.yml)
-        self.assertGreaterEqual(len(uses), 2)
-        for ref in uses:
-            self.assertRegex(
-                ref, r"@[0-9a-f]{40}",
-                f"action ref {ref!r} must be SHA-pinned (write token)")
+        workflows = {
+            "release.yml": self.yml,
+            "release-please.yml": (
+                REPO_ROOT / ".github" / "workflows" / "release-please.yml"
+            ).read_text(encoding="utf-8"),
+        }
+        for workflow_name, workflow in workflows.items():
+            uses = re.findall(r"uses:\s*(\S+)", workflow)
+            external = []
+            for ref in uses:
+                if ref.startswith("./"):
+                    self.assertEqual(
+                        workflow_name, "release.yml",
+                        f"unexpected local reusable workflow in {workflow_name}")
+                    self.assertEqual(
+                        ref, "./.github/workflows/release-please.yml",
+                        f"unexpected local reusable workflow ref {ref!r}")
+                    self.assertTrue((REPO_ROOT / ref[2:]).is_file(),
+                                    f"local reusable workflow {ref!r} is missing")
+                    continue
+                external.append(ref)
+                self.assertRegex(
+                    ref, r"@[0-9a-f]{40}",
+                    f"action ref {ref!r} in {workflow_name} must be SHA-pinned")
+            self.assertTrue(
+                external,
+                f"{workflow_name} must contain SHA-pinned external actions")
+    def _step(self, name):
+        import re
+        match = re.search(
+            rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - name: |^  propose:)",
+            self.yml, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, f"release.yml lost the {name!r} step")
+        return match.group(0)
 
-    def test_runs_the_gate(self):
-        self.assertIn("scripts/release_gate.py", self.yml)
+    def test_candidates_verify_published_target_and_manifest_asset(self):
+        """Previously published releases are accepted only when tag, commit,
+        and release-manifest asset match the selected candidate."""
+        select = self._step("Select exact release App merges")
+        self.assertIn("python -m scripts.release_candidates", select)
+        self.assertIn('manifest_blob="$target:release-manifest.json"', select)
+        self.assertIn('asset="$scratch/$target/release-manifest.json"', select)
+        self.assertIn('git show "$manifest_blob" > "$asset"', select)
+        verify = select.index("--verify-published")
+        self.assertLess(verify, select.index("--target \"$target\""))
+        self.assertIn('--tag "v$version"', select[verify:])
+        self.assertIn('--asset "$asset"', select[verify:])
 
-    def test_tags_the_triggering_main_commit_not_a_branch_head(self):
-        # The squash-merge lesson: a tag at a PR-branch head is orphaned off
-        # first-parent history. The workflow must target github.sha.
-        self.assertIn("TARGET_SHA: ${{ github.sha }}", self.yml)
-        self.assertIn('--target "${TARGET_SHA}"', self.yml)
+    def test_gate_and_publisher_use_the_exact_candidate_commit(self):
+        """Gate and evidence checks run in a detached worktree at the candidate
+        SHA; publication receives that SHA and the manifest from that commit."""
+        verify = self._step("Verify candidate bytes without publisher credentials")
+        self.assertIn('git worktree add --detach "$candidate" "$target"', verify)
+        self.assertIn('cd "$candidate"', verify)
+        self.assertIn("python scripts/release_gate.py --verify-manifest", verify)
+        self.assertIn('python -m scripts.release_candidates --verify-evidence "$version" "$target"',
+                      verify)
 
-    def test_publishes_via_gh_release_create(self):
-        self.assertIn("gh release create", self.yml)
+        publish = self._step("Reconcile verified tags and releases")
+        self.assertIn('git show "$target:release-manifest.json" > "$asset"', publish)
+        command = publish[publish.index("python -m scripts.release_publish"):]
+        self.assertIn('--tag "v$version"', command)
+        self.assertIn('--target "$target"', command)
+        self.assertIn('--asset "$asset"', command)
 
-    def test_idempotency_is_release_existence_not_tag_existence(self):
-        """Final-critic pin: a bare tag pushed without a Release (human
-        `git push --tag`) must heal on a later merge, not be skipped
-        forever — so the publish step checks `gh release view` first."""
-        self.assertIn("gh release view", self.yml)
-
-    def test_publish_step_runs_on_resolved_version(self):
-        self.assertIn("steps.gate.outputs.version != ''", self.yml)
+    def test_idempotency_verifies_release_then_repairs_missing_publication(self):
+        """A release is skipped only after exact publication verification;
+        a missing publication is queued, while every other failure stops."""
+        select = self._step("Select exact release App merges")
+        self.assertIn("if python -m scripts.release_publish --verify-published", select)
+        self.assertIn('if [[ "$status" -ne 3 ]]; then', select)
+        self.assertIn('printf \'%s %s\\n\' "$target" "$version" >> "$scratch/pending"',
+                      select)
+        publish = self._step("Reconcile verified tags and releases")
+        self.assertIn('while read -r target version;', publish)
+        self.assertIn("python -m scripts.release_publish", publish)
 
 
 class GateIntegrationTest(unittest.TestCase):
@@ -693,35 +741,28 @@ class ReleaseManifestTest(unittest.TestCase):
 
 
 class ReleaseWorkflowManifestPinsTest(unittest.TestCase):
-    """Issue #107 workflow pins: the publish step verifies the manifest
-    before creating the release and attaches it as a release asset."""
+    """Issue #107 workflow pins: verify and attach the candidate manifest."""
 
     def setUp(self):
         self.yml = (REPO_ROOT / ".github" / "workflows" / "release.yml"
                     ).read_text(encoding="utf-8")
 
-    def test_publish_step_verifies_manifest_before_create(self):
-        import re
+    def test_candidate_manifest_is_verified_before_publication(self):
         verify = self.yml.find("release_gate.py --verify-manifest")
-        create = self.yml.find("gh release create")
+        publish = self.yml.find("python -m scripts.release_publish --tag")
         self.assertGreater(
             verify, -1, "release.yml lost the --verify-manifest step")
         self.assertGreater(
-            create, -1, "release.yml lost gh release create")
+            publish, -1, "release.yml lost the release_publish step")
         self.assertLess(
-            verify, create,
-            "--verify-manifest must run BEFORE gh release create so a stale "
-            "manifest aborts the release under set -euo pipefail")
+            verify, publish,
+            "--verify-manifest must run before release_publish can publish")
 
     def test_manifest_attached_as_release_asset(self):
-        import re
-        create = re.search(
-            r"gh release create \"v\$\{VERSION\}\".*?release-manifest\.json",
-            self.yml, re.DOTALL)
-        self.assertIsNotNone(
-            create,
-            "release-manifest.json must be attached to the GitHub Release "
-            "(issue #107 scope item 1)")
+        self.assertIn('asset="$scratch/$target/release-manifest.json"', self.yml)
+        self.assertIn('git show "$target:release-manifest.json" > "$asset"',
+                      self.yml)
+        self.assertIn('--asset "$asset"', self.yml)
 
 
 if __name__ == "__main__":
