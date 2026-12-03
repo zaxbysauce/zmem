@@ -149,6 +149,63 @@ class GitHubClient:
             raise ReleaseError("Commit PR association response is invalid or truncated")
         return result
 
+    def published_snapshot(self):
+        """Collect bounded release and tag evidence for the read-only fast path.
+
+        Annotated tags, ambiguous entries and missing evidence are left for the
+        ordinary per-candidate verification; this snapshot never authorizes a
+        write.
+        """
+        releases = {}
+        ambiguous = set()
+        for page in range(1, 21):
+            result = self.request(f"/repos/{self.repo}/releases?per_page=100&page={page}")
+            if not isinstance(result, list) or any(not isinstance(r, dict) for r in result):
+                raise ReleaseError("Invalid release listing")
+            for release in result:
+                tag = release.get("tag_name")
+                if not isinstance(tag, str):
+                    continue
+                if tag in releases:
+                    ambiguous.add(tag)
+                releases[tag] = release
+            if len(result) < 100:
+                break
+        else:
+            raise ReleaseError("Release listing exceeds the safety limit")
+        refs = self.request(f"/repos/{self.repo}/git/matching-refs/tags/v")
+        if not isinstance(refs, list):
+            raise ReleaseError("Invalid tag listing")
+        tags = {}
+        for ref in refs:
+            if not isinstance(ref, dict) or not isinstance(ref.get("ref"), str):
+                raise ReleaseError("Invalid tag listing")
+            name = ref["ref"]
+            if not name.startswith("refs/tags/"):
+                raise ReleaseError("Invalid tag listing")
+            tag = name[len("refs/tags/"):]
+            if tag in tags:
+                ambiguous.add(tag)
+            tags[tag] = ref.get("object")
+        return releases, tags, ambiguous
+
+    @staticmethod
+    def published_manifest_digest(snapshot, tag, target):
+        releases, tags, ambiguous = snapshot
+        release, obj = releases.get(tag), tags.get(tag)
+        if tag in ambiguous or not isinstance(release, dict) or not isinstance(obj, dict):
+            return None
+        if obj.get("type") != "commit" or obj.get("sha") != target or release.get("draft") is not False:
+            return None
+        assets = release.get("assets")
+        if not isinstance(assets, list) or len(assets) >= 100 or any(not isinstance(a, dict) for a in assets):
+            return None
+        matches = [a for a in assets if a.get("name") == "release-manifest.json"]
+        if len(matches) != 1 or matches[0].get("state") != "uploaded":
+            return None
+        digest = matches[0].get("digest")
+        return digest if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) else None
+
     def resolve_tag(self, tag):
         obj = self.request(f"/repos/{self.repo}/git/ref/tags/{quote(tag, safe='')}", missing_ok=True)
         if obj is None:

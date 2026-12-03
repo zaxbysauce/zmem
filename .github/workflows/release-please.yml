@@ -28,7 +28,7 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [[ ! "$APP_CLIENT_ID" =~ ^[A-Za-z0-9]+$ || ! "$APP_BOT_ID" =~ ^[0-9]+$ || -z "$APP_PRIVATE_KEY" ]]; then
+          if [[ -z "$APP_CLIENT_ID" || ! "$APP_BOT_ID" =~ ^[0-9]+$ || -z "$APP_PRIVATE_KEY" ]]; then
             echo "::error::Release Please is unpaused but its App client ID, immutable bot user ID, and private key are not all configured. Set vars.ZMEM_RELEASE_APP_CLIENT_ID, vars.ZMEM_RELEASE_APP_BOT_ID, and secrets.RELEASE_APP_PRIVATE_KEY, or set vars.ZMEM_RELEASE_PREP_PAUSED=true during preparation."
             exit 1
           fi

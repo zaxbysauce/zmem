@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "62ae2bfef40658c9706572cd1ec7d32d3dd83aae06ecd7bd00e9e5aecadd9eb5",
+  "digest": "3ed163cc7fd0e328eaa75efcb02f7c632f90d60ef06a5c4250c4ae7eb8c3edfd",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -65,7 +65,7 @@
     "opencode-plugin/package.json": "f0448773d64a0bd3711ff5ef9ca6127c30537a5a670ff542dca207af884709b7",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
-    "scripts/check_release_please_pr.py": "fccd39a3e910f5eac4b65b13a1de98fc6ad144cff0f16f3b3a650a4e4543f908",
+    "scripts/check_release_please_pr.py": "264abb571e622b490370e4843d642e90defd8f21f1ec0f21612710052ead5b3c",
     "scripts/check_work_pr_no_bump.py": "87bca951fb8fff96e32ce5fc49260c405ebdcb5d96b78b00a276fed57cbface7",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
@@ -92,9 +92,9 @@
     "scripts/refresh-report-schema.json": "a2105db8ca57a6e860c35bf25a6e8f943b70c0f3abaf65fcf2803d9d99b01bea",
     "scripts/refresh_hosts.py": "217b07990b3b40481bc598647bbd4edcee557c5467f5c36a07999d77a777fc1c",
     "scripts/register_closeout_hooks.py": "3b5bead6371e470565b5c5de8870b20cb227dffd994eb066a204023c99015c95",
-    "scripts/release_candidates.py": "aabfc1c96bde4bbe3e3f0174daf99257f1708e41a0db1e3e58fe3c50e65069e8",
+    "scripts/release_candidates.py": "4a4e14070d2d80631fd210434348f8c1733860cd572736307fd9df150d8a5ba2",
     "scripts/release_gate.py": "96b94f6df822083c11a8ffde77141ce52dbc9678fb8aafec67beb42df6b76fb0",
-    "scripts/release_publish.py": "ce13d9288a973a82ea4b603aa785113111411706e1ed790641403ac8500ca86c",
+    "scripts/release_publish.py": "61a5c2955d92bb351f7bf9f44f769b1c089122a6528788aa2c4da54f903be4d0",
     "scripts/update_launcher_pins.py": "30d187036e71b7b1d8adb6422652d4d68f771b7616f313876a8a16335ea9554f",
     "skills/closeout-remote/SKILL.md": "448390f2a139e3e2b0f1ff8041915f74e9236e73f3c41f61bf5fd8fb634a974c",
     "skills/closeout/SKILL.md": "7f2f251a0dc33a0a054ea36705b5395b4c3f7daff18a8d0878442f07526eedda",

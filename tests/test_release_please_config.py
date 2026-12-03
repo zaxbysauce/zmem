@@ -42,6 +42,11 @@ class ReleasePleaseConfigTests(unittest.TestCase):
     def test_proposal_pause_is_exact_and_app_setup_fails_closed(self):
         workflow = (ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
         self.assertIn("if: vars.ZMEM_RELEASE_PREP_PAUSED != 'true'", workflow)
+        self.assertIn("|| vars.ZMEM_RELEASE_APP_BOT_ID != ''", workflow)
+        self.assertIn('[[ -z "$APP_CLIENT_ID"', workflow)
+        self.assertIn('! "$APP_BOT_ID" =~ ^[0-9]+$', workflow)
+        self.assertIn('-z "$APP_PRIVATE_KEY"', workflow)
+        self.assertNotIn('APP_CLIENT_ID" =~', workflow)
         for name in (
             "ZMEM_RELEASE_APP_CLIENT_ID",
             "ZMEM_RELEASE_APP_BOT_ID",
@@ -49,6 +54,18 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         ):
             self.assertIn(name, workflow)
         self.assertIn("exit 1", workflow)
+
+    def test_yaml_version_requires_one_top_level_key_and_accepts_quoted_key(self):
+        self.assertEqual(_yaml_version('"version": "1.2.3"\nname: plugin\n'), "1.2.3")
+        self.assertEqual(_yaml_version("'version': '1.2.3'\n"), "1.2.3")
+        for text in (
+            "name: plugin\n",
+            "version: 1.2.3\nversion: 1.2.4\n",
+            'version: 1.2.3\n"version": 1.2.4\n',
+            '"version: 1.2.3\n',
+        ):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                _yaml_version(text)
 
     def test_manifest_config_tracks_the_single_root_package(self):
         config = json.loads((ROOT / "release-please-config.json").read_text(encoding="utf-8"))

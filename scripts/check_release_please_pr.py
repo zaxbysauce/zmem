@@ -59,10 +59,19 @@ def _json_version_values(text: str, paths: tuple[tuple[object, ...], ...]) -> tu
 
 
 def _yaml_version(text: str) -> str:
-    match = re.search(r"(?m)^version:\s*['\"]?([^\s'\"]+)['\"]?\s*$", text)
+    key_pattern = re.compile(r"(?m)^(?:version|'version'|\"version\")\s*:")
+    keys = list(key_pattern.finditer(text))
+    if len(keys) != 1:
+        raise ValueError("expected exactly one top-level YAML version")
+    value_pattern = re.compile(
+        r"(?m)^(?:version|'version'|\"version\")\s*:\s*"
+        r"(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^#\s][^\s#]*))"
+        r"\s*(?:#.*)?$"
+    )
+    match = value_pattern.search(text)
     if not match:
-        raise ValueError("missing top-level YAML version")
-    return match.group(1)
+        raise ValueError("invalid top-level YAML version")
+    return next(value for value in match.groups() if value is not None)
 
 
 def _release_app_authorized(author_id: str, app_bot_id: str, labels: list[str]) -> bool:

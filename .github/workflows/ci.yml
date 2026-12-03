@@ -127,6 +127,7 @@ jobs:
           else
             python scripts/check_work_pr_no_bump.py --base "$BASE"
           fi
+          # Release Please's version guard runs on every PR after label handling.
           python scripts/check_release_please_pr.py \
             --base "$BASE" \
             --author-id "$PR_AUTHOR_ID" \
@@ -418,9 +419,6 @@ jobs:
             log="$(mktemp)"
             command=(python "$f")
             case "$f" in
-              tests/test_release_please_publish.py)
-                command=(env PYTHONPATH=. python "$f")
-                ;;
               tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -14,6 +15,7 @@ MANAGED_MANIFEST = ".release-please-manifest.json"
 BOOTSTRAP_VERSION = "0.165.0"
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
+MAX_METADATA_BYTES = 1024 * 1024
 
 
 def git(*args: str) -> str:
@@ -24,7 +26,7 @@ def git(*args: str) -> str:
 
 def read_json_at(commit: str, path: str) -> dict:
     blob = f"{commit}:{path}"
-    if int(git("cat-file", "-s", blob)) > 1024 * 1024:
+    if int(git("cat-file", "-s", blob)) > MAX_METADATA_BYTES:
         raise ReleaseError(f"{path} exceeds the release metadata size limit")
     data = json.loads(git("show", blob))
     if not isinstance(data, dict):
@@ -85,6 +87,33 @@ def verify_origin(client: GitHubClient, repo: str, bot_id: int, commit: str) -> 
         raise ReleaseError(f"{commit} is not the merge of a release App pull request")
 
 
+def pending_candidates(client: GitHubClient, releases: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Skip only releases proved complete by fresh, bounded read-only evidence."""
+    try:
+        snapshot = client.published_snapshot()
+    except ReleaseError:
+        return releases
+    pending = []
+    for commit, version in releases:
+        tag = f"v{version}"
+        published_digest = client.published_manifest_digest(snapshot, tag, commit)
+        if published_digest is None:
+            pending.append((commit, version))
+            continue
+        blob = f"{commit}:release-manifest.json"
+        try:
+            if int(git("cat-file", "-s", blob)) > MAX_METADATA_BYTES:
+                raise ReleaseError("release manifest exceeds the asset size limit")
+            data = subprocess.check_output(["git", "show", blob], timeout=45)
+            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        except (ReleaseError, ValueError, OSError, subprocess.SubprocessError):
+            pending.append((commit, version))
+            continue
+        if published_digest != digest:
+            pending.append((commit, version))
+    return pending
+
+
 def verify_evidence(version: str, head: str = "HEAD") -> None:
     evidence = "docs/host-gate-evidence/deepseek"
     canary = read_json_at(head, f"{evidence}/canary-report.json")
@@ -120,6 +149,7 @@ def main() -> int:
             raise ReleaseError("set ZMEM_RELEASE_APP_BOT_ID to the release App user ID")
         repo = os.environ["GITHUB_REPOSITORY"]
         client = GitHubClient(repo, os.environ["GH_TOKEN"])
+        releases = pending_candidates(client, releases)
         for commit, _ in releases:
             verify_origin(client, repo, int(raw_id), commit)
         for commit, version in releases:

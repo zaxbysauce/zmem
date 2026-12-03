@@ -59,6 +59,15 @@ class ReleaseCandidatesTests(unittest.TestCase):
             [(first, "0.166.0"), (second, "0.167.0")],
         )
 
+    def test_release_candidate_is_the_actual_first_parent_merge_commit(self):
+        self.git("checkout", "-b", "release-pr")
+        self.commit("0.166.0")
+        self.git("checkout", "main")
+        self.git("merge", "--no-ff", "release-pr", "-m", "Merge release PR")
+        merge_commit = self.git("rev-parse", "HEAD")
+
+        self.assertEqual(release_candidates.candidates(), [(merge_commit, "0.166.0")])
+
     def test_unmanaged_bump_fails_closed(self):
         self.commit("0.166.0", managed=False)
         with self.assertRaisesRegex(ReleaseError, "differs"):

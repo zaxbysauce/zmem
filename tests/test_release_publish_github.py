@@ -48,6 +48,24 @@ class ReleasePublishGitHubTests(unittest.TestCase):
             [call(REF, missing_ok=True), call(PUBLISHED, missing_ok=True), call(ASSETS)],
         )
 
+    def test_published_fast_path_refuses_a_different_target(self):
+        self.request.return_value = {"object": {"type": "commit", "sha": ANNOTATED}}
+        with self.assertRaisesRegex(ReleaseError, "does not resolve"):
+            self.client.is_published(TAG, TARGET, self.asset)
+        self.request.assert_called_once_with(REF, missing_ok=True)
+
+    def test_published_fast_path_refuses_invalid_asset_state_or_digest(self):
+        for changes, error in (
+            ({"digest": "sha256:" + "0" * 64}, "digest differs"),
+            ({"state": "starter"}, "not uploaded"),
+        ):
+            with self.subTest(changes=changes):
+                self.request.side_effect = [
+                    self.ref, self.published.copy(), [{**self.uploaded, **changes}],
+                ]
+                with self.assertRaisesRegex(ReleaseError, error):
+                    self.client.is_published(TAG, TARGET, self.asset)
+
     def test_annotated_tag_is_peeled_to_commit(self):
         self.request.side_effect = [
             {"object": {"type": "tag", "sha": ANNOTATED}}, self.ref
