@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -16,6 +17,7 @@ import sys
 import time
 import uuid
 import glob
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.entity import (
@@ -1325,6 +1327,48 @@ def _apply_state_hazard_bump(
     return out
 
 
+def _worker_embedding_opt_in() -> bool:
+    """Whether recall embeddings should use the explicitly enabled worker."""
+    return os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+
+
+_worker_recall_embedding_cache: contextvars.ContextVar[dict[str, bytes | None] | None] = (
+    contextvars.ContextVar("zmem_worker_recall_embedding_cache", default=None)
+)
+
+
+def _memoize_worker_recall_embeddings(fn):
+    """Scope worker vectors to one logical recall, resetting even on failure."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not _worker_embedding_opt_in() or _worker_recall_embedding_cache.get() is not None:
+            return fn(*args, **kwargs)
+        token = _worker_recall_embedding_cache.set({})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _worker_recall_embedding_cache.reset(token)
+
+    return wrapped
+
+
+def _worker_recall_embedding(query: str) -> bytes | None:
+    """Return one worker result per exact query, including a cached None."""
+    cache = _worker_recall_embedding_cache.get()
+    if cache is None:
+        return _embeddings.embed_text(query, purpose="recall")
+    if query not in cache:
+        cache[query] = _embeddings.embed_text(query, purpose="recall")
+    return cache[query]
+
+
+def _default_hybrid_enabled() -> bool:
+    """Avoid a worker status round trip before the one recall embed request."""
+    if _worker_embedding_opt_in():
+        return True
+    return bool(_embeddings and _embeddings.is_available())
+
+
 def _recall_one_tier(
     conn: sqlite3.Connection,
     *,
@@ -1446,8 +1490,11 @@ def _recall_one_tier(
     entity_weight_map: dict[str, float] = {}  # memory_id -> per-kind RRF weight
     query_emb: bytes | None = None
     if terms:
-        if hybrid and _embeddings and _embeddings.is_available():
-            query_emb = _embeddings.embed_text(query)
+        if hybrid and _embeddings:
+            if _worker_embedding_opt_in():
+                query_emb = _worker_recall_embedding(query)
+            elif _embeddings.is_available():
+                query_emb = _embeddings.embed_text(query)
         matched_kinds: dict[str, set[str]] = {}
         entity_ids, entity_rel_map = entity_match_ids(
             conn, query, ns_list=ns_list, as_of=as_of, limit=limit,
@@ -1471,8 +1518,13 @@ def _recall_one_tier(
                 for mid, kinds in matched_kinds.items()
             }
     vec_ids: list[str] = []
-    if hybrid and _embeddings and _embeddings.is_available() and terms:
-        if query_emb is None:
+    if hybrid and _embeddings and terms:
+        if _worker_embedding_opt_in():
+            # The worker embed request already ran above. A missing vector is
+            # a lexical fallback, never a second availability or embed request.
+            pass
+        elif _embeddings.is_available() and query_emb is None:
+            # Keep the legacy local availability gate ordering unchanged.
             query_emb = _embeddings.embed_text(query)
         if query_emb is not None:
             # Get vec results WITH distances for the similarity map. Issue
@@ -2209,6 +2261,7 @@ def _merge_reserved_tiers(
     return results
 
 
+@_memoize_worker_recall_embeddings
 def _scoped_tier_pools(
     conn: sqlite3.Connection,
     *,
@@ -2374,6 +2427,7 @@ def hazard_verbs() -> frozenset:
     return frozenset(ordered)
 
 
+@_memoize_worker_recall_embeddings
 def cross_project_admissions(
     conn: sqlite3.Connection,
     *,
@@ -3593,6 +3647,7 @@ def _recall_injection_details(
     return details, surfaced
 
 
+@_memoize_worker_recall_embeddings
 def _recall_memory_impl(
     conn: sqlite3.Connection,
     *,
@@ -3786,7 +3841,7 @@ def _recall_memory_impl(
     # requested, fall back to lexical-only and emit a one-line note —
     # matches the no-op semantics of the old ``--hybrid`` flag.
     if hybrid is None:
-        hybrid = bool(_embeddings and _embeddings.is_available())
+        hybrid = _default_hybrid_enabled()
 
     # The public parameter wins; the established selector seam is the
     # compatible fallback for callers that already carry a runtime moment.
@@ -4604,6 +4659,7 @@ def _explain_nearest_neighbors(
     return out
 
 
+@_memoize_worker_recall_embeddings
 def _explain_run_pipeline(
     conn: sqlite3.Connection, *, query: str, ns_list: list[str] | None,
     global_ns_list: list[str] | None, limit: int, global_limit: int,
@@ -4913,6 +4969,7 @@ def _format_explain_blameline(v: dict) -> str:
     return " ".join(bits)
 
 
+@_memoize_worker_recall_embeddings
 def explain_recall(
     conn: sqlite3.Connection,
     *,
@@ -4978,7 +5035,7 @@ def explain_recall(
         # read-only; this also makes omit/filter semantics match recall.
         no_bump = True
     if hybrid is None:
-        hybrid = bool(_embeddings and _embeddings.is_available())
+        hybrid = _default_hybrid_enabled()
     as_of = _normalize_as_of(as_of)
     scoped_slots = _tier_slots() if scopes is not None else None
     if scopes is not None:
@@ -6816,7 +6873,11 @@ def reembed_embeddings(
     def provider_ready(name: str) -> bool:
         if name == "fake":
             return True
-        return bool(_embeddings and _embeddings.is_available())
+        if not _embeddings:
+            return False
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            return bool(_embeddings.is_available(purpose="write"))
+        return bool(_embeddings.is_available())
 
     if dry_run:
         total = conn.execute(

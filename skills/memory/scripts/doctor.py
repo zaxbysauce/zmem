@@ -887,6 +887,13 @@ def _requested_embed_profile_for_diagnostics() -> str:
         sys.path[:] = saved_path
 
 
+def _local_embedding_status(embeddings) -> dict:
+    """Inspect local write-side artifacts even when recall uses a worker."""
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        return embeddings.availability_status(purpose="write")
+    return embeddings.availability_status()
+
+
 def _check_embeddings() -> dict:
     """Embedding availability (semantic recall/dedup).
 
@@ -923,7 +930,7 @@ def _check_embeddings() -> dict:
             available=False,
         )
     try:
-        st = embeddings.availability_status()
+        st = _local_embedding_status(embeddings)
     except Exception as exc:
         requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
@@ -5047,7 +5054,7 @@ def _check_embeddings_health(resolved_store: Path, availability: dict | None = N
             f"embeddings module unavailable ({type(exc).__name__})",
         )
 
-    st = availability if availability is not None else embeddings.availability_status()
+    st = availability if availability is not None else _local_embedding_status(embeddings)
     details: dict = {
         "active_profile": st.get("profile"),
         "requested_profile": st.get("requested_profile"),
@@ -6919,7 +6926,7 @@ def _report_lane_status(resolved_store: Path) -> dict:
     """
     try:
         import embeddings  # type: ignore
-        st = embeddings.availability_status() or {}
+        st = _local_embedding_status(embeddings) or {}
         # availability_status() is presence-only by contract and already
         # folds any CACHED load verdict into available=False. That left a
         # present-but-never-loaded TAMPERED model reporting "ok" here while

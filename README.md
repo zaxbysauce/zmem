@@ -2074,6 +2074,9 @@ long-lived recall callers (the Workstream V embedding worker, in-process
 selector consumers, eval harnesses). Telemetry (retrieval/surfaced counters),
 `_capture` population, and stdout output are replayed identically on hits.
 
+For an opt-in foreground session shared across local recall processes, see
+[Local recall embedding worker](docs/EMBEDDING-WORKER.md).
+
 **To enable embeddings:**
 
 1. Make sure the embedding + vector-recall runtime is installed in the Python

@@ -1888,7 +1888,10 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         return 1
 
     try:
-        st = _embeddings.availability_status()
+        shallow = os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW") == "1"
+        local_only = not shallow and os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+        probe = _embeddings.availability_status
+        st = probe(purpose="write") if local_only else probe()
         # Presence-only probes cannot see a tampered or unloadable model
         # (checksum_ok is None until the first load attempt). Force the same
         # seam production uses so the reported reason is the real one. The
@@ -1897,9 +1900,9 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         # covers the tampered case) — an explicit operator run stays deep.
         if (st.get("available") and st.get("checksum_ok") is None
                 and st.get("profile") != "fake"
-                and os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW", "0") != "1"):
+                and not shallow):
             _embeddings._ensure_loaded()
-            st = _embeddings.availability_status()
+            st = probe(purpose="write") if local_only else probe()
         reason = st.get("reason")
         if reason == "ok":
             reason = None
