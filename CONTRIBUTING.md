@@ -4,10 +4,9 @@ How to file issues. This repository originated the workstream convention; the pe
 
 ## Release rules — serialized release ownership (owner decision 2026-11-15; supersedes the bump-in-PR rule, issues #325/#354/#359/#388)
 
-Version assignment belongs to the **designated release step**, not to work
-PRs. Work PRs never reserve a version; the Release App's release-please PR
-owns the version bump,
-the dated CHANGELOG section, the tag, and the GitHub Release. The gate still
+The Release App's release PR carries the version bump and the dated CHANGELOG
+section. The serialized Release workflow creates the tag and GitHub Release
+after merge. Ordinary work PRs leave the version unchanged. The gate
 verifies the committed `release-manifest.json` on EVERY pull request and
 fails a PR whose *version bump* claims an already-published tag (version
 collision) or a target below the newest published tag (version ordering).
