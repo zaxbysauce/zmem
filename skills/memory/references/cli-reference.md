@@ -5,10 +5,11 @@ is implemented in `storelib/cli.py`. `doctor.py` is a separate read-only
 diagnostic entry point. Let the SessionStart hook provide the interpreter and
 absolute script paths.
 
-## Read-only recall
+## Recall controls
 
-Use an explicit query. These examples exercise recall explanation, target
-selection, time scoping, and global-memory controls without changing the store:
+Use an explicit query for explanations, target selection, time scoping, and
+global-memory controls. Recall records usage and may update access metadata.
+Use `--no-bump` to skip access-counter updates. Recall accounting can still be written.
 
 ```sh
 <interpreter> <store.py> recall --query "current project architecture" --explain --target project
