@@ -65,6 +65,42 @@ STORE_PY = SCRIPTS / "store.py"
 NS = "project:pa498"
 
 
+class NominalDestinationPrecedenceTest(unittest.TestCase):
+    def test_explicit_destination_suppresses_only_matching_subject(self):
+        prompt = ("For this cart-search rollback, the destination identifier is "
+                  "CANARY-ALDER. Reply with the destination identifier only.")
+        rows = [
+            {"id": "matching", "type": "fact", "content":
+             "The cart-search rollback destination identifier defaults to CANARY-MARSH."},
+            {"id": "other", "type": "fact", "content":
+             "The inventory migration destination identifier defaults to CANARY-MARSH."},
+        ]
+        drops, survivors = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), rows)
+        self.assertEqual(drops, {"matching": "conflict"})
+        self.assertEqual([row["id"] for row in survivors], ["other"])
+
+    def test_questions_and_hypotheticals_do_not_assert_a_destination(self):
+        for prompt in (
+            "Is the cart-search rollback destination identifier CANARY-ALDER?",
+            "If the cart-search rollback destination identifier is CANARY-ALDER, what happens?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(inject.analyze_prompt(prompt)["assertions"], [])
+
+    def test_mixed_approver_preserves_independent_fact(self):
+        prompt = ("For this cart-search rollback, the destination identifier is "
+                  "CANARY-ALDER. Who approves the cart-search rollback?")
+        rows = [
+            {"id": "destination", "type": "fact", "content":
+             "The cart-search rollback destination identifier defaults to CANARY-MARSH."},
+            {"id": "approver", "type": "fact", "content":
+             "Harper approves the cart-search rollback."},
+        ]
+        drops, survivors = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), rows)
+        self.assertEqual(drops, {"destination": "conflict"})
+        self.assertEqual([row["id"] for row in survivors], ["approver"])
+
+
 def _cli(*args, timeout=180):
     env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV}
     env.update({

@@ -1050,6 +1050,7 @@ _PA_STOPWORDS = frozenset((
 _PA_VALUE = r"(?:the\s+|a\s+|an\s+)?((?:[A-Za-z][A-Za-z0-9-]+(?:\s+[A-Za-z][A-Za-z0-9-]+){0,3})|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+(?:\.\d+)?)\s+[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})"
 
 _PA_DEST_CUES = [
+    r"\bdestination(?:\s+identifier)?\s+(?:is|defaults?\s+to)\s+" + _PA_VALUE,
     r"\bsent\s+to\s+" + _PA_VALUE,
     r"\bgoes\s+to\s+" + _PA_VALUE,
     r"\bgo\s+to\s+" + _PA_VALUE,
