@@ -53,8 +53,13 @@ class Schema16DocsContractTest(unittest.TestCase):
             "SKILL.md must record the entity_card REJECT decision (matched "
             "near the entity_card mention, not anywhere in the file)")
         self.assertIn("FORWARD_COMPAT_SCHEMA_VERSION", text)
-        self.assertIn("deliberately stays 15", text,
-                      "SKILL.md must name the held forward ceiling")
+        historical_overlay = (
+            SKILL.parent / "references" / "historical-overlay.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "deliberately stays 15", historical_overlay,
+            "the historical v16 ceiling stays documented in the preserved overlay",
+        )
 
 
 if __name__ == "__main__":
