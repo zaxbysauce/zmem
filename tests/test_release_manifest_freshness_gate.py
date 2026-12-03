@@ -352,10 +352,9 @@ class RealRepoEqualVersionVerifyTest(unittest.TestCase):
 class WorkflowOrderTest(unittest.TestCase):
     """Workflow pins for the two ordering regressions.
 
-    release.yml: --verify-manifest runs inside the publish step AFTER the
-    `gh release view` release-exists early exit, so when the release
-    already exists the verify is skipped and a stale manifest ships
-    silently. Verify must come BEFORE the release-exists check.
+    release.yml must verify the current manifest before checking whether
+    any candidate release is already published. A published candidate
+    must never short-circuit the freshness check on current main.
 
     ci.yml: the Manifest freshness step fetches the base with
     --no-tags, so the PR lane can never see a tag. The fetch must fetch
@@ -370,21 +369,19 @@ class WorkflowOrderTest(unittest.TestCase):
             ln for ln in text.splitlines()
             if not ln.lstrip().startswith("#"))
 
-    def test_release_yml_verifies_manifest_before_release_view(self):
+    def test_release_yml_verifies_manifest_before_published_probe(self):
         yml = (REPO_ROOT / ".github" / "workflows" / "release.yml"
                ).read_text(encoding="utf-8")
         code = self._code_lines(yml)
         verify = code.find("--verify-manifest")
-        view = code.find("gh release view")
+        probe = code.find("--verify-published")
         self.assertGreater(
             verify, -1, "release.yml lost the --verify-manifest step")
         self.assertGreater(
-            view, -1, "release.yml lost the gh release view check")
+            probe, -1, "release.yml lost its immutable published release probe")
         self.assertLess(
-            verify, view,
-            "--verify-manifest must run BEFORE the `gh release view` "
-            "release-exists early exit — after it, an existing release "
-            "skips the verify and a stale manifest ships silently")
+            verify, probe,
+            "--verify-manifest must run before the published release probe")
 
     def test_ci_freshness_step_fetches_tags(self):
         yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml"

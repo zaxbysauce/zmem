@@ -1,0 +1,154 @@
+"""Static contract checks for the PR-only Release Please proposal flow."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from scripts.check_release_please_pr import (
+    JSON_VERSION_PATHS,
+    YAML_VERSION_PATHS,
+    _json_version_values,
+    _release_app_authorized,
+    _yaml_version,
+)
+from scripts import check_release_please_pr
+from scripts.release_gate import discover_manifests
+
+
+class ReleasePleaseConfigTests(unittest.TestCase):
+    def test_proposal_workflow_is_reusable_and_cannot_publish_releases(self):
+        workflow = (ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^  workflow_call:")
+        self.assertNotRegex(workflow, r"(?m)^  (push|workflow_dispatch|release):")
+        self.assertIn("skip-github-release: true", workflow)
+        self.assertRegex(
+            workflow,
+            r"googleapis/release-please-action@[0-9a-f]{40} # v4\.",
+        )
+        self.assertRegex(
+            workflow,
+            r"actions/create-github-app-token@[0-9a-f]{40} # v3\.",
+        )
+
+    def test_proposal_pause_is_exact_and_app_setup_fails_closed(self):
+        workflow = (ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
+        self.assertIn("if: vars.ZMEM_RELEASE_PREP_PAUSED != 'true'", workflow)
+        for name in (
+            "ZMEM_RELEASE_APP_CLIENT_ID",
+            "ZMEM_RELEASE_APP_BOT_ID",
+            "RELEASE_APP_PRIVATE_KEY",
+        ):
+            self.assertIn(name, workflow)
+        self.assertIn("exit 1", workflow)
+
+    def test_manifest_config_tracks_the_single_root_package(self):
+        config = json.loads((ROOT / "release-please-config.json").read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
+        bundle = json.loads((ROOT / "release-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(config["packages"]), {"."})
+        self.assertEqual(config["packages"]["."]["release-type"], "simple")
+        self.assertEqual(manifest, {".": bundle["version"]})
+
+    def test_updaters_cover_all_version_surfaces_and_fields(self):
+        config = json.loads((ROOT / "release-please-config.json").read_text(encoding="utf-8"))
+        manifest = json.loads((ROOT / ".release-please-manifest.json").read_text(encoding="utf-8"))
+        entries = config["packages"]["."]["extra-files"]
+        actual = {(item["type"], item["path"], item["jsonpath"]) for item in entries}
+        extras = {"release-manifest.json"}
+        for package in ("deepseek-plugin", "opencode-plugin"):
+            extras.update((f"{package}/package.json", f"{package}/package-lock.json"))
+        self.assertEqual(
+            {path for _, path, _ in actual},
+            set(discover_manifests(ROOT)) | extras,
+        )
+
+        fragments = {"plugins": ".plugins", 0: "[0]", "version": ".version",
+                     "packages": ".packages", "": "['']"}
+        expected = {
+            ("json", path, "$" + "".join(fragments[key] for key in field))
+            for path, fields in JSON_VERSION_PATHS.items()
+            for field in fields
+        } | {("yaml", path, "$.version") for path in YAML_VERSION_PATHS}
+        self.assertEqual(actual, expected)
+        self.assertEqual(len(entries), len(actual))
+
+        for path, fields in JSON_VERSION_PATHS.items():
+            with self.subTest(path=path):
+                versions = _json_version_values((ROOT / path).read_text(encoding="utf-8"), fields)
+                self.assertEqual(versions, (manifest["."],) * len(fields))
+        for path in YAML_VERSION_PATHS:
+            with self.subTest(path=path):
+                self.assertEqual(_yaml_version((ROOT / path).read_text(encoding="utf-8")), manifest["."])
+
+    def test_only_the_exact_pending_label_and_app_author_authorize_managed_versions(self):
+        self.assertTrue(_release_app_authorized("12345", "12345", ["autorelease: pending"]))
+        self.assertFalse(_release_app_authorized("12345", "12345", ["release"]))
+        self.assertFalse(_release_app_authorized("12345", "12345", ["autorelease: pending extra"]))
+        self.assertFalse(_release_app_authorized("12345", "67890", ["autorelease: pending"]))
+        self.assertFalse(_release_app_authorized("12345", "", ["autorelease: pending"]))
+
+    def test_only_first_manifest_at_the_existing_version_bootstraps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / check_release_please_pr.MANAGED_MANIFEST
+            manifest.write_text('{".":"1.2.3"}', encoding="utf-8")
+            absent = SimpleNamespace(returncode=0, stdout="")
+            present = SimpleNamespace(returncode=0, stdout=manifest.name)
+            release = SimpleNamespace(returncode=0, stdout='{"version":"1.2.3"}')
+            with patch.object(check_release_please_pr, "ROOT", root), patch.object(
+                check_release_please_pr, "_git", side_effect=[absent, release, present, absent, release]
+            ):
+                self.assertTrue(check_release_please_pr._is_unchanged_bootstrap("base"))
+                self.assertFalse(check_release_please_pr._is_unchanged_bootstrap("base"))
+                manifest.write_text('{".":"1.2.4"}', encoding="utf-8")
+                self.assertFalse(check_release_please_pr._is_unchanged_bootstrap("base"))
+
+    def test_nested_package_lock_root_version_is_part_of_the_guard(self):
+        before = {
+            "version": "1.2.3",
+            "packages": {"": {"name": "example", "version": "1.2.3"}},
+        }
+        after = json.loads(json.dumps(before))
+        after["packages"][""]["version"] = "1.2.4"
+        fields = JSON_VERSION_PATHS["deepseek-plugin/package-lock.json"]
+        self.assertNotEqual(
+            _json_version_values(json.dumps(before), fields),
+            _json_version_values(json.dumps(after), fields),
+        )
+
+    def test_ci_reads_current_labels_and_runs_static_release_guard(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^    types: \[[^\n]*\blabeled\b")
+        self.assertIn("PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}", workflow)
+        self.assertIn("python scripts/check_release_please_pr.py", workflow)
+        self.assertIn("if: github.event_name == 'pull_request'", workflow)
+
+    def test_publisher_keeps_fixture_and_dsh_evidence_gates_before_publish(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        required = (
+            "python -m scripts.release_candidates --verify-evidence",
+            "python tests/test_decision_log.py DecisionLogAttributionTest.test_five_lane_fixture",
+            "python tests/test_deepseek_evidence_version_parity.py",
+            "python -m scripts.release_publish --tag",
+        )
+        publish = workflow.index(required[-1])
+        for command in required[:-1]:
+            self.assertLess(workflow.index(command), publish)
+
+    def test_candidate_reader_uses_a_separate_descriptor(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("while read -r -u 3 target version; do", workflow)
+        self.assertIn('done 3< "$RUNNER_TEMP/zmem-release-candidates"', workflow)
+
+
+if __name__ == "__main__":
+    unittest.main()

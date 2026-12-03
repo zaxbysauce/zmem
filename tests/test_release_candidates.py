@@ -1,0 +1,119 @@
+"""Exercise release selection against a real first-parent Git history."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts import release_candidates
+from scripts.release_publish import ReleaseError
+
+
+class ReleaseCandidatesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        self.git("init")
+        self.git("config", "user.name", "release test")
+        self.git("config", "user.email", "release@example.invalid")
+        self.commit(release_candidates.BOOTSTRAP_VERSION)
+        self.git("branch", "-M", "main")
+        repo_patch = patch.object(release_candidates, "git", self.git)
+        self.addCleanup(repo_patch.stop)
+        repo_patch.start()
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", *args], cwd=self.repo, encoding="utf-8", timeout=10
+        ).strip()
+
+    def commit(self, version, *, managed=True):
+        if managed:
+            (self.repo / release_candidates.MANAGED_MANIFEST).write_text(
+                json.dumps({".": version}), encoding="utf-8"
+            )
+        (self.repo / "release-manifest.json").write_text(
+            json.dumps({"version": version}), encoding="utf-8"
+        )
+        self.git("add", ".")
+        self.git("commit", "--allow-empty", "-m", version)
+        return self.git("rev-parse", "HEAD")
+
+    def test_bootstrap_and_work_merges_never_create_release_candidates(self):
+        self.commit(release_candidates.BOOTSTRAP_VERSION)
+        self.assertEqual(release_candidates.candidates(), [])
+
+    def test_batched_runs_reconcile_releases_oldest_first_from_squash_commits(self):
+        first = self.commit("0.166.0")
+        self.commit("0.166.0")
+        second = self.commit("0.167.0")
+        self.commit("0.167.0")
+        self.assertEqual(
+            release_candidates.candidates(),
+            [(first, "0.166.0"), (second, "0.167.0")],
+        )
+
+    def test_unmanaged_bump_fails_closed(self):
+        self.commit("0.166.0", managed=False)
+        with self.assertRaisesRegex(ReleaseError, "differs"):
+            release_candidates.candidates()
+
+    def test_version_rollback_fails_closed(self):
+        self.commit("0.166.0")
+        self.commit(release_candidates.BOOTSTRAP_VERSION)
+        with self.assertRaisesRegex(ReleaseError, "backwards"):
+            release_candidates.candidates()
+
+    def test_candidate_must_be_the_exact_merge_of_the_release_app_pr(self):
+        commit = self.commit("0.166.0")
+        pr = {
+            "merge_commit_sha": commit,
+            "merged_at": "2026-12-03T00:00:00Z",
+            "base": {"ref": "main", "repo": {"full_name": "owner/repo"}},
+            "user": {"id": 1234},
+        }
+        client = Mock()
+        client.pull_requests_for_commit.return_value = [
+            {**pr, "merge_commit_sha": "a" * 40},
+            pr,
+        ]
+        release_candidates.verify_origin(client, "owner/repo", 1234, commit)
+        self.assertEqual(client.pull_requests_for_commit.call_args, call(commit))
+        with self.assertRaisesRegex(ReleaseError, "release App"):
+            release_candidates.verify_origin(client, "owner/repo", 5678, commit)
+
+    def write_evidence(self, version, canary_sha):
+        evidence = self.repo / "docs" / "host-gate-evidence" / "deepseek"
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / "canary-report.json").write_text(
+            json.dumps({"zmem_version": version, "git_sha": canary_sha}),
+            encoding="utf-8",
+        )
+        (evidence / "support-report.json").write_text(
+            json.dumps({"zmem_version": version}), encoding="utf-8"
+        )
+
+    def test_release_evidence_requires_version_parity_and_ancestry(self):
+        main = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-b", "squashed-away")
+        discarded = self.commit("0.166.0")
+        self.git("checkout", "main")
+        self.write_evidence("0.166.0", discarded[:12])
+        head = self.commit("0.166.0")
+        with self.assertRaisesRegex(ReleaseError, "not an ancestor"):
+            release_candidates.verify_evidence("0.166.0", head)
+        self.write_evidence("0.166.0", main[:12])
+        head = self.commit("0.166.0")
+        release_candidates.verify_evidence("0.166.0", head)
+        with self.assertRaisesRegex(ReleaseError, "must be regenerated"):
+            release_candidates.verify_evidence("0.167.0", head)
+
+
+if __name__ == "__main__":
+    unittest.main()

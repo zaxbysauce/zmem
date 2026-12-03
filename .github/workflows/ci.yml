@@ -104,13 +104,34 @@ jobs:
       # canonical manifest, ending the version-collision retarget ritual for
       # ordinary merges. `release`-labeled PRs skip it (that is the release
       # step's own bump, assigned after the work PRs it carries merged).
-      - name: Work-PR version guard
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'release')
+      - name: Work-PR version and release automation guards
+        if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
+          set -euo pipefail
           BASE="${{ github.event.pull_request.base.sha }}"
           git cat-file -e "$BASE" 2>/dev/null || git fetch --depth=1 origin "$BASE"
-          python scripts/check_work_pr_no_bump.py --base "$BASE"
+          labels="$PR_LABELS_JSON"
+          legacy_release="$(printf '%s' "$labels" | jq -r 'index("release") != null')"
+          app_pending="false"
+          if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" ]] && \
+             [[ "$(printf '%s' "$labels" | jq -r 'index("autorelease: pending") != null')" == "true" ]]; then
+            app_pending="true"
+          fi
+          if [[ "$legacy_release" == "true" || "$app_pending" == "true" ]]; then
+            python scripts/check_work_pr_no_bump.py --base "$BASE" --label-exempt
+          else
+            python scripts/check_work_pr_no_bump.py --base "$BASE"
+          fi
+          python scripts/check_release_please_pr.py \
+            --base "$BASE" \
+            --author-id "$PR_AUTHOR_ID" \
+            --app-bot-id "$RELEASE_APP_BOT_ID" \
+            --labels-json "$labels"
 
 
       # Issue #159 (Workstream H-2): the MCP transport is a first-class
@@ -397,6 +418,9 @@ jobs:
             log="$(mktemp)"
             command=(python "$f")
             case "$f" in
+              tests/test_release_please_publish.py)
+                command=(env PYTHONPATH=. python "$f")
+                ;;
               tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;
