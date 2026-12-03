@@ -1061,9 +1061,10 @@ _PA_DEST_CUES = [
     r"\breceived\s+at\s+" + _PA_VALUE,
     r"\bissued\s+at\s+" + _PA_VALUE,
     r"\bsends?\s+[^.]{0,40}?\bto\s+" + _PA_VALUE,
-    # Keep this after the routing cues that predate nominal IDs. A stored row
-    # can describe both its identifier and where its invoices are sent; the
-    # older routing assertion must retain precedence in that mixed row.
+]
+_PA_DEST_IDENTIFIER_CUES = [
+    # A fact can assert both an identifier and a routing location. They have
+    # distinct values and must be compared independently.
     # Require an explicit identifier label and a complete structured value.
     # Require uppercase segments or a digit-bearing identifier so capitalized
     # prose such as "QA-managed" is not treated as an identifier. A period
@@ -1074,7 +1075,8 @@ _PA_DEST_CUES = [
     r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*))"
     r"(?=\s*(?:[,;!?]|\.(?=\s|$)|$))",
 ]
-_PA_DEST_Q = (r"\bwhat\s+destination\b|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
+_PA_DEST_IDENTIFIER_Q = r"\b(?:what|which)\s+destination\s+identifier\b"
+_PA_DEST_Q = (r"\bwhat\s+destination\b(?!\s+identifier\b)|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
               r"get\s+handled|handled|sent|issued|processed)\b|\bwhich\s+"
               r"(?:register|location|dock|yard|desk|siding)\b|\bwhere\s+does\b")
 _PA_APPROVER_CUES = [
@@ -1101,6 +1103,7 @@ _PA_DURATION_Q = r"\bhow\s+long\b"
 
 _PA_RELATIONS = {
     "destination": (_PA_DEST_CUES, _PA_DEST_Q),
+    "destination_identifier": (_PA_DEST_IDENTIFIER_CUES, _PA_DEST_IDENTIFIER_Q),
     "approver": (_PA_APPROVER_CUES, _PA_APPROVER_Q),
     "frequency": (_PA_FREQUENCY_CUES, _PA_FREQUENCY_Q),
     "cost": (_PA_COST_CUES, _PA_COST_Q),

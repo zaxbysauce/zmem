@@ -106,17 +106,30 @@ class NominalDestinationPrecedenceTest(unittest.TestCase):
                 self.assertTrue(inject.analyze_prompt(text)["assertions"])
                 self.assertTrue(inject.parse_row_assertions(text))
 
-    def test_existing_routing_cue_precedes_identifier_in_mixed_row(self):
+    def test_mixed_row_preserves_unrelated_routing_assertion(self):
         text = ("The delta destination identifier is ACME-7. "
                 "Invoices are sent to Pine Crossing.")
 
-        assertions = inject.parse_row_assertions(text)
-        self.assertEqual(assertions[0]["value"], "Pine Crossing")
         row = {"id": "mixed", "type": "fact", "content": text}
         prompt = inject.analyze_prompt("The delta is sent to Pine Crossing.")
         drops, survivors = inject.partition_prompt_assertions(prompt, [row])
         self.assertEqual(drops, {})
         self.assertEqual(survivors, [row])
+
+    def test_mixed_row_compares_each_slot_independently(self):
+        row = {"id": "mixed", "type": "fact", "content": (
+            "The delta destination identifier is ACME-7. "
+            "Delta invoices are sent to Pine Crossing.")}
+        assertions = inject.parse_row_assertions(row["content"])
+        self.assertEqual({a["relation"]: a["value"] for a in assertions}, {
+            "destination": "Pine Crossing", "destination_identifier": "ACME-7",
+        })
+        for prompt in ("The delta destination identifier is ACME-7.",
+                       "Delta invoices are sent to Pine Crossing."):
+            with self.subTest(prompt=prompt):
+                drops, _ = inject.partition_prompt_assertions(
+                    inject.analyze_prompt(prompt), [row])
+                self.assertEqual(drops, {"mixed": "redundant"})
 
     def test_short_and_digit_bearing_identifiers(self):
         for identifier in ("ACME", "acme-7"):
