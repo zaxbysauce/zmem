@@ -1,0 +1,26 @@
+{
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "changelog-path": "CHANGELOG.md",
+      "include-component-in-tag": false,
+      "extra-files": [
+        { "type": "json", "path": ".agents/plugins/marketplace.json", "jsonpath": "$.plugins[0].version" },
+        { "type": "json", "path": ".claude-plugin/marketplace.json", "jsonpath": "$.plugins[0].version" },
+        { "type": "json", "path": "marketplace.json", "jsonpath": "$.plugins[0].version" },
+        { "type": "json", "path": ".claude-plugin/plugin.json", "jsonpath": "$.version" },
+        { "type": "json", "path": ".codex-plugin/plugin.json", "jsonpath": "$.version" },
+        { "type": "json", "path": ".zcode-plugin/plugin.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "deepseek-plugin/plugin.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "deepseek-plugin/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "opencode-plugin/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "release-manifest.json", "jsonpath": "$.version" },
+        { "type": "yaml", "path": "hermes-plugin/plugin.yaml", "jsonpath": "$.version" },
+        { "type": "json", "path": "deepseek-plugin/package-lock.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "deepseek-plugin/package-lock.json", "jsonpath": "$.packages[''].version" },
+        { "type": "json", "path": "opencode-plugin/package-lock.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "opencode-plugin/package-lock.json", "jsonpath": "$.packages[''].version" }
+      ]
+    }
+  }
+}
