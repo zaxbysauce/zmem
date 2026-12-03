@@ -324,6 +324,7 @@ class WritersReconcileInstalledProcedures(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         self.addCleanup(conn.close)
         spool, _ = sync_module._stage_sync_source(str(path), force_strict=True)
+        self.addCleanup(spool.close)
         real_ingest_row = sync_module._ingest_row
         seen = []
         observed = []
