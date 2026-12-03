@@ -424,8 +424,8 @@ class ApplyLeaseResidueTest(_HardeningStore):
         self.assertEqual(kind, "file")
 
     def test_skill_documents_advisory_lease(self):
-        text = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8")
+        text = (REPO_ROOT / "skills" / "memory" / "references" /
+                "historical-overlay.md").read_text(encoding="utf-8")
         i = text.find("### reclassify-entities")
         self.assertGreaterEqual(i, 0, "reclassify section must exist")
         end = text.find("\n### ", i)

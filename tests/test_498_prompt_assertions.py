@@ -87,6 +87,44 @@ class NominalDestinationPrecedenceTest(unittest.TestCase):
         drops, _ = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), [row])
         self.assertEqual(drops, {"default": "conflict"})
 
+    def test_internal_period_is_not_identifier_terminator(self):
+        prompt = "The delta release destination identifier is NODE-42.prod."
+        row = {"id": "default", "type": "fact", "content":
+               "The delta release destination identifier defaults to NODE-17."}
+
+        self.assertEqual(inject.analyze_prompt(prompt)["assertions"], [])
+        self.assertEqual(inject.parse_row_assertions(prompt), [])
+        drops, survivors = inject.partition_prompt_assertions(
+            inject.analyze_prompt(prompt), [row])
+        self.assertEqual(drops, {})
+        self.assertEqual([item["id"] for item in survivors], ["default"])
+
+    def test_identifier_sentence_punctuation_remains_supported(self):
+        for punctuation in (".", "!", "?", ",", ";"):
+            with self.subTest(punctuation=punctuation):
+                text = f"The delta destination identifier is NODE-42{punctuation} "
+                self.assertTrue(inject.analyze_prompt(text)["assertions"])
+                self.assertTrue(inject.parse_row_assertions(text))
+
+    def test_existing_routing_cue_precedes_identifier_in_mixed_row(self):
+        text = ("The delta destination identifier is ACME-7. "
+                "Invoices are sent to Pine Crossing.")
+
+        assertions = inject.parse_row_assertions(text)
+        self.assertEqual(assertions[0]["value"], "Pine Crossing")
+        row = {"id": "mixed", "type": "fact", "content": text}
+        prompt = inject.analyze_prompt("The delta is sent to Pine Crossing.")
+        drops, survivors = inject.partition_prompt_assertions(prompt, [row])
+        self.assertEqual(drops, {})
+        self.assertEqual(survivors, [row])
+
+    def test_short_and_digit_bearing_identifiers(self):
+        for identifier in ("ACME", "acme-7"):
+            with self.subTest(identifier=identifier):
+                text = f"The delta destination identifier is {identifier}."
+                self.assertEqual(inject.parse_row_assertions(text)[0]["value"], identifier)
+                self.assertEqual(inject.analyze_prompt(text)["assertions"][0]["value"], identifier)
+
     def test_explicit_destination_suppresses_only_matching_subject(self):
         prompt = ("For this cart-search rollback, the destination identifier is "
                   "CANARY-ALDER. Reply with the destination identifier only.")

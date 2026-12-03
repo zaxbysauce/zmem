@@ -954,13 +954,15 @@ def _check_embeddings() -> dict:
                 "reason": "model_checksum_mismatch",
                 "checksum_ok": False,
                 "checksum_artifact": mismatch_artifact,
+                "effective_lane": "lexical",
+                "lane_reason": "model_checksum_mismatch",
             }
         elif ck_ok is True and tok_ok is True and st.get("checksum_ok") is None:
             st = {**st, "checksum_ok": True}
 
     status = "pass" if st["available"] else "warn"
     if st["available"]:
-        summary = "Embeddings available; semantic recall/dedup active."
+        summary = "Embedding prerequisites are present; model load and vector retrieval are unverified."
     else:
         summary = (
             f"Embeddings unavailable (reason={st['reason']}); semantic "
@@ -970,6 +972,10 @@ def _check_embeddings() -> dict:
     # verdict with the Xenova-vs-sentence-transformers NOTE so an operator is
     # never left reasoning that disabling verification is the fix.
     profile = st.get("profile")
+    requested_profile = st.get("requested_profile") or profile
+    effective_lane = st.get("effective_lane") or ("unverified" if st["available"] else "lexical")
+    lane_reason = st.get("lane_reason") or (None if st["available"] else st.get("reason"))
+    summary += f" Requested profile: {requested_profile or 'unknown'}. Effective lane: {effective_lane}."
     if profile == "fake":
         summary += " (test profile: ZMEM_EMBED_PROFILE=fake — placeholder vectors)"
     return _check(
@@ -984,6 +990,9 @@ def _check_embeddings() -> dict:
         model_file=st.get("model_file"),
         tokenizer_file=st.get("tokenizer_file"),
         profile=profile,
+        requested_profile=requested_profile,
+        effective_lane=effective_lane,
+        lane_reason=lane_reason,
         dim=st.get("dim"),
         checksum_ok=st.get("checksum_ok"),
         checksum_artifact=st.get("checksum_artifact"),
@@ -4985,7 +4994,7 @@ def _embedding_health_warnings(
     return warnings
 
 
-def _check_embeddings_health(resolved_store: Path) -> dict:
+def _check_embeddings_health(resolved_store: Path, availability: dict | None = None) -> dict:
     """Store-side embedding health (issue #63, 8.4).
 
     One read-only aggregation over the resolved store: active profile vs the
@@ -5007,7 +5016,7 @@ def _check_embeddings_health(resolved_store: Path) -> dict:
             f"embeddings module unavailable ({type(exc).__name__})",
         )
 
-    st = embeddings.availability_status()
+    st = availability if availability is not None else embeddings.availability_status()
     details: dict = {
         "active_profile": st.get("profile"),
         "requested_profile": st.get("requested_profile"),
@@ -6587,9 +6596,11 @@ def build_report(
         checks.extend(_fleet_checks(resolved_store,
                                     now_epoch=_parse_now_epoch(now)))
     checks.append(_check_tier0_size(project))
-    checks.append(_check_embeddings())
+    embeddings_check = _check_embeddings()
+    checks.append(embeddings_check)
     # Issue #63, 8.4: store-side embedding health (profile/dim/coverage).
-    checks.append(_check_embeddings_health(resolved_store))
+    availability = embeddings_check["details"]
+    checks.append(_check_embeddings_health(resolved_store, availability if "available" in availability else None))
     # Issue #58, 3.7: hybrid-default (3.3) + vec-ns-overfetch (3.1).
     # PRR-031: scope the vec count to the resolved namespace when available.
     checks.append(_check_hybrid_default())

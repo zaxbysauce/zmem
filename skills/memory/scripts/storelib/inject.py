@@ -1050,14 +1050,6 @@ _PA_STOPWORDS = frozenset((
 _PA_VALUE = r"(?:the\s+|a\s+|an\s+)?((?:[A-Za-z][A-Za-z0-9-]+(?:\s+[A-Za-z][A-Za-z0-9-]+){0,3})|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+(?:\.\d+)?)\s+[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z][A-Za-z0-9-]*){0,2})"
 
 _PA_DEST_CUES = [
-    # A nominal identifier assignment is distinct from prose such as
-    # "destination is configured by the release team". Require an explicit
-    # identifier label and a complete structured identifier with an uppercase
-    # letter or digit. Lowercase hyphenated adjectives are still prose.
-    r"\bdestination\s+identifier\s+(?:is|defaults?\s+to)\s+"
-    r"(?=[A-Za-z0-9_-]*[A-Z0-9])"
-    r"((?:[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+|"
-    r"(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+))(?=\s*(?:[,.;!?]|$))",
     r"\bsent\s+to\s+" + _PA_VALUE,
     r"\bgoes\s+to\s+" + _PA_VALUE,
     r"\bgo\s+to\s+" + _PA_VALUE,
@@ -1069,6 +1061,18 @@ _PA_DEST_CUES = [
     r"\breceived\s+at\s+" + _PA_VALUE,
     r"\bissued\s+at\s+" + _PA_VALUE,
     r"\bsends?\s+[^.]{0,40}?\bto\s+" + _PA_VALUE,
+    # Keep this after the routing cues that predate nominal IDs. A stored row
+    # can describe both its identifier and where its invoices are sent; the
+    # older routing assertion must retain precedence in that mixed row.
+    # Require an explicit identifier label and a complete structured value.
+    # Require uppercase segments or a digit-bearing identifier so capitalized
+    # prose such as "QA-managed" is not treated as an identifier. A period
+    # terminates the identifier only at sentence end, never before an internal
+    # dot.
+    r"\bdestination\s+identifier\s+(?:is|defaults?\s+to)\s+"
+    r"((?:[A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)*|"
+    r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*))"
+    r"(?=\s*(?:[,;!?]|\.(?=\s|$)|$))",
 ]
 _PA_DEST_Q = (r"\bwhat\s+destination\b|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
               r"get\s+handled|handled|sent|issued|processed)\b|\bwhich\s+"

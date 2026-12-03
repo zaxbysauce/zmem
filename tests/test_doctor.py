@@ -3185,6 +3185,12 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         self.assertEqual(d["checksum_artifact"], "tokenizer", d)
         self.assertIs(d["available"], False)
         self.assertIs(d["checksum_ok"], False)
+        self.assertEqual(d["effective_lane"], "lexical")
+        self.assertEqual(d["lane_reason"], "model_checksum_mismatch")
+        self.assertIn("Effective lane: lexical", check["summary"])
+        health = doctor._check_embeddings_health(tmp / "data" / "store.sqlite", d)
+        self.assertEqual(health["details"]["effective_lane"], "lexical")
+        self.assertEqual(health["details"]["lane_reason"], "model_checksum_mismatch")
         # ...and the REAL remediation branch names tokenizer.json only.
         recs = "\n".join(doctor._recommendations([check]))
         self.assertIn("tokenizer.json FAILED its SHA-256 pin", recs)

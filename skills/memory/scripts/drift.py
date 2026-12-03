@@ -15,7 +15,8 @@ gives the runtime surface a CONTENT-addressed identity instead:
     drifted / unknown.
 
 Surface (the runtime surface, nothing else): ``hooks/**``,
-``skills/memory/scripts/**``, ``skills/**/SKILL.md``, ``hermes-plugin/**``,
+``skills/memory/scripts/**`` and ``skills/memory/references/**``,
+``skills/**/SKILL.md``, ``hermes-plugin/**``,
 ``scripts/**`` (joined in 0.18.0, issue #108 review round — see _SURFACE_DIRS),
 plus every version-bearing host manifest discovered by name —
 ``plugin.json`` / ``plugin.yaml`` / ``marketplace.json`` outside the

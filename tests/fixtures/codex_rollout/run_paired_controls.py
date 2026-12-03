@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def bounded_text(path: Path, maximum: int) -> str:
@@ -26,16 +27,51 @@ def launch(argv, env, cwd, timeout=45):
                    stdin=subprocess.DEVNULL, check=True)
 
 
-def verify_lane(store_entry, env, cwd, expected):
+def verify_lane(store_entry, env, cwd, expected, timeout=15):
     argv = [sys.executable, str(store_entry), 'embedding-health', '--json']
-    with subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE) as child:
+    child = subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE)
+    reader = None
+    try:
         assert child.stdout is not None
-        data = child.stdout.read(16385)
-        if len(data) > 16384:
+        chunks = []
+        overflow = threading.Event()
+
+        def drain():
+            remaining = 16385
+            while remaining:
+                chunk = child.stdout.read1(min(4096, remaining))
+                if not chunk:
+                    return
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            overflow.set()
+            try:
+                child.kill()
+            except ProcessLookupError:
+                pass
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            exit_code = child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             child.kill()
+            child.wait(timeout=1)
+            raise
+        reader.join(timeout=1)
+        if reader.is_alive():
+            raise ValueError('Embedding health stdout remained open after exit')
+        if overflow.is_set():
             raise ValueError('Embedding health exceeded its evidence limit')
-        if child.wait(timeout=15):
+        data = b''.join(chunks)
+        if exit_code:
             raise ValueError('Embedding health command failed')
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=1)
+        if reader is None or not reader.is_alive():
+            child.stdout.close()
     health = json.loads(data)
     vector_status = health.get('vector_status')
     if vector_status not in {'active', 'degraded'}:
@@ -60,6 +96,8 @@ def run_case(args, cases_dir, store_entry, model_dir, case, expected_lane, enabl
         if any(char in str(path) for char in '\r\n"&|<>^%!'):
             raise ValueError('Hook executables must use literal safe paths')
     shim = case_dir / 'hook_probe.py'
+    if any(char in str(shim) for char in '\r\n"&|<>^%!'):
+        raise ValueError('Hook shim must use a literal safe path')
     shim.write_text('import os, pathlib, subprocess, sys\n'
                     f'p = pathlib.Path({str(case_dir / "hook.started")!r})\n'
                     'p.write_text(str(bool(os.environ.get("ZMEM_STORE"))), encoding="utf-8")\n'
@@ -87,8 +125,8 @@ def run_case(args, cases_dir, store_entry, model_dir, case, expected_lane, enabl
     decision_log = data / 'zmem-decisions.log'
     if not decision_log.exists():
         marker = case_dir / 'hook.started'
-        print('Hook diagnostic:', bounded_text(marker, 64) if marker.exists() else 'did not reach shim',
-              'data names:', [path.name for path in data.iterdir()][:20], flush=True)
+        status = bounded_text(marker, 64) if marker.exists() else 'did not reach shim'
+        raise ValueError(f'Codex did not record a UserPromptSubmit decision: {status}')
     lines = bounded_text(decision_log, 262144).splitlines()
     decisions = [line for line in lines if 'moment=user_prompt' in line]
     if not decisions:

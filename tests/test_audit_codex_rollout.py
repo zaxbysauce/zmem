@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,39 @@ SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import embeddings  # noqa: E402
+from storelib import inject  # noqa: E402
+
+
+def test_embedding_health_timeout_bounds_pipe_read(tmp_path: Path) -> None:
+    fixture = REPO_ROOT / "tests" / "fixtures" / "codex_rollout" / "run_paired_controls.py"
+    spec = importlib.util.spec_from_file_location("rollout_fixture", fixture)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    stalled = tmp_path / "stalled.py"
+    stalled.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    with pytest.raises(subprocess.TimeoutExpired):
+        module.verify_lane(stalled, dict(os.environ), tmp_path, "minilm", timeout=0.2)
+
+
+def test_embedding_health_rejects_oversized_output(tmp_path: Path) -> None:
+    fixture = REPO_ROOT / "tests" / "fixtures" / "codex_rollout" / "run_paired_controls.py"
+    spec = importlib.util.spec_from_file_location("rollout_fixture", fixture)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    noisy = tmp_path / "noisy.py"
+    noisy.write_text("import sys\nsys.stdout.write('x' * 20000)\nsys.stdout.flush()\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeded its evidence limit"):
+        module.verify_lane(noisy, dict(os.environ), tmp_path, "minilm", timeout=5)
+
+
+def test_wrong_attribute_admission_rejects_retrieved_candidate() -> None:
+    """Exercise the admission partition with a candidate present at its boundary."""
+    frame = inject.analyze_prompt("What does the Kennet unsealed parcel cost?")
+    candidate = {"id": "destination", "type": "fact",
+                 "content": "The Kennet unsealed parcel is sent to Rowan Dock."}
+    drops, survivors = inject.partition_prompt_assertions(frame, [candidate])
+    assert drops == {"destination": "orthogonal"}
+    assert survivors == []
 
 
 def test_paired_controls(tmp_path: Path) -> None:
@@ -72,3 +107,13 @@ def test_installed_lane_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert explicit["requested_profile"] == "fake"
     assert explicit["effective_lane"] == "unverified"
     assert explicit["lane_reason"] == "model_and_store_not_verified"
+
+
+if __name__ == "__main__":
+    selection = [str(Path(__file__).resolve()) + "::test_installed_lane_selection",
+                 str(Path(__file__).resolve()) + "::test_wrong_attribute_admission_rejects_retrieved_candidate",
+                 str(Path(__file__).resolve()) + "::test_embedding_health_timeout_bounds_pipe_read",
+                 str(Path(__file__).resolve()) + "::test_embedding_health_rejects_oversized_output"]
+    if os.environ.get("ZMEM_TEST_CODEX_ROLLOUT"):
+        selection.append(str(Path(__file__).resolve()) + "::test_paired_controls")
+    raise SystemExit(pytest.main(["-v", *selection]))

@@ -1323,7 +1323,8 @@ Notes:
 A version string cannot tell you which code is actually running: a partially
 refreshed plugin cache can serve different bytes under the same `version`. Since
 0.17.0 every release ships `release-manifest.json` — a sha-256 content hash of
-the runtime surface (`hooks/**`, `skills/memory/scripts/**`, `skills/**/SKILL.md`,
+the runtime surface (`hooks/**`, `skills/memory/scripts/**`,
+`skills/memory/references/**`, `skills/**/SKILL.md`,
 `hermes-plugin/**`, `scripts/**` — the last joined in 0.18.0 so the canary is
 integrity-visible — plus every version-bearing host manifest
 `plugin.json`/`plugin.yaml`/`marketplace.json` outside the test fixtures,
@@ -1589,8 +1590,8 @@ ships the type — cards are born only through the refresh path. Since 0.107.0
 live in `user:global` with `source_ref=card:<entity_id>`, are written only by
 `store.py entity-card build|refresh` and the organize cadence sweep, and every
 interactive add surface (CLI `add --type`, the Hermes/MCP add tools, jsonl
-ingest) refuses the type. See skills/memory/SKILL.md (entity cards) for the
-rendering, provenance, refresh lifecycle, and same-fence recall suppression.
+ingest) refuses the type. See the [entity card guidance](skills/memory/references/historical-overlay.md)
+for rendering, provenance, refresh lifecycle, and same-fence recall suppression.
 
 ### Entity classification, reclassification and lane weights (issue #176)
 

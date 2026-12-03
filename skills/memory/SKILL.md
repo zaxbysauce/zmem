@@ -58,9 +58,16 @@ Stores below Schema 16 are **UPGRADE-REQUIRED**. The entity kinds v2 are
 `person`, `project`, `tool`, `preference`, `host`, `service`, `model`, `repo`,
 `file`, `command`, `error_class`, and `other`. `entity_card` uses a REJECT
 decision when the disclosure contract is not met. `ZMEM_ALLOW_NEWER_SCHEMA=1`
-is the explicit newer-schema override. The compatibility guard uses
-`FORWARD_COMPAT_SCHEMA_VERSION`; its forward ceiling deliberately stays 15
-until a later release explicitly raises it.
+is the explicit newer-schema override. It bypasses the compatibility guard and
+may expose this version to a store format it cannot safely update. Back up the
+store before enabling it, and avoid writes unless compatibility is verified.
+The compatibility guard uses
+`FORWARD_COMPAT_SCHEMA_VERSION`, whose current forward ceiling is 19.
+
+The detailed historical guidance also documents the verified Codex hook
+matcher, checkpoint hazard verbs, and unsupported ZCode SubagentStart and
+PreCompact events. See the [historical overlay](references/historical-overlay.md)
+before changing these host-specific guardrails.
 
 ## References
 

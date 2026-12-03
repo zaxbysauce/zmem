@@ -531,13 +531,17 @@ class RegistrationNeedleTest(unittest.TestCase):
         import re
         text = (REPO_ROOT / "skills" / "memory" / "references" /
                 "historical-overlay.md").read_text("utf-8")
-        # Dated (>= 2026-09-10) #118 entry naming PostCompact + compact,
-        # including the open PreCompact-survival question owned by #96.
-        pat = r"2026-09-1[0-9].*?#118.*?PostCompact.*?compact.*?#96"
+        # Bind the date to the #118 decision record itself; dates in unrelated
+        # temporal examples earlier in the overlay must not satisfy this pin.
+        pat = (
+            r"PostCompact stays UNREGISTERED on Codex \(issue\s+#118 decision, "
+            r"2026-09-1[0-9]: upstream Codex PostCompact carries only.*?"
+            r"no compact_summary"
+        )
         self.assertIsNotNone(
             re.search(pat, text, re.DOTALL),
-            "historical overlay must carry the dated #118 compact entry with the "
-            "open #96 survival question")
+            "historical overlay must carry the dated #118 PostCompact decision")
+        self.assertIn("`/compact` is UNPROBED — no claim either way until #96", text)
 
     def test_session_start_branches_on_source(self):
         text = (REPO_ROOT / "hooks" / "zmem-session-start.sh").read_text("utf-8")

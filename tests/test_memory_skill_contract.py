@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import unittest
 from pathlib import Path
@@ -19,6 +20,8 @@ INVOCATION_RE = re.compile(
 )
 STORE_CLI = SKILL.parent / "scripts" / "storelib" / "cli.py"
 DOCTOR_CLI = SKILL.parent / "scripts" / "doctor.py"
+# AST-only contract test: source is read as text and parsed; no store is opened.
+#244-census-exempt
 
 
 def _literal_long_options(tree: ast.AST, parser_name: str) -> set[str]:
@@ -112,9 +115,25 @@ class MemorySkillContractTests(unittest.TestCase):
         self.assertTrue(HISTORICAL_OVERLAY.is_file())
         self.assertIn("references/cli-reference.md", text)
         self.assertIn("references/historical-overlay.md", text)
+        for required_front_door_contract in (
+            "## Choose the workflow",
+            "## Safety and data handling",
+            "## Schema 16 and forward compatibility",
+            "UPGRADE-REQUIRED",
+            "Back up the",
+            "verified Codex hook",
+            "unsupported ZCode SubagentStart",
+        ):
+            self.assertIn(required_front_door_contract, text)
 
     def test_schema_16_contract_remains_in_the_front_door(self) -> None:
         text = SKILL.read_text(encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(
+            "zmem_schema_meta", SKILL.parent / "scripts" / "schema_meta.py"
+        )
+        assert spec is not None and spec.loader is not None
+        schema_meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(schema_meta)
         self.assertIn("Schema 16", text)
         self.assertIn("UPGRADE-REQUIRED", text)
         self.assertIn("entity kinds v2", text)
@@ -126,7 +145,10 @@ class MemorySkillContractTests(unittest.TestCase):
         self.assertIn("ZMEM_ALLOW_NEWER_SCHEMA=1", text)
         self.assertRegex(text, r"`entity_card`[^.]{0,160}?REJECT")
         self.assertIn("FORWARD_COMPAT_SCHEMA_VERSION", text)
-        self.assertIn("deliberately stays 15", text)
+        self.assertIn(
+            f"forward ceiling is {schema_meta.FORWARD_COMPAT_SCHEMA_VERSION}", text
+        )
+        self.assertIn("Back up the store before enabling it", " ".join(text.split()))
 
     def test_active_cli_examples_use_argparse_options(self) -> None:
         examples = _documented_invocations()

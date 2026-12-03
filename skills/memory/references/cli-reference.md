@@ -9,7 +9,9 @@ absolute script paths.
 
 Use an explicit query for explanations, target selection, time scoping, and
 global-memory controls. Recall records usage and may update access metadata.
-Use `--no-bump` to skip access-counter updates. Recall accounting can still be written.
+Use `--no-bump` to skip `retrieval_count` and `last_retrieved` updates. Passive
+recall may still record that a memory was surfaced (`surfaced_count` and
+`last_surfaced`), including accounting writes associated with that event.
 
 ```sh
 <interpreter> <store.py> recall --query "current project architecture" --explain --target project
