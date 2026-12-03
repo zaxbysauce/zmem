@@ -157,10 +157,14 @@ class WritersReconcileInstalledProcedures(unittest.TestCase):
         conn.close()
         return outcome
 
-    def _ingest_strict(self, command, env, rows, *flags):
-        """The strict lane through the real CLI: one transaction around the whole file."""
+    def _strict_file(self, rows):
         path = _SCRATCH / ("strict-%d.jsonl" % len(list(_SCRATCH.iterdir())))
         path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8", newline="\n")
+        return path
+
+    def _ingest_strict(self, command, env, rows, *flags):
+        """The strict lane through the real CLI: one transaction around the whole file."""
+        path = self._strict_file(rows)
         result = subprocess.run([*command, "ingest-jsonl", "--in", str(path), "--strict", *flags],
                                 env=env, capture_output=True, text=True, encoding="utf-8", timeout=180)
         return result
@@ -264,6 +268,88 @@ class WritersReconcileInstalledProcedures(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(installed.exists(),
                          "the strict lane commits the same tombstone and must reconcile after it")
+
+    # ---- the strict transaction boundary -------------------------------------------------
+
+    def test_an_import_inside_a_callers_transaction_is_refused_before_it_is_read(self):
+        """R17 (implementation review, round 11). Inside a caller's transaction the
+        import could only land as a savepoint (strict) or be written without the
+        commit its reconciliation waits for (legacy). Both refuse instead, before
+        the file is even read, leaving the caller's transaction as it was."""
+        from storelib import sync as sync_module
+
+        self._uuid = True
+        command, env, db, procedure_id, installed = self._seeded(uuid_ids=True)
+        pinned = UUIDS[PINNED]
+        missing = str(_SCRATCH / "does-not-exist.jsonl")
+        entries = {
+            "strict": lambda conn: sync_module.cmd_ingest_jsonl_strict(
+                conn, in_path=missing, source_ref=None),
+            "auto-strict and legacy": lambda conn: sync_module.cmd_ingest_jsonl(
+                conn, in_path=missing, source_ref=None),
+        }
+        for name, enter in entries.items():
+            with self.subTest(name):
+                conn = sqlite3.connect(db)
+                conn.row_factory = sqlite3.Row  # the production shape
+                self.addCleanup(conn.close)
+                conn.execute("BEGIN")
+                noise = io.StringIO()
+                with contextlib.redirect_stdout(noise), contextlib.redirect_stderr(noise):
+                    rc = enter(conn)
+                # On the SAME connection and BEFORE any rollback, so a written
+                # then rolled-back value cannot pass as "nothing was written".
+                self.assertTrue(conn.in_transaction, "the caller's transaction is left open")
+                self.assertEqual(conn.execute("SELECT confidence FROM memory WHERE id=?",
+                                              (pinned,)).fetchone()[0], 0.9, "nothing was written")
+                self.assertEqual(rc, 2)
+                self.assertIn("inside an open transaction", noise.getvalue())
+                conn.rollback()
+        self.assertEqual(self._status(db, procedure_id), "current")
+        self.assertTrue(installed.is_dir())
+
+    def test_a_rolled_back_strict_import_retires_nothing(self):
+        """The rows to reconcile live only for the length of the import: a failure
+        after one row merged rolls the merge back and must not retire anything."""
+        from storelib import sync as sync_module
+
+        self._uuid = True
+        command, env, db, procedure_id, installed = self._seeded(uuid_ids=True)
+        pinned = UUIDS[PINNED]
+        other = dict(self._exported(command, env, UUIDS["success-two"]))
+        other["confidence"] = 0.4
+        other["state_rev"] = int(other.get("state_rev") or 0) + 1
+        path = self._strict_file([self._merge_row(command, env, pinned), other])
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        spool, _ = sync_module._stage_sync_source(str(path), force_strict=True)
+        real_ingest_row = sync_module._ingest_row
+        seen = []
+        observed = []
+
+        def fail_on_the_second_row(handler_conn, obj, **kwargs):
+            seen.append(obj["id"])
+            if len(seen) == 2:
+                # Inside the import's own transaction, before it is rolled
+                # back: the first row's merge HAS been written (uncommitted).
+                observed.append(handler_conn.execute(
+                    "SELECT confidence FROM memory WHERE id=?", (pinned,)).fetchone()[0])
+                raise RuntimeError("injected failure after the first row merged")
+            return real_ingest_row(handler_conn, obj, **kwargs)
+
+        noise = io.StringIO()
+        with contextlib.redirect_stdout(noise), contextlib.redirect_stderr(noise), \
+                patch.object(sync_module, "_ingest_row", fail_on_the_second_row):
+            with self.assertRaises(RuntimeError):
+                sync_module._strict_ingest_staged(conn, spool, source_ref=None,
+                                                  allow_tombstones=False, capture_mode=None)
+        self.assertEqual(len(seen), 2, "precondition: the first row was applied before the failure")
+        self.assertEqual(observed, [0.5], "precondition: the first row's merge was written before the failure")
+        self.assertFalse(conn.in_transaction, "the failed import left no transaction open")
+        self.assertEqual(self._confidence(db, pinned), 0.9, "the merge was rolled back")
+        self.assertEqual(self._status(db, procedure_id), "current")
+        self.assertTrue(installed.is_dir(), "a rolled-back import must retire nothing")
 
     # ---- `update` and `episode-close` folds --------------------------------------------
 

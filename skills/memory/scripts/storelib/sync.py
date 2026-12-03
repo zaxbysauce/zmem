@@ -3005,6 +3005,23 @@ def _strict_ingest_staged(
     return 0
 
 
+def _refuse_inside_transaction() -> int:
+    """The ingest commands own their transactions.
+
+    Inside a caller's transaction a strict import can only land as a savepoint,
+    and a legacy row's merge is written without the commit its reconciliation
+    waits for. In both lanes the rows whose installations must be reconciled
+    would have to be handed back for a commit these commands never see. No
+    production caller uses that shape, and dropping the ids there would leave
+    installations on stale evidence, so the shape is refused before the file is
+    read. `_strict_ingest_staged` itself still supports it for a caller that
+    supplies `source_changes` and reconciles after its own commit.
+    """
+    print("[zmem] ingest-jsonl: refused: the connection is inside an open "
+          "transaction; an import owns its transaction", file=sys.stderr)
+    return 2
+
+
 def cmd_ingest_jsonl_strict(
     conn: sqlite3.Connection,
     *,
@@ -3017,6 +3034,8 @@ def cmd_ingest_jsonl_strict(
     """All-or-nothing JSONL import for evidence transfers."""
     if trust_policy is not None:
         capture_mode = "auto"
+    if conn.in_transaction:
+        return _refuse_inside_transaction()
     try:
         spool, _ = _stage_sync_source(in_path, force_strict=True)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -3090,6 +3109,9 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     """
     if trust_policy is not None:
         capture_mode = "auto"
+    if conn.in_transaction:
+        # Both lanes, before the file is read: see `_refuse_inside_transaction`.
+        return _refuse_inside_transaction()
     try:
         staged_source, auto_strict = _stage_sync_source(in_path)
     except (OSError, UnicodeDecodeError, ValueError) as e:

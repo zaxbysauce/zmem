@@ -40,6 +40,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   forward merge and dedup fold, a permitted ingest tombstone, the `update`
   dedup fold, the `episode-close` summary fold) now retire installed
   procedures backed by that row, as the `add` command already did (#568).
+  An `ingest-jsonl` (either lane) on a connection that is already inside a
+  transaction is refused with exit code 2 before the file is read; an import
+  owns its transaction.
 - Redact the value in a bare `pass` assignment at the start of a line.
   Mid-line status prose such as `all checks pass: ...` stays intact (#545).
 - Trusted-source repair refuses credential labels in the source excerpt or
