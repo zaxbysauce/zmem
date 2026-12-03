@@ -877,7 +877,10 @@ def _requested_embed_profile_for_diagnostics() -> str:
     try:
         import embed_profiles  # type: ignore
 
-        return str(embed_profiles.resolve_active_profile())
+        try:
+            return embed_profiles.resolve_active_profile()
+        except embed_profiles.ProfileError:
+            return (embed_profiles.get_env_raw() or "").strip().lower() or "unknown"
     except Exception:
         return "unknown"
     finally:

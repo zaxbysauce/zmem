@@ -4050,6 +4050,14 @@ class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
         self.assertEqual(details["lane_reason"], "embeddings_module_missing")
         self.assertIn("Effective lane: lexical", check["summary"])
 
+    def test_import_failure_reports_invalid_profile_setting(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}), self.mock.patch.dict(
+            os.environ, {"ZMEM_EMBED_PROFILE": "not-a-profile"}
+        ):
+            check = self.doctor._check_embeddings()
+        self.assertEqual(check["details"]["requested_profile"], "not-a-profile")
+        self.assertIn("Requested profile: not-a-profile", check["summary"])
+
     def test_probe_failure_keeps_unknown_lane_and_health_uses_error_details(self):
         import types
 
