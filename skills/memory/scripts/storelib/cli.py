@@ -4179,11 +4179,11 @@ def main():
                             "add's --no-dedup — an explicit correction must "
                             "not be silently folded away; local mode only, "
                             "remote use is refused)")
-    p_upd.add_argument("--content", required=True,
-                       help="the new content; the literal '-' reads content from "
-                            "stdin, decoded as UTF-8 with CRLF normalized to LF "
-                            "(use for payloads near the content cap — "
-                            "Windows argv caps far below MAX_CONTENT_CHARS)")
+    p_update_content = p_upd.add_mutually_exclusive_group(required=True)
+    p_update_content.add_argument("--content", default=None,
+                                  help="new content; '-' reads UTF-8 from stdin")
+    p_update_content.add_argument("--content-file", default=None,
+                                  help="read the new content from a UTF-8 file")
     p_upd.add_argument("--namespace", default=None)
     p_upd.add_argument("--expected-old-namespace", default=None,
                        help="same guard family as `supersede --expected-namespace`: "
@@ -4194,7 +4194,10 @@ def main():
                             "out of scope (issue #109 follow-up).")
     p_upd.add_argument("--type", default=None, choices=list(ALLOWED_TYPES))
     p_upd.add_argument("--tags", default=None)
-    p_upd.add_argument("--source-ref", default=None)
+    p_update_source_ref = p_upd.add_mutually_exclusive_group()
+    p_update_source_ref.add_argument("--source-ref", default=None)
+    p_update_source_ref.add_argument("--source-ref-file", default=None,
+                                     help="read source_ref from a UTF-8 file")
     p_upd.add_argument("--confidence", type=float, default=None)
     p_upd.add_argument("--signal", default=None, choices=list(ALLOWED_SIGNALS))
     p_upd.add_argument("--taint", default=None, choices=list(ALLOWED_TAINTS),
@@ -4755,7 +4758,8 @@ def main():
                               "in --out-dir, or <store>.restore-stash-* directories "
                               "beside the live store.")
     p_purge.add_argument("--out-dir", default=None,
-                         help="backup directory for --scrub-backups")
+                         help="optional backup directory for --scrub-backups "
+                              "(default: $ZMEM_BACKUP_DIR, else <store dir>/backups)")
     p_purge.add_argument("--json", dest="as_json", action="store_true",
                          help="print the purge summary as JSON")
 
@@ -7477,22 +7481,48 @@ def main():
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
             try:
-                validate_write_content(args.content)
+                # #517: resolve file channels before the shared validation path.
+                if args.content_file is not None:
+                    try:
+                        with open(args.content_file, "r", encoding="utf-8",
+                                  errors="strict", newline="") as stream:
+                            content = stream.read()
+                    except (OSError, UnicodeError) as exc:
+                        print(f"[zmem] update: cannot read --content-file "
+                              f"{args.content_file} as UTF-8: {exc}", file=sys.stderr)
+                        sys.exit(2)
+                elif args.content == "-":
+                    content = sys.stdin.read()
+                    content = content.replace("\r\n", "\n")
+                else:
+                    content = args.content
+                if args.source_ref_file is not None:
+                    try:
+                        with open(args.source_ref_file, "r", encoding="utf-8",
+                                  errors="strict", newline="") as stream:
+                            source_ref = stream.read()
+                    except (OSError, UnicodeError) as exc:
+                        print(f"[zmem] update: cannot read --source-ref-file "
+                              f"{args.source_ref_file} as UTF-8: {exc}", file=sys.stderr)
+                        sys.exit(2)
+                else:
+                    source_ref = args.source_ref
+                validate_write_content(content)
                 # Same stdout discipline as add --json (issue #65, 10.8).
                 if args.json:
                     sys.stdout, _human_out = sys.stderr, sys.stdout
                 else:
                     _human_out = None
                 try:
-                    _warn_reserved_source_ref(args.source_ref)
+                    _warn_reserved_source_ref(source_ref)
                     res, created_new = update_memory(
                         conn,
                         mid=args.id,
-                        content=args.content,
+                        content=content,
                         namespace=args.namespace,
                         type_=args.type,
                         tags=args.tags,
-                        source_ref=args.source_ref,
+                        source_ref=source_ref,
                         confidence=args.confidence,
                         signal=args.signal,
                         taint=args.taint,
@@ -7515,8 +7545,15 @@ def main():
                     if _human_out is not None:
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
-                _session_write_marker(args.source_ref)
+                _session_write_marker(source_ref)
+                # #568 binds an installation to the substantive fields of its
+                # source rows. A dedup fold tombstones args.id and merges the
+                # change into a DIFFERENT live row (write.py: the keeper's
+                # confidence, signal, tags and taint are rewritten), so the
+                # keeper's installations must be reconciled as well.
                 procedure_cli.reconcile_after_source_change(conn, args.id)
+                if str(res) != args.id:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     print(json.dumps({
                         "id": str(res),

@@ -152,7 +152,7 @@ _ERROR_PROTOCOL_INCOMPATIBLE = "protocol_incompatible"
 _INJECT_REASON_PROTOCOL_INCOMPATIBLE = "protocol-incompatible"
 # Fallbacks for hello's identity fields when the checkout (and therefore
 # schema_meta / the profile registries) cannot be loaded at import.
-_STORE_SCHEMA_VERSION_FALLBACK = 18
+_STORE_SCHEMA_VERSION_FALLBACK = 20
 _EMBED_PROFILE_FALLBACK = "minilm"
 _RERANKER_PROFILE_FALLBACK = "mini-pair-scorer"
 

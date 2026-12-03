@@ -223,9 +223,9 @@ def episode_close(
         token_count = sum(row_token_cost({"content": r["content"]}) for r in members)
 
         summary_memory_id = ""
+        folded_keeper = None  # an EXISTING row the summary dedup-folded into
         if with_summary and members:
-            # LIVE member ids for the fold rule below (members were selected
-            # with superseded_at IS NULL above).
+            # Member ids for the fold rule below.
             member_ids = {
                 r["memory_id"] for r in conn.execute(
                     "SELECT memory_id FROM episode_memory WHERE episode_id=?",
@@ -249,33 +249,19 @@ def episode_close(
                     taint="trusted_internal",
                     capture_mode="auto",
                     link_attr_propagate=False,
+                    _dedup_marker_tags="episode-summary",
+                    _dedup_marker_ids=member_ids,
                 )
                 if res.warnings:
                     for w in res.warnings:
                         print(f"[zmem] episode summary: {w['message']}",
                               file=sys.stderr)
+                if res.deduped:
+                    # The fold rewrote that row's confidence, signal, tags and
+                    # taint (#568 digest fields); reconciled after the commit.
+                    folded_keeper = str(res)
                 if res.deduped and str(res) in member_ids:
-                    # The summary quoted its member closely enough to dedup-fold
-                    # INTO that member (a 1-2 member episode's bullets are mostly
-                    # the members' own first sentences). The member already says
-                    # what the summary would say: pin the summary link to it and
-                    # NEVER touch its tags/merged_from (organize's no-clobber
-                    # rule for structural markers).
                     summary_memory_id = str(res)
-                    # Union (never replace) a discoverable marker tag so the
-                    # operator can tell this row doubles as the episode summary
-                    # — get/recall surface tags, not episode.summary_memory_id.
-                    from storelib.write import _merge_tag_strings
-                    row = conn.execute(
-                        "SELECT tags FROM memory WHERE id=?", (summary_memory_id,)
-                    ).fetchone()
-                    if row is not None:
-                        conn.execute(
-                            "UPDATE memory SET tags=? WHERE id=?",
-                            (_merge_tag_strings(row["tags"] or "", "episode-summary"),
-                             summary_memory_id),
-                        )
-                        _store_generation.bump_mutation_generation(conn)  # issue #474 census
                     print(
                         f"[zmem] episode summary: folded into member memory "
                         f"{res}; linked as this episode's summary"
@@ -318,6 +304,9 @@ def episode_close(
         if started_tx and conn.in_transaction:
             conn.rollback()
         raise
+    if folded_keeper is not None:
+        from storelib.procedure_cli import reconcile_after_source_change
+        reconcile_after_source_change(conn, folded_keeper)
     return episode_get(conn, episode_id)
 
 

@@ -153,10 +153,10 @@ def _seed(conn: sqlite3.Connection) -> None:
             "surfaced_count, last_surfaced, merged_from, content_norm, "
             "valid_until, update_of, taint, trust_score, applied_count, "
             "violated_count, embedding, embedding_model, embedded_at, "
-            "consolidated_at, supersede_reason) "
+            "consolidated_at, supersede_reason, state_rev) "
             "VALUES (?, ?, 'state', ?, '', ?, '', 0.5, 'none', ?, NULL, ?, "
             "0, NULL, 0, NULL, NULL, '', '', '', 'trusted_internal', 1.0, 0, "
-            "0, NULL, '', NULL, NULL, '')",
+            "0, NULL, '', NULL, NULL, '', 0)",
             (mid, NAMESPACE, content, NAMESPACE, SEED_TS, SEED_TS),
         )
         conn.execute(
@@ -223,10 +223,10 @@ def _write_classify_expected(scratch: Path, out: Path) -> None:
                 "last_retrieved, surfaced_count, last_surfaced, merged_from, "
                 "content_norm, valid_until, update_of, taint, trust_score, "
                 "applied_count, violated_count, embedding, embedding_model, "
-                "embedded_at, consolidated_at, supersede_reason) "
+                "embedded_at, consolidated_at, supersede_reason, state_rev) "
                 "VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, "
                 "0, NULL, 0, NULL, NULL, '', '', '', 'trusted_internal', "
-                "1.0, 0, 0, NULL, '', NULL, NULL, '')",
+                "1.0, 0, 0, NULL, '', NULL, NULL, '', 0)",
                 (rec["id"], rec["namespace"], rec["type"], rec["content"],
                  rec["tags"], rec["source_ref"], rec["confidence"],
                  rec["signal"], rec["valid_from"], rec["ingestion_ts"]),

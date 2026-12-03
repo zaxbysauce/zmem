@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import shlex
 import shutil
 import tempfile
 import sqlite3
@@ -21,7 +20,7 @@ import glob
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.delivery_ledger import DeliveryStateLockError, _delivery_state_lock
-from storelib.opcmds import command_prefix
+from storelib.opcmds import STORE_PY, command_prefix, render_command
 from storelib.schema import _acquire_schema_lock_with_liveness, MAINTENANCE_LOCK_STALE_SECONDS, SCHEMA_LOCK_POLL_SECONDS, SCHEMA_LOCK_STALE_SECONDS, SCHEMA_LOCK_WAIT_SECONDS, STORE_PATH, _acquire_maintenance_lock_with_liveness, _cleanup_stale_writer_leases, _commit, _env_float, _host, _parse_iso_to_epoch, _read_schema_version, _release_named_lock, _strict_acquire_lock, _wait_for_open_connections, now_iso
 
 SNAPSHOT_PREFIX = "store-"
@@ -1664,18 +1663,18 @@ def _finish_failed_restore(*, dest, dest_exists, dest_nonempty,
             print(f"[zmem] restore FAILED: automatic rollback also failed "
                   f"({_esc(rb)}); the live store is NOT trustworthy",
                   file=sys.stderr)
-            # F-002 (swarm-pr-review round 2, Stage-B review round 3):
-            # this line is a COPY-PASTE COMMAND, so the path must stay
-            # byte-exact -- escaping it here would print a path that does
-            # not exist and make the recovery command unusable. The path is
-            # shell-quoted, so it cannot inject a shell command either; and
-            # it is zmem's OWN backup file inside the operator's own backup
-            # directory, not an attacker-supplied snapshot value (every
-            # snapshot-derived string on this path IS escaped).
-            print(f"[zmem] restore: roll back by hand with "
-                  f"{command_prefix()} restore --from "
-                  f"{shlex.quote(str(prerestore_path))} --force",
-                  file=sys.stderr)
+            # #517: expose labelled rollback commands using the shared renderer.
+            hint = render_command([sys.executable, STORE_PY, "restore", "--from",
+                                   str(prerestore_path), "--force"])
+            for shell_name in (("both",) if hint["shell"] == "both" else
+                               ("cmd", "PowerShell")):
+
+                command = (hint["action"] if shell_name == "both" else
+                           hint["action_cmd"] if shell_name == "cmd" else
+                           hint["action_powershell"])
+                if command:
+                    print("[zmem] restore: roll back by hand (%s) with %s"
+                          % (shell_name, command), file=sys.stderr)
             if forensic_dir is not None:
                 print(f"[zmem] restore: the files that were at the destination "
                       f"before the restore are kept byte-for-byte in "
@@ -2124,16 +2123,18 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
             if forensic_dir is not None:
                 print(f"[zmem] restore: byte copies of the files from before the restore "
                       f"are kept in {_esc(forensic_dir)}", file=sys.stderr)
-            # F-007: the ordering is deliberately fail-closed -- the
-            # pre-restore backup is NOT re-installed automatically -- so
-            # the operator must be told how to re-install it BY HAND.
-            # The path is a copy-paste command and stays byte-exact, as
-            # in the automatic-rollback failure branch above.
+            # #517: expose labelled rollback commands using the shared renderer.
             if prerestore_path is not None:
-                print(f"[zmem] restore: roll back by hand with "
-                      f"{command_prefix()} restore --from "
-                      f"{shlex.quote(str(prerestore_path))} --force",
-                      file=sys.stderr)
+                hint = render_command([sys.executable, STORE_PY, "restore",
+                                       "--from", str(prerestore_path), "--force"])
+                for shell_name in (("both",) if hint["shell"] == "both" else
+                                   ("cmd", "PowerShell")):
+                    command = (hint["action"] if shell_name == "both" else
+                               hint["action_cmd"] if shell_name == "cmd" else
+                               hint["action_powershell"])
+                    if command:
+                        print("[zmem] restore: roll back by hand (%s) with %s"
+                              % (shell_name, command), file=sys.stderr)
         else:
             print(f"[zmem] restore FAILED: {_esc(cause)}", file=sys.stderr)
             if stash_dir is not None:

@@ -229,6 +229,105 @@ class PromoteStoreTest(_StoreCase):
             conn.close()
         self.assertEqual(n_link, 1, "re-run must not duplicate assoc rows")
 
+    def test_promote_carries_link_to_superseded_source_row(self):
+        src_dir = os.path.join(self.tmp, "assoc-history-store")
+        os.makedirs(src_dir, exist_ok=True)
+        src = os.path.join(src_dir, "store.sqlite")
+        src_env = _clean_env(src_dir)
+        self.assertEqual(_run(src_env, "stats").returncode, 0)
+        live_id = str(uuid.uuid4())
+        history_id = str(uuid.uuid4())
+        jl = os.path.join(src_dir, "seed.jsonl")
+        with open(jl, "w", encoding="utf-8") as f:
+            for row in (
+                {"id": live_id, "namespace": "user:global", "type": "fact",
+                 "content": "assoc live row", "signal": "test",
+                 "confidence": 0.8, "source_ref": "db:h:1"},
+                {"id": history_id, "namespace": "user:global", "type": "fact",
+                 "content": "assoc history row", "signal": "test",
+                 "confidence": 0.8, "source_ref": "db:h:2"},
+            ):
+                f.write(json.dumps(row) + "\n")
+        self.assertEqual(_run(src_env, "ingest-jsonl", "--in", jl,
+                              "--capture-mode", "auto").returncode, 0)
+        sconn = sqlite3.connect(src)
+        try:
+            sconn.execute(
+                "UPDATE memory SET superseded_at='2026-09-01T00:00:00Z' "
+                "WHERE id=?", (history_id,))
+            sconn.execute(
+                "INSERT INTO memory_link (src_id, dst_id, relation, score, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (live_id, history_id, "related", 0.5, "2026-09-01"))
+            sconn.commit()
+        finally:
+            sconn.close()
+
+        dry = _run(self.env, "promote-store", "--from", src, "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("memory_link=1", dry.stdout)
+        self.assertNotIn("memory_link_excluded_skipped=", dry.stdout)
+
+        real = _run(self.env, "promote-store", "--from", src)
+        self.assertEqual(real.returncode, 0, real.stderr)
+        self.assertIn("memory_link=1", real.stdout)
+        conn = sqlite3.connect(self.env["ZMEM_STORE"])
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT src_id, dst_id FROM memory_link").fetchall(),
+                [(live_id, history_id)])
+        finally:
+            conn.close()
+
+    def test_promote_excludes_associations_of_expired_row(self):
+        src_dir = os.path.join(self.tmp, "assoc-expired-store")
+        os.makedirs(src_dir, exist_ok=True)
+        src = os.path.join(src_dir, "store.sqlite")
+        src_env = _clean_env(src_dir)
+        self.assertEqual(_run(src_env, "stats").returncode, 0)
+        live_id = str(uuid.uuid4())
+        expired_id = str(uuid.uuid4())
+        jl = os.path.join(src_dir, "seed.jsonl")
+        with open(jl, "w", encoding="utf-8") as f:
+            for row in (
+                {"id": live_id, "namespace": "user:global", "type": "fact",
+                 "content": "assoc live expiry row", "signal": "test",
+                 "confidence": 0.8, "source_ref": "db:ex:1"},
+                {"id": expired_id, "namespace": "user:global", "type": "fact",
+                 "content": "assoc expired row", "signal": "test",
+                 "confidence": 0.8, "source_ref": "db:ex:2"},
+            ):
+                f.write(json.dumps(row) + "\n")
+        self.assertEqual(_run(src_env, "ingest-jsonl", "--in", jl,
+                              "--capture-mode", "auto").returncode, 0)
+        sconn = sqlite3.connect(src)
+        try:
+            sconn.execute(
+                "INSERT INTO memory_expiry (memory_id, inject_until, "
+                "expiry_class) VALUES (?, ?, ?)",
+                (expired_id, "2020-01-01T00:00:00Z", "support"))
+            sconn.execute(
+                "INSERT INTO memory_link (src_id, dst_id, relation, score, "
+                "created_at) VALUES (?, ?, ?, ?, ?)",
+                (live_id, expired_id, "related", 0.5, "2026-09-01"))
+            sconn.commit()
+        finally:
+            sconn.close()
+
+        dry = _run(self.env, "promote-store", "--from", src, "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("memory_link_excluded_skipped=1", dry.stdout)
+
+        real = _run(self.env, "promote-store", "--from", src)
+        self.assertEqual(real.returncode, 0, real.stderr)
+        self.assertIn("memory_link_excluded_skipped=1", real.stdout)
+        conn = sqlite3.connect(self.env["ZMEM_STORE"])
+        try:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM memory_link").fetchone()[0], 0)
+        finally:
+            conn.close()
+
     def test_promote_missing_source_fails_clean(self):
         r = _run(self.env, "promote-store", "--from",
                  os.path.join(self.tmp, "nope.sqlite"))

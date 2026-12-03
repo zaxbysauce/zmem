@@ -270,7 +270,7 @@ def normalize_content(s: str) -> str:
 # raises only its FORWARD keeps working with a one-time NOTICE, while every
 # deployed client still on FORWARD 15 refuses the migrated store until it is
 # updated — see the CHANGELOG operator note.
-SUPPORTED_SCHEMA_VERSION = 19
+SUPPORTED_SCHEMA_VERSION = 20
 
 # Forward-compat window (issue #65 follow-up): a client refuses a store whose
 # schema_version exceeds its SUPPORTED_SCHEMA_VERSION. For ADDITIVE-ONLY bumps
@@ -282,7 +282,7 @@ SUPPORTED_SCHEMA_VERSION = 19
 # SUPPORTED and FORWARD_COMPAT the client prints a one-time stderr NOTICE and
 # proceeds; above FORWARD_COMPAT it still refuses (ZMEM_ALLOW_NEWER_SCHEMA=1
 # overrides, at the operator's own risk).
-FORWARD_COMPAT_SCHEMA_VERSION = 19
+FORWARD_COMPAT_SCHEMA_VERSION = 20
 # (PR #385 review F-1, 2026-10-18) held FORWARD at 15 across the v17 bump
 # because that bump was STAMP-ONLY, not additive: there was nothing an older
 # client could safely do with a v17 store, so it had to refuse loudly. This
@@ -307,6 +307,12 @@ SCHEMA_VERSION_KEY = "schema_version"
 # silently truncating it (#36 M17 unified the cap; #37 L8 made the local Hermes
 # path enforce it). Edit HERE and every consumer stays in sync.
 MAX_CONTENT_CHARS = 65536
+
+# Largest per-row state revision (`memory.state_rev`, schema v20) any lane
+# accepts. A revision is stored in a SQLite INTEGER column, so a larger value
+# cannot be stored: the JSONL wire validator and the dataset import both
+# refuse it as malformed here rather than letting it overflow at bind time.
+STATE_REV_MAX = (1 << 63) - 1
 
 # Issue #98 cross-project hazard tier. The tier is precision-gated: a foreign
 # project:* row is admitted only when its grounded signal is one of these four

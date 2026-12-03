@@ -69,7 +69,7 @@ MEMORY_COLUMNS = (
     "confidence", "signal", "valid_from", "valid_until", "superseded_at",
     "supersede_reason", "update_of", "merged_from", "applied_count",
     "violated_count", "retrieval_count", "surfaced_count", "ingestion_ts",
-    "last_retrieved", "last_surfaced", "taint", "trust_score",
+    "last_retrieved", "last_surfaced", "taint", "trust_score", "state_rev",
 )
 # Governance fields the canonical store does not persist; the dataset layer
 # serializes them as JSON null and never invents values.
@@ -82,7 +82,7 @@ MEMORY_DATASET_COLUMNS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "source_hash",
     "signal", "confidence", "taint", "trust_score", "valid_from",
     "valid_until", "superseded_at", "supersede_reason", "update_of",
-    "merged_from", "applied_count", "violated_count", "retrieval_count",
+    "merged_from", "applied_count", "violated_count", "state_rev", "retrieval_count",
     "surfaced_count", "ingestion_ts", "last_retrieved", "last_surfaced",
 ) + MEMORY_GOVERNANCE_FIELDS + ("export_snapshot_id", "generator_revision",
                                 "row_checksum")
@@ -179,7 +179,7 @@ def _compute_snapshot_hash(families: dict[str, list[dict]],
 
 _MEMORY_PARQUET_TYPES = {
     "confidence": "double", "trust_score": "double",
-    "applied_count": "int64", "violated_count": "int64",
+    "applied_count": "int64", "violated_count": "int64", "state_rev": "int64",
     "retrieval_count": "int64", "surfaced_count": "int64",
     "token_count": "int64", "score": "double",
 }
@@ -1166,7 +1166,7 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
     # per-row quarantine instead. Disclosed limitation: the EXPORT side has
     # no matching cap, so a store already holding an over-cap row can
     # export a dataset this import refuses.
-    from schema_meta import MAX_CONTENT_CHARS
+    from schema_meta import MAX_CONTENT_CHARS, STATE_REV_MAX
     for row in families["memories"]:
         _row_text = row.get("content")
         if isinstance(_row_text, str) and len(_row_text) > MAX_CONTENT_CHARS:
@@ -1176,6 +1176,22 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
                 f"{MAX_CONTENT_CHARS} MAX_CONTENT_CHARS); import refused")
 
     memories = families["memories"]
+    # Older dataset rows predate state_rev; its absence or SQL-null value
+    # represents the oldest revision and must not reach the NOT NULL store
+    # column as NULL.
+    for row in memories:
+        if row.get("state_rev") is None:
+            row["state_rev"] = 0
+        state_rev = row["state_rev"]
+        # Same bound as the JSONL wire validator: an integer larger than a
+        # SQLite INTEGER column can hold is malformed, refused here cleanly
+        # instead of overflowing when the row is bound.
+        if (isinstance(state_rev, bool) or not isinstance(state_rev, int)
+                or not 0 <= state_rev <= STATE_REV_MAX):
+            raise DatasetError(
+                f"dataset refused: memory id {row.get('id')!r} carries "
+                "state_rev that is not a non-negative integer no greater than "
+                f"{STATE_REV_MAX}; import refused")
     available = {row["namespace"] for row in memories}
     if namespace is not None and namespace not in available:
         raise DatasetError("namespace absent")

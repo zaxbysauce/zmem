@@ -605,10 +605,39 @@ ingest-jsonl --in FILE --trust untrusted-peer \
 Peer mode clamps every trust-bearing field the rows self-declare (taint,
 signal grounding, confidence, trust_score, usage counters), stamps
 caller-derived attribution and provenance, gates EVERY record kind against
-the allow-list (evidence records are refused outright), and refuses
+the allow-list (evidence records refused outright), refuses `type: event`
+rows (issue #503: the default lane refuses the row and ends its summary line
+with `peer_type_refused=N`; `--strict` refuses the whole file), and refuses
 tombstone authority. A corrupt row still never aborts the file (legacy
 lane); `--strict` makes violations fatal. Your own export/rebuild keeps the
-default `--trust authoritative` path byte-identical.
+default `--trust authoritative` path for NEW rows byte-identical; for a row
+whose id already exists locally an authoritative import converges it forward
+when the exported row's `state_rev` (schema 20's per-row state revision) is
+greater than the local row's — the exported counters, confidence, tags and
+`trust_score` then replace the local values in one write; an equal or lower
+revision, or a pre-schema-20 export that carries none, merges nothing (see
+the `ingest-jsonl` section of the memory skill). A peer file also may not aim
+an authority-bearing link (`contradicts`, `supports`, `updates`) at a row it
+did not author: the default lane refuses the edge and counts it in
+`authorship_refused`, `--strict` refuses the whole file.
+
+Peer mode also decides how secrets are handled (issue #505): a peer file is
+never treated as your own writing, so it always gets the `auto` secret
+policy whatever `--capture-mode` says. A credential-shaped value is redacted
+before it is stored; a value that cannot be redacted safely is refused and
+NO copy of it is written anywhere (not to the quarantine ledger either — the
+original peer file is the only copy). Other refusals, such as a secret-like
+`source_ref`, keep their redacted quarantine record so they stay reviewable
+and replayable. `--strict` refuses the whole file on an unredactable value.
+
+Operator-side argument values stay out of the shell (issue #517): `update`
+reads its content and source reference from `--content-file` / `--source-ref-file`
+(strict UTF-8, byte-exact), the `hygiene` report passes each value through an
+`.owner`-marked sidecar next to the report instead of quoting it into a
+command, and its per-shell command updates the `none` row with that row's own
+content. Nothing here changes what a remote client sends: the queued-operation
+payload still carries the value itself, and `--content-file` is resolved by the
+local CLI before the operation is built.
 
 **A peer is never authoritative over a row it did not author.** Where the
 boundary is authorship rather than namespace, the summary counts it
