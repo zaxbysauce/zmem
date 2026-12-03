@@ -40,13 +40,13 @@ def test_installed_lane_selection(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     )
     healthy = embeddings.availability_status()
     assert healthy["requested_profile"] == "minilm"
-    assert healthy["effective_lane"] == "minilm"
-    assert healthy["lane_reason"] is None
+    assert healthy["effective_lane"] == "unverified"
+    assert healthy["lane_reason"] == "model_and_store_not_verified"
 
     # An explicit profile remains authoritative even when the diagnostic sees
     # an otherwise healthy model status.
     monkeypatch.setenv("ZMEM_EMBED_PROFILE", "fake")
     explicit = embeddings.availability_status()
     assert explicit["requested_profile"] == "fake"
-    assert explicit["effective_lane"] == "fake"
-    assert explicit["lane_reason"] is None
+    assert explicit["effective_lane"] == "unverified"
+    assert explicit["lane_reason"] == "model_and_store_not_verified"

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c8299a73f8bbeaae83a7917717e06320f8d19975b9945eb547ff6e52e7119550",
+  "digest": "df4fa9f7d085234b30a844f81328712a23759e8414a74ff464853e53d7f44e88",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -107,7 +107,7 @@
     "skills/memory/scripts/doctor.py": "8f6fa6bc1fe81845d69873ece425ebdf1b72b137e651081b3e36abf0bfaaeaac",
     "skills/memory/scripts/drift.py": "14df4e3118df2642df700dae472ab8b75784aa375b4fa03699a83dd5f54bd40a",
     "skills/memory/scripts/embed_profiles.py": "25472fda70a7fe9c704066d6a9badb0eb60c14350e36c73ed983321958e3157c",
-    "skills/memory/scripts/embeddings.py": "46e3ebbfce4a1eab0f47885c6d5929c4e9d8fe8e29002b7c50a516076f03b605",
+    "skills/memory/scripts/embeddings.py": "fa14f5e1d2df48cec6e364fec4f94cdb173983de69c551d4bf7c7e2129065741",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
     "skills/memory/scripts/fleet/broker.py": "e5728b1257138fd48e3c5e941b01b37f2c7dc6f81a89ee5e0264e4e291087bfd",
     "skills/memory/scripts/fleet/broker_cli.py": "3fff83f4fe59922cb3b5bedc4ad7fa4e0fdec25c506e3ba584f95754efba6e2d",

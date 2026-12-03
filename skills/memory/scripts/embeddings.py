@@ -733,13 +733,12 @@ def availability_status() -> dict:
     except _profiles.ProfileError:
         requested_profile = str(base.get("profile") or "").strip().lower() or "unknown"
     available = base.get("available") is True
-    effective_lane = (
-        requested_profile if available else "lexical"
-    )
     base["requested_profile"] = requested_profile
-    base["effective_lane"] = effective_lane
-    base["lane_reason"] = None if available else (
-        base.get("reason") or "unavailable"
+    # Presence does not verify model loading or the store's vector lane.
+    base["effective_lane"] = "unverified" if available else "lexical"
+    base["lane_reason"] = (
+        "model_and_store_not_verified" if available
+        else base.get("reason") or "unavailable"
     )
     try:
         base["resource_options"] = resource_policy_status()
