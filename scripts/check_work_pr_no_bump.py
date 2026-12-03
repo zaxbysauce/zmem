@@ -12,8 +12,8 @@ CI wiring: run on pull_request events with the PR base COMMIT SHA:
 Use the COMMIT SHA: a shallow PR checkout has no local branch refs, so a
 branch name (GITHUB_BASE_REF) cannot resolve here and would fail the guard
 closed on every manifest. `--repo-root` exists for the committed fixture
-tests. The `release` label (or --label-exempt) marks the designated release
-step's own PR, where version bumps are the point.
+tests. CI passes `--label-exempt` for the configured release App's pending
+PR. The separate managed-version guard verifies that App authorization.
 
 Fails closed: an unresolvable base or an unparseable manifest is an error,
 never a silent pass. A manifest absent at a resolving base counts as a bump
@@ -125,9 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--repo-root", default=".",
                     help="repo root (fixture-test seam; default cwd)")
     ap.add_argument("--label-exempt", action="store_true", default=False,
-                    help="exempt this run (the designated release step's "
-                         "own PR; CI expresses the same exemption by "
-                         "skipping the step on release-labeled PRs)")
+                    help="exempt the configured release App's pending PR")
     ns = ap.parse_args(argv)
     return guard(Path(ns.repo_root).resolve(), ns.base, ns.label_exempt)
 
