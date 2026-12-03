@@ -18,7 +18,6 @@ SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import embeddings  # noqa: E402
-from storelib import inject  # noqa: E402
 
 
 def test_embedding_health_timeout_bounds_pipe_read(tmp_path: Path) -> None:
@@ -43,14 +42,42 @@ def test_embedding_health_rejects_oversized_output(tmp_path: Path) -> None:
         module.verify_lane(noisy, dict(os.environ), tmp_path, "minilm", timeout=5)
 
 
-def test_wrong_attribute_admission_rejects_retrieved_candidate() -> None:
-    """Exercise the admission partition with a candidate present at its boundary."""
-    frame = inject.analyze_prompt("What does the Kennet unsealed parcel cost?")
-    candidate = {"id": "destination", "type": "fact",
-                 "content": "The Kennet unsealed parcel is sent to Rowan Dock."}
-    drops, survivors = inject.partition_prompt_assertions(frame, [candidate])
-    assert drops == {"destination": "orthogonal"}
-    assert survivors == []
+def test_wrong_attribute_admission_rejects_retrieved_candidate(tmp_path: Path) -> None:
+    """Trace a real lexical candidate through the production admission seam."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ZMEM_")}
+    env.update(ZMEM_DATA=str(tmp_path), ZMEM_STORE=str(tmp_path / "store.sqlite"),
+               ZMEM_MODELS_DIR=str(tmp_path / "missing-model"), ZMEM_MODEL_AUTODOWNLOAD="0",
+               ZMEM_INJECT="1", PYTHONUTF8="1", ROLLOUT_TRACE=str(tmp_path / "partition.json"))
+    entry = SCRIPTS / "store.py"
+    common = dict(cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=True)
+    subprocess.run([sys.executable, str(entry), "add", "--namespace", "project:rollout-test",
+                    "--type", "fact", "--content", "The Kennet unsealed parcel is sent to Rowan Dock.",
+                    "--tags", "kennet,parcel", "--signal", "test", "--confidence", "0.9"], **common)
+    trace = tmp_path / "trace_recall.py"
+    trace.write_text(
+        "import json, os, runpy, sys\n"
+        f"sys.path.insert(0, {str(SCRIPTS)!r})\n"
+        "from storelib import recall\n"
+        "original = recall.partition_prompt_assertions\n"
+        "def record(frame, rows):\n"
+        "    drops, survivors = original(frame, rows)\n"
+        "    with open(os.environ['ROLLOUT_TRACE'], 'w', encoding='utf-8') as out:\n"
+        "        json.dump({'candidates': [r['id'] for r in rows], 'drops': drops, "
+        "'survivors': [r['id'] for r in survivors]}, out)\n"
+        "    return drops, survivors\n"
+        "recall.partition_prompt_assertions = record\n"
+        f"sys.argv = [{str(entry)!r}] + sys.argv[1:]\n"
+        f"runpy.run_path({str(entry)!r}, run_name='__main__')\n", encoding="utf-8")
+    subprocess.run([sys.executable, str(trace), "recall", "--for-injection", "--json",
+                    "--session-id", "rollout-wrong-attribute", "--moment", "user_prompt",
+                    "--lane", "codex", "--namespace", "project:rollout-test", "--query",
+                    "What does the Kennet unsealed parcel cost?", "--no-bump"], **common)
+    evidence = json.loads((tmp_path / "partition.json").read_text(encoding="utf-8"))
+    assert len(evidence["candidates"]) == 1
+    candidate_id = evidence["candidates"][0]
+    assert evidence["drops"] == {candidate_id: "orthogonal"}
+    assert candidate_id not in evidence["survivors"]
 
 
 def test_paired_controls(tmp_path: Path) -> None:
