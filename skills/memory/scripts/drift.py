@@ -15,7 +15,8 @@ gives the runtime surface a CONTENT-addressed identity instead:
     drifted / unknown.
 
 Surface (the runtime surface, nothing else): ``hooks/**``,
-``skills/memory/scripts/**``, ``skills/**/SKILL.md``, ``hermes-plugin/**``,
+``skills/memory/scripts/**`` and ``skills/memory/references/**``,
+``skills/**/SKILL.md``, ``hermes-plugin/**``,
 ``scripts/**`` (joined in 0.18.0, issue #108 review round — see _SURFACE_DIRS),
 plus every version-bearing host manifest discovered by name —
 ``plugin.json`` / ``plugin.yaml`` / ``marketplace.json`` outside the
@@ -80,7 +81,7 @@ ALGORITHM = "sha256-crlf-norm"
 # drift-detectable the same way; VERSION_MANIFEST_RE and release_gate's
 # manifest discovery are deliberately untouched (the release workstream
 # re-emits the manifest).
-_SURFACE_DIRS = ("hooks/", "skills/memory/scripts/",
+_SURFACE_DIRS = ("hooks/", "skills/memory/scripts/", "skills/memory/references/",
                  "hermes-plugin/", "scripts/", "deepseek-plugin/",
                  "opencode-plugin/")
 # skills/**/SKILL.md — any depth under skills/, but only there (an unrelated

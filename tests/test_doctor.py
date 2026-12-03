@@ -2859,9 +2859,8 @@ class TrainingOperatorDocsTest(unittest.TestCase):
 
     def test_docs_state_local_privacy_and_optional_dependency_boundary(self):
         docs = (REPO_ROOT / "docs" / "CLOUD.md").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
+        skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                 "historical-overlay.md").read_text(encoding="utf-8")
         for text in (docs, skill):
             for token in (
                 "capture-training-review", "ZMEM_TRAINING_CALLER_ID",
@@ -3186,6 +3185,12 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         self.assertEqual(d["checksum_artifact"], "tokenizer", d)
         self.assertIs(d["available"], False)
         self.assertIs(d["checksum_ok"], False)
+        self.assertEqual(d["effective_lane"], "lexical")
+        self.assertEqual(d["lane_reason"], "model_checksum_mismatch")
+        self.assertIn("Effective lane: lexical", check["summary"])
+        health = doctor._check_embeddings_health(tmp / "data" / "store.sqlite", d)
+        self.assertEqual(health["details"]["effective_lane"], "lexical")
+        self.assertEqual(health["details"]["lane_reason"], "model_checksum_mismatch")
         # ...and the REAL remediation branch names tokenizer.json only.
         recs = "\n".join(doctor._recommendations([check]))
         self.assertIn("tokenizer.json FAILED its SHA-256 pin", recs)
@@ -3231,6 +3236,8 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         eh = next(c for c in rep["checks"] if c["id"] == "embeddings_health")
         self.assertIn("unembedded_backlog", eh["details"], eh)
         self.assertIn("last_successful_embed", eh["details"], eh)
+        self.assertEqual(eh["details"]["effective_lane"], "lexical", eh)
+        self.assertEqual(eh["details"]["lane_reason"], vector["reason"], eh)
         self.assertIn("last_successful_index", eh["details"], eh)
 
     def test_degraded_lane_is_not_top_level_fail(self):
@@ -4020,6 +4027,58 @@ class SecondStoresTombstoneTest(unittest.TestCase):
         self.assertEqual(res["status"], "warn", res)
         self.assertIn("tombstoned", res["summary"])
         self.assertIn("second_a", res["summary"])
+
+
+class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from unittest import mock
+
+        sys.path.insert(0, str(DOCTOR_PY.parent))
+        import doctor  # noqa: E402
+
+        cls.doctor = doctor
+        cls.mock = mock
+
+    def test_import_failure_reports_resolved_profile_and_lexical_lane(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}):
+            check = self.doctor._check_embeddings()
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertNotEqual(details["requested_profile"], "unknown")
+        self.assertEqual(details["effective_lane"], "lexical")
+        self.assertEqual(details["lane_reason"], "embeddings_module_missing")
+        self.assertIn("Effective lane: lexical", check["summary"])
+
+    def test_import_failure_reports_invalid_profile_setting(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}), self.mock.patch.dict(
+            os.environ, {"ZMEM_EMBED_PROFILE": "not-a-profile"}
+        ):
+            check = self.doctor._check_embeddings()
+        self.assertEqual(check["details"]["requested_profile"], "not-a-profile")
+        self.assertIn("Requested profile: not-a-profile", check["summary"])
+
+    def test_probe_failure_keeps_unknown_lane_and_health_uses_error_details(self):
+        import types
+
+        def fail_probe():
+            raise RuntimeError("probe unavailable")
+
+        fake_embeddings = types.SimpleNamespace(availability_status=fail_probe)
+        with self.mock.patch.dict(sys.modules, {"embeddings": fake_embeddings}):
+            check = self.doctor._check_embeddings()
+            health = self.doctor._check_embeddings_health(
+                Path(tempfile.gettempdir()) / "missing-doctor-store.sqlite",
+                check["details"],
+            )
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertEqual(details["effective_lane"], "unknown")
+        self.assertEqual(details["lane_reason"], "availability_probe_failed")
+        self.assertEqual(details["available"], None)
+        self.assertIn("Effective lane: unknown", check["summary"])
+        self.assertIn(health["status"], {"pass", "info", "warn"})
+        self.assertEqual(health["details"]["effective_lane"], "unknown")
 
 
 if __name__ == "__main__":

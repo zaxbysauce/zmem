@@ -33,7 +33,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILL_MD = REPO_ROOT / "skills" / "memory" / "SKILL.md"
+SKILL_MD = REPO_ROOT / "skills" / "memory" / "references" / "historical-overlay.md"
 PLAN_MD = REPO_ROOT / "PLAN.md"
 
 _BS = chr(92)  # backslash, built indirectly so this file cannot self-match
@@ -96,7 +96,7 @@ class CaptureDocumentationTest(unittest.TestCase):
 
     def test_capture_policy_documentation(self):
         readme = _read("README.md")
-        memory = _read("skills/memory/SKILL.md")
+        memory = SKILL_MD.read_text(encoding="utf-8")
         closeout = _read("skills/closeout/SKILL.md")
 
         for text in (readme, memory):
@@ -125,8 +125,7 @@ class SidecarRetirementDocPinTest(unittest.TestCase):
     """
 
     def test_pre_tool_rows_carry_the_ledger_supersession(self):
-        text = (Path(__file__).resolve().parents[1]
-                / "skills" / "memory" / "SKILL.md").read_text(encoding="utf-8")
+        text = SKILL_MD.read_text(encoding="utf-8")
         self.assertIn("issue #117 superseded the pending sidecar", text,
                       "SKILL.md must name the supersession with its owner issue")
         self.assertIn("sha256-of-session-id", text,

@@ -3,7 +3,7 @@ mirror).
 
 Pins, WITHOUT any hard-coded version number (the release bump lands in
 parallel; this test must only require INTERNAL COHERENCE):
-- README.md and skills/memory/SKILL.md name the `operation-feedback` command
+- README.md and the detailed memory guide name the `operation-feedback` command
   and all seven report keys;
 - the seven manifests agree on ONE version;
 - CHANGELOG.md carries a `## [<version>]` heading for it;
@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "skills" / "memory" / "scripts"))
 import drift  # noqa: E402
 
-DOCS = ("README.md", "skills/memory/SKILL.md")
+DOCS = ("README.md", "skills/memory/references/historical-overlay.md")
 REPORT_KEYS = ("total_applied", "total_violated", "nonzero_applied",
                "nonzero_violated", "matched_applied", "matched_violated",
                "unmatched_operations")

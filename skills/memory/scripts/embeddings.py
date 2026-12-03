@@ -724,6 +724,22 @@ def availability_status() -> dict:
     policy, and any invalid env overrides recorded by the last policy
     resolution)."""
     base = _availability_status_impl()
+    # Keep the requested profile distinct from the backend that recall can
+    # actually use.  In particular, an unset profile means MiniLM, while an
+    # unavailable MiniLM backend means lexical retrieval.  This diagnostic is
+    # presence-only and never loads or downloads a model.
+    try:
+        requested_profile = _profiles.resolve_active_profile()
+    except _profiles.ProfileError:
+        requested_profile = str(base.get("profile") or "").strip().lower() or "unknown"
+    available = base.get("available") is True
+    base["requested_profile"] = requested_profile
+    # Presence does not verify model loading or the store's vector lane.
+    base["effective_lane"] = "unverified" if available else "lexical"
+    base["lane_reason"] = (
+        "model_and_store_not_verified" if available
+        else base.get("reason") or "unavailable"
+    )
     try:
         base["resource_options"] = resource_policy_status()
     except Exception:

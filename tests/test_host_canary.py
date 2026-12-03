@@ -1610,13 +1610,13 @@ class ReadmeCanaryDocTest(unittest.TestCase):
         )
 
     def test_negative_lane_is_structured_failure(self):
-        """Issue #96 AC1/AC7 (docs): README and skills/memory/SKILL.md
+        """Issue #96 AC1/AC7 (docs): README and the detailed memory guide
         document the schema-valid structured fail semantics, the measured
         SHA/version values, the lane exit-code contract, and the nine exact
         artifact paths."""
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8")
+        skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                 "historical-overlay.md").read_text(encoding="utf-8")
         for lane in CANARY_LANES:
             artifact = "canary/%s.json" % lane
             self.assertIn(artifact, readme,
@@ -1626,7 +1626,7 @@ class ReadmeCanaryDocTest(unittest.TestCase):
                        "scripts/canary-schema.json"):
             self.assertIn(needle, readme, "README missing %r" % needle)
         self.assertIn("structured", skill,
-                      "SKILL.md must document schema-valid fail results")
+                      "historical overlay must document schema-valid fail results")
         self.assertIn("host_canary", skill)
         for needle in ("measured", "verdict"):
             self.assertIn(needle, readme,
