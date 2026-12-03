@@ -1075,7 +1075,13 @@ _PA_DEST_IDENTIFIER_CUES = [
     r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*))"
     r"(?=\s*(?:[,;!?]|\.(?=\s|$)|$))",
 ]
-_PA_DEST_IDENTIFIER_Q = r"\b(?:what|which)\s+destination\s+identifier\b"
+_PA_DEST_IDENTIFIER_Q = (
+    r"\b(?:what|which)\s+destination\s+identifier\b"
+    r"|"
+    r"\bwhat\s+is\s+(?:the\s+)?"
+    r"(?:[A-Za-z0-9][A-Za-z0-9'-]*\s+){0,3}"
+    r"destination\s+identifier\b(?=\s*[?!.]?\s*$)"
+)
 _PA_DEST_Q = (r"\bwhat\s+destination\b(?!\s+identifier\b)|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
               r"get\s+handled|handled|sent|issued|processed)\b|\bwhich\s+"
               r"(?:register|location|dock|yard|desk|siding)\b|\bwhere\s+does\b")
@@ -1500,15 +1506,16 @@ def _pa_parse_row_assertions(content):
                 break
     return found
 
+# Leave a terminal question mark on its clause so questions with declarative
+# word order remain distinct from assertions, even before another clause.
 _PA_SENTENCE_SPLIT = re.compile(
-    r"[.!?;]\s+|\s+-\s+|\n+|[;?](?=[A-Za-z])")
+    r"[.!;]\s+|(?<=\?)\s+|\s+-\s+|\n+|;(?=[A-Za-z])|(?<=\?)(?=[A-Za-z])")
 _PA_QUESTION_MARK = re.compile(r"\?")
 _PA_Q_STARTERS = re.compile(
     r"^(?:who|what|where|which|how|whose|why|when)\b", re.IGNORECASE)
 # PR #526 feedback (parallel-review P-F2): a clause OPENING with a
 # yes/no auxiliary (interrogative inversion) is a question — the wh-word
-# starter list alone missed "Does the CLI send errors to stderr?", whose
-# terminal '?' the splitter consumes before the next clause.
+# starter list alone misses "Does the CLI send errors to stderr".
 _PA_Q_AUX = re.compile(
     r"^(?:is|are|was|were|am|do|does|did|has|have|had|can|could|should|"
     r"would|will|shall|may|might|must)\b", re.IGNORECASE)
@@ -1544,9 +1551,8 @@ def _pa_terms(text):
 
 
 def _pa_clause_is_question(clause):
-    """A clause is a question when it still carries its terminal '?' (only
-    the FINAL clause of a split retains punctuation), starts with a
-    question word, opens with a yes/no auxiliary (interrogative inversion),
+    """A clause is a question when it carries '?', starts with a question
+    word, opens with a yes/no auxiliary (interrogative inversion),
     or embeds 'whether' (hedged/indirect question frames)."""
     return bool(_PA_QUESTION_MARK.search(clause)
                 or _PA_Q_STARTERS.match(clause.strip())

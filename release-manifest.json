@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "86f7229eb5cc3aa30b90def066ea2b26255660a252b5a83697da6f1c655151e5",
+  "digest": "99bd01c542493cd9e3db3669d3520c45275f585a8912dd3dc50867d8652ca36c",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -104,7 +104,7 @@
     "skills/memory/scripts/correction_queue.py": "643b99aec9a261912c2a01c2b3037496b1507fd20ace6a7573bae541a929e496",
     "skills/memory/scripts/corrections.py": "cf6ac131d092bb319cf9cfcf762b8384105588c8adb968349c804efb50bbaf7a",
     "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
-    "skills/memory/scripts/doctor.py": "83091ef6ec4c61f670ae277849c3fb0748c1ea2de5328157181f0643fa8640b8",
+    "skills/memory/scripts/doctor.py": "849370614efe36283acd0b0bbed90feb46013f1ea23c8444e6c85af76a01b67c",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "25472fda70a7fe9c704066d6a9badb0eb60c14350e36c73ed983321958e3157c",
     "skills/memory/scripts/embeddings.py": "fa14f5e1d2df48cec6e364fec4f94cdb173983de69c551d4bf7c7e2129065741",
@@ -150,7 +150,7 @@
     "skills/memory/scripts/storelib/feedback.py": "341a687e7ee3fedeaed739c95401486b8bf8bc46c078004d3445cab5bbf0ebce",
     "skills/memory/scripts/storelib/generation.py": "da059a54b16f8416051b1a7b626b1d6867fbf844dc194a1855beae9b2da05466",
     "skills/memory/scripts/storelib/hygiene.py": "50cb763f42bea675d0f57b5ca2d148ad5f534ac64ad13100670c6b340cc68f2e",
-    "skills/memory/scripts/storelib/inject.py": "d647b30db5298ba98cf3bda22990eec6f2b747fa2a6901b68391c11eef6a391b",
+    "skills/memory/scripts/storelib/inject.py": "fd1f31de8a7de08af8c4519471f0da7ee5cf15484ea8673a3c446a3d96ddbd45",
     "skills/memory/scripts/storelib/knowledge.py": "728eec70cb993d172a22558acb6fbc344f4b6e133f5008130f344e7ba2b8f9bc",
     "skills/memory/scripts/storelib/links.py": "6eb9a5aaab486c178c8d30c1c1bf49cd87afe2ef15eb17d7e493b51059bacb3d",
     "skills/memory/scripts/storelib/log_rotate.py": "829c83b48f02018efe0780a3fda47bb1d578735818cafe481eb9b07920d65055",

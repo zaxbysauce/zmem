@@ -870,6 +870,20 @@ def _check_sqlite_fts5() -> dict:
     return _check("sqlite-fts5", "pass", "SQLite FTS5 is available.")
 
 
+def _requested_embed_profile_for_diagnostics() -> str:
+    """Resolve the configured/default profile without loading a model."""
+    saved_path = sys.path[:]
+    sys.path.insert(0, os.path.dirname(__file__))
+    try:
+        import embed_profiles  # type: ignore
+
+        return str(embed_profiles.resolve_active_profile())
+    except Exception:
+        return "unknown"
+    finally:
+        sys.path[:] = saved_path
+
+
 def _check_embeddings() -> dict:
     """Embedding availability (semantic recall/dedup).
 
@@ -890,24 +904,38 @@ def _check_embeddings() -> dict:
         finally:
             sys.path[:] = saved_path
     except Exception as exc:
+        requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
             "embeddings",
             "warn",
-            "Embeddings module is not importable; semantic recall/dedup disabled.",
+            f"Embeddings module is not importable; semantic recall/dedup disabled. "
+            f"Requested profile: {requested_profile}. Effective lane: lexical "
+            "(reason=embeddings_module_missing).",
             reason="embeddings_module_missing",
             error=f"{type(exc).__name__}: {exc}",
             interpreter=sys.executable,
+            requested_profile=requested_profile,
+            effective_lane="lexical",
+            lane_reason="embeddings_module_missing",
+            available=False,
         )
     try:
         st = embeddings.availability_status()
     except Exception as exc:
+        requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
             "embeddings",
             "warn",
-            "Embedding availability could not be determined.",
+            f"Embedding availability could not be determined. Requested profile: "
+            f"{requested_profile}. Effective lane: unknown "
+            "(reason=availability_probe_failed).",
             reason="probe_failed",
             error=f"{type(exc).__name__}: {exc}",
             interpreter=sys.executable,
+            requested_profile=requested_profile,
+            effective_lane="unknown",
+            lane_reason="availability_probe_failed",
+            available=None,
         )
     # Issue #63, 8.1: doctor OWNS the pin verdict. The module-level probe is
     # presence-only by design ("never hashes"), but in a fresh doctor process

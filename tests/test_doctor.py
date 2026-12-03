@@ -4029,5 +4029,49 @@ class SecondStoresTombstoneTest(unittest.TestCase):
         self.assertIn("second_a", res["summary"])
 
 
+class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from unittest import mock
+
+        sys.path.insert(0, str(DOCTOR_PY.parent))
+        import doctor  # noqa: E402
+
+        cls.doctor = doctor
+        cls.mock = mock
+
+    def test_import_failure_reports_resolved_profile_and_lexical_lane(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}):
+            check = self.doctor._check_embeddings()
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertNotEqual(details["requested_profile"], "unknown")
+        self.assertEqual(details["effective_lane"], "lexical")
+        self.assertEqual(details["lane_reason"], "embeddings_module_missing")
+        self.assertIn("Effective lane: lexical", check["summary"])
+
+    def test_probe_failure_keeps_unknown_lane_and_health_uses_error_details(self):
+        import types
+
+        def fail_probe():
+            raise RuntimeError("probe unavailable")
+
+        fake_embeddings = types.SimpleNamespace(availability_status=fail_probe)
+        with self.mock.patch.dict(sys.modules, {"embeddings": fake_embeddings}):
+            check = self.doctor._check_embeddings()
+            health = self.doctor._check_embeddings_health(
+                Path(tempfile.gettempdir()) / "missing-doctor-store.sqlite",
+                check["details"],
+            )
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertEqual(details["effective_lane"], "unknown")
+        self.assertEqual(details["lane_reason"], "availability_probe_failed")
+        self.assertEqual(details["available"], None)
+        self.assertIn("Effective lane: unknown", check["summary"])
+        self.assertIn(health["status"], {"pass", "info", "warn"})
+        self.assertEqual(health["details"]["effective_lane"], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

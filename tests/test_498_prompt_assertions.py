@@ -100,11 +100,40 @@ class NominalDestinationPrecedenceTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in survivors], ["default"])
 
     def test_identifier_sentence_punctuation_remains_supported(self):
-        for punctuation in (".", "!", "?", ",", ";"):
+        for punctuation in (".", "!", ",", ";"):
             with self.subTest(punctuation=punctuation):
                 text = f"The delta destination identifier is NODE-42{punctuation} "
                 self.assertTrue(inject.analyze_prompt(text)["assertions"])
                 self.assertTrue(inject.parse_row_assertions(text))
+
+    def test_qualified_identifier_question_focus_rescues_conflicting_fact(self):
+        prompt = inject.analyze_prompt(
+            "The delta is sent to Cedar Crossing. "
+            "What is the delta destination identifier?"
+        )
+        row = {"id": "default", "type": "fact", "content":
+               "The delta destination identifier defaults to NODE-17. "
+               "The delta is sent to Pine Crossing."}
+
+        self.assertEqual(prompt["assertions"][0]["relation"], "destination")
+        self.assertTrue(any(focus["relation"] == "destination_identifier"
+                            for focus in prompt["foci"]))
+        drops, survivors = inject.partition_prompt_assertions(prompt, [row])
+        self.assertEqual(drops, {})
+        self.assertEqual(survivors, [row])
+
+    def test_identifier_cost_question_does_not_create_identifier_focus(self):
+        prompt = inject.analyze_prompt(
+            "What does the delta destination identifier cost?"
+        )
+        self.assertFalse(any(focus["relation"] == "destination_identifier"
+                             for focus in prompt["foci"]))
+
+    def test_nonfinal_identifier_question_keeps_its_question_marker(self):
+        prompt = inject.analyze_prompt(
+            "The delta destination identifier is NODE-42? Continue."
+        )
+        self.assertEqual(prompt["assertions"], [])
 
     def test_mixed_row_preserves_unrelated_routing_assertion(self):
         text = ("The delta destination identifier is ACME-7. "
