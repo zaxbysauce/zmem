@@ -58,8 +58,11 @@ class ReleasePleaseConfigTests(unittest.TestCase):
     def test_yaml_version_requires_one_top_level_key_and_accepts_quoted_key(self):
         self.assertEqual(_yaml_version('"version": "1.2.3"\nname: plugin\n'), "1.2.3")
         self.assertEqual(_yaml_version("'version': '1.2.3'\n"), "1.2.3")
+        self.assertEqual(_yaml_version("version: 1.2.3#suffix\n"), "1.2.3#suffix")
+        self.assertEqual(_yaml_version("version: 1.2.3 # note\n"), "1.2.3")
         for text in (
             "name: plugin\n",
+            "version: # empty\n",
             "version: 1.2.3\nversion: 1.2.4\n",
             'version: 1.2.3\n"version": 1.2.4\n',
             '"version: 1.2.3\n',

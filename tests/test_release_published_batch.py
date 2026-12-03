@@ -45,6 +45,7 @@ class PublishedBatchTests(unittest.TestCase):
             lambda s: s[1]["v1.0.0"].update(sha="f" * 40),
             lambda s: s[0]["v1.0.0"].update(draft=True),
             lambda s: s[0]["v1.0.0"]["assets"][0].update(digest="sha256:bad"),
+            lambda s: s[0]["v1.0.0"]["assets"][0].update(digest="sha256:" + "0" * 64),
             lambda s: s[0]["v1.0.0"]["assets"].append(s[0]["v1.0.0"]["assets"][0]),
             lambda s: s[2].add("v1.0.0"),
         ):

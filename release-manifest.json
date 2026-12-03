@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3ed163cc7fd0e328eaa75efcb02f7c632f90d60ef06a5c4250c4ae7eb8c3edfd",
+  "digest": "7ff65310cca7e9ba64d5c767bbc412b4868e22611b52993817bd01ddabe595d3",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -65,7 +65,7 @@
     "opencode-plugin/package.json": "f0448773d64a0bd3711ff5ef9ca6127c30537a5a670ff542dca207af884709b7",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
-    "scripts/check_release_please_pr.py": "264abb571e622b490370e4843d642e90defd8f21f1ec0f21612710052ead5b3c",
+    "scripts/check_release_please_pr.py": "865feb414a6a1b3656c3176443274b818c47e8d00ce1f78bb6dac217bc0a97a7",
     "scripts/check_work_pr_no_bump.py": "87bca951fb8fff96e32ce5fc49260c405ebdcb5d96b78b00a276fed57cbface7",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",

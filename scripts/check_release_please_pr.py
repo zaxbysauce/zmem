@@ -59,16 +59,15 @@ def _json_version_values(text: str, paths: tuple[tuple[object, ...], ...]) -> tu
 
 
 def _yaml_version(text: str) -> str:
-    key_pattern = re.compile(r"(?m)^(?:version|'version'|\"version\")\s*:")
+    key_pattern = re.compile(r"(?m)^(?:version|'version'|\"version\")[ \t]*:")
     keys = list(key_pattern.finditer(text))
     if len(keys) != 1:
         raise ValueError("expected exactly one top-level YAML version")
     value_pattern = re.compile(
-        r"(?m)^(?:version|'version'|\"version\")\s*:\s*"
-        r"(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^#\s][^\s#]*))"
-        r"\s*(?:#.*)?$"
+        r"(?m)[ \t]*(?:'([^'\r\n]+)'|\"([^\"\r\n]+)\"|([^#'\" \t\r\n][^ \t\r\n]*))"
+        r"(?:[ \t]+#[^\r\n]*)?[ \t]*\r?$"
     )
-    match = value_pattern.search(text)
+    match = value_pattern.match(text, keys[0].end())
     if not match:
         raise ValueError("invalid top-level YAML version")
     return next(value for value in match.groups() if value is not None)
