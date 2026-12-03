@@ -133,7 +133,7 @@ jobs:
   propose:
     name: Propose the next release PR
     needs: release
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: github.ref == 'refs/heads/main' && needs.release.result == 'success'
     uses: ./.github/workflows/release-please.yml
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.ZMEM_RELEASE_APP_PRIVATE_KEY }}

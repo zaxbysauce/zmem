@@ -134,6 +134,11 @@ class ReleasePleaseConfigTests(unittest.TestCase):
                             self.assertEqual(
                                 check_release_please_pr.check("base", "123", "123", labels), expected
                             )
+                changelog.write_text(before.replace("[1.2.2]", "1.2.2"), encoding="utf-8")
+                with patch.object(
+                    check_release_please_pr, "_git", side_effect=[merge_base, changed, old]
+                ):
+                    self.assertEqual(check_release_please_pr.check("base", "123", "123", []), 0)
                 changelog.unlink()
                 with patch.object(
                     check_release_please_pr, "_git", side_effect=[merge_base, changed, old]
@@ -197,8 +202,15 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         gate = workflow.split("- name: Verify candidate bytes without publisher credentials", 1)[1]
         verify, publish = gate.split("- name: Reconcile verified tags and releases", 1)
-        self.assertNotIn("GH_TOKEN", verify)
-        self.assertIn("GH_TOKEN: ${{ github.token }}", publish)
+        reconcile = publish.split("\n  propose:", 1)[0]
+        self.assertNotRegex(verify, r"""(?i)\b(?:GH_TOKEN|GITHUB_TOKEN|secrets)\b|github\s*(?:\.\s*token\b|\[\s*['"]token)""")
+        self.assertIn("GH_TOKEN: ${{ github.token }}", reconcile)
+
+    def test_proposal_waits_for_successful_publication(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        proposal = workflow.split("\n  propose:", 1)[1]
+        self.assertIn("needs: release", proposal)
+        self.assertIn("needs.release.result == 'success'", proposal)
 
 
 if __name__ == "__main__":

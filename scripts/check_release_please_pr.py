@@ -126,7 +126,9 @@ def check(base: str, author_id: str, app_bot_id: str, labels: list[str]) -> int:
             except (OSError, ValueError) as exc:
                 print(f"[release-pr-guard] FAIL: cannot inspect CHANGELOG.md: {exc}", file=sys.stderr)
                 return 2
-            if RELEASE_HEADING_RE.findall(old.stdout) != RELEASE_HEADING_RE.findall(new):
+            old_versions = [match["version"] for match in RELEASE_HEADING_RE.finditer(old.stdout)]
+            new_versions = [match["version"] for match in RELEASE_HEADING_RE.finditer(new)]
+            if old_versions != new_versions:
                 managed_changes.add("CHANGELOG.md")
 
     version_field_changes: set[str] = set()

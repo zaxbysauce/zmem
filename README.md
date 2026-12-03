@@ -1290,11 +1290,19 @@ is omitted for legacy callers.
 The host tool (ZCode / Claude Code / Codex) discovers new versions by comparing
 the `version` field in your installed plugin manifest against the marketplace
 entry. The configured Release App opens a release PR for maintainers to
-[prepare and review](docs/release-please.md). After merge, the
-[Release workflow](.github/workflows/release.yml) checks manifest parity,
-the matching [CHANGELOG section](CHANGELOG.md), and the release evidence on
-the exact main commit. It then publishes the tag, notes, and verified
-manifest asset.
+[prepare and review](docs/release-please.md). Its proposal job runs only after
+the [Release workflow](.github/workflows/release.yml) successfully reconciles
+`main`. The publisher checks manifest parity, the matching
+[CHANGELOG section](CHANGELOG.md), and release evidence on the exact main
+commit before publishing the tag, notes, and verified manifest asset.
+
+The publisher rejects partial version bumps, a missing matching changelog
+section, duplicate release headings, or headings that are not newest-first in
+descending version order. A normal merge with no version bump creates no new
+release candidate, though the workflow run can still reconcile a previously
+pending candidate. If no candidate is ready after reconciliation, no new
+release is published. Audited exact retirement remains an independent recovery
+path when publisher reconciliation needs it.
 
 To pick up a new release:
 

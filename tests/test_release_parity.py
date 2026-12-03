@@ -748,7 +748,9 @@ class ReleaseWorkflowManifestPinsTest(unittest.TestCase):
                     ).read_text(encoding="utf-8")
 
     def test_candidate_manifest_is_verified_before_publication(self):
-        verify = self.yml.find("release_gate.py --verify-manifest")
+        gate_start = self.yml.index("- name: Verify candidate bytes without publisher credentials")
+        publish_start = self.yml.index("- name: Reconcile verified tags and releases", gate_start)
+        verify = self.yml.find("release_gate.py --verify-manifest", gate_start, publish_start)
         publish = self.yml.find("python -m scripts.release_publish --tag")
         self.assertGreater(
             verify, -1, "release.yml lost the --verify-manifest step")

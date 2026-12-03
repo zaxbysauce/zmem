@@ -2,16 +2,24 @@
 
 Release Please maintains a single pending release pull request from `main`.
 The proposal job uses the repository's Release App to open or update that pull
-request. It runs after the publication job finishes, including when
-publication fails. The publication job in `Release` owns tags and GitHub
-release assets.
+request, and runs only after the `Release` publisher successfully reconciles
+`main`. The publisher owns tags and GitHub release assets. A normal merge does
+not create a release candidate, though a run on that merge can reconcile a
+previously pending candidate. If reconciliation needs recovery, audited exact
+retirement remains an independent publisher recovery path; proposal generation
+does not replace or gate it.
 
 ## Configure the release App
 
-Complete the App setup to enable release proposals. With neither App ID
-configured, proposals are paused and new releases cannot be prepared. During
-migration, close or retarget open legacy release PRs. If a legacy release ships
-before the migration merges, refresh its bootstrap version from that
+Complete the App setup to enable release proposals. With both App ID variables
+absent, the proposal workflow stays dormant. Configure only one ID and the
+workflow fails closed; whenever either ID is configured, all three App
+credentials are required. The separate `ZMEM_RELEASE_PREP_PAUSED` Actions
+variable pauses proposal updates temporarily without changing App credential
+validation or publication. Without a configured App, proposals stay dormant
+and new releases must be prepared through the documented manual recovery path.
+During migration, close or retarget open legacy release PRs. If a legacy release
+ships before the migration merges, refresh its bootstrap version from that
 published tag and revalidate the migration PR.
 
 Install the dedicated GitHub App on this repository with Contents and Pull
@@ -19,9 +27,10 @@ requests write permissions. Add the App's client ID as
 `ZMEM_RELEASE_APP_CLIENT_ID` and its numeric GitHub bot user ID as
 `ZMEM_RELEASE_APP_BOT_ID` in repository Actions variables. Set
 `ZMEM_RELEASE_APP_PRIVATE_KEY` as a repository Actions secret. The proposal job
-stays dormant until at least one ID is configured. When enabled, all three
-settings are required. Use the same App identity for future releases so the
-publisher can verify past merges while reconciling main.
+stays dormant while both IDs are absent and fails closed when only one is
+configured. When either ID is set, all three settings are required. Use the
+same App identity for future releases so the publisher can verify past merges
+while reconciling `main`.
 
 The CI exemption requires the exact `autorelease: pending` label and the
 configured App bot as PR author. GitHub reruns CI on label changes, including
