@@ -131,6 +131,23 @@ class NominalDestinationPrecedenceTest(unittest.TestCase):
                     inject.analyze_prompt(prompt), [row])
                 self.assertEqual(drops, {"mixed": "redundant"})
 
+    def test_mixed_row_can_answer_unanswered_routing_or_identifier_question(self):
+        row = {"id": "mixed", "type": "fact", "content": (
+            "The delta destination identifier is ACME-7. "
+            "Delta invoices are sent to Pine Crossing.")}
+        cases = (
+            ("Delta invoices are sent to Pine Crossing. "
+             "What destination identifier does delta use?", "destination_identifier"),
+            ("The delta destination identifier is ACME-7. "
+             "Where are delta invoices sent?", "destination"),
+        )
+        for prompt, asked_relation in cases:
+            with self.subTest(prompt=prompt):
+                frame = inject.analyze_prompt(prompt)
+                self.assertEqual([(f["relation"], f["answered"]) for f in frame["foci"]],
+                                 [(asked_relation, False)])
+                self.assertEqual(inject.partition_prompt_assertions(frame, [row]), ({}, [row]))
+
     def test_short_and_digit_bearing_identifiers(self):
         for identifier in ("ACME", "acme-7"):
             with self.subTest(identifier=identifier):

@@ -1755,6 +1755,17 @@ def _pa_row_drop_type(frame, row_asserts):
     if len(foci) == 1 and foci[0]["relation"] in _PA_UNSUPPORTED_FOCI:
         if any(ra["relation"] == foci[0]["relation"] for ra in row_asserts):
             return None  # qualified fact: the row answers the asked attribute
+    # A mixed routing fact can answer one slot while the prompt asserts the
+    # other. Keep the answer even if the other slot would trigger suppression.
+    routing_slots = {"destination", "destination_identifier"}
+    if routing_slots <= {ra["relation"] for ra in row_asserts} and any(
+        not focus["answered"] and focus["relation"] in routing_slots
+        and any(ra["relation"] == focus["relation"]
+                and _pa_subject_compat(focus["subject"], ra["subject"])
+                for ra in row_asserts)
+        for focus in foci
+    ):
+        return None
     for row_assert in row_asserts:
         r_subj = row_assert["subject"]
         r_rel = row_assert["relation"]
