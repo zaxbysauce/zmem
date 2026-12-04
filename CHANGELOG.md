@@ -8,6 +8,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- An opt-in foreground worker reuses verified MiniLM inference for local
+  recall. Worker failure falls back to lexical recall, and writes keep the
+  local embedding pipeline (#475).
 - Local procedures can pin evidence from successful use and counterexamples,
   require approval of the exact rendered skill before installation, and archive
   stale or revoked copies while preserving operator edits (#513).

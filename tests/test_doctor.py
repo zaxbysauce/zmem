@@ -4080,6 +4080,39 @@ class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
         self.assertIn(health["status"], {"pass", "info", "warn"})
         self.assertEqual(health["details"]["effective_lane"], "unknown")
 
+    def test_worker_recall_and_local_write_are_separate_diagnostics(self):
+        import types
+
+        def probe(*, purpose=None):
+            if purpose == "write":
+                return {"available": False, "reason": "model_missing"}
+            return {"available": True, "reason": "ok"}
+
+        with self.mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), self.mock.patch.dict(
+            sys.modules, {"embeddings": types.SimpleNamespace(availability_status=probe)}
+        ):
+            local = self.doctor._check_embeddings()
+            recall = self.doctor._check_hybrid_default()
+            with self.mock.patch("pathlib.Path.exists", return_value=False):
+                missing_store = Path("absent.sqlite")
+                store_health = self.doctor._check_embeddings_health(missing_store)
+                lanes = self.doctor._report_lane_status(missing_store)
+        self.assertEqual(local["status"], "warn")
+        self.assertEqual(local["details"]["reason"], "model_missing")
+        self.assertIn("local write", local["summary"])
+        self.assertEqual(recall["status"], "pass")
+        self.assertEqual(recall["details"]["scope"], "recall_status_probe")
+        self.assertIn("may fall back", recall["summary"])
+        self.assertEqual(store_health["details"]["availability_scope"], "local_write")
+        self.assertEqual(lanes["vector"]["availability_scope"], "local_write")
+
+    def test_invalid_profile_preserves_exact_setting_on_import_failure(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}), self.mock.patch.dict(
+            os.environ, {"ZMEM_EMBED_PROFILE": " Invalid PROFILE "}
+        ):
+            check = self.doctor._check_embeddings()
+        self.assertEqual(check["details"]["requested_profile"], " Invalid PROFILE ")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

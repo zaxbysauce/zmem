@@ -1023,11 +1023,13 @@ def _log_embedding_availability(return_status: bool = False):
         sys.path.insert(0, scripts_dir)
         try:
             emb = importlib.import_module("embeddings")
-            status = emb.availability_status()
+            status = (emb.availability_status(purpose="write")
+                      if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+                      else emb.availability_status())
         finally:
             sys.path[:] = saved_path
         if status.get("available"):
-            logger.info("zmem embeddings: available (semantic recall/dup active)")
+            logger.info("zmem embeddings: local write prerequisites available (model load unverified)")
         else:
             reason = status.get("reason")
             if reason == "imports_missing":

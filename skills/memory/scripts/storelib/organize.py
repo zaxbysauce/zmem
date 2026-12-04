@@ -849,7 +849,13 @@ def organize(
          already applied, then prune (7.6) via consolidate's ``prune`` flag
          only (never automatic).
     """
-    use_lexical = not (_embeddings and _embeddings.is_available())
+    local_embedding_available = False
+    if _embeddings:
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            local_embedding_available = _embeddings.is_available(purpose="write")
+        else:
+            local_embedding_available = _embeddings.is_available()
+    use_lexical = not local_embedding_available
     report: dict = {
         "dry_run": dry_run,
         "mode": "lexical" if use_lexical else "cosine",

@@ -1888,7 +1888,12 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         return 1
 
     try:
-        st = _embeddings.availability_status()
+        shallow = os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW") == "1"
+        worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+        local_only = not shallow and worker_enabled
+        worker_probe = shallow and worker_enabled
+        probe = _embeddings.availability_status
+        st = probe(purpose="write") if local_only else probe()
         # Presence-only probes cannot see a tampered or unloadable model
         # (checksum_ok is None until the first load attempt). Force the same
         # seam production uses so the reported reason is the real one. The
@@ -1897,9 +1902,9 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         # covers the tampered case) — an explicit operator run stays deep.
         if (st.get("available") and st.get("checksum_ok") is None
                 and st.get("profile") != "fake"
-                and os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW", "0") != "1"):
+                and not shallow):
             _embeddings._ensure_loaded()
-            st = _embeddings.availability_status()
+            st = probe(purpose="write") if local_only else probe()
         reason = st.get("reason")
         if reason == "ok":
             reason = None
@@ -1907,7 +1912,7 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         vector_status = "degraded" if degraded else "active"
 
         notice_created = False
-        if degraded and reason in _embeddings._DEGRADED_REASONS:
+        if degraded and not worker_probe and reason in _embeddings._DEGRADED_REASONS:
             try:
                 notice_created = _embeddings.degraded_notice(reason)
             except Exception:
@@ -1971,6 +1976,10 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
         }
+        if local_only:
+            result["availability_scope"] = "local_write"
+        elif worker_probe:
+            result["availability_scope"] = "recall_worker"
 
         if degraded:
             try:
@@ -1993,7 +2002,9 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             print(
                 f"embedding lane: {vector_status}"
                 + (f" reason={reason}" if reason else "")
-                + f" backlog={backlog} notice={notice_state}")
+                + f" backlog={backlog} notice={notice_state}"
+                + (" scope=local_write" if local_only else
+                   " scope=recall_worker" if worker_probe else ""))
         return 0
     finally:
         try:
