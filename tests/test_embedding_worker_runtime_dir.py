@@ -79,6 +79,95 @@ class RuntimeDirectoryTests(unittest.TestCase):
                 directory.remove()
             self.assertEqual(file.read_text(), "replacement")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX inode ownership")
+    def test_endpoint_fd_lifetime(self):
+        with RuntimeDirectory(self.path, create=True) as directory:
+            impl = directory._impl
+            directory.publish(RECORD)
+            fd = impl.endpoint_fd
+            info = os.fstat(fd)
+            self.assertEqual((info.st_dev, info.st_ino), impl.identity)
+            directory.remove()
+            self.assertIsNone(impl.endpoint_fd)
+            self.assertIsNone(impl.identity)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+            directory.publish(RECORD)
+            fd = impl.endpoint_fd
+        self.assertIsNone(impl.endpoint_fd)
+        self.assertIsNone(impl.identity)
+        self.assertFalse(impl.published)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inode ownership")
+    def test_mismatch_retains_fd_until_close(self):
+        with RuntimeDirectory(self.path, create=True) as directory:
+            impl = directory._impl
+            directory.publish(RECORD)
+            fd = impl.endpoint_fd
+            (self.path / "endpoint.json").unlink()
+            (self.path / "endpoint.json").write_text("replacement")
+            with self.assertRaisesRegex(RuntimeError, "endpoint generation changed"):
+                directory.remove()
+            self.assertEqual(os.fstat(fd).st_nlink, 0)
+            self.assertEqual(impl.endpoint_fd, fd)
+            self.assertTrue(impl.published)
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertEqual((self.path / "endpoint.json").read_text(), "replacement")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inode ownership")
+    def test_failed_publication_releases_fd(self):
+        with RuntimeDirectory(self.path, create=True) as directory:
+            impl = directory._impl
+            checked = []
+            real_check = impl._check
+
+            def check(fd, *args, **kwargs):
+                real_check(fd, *args, **kwargs)
+                checked.append(fd)
+
+            with patch.object(impl, "_check", side_effect=check):
+                with patch("embedding_runtime_dir.os.link", side_effect=OSError("link failed")):
+                    with self.assertRaisesRegex(OSError, "link failed"):
+                        directory.publish(RECORD)
+            self.assertEqual(len(checked), 1)
+            with self.assertRaises(OSError):
+                os.fstat(checked[0])
+            self.assertIsNone(impl.endpoint_fd)
+            self.assertIsNone(impl.identity)
+            self.assertFalse(impl.published)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inode ownership")
+    def test_failed_rollback_releases_fd(self):
+        real_unlink = os.unlink
+        with RuntimeDirectory(self.path, create=True) as directory:
+            impl = directory._impl
+            retained = []
+            real_release = impl._release_endpoint
+
+            def release():
+                retained.append(impl.endpoint_fd)
+                real_release()
+
+            def unlink(name, *args, **kwargs):
+                if str(name).startswith(".ready-") or name == "endpoint.json":
+                    raise OSError("cleanup failed")
+                return real_unlink(name, *args, **kwargs)
+
+            with patch.object(impl, "_release_endpoint", side_effect=release):
+                with patch("embedding_runtime_dir.os.unlink", side_effect=unlink):
+                    with self.assertRaisesRegex(OSError, "cleanup failed"):
+                        directory.publish(RECORD)
+            self.assertEqual(len(retained), 1)
+            with self.assertRaises(OSError):
+                os.fstat(retained[0])
+            self.assertIsNone(impl.endpoint_fd)
+            self.assertIsNone(impl.identity)
+            self.assertFalse(impl.published)
+
     @unittest.skipUnless(os.name == "posix", "POSIX modes and uid")
     def test_posix_owner_modes_and_weak_permissions_refused(self):
         file = self.publish()

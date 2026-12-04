@@ -80,6 +80,7 @@ class _PosixDirectory:
         self.lock = None
         self.published = False
         self.identity = None
+        self.endpoint_fd = None
 
     @staticmethod
     def _check(fd, mode, directory=False):
@@ -137,21 +138,35 @@ class _PosixDirectory:
                 self._check(fd, 0o600)
                 info = os.fstat(fd)
                 self.identity = (info.st_dev, info.st_ino)
-                with os.fdopen(fd, "wb") as stream:
-                    fd = None
+                # Keep the inode alive even if its last directory entry is removed.
+                with os.fdopen(fd, "wb", closefd=False) as stream:
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.link(name, _ENDPOINT, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                self.endpoint_fd = fd
+                fd = None
                 self.published = True
             finally:
                 if fd is not None:
                     os.close(fd)
                 os.unlink(name, dir_fd=directory)
         except BaseException:
-            if self.published:
-                self.remove()
+            try:
+                if self.published:
+                    self.remove()
+            finally:
+                # Rollback can itself fail; never retain a partial publication.
+                self._release_endpoint()
             raise
+
+    def _release_endpoint(self):
+        fd = self.endpoint_fd
+        self.endpoint_fd = None
+        self.identity = None
+        self.published = False
+        if fd is not None:
+            os.close(fd)
 
     def read(self):
         fd = os.open(_ENDPOINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.dirs[-1])
@@ -174,15 +189,18 @@ class _PosixDirectory:
         if (info.st_dev, info.st_ino) != self.identity:
             raise RuntimeError("endpoint generation changed")
         os.unlink(_ENDPOINT, dir_fd=self.dirs[-1])
-        self.published = False
+        self._release_endpoint()
 
     def close(self):
-        if self.lock is not None:
-            os.close(self.lock)
-            self.lock = None
-        for fd in reversed(self.dirs):
-            os.close(fd)
-        self.dirs.clear()
+        try:
+            self._release_endpoint()
+        finally:
+            if self.lock is not None:
+                os.close(self.lock)
+                self.lock = None
+            for fd in reversed(self.dirs):
+                os.close(fd)
+            self.dirs.clear()
 
 
 class _WindowsDirectory:
