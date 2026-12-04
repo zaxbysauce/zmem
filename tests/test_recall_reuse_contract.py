@@ -159,6 +159,18 @@ class HitPath(_ReuseBase):
         self._recall(query="alpha")
         self.assertEqual(rr.reuse_stats()["misses"], 2)
 
+    def test_multi_hop_mode_change_misses(self):
+        mode = "ZMEM_MULTI_HOP_EVIDENCE"
+        self._saved[mode] = os.environ.pop(mode, None)
+        self._serving()
+        self._recall()
+        self._recall()
+        os.environ[mode] = "1"
+        self._recall()
+        stats = rr.reuse_stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["misses"], 2)
+
     def test_fence_change_misses_session_boundary(self):
         # two distinct sessions with identical everything else must NOT
         # alias: the selector's fence is part of the key.

@@ -81,6 +81,7 @@ CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     ("ZMEM_UNFOLD_BUDGET", "recall"),
     ("ZMEM_GRAPH_SEED", "recall"),
     ("ZMEM_ARM_CAP_FTS", "recall"),
+    ("ZMEM_MULTI_HOP_EVIDENCE", "recall"),
     ("ZMEM_ARM_CAP_VEC", "recall"),
     ("ZMEM_ARM_CAP_ENTITY", "recall"),
     ("ZMEM_ARM_CAP_GRAPH", "recall"),
