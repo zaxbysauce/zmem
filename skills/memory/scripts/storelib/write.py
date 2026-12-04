@@ -1166,7 +1166,7 @@ def _detect_duplicate(
     """
     emb = None
     if prepared is not None:
-        emb = prepared.vector_for(content)
+        emb = prepared.vector_for(content, conn=conn)
     elif getattr(conn, "in_transaction", False):
         raise VectorPreparationUnavailable("duplicate detection requires a prepared vector in a transaction")
     elif _embeddings:
@@ -2182,10 +2182,9 @@ def add_memory(
             valid_from = ts
 
         # Determine embedding model name for the embedding_model column.
-        # Issue #63 critic C2: marker derives from the ACTIVE profile so a
-        # converted store never accumulates mislabeled vectors.
+        # Use the same validated profile as the prepared vector.
         emb_model = _profiles.embedding_model_name(
-            _profiles.resolve_active_profile()
+            _prepared_embedding.profile
         ) if emb is not None else ""
         # This insert-site guard is the PRIMARY warning site (the warning was
         # moved out of _detect_duplicate, which runs before dedup resolution and
@@ -3073,7 +3072,7 @@ def update_memory(
 
         normalized_evidence_ids = _validated_evidence_ids(conn, evidence_ids)
         if _prepared_embedding is not None:
-            _prepared_embedding.vector_for(content_eff)
+            _prepared_embedding.vector_for(content_eff, conn=conn)
 
         # Issue #472: parse the update-fold gate STRICTLY and LAZILY, before
         # the step-1 tombstone below — a malformed knob refuses the whole
@@ -3420,10 +3419,9 @@ def update_memory(
         # 3) No dedup hit — insert the NEW live row replacing `mid`.
         new_id = str(uuid.uuid4())
         shash = _source_hash(source_ref_eff)
-        # Issue #63 critic C2: marker derives from the ACTIVE profile so a
-        # converted store never accumulates mislabeled vectors.
+        # Use the same validated profile as the prepared vector.
         emb_model = _profiles.embedding_model_name(
-            _profiles.resolve_active_profile()
+            _prepared_embedding.profile
         ) if emb is not None else ""
         if emb is None:
             _warn_degraded_embeddings_once(content_eff, diagnostic=_prepared_embedding.availability)

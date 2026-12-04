@@ -44,7 +44,7 @@ class PreparedEmbedding:
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_identity", _model_identity(self.profile))
 
-    def vector_for(self, content: str) -> bytes | None:
+    def vector_for(self, content: str, *, conn=None) -> bytes | None:
         # Real embedders may distinguish case and whitespace even when dedup
         # normalizes them, so require both exact and canonical input equality.
         try:
@@ -54,6 +54,10 @@ class PreparedEmbedding:
         if (content != self.content or normalize_content(content) != self.normalized_content
                 or profile != self.profile or _model_identity(profile) != self.model_identity):
             raise StalePreparedEmbedding("embedding input or model identity changed")
+        if self.vector is not None and conn is not None:
+            row = conn.execute("SELECT value FROM meta WHERE key='embedding_profile'").fetchone()
+            if row is not None and row[0] != self.profile:
+                raise StalePreparedEmbedding("store embedding profile changed; retry with the current profile")
         return self.vector
 
 

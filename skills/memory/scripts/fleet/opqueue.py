@@ -393,11 +393,13 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
         for entry in entries:
             receipt = by_op.get(entry.get("op_id"))
             if receipt is not None and entry.get("status") == "pending":
-                if entry.get("op_id") not in retryable:
-                    entry["status"] = receipt.get("status", "committed")
-                entry["receipt"] = {k: v for k, v in receipt.items()
-                                    if k != "op_id"}
-                changed = True
+                status = ("pending" if entry.get("op_id") in retryable
+                          else receipt.get("status", "committed"))
+                evidence = {k: v for k, v in receipt.items() if k != "op_id"}
+                if entry.get("status") != status or entry.get("receipt") != evidence:
+                    entry["status"] = status
+                    entry["receipt"] = evidence
+                    changed = True
         if not changed:
             return
         _write_entries(path, entries, torn)

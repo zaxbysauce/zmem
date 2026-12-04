@@ -20,15 +20,20 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from storelib import ops, schema, write  # noqa: E402
 from fleet import opqueue  # noqa: E402
-from storelib.prepared_embedding import PreparedEmbedding, VectorPreparationUnavailable  # noqa: E402
 import embed_profiles  # noqa: E402
 from schema_meta import normalize_content  # noqa: E402
 
 
 class OpsPreparedStagingTests(unittest.TestCase):
     def setUp(self):
+        # Some neighboring suites reload storelib between tests.
+        from storelib import ops, schema
+        from storelib.prepared_embedding import PreparedEmbedding, VectorPreparationUnavailable
+
+        self.ops = ops
+        self.write = ops.writelib
+        self.preparation_unavailable = VectorPreparationUnavailable
         self.temp = tempfile.mkdtemp(prefix="zmem-ops-prepared-")
         self.addCleanup(shutil.rmtree, self.temp, True)
         self.env = patch.dict(os.environ, {
@@ -53,13 +58,13 @@ class OpsPreparedStagingTests(unittest.TestCase):
                 embed_profiles.fake_embed(content),
             )
 
-        self.patcher = patch.object(write, "prepare_embedding", side_effect=prepare)
+        self.patcher = patch.object(self.write, "prepare_embedding", side_effect=prepare)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
         self.principal = ops.LegacyPrincipal()
 
     def apply(self, batch):
-        return ops.apply_ops(self.conn, batch, default_principal=self.principal)["receipts"]
+        return self.ops.apply_ops(self.conn, batch, default_principal=self.principal)["receipts"]
 
     def test_same_batch_update_stages_locally_before_the_outer_transaction(self):
         batch = [
@@ -164,20 +169,21 @@ class OpsPreparedStagingTests(unittest.TestCase):
             depends_on=parent["op_id"])
         calls = []
         conn, principal = self.conn, self.principal
+        apply_ops = self.ops.apply_ops
 
         class LocalHub:
             def apply_ops(self, batch, **kwargs):
                 calls.append([row["op_id"] for row in batch])
-                return ops.apply_ops(conn, batch, default_principal=principal)
+                return apply_ops(conn, batch, default_principal=principal)
 
-        original = write.prepare_embedding.side_effect
+        original = self.write.prepare_embedding.side_effect
 
         def fail_child(conn, content, **kwargs):
             if content == "Child note.":
-                raise VectorPreparationUnavailable("temporary")
+                raise self.preparation_unavailable("temporary")
             return original(conn, content, **kwargs)
 
-        with patch.object(write, "prepare_embedding", side_effect=fail_child):
+        with patch.object(self.write, "prepare_embedding", side_effect=fail_child):
             first = opqueue.flush("fleet", LocalHub())
         self.assertEqual([r["status"] for r in first["receipts"]],
                          ["committed", "rejected"])

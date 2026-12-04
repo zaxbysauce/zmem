@@ -2021,7 +2021,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
         shash = ""
         emb_model = (
-            _profiles.embedding_model_name(_profiles.resolve_active_profile())
+            _profiles.embedding_model_name(prepared.profile)
             if emb is not None
             else ""
         )

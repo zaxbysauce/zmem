@@ -84,6 +84,31 @@ class StagedReembedTests(fixtures.ReembedBase):
                     self._conn, rebuild_all=rebuild_all), 1)
                 self.assertEqual(self.fingerprint(), before)
 
+    @unittest.skipUnless(fixtures._sqlite_vec_available(), "requires sqlite-vec")
+    def test_apply_error_after_dimension_swap_restores_previous_table(self):
+        self.seed(2)
+        self.patch_stub(dim=384)
+        self.assertEqual(self.R.reembed_embeddings(self._conn, rebuild_all=True), 0)
+        self._conn.execute(
+            "CREATE TRIGGER fail_after_swap BEFORE UPDATE OF embedding ON memory "
+            "BEGIN SELECT RAISE(ABORT, 'injected after swap'); END"
+        )
+        self._conn.commit()
+        before = self.fingerprint()
+        ddl = []
+        self._conn.set_trace_callback(
+            lambda sql: ddl.append(sql) if sql.startswith("DROP TABLE memory_vec") else None
+        )
+        try:
+            result = self.R.reembed_embeddings(
+                self._conn, rebuild_all=True, profile="fake", confirm=True,
+            )
+        finally:
+            self._conn.set_trace_callback(None)
+        self.assertEqual(result, 1)
+        self.assertEqual(ddl, ["DROP TABLE memory_vec"])
+        self.assertEqual(self.fingerprint(), before)
+
     def test_real_profile_readiness_and_inference_hold_shared_lease_outside_sql(self):
         self.seed(2)
         stub = self.patch_stub(dim=384)

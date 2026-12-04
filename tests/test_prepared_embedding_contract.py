@@ -206,6 +206,24 @@ class PreparedEmbeddingContractTest(unittest.TestCase):
         self.assertEqual(self._snapshot(memory_id), before)
 
 
+    def test_add_refuses_vector_after_store_profile_commits_during_preparation(self):
+        def reprofile(conn, content, **options):
+            prepared = self._stage(conn, content, **options)
+            other = sqlite3.connect(Path(self._test_tmp.name) / "store.sqlite")
+            try:
+                other.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('embedding_profile','minilm')")
+                other.commit()
+            finally:
+                other.close()
+            return prepared
+
+        with patch.object(write, "prepare_embedding", side_effect=reprofile):
+            with self.assertRaisesRegex(StalePreparedEmbedding, "store embedding profile changed"):
+                write.add_memory(self.conn, namespace="project:prepared-476",
+                                 type_="fact", content="The dock has a blue switch.")
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
+
     def test_ingest_reports_retryable_preparation_before_consuming_row(self):
         ids = [str(uuid.uuid4()), str(uuid.uuid4())]
         path = Path(self._test_tmp.name) / "rows.jsonl"
