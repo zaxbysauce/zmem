@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import ctypes
 from ctypes import wintypes
 from pathlib import Path
@@ -40,14 +41,43 @@ class RuntimeDirectoryTests(unittest.TestCase):
     def test_publish_read_remove_and_exclusive_publish(self):
         with RuntimeDirectory(self.path, create=True) as server:
             server.publish(RECORD)
-            with self.assertRaises(Exception):
+            with self.assertRaises(RuntimeError):
                 server.publish({**RECORD, "secret": "replacement"})
             with RuntimeDirectory(self.path) as client:
                 self.assertEqual(client.read(), RECORD)
             server.remove()
         with RuntimeDirectory(self.path) as client:
-            with self.assertRaises(Exception):
+            with self.assertRaises(FileNotFoundError):
                 client.read()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX hard-link publication")
+    def test_partial_publish_rolls_back_owned_endpoint(self):
+        real_unlink = os.unlink
+        failed = False
+
+        def unlink(name, *args, **kwargs):
+            nonlocal failed
+            if str(name).startswith(".ready-") and not failed:
+                failed = True
+                raise OSError("temporary cleanup failed")
+            return real_unlink(name, *args, **kwargs)
+
+        with RuntimeDirectory(self.path, create=True) as directory:
+            with patch("embedding_runtime_dir.os.unlink", side_effect=unlink):
+                with self.assertRaisesRegex(OSError, "temporary cleanup failed"):
+                    directory.publish(RECORD)
+            self.assertFalse((self.path / "endpoint.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX inode ownership")
+    def test_remove_preserves_replacement_endpoint(self):
+        with RuntimeDirectory(self.path, create=True) as directory:
+            directory.publish(RECORD)
+            file = self.path / "endpoint.json"
+            file.unlink()
+            file.write_text("replacement")
+            with self.assertRaisesRegex(RuntimeError, "endpoint generation changed"):
+                directory.remove()
+            self.assertEqual(file.read_text(), "replacement")
 
     @unittest.skipUnless(os.name == "posix", "POSIX modes and uid")
     def test_posix_owner_modes_and_weak_permissions_refused(self):

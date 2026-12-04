@@ -5,6 +5,8 @@ opt-in and starts in the foreground. It listens on IPv4 loopback and runs under
 the same OS account as its clients. The worker serves inference only. Recall
 still queries its usual store, and writes and reembedding still use the local
 embedding pipeline. Fleet requests continue to use their configured hub.
+Requests and responses are authenticated with HMAC. The loopback transport
+carries plaintext, so keep the listener local to the host.
 
 ## Start and connect
 
@@ -29,10 +31,19 @@ worker is busy, unreachable or incompatible, recall uses its lexical path and
 prints a bounded reason to stderr. Set `ZMEM_EMBEDDING_WORKER_TRACE=1` to record
 successful worker use there as well. These messages contain no query or
 embedding data.
+In recall explanations, `hybrid` describes the selected configuration. Use the
+worker messages to confirm what happened on an individual recall. Doctor reports
+local write readiness and worker recall availability separately.
+
+The worker caps pending connections and runs one inference at a time. Recall
+can fall back during local contention. If `protocol-error` persists after an
+upgrade, restart the worker from the same installation as the recall client.
 
 Use `python skills/memory/scripts/embedding_worker.py stop` from the same account
 to stop the foreground service. The owning account can request both status
 and shutdown. Ctrl+C in the foreground shell also stops it.
+The client stops waiting at its deadline. Shutdown waits for any inference
+already running in the native runtime to return.
 
 ## Runtime directory
 
@@ -41,3 +52,8 @@ directory, set `ZMEM_EMBEDDING_WORKER_DIR` to the same absolute path on server a
 client. The worker prepares a private directory and publishes a per-start secret
 and loopback port there. Keep that directory private to the owning OS account.
 A second start in the same directory fails while the owner holds its lock.
+On POSIX, use the real path to the runtime directory. Every component must be
+a directory rather than a symbolic link.
+On Windows, a brief `unsafe-runtime-directory` during a restart can mean that
+the previous endpoint is still closing. If it persists after the worker starts,
+check ownership and permissions on the discovery directory.

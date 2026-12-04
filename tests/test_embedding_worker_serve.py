@@ -11,10 +11,45 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/memory/scripts"))
 import embedding_client
 import embedding_worker
+import embedding_runtime
+import embedding_protocol
 import embeddings
 
 
 class ServeTests(unittest.TestCase):
+    def test_worker_probe_does_not_consume_local_degradation_notice(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-worker-notice-") as temp, \
+                patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "minilm", "ZMEM_DATA": temp}), \
+                patch.dict(sys.modules, {"onnxruntime": object()}), \
+                patch.object(embeddings, "_session", None), \
+                patch.object(embeddings, "_check_available", return_value=False), \
+                patch.object(embeddings, "availability_status", return_value={"reason": "model_file_missing"}):
+            with self.assertRaisesRegex(RuntimeError, "verified embedding artifacts unavailable"):
+                embedding_runtime.load_backend()
+            notice = Path(temp) / embeddings.DEGRADED_NOTICE_NAME
+            self.assertFalse(notice.exists())
+            embeddings._ensure_loaded()
+            self.assertTrue(notice.is_file())
+            self.assertIn("reason=model_file_missing\n", notice.read_text())
+
+    def test_authenticated_stop_survives_response_delivery_failure(self):
+        worker = embedding_worker.Worker({}, None, b"s" * 32)
+        self.assertTrue(worker.connections.acquire(blocking=False))
+        class Socket:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        request = {"id": "stop", "op": "stop", "deadline": time.monotonic() + 1}
+        with patch.object(embedding_protocol, "receive_request", return_value=(request, None, request["deadline"])), \
+                patch.object(embedding_protocol, "send_response", side_effect=OSError("closed")):
+            worker._serve_connection(Socket(), request["deadline"])
+        self.assertTrue(worker.stop.is_set())
+        self.assertTrue(worker.connections.acquire(blocking=False))
+        worker.connections.release()
+
     def test_worker_inference_and_authenticated_stop(self):
         with tempfile.TemporaryDirectory(prefix="zmem-worker-serve-") as temp:
             runtime = Path(temp) / "runtime"

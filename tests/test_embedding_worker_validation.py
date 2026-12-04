@@ -14,6 +14,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+import _store_guard  # noqa: F401 (issue #244 isolation guard)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/memory/scripts"))
 import embedding_client as client
 import embedding_identity as identity
@@ -215,6 +217,16 @@ class WorkerValidationTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(first_outcome, ["deadline"])
 
+    def test_unexpected_discovery_error_returns_a_diagnostic(self):
+        with (
+            patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}),
+            patch.object(client, "RuntimeDirectory", side_effect=TypeError("fixture error")),
+            patch.object(client.socket, "socket") as connect,
+        ):
+            with self.assertRaisesRegex(client.WorkerError, "^discovery-failed$"):
+                client.request("status")
+            connect.assert_not_called()
+
     def test_slow_discovery_uses_one_slot_and_never_connects_late(self):
         entered = threading.Event()
         release = threading.Event()
@@ -235,9 +247,14 @@ class WorkerValidationTests(unittest.TestCase):
             def read(self):
                 return {"port": 1234, "secret": "a" * 64}
 
-        with patch.object(client, "RuntimeDirectory", BlockedDirectory), \
-                patch.object(client, "REQUEST_TIMEOUT", 0.075), \
-                patch.object(client.socket, "socket") as connect:
+        with (
+            tempfile.TemporaryDirectory(prefix="zmem-worker-discovery-") as scratch,
+            patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake",
+                                    "ZMEM_EMBEDDING_WORKER_DIR": scratch}),
+            patch.object(client, "RuntimeDirectory", BlockedDirectory),
+            patch.object(client, "REQUEST_TIMEOUT", 0.075),
+            patch.object(client.socket, "socket") as connect,
+        ):
             start = time.monotonic()
             try:
                 with self.assertRaisesRegex(client.WorkerError, "deadline"):

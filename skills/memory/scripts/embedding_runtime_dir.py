@@ -133,20 +133,25 @@ class _PosixDirectory:
         name = ".ready-" + secrets.token_hex(16)
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
         try:
-            self._check(fd, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                fd = None
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.link(name, _ENDPOINT, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            self.identity = (info.st_dev, info.st_ino)
-            self.published = True
-        finally:
-            if fd is not None:
-                os.close(fd)
-            os.unlink(name, dir_fd=directory)
+            try:
+                self._check(fd, 0o600)
+                info = os.fstat(fd)
+                self.identity = (info.st_dev, info.st_ino)
+                with os.fdopen(fd, "wb") as stream:
+                    fd = None
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(name, _ENDPOINT, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                self.published = True
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                os.unlink(name, dir_fd=directory)
+        except BaseException:
+            if self.published:
+                self.remove()
+            raise
 
     def read(self):
         fd = os.open(_ENDPOINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.dirs[-1])
@@ -364,23 +369,32 @@ class _WindowsDirectory:
             raise RuntimeError("directory is not an unpublished owner")
         c = self.c
         temporary = self.path / (".ready-" + secrets.token_hex(16))
+        handle = None
         try:
-            handle = self._open(temporary, _GENERIC_WRITE | _READ_CONTROL, _CREATE_NEW, secure=True)
-            try:
-                count = self.w.DWORD()
-                buffer = c.create_string_buffer(data)
-                if not self.k.WriteFile(handle, buffer, len(data), c.byref(count), None) or count.value != len(data):
-                    self._error()
-                if not self.k.FlushFileBuffers(handle):
-                    self._error()
-            finally:
-                self.k.CloseHandle(handle)
-            self._retry_path_operation(self.k.MoveFileW, temporary, self.path / _ENDPOINT)
-            self.endpoint_handle = self._open(self.path / _ENDPOINT, _DELETE | _READ_CONTROL, secure=True)
+            handle = self._open(temporary, _GENERIC_WRITE | _READ_CONTROL | _DELETE,
+                                _CREATE_NEW, secure=True, share=_SHARE_READ_WRITE_DELETE)
+            count = self.w.DWORD()
+            buffer = c.create_string_buffer(data)
+            if not self.k.WriteFile(handle, buffer, len(data), c.byref(count), None) or count.value != len(data):
+                self._error()
+            if not self.k.FlushFileBuffers(handle):
+                self._error()
+            self.endpoint_handle = handle
+            handle = None
             self.published = True
+            # Retain ownership before the move, including if the move reports
+            # failure after changing the namespace.
+            self._retry_path_operation(self.k.MoveFileW, temporary, self.path / _ENDPOINT)
+        except BaseException:
+            if self.published:
+                self.remove()
+            raise
         finally:
-            if temporary.exists():
-                self.k.DeleteFileW(str(temporary))
+            if handle is not None:
+                # Delete only the file we created, through its retained handle.
+                delete = c.c_ubyte(1)
+                self.k.SetFileInformationByHandle(handle, 4, c.byref(delete), c.sizeof(delete))
+                self.k.CloseHandle(handle)
 
     def read(self):
         c = self.c

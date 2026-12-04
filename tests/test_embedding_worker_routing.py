@@ -1,6 +1,7 @@
 """Only explicitly requested recall embeddings may use the worker client."""
 
 from __future__ import annotations
+import _store_guard  # noqa: F401 (issue #244 isolation guard)
 
 import os
 import sys
@@ -92,6 +93,46 @@ class EmbeddingWorkerRoutingTests(unittest.TestCase):
             with mock.patch.object(embeddings, "_check_available", return_value=True) as local:
                 self.assertTrue(embeddings.is_available())
         local.assert_called_once_with()
+
+    def test_worker_status_preserves_invalid_raw_requested_profile(self) -> None:
+        import embedding_client
+
+        with mock.patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": " Invalid PROFILE "}):
+            status = embedding_client.availability_status()
+        self.assertEqual(status["requested_profile"], " Invalid PROFILE ")
+        self.assertEqual(status["reason"], "invalid-request")
+
+    def test_worker_status_preserves_protocol_failure(self) -> None:
+        import embedding_client
+
+        with mock.patch("embedding_client.request", side_effect=embedding_client.WorkerError("protocol-error")):
+            status = embedding_client.availability_status()
+        self.assertEqual(status["reason"], "protocol-error")
+
+    def test_shallow_worker_health_never_writes_local_sentinel(self) -> None:
+        import contextlib
+        import io
+        import sqlite3
+        import tempfile
+        from types import SimpleNamespace
+        from storelib import cli
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        ro = SimpleNamespace(conn=conn, close=conn.close)
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_HEALTH_SHALLOW": "1"}), \
+             mock.patch.object(cli, "_connect_existing_store_readonly", return_value=ro), \
+             mock.patch.object(embeddings, "availability_status", return_value={
+                 "available": False, "reason": "imports_missing"}) as probe, \
+             mock.patch.object(embeddings, "degraded_notice") as notice, \
+             mock.patch.object(embeddings, "degraded_notice_dir", return_value=Path(temp)), \
+             contextlib.redirect_stdout(io.StringIO()) as out, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.cmd_embedding_health(), 0)
+        probe.assert_called_once_with()
+        notice.assert_not_called()
+        self.assertIn("scope=recall_worker", out.getvalue())
 
 
 if __name__ == "__main__":

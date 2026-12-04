@@ -1186,6 +1186,9 @@ Embedding model (the model file is gitignored; these control how/whether it is o
 | `ZMEM_MODEL_AUTODOWNLOAD` | Set `1` to attempt a lazy download of the embedding model when absent. Defaults to `0` (off; the download is opt-in and the CI sets it to `0`). | `0` |
 | `ZMEM_MODEL_URL` | URL fetched for the lazy download. The default Xenova export is NOT byte-identical to the pinned checksum (`_MODEL_SHA256` in `embeddings.py`, a deliberately hard-coded trust root — there is no env override for it); see the PLAN.md §7-P10 known gap. | Xenova HF URL |
 | `ZMEM_MODELS_DIR` | Override the directory holding `minilm.onnx` (+ tokenizer/config). | `<checkout>/skills/memory/models` |
+| `ZMEM_EMBEDDING_WORKER` | Set `1` to use the [local embedding worker](docs/EMBEDDING-WORKER.md) for recall queries. | Off |
+| `ZMEM_EMBEDDING_WORKER_DIR` | Absolute path to the worker's private discovery directory. Use the same path in the worker and recall client. | `~/.zmem-embedding-worker` |
+| `ZMEM_EMBEDDING_WORKER_TRACE` | Set `1` to report successful worker use on stderr. Fallback reasons are reported by default. | Off |
 
 MCP server:
 

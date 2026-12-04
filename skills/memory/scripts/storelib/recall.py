@@ -6644,11 +6644,14 @@ def stats(conn):
     print(f"  with_embedding={n_live_emb} without_embedding={n_live_noemb}")
     if _embeddings:
         try:
-            st = _embeddings.availability_status()
+            st = (_embeddings.availability_status(purpose="write")
+                  if _worker_embedding_opt_in() else _embeddings.availability_status())
             print(
                 f"  embeddings={'available' if st['available'] else 'unavailable'} "
                 f"(reason={st['reason']}, models_dir={st['models_dir']})"
             )
+            if _worker_embedding_opt_in():
+                print("  availability scope=local writes")
         except Exception:
             print("  embeddings=unknown (availability probe failed)")
     else:

@@ -86,9 +86,9 @@ class Worker:
             with sock:
                 request, session, deadline = wire.receive_request(sock, self.key, deadline)
                 response = self._response(request, deadline)
-                wire.send_response(sock, session, response, deadline)
                 if request.get("op") == "stop" and "result" in response:
                     self.stop.set()
+                wire.send_response(sock, session, response, deadline)
         except (OSError, wire.ProtocolError, UnicodeError):
             # Per-peer failures close only this connection. Query text,
             # vectors, and credentials are never included in diagnostics.

@@ -12,11 +12,13 @@ import embedding_protocol as wire
 
 
 class ProtocolTests(unittest.TestCase):
-    def exchange(self, action, secret=b"s" * 32, server_secret=b"s" * 32):
+    def exchange(self, action, secret=b"s" * 32, server_secret=b"s" * 32,
+                 server_error=None):
         errors = []
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
+            listener.settimeout(2)
 
             def serve():
                 try:
@@ -37,6 +39,12 @@ class ProtocolTests(unittest.TestCase):
             finally:
                 thread.join(timeout=2)
                 self.assertFalse(thread.is_alive())
+                if server_error is None:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertEqual(len(errors), 1)
+                    self.assertIsInstance(errors[0], wire.ProtocolError)
+                    self.assertEqual(str(errors[0]), server_error)
 
     def test_authenticated_response(self):
         result = self.exchange(lambda conn, key: wire.exchange(
@@ -45,10 +53,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result, {"id": "test"})
 
     def test_client_refuses_wrong_worker_secret(self):
-        with self.assertRaises(wire.ProtocolError):
+        with self.assertRaisesRegex(wire.ProtocolError, "^worker authentication failed$"):
             self.exchange(lambda conn, key: wire.exchange(
                 conn, key, {"id": "test", "op": "status"}, time.monotonic() + 1
-            ), secret=b"x" * 32)
+            ), secret=b"x" * 32, server_error="incomplete frame")
 
     def test_size_bound_before_body_and_trickle_deadline(self):
         with socket.socket() as listener:
@@ -94,7 +102,7 @@ class ProtocolTests(unittest.TestCase):
                 wire.read_frame(conn, end)
 
         self.exchange(first)
-        self.exchange(replay)
+        self.exchange(replay, server_error="authentication failed")
 
     def test_response_mac_and_request_mac_are_role_separated(self):
         self.assertNotEqual(

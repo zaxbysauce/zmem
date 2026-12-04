@@ -20,7 +20,9 @@ def load_backend():
     import embeddings
     import onnxruntime
 
-    embeddings._ensure_loaded()
+    # A worker startup is a read-side probe, not evidence that the local
+    # embedding path is degraded. Only local loads own the shared notice.
+    embeddings._ensure_loaded(notice=False)
     session = embeddings._session
     if (session is None or embeddings._tokenizer is None
             or embeddings._model_checksum_ok is not True):

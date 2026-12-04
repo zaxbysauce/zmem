@@ -59,6 +59,8 @@ def _load_endpoint(deadline: float) -> tuple[int, bytes]:
             discovered = exc
         except (OSError, RuntimeError, ValueError):
             discovered = WorkerError("unsafe-runtime-directory")
+        except Exception:
+            discovered = WorkerError("discovery-failed")
         finally:
             _discovery_slot.release()
         result.put_nowait(discovered)
@@ -150,8 +152,9 @@ def availability_status() -> dict:
             profile = embed_profiles.resolve_active_profile()
         except embed_profiles.ProfileError:
             profile = ""
+        requested = profile or embed_profiles.get_env_raw() or "unknown"
         return {"available": False, "reason": exc.code, "backend": "worker",
-                "profile": profile, "requested_profile": profile or "unknown",
+                "profile": profile, "requested_profile": requested,
                 "dim": embed_profiles.PROFILES.get(profile, {}).get("dim"),
                 "effective_lane": "lexical", "lane_reason": exc.code, "models_dir": None}
     return {**manifest, "available": True, "reason": "ok", "models_dir": None,
