@@ -3089,11 +3089,22 @@ channel that always survives.
 Retention is idempotent: candidates are keyed by a stable id, already-present
 ids are skipped, and the batch runs under a per-namespace lock, so repeated
 Stop/SessionEnd fires over one transcript add nothing on the second run. The
-`remember:` classifier is unanchored, so material that reads as quoted or
-machine-authored (a pasted answer, a project instruction file, a diff) is
-skipped rather than promoted as the user's own standing fact. The `decision`
-classification needs a `kind` field no wired adapter emits, so it is
-currently reachable only by callers that set `kind` explicitly.
+`remember:` classifier is unanchored, so quoted spans and text after the first
+paste marker are not considered; a correction before a marker is queued as the
+whole original message, pasted portion included. The rule deliberately refuses
+a self-quoted restatement of an earlier instruction (including a non-`remember:`
+one), a marker phrase in the user's own lead-in, a correction on a line after
+pasted material, and a correction following prose after a quote with no line
+break. Text that begins directly after the closing quote mark on the same line
+and whose only correction signal is the `no` opener written without a comma
+(`no matter ...`, `no doubt ...`, or a bare `No ...`) is treated as commentary
+on the quoted text and refused. A comma-backed `No, ...` and every other opener
+after a quote are kept; a comma-less `no` correction before the first quote or
+on a line of its own after a quote is kept as before. Declared residual: a
+genuine correction written directly after a quote on the same line as a bare
+`No ...` is refused, so write `No, ...` or put it on its own line.
+The `decision` classification needs a `kind` field no wired adapter emits, so
+it is currently reachable only by callers that set `kind` explicitly.
 
 ### convention-drift — surface conventions a queued correction contradicts (read-only)
 ```

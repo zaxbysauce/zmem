@@ -23,6 +23,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   preserves decisions and constraints (#515).
 
 ### Fixed
+- Quoted and pasted correction examples are excluded by the shared capture
+  rule; user corrections outside those spans remain reviewable except in the documented cases (README); comma-less
+  `no` directly after a quote on the same line is treated as commentary (issue #567).
 - Redact the value in a bare `pass` assignment at the start of a line.
   Mid-line status prose such as `all checks pass: ...` stays intact (#545).
 - Trusted-source repair refuses credential labels in the source excerpt or

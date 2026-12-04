@@ -328,6 +328,92 @@ def is_harvest_paste(text: str) -> bool:
                ("namespace", "type", "content", "signal")) >= 3
 
 
+_PASTE_MARKERS = (
+    "<<<zmem_untrusted_fence>>>", ">>>\n", "quoted from", "pasted from",
+    "verbatim:", "[system]", "<system-reminder>", "-----BEGIN",
+)
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]+"|\u201c[^\u201d\n]+\u201d')
+_LINE_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_LEADING_NONWORD_RE = re.compile(r"[\W_]+")
+
+
+def _blank_quoted_spans(text: str) -> str:
+    """Replace each supported quoted span with equal-length spaces."""
+    return _QUOTED_SPAN_RE.sub(lambda match: " " * len(match.group(0)), text)
+
+
+def _first_paste_marker(text: str) -> Optional[int]:
+    """Find the earliest case-insensitive paste marker in already-blanked text."""
+    lowered = text.lower()
+    first = None
+    for marker in _PASTE_MARKERS:
+        if marker == ">>>\n":
+            match = re.search(
+                r">>>(?:\r\n|[%s]|$)" % re.escape(_LINE_BREAKS), text)
+            position = match.start() if match else None
+        else:
+            position = lowered.find(marker)
+            if position < 0:
+                position = None
+        if position is not None and (first is None or position < first):
+            first = position
+    return first
+
+
+def _has_pattern(text: str) -> bool:
+    return bool(detect_patterns(text)[0])
+
+
+def _has_segment_pattern(segment: str, at_quote_end: bool) -> bool:
+    """Demote comma-less ``no`` only after a quote; bare-No corrections there are refused."""
+    classification = detect_patterns(segment)
+    if not classification[0]:
+        return False
+    if at_quote_end and classification[1] == "no," and not re.match(
+            r"no,", segment, re.IGNORECASE):
+        return False
+    return True
+
+
+def is_quoted_example(text: str) -> bool:
+    """Return True when a detected correction exists only in quoted/pasted text.
+
+    The original message remains intact for callers. Only quote spans are
+    blanked for finding the evaluated prefix; that prefix is checked whole and
+    in segments bounded by quote edges and line breaks, never punctuation.
+    """
+    quote_spans = [match.span() for match in _QUOTED_SPAN_RE.finditer(text)]
+    blanked = _blank_quoted_spans(text)
+    marker = _first_paste_marker(blanked)
+    end = len(blanked) if marker is None else marker
+    prefix = blanked[:end]
+
+    if not _has_pattern(text):
+        return False
+    if _has_pattern(prefix):
+        return False
+
+    cuts = {0, len(prefix)}
+    for start, stop in quote_spans:
+        if start < end:
+            cuts.add(start)
+            cuts.add(min(stop, end))
+    for match in re.finditer(r"\r\n|[%s]" % re.escape(_LINE_BREAKS), prefix):
+        cuts.add(match.start())
+        cuts.add(match.end())
+
+    points = sorted(cut for cut in cuts if 0 <= cut <= len(prefix))
+    quote_ends = {min(stop, end) for _start, stop in quote_spans}
+    for start, stop in zip(points, points[1:]):
+        segment = prefix[start:stop]
+        leading = _LEADING_NONWORD_RE.match(segment)
+        if leading:
+            segment = segment[leading.end():]
+        if segment and _has_segment_pattern(segment, start in quote_ends):
+            return False
+    return True
+
+
 def should_include_message(text: str) -> bool:
     """Check if a message should be included in correction detection.
 
@@ -359,7 +445,7 @@ def should_include_message(text: str) -> bool:
         if re.search(pattern, text):
             return False
 
-    return True
+    return not is_quoted_example(text)
 
 
 def render_rejection_section(rejections, detail_limit: int = 5) -> str:

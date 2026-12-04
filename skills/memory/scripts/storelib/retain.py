@@ -177,43 +177,6 @@ def _flatten_content(content: Any) -> Any:
     return content
 
 
-def _looks_like_pasted_third_party(text: str) -> bool:
-    """True when the text reads as quoted/pasted material, not a user assertion.
-
-    ``_detect_patterns`` matches ``remember:`` UNANCHORED and the live capture
-    path filters by message SHAPE only — never by provenance — so a pasted
-    answer, a project instruction file, a CI log or a diff that merely
-    CONTAINS the literal string was promoted to a ``class: explicit``
-    candidate at confidence 0.90.
-
-    The test is deliberately conservative, because the cost of a false
-    negative here is silently losing the highest-confidence class the feature
-    exists to catch. Only markers that are unambiguous evidence of a
-    QUOTED BLOCK count — not ordinary words a user might type. ("commit
-    message", "the following is" and "as stated in" all appear in perfectly
-    legitimate preferences, so none of them are markers.) A length alone never
-    rejects; a long turn that merely contains "remember:" is still the user
-    stating a preference.
-
-    This does not change the shared classifier, so the live capture path keeps
-    its established behaviour — it only gates the automatic, whole-transcript
-    extraction that this PR introduces.
-    """
-    return any(marker in text for marker in _PASTE_MARKERS)
-
-
-# Unambiguous quoted-block evidence. Deliberately short: each entry can only
-# appear when the message is quoting or transcribing foreign material.
-# Fenced code is NOT a marker -- "Remember: always run ```pnpm test``` before
-# pushing" is an ordinary developer preference, and dropping the highest
-# confidence class silently is worse than keeping a false positive a reviewer
-# can see and reject.
-_PASTE_MARKERS = (
-    "<<<zmem_untrusted_fence>>>", ">>>\n", "quoted from", "pasted from",
-    "verbatim:", "[system]", "<system-reminder>", "-----BEGIN",
-)
-
-
 def _has_decision_marker(text: str) -> bool:
     low = text.lower()
     return any(marker in low for marker in _DECISION_MARKERS)
@@ -292,15 +255,12 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
             continue
 
         if kind == "explicit" or detected_type == "explicit":
-            # Gate only the AUTOMATIC whole-transcript path: an unanchored
-            # "remember:" inside pasted third-party material is not the user
-            # asserting a standing preference.
-            if _looks_like_pasted_third_party(text):
-                cls = None
-                legacy = None
-            else:
-                cls = "explicit"
-                legacy = ("lesson", "remember:", 0.90, "correction", 120)
+            # Text detected as an explicit correction was admitted by the shared
+            # admission rule at intake, so it is the user's own instruction.
+            # (A hand-fed row with kind="explicit" and no detectable pattern is not
+            # filtered by that rule and is staged as given.)
+            cls = "explicit"
+            legacy = ("lesson", "remember:", 0.90, "correction", 120)
         elif kind == "decision" and _has_decision_marker(text):
             cls = "decision"
             legacy = ("decision", "decision", 0.70, "correction", 90)
