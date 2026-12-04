@@ -1348,10 +1348,10 @@ def _multi_hop_identifier(term: str) -> bool:
 
 def _multi_hop_clauses(query: str, limit: int, as_of: str | None) -> list[list[str]]:
     """Recognize only clearly separated interrogatives with distinct terms."""
-    # Quoted text can contain clause separators. Word-internal apostrophes
-    # in contractions and possessives do not delimit quoted text.
+    # Quoted text can contain clause separators. Permit apostrophes inside
+    # words and after a terminal s, while still rejecting opening quotes.
     if (limit < 2 or as_of or not query or
-            re.search(r"[\"`‘“”\n\r]|(?<!\w)['’]|['’](?!\w)", query)):
+            re.search(r"[\"`‘“”\n\r]|(?<!\w)['’]|(?<![sS])['’](?!\w)", query)):
         return []
     anchor, text = _multi_hop_prefix(query)
     if text.endswith("?"):

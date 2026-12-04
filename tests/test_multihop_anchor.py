@@ -25,6 +25,21 @@ class MultiHopAnchor(unittest.TestCase):
                 query = f"Where is {quoted} stored, and who approves BATCH-502?"
                 self.assertEqual(_multi_hop_clauses(query, 2, None), [])
 
+    def test_trailing_possessive_apostrophes_preserve_multihop(self):
+        from storelib.recall import _multi_hop_clauses
+
+        for possessive in ("operators'", "James’", "OPS’"):
+            with self.subTest(possessive=possessive):
+                query = f"Where is {possessive} ROUTE-417 stored, and who approves BATCH-502?"
+                self.assertEqual(len(_multi_hop_clauses(query, 2, None)), 2)
+                ids = {row["id"] for row in self.recall(query, "1")}
+                self.assertEqual(ids, {"mh-route-answer", "mh-approver-answer"})
+
+        for quoted in ("'where are the operators'", "‘where are the operators’"):
+            with self.subTest(quoted=quoted):
+                query = f"Where is {quoted} for ROUTE-417, and who approves BATCH-502?"
+                self.assertEqual(_multi_hop_clauses(query, 2, None), [])
+
     def setUp(self):
         self.case = fixture.MultiHopEvidenceAcceptance()
         self.case.setUp()
