@@ -359,11 +359,42 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
         entries, torn = _read_file(path)
         by_op = {r.get("op_id"): r for r in receipts
                  if isinstance(r, Mapping)}
+        # A retryable vector failure must stay queued, along with blocked
+        # descendants. Include the last receipt on still-pending entries so
+        # the relationship survives separately receipted flush chunks.
+        outcomes = {}
+        for entry in entries:
+            if entry.get("status") != "pending":
+                continue
+            op_id = entry.get("op_id")
+            outcome = by_op.get(op_id, entry.get("receipt"))
+            if isinstance(op_id, str) and isinstance(outcome, Mapping):
+                outcomes[op_id] = outcome
+        retryable = {op_id for op_id, outcome in outcomes.items()
+                     if outcome.get("status") == "rejected"
+                     and outcome.get("error") == "vector_preparation_retry"}
+        blocked_children: dict[str, list[str]] = {}
+        for entry in entries:
+            op_id, dependency = entry.get("op_id"), entry.get("depends_on")
+            if (entry.get("status") != "pending" or not isinstance(op_id, str)
+                    or not isinstance(dependency, str)):
+                continue
+            outcome = outcomes.get(op_id, {})
+            if (outcome.get("status") == "blocked"
+                    and outcome.get("error") == "dependency_not_committed"):
+                blocked_children.setdefault(dependency, []).append(op_id)
+        frontier = list(retryable)
+        while frontier:
+            for child in blocked_children.get(frontier.pop(), ()):
+                if child not in retryable:
+                    retryable.add(child)
+                    frontier.append(child)
         changed = False
         for entry in entries:
             receipt = by_op.get(entry.get("op_id"))
             if receipt is not None and entry.get("status") == "pending":
-                entry["status"] = receipt.get("status", "committed")
+                if entry.get("op_id") not in retryable:
+                    entry["status"] = receipt.get("status", "committed")
                 entry["receipt"] = {k: v for k, v in receipt.items()
                                     if k != "op_id"}
                 changed = True
@@ -401,12 +432,53 @@ def flush(principal: str, http, env=None,
     chosen id like ``local`` is unroutable at the hub in every auth mode
     and deadlocked the whole queue (review B1). Returns the LAST hub
     result, or None when nothing was pending."""
-    rows = pending(principal, env)
+    all_entries = _read_entries(queue_path(principal, env))
+    rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
         return None
     result: Optional[dict[str, Any]] = None
-    for start in range(0, len(rows), _FLUSH_CHUNK):
-        chunk = rows[start:start + _FLUSH_CHUNK]
+    # A transiently failed child can outlive its committed parent in the
+    # pending view. Replay the exact ancestor operations so the hub rebuilds
+    # its principal-scoped dependency and canonical-id map on this request.
+    # Leave ordinary first-pass chunking unchanged.
+    entries_by_id = {e.get("op_id"): e for e in all_entries
+                     if isinstance(e.get("op_id"), str)}
+    start = 0
+    while start < len(rows):
+        chunk = []
+        included = set()
+        while start < len(rows):
+            row = rows[start]
+            receipt = row.get("receipt") or {}
+            retry = (isinstance(receipt, Mapping)
+                     and (receipt.get("error") == "vector_preparation_retry"
+                          or (receipt.get("status") == "blocked"
+                              and receipt.get("error") == "dependency_not_committed")))
+            ancestors = []
+            if retry:
+                dependency = row.get("depends_on")
+                seen = {row.get("op_id")}
+                while dependency and dependency not in included:
+                    if not isinstance(dependency, str) or dependency in seen:
+                        return {"ok": False, "error": "dependency_replay_unavailable"}
+                    seen.add(dependency)
+                    ancestor = entries_by_id.get(dependency)
+                    if ancestor is None or ancestor.get("status") not in (
+                            "pending", "committed", "duplicate"):
+                        return {"ok": False, "error": "dependency_replay_unavailable"}
+                    ancestors.append(ancestor)
+                    dependency = ancestor.get("depends_on")
+                ancestors.reverse()
+            additions = [entry for entry in [*ancestors, row]
+                         if entry.get("op_id") not in included]
+            if len(chunk) + len(additions) > _FLUSH_CHUNK:
+                if chunk:
+                    break
+                return {"ok": False, "error": "dependency_replay_too_large"}
+            for entry in additions:
+                chunk.append(entry)
+                included.add(entry.get("op_id"))
+            start += 1
         ops = [{k: row.get(k) for k in
                 ("op_id", "op", "args", "depends_on", "client_seq")}
                for row in chunk]

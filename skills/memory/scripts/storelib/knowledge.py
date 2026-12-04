@@ -613,6 +613,63 @@ def _tombstone_pointer_rows(
     return n
 
 
+def prepare_link_pointer_embedding(
+    conn: sqlite3.Connection,
+    *,
+    target: str,
+    key: str,
+    version: int,
+    full_sha256: str,
+    summary: str,
+    locator: str | None = None,
+    date: str | None = None,
+    allow_worker: bool = True,
+):
+    """Prepare the exact pointer payload embedding before a write transaction.
+
+    Callers that already own a transaction (notably ops batches) should call
+    this before entering that transaction and pass the result to
+    ``link_pointer`` as ``_prepared_embedding``.
+    """
+    fields = validate_pointer_fields(
+        target=target, key=key, version=version, full_sha256=full_sha256,
+        summary=summary, date=date, locator=locator,
+    )
+    target, key = parse_ref(fields["logical_id"])
+    payload = build_payload(
+        target=target, key=key, version=fields["version"],
+        full_sha256=fields["full_sha256"], summary=fields["summary"],
+        date=fields["date"], verified=True,
+    )
+    return _write.prepare_add_embedding(
+        conn, content=payload, source_ref=fields["logical_id"],
+        tags=POINTER_TAG, capture_mode="manual", allow_worker=allow_worker,
+    )
+
+
+def _is_pointer_noop_candidate(
+    conn: sqlite3.Connection, namespace: str, source_ref: str,
+    version: int, full_sha256: str,
+) -> bool:
+    """Read-only hint to preserve the no-model path for an existing no-op.
+
+    This is never authoritative: link_pointer repeats CAS and immutable
+    version checks under its transaction before returning.
+    """
+    rows = _live_rows_for_ref(conn, namespace, source_ref)
+    verified = []
+    for row in rows:
+        parsed = parse_payload(row["content"])
+        if (parsed is not None and parsed["verified"]
+                and parsed["logical_id"] == row["source_ref"]):
+            verified.append(parsed)
+    return (
+        len(verified) == 1
+        and verified[0]["version"] == version
+        and verified[0]["full_sha256"] == full_sha256
+    )
+
+
 def link_pointer(
     conn: sqlite3.Connection,
     *,
@@ -626,6 +683,7 @@ def link_pointer(
     date: str | None = None,
     expected_row_id: str | None,
     now: str | None = None,
+    _prepared_embedding=None,
 ) -> dict:
     """Atomically create or advance the authoritative pointer for one ref.
 
@@ -669,6 +727,18 @@ def link_pointer(
         raise KnowledgeRefError(
             "expected_row_id must be a row id string or an explicit None "
             "for the initial create"
+        )
+
+    # Prepare model work before acquiring the pointer write lock. Preserve the
+    # historical no-model behavior for a stable immutable-version no-op; the
+    # subsequent locked checks remain authoritative if the database changes.
+    if (_prepared_embedding is None and not conn.in_transaction
+            and not _is_pointer_noop_candidate(
+                conn, namespace, source_ref, version, fields["full_sha256"])):
+        _prepared_embedding = prepare_link_pointer_embedding(
+            conn, target=target, key=key, version=fields["version"],
+            full_sha256=fields["full_sha256"], summary=fields["summary"],
+            locator=fields["locator"], date=fields["date"],
         )
 
     started_tx = False
@@ -821,6 +891,7 @@ def link_pointer(
             skip_dedup=True,
             link_attr_propagate=False,
             now=tx_now,
+            _prepared_embedding=_prepared_embedding,
             _knowledge_cap=_KNOWLEDGE_WRITE_CAPABILITY,
         )
         new_id = str(result)

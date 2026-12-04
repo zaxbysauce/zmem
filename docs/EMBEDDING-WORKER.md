@@ -3,8 +3,8 @@
 The worker keeps one verified MiniLM inference session resident for recall. It is
 opt-in and starts in the foreground. It listens on IPv4 loopback and runs under
 the same OS account as its clients. The worker serves inference only. Recall
-still queries its usual store, and writes and reembedding still use the local
-embedding pipeline. Fleet requests continue to use their configured hub.
+still queries its usual store. Writes and re-embedding use local inference by
+default. Fleet requests continue to use their configured hub.
 Requests and responses are authenticated with HMAC. The loopback transport
 carries plaintext, so keep the listener local to the host.
 
@@ -34,6 +34,12 @@ embedding data.
 In recall explanations, `hybrid` describes the selected configuration. Use the
 worker messages to confirm what happened on an individual recall. Doctor reports
 local write readiness and worker recall availability separately.
+
+Set `ZMEM_WRITE_EMBEDDING_WORKER=1` in the writing process to opt eligible
+writes into the same inference worker. If a worker request fails, the writer
+tries local inference under a per-user lease before it opens a SQLite write
+transaction. Temporary inference failures return a retryable write error.
+Re-embedding continues to run locally.
 
 The worker caps pending connections and runs one inference at a time. Recall
 can fall back during local contention. If `protocol-error` persists after an

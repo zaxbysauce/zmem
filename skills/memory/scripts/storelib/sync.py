@@ -26,6 +26,7 @@ from storelib.entity import link_memory_entities, relink_memory, split_tag_token
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
 from storelib.state_expiry import validate_inject_until
+from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
 from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
 # payloads. storelib.knowledge imports storelib.write only, so this import
@@ -1564,7 +1565,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                  capture_mode: str | None = None,
                  dedup_cache: dict | None = None,
                  preserve_ids: bool = False,
-                 quarantine_ledger: bool = True) -> str:
+                 quarantine_ledger: bool = True,
+                 prepared=None) -> str:
     """Apply one VALIDATED JSONL sync row (a _validate_sync_row result) to the
     local store.
 
@@ -1617,15 +1619,39 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
     applied_count = obj.get("applied_count", 0)
     violated_count = obj.get("violated_count", 0)
 
+    # Stage inference before obtaining SQLite's writer lock.  These reads are
+    # only an optimization: the row and purge checks are repeated under the
+    # lock below.  Run exactly the same capture policy first so unsanitized
+    # auto-capture content is never sent to the embedding provider.
+    if (prepared is None and not conn.in_transaction and not superseded_at
+            and not preserve_ids and not obj.get("_peer_no_dedup")
+            and not _has_knowledge_prefix(source_ref)):
+        preexisting = conn.execute(
+            "SELECT 1 FROM memory WHERE id=?", (mid,),
+        ).fetchone()
+        if preexisting is None and not _is_purged(conn, mid):
+            try:
+                effective, _, _, _ = apply_capture_policy(
+                    content=content, source_ref=source_ref, tags=tags,
+                    capture_mode=capture_mode,
+                )
+            except CapturePolicyRefusal:
+                # The normal locked path owns refusal/quarantine accounting.
+                pass
+            else:
+                if len(effective) <= INGEST_MAX_CONTENT_CHARS:
+                    from storelib import write as _write
+                    prepared = prepare_embedding(
+                        conn, effective, embeddings_module=_write._embeddings,
+                    )
+
     # Existing-local-row short-circuit FIRST (issue #35 refinement): an id
     # already present locally is NEVER content-overwritten by a sync import --
     # the only thing it can receive is a tombstone. So resolve that path before
     # paying for capture policy (which only matters for rows we will actually
-    # INSERT). This read-only SELECT runs under the writer lease held for the
-    # whole ingest command, so there is no concurrent-writer race between this
-    # probe and the BEGIN below. Capture policy thus applies ONLY to genuinely
-    # new rows (live inserts + tombstoned-history inserts) -- exactly the rows
-    # whose content/tags/source_ref will be written to disk.
+    # INSERT). The authoritative check below is under the transaction; the
+    # earlier probe only avoids preparing vectors for rows already present.
+    # Capture policy is re-applied here before any genuinely new row is stored.
     started_tx = False
     try:
         if not conn.in_transaction:
@@ -1848,9 +1874,14 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             # unverified row; the handler's relink owns folding them later.
             existing, _sim, emb = None, None, None
         else:
+            if prepared is None:
+                raise VectorPreparationUnavailable(
+                    "ingest dedup requires an embedding prepared before the "
+                    "caller-owned transaction; retry with a prepared embedding"
+                )
             existing, _sim, emb, _legacy_det = _detect_duplicate_subject(
                 conn, content, namespace, dedup_cache=dedup_cache,
-                tags=tags, type_=type_,
+                tags=tags, type_=type_, prepared=prepared,
             )
             if _legacy_det and existing is not None:
                 # Legacy 4-arg detector (patched stub): apply the issue #376
@@ -1998,8 +2029,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         # Primary warning site for the ingest live-row insert (moved out of
         # _detect_duplicate so a no-op duplicate add cannot consume the one-time
         # flag). See _warn_degraded_embeddings_once.
-        if emb is None:
-            _warn_degraded_embeddings_once(content)
+        if emb is None and prepared is not None:
+            _warn_degraded_embeddings_once(content, diagnostic=prepared.availability)
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,
@@ -2092,7 +2123,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
 def _detect_duplicate_subject(
     conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None,
+    tags=None, type_=None, prepared=None,
 ):
     """Issue #376: call the currently-installed ``_detect_duplicate`` with
     identity inputs when its signature accepts them.
@@ -2109,7 +2140,7 @@ def _detect_duplicate_subject(
     from storelib.write import call_detect_duplicate
     existing, sim, emb, legacy = call_detect_duplicate(
         _detect_duplicate, conn, content, namespace, dedup_cache=dedup_cache,
-        tags=tags, type_=type_, emit=True,
+        tags=tags, type_=type_, emit=True, prepared=prepared,
     )
     return existing, sim, emb, legacy
 
@@ -3329,6 +3360,10 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                                       dedup_cache=dedup_cache,
                                       pair_expiry=_pair,
                                       pair_outcome=_pair_out)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                # Retryable inference failures do not make the input malformed.
+                # _ingest_row has already rolled back its own transaction.
+                raise
             except Exception as e:
                 # A row that raises mid-apply must not abort the file and silently
                 # drop every row after it. Roll back first: _ingest_row commits at

@@ -103,6 +103,8 @@ from storelib.entity import (
     build_entity_card_text,
     card_config_from_env,
     card_matches_content,
+    card_source_ref,
+    card_watermark_tag,
     extract_entities,
     link_memory_entities,
     live_card_row,
@@ -128,6 +130,8 @@ from storelib.write import (
     _clear_occurrence,
     _update_fold_threshold,
     add_memory,
+    prepare_add_embedding,
+    prepare_update_embedding,
     supersede_memory,
     update_memory,
 )
@@ -737,6 +741,12 @@ def refresh_entity_cards(
             counts[action] += 1
             continue
         try:
+            prepared = None
+            if action != "removed":
+                prepared = prepare_add_embedding(
+                    conn, content=content, source_ref=card_source_ref(eid),
+                    tags=card_watermark_tag(content), capture_mode="manual",
+                )
             with _scoped_tx(conn):
                 if action == "removed":
                     # F-4(c): the plan's live_id was read BEFORE this
@@ -756,7 +766,8 @@ def refresh_entity_cards(
                 else:
                     refresh_entity_card(
                         conn, entity_id=eid, content=content, taint=taint,
-                        now=ts)
+                        now=ts, _prepared_embedding=prepared,
+                        _source_config=(min_mentions, top_n))
         except ValueError as exc:
             # F-4(b): per-entity isolation. ContentTooLarge (a >64KiB card),
             # a stale-plan supersede refusal, a config-derived ValueError —
@@ -1082,7 +1093,20 @@ def organize(
             comp["would_count"] += 1
             continue
         try:
+            prepared = prepare_update_embedding(
+                conn, mid=mid, content=compressed, tags=keeper["tags"],
+                source_ref=keeper["source_ref"], capture_mode="auto",
+            )
             with _scoped_tx(conn):
+                # Compression was derived from this snapshot; do not overwrite
+                # a keeper changed by another writer while embedding ran.
+                current = conn.execute(
+                    "SELECT content, tags, source_ref, signal, confidence FROM memory "
+                    "WHERE id=? AND superseded_at IS NULL", (mid,),
+                ).fetchone()
+                if current is None or tuple(current) != tuple(keeper):
+                    comp["skipped"] += 1
+                    continue
                 result_id, created_new = update_memory(
                     conn, mid=mid, content=compressed,
                     tags=keeper["tags"], source_ref=keeper["source_ref"],
@@ -1090,7 +1114,7 @@ def organize(
                     # Issue #77: synthesized rows declare their policy — auto
                     # (redact secret-like content, refuse credential-shaped refs)
                     # rather than inheriting the manual default / ambient env.
-                    capture_mode="auto",
+                    capture_mode="auto", _prepared_embedding=prepared,
                 )
                 if created_new:
                     _copy_merged_from(conn, mid, result_id)
@@ -1159,6 +1183,10 @@ def organize(
             continue
         if existing:
             try:
+                prepared = prepare_update_embedding(
+                    conn, mid=existing["id"], content=bullets, tags=SUMMARY_TAGS,
+                    source_ref=src_ref, capture_mode="auto",
+                )
                 with _scoped_tx(conn):
                     result_id, created_new = update_memory(
                         conn, mid=existing["id"], content=bullets, type_="fact",
@@ -1168,7 +1196,7 @@ def organize(
                         capture_mode="auto",
                         # F-004: a summary's tags are a structural marker, not
                         # content tags — never evolve them onto user neighbors.
-                        link_attr_propagate=False,
+                        link_attr_propagate=False, _prepared_embedding=prepared,
                     )
                     if created_new:
                         # Pin the 7.3 EXACT-tags contract back (capture policy may
@@ -1194,6 +1222,10 @@ def organize(
                 continue
         else:
             try:
+                prepared = prepare_add_embedding(
+                    conn, content=bullets, tags=SUMMARY_TAGS,
+                    source_ref=src_ref, capture_mode="auto",
+                )
                 with _scoped_tx(conn):
                     new_id = add_memory(
                         conn, namespace=ns, type_="fact", content=bullets,
@@ -1201,7 +1233,7 @@ def organize(
                         confidence=SUMMARY_CONFIDENCE,
                         # Issue #77: synthesized summary rows declare auto policy.
                         capture_mode="auto",
-                        link_attr_propagate=False,
+                        link_attr_propagate=False, _prepared_embedding=prepared,
                     )
                     row = conn.execute(
                         "SELECT content FROM memory WHERE id=?", (new_id,)

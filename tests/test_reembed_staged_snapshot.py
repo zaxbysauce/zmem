@@ -1,0 +1,98 @@
+#!/usr/bin/env python
+"""Staged reembed must not lock writers during inference or apply stale work."""
+import os
+import sqlite3
+import sys
+import unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _store_guard  # noqa: F401
+import test_reembed as fixtures
+
+
+class StagedReembedTests(fixtures.ReembedBase):
+    def fingerprint(self):
+        rows = [tuple(row) for row in self._conn.execute(
+            "SELECT id,content,embedding,embedding_model,embedded_at "
+            "FROM memory ORDER BY id")]
+        meta = [tuple(row) for row in self._conn.execute("SELECT key,value FROM meta ORDER BY key")]
+        ddl = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='memory_vec'").fetchone()
+        vectors = []
+        if ddl:
+            vectors = [tuple(row) for row in self._conn.execute(
+                "SELECT rowid,memory_id,embedding FROM memory_vec ORDER BY rowid")]
+        return rows, meta, tuple(ddl) if ddl else None, vectors
+
+    def test_concurrent_writer_commits_during_inference_and_invalidates_snapshot(self):
+        for rebuild_all in (False, True):
+            with self.subTest(rebuild_all=rebuild_all):
+                self._conn.execute("DELETE FROM memory")
+                self._conn.commit()
+                self.seed(2)
+                stub = self.patch_stub(dim=384)
+                original = stub.embed_text
+                writer_result = []
+
+                def embedding_with_writer(text):
+                    if not writer_result:
+                        other = sqlite3.connect(str(self.store_path), timeout=0.2)
+                        try:
+                            other.execute("UPDATE memory SET content=? WHERE id='row0'",
+                                          ("concurrent edit",))
+                            other.commit()
+                        finally:
+                            other.close()
+                        writer_result.append(self.fingerprint())
+                    return original(text)
+
+                stub.embed_text = embedding_with_writer
+                rc = self.R.reembed_embeddings(self._conn, rebuild_all=rebuild_all)
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(writer_result), 1)
+                self.assertEqual(self.fingerprint(), writer_result[0])
+
+    def test_apply_error_rolls_back_all_mutations(self):
+        for rebuild_all in (False, True):
+            with self.subTest(rebuild_all=rebuild_all):
+                self._conn.execute("DELETE FROM memory")
+                self._conn.commit()
+                self.seed(2)
+                self.patch_stub(dim=384)
+                self._conn.execute(
+                    "CREATE TRIGGER fail_reembed BEFORE UPDATE OF embedding ON memory "
+                    "WHEN NEW.id='row1' BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+                self._conn.commit()
+                before = self.fingerprint()
+                try:
+                    rc = self.R.reembed_embeddings(self._conn, rebuild_all=rebuild_all)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(self.fingerprint(), before)
+                finally:
+                    self._conn.execute("DROP TRIGGER fail_reembed")
+                    self._conn.commit()
+
+    def test_embed_failure_preserves_backfill_as_well_as_rebuild(self):
+        for rebuild_all in (False, True):
+            with self.subTest(rebuild_all=rebuild_all):
+                self._conn.execute("DELETE FROM memory")
+                self._conn.commit()
+                self.seed(2)
+                self.patch_stub(dim=384, fail_after=1)
+                before = self.fingerprint()
+                self.assertEqual(self.R.reembed_embeddings(
+                    self._conn, rebuild_all=rebuild_all), 1)
+                self.assertEqual(self.fingerprint(), before)
+
+    def test_caller_transaction_is_not_committed(self):
+        self.patch_stub(dim=384)
+        self.seed(1)
+        self._conn.execute("UPDATE memory SET content='uncommitted' WHERE id='row0'")
+        self.assertEqual(self.R.reembed_embeddings(self._conn, rebuild_all=True), 1)
+        self.assertTrue(self._conn.in_transaction)
+        self._conn.rollback()
+        self.assertNotEqual(self._conn.execute(
+            "SELECT content FROM memory WHERE id='row0'").fetchone()[0], 'uncommitted')
+
+
+if __name__ == '__main__':
+    unittest.main()
