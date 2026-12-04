@@ -1087,7 +1087,10 @@ def _warn_degraded_embeddings_once(content: str) -> None:
     _degraded_embedding_warned = True
     if _embeddings:
         try:
-            st = _embeddings.availability_status()
+            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+                st = _embeddings.availability_status(purpose="write")
+            else:
+                st = _embeddings.availability_status()
         except Exception:
             st = None
         if st and not st.get("available"):
@@ -1165,8 +1168,13 @@ def _detect_duplicate(
     (#36 M9). ``add_memory`` passes None (single-row path, unchanged).
     """
     emb = None
-    if _embeddings and _embeddings.is_available():
-        emb = _embeddings.embed_text(content)
+    if _embeddings:
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            available = _embeddings.is_available(purpose="write")
+        else:
+            available = _embeddings.is_available()
+        if available:
+            emb = _embeddings.embed_text(content)
     # NOTE: the degraded-embedding warning is NOT emitted here. _detect_duplicate
     # is called before dedup resolution, so warning here would fire (and consume
     # the one-time-per-process flag) even on a duplicate add that inserts NO new

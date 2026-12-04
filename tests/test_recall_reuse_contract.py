@@ -62,7 +62,8 @@ import storelib.write as write_mod  # noqa: E402
 from storelib.recall import recall_memory  # noqa: E402
 
 ENV_NAMES = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODEL_AUTODOWNLOAD",
-             "ZMEM_EMBED_PROFILE", rr.SERVE_ENV, rr.TTL_ENV,
+             "ZMEM_EMBED_PROFILE", "ZMEM_EMBEDDING_WORKER", "ZMEM_EMBEDDING_WORKER_DIR",
+             rr.SERVE_ENV, rr.TTL_ENV,
              rr.REFRESH_ENV, rr.OBSERVE_ENV, "ZMEM_FENCE_TOKEN")
 
 
@@ -71,6 +72,10 @@ class _ReuseBase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-reuse-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self._saved = {n: os.environ.get(n) for n in ENV_NAMES}
+        # Isolate both worker modes before opening the store or invoking any
+        # inference path; inherited worker settings can alter routing.
+        os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+        os.environ.pop("ZMEM_EMBEDDING_WORKER_DIR", None)
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
         os.environ["ZMEM_DATA"] = str(self.tmp)
         os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
@@ -545,11 +550,35 @@ class ABPins(_ReuseBase):
         self.assertEqual(out_off, out_on)
 
 
+class WorkerModeFingerprint(_ReuseBase):
+    def test_public_recall_worker_configuration_invalidates_cached_result(self):
+        from unittest.mock import patch
+
+        self._serving()
+        os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+        os.environ["ZMEM_EMBEDDING_WORKER_DIR"] = str(self.tmp / "worker-a")
+        self._recall(hybrid=True)
+        misses = rr.reuse_stats().get("misses", 0)
+        # Count real recall routing without a live worker dependency.
+        with patch.object(recall_mod, "_worker_recall_embedding",
+                          return_value=None) as worker_route:
+            os.environ["ZMEM_EMBEDDING_WORKER"] = "1"
+            self._recall(hybrid=True)
+            worker_route.assert_called_once_with("beacon")
+            self._recall(hybrid=True)
+            self.assertEqual(rr.reuse_stats()["hits"], 1)
+            worker_route.reset_mock()
+            os.environ["ZMEM_EMBEDDING_WORKER_DIR"] = str(self.tmp / "worker-b")
+            self._recall(hybrid=True)
+            worker_route.assert_called_once_with("beacon")
+        self.assertEqual(rr.reuse_stats().get("misses", 0), misses + 2)
+
+
 def _run(selectors: list[str]) -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for cls in (HitPath, EffectReplay, CoalesceTests, FailureNotCached,
-                ABPins):
+                ABPins, WorkerModeFingerprint):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     if selectors:
         filtered = unittest.TestSuite()

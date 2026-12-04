@@ -537,15 +537,19 @@ def _check_available() -> bool:
     return ok
 
 
-def _ensure_loaded():
+def _ensure_loaded(*, notice=True):
     """Lazy-load the ONNX session and tokenizer. Called on first embed."""
     global _session, _tokenizer, _model_available, _model_checksum_ok, _model_load_failed, _checksum_failed_artifact
     if _session is not None:
         return
     if current_profile_name() == "fake":
         return  # fake embeds never touch the session/tokenizer stack
+    def report_degraded(reason=None):
+        if notice:
+            _maybe_notice_degraded(reason)
+
     if not _check_available():
-        _maybe_notice_degraded()
+        report_degraded()
         return
     import onnxruntime as ort
     from tokenizers import Tokenizer
@@ -573,7 +577,7 @@ def _ensure_loaded():
         # Unreadable model file: availability_status() reports this as a
         # checksum mismatch via the _model_checksum_ok=False ladder — pin the
         # same slug here so the notice vocabulary stays single-sourced.
-        _maybe_notice_degraded("model_checksum_mismatch")
+        report_degraded("model_checksum_mismatch")
         return
     if actual_sha != _MODEL_SHA256:  # call-time attr: tests patch it
         _model_available = False
@@ -590,7 +594,7 @@ def _ensure_loaded():
             )
         except Exception:
             pass
-        _maybe_notice_degraded()
+        report_degraded()
         return
     # Tokenizer pin (#418): read tokenizer.json ONCE and verify the digest of
     # the SAME buffer the Tokenizer is constructed from below — the #36 M15
@@ -605,7 +609,7 @@ def _ensure_loaded():
         _model_available = False
         _model_checksum_ok = False
         _checksum_failed_artifact = "tokenizer"
-        _maybe_notice_degraded("model_checksum_mismatch")
+        report_degraded("model_checksum_mismatch")
         return
     if tok_actual != _TOKENIZER_SHA256:  # call-time attr: tests patch it
         _model_available = False
@@ -625,7 +629,7 @@ def _ensure_loaded():
             )
         except Exception:
             pass
-        _maybe_notice_degraded()
+        report_degraded()
         return
     # Load the session + tokenizer. A digest-VERIFIED but still unloadable
     # artifact (unparseable ONNX, broken tokenizers install) must fail OPEN to
@@ -658,10 +662,10 @@ def _ensure_loaded():
             )
         except Exception:
             pass
-        _maybe_notice_degraded()
+        report_degraded()
 
 
-def embed_text(text: str) -> bytes | None:
+def _embed_text_local(text: str) -> bytes | None:
     """Generate an L2-normalized embedding blob for the given text.
 
     Dimensions follow the active profile: 384-d (1536 bytes) for `minilm`,
@@ -702,6 +706,35 @@ def embed_text(text: str) -> bytes | None:
     return struct.pack(f"{_MODEL_DIM}f", *pooled[0])
 
 
+def _embedding_worker_enabled() -> bool:
+    """Return whether this process explicitly opted into the local worker."""
+    return os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+
+
+def _worker_diagnostics_enabled(purpose: str | None) -> bool:
+    """Availability may consult the worker for its default and recall surfaces."""
+    return _embedding_worker_enabled() and purpose in (None, "recall")
+
+
+def embed_text(text: str, *, purpose: str | None = None) -> bytes | None:
+    """Generate an embedding, routing only explicit recall work to the worker."""
+    if purpose == "recall" and _embedding_worker_enabled():
+        if not text or not text.strip():
+            return None
+        try:
+            import embedding_client
+
+            return embedding_client.embed(text)
+        except Exception:
+            # The fallback reason must not contain query or exception data.
+            try:
+                print("[zmem] embedding-worker=fallback reason=client-error", file=sys.stderr)
+            except OSError:
+                pass
+            return None
+    return _embed_text_local(text)
+
+
 def cosine_similarity_from_blob(blob1: bytes, blob2: bytes) -> float:
     """Compute cosine similarity between two float32 blobs."""
     import numpy as np
@@ -713,16 +746,31 @@ def cosine_similarity_from_blob(blob1: bytes, blob2: bytes) -> float:
     return float(np.dot(v1, v2))
 
 
-def is_available() -> bool:
+def is_available(*, purpose: str | None = None) -> bool:
     """Public API: check if embeddings are available without loading the model."""
+    if _worker_diagnostics_enabled(purpose):
+        try:
+            import embedding_client
+
+            return bool(embedding_client.availability_status().get("available"))
+        except Exception:
+            return False
     return _check_available()
 
 
-def availability_status() -> dict:
+def availability_status(*, purpose: str | None = None) -> dict:
     """Public availability diagnostic (issue #473): the base report plus the
     effective ONNX resource policy (`resource_options` key — caps, spin
     policy, and any invalid env overrides recorded by the last policy
     resolution)."""
+    if _worker_diagnostics_enabled(purpose):
+        try:
+            import embedding_client
+
+            return embedding_client.availability_status()
+        except Exception:
+            return {"available": False, "reason": "worker_unavailable"}
+
     base = _availability_status_impl()
     # Keep the requested profile distinct from the backend that recall can
     # actually use.  In particular, an unset profile means MiniLM, while an
@@ -731,7 +779,7 @@ def availability_status() -> dict:
     try:
         requested_profile = _profiles.resolve_active_profile()
     except _profiles.ProfileError:
-        requested_profile = str(base.get("profile") or "").strip().lower() or "unknown"
+        requested_profile = str(_profiles.get_env_raw() or "").strip().lower() or "unknown"
     available = base.get("available") is True
     base["requested_profile"] = requested_profile
     # Presence does not verify model loading or the store's vector lane.
@@ -1013,7 +1061,7 @@ def _maybe_notice_degraded(fallback_reason: str | None = None) -> None:
     one (pinned by test_notice_failure_does_not_break_fts_recall).
     """
     try:
-        st = availability_status()
+        st = availability_status(purpose="write")
         reason = st.get("reason") or fallback_reason
         if reason and reason != "ok":
             degraded_notice(reason)

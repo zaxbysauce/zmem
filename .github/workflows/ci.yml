@@ -404,6 +404,12 @@ jobs:
               echo "=== $f (skipped here: dependency-enforcing smoke test runs in test-embeddings) ==="
               continue
             fi
+            # These frozen worker-footprint probes require the ML runtime to
+            # be importable; their authoritative run is in test-embeddings.
+            if [ "$f" = "tests/test_worker_client_footprint.py" ]; then
+              echo "=== $f (runs in test-embeddings with ML dependencies) ==="
+              continue
+            fi
             # Issue #473 byte-parity gate: model-dependent by design — its
             # class-level SkipTest on a model-absent runner reports "Ran 0
             # tests", which this loop's zero-tests gate correctly treats as
@@ -760,6 +766,9 @@ jobs:
         run: |
           set -e
           python -m unittest -v tests/test_embeddings_ci.py
+      - name: Run worker client footprint and ML import contracts
+        shell: bash
+        run: python tests/test_worker_client_footprint.py -v
       - name: Run vec-gated suites under sqlite-vec (issue #77)
         # These suites hand-craft minilm-shaped (384-dim) vectors, so they
         # need the DEFAULT embed profile's column dimension — the job-level
