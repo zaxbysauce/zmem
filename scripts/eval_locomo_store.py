@@ -322,7 +322,8 @@ def retrieve(
                             rendered_peak_tokens = max(rendered_peak_tokens, rendered_tokens)
                             if score_state["count"] > _COMPARISON_CANDIDATE_QUOTA:
                                 raise RuntimeError(
-                                    "LoCoMo candidate scoring exceeded the shared 500-candidate quota"
+                                    "LoCoMo candidate scoring exceeded the shared "
+                                    f"{_COMPARISON_CANDIDATE_QUOTA}-candidate quota"
                                 )
                         observations.append(observation)
                     if comparison_arm is None:

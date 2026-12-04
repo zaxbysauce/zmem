@@ -10,6 +10,21 @@ import test_multihop_evidence as fixture
 
 
 class MultiHopAnchor(unittest.TestCase):
+    def test_word_internal_apostrophes_preserve_multihop(self):
+        from storelib.recall import _multi_hop_clauses
+
+        for apostrophe in ("'", "’"):
+            with self.subTest(apostrophe=apostrophe):
+                query = f"Where{apostrophe}s ROUTE-417 stored, and who approves BATCH-502?"
+                self.assertEqual(len(_multi_hop_clauses(query, 2, None)), 2)
+                ids = {row["id"] for row in self.recall(query, "1")}
+                self.assertEqual(ids, {"mh-route-answer", "mh-approver-answer"})
+
+        for quoted in ("'ROUTE-417'", "‘ROUTE-417’", '"ROUTE-417"', "`ROUTE-417`"):
+            with self.subTest(quoted=quoted):
+                query = f"Where is {quoted} stored, and who approves BATCH-502?"
+                self.assertEqual(_multi_hop_clauses(query, 2, None), [])
+
     def setUp(self):
         self.case = fixture.MultiHopEvidenceAcceptance()
         self.case.setUp()

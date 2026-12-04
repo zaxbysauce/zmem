@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c5aa44466fce8ade9ac2c5a28e42477c25798791e8ad4e7124aa5ab1a91f59f3",
+  "digest": "0ca0453a45a2b7c17a0c24dfb71e06af52f0bee1f87434695d51aec4b157ab31",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -71,7 +71,7 @@
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "8323141ca4044e90e51277e6b12e5763c7a0ac6b09d9790a27c75dc7db5181db",
     "scripts/eval_locomo.py": "5cfb9985d6cad1e44d0e33797beec7a3723c895f560434a09df90f4a3500616f",
-    "scripts/eval_locomo_store.py": "b868e253b00e327f9b5489786d367a5ba56e6e8d621c596fcf64f2f9ebe52aa2",
+    "scripts/eval_locomo_store.py": "fd9a1377c59a9c393449f20417a6845ce81c45f1950eed592f5c44d4735f1a38",
     "scripts/eval_replay.py": "9ae986efa10c6d991f0084cabe99656647e5aa2abb5526fcad8e4c12d27d208f",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",
@@ -172,7 +172,7 @@
     "skills/memory/scripts/storelib/purge.py": "a95326ce9f7e0343203f478ec855792f42e1d5a98a9bc3e26ad6d46b99de99e9",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
     "skills/memory/scripts/storelib/readonly.py": "dc0c14ae1de6b482793a9f1e7ffa78ec0097e303ef585321f173c6b4220949b8",
-    "skills/memory/scripts/storelib/recall.py": "4a8b85e4bd2980eb0d99144814661062e541559155e59a0981213fb926280926",
+    "skills/memory/scripts/storelib/recall.py": "6a9a59a61601c1f5df44dd90125d1658adc511a42b4648ace025a317ef08e6b6",
     "skills/memory/scripts/storelib/recall_reuse.py": "1ad8fdd86f194cc3bdb165ac1a7b36a547135aedd5db0c278b3b6a58e72fd20b",
     "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
     "skills/memory/scripts/storelib/remote_gate.py": "63760d74a3bab8780e2e473aeb88ade05916e281cd18b9cf9a6f8b46973d6a07",
