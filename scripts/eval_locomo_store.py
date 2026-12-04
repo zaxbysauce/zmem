@@ -1,11 +1,14 @@
-"""Run one LoCoMo lexical retrieval arm in a private, throwaway zmem store."""
+"""Run isolated LoCoMo retrieval arms in private, throwaway zmem stores."""
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sqlite3
 import sys
 import tempfile
+import time
 from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -13,6 +16,10 @@ from pathlib import Path
 
 _STORE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 _FIXTURE_TIME = "2026-01-01T00:00:00Z"
+_COMPARISON_ARMS = frozenset({"lexical", "hybrid", "matched", "multihop"})
+_COMPARISON_ARM_CAP = 100
+_COMPARISON_CANDIDATE_QUOTA = 5 * _COMPARISON_ARM_CAP
+_MAX_WORKER_REPORT_BYTES = 8 * 1024 * 1024
 
 
 def _turn_content(turn: dict) -> str:
@@ -24,7 +31,11 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
-def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]:
+def retrieve(
+    history: list[dict], queries: list[dict], top_k: int, *,
+    comparison_arm: str | None = None, token_budget: int | None = None,
+    model_dir: str | None = None,
+) -> list[dict] | dict:
     """Index dialogue turns and return ranked stable IDs for scoped questions.
 
     The evaluator calls this once in a fresh process. zmem freezes the store
@@ -34,6 +45,21 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
         raise RuntimeError("LoCoMo retrieval requires a fresh zmem process")
     if type(top_k) is not int or not 1 <= top_k <= 50:
         raise ValueError("top_k must be an integer between 1 and 50")
+    if comparison_arm is not None and comparison_arm not in _COMPARISON_ARMS:
+        raise ValueError(f"unknown comparison arm: {comparison_arm}")
+    if comparison_arm is not None and (type(token_budget) is not int or token_budget <= 0):
+        raise ValueError("comparison token_budget must be a positive integer")
+    if comparison_arm == "hybrid" and model_dir is None:
+        return {
+            "status": "unavailable",
+            "unavailable_reason": (
+                "hybrid retrieval requires --model-dir with a preinstalled minilm "
+                "model; automatic downloads are disabled"
+            ),
+            "observations": [],
+            "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+            "latency_samples_ms": [],
+        }
 
     with tempfile.TemporaryDirectory(prefix="zmem-locomo-store-") as directory:
         scratch = Path(directory)
@@ -41,16 +67,32 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
         original_env = {key: value for key, value in os.environ.items() if key.startswith("ZMEM_")}
         for key in original_env:
             del os.environ[key]
-        os.environ.update(
+        profile = "locomo-lexical-only"
+        models_dir = str(scratch / "no-models")
+        env_updates = dict(
             ZMEM_STORE=str(store),
             ZMEM_DATA=str(scratch),
             ZMEM_MODEL_AUTODOWNLOAD="0",
-            ZMEM_MODELS_DIR=str(scratch / "no-models"),
+            ZMEM_MODELS_DIR=models_dir,
             # The library treats an unregistered profile as unavailable,
             # before probing native model dependencies.
-            ZMEM_EMBED_PROFILE="locomo-lexical-only",
+            ZMEM_EMBED_PROFILE=profile,
             ZMEM_TRANSPORT_MODE="local",
         )
+        if comparison_arm is not None:
+            env_updates["ZMEM_INJECT_TOKEN_BUDGET"] = str(token_budget)
+            for name in ("FTS", "VEC", "ENTITY", "GRAPH", "TEMPORAL"):
+                env_updates[f"ZMEM_ARM_CAP_{name}"] = str(_COMPARISON_ARM_CAP)
+            if comparison_arm in {"matched", "multihop"}:
+                env_updates["ZMEM_MULTI_HOP_EVIDENCE"] = (
+                    "matched" if comparison_arm == "matched" else "1"
+                )
+            if comparison_arm == "hybrid" and model_dir is not None:
+                profile = "minilm"
+                models_dir = str(Path(model_dir).expanduser().resolve())
+                env_updates["ZMEM_EMBED_PROFILE"] = profile
+                env_updates["ZMEM_MODELS_DIR"] = models_dir
+        os.environ.update(env_updates)
         sys.path.insert(0, str(_STORE_SCRIPTS))
         try:
             # Imports below must see the effective scratch configuration.
@@ -80,6 +122,9 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
                             }
                             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     # Strict import preserves source IDs and avoids add-time link generation.
+                    if comparison_arm == "hybrid":
+                        os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
+                        os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
                     rc = sync.cmd_ingest_jsonl_strict(
                         conn, in_path=str(source), source_ref=None, capture_mode="manual",
                     )
@@ -91,16 +136,119 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
                     if stored != expected:
                         raise RuntimeError("LoCoMo strict import did not preserve all turn IDs and content")
 
+                    if comparison_arm == "hybrid":
+                        # Keep ingestion deterministic and lexical, then use the
+                        # store's existing re-embed batch path against the
+                        # explicitly pinned, read-only model directory.
+                        from embeddings import availability_status
+
+                        os.environ["ZMEM_EMBED_PROFILE"] = "minilm"
+                        os.environ["ZMEM_MODELS_DIR"] = str(
+                            Path(model_dir).expanduser().resolve()
+                        )
+                        model_status = availability_status()
+                        if model_status.get("available") is not True:
+                            reason = str(model_status.get("reason") or "unavailable")
+                            return {
+                                "status": "unavailable",
+                                "unavailable_reason": (
+                                    f"configured minilm model unavailable: {reason}; "
+                                    "automatic downloads are disabled"
+                                ),
+                                "observations": [],
+                                "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                                "latency_samples_ms": [],
+                            }
+                        try:
+                            reembed_rc = recall.reembed_embeddings(conn, batch=64)
+                        except (OSError, RuntimeError, sqlite3.Error) as exc:
+                            return {
+                                "status": "unavailable",
+                                "unavailable_reason": (
+                                    "configured minilm vectors could not be prepared "
+                                    f"({type(exc).__name__})"
+                                ),
+                                "observations": [],
+                                "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                                "latency_samples_ms": [],
+                            }
+                        if reembed_rc:
+                            return {
+                                "status": "unavailable",
+                                "unavailable_reason": (
+                                    f"minilm re-embedding exited with status {reembed_rc}; "
+                                    "automatic downloads are disabled"
+                                ),
+                                "observations": [],
+                                "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                                "latency_samples_ms": [],
+                            }
+                        embedded_count = conn.execute(
+                            "SELECT COUNT(*) FROM memory "
+                            "WHERE superseded_at IS NULL AND embedding IS NOT NULL"
+                        ).fetchone()[0]
+                        try:
+                            vector_count = conn.execute(
+                                "SELECT COUNT(*) FROM memory_vec"
+                            ).fetchone()[0]
+                        except sqlite3.OperationalError:
+                            vector_count = 0
+                        if embedded_count != len(expected) or vector_count != len(expected):
+                            return {
+                                "status": "unavailable",
+                                "unavailable_reason": (
+                                    "minilm vector coverage is incomplete: "
+                                    f"{embedded_count}/{len(expected)} turns embedded, "
+                                    f"{vector_count}/{len(expected)} vector rows available"
+                                ),
+                                "observations": [],
+                                "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                                "latency_samples_ms": [],
+                            }
+
+                    score_state = {"count": 0, "ids": [], "enabled": False}
+                    if comparison_arm is not None:
+                        original_compute_score = recall.compute_score
+
+                        def observe_compute_score(row, *args, **kwargs):
+                            if score_state["enabled"]:
+                                score_state["count"] += 1
+                                try:
+                                    memory_id = row.get("id")
+                                except AttributeError:
+                                    try:
+                                        memory_id = row["id"]
+                                    except (KeyError, IndexError, TypeError):
+                                        memory_id = None
+                                if isinstance(memory_id, str):
+                                    score_state["ids"].append(memory_id)
+                            return original_compute_score(row, *args, **kwargs)
+
+                        recall.compute_score = observe_compute_score
+
                     observations = []
+                    latency_samples_ms = []
+                    candidate_peak = 0
+                    lexical_executions = 0
+                    rendered_peak_tokens = 0
                     for query in queries:
                         namespace = query["namespace"]
                         envelope_output = StringIO()
+                        if comparison_arm is not None:
+                            score_state["count"] = 0
+                            score_state["ids"] = []
+                            score_state["enabled"] = True
                         with redirect_stdout(envelope_output):
-                            rows = recall.recall_memory(
-                                conn, query=query["question"], namespace=namespace, limit=top_k,
-                                hybrid=False, no_mmr=True, link_hops=0, include_global=False,
-                                no_bump=True, no_telemetry=True, no_unfold=True, as_json=True,
-                            )
+                            try:
+                                rows = recall.recall_memory(
+                                    conn, query=query["question"], namespace=namespace, limit=top_k,
+                                    hybrid=(comparison_arm == "hybrid"), no_mmr=True,
+                                    link_hops=0, include_global=False,
+                                    no_bump=True, no_telemetry=True, no_unfold=True, as_json=True,
+                                )
+                            finally:
+                                if comparison_arm is not None:
+                                    score_state["enabled"] = False
                         envelope = json.loads(envelope_output.getvalue())
                         retrieved = []
                         for row in rows:
@@ -108,14 +256,175 @@ def retrieve(history: list[dict], queries: list[dict], top_k: int) -> list[dict]
                             if mapped is None or mapped[0] != namespace or row["namespace"] != namespace:
                                 raise RuntimeError(f"LoCoMo retrieval escaped sample scope for {query['id']}")
                             retrieved.append(row["id"])
-                        observations.append({
+                        observation = {
                             "id": query["id"], "retrieved_ids": retrieved,
                             "injection_filtered": envelope["omitted"],
-                        })
-                    return observations
+                        }
+                        if comparison_arm is not None:
+                            candidate_ids = list(dict.fromkeys(score_state["ids"]))
+                            for memory_id in candidate_ids:
+                                mapped = stored.get(memory_id)
+                                if mapped is None or mapped[0] != namespace:
+                                    raise RuntimeError(
+                                        f"LoCoMo scored candidates escaped sample scope for {query['id']}"
+                                    )
+                            passive_capture = {}
+                            passive_started = time.perf_counter()
+                            passive_rows = recall.recall_memory(
+                                conn, query=query["question"], namespace=namespace, limit=top_k,
+                                hybrid=(comparison_arm == "hybrid"), no_mmr=True,
+                                link_hops=0, include_global=False,
+                                no_bump=True, no_telemetry=True, no_unfold=True,
+                                for_injection=True, as_json=True,
+                                _capture=passive_capture,
+                                _injection_budget_tokens=token_budget,
+                            )
+                            elapsed_ms = (time.perf_counter() - passive_started) * 1000.0
+                            rendered_rows = passive_capture.get("results", passive_rows)
+                            if not isinstance(rendered_rows, list):
+                                raise RuntimeError(
+                                    f"LoCoMo passive recall omitted rendered rows for {query['id']}"
+                                )
+                            rendered_tokens = passive_capture.get("budget_admission")
+                            if type(rendered_tokens) is not int or rendered_tokens < 0:
+                                raise RuntimeError(
+                                    f"LoCoMo passive recall omitted charged budget for {query['id']}"
+                                )
+                            effective_budget = passive_capture.get("tokens_budget")
+                            if effective_budget != token_budget or rendered_tokens > token_budget:
+                                raise RuntimeError(
+                                    f"LoCoMo passive recall violated the {token_budget}-token budget"
+                                )
+                            rendered_ids = []
+                            for row in rendered_rows:
+                                mapped = stored.get(row["id"])
+                                if mapped is None or mapped[0] != namespace or row["namespace"] != namespace:
+                                    raise RuntimeError(
+                                        f"LoCoMo rendered rows escaped sample scope for {query['id']}"
+                                    )
+                                rendered_ids.append(row["id"])
+                            arm_stats = envelope.get("arms", {})
+                            fts_stats = arm_stats.get("fts", {}) if isinstance(arm_stats, dict) else {}
+                            executions = fts_stats.get("executions", 1)
+                            if type(executions) is not int or executions < 0:
+                                executions = 1
+                            observation.update(
+                                candidate_ids=candidate_ids,
+                                scored_candidates=score_state["count"],
+                                rendered_ids=rendered_ids,
+                                rendered_tokens=rendered_tokens,
+                                lexical_executions=executions,
+                            )
+                            observation["latency_ms"] = elapsed_ms
+                            latency_samples_ms.append(elapsed_ms)
+                            candidate_peak = max(candidate_peak, score_state["count"])
+                            lexical_executions = max(lexical_executions, executions)
+                            rendered_peak_tokens = max(rendered_peak_tokens, rendered_tokens)
+                            if score_state["count"] > _COMPARISON_CANDIDATE_QUOTA:
+                                raise RuntimeError(
+                                    "LoCoMo candidate scoring exceeded the shared 500-candidate quota"
+                                )
+                        observations.append(observation)
+                    if comparison_arm is None:
+                        return observations
+                    return {
+                        "status": "available",
+                        "observations": observations,
+                        "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                        "resources": {
+                            "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                            "lexical_executions": lexical_executions,
+                            "candidate_peak": candidate_peak,
+                            "rendered_peak_tokens": rendered_peak_tokens,
+                        },
+                        "latency_samples_ms": latency_samples_ms,
+                    }
         finally:
             sys.path.remove(str(_STORE_SCRIPTS))
             for key in tuple(os.environ):
                 if key.startswith("ZMEM_"):
                     del os.environ[key]
             os.environ.update(original_env)
+
+
+def retrieve_comparison_arm(
+    history: list[dict], queries: list[dict], top_k: int, token_budget: int, *,
+    arm: str, model_dir: str | None = None,
+) -> dict:
+    """Run one comparator arm in a clean interpreter and throwaway store."""
+    if arm not in _COMPARISON_ARMS:
+        raise ValueError(f"unknown comparison arm: {arm}")
+    if arm == "hybrid" and model_dir is None:
+        return {
+            "status": "unavailable",
+            "unavailable_reason": (
+                "hybrid retrieval requires --model-dir with a preinstalled minilm "
+                "model; automatic downloads are disabled"
+            ),
+            "observations": [],
+        }
+    payload = {
+        "history": history,
+        "queries": queries,
+        "top_k": top_k,
+        "token_budget": token_budget,
+        "arm": arm,
+        "model_dir": model_dir,
+    }
+    script = Path(__file__).resolve()
+    with tempfile.TemporaryDirectory(prefix="zmem-locomo-arm-") as directory:
+        scratch = Path(directory)
+        input_path = scratch / "worker-input.json"
+        output_path = scratch / "worker-output.json"
+        input_path.write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        with output_path.open("wb") as output:
+            completed = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(script),
+                    "--comparison-worker", str(input_path),
+                ],
+                cwd=str(script.parents[1]),
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=300,
+                check=False,
+            )
+        if completed.returncode:
+            raise RuntimeError(
+                f"LoCoMo {arm} comparison worker exited with status {completed.returncode}"
+            )
+        if output_path.stat().st_size > _MAX_WORKER_REPORT_BYTES:
+            raise RuntimeError("LoCoMo comparison worker report exceeded 8 MiB")
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+        if isinstance(result, dict) and result.get("status") == "error":
+            raise RuntimeError(str(result.get("error") or "comparison worker failed"))
+        if not isinstance(result, dict) or result.get("status") not in {"available", "unavailable"}:
+            raise RuntimeError("LoCoMo comparison worker returned an invalid report")
+        return result
+
+
+def _comparison_worker(input_path: Path) -> int:
+    try:
+        payload = json.loads(input_path.read_text(encoding="utf-8"))
+        result = retrieve(
+            payload["history"], payload["queries"], payload["top_k"],
+            comparison_arm=payload["arm"], token_budget=payload["token_budget"],
+            model_dir=payload.get("model_dir"),
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError("comparison worker produced no metrics")
+        encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > _MAX_WORKER_REPORT_BYTES:
+            raise RuntimeError("LoCoMo comparison worker report exceeded 8 MiB")
+        print(encoded)
+        return 0
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        print(json.dumps({"status": "error", "error": f"{type(exc).__name__}: {exc}"}))
+        return 0
+
+
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--comparison-worker":
+    raise SystemExit(_comparison_worker(Path(sys.argv[2])))

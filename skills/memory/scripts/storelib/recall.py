@@ -1325,6 +1325,108 @@ def _apply_state_hazard_bump(
     return out
 
 
+def _multi_hop_prefix(query: str) -> tuple[str | None, str]:
+    """Recognize one unambiguous shared literal ID before interrogatives."""
+    match = re.match(r"^for\s+([^,;?!\n\r]{1,160}),\s*(?=(?:who|what|where|when|why|how|which)\b)",
+                     query.strip(), re.I)
+    if not match:
+        return None, query.strip()
+    identifiers = [m.group(0) for m in re.finditer(
+        r"(?<![\w/-])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![\w/-])",
+        match.group(1)) if re.search(r"[a-z]", m.group(0), re.I)
+        and re.search(r"[0-9]", m.group(0))]
+    if len(identifiers) != 1:
+        return None, query.strip()
+    return identifiers[0], query.strip()[match.end():]
+
+
+def _multi_hop_clauses(query: str, limit: int, as_of: str | None) -> list[list[str]]:
+    """Recognize only clearly separated interrogatives with distinct terms."""
+    if (limit < 2 or as_of or not query or
+            re.search(r"[\"'`‘’“”\n\r]", query)):
+        return []
+    anchor, text = _multi_hop_prefix(query)
+    if text.endswith("?"):
+        text = text[:-1]
+    parts = re.split(
+        r"\s*(?:[?;]\s*|,\s*and\s+|\s+and\s+(?=(?:who|what|where|when|why|how|which)\b))",
+        text, flags=re.IGNORECASE)
+    if not 2 <= len(parts) <= 3:
+        return []
+    if any(not re.match(r"^(?:who|what|where|when|why|how|which)\b", p.strip(), re.I)
+           or re.search(r"[?;]", p) for p in parts):
+        return []
+    terms = [[term for term in _normalize_query_terms(p)
+              if not anchor or term != anchor.casefold()] for p in parts]
+    whole_terms = set(_normalize_query_terms(query))
+    unique = [set(ts) - set().union(*(set(t) for j, t in enumerate(terms) if j != i))
+              for i, ts in enumerate(terms)]
+    unique = [u & whole_terms for u in unique]
+    if any(not u for u in unique) or len({p.strip().casefold() for p in parts}) != len(parts):
+        return []
+    return [list(t for t in ts if t in unique[i]) for i, ts in enumerate(terms)]
+
+
+def _multi_hop_select(scored, limit, clauses, term_hit_ids, *,
+                      eligible_ids, for_injection=False, anchor=None):
+    """Improve distinct lexical coverage without bypassing downstream gates."""
+    if not clauses or limit < 2 or len(scored) <= limit:
+        return scored
+
+    def coverage(item):
+        # Negative or untrusted text is not affirmative evidence. Existing
+        # admission and fence checks still apply to every selected row.
+        content = item.get("content") or ""
+        if (item["id"] not in eligible_ids
+                or (anchor and not re.search(r"(?<![\w/-])" + re.escape(anchor)
+                                             + r"(?![\w/-])", content, re.I))
+                or item.get("stale")
+                or item.get("taint") in ("untrusted_web", "untrusted_tool")
+                or _classify_injection(item) or _is_credential_shaped(content)
+                or re.search(r"\b(?:not|never|no|neither|nor|unknown|cannot|can't|isn't|wasn't)\b", content, re.I)):
+            return set()
+        # Use the actual shared gate, including configured trust, confidence
+        # and relevance floors, before a passive candidate can displace one.
+        if for_injection and not selective_inject_filter([item])[0]:
+            return set()
+        def supports(terms):
+            hits = [t for t in terms if item["id"] in term_hit_ids.get(t, ())]
+            if len(hits) >= 2 and (item.get("_rel_lex") or 0.0) > 0.0:
+                return True
+            # A literal identifier stays distinctive when a verb inflects
+            # differently; require the exact identifier in content.
+            return any(len(term) >= 4 and re.search(r"[a-z]", term, re.I)
+                       and re.search(r"[0-9]", term)
+                       and re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)",
+                                     content, re.I) for term in hits)
+        return {i for i, terms in enumerate(clauses) if supports(terms)}
+
+    selected = list(scored[:limit])
+    remaining = list(scored[limit:])
+    while remaining:
+        covered = set().union(*(coverage(item) for _, item in selected))
+        choice = None
+        for pos, pair in enumerate(remaining):
+            gain = coverage(pair[1]) - covered
+            if not gain:
+                continue
+            for victim in range(len(selected) - 1, -1, -1):
+                if selected[victim][1].get("type") in PROTECTED_INJECT_TYPES:
+                    continue
+                others = selected[:victim] + selected[victim + 1:]
+                retained = set().union(*(coverage(item) for _, item in others))
+                if covered <= retained | coverage(pair[1]):
+                    choice = (pos, victim)
+                    break
+            if choice is not None:
+                break
+        if choice is None:
+            break
+        pos, victim = choice
+        selected[victim] = remaining.pop(pos)
+    return selected + [pair for pair in scored if pair not in selected]
+
+
 def _recall_one_tier(
     conn: sqlite3.Connection,
     *,
@@ -1346,6 +1448,8 @@ def _recall_one_tier(
     expiry_acc: dict | None = None,
     prompt_timestamp: str | None = None,
     state_hazard_bump: bool = False,
+    coverage_limit: int | None = None,
+    coverage_for_injection: bool = False,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
 
@@ -1383,6 +1487,13 @@ def _recall_one_tier(
     # #113's relevance-floor territory, not this fix.
     fts_terms = _normalize_query_terms(query)
     fts_query = _fts_expression(fts_terms)
+    multi_mode = os.environ.get("ZMEM_MULTI_HOP_EVIDENCE", "")
+    coverage_slots = coverage_limit if coverage_limit is not None else limit
+    multi_clauses = (_multi_hop_clauses(query, coverage_slots, as_of)
+                     if multi_mode in ("1", "matched") else [])
+    multi_anchor = _multi_hop_prefix(query)[0] if multi_clauses else None
+    fts_executions = 0
+    expression_ranks: list[dict[str, float]] = []
     floor = min_confidence if min_confidence is not None else CONFIDENCE_FLOOR
     # v9 (#59, 4.4): full as-of predicate from the shared helper (issue #58
     # 3.6 built only the valid_from half; the valid_until half was a (1=1)
@@ -1429,10 +1540,47 @@ def _recall_one_tier(
             ORDER BY rank
             LIMIT ?
         """
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
+        rows = []
+        if multi_clauses:
+            # Shares include the whole-query pass and stay within BOTH the
+            # existing fetch window and the configured lexical arm cap.
+            total = min(fetch_limit, _arm_cap("ZMEM_ARM_CAP_FTS", max(limit * 3, limit + 5)))
+            expressions = [fts_query]
+            for clause in multi_clauses:
+                expression = _fts_expression(clause)
+                if multi_anchor:
+                    # FTS phrase plus an exact literal content check at
+                    # coverage time rejects different anchor identifiers.
+                    anchor_expr = _fts_expression([multi_anchor.casefold()]).replace('"*', '"')
+                    expression = anchor_expr + " AND " + expression
+                expressions.append(expression)
+            shares = [total // len(expressions) + (i < total % len(expressions))
+                      for i in range(len(expressions))]
+            seen = set()
+            for expression, share in zip(expressions, shares):
+                if not share:
+                    continue
+                try:
+                    fts_executions += 1
+                    expression_rows = conn.execute(
+                        sql, [expression] + params[1:-1] + [share]).fetchall()
+                    # Keep every measured rank, including duplicate arrivals.
+                    # The first arrival still owns candidate order/provenance.
+                    expression_ranks.append({row["id"]: row["fts_rank"]
+                                             for row in expression_rows
+                                             if row["fts_rank"] is not None})
+                    for row in expression_rows:
+                        if row["id"] not in seen:
+                            seen.add(row["id"])
+                            rows.append(row)
+                except sqlite3.OperationalError:
+                    continue
+        else:
+            try:
+                fts_executions += 1
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
 
     # --- Hybrid + entity RRF fusion ---
     vec_sim_map: dict[str, float] = {}  # memory_id -> cosine similarity (for hybrid scoring)
@@ -1617,6 +1765,8 @@ def _recall_one_tier(
                 cur["pre"] += pre
                 cur["post"] += post
                 cur["cap"] = max(cur["cap"], caps[arm])
+        if multi_mode in ("1", "matched"):
+            arm_stats["fts"]["executions"] = arm_stats["fts"].get("executions", 0) + fts_executions
 
     if vec_ids or entity_ids or graph_ids or temporal_ids:
         # Fuse whenever ANY lane beyond FTS produced ids (v10: that includes
@@ -1701,6 +1851,22 @@ def _recall_one_tier(
             ar_ = abs(fr)
             if best_rank is None or ar_ > best_rank:
                 best_rank = ar_
+    # BM25 magnitudes depend on the MATCH expression. Compare ranks only
+    # within their own executed expression, after removing unscorable rows.
+    # Duplicate arrivals participate in each expression that measured them.
+    # Both experimental modes feed the calibrated relevance into the same
+    # admission thresholds, so borderline rows can have a different outcome.
+    expression_rr: dict[str, float] = {}
+    if multi_clauses:
+        surviving_ids = {row["id"] for row in rows}
+        for measured in expression_ranks:
+            best = max((abs(rank) for mid, rank in measured.items()
+                        if mid in surviving_ids), default=0.0)
+            if best:
+                for mid, rank in measured.items():
+                    if mid in surviving_ids:
+                        expression_rr[mid] = max(expression_rr.get(mid, 0.0),
+                                                 abs(rank) / best)
     # Re-rank by composite score (relevance + confidence + recency + popularity).
     scored: list[tuple[float, dict]] = []
     # v10 (issue #60, 5.5): per-candidate content_norm for MMR's Jaccard
@@ -1755,7 +1921,7 @@ def _recall_one_tier(
         if fts_r is not None and best_rank and fts_terms:
             matched = sum(1 for t in fts_terms if r["id"] in term_hit_ids.get(t, ()))
             cov = matched / len(fts_terms)
-            rr = abs(fts_r) / best_rank
+            rr = expression_rr.get(r["id"], abs(fts_r) / best_rank)
             # A row WITH a lexical rank always has a MEASURED lex lane: 0.0
             # when ineligible (matched < 2 and not full coverage) so the
             # gate's lex floor judges it; None (absent/exempt) is reserved
@@ -1900,17 +2066,42 @@ def _recall_one_tier(
         scored = _gate_passive_expiry(
             conn, scored, limit=limit,
             now_iso=_epoch_to_inject_iso(now_epoch), acc=expiry_acc)
-        if mmr and limit > 1 and len(scored) > 1:
-            emb_map = _fetch_embeddings_for_ids(
-                conn, [item["id"] for _score, item in scored]
-            )
-            scored = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
-        return scored[:limit]
     if mmr and limit > 1 and len(scored) > 1:
         emb_map = _fetch_embeddings_for_ids(
             conn, [item["id"] for _score, item in scored]
         )
-        scored = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
+        ordered = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
+        if multi_clauses and multi_mode == "1":
+            chosen_ids = {item["id"] for _, item in ordered}
+            scored = ordered + [pair for pair in scored if pair[1]["id"] not in chosen_ids]
+        else:
+            scored = ordered
+    if multi_clauses and multi_mode == "1" and len(scored) > coverage_slots:
+        # Check coverage eligibility on copies: explicit recall may still
+        # display an expired row in its ordinary rank, with its usual marker.
+        # The existing expiry reader/gate handles absent tables and unread
+        # deadlines; source validity uses the shared as-of SQL predicate.
+        expiry_view = [dict(item) for _, item in scored]
+        _annotate_expiry(conn, expiry_view)
+        now_iso = _epoch_to_inject_iso(now_epoch)
+        live_view, _ = _expiry_filter(expiry_view, now_iso=now_iso)
+        live_ids = [item["id"] for item in live_view]
+        eligible_ids: set[str] = set()
+        validity_sql, validity_params = _as_of_temporal_predicate(now_iso, alias="m")
+        for start in range(0, len(live_ids), 500):
+            chunk = live_ids[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            try:
+                valid_rows = conn.execute(
+                    f"SELECT m.id FROM memory m WHERE m.id IN ({placeholders}) "
+                    + validity_sql, chunk + validity_params).fetchall()
+                eligible_ids.update(row[0] for row in valid_rows)
+            except sqlite3.Error:
+                # Unknown validity never gives a candidate coverage credit.
+                continue
+        scored = _multi_hop_select(scored, coverage_slots, multi_clauses, term_hit_ids,
+                                   eligible_ids=eligible_ids,
+                                   for_injection=coverage_for_injection, anchor=multi_anchor)
     return scored[:limit]
 
 def _exact_one_tier(
@@ -2227,6 +2418,7 @@ def _scoped_tier_pools(
     moment: str | None = None,
     lane: str | None = None,
     prompt_timestamp: str | None = None,
+    coverage_for_injection: bool = False,
 ) -> tuple[dict[str, list[tuple[float, dict]]], list[str]]:
     """Score the independent scoped pools and apply tier provenance labels."""
     namespace_tiers, selected_namespaces = _scoped_namespaces(
@@ -2256,7 +2448,8 @@ def _scoped_tier_pools(
             hybrid=hybrid, now_epoch=now_epoch, as_of=as_of, mmr=mmr,
             weights=weights, arm_stats=arm_stats, collect_lanes=collect_lanes,
             stable_ties=True, moment=moment, lane=lane,
-            prompt_timestamp=prompt_timestamp,
+            prompt_timestamp=prompt_timestamp, coverage_limit=slots[tier],
+            coverage_for_injection=coverage_for_injection,
         )
         for _score, item in scored:
             item["tier"] = tier
@@ -3828,6 +4021,7 @@ def _recall_memory_impl(
             now_epoch=now_epoch, as_of=as_of, mmr=not no_mmr,
             weights=weights, arm_stats=arms, moment=effective_moment,
             lane=lane, prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=for_injection,
         )
         # Expansion and belief surfaces must stay inside the selected scoped
         # namespace union; foreign candidates enter only through the explicit
@@ -3866,6 +4060,7 @@ def _recall_memory_impl(
                 prompt_timestamp=prompt_timestamp,
                 expiry_lane=expiry_active, expiry_acc=expiry_acc,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
+                coverage_for_injection=for_injection,
             )
 
     global_scored: list[tuple[float, dict]] = []
@@ -3884,6 +4079,7 @@ def _recall_memory_impl(
                 expiry_lane=expiry_active, expiry_acc=expiry_acc,
                 prompt_timestamp=prompt_timestamp,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
+                coverage_for_injection=for_injection,
             )
 
     # Issue #235: the user:global tier floor.  The selector threads the
@@ -4613,7 +4809,7 @@ def _explain_run_pipeline(
     arm_stats: dict | None = None,
     scopes: dict[str, str] | None = None,
     scoped_slots: dict[str, int] | None = None,
-    prompt_timestamp: str | None = None,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
+    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
            dict[str, list[tuple[float, dict]]], dict[str, int] | None]:
     """Run the SAME orchestration recall_memory runs (same helpers, same
     order, same real `limit`) and return (presented_pre_omit, project_deep,
@@ -4638,6 +4834,7 @@ def _explain_run_pipeline(
             now_epoch=now_epoch, as_of=as_of, mmr=not no_mmr,
             weights=weights, arm_stats=arm_stats, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
         )
         # Issue #179: same suppression pass as recall_memory's scoped merge
         # so explain's presented set is the same fence.
@@ -4652,6 +4849,7 @@ def _explain_run_pipeline(
         as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
         arm_stats=arm_stats,
         prompt_timestamp=prompt_timestamp,
+        coverage_for_injection=coverage_for_injection,
     )
     global_scored: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -4661,6 +4859,7 @@ def _explain_run_pipeline(
             as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
             arm_stats=arm_stats,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
         )
     for _s, item in project_scored:
         item["prompt_injection_risk"] = _classify_injection(item)
@@ -5049,6 +5248,7 @@ def explain_recall(
             as_of=as_of, no_mmr=no_mmr, weights=weights,
             arm_stats=explain_arms, scopes=scopes, scoped_slots=scoped_slots,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=for_injection,
         )
         # Keep test and extension seams that stubbed the pre-#167 three-value
         # helper compatible while the scoped path carries its tier pools.
