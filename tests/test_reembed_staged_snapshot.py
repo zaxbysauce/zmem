@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _store_guard  # noqa: F401
 import test_reembed as fixtures
@@ -82,6 +83,36 @@ class StagedReembedTests(fixtures.ReembedBase):
                 self.assertEqual(self.R.reembed_embeddings(
                     self._conn, rebuild_all=rebuild_all), 1)
                 self.assertEqual(self.fingerprint(), before)
+
+    def test_real_profile_readiness_and_inference_hold_shared_lease_outside_sql(self):
+        self.seed(2)
+        stub = self.patch_stub(dim=384)
+        holds = []
+        embed = stub.embed_text
+        test = self
+
+        class Lease:
+            def __enter__(self):
+                test.assertFalse(test._conn.in_transaction)
+                test.assertFalse(holds)
+                holds.append(True)
+
+            def __exit__(self, *_exc):
+                holds.pop()
+
+        def embed_checked(text):
+            self.assertEqual(holds, [True])
+            return embed(text)
+
+        def available_checked(**_):
+            self.assertEqual(holds, [True])
+            return True
+
+        stub.embed_text = embed_checked
+        stub.is_available = available_checked
+        with patch.object(self.R, "_LocalInferenceLease", Lease):
+            self.assertEqual(self.R.reembed_embeddings(self._conn, rebuild_all=True), 0)
+        self.assertFalse(holds)
 
     def test_caller_transaction_is_not_committed(self):
         self.patch_stub(dim=384)

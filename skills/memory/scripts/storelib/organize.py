@@ -332,6 +332,26 @@ def _build_bullets(members: list[str], rows_by_id: dict) -> str:
     return "".join(out)
 
 
+def _find_topic_summary(conn, source_ref, topic_key):
+    return conn.execute(
+        "SELECT id FROM memory WHERE superseded_at IS NULL AND type='fact' "
+        "AND source_ref=? AND merged_from=?", (source_ref, topic_key),
+    ).fetchone()
+
+
+def _topic_sources_match(conn, members, planned_rows):
+    fields = ("namespace", "content", "tags", "source_ref", "embedding", "embedding_model")
+    placeholders = ",".join("?" for _ in members)
+    rows = conn.execute(
+        f"SELECT id, {', '.join(fields)} FROM memory "
+        f"WHERE superseded_at IS NULL AND id IN ({placeholders})", members,
+    ).fetchall()
+    return len(rows) == len(members) and all(
+        all(row[field] == planned_rows[row["id"]][field] for field in fields)
+        for row in rows
+    )
+
+
 def _components_from_edges(ids: list[str],
                            edges: list[tuple[str, str]]) -> list[list[str]]:
     """Issue #77: the ONE deterministic connected-components helper.
@@ -1169,11 +1189,7 @@ def organize(
         # capture policy and (on any write path) attribute evolution can
         # mutate. A summary whose tags were polluted is still the same summary;
         # a user row that absorbed the summary,topic marker is NOT one.
-        existing = conn.execute(
-            "SELECT id FROM memory WHERE superseded_at IS NULL AND type='fact' "
-            "AND source_ref=? AND merged_from=?",
-            (src_ref, topic_key),
-        ).fetchone()
+        existing = _find_topic_summary(conn, src_ref, topic_key)
         ns = topic["namespace"]
         if dry_run:
             if existing:
@@ -1188,6 +1204,11 @@ def organize(
                     source_ref=src_ref, capture_mode="auto",
                 )
                 with _scoped_tx(conn):
+                    current = _find_topic_summary(conn, src_ref, topic_key)
+                    if (current is None or current["id"] != existing["id"]
+                            or not _topic_sources_match(conn, topic["members"], by_id)):
+                        sm["skipped"] += 1
+                        continue
                     result_id, created_new = update_memory(
                         conn, mid=existing["id"], content=bullets, type_="fact",
                         tags=SUMMARY_TAGS, source_ref=src_ref, signal="none",
@@ -1227,6 +1248,10 @@ def organize(
                     source_ref=src_ref, capture_mode="auto",
                 )
                 with _scoped_tx(conn):
+                    if (_find_topic_summary(conn, src_ref, topic_key) is not None
+                            or not _topic_sources_match(conn, topic["members"], by_id)):
+                        sm["skipped"] += 1
+                        continue
                     new_id = add_memory(
                         conn, namespace=ns, type_="fact", content=bullets,
                         tags=SUMMARY_TAGS, source_ref=src_ref, signal="none",

@@ -31,6 +31,7 @@ from storelib.entity import (
 )
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
+from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
 from storelib import recall_reuse as _reuse
@@ -6797,7 +6798,10 @@ def _embed_for_profile(text: str, profile_name: str):
     if profile_name == "fake":
         return _profiles.fake_embed(text)
     assert _embeddings is not None  # readiness checked by caller
-    return _embeddings.embed_text(text)
+    # Rebuilds can be long. Release between rows so ordinary writes can
+    # acquire the same process-wide resource while the snapshot is staged.
+    with _LocalInferenceLease():
+        return _embeddings.embed_text(text)
 
 
 def _row_needs_rebuild(conn: sqlite3.Connection, target_dim: int, marker: str) -> int:
@@ -7027,9 +7031,10 @@ def reembed_embeddings(
             return True
         if not _embeddings:
             return False
-        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
-            return bool(_embeddings.is_available(purpose="write"))
-        return bool(_embeddings.is_available())
+        with _LocalInferenceLease():
+            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+                return bool(_embeddings.is_available(purpose="write"))
+            return bool(_embeddings.is_available())
 
     if dry_run:
         total = conn.execute(
@@ -7046,7 +7051,16 @@ def reembed_embeddings(
     # Readiness: an EXPLICIT operator-commanded rebuild refuses loudly rather
     # than silently degrading; only the legacy flagless path keeps fail-open
     # semantics. Fake needs no runtime.
-    if rebuild_all and not provider_ready(target):
+    if conn.in_transaction:
+        print("[zmem] reembed requires a connection without an active transaction",
+              file=sys.stderr)
+        return 1
+    try:
+        ready = provider_ready(target if rebuild_all else active)
+    except VectorPreparationUnavailable as exc:
+        print(f"[zmem] reembed preparation unavailable: {exc}; retry", file=sys.stderr)
+        return 1
+    if rebuild_all and not ready:
         print(
             f"[zmem] reembed --all requires the '{target}' embedding runtime "
             "(onnxruntime + tokenizers + checksum-passing model files), which "
@@ -7098,7 +7112,7 @@ def reembed_embeddings(
                 file=sys.stderr,
             )
             return 2
-    if not rebuild_all and not provider_ready(active):
+    if not rebuild_all and not ready:
         print("[zmem] embeddings unavailable — install onnxruntime + tokenizers "
               "and ensure the model file is present.", file=sys.stderr)
         return 0

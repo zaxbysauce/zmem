@@ -1001,6 +1001,25 @@ class OrganizeFoldGuardTest(unittest.TestCase):
         self.assertEqual([kind for kind, _ in summary_calls], ["add", "update"])
         self.assertEqual(summary_calls[0][1], summary_calls[1][1])
 
+    def test_summary_does_not_apply_after_staged_sources_change(self):
+        original_prepare = self.org_mod.prepare_add_embedding
+
+        def change_source(conn, **kwargs):
+            self.assertFalse(conn.in_transaction)
+            prepared = original_prepare(conn, **kwargs)
+            if kwargs["source_ref"].startswith("organize:"):
+                self.mod.supersede_memory(conn, self.member_ids[0], "test source drift")
+            return prepared
+
+        with mock.patch.object(self.org_mod, "prepare_add_embedding", change_source):
+            result = self.org_mod.organize(self.conn, force=True)
+
+        self.assertEqual(result["summaries"]["created"], 0, result)
+        self.assertEqual(result["summaries"]["skipped"], 1, result)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM memory WHERE source_ref LIKE 'organize:%'",
+        ).fetchone()[0], 0)
+
     def test_summary_create_fold_is_skipped_not_rewritten(self):
         """add_memory returns a dedup target (content != bullets) -> the summary
         is skipped this run; no identity rewrite of the target."""

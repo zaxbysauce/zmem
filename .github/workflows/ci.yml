@@ -387,6 +387,9 @@ jobs:
           # silently skipping.
           git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 
+      - name: Verify vector preparation precedes SQLite writes
+        run: python -X utf8 tests/frozen/drv_v_p3a_embed_outside_tx.py
+
       - name: Run Python test suites
         shell: bash
         run: |
@@ -432,7 +435,7 @@ jobs:
             log="$(mktemp)"
             command=(python "$f")
             case "$f" in
-              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
+              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;
             esac
