@@ -1459,7 +1459,9 @@ class CanaryHermeticityTest(unittest.TestCase):
         import types
 
         mod = load_canary_module()
-        probe = mock.Mock(return_value={"available": True, "reason": "ok", "models_dir": "fixture"})
+        model_dir = Path(_TMP) / "models"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        probe = mock.Mock(return_value={"available": True, "reason": "ok", "models_dir": str(model_dir)})
         checksum = mock.Mock(side_effect=[False, True])
         fake = types.SimpleNamespace(availability_status=probe, verify_checksum_cached=checksum)
         with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), \
@@ -1468,7 +1470,10 @@ class CanaryHermeticityTest(unittest.TestCase):
             lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
         probe.assert_called_once_with(purpose="write")
         self.assertEqual(lanes["vector"]["reason"], "model_checksum_mismatch")
-        self.assertEqual(checksum.call_count, 2)
+        self.assertEqual(checksum.call_args_list, [
+            mock.call(model_dir / "minilm.onnx"),
+            mock.call(model_dir / "tokenizer.json", expected="pin"),
+        ])
 
     def test_cadence_worker_not_started_with_knob(self):
         """#351 B8/C: with ZMEM_SESSION_CADENCE=0 in the driven child env no

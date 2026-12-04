@@ -299,7 +299,15 @@ class _WindowsDirectory:
                 self._check_security(handle)
             return handle
         except BaseException:
-            self.k.CloseHandle(handle)
+            try:
+                # Only a successful CREATE_NEW with DELETE access proves ownership.
+                if disposition == _CREATE_NEW and access & _DELETE:
+                    delete = c.c_ubyte(1)
+                    if not self.k.SetFileInformationByHandle(handle, 4, c.byref(delete), c.sizeof(delete)):
+                        self._error()
+            finally:
+                if not self.k.CloseHandle(handle):
+                    self._error()
             raise
 
     def _check_security(self, handle):

@@ -137,6 +137,28 @@ class RuntimeDirectoryTests(unittest.TestCase):
             finally:
                 os.chown(item, 0, -1)
 
+    @unittest.skipUnless(os.name == "nt", "Windows handle ownership")
+    def test_windows_validation_failure_cleans_only_created_file(self):
+        import embedding_runtime_dir as runtime
+
+        with RuntimeDirectory(self.path, create=True) as directory:
+            impl = directory._impl
+            with patch.object(impl, "_check_security", side_effect=PermissionError("validation failed")):
+                with self.assertRaisesRegex(PermissionError, "validation failed"):
+                    directory.publish(RECORD)
+            self.assertEqual(list(self.path.glob(".ready-*")), [])
+            self.assertTrue((self.path / "owner.lock").exists())
+
+            directory.publish(RECORD)
+            with patch.object(impl, "_check_security", side_effect=PermissionError("validation failed")):
+                with self.assertRaisesRegex(PermissionError, "validation failed"):
+                    impl._open(self.path / "endpoint.json", runtime._READ_CONTROL | runtime._DELETE,
+                               secure=True, share=runtime._SHARE_READ_WRITE_DELETE)
+            self.assertTrue((self.path / "endpoint.json").exists())
+            with RuntimeDirectory(self.path) as reader:
+                self.assertEqual(reader.read(), RECORD)
+            directory.remove()
+
     @unittest.skipUnless(os.name == "nt", "Windows DACLs")
     def test_windows_owner_and_protected_dacl(self):
         file = self.publish()

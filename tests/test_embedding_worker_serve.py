@@ -47,8 +47,17 @@ class ServeTests(unittest.TestCase):
                 patch.object(embedding_protocol, "send_response", side_effect=OSError("closed")):
             worker._serve_connection(Socket(), request["deadline"])
         self.assertTrue(worker.stop.is_set())
-        self.assertTrue(worker.connections.acquire(blocking=False))
-        worker.connections.release()
+        acquired = 0
+        try:
+            for _ in range(embedding_worker.MAX_CONNECTIONS):
+                self.assertTrue(worker.connections.acquire(blocking=False))
+                acquired += 1
+            self.assertFalse(
+                worker.connections.acquire(blocking=False),
+                "the bounded semaphore must reject an extra permit")
+        finally:
+            for _ in range(acquired):
+                worker.connections.release()
 
     def test_worker_inference_and_authenticated_stop(self):
         with tempfile.TemporaryDirectory(prefix="zmem-worker-serve-") as temp:

@@ -72,6 +72,10 @@ class _ReuseBase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-reuse-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self._saved = {n: os.environ.get(n) for n in ENV_NAMES}
+        # Isolate both worker modes before opening the store or invoking any
+        # inference path; inherited worker settings can alter routing.
+        os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+        os.environ.pop("ZMEM_EMBEDDING_WORKER_DIR", None)
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
         os.environ["ZMEM_DATA"] = str(self.tmp)
         os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
