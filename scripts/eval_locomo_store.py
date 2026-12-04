@@ -381,17 +381,22 @@ def retrieve_comparison_arm(
             encoding="utf-8",
         )
         with output_path.open("wb") as output:
-            completed = subprocess.run(
-                [
-                    sys.executable, "-B", "-X", "utf8", str(script),
-                    "--comparison-worker", str(input_path),
-                ],
-                cwd=str(script.parents[1]),
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                timeout=300,
-                check=False,
-            )
+            try:
+                completed = subprocess.run(
+                    [
+                        sys.executable, "-B", "-X", "utf8", str(script),
+                        "--comparison-worker", str(input_path),
+                    ],
+                    cwd=str(script.parents[1]),
+                    stdout=output,
+                    stderr=subprocess.DEVNULL,
+                    timeout=300,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"LoCoMo {arm} comparison worker timed out after {exc.timeout} seconds"
+                ) from exc
         if completed.returncode:
             raise RuntimeError(
                 f"LoCoMo {arm} comparison worker exited with status {completed.returncode}"

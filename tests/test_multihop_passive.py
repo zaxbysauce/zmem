@@ -10,6 +10,14 @@ import test_multihop_evidence as fixture
 
 
 class MultiHopPassive(unittest.TestCase):
+    def test_supplied_assertion_falls_back_before_clause_selection(self):
+        from storelib.inject import analyze_prompt
+        from storelib.recall import _multi_hop_clauses
+
+        supplied = "ROUTE-417 routes to Pine Crossing. What does it cost?"
+        self.assertTrue(analyze_prompt(supplied)["assertions"])
+        self.assertEqual(_multi_hop_clauses(supplied, limit=2, as_of=None), [])
+
     def test_common_identifier_and_rare_clause_both_survive_passive_gates(self):
         case = fixture.MultiHopEvidenceAcceptance()
         self.addCleanup(case.doCleanups)
@@ -23,6 +31,9 @@ class MultiHopPassive(unittest.TestCase):
         case.conn.commit()
         os.environ["ZMEM_MULTI_HOP_EVIDENCE"] = "1"
         query = "Where is ROUTE-417 stored, and who approves BATCH-502?"
+        from storelib.recall import _multi_hop_clauses
+
+        self.assertEqual(len(_multi_hop_clauses(query, limit=2, as_of=None)), 2)
 
         def deliver(token_budget):
             with redirect_stdout(StringIO()):
@@ -153,7 +164,8 @@ class MultiHopPassive(unittest.TestCase):
                 )
             case.conn.commit()
             query = "Where is ROUTE-417 stored, and who approves BATCH-502?"
-            with patch.dict(os.environ, {"ZMEM_INJECT_MARGIN": "0"}):
+            with patch.dict(os.environ, {"ZMEM_INJECT_MARGIN": "0",
+                                         "ZMEM_TEST_NOW": "2026-12-03T00:00:00Z"}):
                 def deliver(mode, text=query):
                     os.environ["ZMEM_MULTI_HOP_EVIDENCE"] = mode
                     with redirect_stdout(StringIO()):
@@ -198,6 +210,14 @@ class MultiHopPassive(unittest.TestCase):
 
     def test_source_expired_candidate_does_not_displace_passive_evidence(self):
         self._assert_expired_candidate_not_promoted(for_injection=True, source_validity=True)
+
+
+    def test_expiry_fixture_ignores_inherited_test_clock(self):
+        from unittest.mock import patch
+        inherited = "2025-01-01T00:00:00Z"
+        with patch.dict(os.environ, {"ZMEM_TEST_NOW": inherited}):
+            self._assert_expired_candidate_not_promoted(for_injection=True)
+            self.assertEqual(os.environ["ZMEM_TEST_NOW"], inherited)
 
 
 if __name__ == "__main__":

@@ -1340,6 +1340,12 @@ def _multi_hop_prefix(query: str) -> tuple[str | None, str]:
     return identifiers[0], query.strip()[match.end():]
 
 
+def _multi_hop_identifier(term: str) -> bool:
+    """The same distinctive identifier criterion used by coverage."""
+    return (len(term) >= 4 and bool(re.search(r"[a-z]", term, re.I))
+            and bool(re.search(r"[0-9]", term)))
+
+
 def _multi_hop_clauses(query: str, limit: int, as_of: str | None) -> list[list[str]]:
     """Recognize only clearly separated interrogatives with distinct terms."""
     if (limit < 2 or as_of or not query or
@@ -1362,7 +1368,9 @@ def _multi_hop_clauses(query: str, limit: int, as_of: str | None) -> list[list[s
     unique = [set(ts) - set().union(*(set(t) for j, t in enumerate(terms) if j != i))
               for i, ts in enumerate(terms)]
     unique = [u & whole_terms for u in unique]
-    if any(not u for u in unique) or len({p.strip().casefold() for p in parts}) != len(parts):
+    if (any(not u or (len(u) == 1 and not _multi_hop_identifier(next(iter(u))))
+            for u in unique)
+            or len({p.strip().casefold() for p in parts}) != len(parts)):
         return []
     return [list(t for t in ts if t in unique[i]) for i, ts in enumerate(terms)]
 
@@ -1395,8 +1403,7 @@ def _multi_hop_select(scored, limit, clauses, term_hit_ids, *,
                 return True
             # A literal identifier stays distinctive when a verb inflects
             # differently; require the exact identifier in content.
-            return any(len(term) >= 4 and re.search(r"[a-z]", term, re.I)
-                       and re.search(r"[0-9]", term)
+            return any(_multi_hop_identifier(term)
                        and re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)",
                                      content, re.I) for term in hits)
         return {i for i, terms in enumerate(clauses) if supports(terms)}

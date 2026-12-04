@@ -25,6 +25,6 @@ A leading phrase such as “For instrument NS-41, …” can anchor each clause 
 python scripts/eval_locomo.py --input locomo10.json --out comparison.json --compare-multihop --top-k 5 --token-budget 512 --model-dir /path/to/preinstalled/minilm
 ```
 
-The comparison runs lexical retrieval, installed hybrid retrieval, a control with the same clause candidate work as the selector, and the selector itself. Each run uses a separate disposable store. The report measures complete evidence among scored candidates, in the top K, and after token packing. It records paired changes by question category, candidate work, and p50 and p95 retrieval and packing time.
+The comparison runs lexical retrieval, installed hybrid retrieval, a control with the same clause candidate work as the selector, and the selector itself. Each run uses a separate disposable store. The report measures evidence at the scored-candidate, top-K, and passive for-injection delivery stages, using the production gate and token-budget admission result. It records paired changes by question category, candidate work, and p50/p95 timing for passive retrieval through gate and budget admission; these timings exclude indexing and the active candidate/top-K pass.
 
 Pass a local `--model-dir` containing the MiniLM model and tokenizer to measure hybrid. The report records why hybrid is unavailable when the assets or vector coverage are missing. Comparison mode scores retrieval only. Use the single-run `--responses` option to score recorded answers and abstentions for that run.

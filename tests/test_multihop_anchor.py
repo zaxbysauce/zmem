@@ -70,5 +70,32 @@ class MultiHopAnchor(unittest.TestCase):
                 self.assertEqual(self.recall(query, "1"), baseline)
 
 
+    def test_single_generic_clause_falls_back_before_fanout(self):
+        from unittest.mock import patch
+        from storelib.recall import _multi_hop_clauses, _now_epoch, _recall_one_tier
+
+        queries = (
+            "Where is ROUTE? Who approves BATCH-502?",
+            "For instrument NS-41, where is ROUTE? Who approves BATCH-502?",
+        )
+        with patch.dict(os.environ, {"ZMEM_TEST_NOW": "2026-12-03T00:00:00Z"}):
+            for query in queries:
+                with self.subTest(query=query):
+                    self.assertEqual(_multi_hop_clauses(query, 2, None), [])
+                    baseline = self.recall(query, "off")
+                    for mode in ("matched", "1"):
+                        self.assertEqual(self.recall(query, mode), baseline)
+                        arms = {}
+                        _recall_one_tier(
+                            self.case.conn, query=query, ns_list=["project:multihop"],
+                            limit=2, min_confidence=None, hybrid=False,
+                            now_epoch=_now_epoch(), mmr=False, arm_stats=arms,
+                        )
+                        self.assertEqual(arms["fts"]["executions"], 1)
+            # A distinctive literal ID remains eligible as a one-term clause.
+            self.assertEqual(len(_multi_hop_clauses(
+                "Where is ROUTE-417? Who approves BATCH-502?", 2, None)), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
