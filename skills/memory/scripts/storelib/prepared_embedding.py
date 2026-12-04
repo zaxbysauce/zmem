@@ -134,16 +134,23 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
             worker_failed = True
         if not worker_failed and not isinstance(vector, bytes):
             raise VectorPreparationUnavailable("invalid write embedding worker result")
+    if vector is None:
+        if embeddings_module is _DEFAULT_EMBEDDER:
+            import embeddings as embeddings_module
+        known_absence = getattr(embeddings_module, "local_backend_unavailable_reason", None)
+        reason = known_absence() if callable(known_absence) else None
+        if reason in {"imports_missing", "model_file_missing", "tokenizer_missing"}:
+            if worker_failed:
+                raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
+            status = {"available": False, "reason": reason}
     if vector is None and embeddings_module is None:
         if worker_failed:
             raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
-    elif vector is None:
+    elif vector is None and status is None:
         with _LocalInferenceLease():
             # Keep the historical one-positional-argument seam used by fake
             # profiles and existing embedders. Heavy imports/loading occur only
             # after the cross-process lease has been acquired.
-            if embeddings_module is _DEFAULT_EMBEDDER:
-                import embeddings as embeddings_module
             try:
                 vector = embeddings_module.embed_text(content)
                 if vector is None:

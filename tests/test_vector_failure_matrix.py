@@ -36,6 +36,21 @@ def test_absent_local_installation_can_degrade(reason):
     assert result.vector_for("text") is None
 
 
+def test_confirmed_local_absence_skips_the_lease(monkeypatch):
+    embedder = SimpleNamespace(
+        local_backend_unavailable_reason=lambda: "model_file_missing",
+        embed_text=Mock(side_effect=AssertionError("missing model must not load")),
+    )
+    lease = Mock()
+    monkeypatch.setattr(prepared, "_LocalInferenceLease", lease)
+    result = prepared.prepare_embedding(
+        SimpleNamespace(in_transaction=False), "text", embeddings_module=embedder
+    )
+    assert result.vector_for("text") is None
+    assert result.availability["reason"] == "model_file_missing"
+    lease.assert_not_called()
+
+
 @pytest.mark.parametrize("reason", ["ok", "model_load_failed", "model_checksum_mismatch", "unknown_profile"])
 def test_other_local_failure_is_not_degraded(reason):
     embedder = SimpleNamespace(embed_text=lambda _: None, availability_status=lambda **_: {"reason": reason})
@@ -84,3 +99,21 @@ def test_failed_worker_and_absent_local_do_not_degrade(monkeypatch):
     local = SimpleNamespace(embed_text=Mock(return_value=None))
     with pytest.raises(prepared.VectorPreparationUnavailable):
         prepared.prepare_embedding(SimpleNamespace(in_transaction=False), "text", embeddings_module=local)
+
+
+def test_failed_worker_and_confirmed_absence_do_not_degrade_or_lease(monkeypatch):
+    monkeypatch.setenv("ZMEM_WRITE_EMBEDDING_WORKER", "1")
+    class WorkerError(RuntimeError):
+        pass
+    monkeypatch.setitem(sys.modules, "embedding_client", SimpleNamespace(
+        WorkerError=WorkerError, request=Mock(side_effect=WorkerError())
+    ))
+    local = SimpleNamespace(
+        local_backend_unavailable_reason=lambda: "imports_missing",
+        embed_text=Mock(side_effect=AssertionError("missing runtime must not load")),
+    )
+    lease = Mock()
+    monkeypatch.setattr(prepared, "_LocalInferenceLease", lease)
+    with pytest.raises(prepared.VectorPreparationUnavailable):
+        prepared.prepare_embedding(SimpleNamespace(in_transaction=False), "text", embeddings_module=local)
+    lease.assert_not_called()

@@ -139,6 +139,63 @@ class StagedReembedTests(fixtures.ReembedBase):
             self.assertEqual(self.R.reembed_embeddings(self._conn, rebuild_all=True), 0)
         self.assertFalse(holds)
 
+    def test_staging_file_is_private_and_removed(self):
+        import stat
+        import embedding_runtime_dir as runtime
+
+        self.seed(1)
+        stub = self.patch_stub(dim=384)
+        original = stub.embed_text
+        observed = []
+        directory_class = runtime.RuntimeDirectory
+        test = self
+
+        class RecordingDirectory(directory_class):
+            def __enter__(self):
+                result = super().__enter__()
+                observed.append(self)
+                return result
+
+        def inspect_stage(text):
+            directory = observed[0]
+            database = directory.path / "stage.sqlite"
+            test.assertTrue(database.is_file())
+            if os.name == "nt":
+                impl = directory._impl
+                handle = impl._open(database, runtime._READ_CONTROL)
+                owner, acl, descriptor = (impl.c.c_void_p() for _ in range(3))
+                try:
+                    result = impl.a.GetSecurityInfo(
+                        handle, 1, 5, impl.c.byref(owner), None,
+                        impl.c.byref(acl), None, impl.c.byref(descriptor))
+                    test.assertEqual(result, 0)
+                    test.assertTrue(impl.a.EqualSid(owner, impl.sid))
+                    test.assertTrue(acl.value)
+                    info = (impl.w.DWORD * 3)()
+                    test.assertTrue(impl.a.GetAclInformation(
+                        acl, impl.c.byref(info), impl.c.sizeof(info), 2))
+                    test.assertGreater(info[0], 0)
+                    for i in range(info[0]):
+                        ace = impl.c.c_void_p()
+                        test.assertTrue(impl.a.GetAce(acl, i, impl.c.byref(ace)))
+                        header = (impl.c.c_ubyte * 4).from_address(ace.value)
+                        test.assertEqual(header[0], 0)
+                        test.assertTrue(impl.a.EqualSid(ace.value + 8, impl.sid))
+                finally:
+                    if descriptor.value:
+                        impl.k.LocalFree(descriptor)
+                    impl.k.CloseHandle(handle)
+            else:
+                test.assertEqual(stat.S_IMODE(directory.path.stat().st_mode), 0o700)
+            return original(text)
+
+        stub.embed_text = inspect_stage
+        with patch.object(runtime, "RuntimeDirectory", RecordingDirectory):
+            self.assertEqual(self.R.reembed_embeddings(self._conn, rebuild_all=True), 0)
+        self.assertEqual(len(observed), 1)
+        self.assertFalse(observed[0].path.exists())
+        self.assertIsNone(observed[0]._impl)
+
     def test_caller_transaction_is_not_committed(self):
         self.patch_stub(dim=384)
         self.seed(1)

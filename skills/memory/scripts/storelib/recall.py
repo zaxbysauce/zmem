@@ -6822,6 +6822,7 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
     """Stage a consistent snapshot on disk, then validate and apply it atomically."""
     import itertools
     import tempfile
+    from embedding_runtime_dir import RuntimeDirectory
 
     if conn.in_transaction:
         print("[zmem] reembed requires a connection without an active transaction",
@@ -6830,7 +6831,7 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
 
     memory_sql = ("SELECT id, content, embedding, embedding_model, embedded_at "
                   "FROM memory WHERE superseded_at IS NULL ORDER BY id")
-    vec_sql = "SELECT rowid, memory_id, embedding FROM memory_vec ORDER BY rowid"
+    vec_sql = "SELECT rowid, memory_id, embedding FROM memory_vec"
     schema_sql = ("SELECT sql FROM sqlite_master WHERE type='table' "
                   "AND name='memory_vec'")
     meta_sql = "SELECT value FROM meta WHERE key='embedding_profile'"
@@ -6838,8 +6839,10 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
     embed_count = vec_count = 0
     try:
         conn.isolation_level = None
-        with tempfile.TemporaryDirectory(prefix="zmem-reembed-") as directory:
-            stage = sqlite3.connect(os.path.join(directory, "stage.sqlite"))
+        with tempfile.TemporaryDirectory(prefix="zmem-reembed-") as directory, \
+                RuntimeDirectory(os.path.join(directory, "private"), create=True,
+                                 inherit_children=True) as private:
+            stage = sqlite3.connect(os.path.join(private.path, "stage.sqlite"))
             try:
                 stage.execute("PRAGMA cache_size=-1024")
                 stage.execute("PRAGMA temp_store=FILE")
@@ -6904,10 +6907,18 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                                                         fillvalue=missing)):
                     raise RuntimeError("stale reembed snapshot; retry")
                 if ddl:
-                    old_vectors = stage.execute("SELECT rid,memory_id,embedding FROM vectors ORDER BY rid")
-                    if any(tuple(a) != tuple(b) if a is not missing and b is not missing else True
-                           for a, b in itertools.zip_longest(conn.execute(vec_sql), old_vectors,
-                                                            fillvalue=missing)):
+                    # vec0 needs a temporary sort for ORDER BY rowid. Compare
+                    # the unordered scan against the private indexed spool.
+                    expected = stage.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+                    matched = 0
+                    for rid, mid, embedding in conn.execute(vec_sql):
+                        original = stage.execute(
+                            "SELECT memory_id, embedding FROM vectors WHERE rid=?", (rid,)
+                        ).fetchone()
+                        if original != (mid, embedding):
+                            raise RuntimeError("stale reembed snapshot; retry")
+                        matched += 1
+                    if matched != expected:
                         raise RuntimeError("stale reembed snapshot; retry")
 
                 if rebuild_all and ddl:
@@ -7030,6 +7041,9 @@ def reembed_embeddings(
         if name == "fake":
             return True
         if not _embeddings:
+            return False
+        probe = getattr(_embeddings, "local_backend_unavailable_reason", None)
+        if callable(probe) and probe() is not None:
             return False
         with _LocalInferenceLease():
             if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
