@@ -6,6 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
+import _store_guard  # noqa: F401
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"))
 from storelib import prepared_embedding as prepared  # noqa: E402
 
@@ -117,3 +119,34 @@ def test_failed_worker_and_confirmed_absence_do_not_degrade_or_lease(monkeypatch
     with pytest.raises(prepared.VectorPreparationUnavailable):
         prepared.prepare_embedding(SimpleNamespace(in_transaction=False), "text", embeddings_module=local)
     lease.assert_not_called()
+
+
+def test_nested_preparation_does_not_start_model_work(monkeypatch):
+    embedder = SimpleNamespace(
+        local_backend_absence_status=lambda: {
+            "available": False,
+            "reason": "imports_missing",
+            "models_dir": "scratch-models",
+            "missing_imports": ["onnxruntime"],
+        },
+        embed_text=Mock(side_effect=AssertionError("no inference in a nested write")),
+    )
+    monkeypatch.setenv("ZMEM_EMBED_PROFILE", "minilm")
+    result = prepared.prepare_nested_embedding("text", embeddings_module=embedder)
+    assert result.vector_for("text") is None
+    assert result.availability["models_dir"] == "scratch-models"
+    assert result.availability["missing_imports"] == ["onnxruntime"]
+    embedder.local_backend_absence_status = lambda: None
+    with pytest.raises(prepared.VectorPreparationUnavailable):
+        prepared.prepare_nested_embedding("text", embeddings_module=embedder)
+    embedder.embed_text.assert_not_called()
+
+
+def test_missing_home_is_a_typed_lease_failure(monkeypatch):
+    def missing_home():
+        raise RuntimeError("could not determine home directory")
+
+    monkeypatch.setattr(prepared, "_lease_path", missing_home)
+    with pytest.raises(prepared.VectorPreparationUnavailable, match="lease unavailable"):
+        with prepared._LocalInferenceLease():
+            pytest.fail("a lease was acquired without a home directory")

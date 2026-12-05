@@ -388,7 +388,11 @@ jobs:
           git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 
       - name: Verify vector preparation precedes SQLite writes
-        run: python -X utf8 tests/frozen/drv_v_p3a_embed_outside_tx.py
+        env:
+          ZMEM_EMBEDDING_WORKER: '0'
+          ZMEM_WRITE_EMBEDDING_WORKER: '0'
+        # Local: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
+        run: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
 
       - name: Run Python test suites
         shell: bash

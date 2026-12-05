@@ -98,6 +98,15 @@ class PreparedEmbeddingContractTest(unittest.TestCase):
             vectors = None
         return (tuple(row) if row else None, tuple(expiry) if expiry else None, vectors)
 
+    def test_update_validates_effective_size_before_preparing(self):
+        memory_id = self._seed_state()
+        effective = "x" * (write.MAX_CONTENT_CHARS + 1)
+        with patch.object(write, "apply_capture_policy", return_value=(effective, "", "", [])):
+            with patch.object(write, "prepare_embedding") as prepare:
+                with self.assertRaises(write.ContentTooLarge):
+                    write.prepare_update_embedding(self.conn, mid=memory_id, content="short")
+        prepare.assert_not_called()
+
     def test_update_preparation_failure_keeps_old_row_vector_and_expiry(self):
         memory_id = self._seed_state()
         before = self._snapshot(memory_id)
@@ -178,6 +187,58 @@ class PreparedEmbeddingContractTest(unittest.TestCase):
             "SELECT superseded_at FROM memory WHERE id=?", (member_id,),
         ).fetchone()[0])
 
+    def test_caller_owned_pointer_reuses_staged_default_date(self):
+        from storelib import knowledge
+
+        fields = dict(target="notes", key="guide", version=1,
+                      full_sha256="a" * 64, summary="Useful guide")
+        with patch.object(write, "prepare_embedding", side_effect=self._stage):
+            with patch.object(knowledge, "now_iso", return_value="2026-01-01T00:00:00Z"):
+                prepared = knowledge.prepare_link_pointer_embedding(self.conn, **fields)
+            self.conn.execute("BEGIN IMMEDIATE")
+            with patch.object(knowledge, "now_iso", return_value="2026-01-01T00:00:01Z"):
+                result = knowledge.link_pointer(
+                    self.conn, namespace="project:prepared-476", **fields,
+                    expected_row_id=None, _prepared_embedding=prepared)
+            self.assertTrue(self.conn.in_transaction)
+            self.conn.commit()
+        self.assertEqual(result["status"], "created")
+        pointer = knowledge.get_pointer(self.conn, "project:prepared-476", "notes", "guide")
+        self.assertEqual(pointer.date, "2026-01-01T00:00:00Z")
+
+    def test_caller_owned_pointer_real_model_requires_preparation_and_rolls_back(self):
+        from storelib import knowledge, prepared_embedding
+        from unittest.mock import Mock
+
+        fields = dict(target="notes", key="guide", version=1,
+                      full_sha256="a" * 64, summary="Useful guide")
+        with patch.object(write, "prepare_embedding", side_effect=self._stage):
+            original = knowledge.link_pointer(
+                self.conn, namespace="project:prepared-476", **fields,
+                expected_row_id=None)
+        self.conn.execute("BEGIN IMMEDIATE")
+        backend = Mock()
+        with patch.object(embed_profiles, "resolve_active_profile", return_value="minilm"), \
+             patch.object(prepared_embedding, "_local_absence", return_value=None), \
+             patch.object(write, "_embeddings", backend), \
+             patch.object(write, "prepare_embedding") as prepare:
+            with self.assertRaisesRegex(
+                knowledge.KnowledgePointerPreparationRequired,
+                "prepare_link_pointer_embedding before BEGIN",
+            ):
+                knowledge.link_pointer(
+                    self.conn, namespace="project:prepared-476", target="notes",
+                    key="guide", version=2, full_sha256="b" * 64,
+                    summary="Updated guide", expected_row_id=original["row_id"])
+        prepare.assert_not_called()
+        backend.embed_text.assert_not_called()
+        self.assertTrue(self.conn.in_transaction)
+        self.assertIsNone(self.conn.execute(
+            "SELECT superseded_at FROM memory WHERE id=?", (original["row_id"],)
+        ).fetchone()[0])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 1)
+        self.conn.rollback()
+
     def test_stale_prepared_update_refuses_before_tombstoning_or_side_state_change(self):
         memory_id = self._seed_state()
         before = self._snapshot(memory_id)
@@ -247,6 +308,49 @@ class PreparedEmbeddingContractTest(unittest.TestCase):
         with patch.object(sync, "prepare_embedding", side_effect=self._stage):
             self.assertEqual(sync.cmd_ingest_jsonl(self.conn, in_path=str(path), source_ref=None), 0)
         self.assertEqual({row[0] for row in self.conn.execute("SELECT id FROM memory")}, set(ids))
+
+    def test_strict_and_auto_strict_propagate_retry_without_partial_commit(self):
+        path = Path(self._test_tmp.name) / "strict.jsonl"
+        path.write_text('{"table": "memory"}\n', encoding="utf-8")
+        for command in (sync.cmd_ingest_jsonl_strict, sync.cmd_ingest_jsonl):
+            with self.subTest(command=command.__name__):
+                with patch.object(
+                    sync, "_strict_ingest_staged",
+                    side_effect=VectorPreparationUnavailable("busy"),
+                ):
+                    with self.assertRaises(VectorPreparationUnavailable):
+                        command(self.conn, in_path=str(path), source_ref=None)
+                self.assertFalse(self.conn.in_transaction)
+                self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
+
+    def test_caller_owned_rescan_uses_nested_fallback(self):
+        memory_id = self._seed_state()
+        placeholder = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+        self.conn.execute(
+            "UPDATE memory SET content=? WHERE id=?",
+            (f"Old documentation contained {placeholder}", memory_id),
+        )
+        self.conn.commit()
+        before = self._snapshot(memory_id)
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        with patch.object(write, "prepare_embedding", side_effect=self._stage) as prepare:
+            result = write.rescan_secrets(self.conn, apply=True)
+        self.assertEqual(result["ids"], [memory_id])
+        self.assertTrue(self.conn.in_transaction)
+        prepare.assert_not_called()
+        successor = self.conn.execute(
+            "SELECT content, embedding FROM memory WHERE update_of=?", (memory_id,),
+        ).fetchone()
+        self.assertIsNotNone(successor)
+        self.assertIn("[REDACTED_SECRET]", successor[0])
+        self.assertIsNotNone(successor[1])
+        self.conn.rollback()
+        self.assertEqual(self._snapshot(memory_id), before)
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM memory WHERE update_of=?", (memory_id,),
+        ).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

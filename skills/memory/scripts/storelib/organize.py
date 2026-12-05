@@ -116,6 +116,7 @@ from storelib.links import (
     _link_neighbors_vec,
     generate_links_on_write,
 )
+from storelib.prepared_embedding import VectorPreparationUnavailable
 from storelib.schema import (
     MAX_CONTENT_CHARS,
     _embeddings,
@@ -788,7 +789,7 @@ def refresh_entity_cards(
                         conn, entity_id=eid, content=content, taint=taint,
                         now=ts, _prepared_embedding=prepared,
                         _source_config=(min_mentions, top_n))
-        except ValueError as exc:
+        except (ValueError, VectorPreparationUnavailable) as exc:
             # F-4(b): per-entity isolation. ContentTooLarge (a >64KiB card),
             # a stale-plan supersede refusal, a config-derived ValueError —
             # one failure logs one line, counts as skipped, and the sweep

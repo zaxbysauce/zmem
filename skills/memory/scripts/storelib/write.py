@@ -31,6 +31,7 @@ from storelib.entity import link_memory_entities, relink_memory
 from storelib.links import TRUST_DELTA_SUPPORTS, adjust_trust, generate_links_on_write
 from storelib.prepared_embedding import (
     PreparedEmbedding, VectorPreparationUnavailable, prepare_embedding,
+    prepare_nested_embedding,
 )
 from storelib.state_expiry import (
     STATE_EXPIRY_CLASSES,
@@ -1781,6 +1782,10 @@ def prepare_update_embedding(conn, *, mid, content, tags=None, source_ref=None,
         source_ref=row[1] if source_ref is None else source_ref,
         capture_mode=capture_mode, exempt_values=exempt_values,
     )
+    validate_write_content(effective)
+    if len(effective) > MAX_CONTENT_CHARS:
+        raise ContentTooLarge(
+            f"content is {len(effective)} chars, over the {MAX_CONTENT_CHARS} limit")
     return prepare_embedding(conn, effective, embeddings_module=_embeddings,
                              allow_worker=allow_worker)
 
@@ -1952,8 +1957,9 @@ def add_memory(
     )
     if _prepared_embedding is None:
         if conn.in_transaction:
-            raise VectorPreparationUnavailable("prepare the add vector before opening the transaction")
-        _prepared_embedding = prepare_embedding(conn, content, embeddings_module=_embeddings)
+            _prepared_embedding = prepare_nested_embedding(content, embeddings_module=_embeddings)
+        else:
+            _prepared_embedding = prepare_embedding(conn, content, embeddings_module=_embeddings)
     _prepared_embedding.vector_for(content)
 
     started_tx = False
@@ -2866,11 +2872,12 @@ def update_memory(
     _pre_warn_keys = {(w.get("type"), w.get("message")) for w in _pre_warns}
     if _prepared_embedding is None:
         if conn.in_transaction:
-            raise VectorPreparationUnavailable("prepare the update vector before opening the transaction")
-        _prepared_embedding = prepare_embedding(
-            conn, pre_content, embeddings_module=_embeddings,
-            allow_legacy_blank=_legacy_metadata_repair,
-        )
+            _prepared_embedding = prepare_nested_embedding(pre_content, embeddings_module=_embeddings)
+        else:
+            _prepared_embedding = prepare_embedding(
+                conn, pre_content, embeddings_module=_embeddings,
+                allow_legacy_blank=_legacy_metadata_repair,
+            )
 
     started_tx = False
     try:
@@ -3697,13 +3704,12 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
         return result
 
     prepared = {}
-    for mid, content, _tags, _ref in candidates:
-        if conn.in_transaction:
-            raise VectorPreparationUnavailable("prepare secret repairs before opening the transaction")
-        prepared[mid] = prepare_embedding(
-            conn, content, embeddings_module=_embeddings,
-            allow_worker=False, allow_legacy_blank=True,
-        )
+    if not conn.in_transaction:
+        for mid, content, _tags, _ref in candidates:
+            prepared[mid] = prepare_embedding(
+                conn, content, embeddings_module=_embeddings,
+                allow_worker=False, allow_legacy_blank=True,
+            )
 
     captured = _io.StringIO()
     started_tx = False
@@ -3750,7 +3756,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                     capture_mode="auto",
                     exempt_values=exempt_now,
                     _legacy_metadata_repair=True,
-                    _prepared_embedding=prepared[mid],
+                    _prepared_embedding=prepared.get(mid),
                 )
                 if not created_new:
                     raise ValueError(

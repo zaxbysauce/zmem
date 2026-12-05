@@ -7045,6 +7045,8 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                   "AND name='memory_vec'")
     meta_sql = "SELECT value FROM meta WHERE key='embedding_profile'"
     old_iso = conn.isolation_level
+    if not rebuild_all and (batch is None or batch <= 0):
+        batch = 64
     embed_count = vec_count = 0
     try:
         conn.isolation_level = None
@@ -7081,15 +7083,27 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                 for row in conn.execute(memory_sql):
                     stage.execute("INSERT INTO snapshot(id,content,embedding,model,embedded_at) "
                                   "VALUES (?,?,?,?,?)", tuple(row))
+                vec_available = bool(ddl)
                 if ddl:
-                    for row in conn.execute(vec_sql):
-                        stage.execute("INSERT INTO vectors VALUES (?,?,?)", tuple(row))
+                    try:
+                        for row in conn.execute(vec_sql):
+                            stage.execute("INSERT INTO vectors VALUES (?,?,?)", tuple(row))
+                    except sqlite3.OperationalError as exc:
+                        # A store can retain its virtual-table DDL while this
+                        # connection lacks sqlite-vec. Flagless backfill still
+                        # updates memory embeddings atomically, but must not
+                        # hide unrelated SQL errors or silently accept --all.
+                        if rebuild_all or str(exc).lower() != "no such module: vec0":
+                            raise
+                        vec_available = False
                 conn.execute("COMMIT")
                 stage.commit()
 
                 condition = "1" if rebuild_all else "embedding IS NULL"
                 total = stage.execute(f"SELECT COUNT(*) FROM snapshot WHERE {condition}").fetchone()[0]
                 for row in stage.execute(f"SELECT id, content FROM snapshot WHERE {condition} ORDER BY id"):
+                    if not rebuild_all and not (row[1] or "").strip():
+                        continue  # blank legacy rows have no backfill source
                     emb = _embed_for_profile(row[1] or "", target)
                     if emb is None or len(emb) != target_dim * 4:
                         raise RuntimeError(f"the '{target}' embedder returned an invalid vector for id {row[0]}")
@@ -7115,7 +7129,7 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                        for a, b in itertools.zip_longest(conn.execute(memory_sql), old_rows,
                                                         fillvalue=missing)):
                     raise RuntimeError("stale reembed snapshot; retry")
-                if ddl:
+                if ddl and vec_available:
                     # vec0 needs a temporary sort for ORDER BY rowid. Compare
                     # the unordered scan against the private indexed spool.
                     expected = stage.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
@@ -7130,7 +7144,7 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                     if matched != expected:
                         raise RuntimeError("stale reembed snapshot; retry")
 
-                if rebuild_all and ddl:
+                if rebuild_all and ddl and vec_available:
                     if snapshot_dim != target_dim:
                         conn.execute("DROP TABLE memory_vec")
                         conn.execute(_vec0_create_sql(target_dim))
@@ -7140,12 +7154,12 @@ def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
                                               "WHERE staged IS NOT NULL ORDER BY id"):
                     conn.execute("UPDATE memory SET embedding=?, embedding_model=?, embedded_at=? WHERE id=?",
                                  (emb, marker, now_iso(), mid))
-                    if ddl:
+                    if ddl and vec_available:
                         if not rebuild_all:
                             for (rid,) in stage.execute("SELECT rid FROM vectors WHERE memory_id=?", (mid,)):
                                 conn.execute("DELETE FROM memory_vec WHERE rowid=?", (rid,))
                         conn.execute("INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)", (emb, mid))
-                if not rebuild_all and ddl:
+                if not rebuild_all and ddl and vec_available:
                     for mid, emb in stage.execute(
                         "SELECT s.id,s.embedding FROM snapshot s WHERE s.embedding IS NOT NULL "
                         "AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.memory_id=s.id) ORDER BY s.id"

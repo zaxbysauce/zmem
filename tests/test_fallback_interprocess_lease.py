@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+import _store_guard  # noqa: F401
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from storelib import prepared_embedding as prepared  # noqa: E402

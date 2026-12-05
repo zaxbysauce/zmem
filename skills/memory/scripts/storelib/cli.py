@@ -8486,6 +8486,9 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
+                sys.exit(75)
             except EpisodeError as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(2)

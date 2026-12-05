@@ -6,6 +6,7 @@ disturb the embedding worker's discovery record or its ownership lock.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import errno
 import os
@@ -82,8 +83,12 @@ class _LocalInferenceLease:
 
     def __enter__(self):
         deadline = time.monotonic() + self.timeout
+        try:
+            path = _lease_path()
+        except (OSError, RuntimeError) as exc:
+            raise VectorPreparationUnavailable("local inference lease unavailable") from exc
         while True:
-            runtime = RuntimeDirectory(_lease_path(), create=True)
+            runtime = RuntimeDirectory(path, create=True)
             try:
                 runtime.__enter__()
             except OSError as exc:
@@ -106,9 +111,37 @@ class _LocalInferenceLease:
 _DEFAULT_EMBEDDER = object()
 
 
+def _local_absence(embeddings_module):
+    probe = getattr(embeddings_module, "local_backend_absence_status", None)
+    if callable(probe):
+        return probe()
+    probe = getattr(embeddings_module, "local_backend_unavailable_reason", None)
+    reason = probe() if callable(probe) else None
+    if reason in {"imports_missing", "model_file_missing", "tokenizer_missing"}:
+        return {"available": False, "reason": reason}
+    return None
+
+
+def prepare_nested_embedding(content: str, *, embeddings_module) -> PreparedEmbedding:
+    """Join an existing transaction only when no model or worker work is needed."""
+    profile = embed_profiles.resolve_active_profile()
+    normalized = normalize_content(content)
+    if not content.strip():
+        return PreparedEmbedding(content, normalized, profile, None)
+    if os.environ.get("ZMEM_WRITE_EMBEDDING_WORKER") != "1":
+        if embeddings_module is None:
+            return PreparedEmbedding(content, normalized, profile, None)
+        if profile == "fake":
+            return PreparedEmbedding(content, normalized, profile, embed_profiles.fake_embed(content))
+        status = _local_absence(embeddings_module)
+        if status is not None:
+            return PreparedEmbedding(content, normalized, profile, None, status)
+    raise VectorPreparationUnavailable("prepare the vector before opening the transaction")
+
+
 def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER,
                       allow_worker: bool = True, allow_legacy_blank: bool = False) -> PreparedEmbedding:
-    """Prepare a vector outside SQL; only absent local installs may degrade.
+    """Prepare a vector outside SQL; absent or checksum-rejected installs may degrade.
 
     The worker is separately opted in for writes. Its authenticated request
     validates model identity, shape, and finite values. When it fails, try the
@@ -137,17 +170,18 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
     if vector is None:
         if embeddings_module is _DEFAULT_EMBEDDER:
             import embeddings as embeddings_module
-        known_absence = getattr(embeddings_module, "local_backend_unavailable_reason", None)
-        reason = known_absence() if callable(known_absence) else None
-        if reason in {"imports_missing", "model_file_missing", "tokenizer_missing"}:
-            if worker_failed:
-                raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
-            status = {"available": False, "reason": reason}
+        status = _local_absence(embeddings_module)
+        if status is not None and worker_failed:
+            raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
     if vector is None and embeddings_module is None:
         if worker_failed:
             raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
     elif vector is None and status is None:
-        with _LocalInferenceLease():
+        # The fake profile uses a deterministic hash and never loads a model.
+        lease = (nullcontext() if profile == "fake" and not worker_failed
+                 and getattr(embeddings_module, "__name__", None) == "embeddings"
+                 else _LocalInferenceLease())
+        with lease:
             # Keep the historical one-positional-argument seam used by fake
             # profiles and existing embedders. Heavy imports/loading occur only
             # after the cross-process lease has been acquired.
@@ -157,7 +191,12 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
                     if worker_failed:
                         raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
                     status = embeddings_module.availability_status(purpose="write")
-                    if status.get("reason") not in {
+                    checksum_rejected = (
+                        status.get("reason") == "model_checksum_mismatch"
+                        and status.get("available") is False
+                        and status.get("checksum_ok") is False
+                    )
+                    if not checksum_rejected and status.get("reason") not in {
                         "imports_missing", "model_file_missing", "tokenizer_missing"
                     }:
                         raise VectorPreparationUnavailable("local embedding failed")

@@ -24,6 +24,31 @@ class StagedReembedTests(fixtures.ReembedBase):
                 "SELECT rowid,memory_id,embedding FROM memory_vec ORDER BY rowid")]
         return rows, meta, tuple(ddl) if ddl else None, vectors
 
+    @unittest.skipUnless(fixtures._sqlite_vec_available(), "requires sqlite-vec to seed existing vec0 table")
+    def test_flagless_backfill_degrades_when_existing_vec0_module_is_unavailable(self):
+        self.seed(1)
+        self.patch_stub(dim=384)
+        self.assertEqual(self.R.reembed_embeddings(self._conn), 0)
+        before = self._conn.execute("SELECT COUNT(*) FROM memory_vec").fetchone()[0]
+        self.assertEqual(before, 1)
+        self._conn.execute("UPDATE memory SET embedding=NULL WHERE id='row0'")
+        self._conn.commit()
+        self._conn.close()
+
+        # A plain SQLite connection can read the retained virtual-table DDL
+        # but cannot query it because sqlite-vec is not registered.
+        self._conn = sqlite3.connect(str(self.store_path))
+        self.assertEqual(self.R.reembed_embeddings(self._conn), 0)
+        self._conn.close()
+        self._conn = self.S.connect()
+        self.S._prepare_store(self._conn)
+        self.assertIsNotNone(self._conn.execute(
+            "SELECT embedding FROM memory WHERE id='row0'"
+        ).fetchone()[0])
+        self.assertEqual(self._conn.execute(
+            "SELECT COUNT(*) FROM memory_vec"
+        ).fetchone()[0], before, "extension absence must not mutate vec0 rows")
+
     def test_concurrent_writer_commits_during_inference_and_invalidates_snapshot(self):
         for rebuild_all in (False, True):
             with self.subTest(rebuild_all=rebuild_all):

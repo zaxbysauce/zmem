@@ -445,6 +445,7 @@ def flush(principal: str, http, env=None,
     # Leave ordinary first-pass chunking unchanged.
     entries_by_id = {e.get("op_id"): e for e in all_entries
                      if isinstance(e.get("op_id"), str)}
+    committed_this_flush: set[str] = set()
     start = 0
     while start < len(rows):
         chunk = []
@@ -469,6 +470,13 @@ def flush(principal: str, http, env=None,
                             "pending", "committed", "duplicate"):
                         return {"ok": False, "error": "dependency_replay_unavailable"}
                     ancestors.append(ancestor)
+                    # apply_ops checks the replay ledger before dependency
+                    # resolution. Replaying the nearest committed ancestor
+                    # seeds this batch's dependency set and canonical map, so
+                    # older committed history need not be resent.
+                    if (ancestor.get("status") in ("committed", "duplicate")
+                            or dependency in committed_this_flush):
+                        break
                     dependency = ancestor.get("depends_on")
                 ancestors.reverse()
             additions = [entry for entry in [*ancestors, row]
@@ -487,6 +495,11 @@ def flush(principal: str, http, env=None,
         result = http.apply_ops(ops, principal="",
                                 deadline_ms=deadline_ms)
         if isinstance(result, dict) and result.get("ok") is True:
+            committed_this_flush.update(
+                receipt.get("op_id") for receipt in result.get("receipts") or []
+                if isinstance(receipt, Mapping)
+                and receipt.get("status") in ("committed", "duplicate")
+                and isinstance(receipt.get("op_id"), str))
             mark_receipts(principal, result.get("receipts") or [], env)
         else:
             break

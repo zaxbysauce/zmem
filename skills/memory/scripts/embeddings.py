@@ -329,38 +329,42 @@ def _resolve_models_dir() -> Path:
     return bundled
 
 
-def local_backend_unavailable_reason() -> str | None:
-    """Return a conclusive missing-install reason without importing runtimes.
-
-    ``None`` means the local backend may be usable or its state could not be
-    determined safely. Callers may use a known absence to skip inference setup;
-    all actual loading and opt-in downloads remain in the normal embed path.
-    """
+def local_backend_absence_status() -> dict | None:
+    """Describe a conclusively absent backend without importing its runtime."""
     profile = current_profile_name()
     if not profile or profile == "fake" or _session is not None:
         return None
 
+    missing = []
     for module in ("onnxruntime", "tokenizers", "numpy"):
         try:
             if importlib.util.find_spec(module) is None:
-                return "imports_missing"
-        except (ImportError, ModuleNotFoundError, ValueError):
+                missing.append(module)
+        except (ImportError, ValueError):
             # A broken import spec is not proof that the package is absent.
             return None
 
     try:
         models_dir = _resolve_models_dir()
-        model_present = (models_dir / "minilm.onnx").is_file()
-        tokenizer_present = (models_dir / "tokenizer.json").is_file()
-    except (OSError, ValueError):
-        return None
-    if not model_present:
-        if os.environ.get("ZMEM_MODEL_AUTODOWNLOAD") == "1":
+        if missing:
+            reason = "imports_missing"
+        elif not (models_dir / "minilm.onnx").is_file():
+            if os.environ.get("ZMEM_MODEL_AUTODOWNLOAD") == "1":
+                return None
+            reason = "model_file_missing"
+        elif not (models_dir / "tokenizer.json").is_file():
+            reason = "tokenizer_missing"
+        else:
             return None
-        return "model_file_missing"
-    if not tokenizer_present:
-        return "tokenizer_missing"
-    return None
+    except (OSError, RuntimeError, ValueError):
+        return {"available": False, "reason": "imports_missing", "missing_imports": missing} if missing else None
+    return {"available": False, "reason": reason, "missing_imports": missing,
+            "models_dir": str(models_dir)}
+
+
+def local_backend_unavailable_reason() -> str | None:
+    status = local_backend_absence_status()
+    return status["reason"] if status is not None else None
 
 
 def _sha256_file(path: Path) -> str:

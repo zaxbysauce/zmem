@@ -2825,6 +2825,8 @@ def cmd_ingest_jsonl_strict(
             allow_tombstones=allow_tombstones, capture_mode=capture_mode,
             trust_policy=trust_policy,
         )
+    except (StalePreparedEmbedding, VectorPreparationUnavailable):
+        raise
     except _MemoryEvidenceEndpointMissing as exc:
         print(
             f"[zmem] ingest-jsonl: line {exc.lineno}: memory_evidence endpoint not found",
@@ -2895,6 +2897,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 capture_mode=capture_mode,
                 trust_policy=trust_policy,
             )
+        except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            raise
         except _MemoryEvidenceEndpointMissing as e:
             print(
                 f"[zmem] ingest-jsonl: line {e.lineno}: memory_evidence endpoint not found",

@@ -73,6 +73,7 @@ __all__ = [
     "KnowledgePayloadError",
     "KnowledgePointerConflict",
     "KnowledgePointerCasError",
+    "KnowledgePointerPreparationRequired",
     "KnowledgePointerRefusal",
     "POINTER_TYPE",
     "POINTER_TAG",
@@ -141,6 +142,10 @@ class KnowledgePointerConflict(KnowledgeError):
 class KnowledgePointerCasError(KnowledgeError):
     """A stale/lost compare-and-swap: the caller's expected_row_id is not
     the live verified row (or an initial create found one)."""
+
+
+class KnowledgePointerPreparationRequired(KnowledgeError):
+    """A caller-owned transaction needs an embedding staged before BEGIN."""
 
 
 # --- internal capability ---------------------------------------------------
@@ -711,8 +716,19 @@ def link_pointer(
     Transactions: owns BEGIN IMMEDIATE when the connection is idle; nests
     in a SAVEPOINT when the caller already holds a transaction (ops
     applies handlers under per-op savepoints — this composes without a
-    nested BEGIN). A refusal rolls back only this operation's work.
+    nested BEGIN). A refusal rolls back only this operation's work. For a
+    caller-owned transaction, call ``prepare_link_pointer_embedding`` before
+    BEGIN and pass its result as ``_prepared_embedding`` when a real model
+    may be needed; otherwise KnowledgePointerPreparationRequired is raised.
     """
+    # Reuse the staged payload timestamp when the caller omitted date.
+    # Otherwise staging and application across a second boundary would bind
+    # different payloads even though the caller supplied identical inputs.
+    if date is None and _prepared_embedding is not None:
+        staged = parse_payload(getattr(_prepared_embedding, "content", ""))
+        if staged is not None:
+            date = staged["date"]
+
     fields = validate_pointer_fields(
         target=target, key=key, version=version, full_sha256=full_sha256,
         summary=summary, date=date, locator=locator,
@@ -873,27 +889,35 @@ def link_pointer(
             full_sha256=fields["full_sha256"], summary=fields["summary"],
             date=fields["date"], verified=True,
         )
-        result = _write.add_memory(
-            conn,
-            namespace=namespace,
-            type_=POINTER_TYPE,
-            content=payload,
-            tags=POINTER_TAG,
-            source_ref=source_ref,
-            signal="none",
-            taint=POINTER_TAINT,
-            capture_mode="manual",
-            # The pointer is born as its own row: never dedup-folded (the
-            # reserved prefix is excluded from every candidate lane anyway,
-            # the bypasses make the intent explicit) and its structural tag
-            # never propagates onto neighbors.
-            force_append=True,
-            skip_dedup=True,
-            link_attr_propagate=False,
-            now=tx_now,
-            _prepared_embedding=_prepared_embedding,
-            _knowledge_cap=_KNOWLEDGE_WRITE_CAPABILITY,
-        )
+        try:
+            result = _write.add_memory(
+                conn,
+                namespace=namespace,
+                type_=POINTER_TYPE,
+                content=payload,
+                tags=POINTER_TAG,
+                source_ref=source_ref,
+                signal="none",
+                taint=POINTER_TAINT,
+                capture_mode="manual",
+                # The pointer is born as its own row: never dedup-folded (the
+                # reserved prefix is excluded from every candidate lane anyway,
+                # the bypasses make the intent explicit) and its structural tag
+                # never propagates onto neighbors.
+                force_append=True,
+                skip_dedup=True,
+                link_attr_propagate=False,
+                now=tx_now,
+                _prepared_embedding=_prepared_embedding,
+                _knowledge_cap=_KNOWLEDGE_WRITE_CAPABILITY,
+            )
+        except _write.VectorPreparationUnavailable as exc:
+            if savepoint and _prepared_embedding is None:
+                raise KnowledgePointerPreparationRequired(
+                    "call prepare_link_pointer_embedding before BEGIN and pass "
+                    "the result as _prepared_embedding"
+                ) from exc
+            raise
         new_id = str(result)
 
         if started_tx:

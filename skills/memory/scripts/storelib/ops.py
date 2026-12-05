@@ -59,6 +59,7 @@ from storelib.prepared_embedding import VectorPreparationUnavailable, StalePrepa
 from storelib.knowledge import (
     KnowledgePointerCasError as _KnowledgeCasError,
     KnowledgePointerConflict as _KnowledgeConflictError,
+    KnowledgePointerPreparationRequired as _KnowledgePreparationRequired,
 )
 
 _OP_KINDS = ("add", "update", "supersede", "invalidate",
@@ -452,31 +453,34 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
     if conn.in_transaction:
         return prepared, errors
     for index, raw in enumerate(ops):
-        kind = raw["op"]
-        if kind not in ("add", "capture", "update", "knowledge_link"):
-            continue
-        args = raw.get("args") or {}
-        if principal and effective is None:
-            continue
-        if kind in _MUTATING_KINDS and not mutate_allowed(effective):
-            continue
-        if kind == "knowledge_link" and (
-                not _namespace_allowed(effective, _effective_namespace(args))
-                or not write_allowed(effective)):
-            continue
-        # Replay is checked again under the transaction. Avoid inference for
-        # an already-recorded operation, including recorded refusals.
-        recorded = conn.execute(
-            "SELECT status FROM applied_ops WHERE op_id=? AND principal=?",
-            (raw["op_id"], principal or ""),
-        ).fetchone()
-        if recorded is not None:
-            continue
-        candidate_type = (str(args.get("type") or "fact")
-                          if kind in ("add", "capture") else args.get("type"))
-        if candidate_type is not None and str(candidate_type) not in batch_types:
-            continue
+        checking_replay = False
         try:
+            kind = raw["op"]
+            if kind not in ("add", "capture", "update", "knowledge_link"):
+                continue
+            args = raw.get("args") or {}
+            if principal and effective is None:
+                continue
+            if kind in _MUTATING_KINDS and not mutate_allowed(effective):
+                continue
+            if kind == "knowledge_link" and (
+                    not _namespace_allowed(effective, _effective_namespace(args))
+                    or not write_allowed(effective)):
+                continue
+            # Replay is checked again under the transaction. Avoid inference for
+            # an already-recorded operation, including recorded refusals.
+            checking_replay = True
+            recorded = conn.execute(
+                "SELECT status FROM applied_ops WHERE op_id=? AND principal=?",
+                (raw["op_id"], principal or ""),
+            ).fetchone()
+            checking_replay = False
+            if recorded is not None:
+                continue
+            candidate_type = (str(args.get("type") or "fact")
+                              if kind in ("add", "capture") else args.get("type"))
+            if candidate_type is not None and str(candidate_type) not in batch_types:
+                continue
             if kind in ("add", "capture"):
                 namespace = _effective_namespace(args)
                 if not _namespace_allowed(effective, namespace):
@@ -546,7 +550,9 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                     summary=fields["summary"], locator=fields["locator"],
                     date=fields["date"], allow_worker=False,
                 )
-        except (CapturePolicyRefusal, ValueError, VectorPreparationUnavailable) as exc:
+        except Exception as exc:  # Per-op preparation must not abort the batch.
+            if checking_replay and isinstance(exc, sqlite3.DatabaseError):
+                raise
             errors[index] = exc
     return prepared, errors
 
@@ -893,22 +899,6 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             try:
                 if index in preparation_errors:
                     raise preparation_errors[index]
-                if index not in prepared:
-                    needs_vector = kind in ("add", "capture", "update", "knowledge_link")
-                    if kind == "update":
-                        target = _resolve_target(args, canonical)
-                        needs_vector = bool(target and _target_namespace(conn, target) is not None)
-                    elif kind == "knowledge_link" and link_fields["expected_row_id"] is None:
-                        from storelib import knowledge as _store_knowledge
-
-                        current = _store_knowledge.get_pointer(
-                            conn, link_fields["namespace"],
-                            link_fields["target"], link_fields["key"])
-                        if (current is not None and current.version == link_fields["version"]
-                                and current.full_sha256 == link_fields["full_sha256"]):
-                            needs_vector = False
-                    if needs_vector:
-                        raise VectorPreparationUnavailable("operation requires fresh vector preparation")
                 receipt = _apply_one(conn, op_id, kind, args, canonical,
                                      prepared.get(index))
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -922,6 +912,12 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     if receipt.get("canonical_id"):
                         canonical[op_id] = receipt["canonical_id"]
                     committed_ids.add(op_id)
+            except _KnowledgePreparationRequired:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                code = ("vector_preparation_retry" if own_transaction
+                        else "pointer_preparation_required")
+                receipt = _receipt(op_id, kind, "rejected", error=code)
             except (VectorPreparationUnavailable, StalePreparedEmbedding):
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")

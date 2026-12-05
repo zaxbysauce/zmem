@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -109,6 +110,77 @@ class OpsPreparedStagingTests(unittest.TestCase):
         ])
         self.assertEqual([row["status"] for row in result], ["committed", "committed"])
         self.assertFalse(self.preparations[-1][1])
+
+    def test_ordinary_preparation_error_is_isolated_to_its_operation(self):
+        original = self.write.prepare_embedding.side_effect
+
+        def prepare(conn, content, **kwargs):
+            if content == "Bad input":
+                raise TypeError("invalid preparation input")
+            return original(conn, content, **kwargs)
+
+        with patch.object(self.write, "prepare_embedding", side_effect=prepare):
+            result = self.apply([
+                {"op_id": "bad", "op": "add", "args": {
+                    "namespace": "project:ops-staged", "content": "Bad input"}},
+                {"op_id": "good", "op": "add", "args": {
+                    "namespace": "project:ops-staged", "content": "Good input"}},
+            ])
+        self.assertEqual(result[0]["error"], "store_refused")
+        self.assertEqual(result[1]["status"], "committed")
+
+    def test_applied_ops_preflight_database_failure_aborts_batch(self):
+        class FailingReplayConnection:
+            def __init__(self, conn):
+                self.conn = conn
+                self.reads = 0
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, sql, parameters=()):
+                if sql.startswith("SELECT status FROM applied_ops"):
+                    self.reads += 1
+                    if self.reads == 2:
+                        raise sqlite3.OperationalError("replay ledger unavailable")
+                return self.conn.execute(sql, parameters)
+
+        conn = FailingReplayConnection(self.conn)
+        batch = [
+            {"op_id": "first", "op": "add", "args": {
+                "namespace": "project:ops-staged", "content": "First note."}},
+            {"op_id": "second", "op": "add", "args": {
+                "namespace": "project:ops-staged", "content": "Second note."}},
+        ]
+        with self.assertRaisesRegex(sqlite3.OperationalError, "ledger unavailable"):
+            self.ops.apply_ops(conn, batch, default_principal=self.principal)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM applied_ops").fetchone()[0], 0)
+
+    def test_pointer_preparation_error_is_retryable_only_for_owned_batch(self):
+        from storelib import knowledge
+        from types import SimpleNamespace
+        digest = "a" * 64
+        args = {"namespace": "project:ops-staged", "target": "notes",
+                "key": "guide", "version": 1,
+                "locator": knowledge._derived_locator("guide", digest),
+                "fullhash": [digest[i:i + 8] for i in range(0, 64, 8)],
+                "summary": "A guide.", "date": "2026-11-13T00:00:00Z"}
+        batch = [{"op_id": "pointer", "op": "knowledge_link", "args": args}]
+        hint = SimpleNamespace(version=1, full_sha256=digest)
+        with patch.object(knowledge, "get_pointer", side_effect=[hint, None]), \
+             patch.object(self.write, "prepare_nested_embedding",
+                          side_effect=self.preparation_unavailable("needs staging")):
+            self.assertEqual(self.apply(batch)[0]["error"], "vector_preparation_retry")
+        self.assertFalse(self.conn.in_transaction)
+        self.conn.execute("BEGIN IMMEDIATE")
+        with patch.object(self.write, "prepare_nested_embedding",
+                          side_effect=self.preparation_unavailable("needs staging")):
+            self.assertEqual(self.apply(batch)[0]["error"], "pointer_preparation_required")
+        self.assertTrue(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
+        self.conn.rollback()
 
     def test_replayed_batch_does_not_prepare_vectors(self):
         batch = [{"op_id": "replay", "op": "add", "args": {
