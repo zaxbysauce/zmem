@@ -174,6 +174,15 @@ def _receipt(conn, key, fingerprint):
 
 def apply(conn, op_id: str, payload: dict, target, *, direct=False):
     """Prepare using the current model, then write the effect and receipt together."""
+    try:
+        return _apply(conn, op_id, payload, target, direct=direct)
+    except write.CapturePolicyRefusal as exc:
+        if direct:
+            raise
+        raise capture_backlog.TerminalError("capture refused by current policy") from exc
+
+
+def _apply(conn, op_id, payload, target, *, direct):
     if not isinstance(payload, dict) or payload.keys() != _PAYLOAD_FIELDS:
         raise capture_backlog.TerminalError("unsupported capture payload")
     if conn.in_transaction:
@@ -222,12 +231,7 @@ def apply(conn, op_id: str, payload: dict, target, *, direct=False):
             if direct:
                 _check_new_delivery(conn, op_id)
             _reserve_receipt(conn, op_id, active_ids)
-            try:
-                result = write.add_memory(conn, capture_mode="auto", _prepared_embedding=staged, **payload)
-            except write.CapturePolicyRefusal as exc:
-                if direct:
-                    raise
-                raise capture_backlog.TerminalError("capture refused by current policy") from exc
+            result = write.add_memory(conn, capture_mode="auto", _prepared_embedding=staged, **payload)
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES (?, ?)",
                 (key, json.dumps([fingerprint, str(result), result.deduped], separators=(",", ":"))),

@@ -31,6 +31,24 @@ class QuarantineContract(BacklogCase):
         self.assertEqual(result["deferred"], 0)
         self.assertEqual(self.rows(), [])
 
+    def test_preparation_policy_refusal_is_terminal(self):
+        op_id = self.enqueue()
+        refusal = write.CapturePolicyRefusal(
+            write.REASON_UNREDACTABLE_SECRET, "capture refused by current policy",
+        )
+        with patch.object(write, "prepare_add_embedding", side_effect=refusal) as prepare:
+            code, out, err = self.replay()
+        self.assertEqual(code, 0, (out, err))
+        prepare.assert_called_once()
+        result = json.loads(out)
+        self.assertEqual(result["quarantined"], 1)
+        self.assertEqual(result["deferred"], 0)
+        item = self.status()["items"][0]
+        self.assertEqual(item["op_id"], op_id)
+        self.assertEqual(item["attempts"], 1)
+        self.assertEqual(item["error_code"], "terminal")
+        self.assertEqual(self.rows(), [])
+
     def test_attempt_limit_quarantines_then_explicit_retry_recovers(self):
         from storelib import capture_backlog
         op = self.enqueue()

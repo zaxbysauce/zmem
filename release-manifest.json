@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "83a5184fa45c01d4be584971d3b58d36540d9a9c1848311f09431e84e6bebf84",
+  "digest": "9ec439d2a24b59c6afb45eeaeedac9f901d4644d4373d53b984ffa17b6fe9771",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -100,7 +100,7 @@
     "skills/closeout/SKILL.md": "7f2f251a0dc33a0a054ea36705b5395b4c3f7daff18a8d0878442f07526eedda",
     "skills/knowledge/SKILL.md": "3555c2ef68de03bb5880ea5359b5535dd4488c7b55834f745d79930b4c4493a6",
     "skills/memory/SKILL.md": "373a64310829f932e1429ec305c6d9098f5f2f9655bc5fb9343990a067be4e62",
-    "skills/memory/references/cli-reference.md": "04bec7819545a98813b2c74e34775c8f2f01ccf8d0eece24eb459db5c3296dea",
+    "skills/memory/references/cli-reference.md": "355301e04e5379136307a163267ff2eed88c34574deeb68c58f23aea98b3f1cc",
     "skills/memory/references/historical-overlay.md": "1dba03990d8ba30a703c5ff2a4dac75fa5e616f02535ba26a167c95b7db70f55",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
@@ -148,7 +148,7 @@
     "skills/memory/scripts/storelib/backup.py": "623c7614adcbbd20272a55e16788cb3d196f0646706a2eb910b25ec7909b0ce2",
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5f780b46e91929c4869770bdd0440a6134b64b9c19ffbff023fbd6f75a80d061",
-    "skills/memory/scripts/storelib/capture_write.py": "5905492d412436abc6414371ed660bb0314c2abe1fb1efeddbae2ed328baeb20",
+    "skills/memory/scripts/storelib/capture_write.py": "e6724cf6ba78994aff064f29c0a8a4cadf189ea276656bbab9b59370f07dabc3",
     "skills/memory/scripts/storelib/cli.py": "a233d3bc41c65ae73f82b02f94d9c8531f61278625197e853907a042a68af167",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "3541600303af3b3b56dff6093f78356865bcc8e5e9e316c5140919cb9940f65b",

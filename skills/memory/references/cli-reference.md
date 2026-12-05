@@ -38,9 +38,10 @@ has a stable UTC timestamp, pass it as `--capture-source-ts`. For example:
 A JSON result of `queued` carries the operation UUID
 and means the private SQLite sidecar has committed custody. A `stored` or
 `deduped` result carries the canonical memory ID. Queued payloads become
-searchable after successful replay. Resubmitting a quarantined operation
-returns `quarantined` and exits 2. Use `status` to inspect its state and
-`retry` after addressing the underlying condition.
+searchable after successful replay. Resubmitting an operation quarantined
+for the current store returns `quarantined` and exits 2. Use `status` to
+inspect its state and `retry` after addressing the underlying condition.
+An operation bound to a replaced store is refused as an identity conflict.
 
 ```sh
 <interpreter> <store.py> capture-backlog status --json
@@ -83,8 +84,9 @@ sidecar alongside its original store if you need to recover that custody.
 Use `discard-stranded --confirm` only when intentionally abandoning the
 original capture. It releases capacity for one quarantined operation from a
 replaced store and cannot remove pending or current-store custody. The sidecar
-retains a bounded record of operator discards so a delayed delivery cannot
-recreate the discarded operation.
+retains up to 4,096 operator discard receipts so delayed deliveries cannot
+recreate discarded operations. When that limit is reached, further discard
+requests leave the quarantine record intact.
 A client without backlog support will leave these operations pending.
 Fleet writes use the configured hub and its receipt path.
 
