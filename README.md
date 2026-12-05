@@ -2136,6 +2136,9 @@ lose semantic recall.
    `--profile` requires `--all`: without it the command refuses with exit 2
    rather than silently doing nothing.
 
+Operators can also opt in to [managed vector providers](docs/MANAGED-VECTOR-PROVIDERS.md)
+on the authoritative hub for versioned local CPU, GPU, or remote inference.
+
    Shipped profiles: `minilm` (all-MiniLM-L6-v2 ONNX, 384-d,
    checksum-pinned) and `fake` (16-d deterministic placeholders for
    model-absent tests/CI only). The pin covers the original operator-box ONNX

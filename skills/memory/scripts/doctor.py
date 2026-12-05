@@ -956,6 +956,7 @@ def _check_embeddings() -> dict:
     if (
         st.get("available")
         and st.get("profile") != "fake"
+        and st.get("profile") != "managed"
         and not st.get("missing_imports")
         and st.get("models_dir")
     ):
@@ -1000,7 +1001,13 @@ def _check_embeddings() -> dict:
 
     worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     status = "pass" if st["available"] else "warn"
-    if st["available"]:
+    if st.get("profile") == "managed" and st.get("available"):
+        status = "warn"
+        summary = (
+            "Managed embedding provider is configured; provider inference and "
+            "vector retrieval are unverified."
+        )
+    elif st["available"]:
         summary = "Embedding prerequisites are present; model load and vector retrieval are unverified."
     elif worker_enabled:
         summary = (

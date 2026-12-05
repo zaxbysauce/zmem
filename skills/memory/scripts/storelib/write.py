@@ -1069,7 +1069,8 @@ def _source_hash(source_ref: str) -> str:
               f"(staleness detection disabled for this memory)", file=sys.stderr)
         return ""
 
-def _warn_degraded_embeddings_once(content: str, *, diagnostic: dict | None) -> None:
+def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False,
+                                  diagnostic: dict | None = None) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
 
@@ -1089,6 +1090,18 @@ def _warn_degraded_embeddings_once(content: str, *, diagnostic: dict | None) -> 
     if not content or not content.strip():
         return
     _degraded_embedding_warned = True
+    if managed_ingest:
+        reason = (diagnostic or {}).get("reason") or "managed_ingest"
+        print(f"[zmem] managed ingest stores text without vectors ({reason}) to keep provider inference "
+              "outside the writer transaction. Run reembed --all --profile managed --confirm "
+              "after backing up to rebuild the live vectors.", file=sys.stderr)
+        return
+    reason = (diagnostic or {}).get("reason")
+    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"}:
+        print(f"[zmem] WARNING: memory stored without a vector ({reason}). "
+              "Check the configured provider and run a managed full rebuild "
+              "after backing up to fill missing vectors.", file=sys.stderr)
+        return
     if _embeddings:
         st = diagnostic
         if st and not st.get("available"):
@@ -1147,7 +1160,8 @@ def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
-    emit: bool = True, prepared: PreparedEmbedding | None = None,
+    emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
+    prepared: PreparedEmbedding | None = None,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1165,9 +1179,17 @@ def _detect_duplicate(
     ingest path from O(n²) full scans to one initial scan + n O(1) lookups
     (#36 M9). ``add_memory`` passes None (single-row path, unchanged).
     """
+    from storelib.schema import require_embedding_space
+
+    expected_marker = require_embedding_space(conn)
     emb = None
     if prepared is not None:
         emb = prepared.vector_for(content, conn=conn)
+    elif _embeddings and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed":
+        if prepared_managed is not None and prepared_managed[0] == expected_marker:
+            emb = prepared_managed[1]
+        elif not conn.in_transaction and expected_marker is not None:
+            emb = _embeddings.embed_text(content, expected_marker=expected_marker)
     elif getattr(conn, "in_transaction", False):
         raise VectorPreparationUnavailable("duplicate detection requires a prepared vector in a transaction")
     elif _embeddings:
@@ -1955,6 +1977,9 @@ def add_memory(
     occurrence_eff = _resolve_occurrence(
         type_, occurred_start, occurred_end, mentioned_at, tx_now
     )
+    if (not conn.in_transaction
+            and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"):
+        _validated_evidence_ids(conn, evidence_ids)
     if _prepared_embedding is None:
         if conn.in_transaction:
             _prepared_embedding = prepare_nested_embedding(content, embeddings_module=_embeddings)
@@ -2410,7 +2435,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, emit=True, prepared=None,
+    tags=None, type_=None, emit=True, prepared_managed=None, prepared=None,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2439,6 +2464,8 @@ def call_detect_duplicate(
     options = dict(dedup_cache=dedup_cache, tags=tags, type_=type_, emit=emit)
     if prepared is not None and "prepared" in signature.parameters:
         options["prepared"] = prepared
+    if prepared_managed is not None and "prepared_managed" in signature.parameters:
+        options["prepared_managed"] = prepared_managed
     out = detector(conn, content, namespace, **options)
     return out[0], out[1], out[2], False
 

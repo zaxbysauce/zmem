@@ -31,6 +31,15 @@ def _model_identity(profile: str) -> tuple:
     return tuple(expected_manifest(profile).values())
 
 
+def _selected_managed_provider():
+    from managed_provider import ProviderError, selected_embedding
+
+    try:
+        return selected_embedding()
+    except ProviderError as exc:
+        raise embed_profiles.ProfileError(str(exc)) from None
+
+
 @dataclass(frozen=True)
 class PreparedEmbedding:
     """A vector bound to its input and the active profile at preparation time."""
@@ -40,22 +49,39 @@ class PreparedEmbedding:
     profile: str
     vector: bytes | None
     availability: dict | None = field(default=None, repr=False, compare=False)
+    managed_marker: str | None = field(default=None, repr=False)
+    managed_provider: object | None = field(default=None, repr=False, compare=False)
     model_identity: tuple = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "model_identity", _model_identity(self.profile))
+        identity = (self.managed_marker,) if self.profile == "managed" else _model_identity(self.profile)
+        object.__setattr__(self, "model_identity", identity)
 
     def vector_for(self, content: str, *, conn=None) -> bytes | None:
         # Real embedders may distinguish case and whitespace even when dedup
         # normalizes them, so require both exact and canonical input equality.
         try:
-            profile = embed_profiles.resolve_active_profile()
+            profile = ("managed" if (os.environ.get(embed_profiles.PROFILE_ENV) or "").strip().lower() == "managed"
+                       else embed_profiles.resolve_active_profile())
         except embed_profiles.ProfileError as exc:
             raise StalePreparedEmbedding("embedding profile changed") from exc
+        if profile == "managed":
+            try:
+                provider = _selected_managed_provider()
+            except embed_profiles.ProfileError as exc:
+                raise StalePreparedEmbedding("managed provider configuration changed") from exc
+            if provider != self.managed_provider:
+                raise StalePreparedEmbedding("managed provider configuration changed")
+            identity = (provider.space.marker,)
+        else:
+            identity = _model_identity(profile)
         if (content != self.content or normalize_content(content) != self.normalized_content
-                or profile != self.profile or _model_identity(profile) != self.model_identity):
+                or profile != self.profile or identity != self.model_identity):
             raise StalePreparedEmbedding("embedding input or model identity changed")
-        if self.vector is not None and conn is not None:
+        if self.profile == "managed" and conn is not None:
+            from storelib.managed_index import require_space
+            require_space(conn, self.managed_marker)
+        elif self.vector is not None and conn is not None:
             row = conn.execute("SELECT value FROM meta WHERE key='embedding_profile'").fetchone()
             if row is not None and row[0] != self.profile:
                 raise StalePreparedEmbedding("store embedding profile changed; retry with the current profile")
@@ -124,8 +150,14 @@ def _local_absence(embeddings_module):
 
 def prepare_nested_embedding(content: str, *, embeddings_module) -> PreparedEmbedding:
     """Join an existing transaction only when no model or worker work is needed."""
-    profile = embed_profiles.resolve_active_profile()
+    profile = ("managed" if (os.environ.get(embed_profiles.PROFILE_ENV) or "").strip().lower() == "managed"
+               else embed_profiles.resolve_active_profile())
     normalized = normalize_content(content)
+    if profile == "managed":
+        provider = _selected_managed_provider()
+        marker = provider.space.marker
+        return PreparedEmbedding(content, normalized, profile, None,
+                                 {"available": False, "reason": "managed_ingest"}, marker, provider)
     if not content.strip():
         return PreparedEmbedding(content, normalized, profile, None)
     if os.environ.get("ZMEM_WRITE_EMBEDDING_WORKER") != "1":
@@ -151,7 +183,30 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
         raise RuntimeError("embedding preparation requires no active transaction")
     if not isinstance(content, str) or (not content.strip() and not allow_legacy_blank):
         raise ValueError("embedding content must be nonblank")
-    profile = embed_profiles.resolve_active_profile()
+    profile = ("managed" if (os.environ.get(embed_profiles.PROFILE_ENV) or "").strip().lower() == "managed"
+               else embed_profiles.resolve_active_profile())
+    if profile == "managed":
+        from managed_provider import ProviderError, pack_vector, run
+        provider = _selected_managed_provider()
+        marker = provider.space.marker
+        if conn is not None:
+            from storelib.managed_index import require_space
+            require_space(conn, marker)
+        vector = None
+        status = None
+        if content.strip() and embeddings_module is not None:
+            try:
+                # Enrollment and fallback can both invoke a local model. Hold
+                # the same per-user lease for the entire provider request.
+                local = (provider.backend.device != "remote" or
+                         (provider.fallback is not None and provider.fallback.device != "remote"))
+                with _LocalInferenceLease() if local else nullcontext():
+                    vector = pack_vector(run(provider, "document", [content])[0])
+            except VectorPreparationUnavailable:
+                status = {"available": False, "reason": "local_inference_lease_unavailable"}
+            except ProviderError:
+                status = {"available": False, "reason": "managed_provider_unavailable"}
+        return PreparedEmbedding(content, normalize_content(content), profile, vector, status, marker, provider)
     identity = _model_identity(profile)
     canonical = normalize_content(content)
     if not content.strip():

@@ -32,6 +32,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import embed_profiles as ep  # noqa: E402
 import embeddings  # noqa: E402
+from storelib import schema as store_schema  # noqa: E402
 
 
 def _save_env(*names):
@@ -47,6 +48,15 @@ def _save_env(*names):
 
 
 class RegistryShape(unittest.TestCase):
+    def test_legacy_profiles_do_not_import_managed_provider(self):
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"managed_provider": None}):
+            for name, marker in (("fake", "fake"), ("minilm", "minilm-onnx")):
+                self.assertIs(ep.get_profile(name), ep.PROFILES[name])
+                self.assertEqual(ep.resolve_active_profile({ep.PROFILE_ENV: name}), name)
+                self.assertEqual(ep.embedding_model_name(name), marker)
+
     def test_exact_shipped_set(self):
         # set-equality surfaces silent registry growth (critic round C6)
         self.assertEqual(set(ep.PROFILES), {"minilm", "fake"})
@@ -143,9 +153,10 @@ class RegistryShape(unittest.TestCase):
 
 class ProfileResolution(unittest.TestCase):
     def setUp(self):
-        self._restore = _save_env(ep.PROFILE_ENV)
+        self._restore = _save_env(ep.PROFILE_ENV, "ZMEM_PROVIDER_CONFIG")
         self.addCleanup(self._restore)
         os.environ.pop(ep.PROFILE_ENV, None)
+        os.environ.pop("ZMEM_PROVIDER_CONFIG", None)
 
     def test_unset_means_minilm(self):
         self.assertEqual(ep.resolve_active_profile(), "minilm")
@@ -162,9 +173,16 @@ class ProfileResolution(unittest.TestCase):
         os.environ[ep.PROFILE_ENV] = "nomic-embed-v2"
         with self.assertRaises(ep.ProfileError):
             ep.resolve_active_profile()
-        # explicit environ dict variant must behave identically
         with self.assertRaises(ep.ProfileError):
             ep.resolve_active_profile({ep.PROFILE_ENV: "nope"})
+
+    def test_schema_preserves_managed_provider_config_diagnostic(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-managed-bad-config-") as temp:
+            os.environ[ep.PROFILE_ENV] = "managed"
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(Path(temp) / "missing.json")
+            with self.assertRaisesRegex(
+                RuntimeError, "provider JSON artifact is unavailable or invalid"):
+                store_schema.assert_embedding_compatible(None, allow_rebuild=True)
 
     def test_active_dim_tracks_env(self):
         self.assertEqual(ep.active_dim(), 384)

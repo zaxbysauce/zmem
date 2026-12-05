@@ -2029,8 +2029,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         # Primary warning site for the ingest live-row insert (moved out of
         # _detect_duplicate so a no-op duplicate add cannot consume the one-time
         # flag). See _warn_degraded_embeddings_once.
-        if emb is None and prepared is not None:
-            _warn_degraded_embeddings_once(content, diagnostic=prepared.availability)
+        if emb is None:
+            _warn_degraded_embeddings_once(
+                content,
+                managed_ingest=((os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
+                                and (prepared is None or (prepared.availability or {}).get("reason") == "managed_ingest")),
+                diagnostic=prepared.availability if prepared is not None else None,
+            )
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,

@@ -1481,6 +1481,23 @@ def _default_hybrid_enabled() -> bool:
     return bool(_embeddings and _embeddings.is_available())
 
 
+def _pin_vector_read_snapshot(fn):
+    @wraps(fn)
+    def run(conn, *args, **kwargs):
+        if not kwargs.get("hybrid") or conn.in_transaction:
+            return fn(conn, *args, **kwargs)
+        # Keep the space check and the vector reads on one SQLite snapshot.
+        # The savepoint is read-only. Concurrent WAL writers remain free to run.
+        conn.execute("SAVEPOINT zmem_vector_read")
+        try:
+            return fn(conn, *args, **kwargs)
+        finally:
+            conn.execute("RELEASE SAVEPOINT zmem_vector_read")
+
+    return run
+
+
+@_pin_vector_read_snapshot
 def _recall_one_tier(
     conn: sqlite3.Connection,
     *,
@@ -1647,9 +1664,22 @@ def _recall_one_tier(
     entity_rel_map: dict[str, float] = {}  # memory_id -> matched/total entities
     entity_weight_map: dict[str, float] = {}  # memory_id -> per-kind RRF weight
     query_emb: bytes | None = None
+    managed_profile = (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
+    vector_compatible = True
+    expected_marker = None
+    if hybrid and _embeddings and terms:
+        from storelib.schema import require_embedding_space
+
+        try:
+            expected_marker = require_embedding_space(conn)
+        except RuntimeError:
+            vector_compatible = False
     if terms:
-        if hybrid and _embeddings:
-            if _worker_embedding_opt_in():
+        if hybrid and _embeddings and vector_compatible:
+            if managed_profile:
+                if expected_marker is not None:
+                    query_emb = _embeddings.embed_text(query, purpose="recall", expected_marker=expected_marker)
+            elif _worker_embedding_opt_in():
                 query_emb = _worker_recall_embedding(query)
             elif _embeddings.is_available():
                 query_emb = _embeddings.embed_text(query)
@@ -1676,8 +1706,8 @@ def _recall_one_tier(
                 for mid, kinds in matched_kinds.items()
             }
     vec_ids: list[str] = []
-    if hybrid and _embeddings and terms:
-        if _worker_embedding_opt_in():
+    if hybrid and _embeddings and terms and vector_compatible:
+        if managed_profile or _worker_embedding_opt_in():
             # The worker embed request already ran above. A missing vector is
             # a lexical fallback, never a second availability or embed request.
             pass
@@ -6858,7 +6888,7 @@ def stats(conn):
                   if _worker_embedding_opt_in() else _embeddings.availability_status())
             print(
                 f"  embeddings={'available' if st['available'] else 'unavailable'} "
-                f"(reason={st['reason']}, models_dir={st['models_dir']})"
+                f"(reason={st['reason']}, models_dir={st.get('models_dir', 'n/a')})"
             )
             if _worker_embedding_opt_in():
                 print("  availability scope=local writes")
@@ -7250,15 +7280,63 @@ def reembed_embeddings(
             "adding matching vectors.",
             file=sys.stderr,
         )
-    if requested and requested not in _profiles.PROFILES:
+    if requested and not _profiles.is_valid_profile(requested):
         # Library callers bypass the CLI's argparse choices; refuse with the
         # house convention instead of an opaque KeyError traceback (PRR-008).
         msg = _profiles.ProfileError(f"unknown profile {requested!r}")
         print(f"[zmem] {msg}", file=sys.stderr)
         return 2
-    entry = _profiles.PROFILES[target]
-    target_dim = entry["dim"]
-    marker = _profiles.embedding_model_name(target)
+    from managed_provider import ProviderError, pack_vector, run, selected_embedding
+
+    try:
+        provider = selected_embedding() if target == "managed" else None
+        if provider is None:
+            target_dim = _profiles.get_profile(target)["dim"]
+            marker = _profiles.embedding_model_name(target)
+        else:
+            target_dim = provider.space.dimensions
+            marker = provider.space.marker
+    except (_profiles.ProfileError, ProviderError) as exc:
+        print(f"[zmem] {exc}", file=sys.stderr)
+        return 2
+
+    from storelib.managed_index import ManagedIndexError, rebuild, space_marker
+
+    if target == "managed" or space_marker(conn) is not None:
+        if (not (rebuild_all or dry_run) or target != active or target == "fake"
+                or (target != "managed" and requested is None)):
+            print("[zmem] managed vector spaces require reembed --all with an explicitly selected profile",
+                  file=sys.stderr)
+            return 2
+        if not dry_run and not confirm:
+            print("[zmem] use --confirm to rebuild the model space after backing up", file=sys.stderr)
+            return 2
+
+        def embed_batch(texts):
+            if provider is not None:
+                return [pack_vector(row) for row in run(provider, "document", texts)]
+            return [_embed_for_profile(text, target) for text in texts]
+
+        try:
+            # Four maximum-size managed inputs fit even under worst-case
+            # supplementary-plane JSON escaping in the remote transport.
+            batch_limit = 4 if provider is not None and provider.backend.device == "remote" else 16
+            count = rebuild(
+                conn, target_dim=target_dim, marker=marker, managed=target == "managed",
+                embed_batch=embed_batch, bump_generation=_store_generation.bump_mutation_generation,
+                vec_create_sql=_vec0_create_sql, batch_size=min(batch_limit, max(1, batch)),
+                dry_run=dry_run, profile=target,
+            )
+        except (ManagedIndexError, ProviderError) as exc:
+            print(f"[zmem] managed rebuild failed: {exc}; the previous vector index was preserved",
+                  file=sys.stderr)
+            return 1
+        except sqlite3.Error:
+            print("[zmem] managed rebuild failed in SQLite; the previous vector index was preserved",
+                  file=sys.stderr)
+            return 1
+        print(f"[zmem] {'would rebuild' if dry_run else 'rebuilt'} {count} live memory vectors")
+        return 0
 
     def provider_ready(name: str) -> bool:
         if name == "fake":

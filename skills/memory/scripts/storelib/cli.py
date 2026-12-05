@@ -1902,8 +1902,13 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         # per-recall hook probe sets ZMEM_EMBEDDING_HEALTH_SHALLOW=1 to skip
         # the force (it only needs the notice bits; the write path's own load
         # covers the tampered case) — an explicit operator run stays deep.
+        managed_unverified = (
+            st.get("profile") == "managed"
+            and st.get("reason") == "managed_configured_unverified"
+        )
         if (st.get("available") and st.get("checksum_ok") is None
                 and st.get("profile") != "fake"
+                and st.get("profile") != "managed"
                 and not shallow):
             _embeddings._ensure_loaded()
             st = probe(purpose="write") if local_only else probe()
@@ -1914,7 +1919,8 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         vector_status = "degraded" if degraded else "active"
 
         notice_created = False
-        if degraded and not worker_probe and reason in _embeddings._DEGRADED_REASONS:
+        if (degraded and not managed_unverified and not worker_probe
+                and reason in _embeddings._DEGRADED_REASONS):
             try:
                 notice_created = _embeddings.degraded_notice(reason)
             except Exception:
@@ -1978,12 +1984,14 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
         }
+        if managed_unverified:
+            result["effective_lane"] = "unverified"
         if local_only:
             result["availability_scope"] = "local_write"
         elif worker_probe:
             result["availability_scope"] = "recall_worker"
 
-        if degraded:
+        if degraded and not managed_unverified:
             try:
                 sys.stderr.write(
                     f"vector lane: degraded ({reason})\n")
@@ -4483,11 +4491,11 @@ def main():
                                 "the profile's dimension when it changes")
     try:
         import embed_profiles as _ep_mod
-        _PROFILE_CHOICES = sorted(_ep_mod.PROFILES)
+        _PROFILE_CHOICES = sorted(_ep_mod.profile_names())
     except ImportError:  # pragma: no cover — repo always ships it
-        from embed_profiles import PROFILES as _P  # type: ignore
+        from embed_profiles import profile_names as _profile_names  # type: ignore
 
-        _PROFILE_CHOICES = sorted(_P)
+        _PROFILE_CHOICES = sorted(_profile_names())
     p_reembed.add_argument("--profile", choices=_PROFILE_CHOICES, default=None,
                            help="with --all: embedding profile to convert "
                                 "the store to (default: active "

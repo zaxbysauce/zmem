@@ -767,7 +767,7 @@ jobs:
           python-version: "3.11"
       - name: Install embedding requirements (declares sqlite-vec)
         shell: bash
-        run: python -m pip install --disable-pip-version-check -r hermes-plugin/server/requirements-embeddings.txt
+        run: python -m pip install --disable-pip-version-check -r hermes-plugin/server/requirements-embeddings.txt "pytest>=8"
       - name: Run sqlite-vec / fake-profile smoke test (no skip)
         shell: bash
         run: |
@@ -776,6 +776,11 @@ jobs:
       - name: Run worker client footprint and ML import contracts
         shell: bash
         run: python tests/test_worker_client_footprint.py -v
+      - name: Run managed provider and index contracts with embedding dependencies
+        run: |
+          python -c "import numpy, sqlite_vec, tokenizers"
+          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py
+        shell: bash
       - name: Run vec-gated suites under sqlite-vec (issue #77)
         # These suites hand-craft minilm-shaped (384-dim) vectors, so they
         # need the DEFAULT embed profile's column dimension — the job-level

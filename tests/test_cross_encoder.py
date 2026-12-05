@@ -1565,5 +1565,196 @@ class CrossEncoderShadowAndFinalSetTests(unittest.TestCase):
             ce._scorer_fn = None
 
 
+class ManagedRerankBounds(unittest.TestCase):
+    def test_chunks_share_deadline_and_apply_all_scores(self):
+        import managed_provider as mp
+        from storelib import cross_encoder as ce
+
+        rows = [{"content": str(i)} for i in range(35)]
+        calls = []
+
+        def run(_provider, _kind, pairs, *, deadline):
+            calls.append((pairs, deadline))
+            return [float(pair[1]) for pair in pairs]
+
+        with mock.patch.object(ce, "_scorer_fn", None), \
+             mock.patch.object(mp, "configured", return_value=object()), \
+             mock.patch.object(mp, "run", side_effect=run):
+            result = ce.maybe_rerank("query", rows)
+        self.assertEqual(result, list(reversed(rows)))
+        self.assertEqual([len(pairs) for pairs, _ in calls], [16, 16, 3])
+        self.assertEqual(len({deadline for _, deadline in calls}), 1)
+
+    def test_later_chunk_failure_discards_earlier_scores(self):
+        import managed_provider as mp
+        from storelib import cross_encoder as ce
+
+        rows = [{"content": str(i)} for i in range(17)]
+        with mock.patch.object(ce, "_scorer_fn", None), \
+             mock.patch.object(mp, "configured", return_value=object()), \
+             mock.patch.object(mp, "run", side_effect=[[1.0] * 16, mp.ProviderError("timeout")]):
+            self.assertEqual(ce.maybe_rerank("query", rows), rows)
+
+    def test_managed_local_rerank_applies(self):
+        import managed_provider as mp
+        import managed_provider_local as local_module
+        from storelib import cross_encoder as ce
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(family="reranking", query_instruction="", document_instruction="",
+                                model_sha256="", tokenizer_sha256="", max_tokens=16,
+                                pooling="logit", dimensions=1)
+        provider = SimpleNamespace(space=space, backend=mp.Backend("cpu"), fallback=None)
+        rows = [{"content": "first"}, {"content": "second"}]
+        with mock.patch.object(ce, "_scorer_fn", None), \
+             mock.patch.object(mp, "configured", return_value=provider), \
+             mock.patch.object(mp, "_enroll"), \
+             mock.patch.object(local_module, "run_local", return_value=[0.1, 0.9]):
+            self.assertEqual(ce.maybe_rerank("query", rows), list(reversed(rows)))
+
+    def test_clipped_timeout_is_budget_exhaustion_across_enrollment_and_chunks(self):
+        import managed_provider as mp
+        import managed_provider_http as http
+        import managed_provider_local as local_module
+        from storelib import cross_encoder as ce
+
+        space = mp.ModelSpace("reranking", "v1", "a" * 64, "b" * 64, 1, 16,
+                              "logit", "none", "", "")
+        provider = mp.Provider(space, mp.Backend("remote", timeout_ms=2000),
+                               mp.Backend("cpu"), Path("fixture"), "c" * 64)
+        fixture = {"space": space.identity, "reference": "test", "rerank": {
+            "inputs": [["q", "a"], ["q", "b"]], "outputs": [0.1, 0.2]}}
+        clock = [10.0]
+        calls = []
+
+        def request(**kwargs):
+            calls.append(kwargs["timeout_ms"])
+            payload = kwargs["payload"]
+            if len(calls) == 1:
+                clock[0] += 0.02
+                output = [0.1, 0.2]
+            elif len(calls) == 2:
+                clock[0] += 0.04
+                output = [0.5] * len(payload["inputs"])
+            else:
+                # Simulate a transport timeout rounded down to whole ms.
+                raise http.RemoteProviderError("timeout")
+            return {"space": payload["space"], "request_id": payload["request_id"], "outputs": output}
+
+        rows = [{"content": str(i)} for i in range(17)]
+        mp._enroll.cache_clear()
+        self.addCleanup(mp._enroll.cache_clear)
+        err = io.StringIO()
+        with mock.patch.object(ce, "_scorer_fn", None), \
+             mock.patch.object(mp, "configured", return_value=provider), \
+             mock.patch.object(mp, "_json_file", return_value=fixture), \
+             mock.patch.object(mp.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(http, "request_json", side_effect=request), \
+             mock.patch.object(local_module, "run_local") as fallback, \
+             mock.patch.dict(os.environ, {"ZMEM_CROSS_ENCODER_BUDGET_MS": "250"}), \
+             contextlib.redirect_stderr(err):
+            self.assertEqual(ce.maybe_rerank("query", rows, clock=lambda: clock[0]), rows)
+        self.assertEqual(len(calls), 3)
+        self.assertGreater(calls[0], calls[1])
+        self.assertGreater(calls[1], calls[2])
+        self.assertIn("reason=budget-exhausted", err.getvalue())
+        fallback.assert_not_called()
+
+    def test_shorter_provider_timeout_still_allows_fallback(self):
+        import managed_provider as mp
+        import managed_provider_http as http
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(family="reranking", query_instruction="", document_instruction="",
+                                identity="space")
+        provider = SimpleNamespace(space=space, backend=mp.Backend("remote", timeout_ms=100),
+                                   fallback=mp.Backend("cpu"))
+        with mock.patch.object(mp.time, "monotonic", return_value=10.0), \
+             mock.patch.object(mp, "_enroll"), \
+             mock.patch.object(http, "request_json", side_effect=http.RemoteProviderError("timeout")), \
+             mock.patch("managed_provider_local.run_local", return_value=[0.9]):
+            space.model_sha256 = space.tokenizer_sha256 = ""
+            space.max_tokens, space.pooling, space.dimensions = 16, "logit", 1
+            self.assertEqual(mp.run(provider, "rerank", [["q", "d"]], deadline=11.0), [0.9])
+
+    def test_input_validation_and_embedding_truncation(self):
+        import managed_provider as mp
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(query_instruction="q:", document_instruction="d:")
+        text = "x" * (mp.MAX_INPUT + 1)
+        self.assertEqual(mp._inputs(space, "document", [text]), ["d:" + text[:mp.MAX_INPUT]])
+        self.assertEqual(mp._inputs(space, "query", [text]), ["q:" + text[:mp.MAX_INPUT]])
+        self.assertEqual(mp._inputs(space, "rerank", [[text, text]]),
+                         [["q:" + text[:mp.MAX_INPUT], "d:" + text[:mp.MAX_INPUT]]])
+        for pair in ("ab", ["a"], ["a", "b", "c"], ["a", None]):
+            with self.subTest(pair=pair), self.assertRaises(mp.ProviderInputError):
+                mp._inputs(space, "rerank", [pair])
+
+    def test_invalid_input_never_enrolls_or_falls_back(self):
+        import managed_provider as mp
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(family="reranking", query_instruction="", document_instruction="")
+        provider = SimpleNamespace(space=space, backend=mp.Backend("remote"), fallback=mp.Backend("cpu"))
+        with mock.patch.object(mp, "_enroll") as enroll:
+            for pair in ("ab", ["q", ""], ["q", None]):
+                with self.subTest(pair=pair), self.assertRaises(mp.ProviderInputError):
+                    mp.run(provider, "rerank", [pair])
+            enroll.assert_not_called()
+
+    def test_large_unicode_rerank_batches_fit_transport_limit(self):
+        import managed_provider as mp
+        import managed_provider_http as http
+        from storelib import cross_encoder as ce
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(family="reranking", identity="a" * 64,
+                                query_instruction="q" * 1024, document_instruction="d" * 1024)
+        provider = SimpleNamespace(space=space, backend=mp.Backend("remote", timeout_ms=2000), fallback=None)
+        calls = []
+
+        def request(**kwargs):
+            payload = kwargs["payload"]
+            calls.append(payload)
+            self.assertLessEqual(len(json.dumps(payload, ensure_ascii=True).encode("ascii")),
+                                 http.MAX_REQUEST_BYTES)
+            return {"space": payload["space"], "request_id": payload["request_id"],
+                    "outputs": [float(i) for i in range(len(payload["inputs"]))]}
+
+        rows = [{"content": "\U0001f600" * (mp.MAX_INPUT + 1)} for _ in range(8)]
+        with mock.patch.object(ce, "_scorer_fn", None), \
+             mock.patch.object(mp, "configured", return_value=provider), \
+             mock.patch.object(mp, "_enroll"), \
+             mock.patch.object(http, "request_json", side_effect=request), \
+             mock.patch.dict(os.environ, {"ZMEM_CROSS_ENCODER_BUDGET_MS": "10000"}):
+            self.assertEqual(len(ce.maybe_rerank("\U0001f600" * (mp.MAX_INPUT + 1), rows)), len(rows))
+        self.assertGreater(len(calls), 1)
+        self.assertEqual(sum(len(call["inputs"]) for call in calls), len(rows))
+
+    def test_deadline_bounds_remote_and_allows_local(self):
+        import managed_provider as mp
+        import managed_provider_http as http
+        import managed_provider_local as local_module
+        from types import SimpleNamespace
+
+        space = SimpleNamespace(query_instruction="", document_instruction="", identity="space",
+                                model_sha256="", tokenizer_sha256="", max_tokens=16,
+                                pooling="logit", dimensions=1)
+        remote = mp.Backend("remote", url="https://example.test", token_env="TOKEN", timeout_ms=2000)
+        local = mp.Backend("cpu")
+        token = mp._deadline.set(10.2)
+        try:
+            with mock.patch.object(mp.time, "monotonic", return_value=10.0), \
+                 mock.patch.object(http, "request_json", side_effect=http.RemoteProviderError("timeout")) as request:
+                with self.assertRaises(mp.ProviderError):
+                    mp._execute(space, remote, "rerank", [["q", "d"]])
+                self.assertLessEqual(request.call_args.kwargs["timeout_ms"], 200)
+                with mock.patch.object(local_module, "run_local", return_value=[0.75]):
+                    self.assertEqual(mp._execute(space, local, "rerank", [["q", "d"]]), [0.75])
+        finally:
+            mp._deadline.reset(token)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
