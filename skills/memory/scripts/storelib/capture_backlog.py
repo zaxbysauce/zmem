@@ -220,33 +220,47 @@ def _bound_storage(db, path):
 @contextlib.contextmanager
 def _sidecar(identity, *, readonly=False, guard=False):
     directory = _queue_directory(identity)
-    directory_existed = os.path.lexists(directory)
+    path = directory / "queue.sqlite3"
+    ready = directory / "queue.ready"
     deadline = time.monotonic() + BUSY_SECONDS
     # RuntimeDirectory pins each component and validates the private owner ACL.
     # Its owner lock is nonblocking; contention gets a finite retry budget.
     while True:
-        runtime = RuntimeDirectory(directory, create=(not readonly or guard), inherit_children=True)
+        runtime = RuntimeDirectory(directory, create=not readonly, inherit_children=True,
+                                   lock_existing=readonly)
         try:
             runtime.__enter__()
+            try:
+                initialized = os.path.lexists(ready)
+                if initialized:
+                    _check_regular(ready)
+                    _check_windows_child(runtime, ready)
+                if readonly or initialized:
+                    _check_regular(path)
+            except BaseException:
+                runtime.__exit__(None, None, None)
+                raise
             break
         except OSError as exc:
             contention = isinstance(exc, BlockingIOError) or getattr(exc, "winerror", None) in (32, 33, 158)
+            # The directory or lock file may become visible before its creator
+            # owns the lock and creates the database. Release before retrying.
+            initializing = isinstance(exc, FileNotFoundError) and os.path.lexists(directory)
             remaining = deadline - time.monotonic()
-            if not contention or remaining <= 0:
+            if not (contention or initializing) or remaining <= 0:
+                if initializing:
+                    if readonly and not os.path.lexists(ready):
+                        yield None
+                        return
+                    raise BacklogPressure("capture backlog database or owner lock is missing") from None
                 raise
             time.sleep(min(0.01, remaining))
     try:
-        path = directory / "queue.sqlite3"
-        if guard and os.path.lexists(path):
+        if guard and initialized:
             readonly = True
-        if readonly:
-            # Never initialize or repair missing custody in a read operation.
-            _check_regular(path)
-        else:
-            # A previously existing directory with a missing database may
-            # represent lost custody; do not silently replace it with an empty one.
-            if directory_existed and not os.path.lexists(path):
-                raise BacklogPressure("capture backlog database is missing")
+        if not readonly and not initialized:
+            # This is the first shipped sidecar format. A queue without the
+            # marker may have been interrupted before it could accept work.
             _create_file(path)
         _check_windows_child(runtime, path)
         for suffix in ("-wal", "-shm", "-journal"):
@@ -259,6 +273,12 @@ def _sidecar(identity, *, readonly=False, guard=False):
         db = sqlite3.connect(database, uri=readonly, timeout=remaining, isolation_level=None)
         try:
             db.execute("PRAGMA busy_timeout = %d" % int(remaining * 1000))
+            if initialized and not readonly:
+                table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'"
+                ).fetchone()
+                if table is None:
+                    raise BacklogPressure("capture backlog schema is missing")
             if not readonly:
                 mode = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
                 if str(mode).lower() != "wal":
@@ -266,6 +286,7 @@ def _sidecar(identity, *, readonly=False, guard=False):
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("PRAGMA secure_delete=ON")
                 _bound_storage(db, path)
+            if not initialized and not readonly:
                 db.execute("""CREATE TABLE IF NOT EXISTS captures (
                     op_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
                     payload_hash TEXT NOT NULL, payload_bytes INTEGER NOT NULL, target TEXT NOT NULL,
@@ -275,6 +296,21 @@ def _sidecar(identity, *, readonly=False, guard=False):
                     created REAL NOT NULL, updated REAL NOT NULL,
                     error_code TEXT
                 )""")
+                _create_file(ready)
+            if not readonly:
+                # Repeat the sync before every writable open. A process may
+                # have died after the marker became visible but before fsync.
+                with ready.open("r+b") as witness:
+                    os.fsync(witness.fileno())
+                runtime.sync_directory()
+            if readonly and not initialized:
+                # Only a partial first open can lack the schema and the marker.
+                table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='captures'"
+                ).fetchone()
+                if table is None:
+                    yield None
+                    return
             yield db
         finally:
             db.close()
@@ -315,7 +351,7 @@ def lookup(conn, op_id, payload, *, expected_identity=None):
     if not os.path.lexists(_queue_directory(identity)):
         return False
     with _sidecar(identity, readonly=True) as db:
-        return _existing(db, op_id, raw, _canonical(identity))
+        return False if db is None else _existing(db, op_id, raw, _canonical(identity))
 
 
 @contextlib.contextmanager
@@ -389,11 +425,13 @@ def enqueue(conn, op_id, payload, *, expected_identity=None, applied=None, reser
 
 def status(conn):
     identity = target_identity(conn)
+    counts = dict.fromkeys(("pending", "leased", "quarantined", "applied"), 0)
+    empty = {"ok": True, "counts": counts, "items": []}
     if not os.path.lexists(_queue_directory(identity)):
-        return {"ok": True, "counts": {key: 0 for key in
-                ("pending", "leased", "quarantined", "applied")}, "items": []}
+        return empty
     with _sidecar(identity, readonly=True) as db:
-        counts = {key: 0 for key in ("pending", "leased", "quarantined", "applied")}
+        if db is None:
+            return empty
         for state, count in db.execute("SELECT state,count(*) FROM captures GROUP BY state"):
             if state not in counts:
                 raise BacklogError("invalid capture backlog state")
@@ -495,9 +533,10 @@ def replay(conn, apply, limit=1):
                 raise TerminalError("capture target identity mismatch")
             try:
                 value = json.loads(raw)
+                valid_payload = isinstance(value, dict) and fingerprint(value) == digest
             except (ValueError, TypeError, RecursionError):
                 raise TerminalError("invalid capture record") from None
-            if not isinstance(value, dict) or fingerprint(value) != digest:
+            if not valid_payload:
                 raise TerminalError("invalid capture record")
             apply(conn, op_id, value, identity)
         except Exception as exc:

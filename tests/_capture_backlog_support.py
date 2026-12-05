@@ -31,10 +31,11 @@ class BacklogCase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.store = self.root / "store.sqlite"
-        env = dict(os.environ)
-        for key in ("ZMEM_REMOTE_URL", "ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
-                    "ZCODE_PLUGIN_DATA", "ZMEM_ALLOW_REAL_STORE"):
-            env.pop(key, None)
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("ZMEM_")
+            and key not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA")
+        }
         env.update({"ZMEM_STORE": str(self.store), "ZMEM_DATA": str(self.root),
                     "HOME": str(self.root), "USERPROFILE": str(self.root),
                     "ZMEM_EMBED_PROFILE": "fake", "ZMEM_MODEL_AUTODOWNLOAD": "0",

@@ -27,9 +27,15 @@ subparser and its inherited common options.
 ## Automatic capture backlog
 
 Local producers can submit an automatic add with a stable UUID in
-`--capture-op-id`. Keep that UUID and the same payload across delivery retries.
-When the originating event has a stable UTC timestamp, pass it as
-`--capture-source-ts`. A JSON result of `queued` carries the operation UUID
+`--capture-op-id`. Set `--capture-mode auto` on the add command; keep the
+UUID and the same payload across delivery retries. When the originating event
+has a stable UTC timestamp, pass it as `--capture-source-ts`. For example:
+
+```sh
+<interpreter> <store.py> add --namespace <namespace> --type fact --content "<capture text>" --capture-mode auto --capture-op-id <operation-uuid> --json
+```
+
+A JSON result of `queued` carries the operation UUID
 and means the private SQLite sidecar has committed custody. A `stored` or
 `deduped` result carries the canonical memory ID. Queued payloads become
 searchable after successful replay.

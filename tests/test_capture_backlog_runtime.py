@@ -18,6 +18,79 @@ from storelib.schema import connect_path
 
 
 class BacklogRuntimeContract(BacklogCase):
+    def test_lookup_waits_for_first_sidecar_schema(self):
+        self._check_first_open_race(pause_before_lock=False)
+
+    def test_lookup_retries_when_it_wins_the_new_owner_lock(self):
+        self._check_first_open_race(pause_before_lock=True)
+
+    def test_second_producer_retries_when_it_wins_the_new_owner_lock(self):
+        self._check_first_open_race(pause_before_lock=True, second_producer=True)
+
+    def _check_first_open_race(self, pause_before_lock, second_producer=False):
+        op_id = str(uuid.uuid4())
+        contender_id = str(uuid.uuid4()) if second_producer else op_id
+        payload = {"content": "First admission must initialize custody before readers enter."}
+        overlapping_writer = Event()
+        reader_progress = Event()
+        create_file = capture_backlog._create_file
+        enter = capture_backlog.RuntimeDirectory.__enter__
+        exit_runtime = capture_backlog.RuntimeDirectory.__exit__
+
+        def pause_writer():
+            overlapping_writer.set()
+            self.assertTrue(reader_progress.wait(5), "reader did not attempt to open the sidecar")
+
+        def hold_first_open(path, **kwargs):
+            create_file(path, **kwargs)
+            if not pause_before_lock and path.name == "queue.sqlite3":
+                pause_writer()
+
+        def observe_lock(runtime):
+            if pause_before_lock and runtime.create and not overlapping_writer.is_set():
+                # Simulate the writer publishing the owner.lock file before
+                # its exclusive lock call. The reader can acquire the byte lock.
+                enter(runtime)
+                exit_runtime(runtime, None, None, None)
+                pause_writer()
+            try:
+                return enter(runtime)
+            except OSError:
+                if overlapping_writer.is_set():
+                    reader_progress.set()
+                raise
+
+        def observe_exit(runtime, *args):
+            exit_runtime(runtime, *args)
+            if overlapping_writer.is_set():
+                reader_progress.set()
+
+        def enqueue():
+            with closing(connect_path(self.store)) as conn:
+                capture_backlog.enqueue(conn, op_id, payload)
+
+        def contend():
+            try:
+                with closing(connect_path(self.store)) as conn:
+                    if second_producer:
+                        capture_backlog.enqueue(conn, contender_id, payload)
+                    return capture_backlog.lookup(conn, contender_id, payload)
+            finally:
+                reader_progress.set()
+
+        with (
+            patch.object(capture_backlog, "_create_file", side_effect=hold_first_open),
+            patch.object(capture_backlog.RuntimeDirectory, "__enter__", observe_lock),
+            patch.object(capture_backlog.RuntimeDirectory, "__exit__", observe_exit),
+            ThreadPoolExecutor(max_workers=2) as workers,
+        ):
+            writer = workers.submit(enqueue)
+            self.assertTrue(overlapping_writer.wait(5), "first writer did not reach the barrier")
+            reader = workers.submit(contend)
+            writer.result(timeout=5)
+            self.assertEqual(reader.result(timeout=5), "pending")
+        self.assertEqual(self.status()["counts"]["pending"], 2 if second_producer else 1)
+
     def test_parallel_automatic_admissions_while_target_writer_is_locked(self):
         count = 16
         start = Barrier(count, timeout=10)
@@ -191,10 +264,14 @@ class BacklogRuntimeContract(BacklogCase):
                 self.assertEqual(self.rows()[0][0], memory_id)
                 self.assertEqual(self.rows()[0][2], "", "no embedding model should be recorded")
                 with closing(connect_path(lexical_store)) as conn:
-                    vector_count = conn.execute(
-                        "SELECT count(*) FROM memory_vec WHERE memory_id=?", (memory_id,)
-                    ).fetchone()[0]
-                self.assertEqual(vector_count, 0, "no vector should be recorded")
+                    vector_table = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+                    ).fetchone()
+                    if vector_table is not None:
+                        vector_count = conn.execute(
+                            "SELECT count(*) FROM memory_vec WHERE memory_id=?", (memory_id,)
+                        ).fetchone()[0]
+                        self.assertEqual(vector_count, 0, "no vector should be recorded")
                 self.assertEqual(self.status()["counts"]["pending"], 0)
         finally:
             storelib._refresh_env_state()

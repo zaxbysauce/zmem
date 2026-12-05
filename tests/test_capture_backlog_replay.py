@@ -94,11 +94,14 @@ class ReplayContract(BacklogCase):
         self.assertEqual(code, 0, (out, err))
         original_id = self.rows()[0][0]
         self.enqueue()
+        self.assertEqual(self.status()["counts"]["pending"], 1)
         code, out, err = self.replay()
         self.assertEqual(code, 0, (out, err))
+        self.assertEqual(json.loads(out)["applied"], 1)
         rows = self.rows()
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], original_id)
+        self.assertEqual(self.status()["counts"]["pending"], 0)
 
 
 if __name__ == "__main__":

@@ -89,8 +89,9 @@ def _documented_invocations() -> dict[str, list[set[str]]]:
     """Map each active example to the actual entrypoint/subcommand it calls."""
     text = CLI_REFERENCE.read_text(encoding="utf-8")
     result: dict[str, list[set[str]]] = {
-        "store.py recall": [], "store.py embedding-health": [], "doctor.py": [],
-        "store.py capture-backlog status": [], "store.py capture-backlog replay": [],
+        "store.py recall": [], "store.py add": [], "store.py embedding-health": [],
+        "doctor.py": [], "store.py capture-backlog status": [],
+        "store.py capture-backlog replay": [],
         "store.py capture-backlog retry": [],
     }
     for block in FENCE_RE.findall(text):
@@ -171,6 +172,10 @@ class MemorySkillContractTests(unittest.TestCase):
                 "--query", "--explain", "--target", "--as-of",
                 "--min-confidence", "--include-global", "--global-limit",
             },
+            "store.py add": {
+                "--namespace", "--type", "--content", "--capture-mode",
+                "--capture-op-id", "--json",
+            },
             "store.py embedding-health": {"--json"},
             "store.py capture-backlog status": {"--json"},
             "store.py capture-backlog replay": {"--limit", "--json"},
@@ -182,6 +187,7 @@ class MemorySkillContractTests(unittest.TestCase):
         }
         declared = {
             "store.py recall": _store_long_options("recall"),
+            "store.py add": _store_long_options("add"),
             "store.py embedding-health": _store_long_options("embedding-health"),
             "doctor.py": _doctor_long_options(),
             **{f"store.py capture-backlog {name}": _store_long_options(name, "backlog_cmds")
@@ -197,6 +203,11 @@ class MemorySkillContractTests(unittest.TestCase):
             )
         for invocation in examples["store.py recall"]:
             self.assertIn("--query", invocation, "each recall needs its required query")
+        for invocation in examples["store.py add"]:
+            self.assertTrue(
+                expectations["store.py add"] <= invocation,
+                "each automatic capture example needs its required add options",
+            )
         for invocation in examples["doctor.py"]:
             if "--miss-rate" in invocation:
                 self.assertIn(

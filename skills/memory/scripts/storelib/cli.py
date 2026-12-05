@@ -3471,11 +3471,15 @@ def main():
     # Issue #71 C: the automatic near-miss rekey (see _auto_near_miss_rekey)
     # runs on every store-opening command, so its opt-out must exist on every
     # subcommand — shared via a parent parser rather than 40 copies.
-    _auto_rekey_parent = argparse.ArgumentParser(add_help=False)
-    _auto_rekey_parent.add_argument(
-        "--no-auto-rekey", action="store_true",
-        help="disable the automatic near-miss namespace rekey for this "
-             "invocation (same as ZMEM_AUTO_REKEY=0)")
+    def _rekey_parent(default=False):
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument(
+            "--no-auto-rekey", action="store_true", default=default,
+            help="disable the automatic near-miss namespace rekey for this "
+                 "invocation (same as ZMEM_AUTO_REKEY=0)")
+        return parser
+
+    _auto_rekey_parent = _rekey_parent()
 
     def _add_parser(name: str, **kwargs):
         kwargs.setdefault("parents", [_auto_rekey_parent])
@@ -3556,12 +3560,17 @@ def main():
 
     p_backlog = _add_parser("capture-backlog", help="inspect or replay local automatic captures")
     backlog_cmds = p_backlog.add_subparsers(dest="backlog_cmd", required=True)
-    backlog_status = backlog_cmds.add_parser("status", help="summarize queue state without memory content")
+    # Omitted child flags must preserve a value already parsed by the parent.
+    backlog_parents = [_rekey_parent(argparse.SUPPRESS)]
+    backlog_status = backlog_cmds.add_parser("status", parents=backlog_parents,
+                                             help="summarize queue state without memory content")
     backlog_status.add_argument("--json", action="store_true")
-    backlog_replay = backlog_cmds.add_parser("replay", help="apply a bounded batch to the bound store")
+    backlog_replay = backlog_cmds.add_parser("replay", parents=backlog_parents,
+                                             help="apply a bounded batch to the bound store")
     backlog_replay.add_argument("--limit", type=nonnegative_int, default=1)
     backlog_replay.add_argument("--json", action="store_true")
-    backlog_retry = backlog_cmds.add_parser("retry", help="make a quarantined operation eligible again")
+    backlog_retry = backlog_cmds.add_parser("retry", parents=backlog_parents,
+                                            help="make a quarantined operation eligible again")
     backlog_retry.add_argument("--op-id", required=True)
     backlog_retry.add_argument("--json", action="store_true")
 
@@ -6995,6 +7004,7 @@ def main():
                      "capture-training-completion", "capture-training-review",
                      "capture-training-revoke", "purge-training-captures"}
         or (args.cmd == "evidence" and args.evidence_cmd == "write")
+        or (args.cmd == "capture-backlog" and args.backlog_cmd in {"replay", "retry"})
         or (
             args.cmd == "procedure"
             and args.procedure_action in {"create", "approve", "install", "revoke", "retire", "reconcile"}

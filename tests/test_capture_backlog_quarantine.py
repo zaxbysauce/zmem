@@ -1,9 +1,25 @@
 """AC4: bounded attempts, explicit recovery and interrupted-lease reclaim."""
+from contextlib import closing
+import json
+import sqlite3
 from unittest.mock import patch
 from _capture_backlog_support import BacklogCase, write, VectorPreparationUnavailable
 
 
 class QuarantineContract(BacklogCase):
+    def test_decoded_noncanonical_payload_is_quarantined_immediately(self):
+        op_id = self.enqueue()
+        queue = next(self.root.glob(".capture-backlog-*/queue.sqlite3"))
+        with closing(sqlite3.connect(queue)) as conn, conn:
+            conn.execute("UPDATE captures SET payload=? WHERE op_id=?",
+                         ('{"confidence":NaN}', op_id))
+        code, out, err = self.replay()
+        self.assertEqual(code, 0, (out, err))
+        result = json.loads(out)
+        self.assertEqual(result["quarantined"], 1)
+        self.assertEqual(result["deferred"], 0)
+        self.assertEqual(self.rows(), [])
+
     def test_attempt_limit_quarantines_then_explicit_retry_recovers(self):
         from storelib import capture_backlog
         op = self.enqueue()

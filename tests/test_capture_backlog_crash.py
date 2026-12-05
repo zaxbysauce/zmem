@@ -21,6 +21,83 @@ class CrashRecoveryContract(BacklogCase):
             check=False,
         ).returncode
 
+    def test_process_dies_before_first_sidecar_file_is_created(self):
+        self._assert_interrupted_schema_restarts(create_database=False)
+
+    def test_process_dies_after_first_sidecar_file_before_schema(self):
+        self._assert_interrupted_schema_restarts(create_database=True)
+
+    def _assert_interrupted_schema_restarts(self, create_database):
+        op_id = str(uuid.uuid4())
+        source = "\n".join((
+            "import os, sys",
+            f"sys.path.insert(0, {str(SCRIPTS)!r})",
+            "from storelib import capture_backlog, cli, write",
+            "from storelib.prepared_embedding import VectorPreparationUnavailable",
+            "create_file = capture_backlog._create_file",
+            "def die_during_creation(path, **options):",
+            f"    if {create_database!r}: create_file(path, **options)",
+            "    os._exit(76)",
+            "capture_backlog._create_file = die_during_creation",
+            "def unavailable(*args, **kwargs):",
+            "    raise VectorPreparationUnavailable('busy')",
+            "write.prepare_embedding = unavailable",
+            f"sys.argv = ['store.py', 'add', '--namespace', {NAMESPACE!r}, '--type', 'fact', '--content', {CONTENT!r}, '--capture-mode', 'auto', '--capture-op-id', {op_id!r}, '--json']",
+            "cli.main()",
+        ))
+        self.assertEqual(self._child(source), 76)
+        sidecar = next(self.root.glob(".capture-backlog-*"))
+        self.assertEqual((sidecar / "queue.sqlite3").exists(), create_database)
+        self.assertFalse((sidecar / "queue.ready").exists())
+        self.assertEqual(self.status()["counts"]["pending"], 0)
+        self.assertFalse((sidecar / "queue.ready").exists(), "status must not initialize custody")
+        self.enqueue(op_id, extra=("--no-dedup",))
+        self.assertTrue((sidecar / "queue.ready").is_file())
+        self.assertEqual(self.status()["counts"]["pending"], 1)
+        code, out, err = self.replay()
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(json.loads(out)["applied"], 1)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_visible_readiness_marker_is_resynced_after_first_flush_failure(self):
+        from storelib import capture_backlog, write
+        from storelib.prepared_embedding import VectorPreparationUnavailable
+
+        op_id = str(uuid.uuid4())
+        with patch.object(write, "prepare_embedding", side_effect=VectorPreparationUnavailable("busy")), \
+             patch.object(capture_backlog.os, "fsync", side_effect=OSError("first readiness flush failed")):
+            code, out, err = self.add(op_id)
+        self.assertEqual(code, 75, (out, err))
+        sidecar = next(self.root.glob(".capture-backlog-*"))
+        self.assertTrue((sidecar / "queue.ready").is_file())
+        self.assertEqual(self.status()["counts"]["pending"], 0)
+        with patch.object(capture_backlog.os, "fsync", wraps=os.fsync) as sync:
+            self.enqueue(op_id)
+        self.assertEqual(sync.call_count, 1 if os.name == "nt" else 3)
+        self.assertEqual(self.status()["counts"]["pending"], 1)
+        self.assertEqual(self.rows(), [])
+
+    def test_missing_established_sidecar_is_refused_without_replacing_custody(self):
+        self.enqueue(extra=("--no-dedup",))
+        queue = next(self.root.glob(".capture-backlog-*/queue.sqlite3"))
+        self.assertTrue(queue.with_name("queue.ready").is_file())
+        saved = self.root / "saved-queue.sqlite3"
+        queue.rename(saved)
+        try:
+            for command in (("status",), ("replay",)):
+                code, out, err = self.run_cli("capture-backlog", *command, "--json")
+                self.assertEqual(code, 75, (command, out, err))
+            code, out, err = self.add(uuid.uuid4())
+            self.assertEqual(code, 75, (out, err))
+            self.assertFalse(queue.exists())
+            self.assertEqual(self.rows(), [])
+        finally:
+            saved.rename(queue)
+        code, out, err = self.replay()
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(json.loads(out)["applied"], 1)
+        self.assertEqual(len(self.rows()), 1)
+
     def test_process_dies_before_queue_commit_without_receipt_or_pending_row(self):
         op_id = str(uuid.uuid4())
         source = "\n".join((
