@@ -1065,7 +1065,7 @@ def _source_hash(source_ref: str) -> str:
               f"(staleness detection disabled for this memory)", file=sys.stderr)
         return ""
 
-def _warn_degraded_embeddings_once(content: str) -> None:
+def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
 
@@ -1085,6 +1085,11 @@ def _warn_degraded_embeddings_once(content: str) -> None:
     if not content or not content.strip():
         return
     _degraded_embedding_warned = True
+    if managed_ingest:
+        print("[zmem] managed ingest stores text without vectors to keep provider inference "
+              "outside the writer transaction. Run reembed --all --profile managed --confirm "
+              "after backing up to rebuild the live vectors.", file=sys.stderr)
+        return
     if _embeddings:
         try:
             if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":

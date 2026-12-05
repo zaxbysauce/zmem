@@ -1999,7 +1999,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         # _detect_duplicate so a no-op duplicate add cannot consume the one-time
         # flag). See _warn_degraded_embeddings_once.
         if emb is None:
-            _warn_degraded_embeddings_once(content)
+            if (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed":
+                _warn_degraded_embeddings_once(content, managed_ingest=True)
+            else:
+                _warn_degraded_embeddings_once(content)
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,

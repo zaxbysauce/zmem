@@ -7140,10 +7140,13 @@ def reembed_embeddings(
             return [_embed_for_profile(text, target) for text in texts]
 
         try:
+            # Four maximum-size managed inputs fit even under worst-case
+            # supplementary-plane JSON escaping in the remote transport.
+            batch_limit = 4 if provider is not None else 16
             count = rebuild(
                 conn, target_dim=target_dim, marker=marker, managed=target == "managed",
                 embed_batch=embed_batch, bump_generation=_store_generation.bump_mutation_generation,
-                vec_create_sql=_vec0_create_sql, batch_size=min(16, max(1, batch)), dry_run=dry_run,
+                vec_create_sql=_vec0_create_sql, batch_size=min(batch_limit, max(1, batch)), dry_run=dry_run,
             )
         except (ManagedIndexError, ProviderError) as exc:
             print(f"[zmem] managed rebuild failed: {exc}; the previous vector index was preserved",

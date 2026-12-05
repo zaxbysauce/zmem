@@ -77,6 +77,7 @@ _PREFETCH_MAX_BUDGET_TOKENS = 6000
 # hard-coded 65536 / the signal tuple while the local Hermes path had no cap.
 # Falls back to the historical literals if schema_meta can't be located.
 _MAX_CONTENT_CHARS = 65536
+_MANAGED_EMBEDDING_MARKER_PREFIX: str | None = None
 _ALLOWED_SIGNALS = ("test", "compile", "lint", "reviewer", "user", "none")
 # #326: `state` joined BOTH sets when the add/update tools gained the expiry
 # params — loaded and degraded paths must agree (the F23 split-brain guard).
@@ -507,6 +508,7 @@ def _load_store_constants() -> None:
     validator loading, matching the store.py subprocess it will execute.
     """
     global _MAX_CONTENT_CHARS, _ALLOWED_SIGNALS, _ALLOWED_TYPES, _ALLOWED_TAINTS
+    global _MANAGED_EMBEDDING_MARKER_PREFIX
     global _ALLOWED_TYPES_ADDABLE, _STATE_EXPIRY_CLASSES
 
     global _NAMESPACE_VALIDATOR
@@ -514,6 +516,7 @@ def _load_store_constants() -> None:
     global _INJECT_SILENT_REASONS, _INJECT_REASON_INJECTED
     global _INJECT_REASON_DISABLED
     _NAMESPACE_VALIDATOR = None
+    _MANAGED_EMBEDDING_MARKER_PREFIX = None
     try:
         import importlib.util
         # Resolve schema_meta with the SAME precedence _resolve_zmem_home() uses
@@ -540,6 +543,7 @@ def _load_store_constants() -> None:
             return
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _MANAGED_EMBEDDING_MARKER_PREFIX = getattr(mod, "MANAGED_EMBEDDING_MARKER_PREFIX", None)
         _MAX_CONTENT_CHARS = int(getattr(mod, "MAX_CONTENT_CHARS", _MAX_CONTENT_CHARS))
         sig = getattr(mod, "ALLOWED_SIGNALS", None)
         if sig:
@@ -1901,7 +1905,8 @@ def _build_snapshot_payload(
             # The inline format carries no authoritative model-space binding.
             # Keep managed vectors on the hub so legacy edges only see text.
             marker = row[model_idx]
-            if isinstance(marker, str) and marker.startswith("zmem-space-v1:"):
+            prefix = _MANAGED_EMBEDDING_MARKER_PREFIX
+            if not prefix or (isinstance(marker, str) and marker.startswith(prefix)):
                 row[embedding_idx] = row[model_idx] = None
             elif row[embedding_idx] is not None:
                 row[embedding_idx] = base64.b64encode(

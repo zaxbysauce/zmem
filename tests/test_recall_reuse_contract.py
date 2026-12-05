@@ -34,6 +34,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -63,6 +64,7 @@ from storelib.recall import recall_memory  # noqa: E402
 
 ENV_NAMES = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODEL_AUTODOWNLOAD",
              "ZMEM_EMBED_PROFILE", "ZMEM_EMBEDDING_WORKER", "ZMEM_EMBEDDING_WORKER_DIR",
+             "ZMEM_PROVIDER_CONFIG", "ZMEM_CROSS_ENCODER", "ZMEM_CROSS_ENCODER_PASSIVE",
              rr.SERVE_ENV, rr.TTL_ENV,
              rr.REFRESH_ENV, rr.OBSERVE_ENV, "ZMEM_FENCE_TOKEN")
 
@@ -123,6 +125,40 @@ class _ReuseBase(unittest.TestCase):
             os.environ[rr.SERVE_ENV] = "1"
         else:
             os.environ.pop(rr.SERVE_ENV, None)
+
+
+class ManagedProviderBypass(unittest.TestCase):
+    def test_managed_embedding_always_bypasses_reuse(self):
+        with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "managed"}, clear=True):
+            self.assertEqual(
+                rr._managed_reuse_bypass_reason({}), "managed-embedding-active")
+
+    def test_managed_reranker_bypasses_only_when_current_mode_can_route(self):
+        fd, config_name = tempfile.mkstemp(prefix="managed-provider-invalid-")
+        os.close(fd)
+        config = Path(config_name)
+        self.addCleanup(config.unlink, missing_ok=True)
+        config.write_text("{", encoding="utf-8")
+        env = {
+            "ZMEM_PROVIDER_CONFIG": str(config),
+            "ZMEM_CROSS_ENCODER": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                rr._managed_reuse_bypass_reason(
+                    {"cross_rerank": True, "hybrid": None}),
+                "managed-reranker-config-invalid")
+            self.assertIsNone(
+                rr._managed_reuse_bypass_reason(
+                    {"cross_rerank": False, "hybrid": False}))
+            with patch("managed_provider.configured", return_value=object()):
+                self.assertEqual(
+                    rr._managed_reuse_bypass_reason({"cross_rerank": True, "hybrid": False}),
+                    "managed-reranker-active")
+
+    def test_legacy_path_with_no_managed_provider_keeps_reuse(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(rr._managed_reuse_bypass_reason({}))
 
 
 class HitPath(_ReuseBase):

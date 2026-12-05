@@ -10,6 +10,8 @@ import shutil
 import sqlite3
 import struct
 
+from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
+
 
 class ManagedIndexError(RuntimeError):
     """The requested managed index operation cannot safely proceed."""
@@ -94,7 +96,7 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
     if (type(target_dim) is not int or not 0 < target_dim <= MAX_DIM
             or type(batch_size) is not int or not 0 < batch_size <= MAX_ROWS
             or not isinstance(marker, str) or not marker or len(marker) > 256
-            or (managed and re.fullmatch(r"zmem-space-v1:[0-9a-f]{64}", marker) is None)):
+            or (managed and re.fullmatch(re.escape(MANAGED_EMBEDDING_MARKER_PREFIX) + r"[0-9a-f]{64}", marker) is None)):
         raise ManagedIndexError("invalid managed rebuild parameters")
     vector_bytes = target_dim * 4
     original_marker = space_marker(conn)

@@ -574,14 +574,18 @@ def assert_embedding_compatible(conn: sqlite3.Connection, *, allow_rebuild: bool
         try:
             prof_name = _profiles.resolve_active_profile()
             prof_dim = _profiles.get_profile(prof_name)["dim"]
-        except Exception:
-            prof_name = ""  # unreachable via CLI; guard mirrors registry
-        if not prof_name:
+        except _profiles.ProfileError as exc:
+            # resolve_active_profile validates through get_profile(), whose
+            # managed entry reports provider-config errors as ProfileError.
+            # Preserve that actionable message instead of calling the valid
+            # profile name "managed" an unknown environment value.
+            if (_profiles.get_env_raw() or "").strip().lower() == "managed":
+                raise RuntimeError(str(exc)) from None
             raise RuntimeError(
                 "unknown ZMEM_EMBED_PROFILE value "
                 f"{(_profiles.get_env_raw() or '')!r} — valid profiles: "
                 f"{', '.join(sorted(_profiles.profile_names()))}"
-            )
+            ) from None
     else:
         prof_dim = 384
     live_dim = None

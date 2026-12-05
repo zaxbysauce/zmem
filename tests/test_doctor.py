@@ -2916,6 +2916,55 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         self.assertIn("embeddings", ids)
         self.assertIn("embeddings_health", ids)
 
+    def test_managed_embedding_diagnostic_does_not_hash_or_load_minilm(self):
+        import io
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        sys.path.insert(0, str(self.scripts))
+        import doctor
+        from storelib import cli
+
+        def forbidden_checksum(*_args, **_kwargs):
+            self.fail("managed diagnostics must not inspect legacy MiniLM files")
+
+        fake_embeddings = SimpleNamespace(
+            availability_status=lambda **_kwargs: {
+                "available": True,
+                "reason": "managed_configured_unverified",
+                "profile": "managed",
+                "requested_profile": "managed",
+                "effective_lane": "unverified",
+                "lane_reason": "managed_provider_not_probed",
+                "missing_imports": [],
+                "models_dir": "unused",
+                "dim": 384,
+            },
+            verify_checksum_cached=forbidden_checksum,
+            _ensure_loaded=Mock(),
+            _DEGRADED_REASONS={"managed_configured_unverified"},
+            degraded_notice=Mock(),
+        )
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        handle = SimpleNamespace(conn=conn, close=conn.close)
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        with patch.dict(sys.modules, {"embeddings": fake_embeddings}):
+            result = doctor._check_embeddings()
+            with (patch.object(cli, "_connect_existing_store_readonly", return_value=handle),
+                  patch.object(sys, "stdout", stdout)):
+                self.assertEqual(cli.cmd_embedding_health(as_json=True), 0)
+        self.assertEqual(result["details"]["effective_lane"], "unverified")
+        self.assertIn("provider inference and vector retrieval are unverified",
+                      result["summary"])
+        health = json.loads(stdout.buffer.getvalue())
+        self.assertEqual(health["vector_status"], "degraded")
+        self.assertEqual(health["effective_lane"], "unverified")
+        self.assertFalse(health["notice_created"])
+        fake_embeddings._ensure_loaded.assert_not_called()
+        fake_embeddings.degraded_notice.assert_not_called()
+
     def test_details_shape_on_minimal_fixture_store(self):
         sys.path.insert(0, str(self.scripts))
         import tempfile as _tf

@@ -45,7 +45,10 @@ unset:
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers
-that diagnostic process. A Codex hook decision records what was delivered on a
+that diagnostic process. A configured managed provider reports `degraded`
+with `effective_lane` set to `unverified`. This passive check does not load the
+legacy model or contact the provider. A separate inference operation can verify
+the selected provider. A Codex hook decision records what was delivered on a
 particular prompt.
 
 `--miss-rate` refuses the host-default store. Take a snapshot and pass it with

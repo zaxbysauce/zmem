@@ -799,7 +799,13 @@ def availability_status(*, purpose: str | None = None) -> dict:
             provider = selected_embedding()
         except ProviderError:
             return {"available": False, "reason": "managed_configuration_invalid"}
-        return {"available": True, "reason": "managed_configured", "profile": "managed",
+        # Configuration selects the provider without making an inference
+        # request. Health and availability checks must remain passive, so do
+        # not claim the remote/local model has been verified here.
+        return {"available": True, "reason": "managed_configured_unverified",
+                "effective_lane": "unverified",
+                "lane_reason": "managed_provider_not_probed",
+                "profile": "managed",
                 "space": provider.space.identity, "device": provider.backend.device,
                 "dim": provider.space.dimensions}
     if _worker_diagnostics_enabled(purpose):

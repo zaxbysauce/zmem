@@ -453,6 +453,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
     vector-absent snapshot serves through the lexical lanes.
     """
     import base64
+    from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
 
     tmp_dir = _broker_dir(env) / "payload-src"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -469,7 +470,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
         row = list(row)
         if len(row) == ncols:
             marker = row[model_idx]
-            if isinstance(marker, str) and marker.startswith("zmem-space-v1:"):
+            if isinstance(marker, str) and marker.startswith(MANAGED_EMBEDDING_MARKER_PREFIX):
                 row[embedding_idx] = row[model_idx] = None
             elif isinstance(row[embedding_idx], str):
                 # The hub tool encodes legacy embedding blobs for JSON transport.

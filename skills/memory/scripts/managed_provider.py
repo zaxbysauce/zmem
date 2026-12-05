@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
 import json
@@ -11,21 +12,31 @@ import os
 from pathlib import Path
 import re
 import struct
+import time
 from uuid import uuid4
 
+from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX as MARKER_PREFIX
 
 CONFIG_ENV = "ZMEM_PROVIDER_CONFIG"
 PROFILE = "managed"
-MARKER_PREFIX = "zmem-space-v1:"
 MAX_BATCH = 16
 MAX_INPUT = 16000
 MAX_DIMENSIONS = 4096
 _HEX = re.compile(r"[a-f0-9]{64}\Z")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_deadline = ContextVar("managed_provider_deadline", default=None)
 
 
 class ProviderError(RuntimeError):
     """An operator-controlled provider cannot safely serve this request."""
+
+
+class ProviderDeadlineError(ProviderError):
+    """The recall-wide deadline was exhausted."""
+
+
+class ProviderInputError(ProviderError):
+    """The caller supplied malformed or empty inference inputs."""
 
 
 def _shape(value, keys):
@@ -210,16 +221,25 @@ def selected_embedding():
 
 
 def _inputs(space, kind, items):
-    if not 1 <= len(items) <= MAX_BATCH:
-        raise ProviderError("provider batch exceeds its input limit")
+    if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= MAX_BATCH:
+        raise ProviderInputError("provider batch exceeds its input limit")
+    def text(value):
+        if not isinstance(value, str) or not value:
+            raise ProviderInputError("invalid provider text field")
+        return value[:MAX_INPUT]
+
     if kind == "rerank":
+        if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in items):
+            raise ProviderInputError("invalid provider input pair")
         return [
-            [space.query_instruction + _string(query, MAX_INPUT),
-             space.document_instruction + _string(document, MAX_INPUT)]
+            [space.query_instruction + text(query),
+             space.document_instruction + text(document)]
             for query, document in items
         ]
     prefix = space.query_instruction if kind == "query" else space.document_instruction
-    return [prefix + _string(text, MAX_INPUT) for text in items]
+    # Match the normal store's accepted text while bounding model input before
+    # adding instructions. This is shared by writes, queries, and rebuilds.
+    return [prefix + text(value) for value in items]
 
 
 def _float(value):
@@ -246,17 +266,30 @@ def _results(space, kind, rows, count):
 
 def _execute(space, backend, kind, items):
     inputs = _inputs(space, kind, items)
+    deadline = _deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ProviderDeadlineError("provider deadline exhausted")
     if backend.device == "remote":
         from managed_provider_http import RemoteProviderError, request_json
 
         request_id = uuid4().hex
         try:
+            timeout_ms = backend.timeout_ms
+            deadline_clipped = False
+            if deadline is not None:
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                deadline_clipped = remaining_ms <= timeout_ms
+                timeout_ms = min(timeout_ms, remaining_ms)
+                if timeout_ms < 1:
+                    raise ProviderDeadlineError("provider deadline exhausted")
             data = request_json(
                 url=backend.url, token_env=backend.token_env, ca_file=backend.ca_file,
-                allow_private_http=backend.allow_private_http, timeout_ms=backend.timeout_ms,
+                allow_private_http=backend.allow_private_http, timeout_ms=timeout_ms,
                 payload={"space": space.identity, "request_id": request_id, "kind": kind, "inputs": inputs},
             )
-        except RemoteProviderError:
+        except RemoteProviderError as exc:
+            if deadline_clipped and str(exc) == "timeout":
+                raise ProviderDeadlineError("provider deadline exhausted") from None
             raise ProviderError("remote provider request failed") from None
         if (not isinstance(data, dict) or set(data) != {"space", "request_id", "outputs"}
                 or data["space"] != space.identity or data["request_id"] != request_id):
@@ -274,6 +307,10 @@ def _execute(space, backend, kind, items):
             )
         except LocalProviderError:
             raise ProviderError("local provider request failed") from None
+    # Local ONNX runs in process and cannot be cancelled. As with the legacy
+    # local scorer, discard a result that finishes after the wall-clock budget.
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ProviderDeadlineError("provider deadline exhausted")
     return _results(space, kind, rows, len(inputs))
 
 
@@ -326,17 +363,29 @@ def _enroll(provider, backend):
                 raise ProviderError("provider enrollment neighbor order differs")
 
 
-def run(provider, kind, items):
+def run(provider, kind, items, *, deadline=None):
     if kind not in (("query", "document") if provider.space.family == "embedding" else ("rerank",)):
         raise ProviderError("invalid provider request purpose")
+    # Reject malformed requests before enrollment or fallback can do any work.
+    _inputs(provider.space, kind, items)
+    token = _deadline.set(deadline)
     try:
-        _enroll(provider, provider.backend)
-        return _execute(provider.space, provider.backend, kind, items)
-    except ProviderError:
-        if provider.fallback is None:
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ProviderDeadlineError("provider deadline exhausted")
+            _enroll(provider, provider.backend)
+            return _execute(provider.space, provider.backend, kind, items)
+        except ProviderDeadlineError:
             raise
-    _enroll(provider, provider.fallback)
-    return _execute(provider.space, provider.fallback, kind, items)
+        except ProviderError:
+            if provider.fallback is None:
+                raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ProviderDeadlineError("provider deadline exhausted")
+        _enroll(provider, provider.fallback)
+        return _execute(provider.space, provider.fallback, kind, items)
+    finally:
+        _deadline.reset(token)
 
 
 def pack_vector(vector):

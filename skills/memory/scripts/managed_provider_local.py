@@ -217,18 +217,44 @@ def _build_feed(
 ) -> tuple[dict[str, Any], Any]:
     import numpy as np
 
-    encodings = []
+    rows = []
     type_rows = []
     mask_rows = []
+    truncating = None
     for index, text in enumerate(texts):
         if pairs is None:
             encoding = tokenizer.encode(text)
         else:
-            encoding = tokenizer.encode(pairs[index][0], pairs[index][1])
-        encodings.append(encoding)
-        type_rows.append(list(encoding.type_ids[:max_tokens]))
-        mask_rows.append(list(encoding.attention_mask[:max_tokens]))
-    rows = [list(encoding.ids[:max_tokens]) for encoding in encodings]
+            first, second = pairs[index]
+            encoding = tokenizer.encode(first, second)
+            if len(encoding.ids) > max_tokens:
+                # Truncation is mutable tokenizer state. Configure a call-local
+                # clone so concurrent requests continue using the pinned object.
+                if truncating is None:
+                    truncating = type(tokenizer).from_str(tokenizer.to_str())
+                    truncating.enable_truncation(
+                        max_length=max_tokens, strategy="longest_first",
+                    )
+                original_sequences = set(encoding.sequence_ids)
+                encoding = truncating.encode(first, second)
+                if len(encoding.ids) > max_tokens:
+                    raise LocalProviderError("pair exceeds token limit")
+                sequence_ids = list(encoding.sequence_ids)
+                if first and 0 in original_sequences and 0 not in sequence_ids:
+                    raise LocalProviderError("pair truncation dropped first segment")
+                if second and 1 in original_sequences and 1 not in sequence_ids:
+                    raise LocalProviderError("pair truncation dropped second segment")
+        ids = list(encoding.ids)
+        type_ids = list(encoding.type_ids)
+        attention_mask = list(encoding.attention_mask)
+        if not (len(ids) == len(type_ids) == len(attention_mask)):
+            raise LocalProviderError("invalid encoding")
+        ids = ids[:max_tokens]
+        type_ids = type_ids[:max_tokens]
+        attention_mask = attention_mask[:max_tokens]
+        type_rows.append(type_ids)
+        mask_rows.append(attention_mask)
+        rows.append(ids)
     if any(not row or len(type_rows[index]) != len(row) or len(mask_rows[index]) != len(row)
            or not any(mask_rows[index]) for index, row in enumerate(rows)):
         raise LocalProviderError("empty encoding")
@@ -287,10 +313,15 @@ def run_local(
         return []
     session, tokenizer = _load(model_file, tokenizer_file, model_sha256, tokenizer_sha256, device)
     texts = ["" for _ in checked_inputs] if kind == "rerank" else checked_inputs
-    feed, mask = _build_feed(
-        session, tokenizer, texts, max_tokens,
-        pairs=checked_inputs if kind == "rerank" else None,
-    )
+    try:
+        feed, mask = _build_feed(
+            session, tokenizer, texts, max_tokens,
+            pairs=checked_inputs if kind == "rerank" else None,
+        )
+    except LocalProviderError:
+        raise
+    except Exception as exc:
+        raise LocalProviderError("local input preparation failed") from exc
     try:
         output_names = None
         if kind != "rerank" and any(_PAST_INPUT.fullmatch(name) for name in feed):

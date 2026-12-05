@@ -243,8 +243,9 @@ class ProducerExpiryFamilyTest(unittest.TestCase):
     def test_inline_snapshot_keeps_managed_vectors_on_the_hub(self):
         import sqlite3
         from contextlib import closing
+        from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
 
-        marker = "zmem-space-v1:" + "a" * 64
+        marker = MANAGED_EMBEDDING_MARKER_PREFIX + "a" * 64
         self.conn.execute("SAVEPOINT managed_vector_test")
         try:
             self.conn.execute("UPDATE memory SET embedding=?, embedding_model=? WHERE id=?",

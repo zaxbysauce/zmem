@@ -48,6 +48,63 @@ def test_decoder_binds_empty_paired_cache():
     with pytest.raises(LocalProviderError, match="cache layout"):
         _decoder_inputs({"past_key_values.0.key": tensor}, {"position_ids": object()}, 3)
 
+
+def test_pair_truncation_preserves_separator_and_second_segment():
+    np = pytest.importorskip("numpy")
+    tokenizers = pytest.importorskip("tokenizers")
+    from managed_provider_local import _build_feed
+
+    tokenizer = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3,
+         "a": 4, "b": 5, "c": 6, "d": 7},
+        unk_token="[UNK]",
+    ))
+    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tokenizer.post_processor = tokenizers.processors.TemplateProcessing(
+        single="[CLS] $A [SEP]",
+        pair="[CLS] $A [SEP] $B:1 [SEP]:1",
+        special_tokens=[("[CLS]", 2), ("[SEP]", 3)],
+    )
+
+    inputs = [
+        SimpleNamespace(name="input_ids", type="tensor(int64)"),
+        SimpleNamespace(name="attention_mask", type="tensor(int64)"),
+        SimpleNamespace(name="token_type_ids", type="tensor(int64)"),
+    ]
+    feed, _mask = _build_feed(
+        SimpleNamespace(get_inputs=lambda: inputs), tokenizer, ["", ""], 5,
+        pairs=[("a b c", "c d"), ("a d c", "d b")],
+    )
+    for ids, types in zip(np.asarray(feed["input_ids"]).tolist(),
+                          np.asarray(feed["token_type_ids"]).tolist()):
+        assert len(ids) == 5
+        assert ids[0] == 2 and ids[-1] == 3 and 3 in ids[1:-1]
+        assert any(token_type == 0 and token_id not in (2, 3)
+                   for token_id, token_type in zip(ids, types))
+        assert any(token_type == 1 and token_id not in (2, 3)
+                   for token_id, token_type in zip(ids, types))
+    assert tokenizer.truncation is None
+
+
+def test_feed_preparation_errors_are_normalized_for_fallback(monkeypatch):
+    pytest.importorskip("numpy")
+    import managed_provider_local as local
+
+    monkeypatch.setattr(local, "_load", lambda *_args, **_kwargs: (object(), object()))
+
+    def broken_feed(*_args, **_kwargs):
+        raise ValueError("raw tokenizer error")
+
+    monkeypatch.setattr(local, "_build_feed", broken_feed)
+    with pytest.raises(local.LocalProviderError, match="input preparation"):
+        local.run_local(
+            model_file="model.bin", tokenizer_file="tokenizer.bin",
+            model_sha256="a" * 64, tokenizer_sha256="b" * 64,
+            device="cpu", max_tokens=8, pooling="mean", dimensions=2,
+            kind="query", inputs=["query"],
+        )
+
+
 def _space_config(**changes):
     value = {
         "revision": "rev-2026-01",
@@ -371,11 +428,19 @@ def test_transport_does_not_follow_loopback_redirect(loopback_server, monkeypatc
     host, port = loopback_server.server_address
 
     class RedirectHandler(_LoopbackHandler):
+        seen_paths = []
+
         def do_POST(self):
+            type(self).seen_paths.append((self.path, self.headers.get("Authorization")))
             type(self).captured_headers = dict(self.headers.items())
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             self.send_response(302)
             self.send_header("Location", f"http://{host}:{port}/redirect-target")
+            self.end_headers()
+
+        def do_GET(self):
+            type(self).seen_paths.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
             self.end_headers()
 
     # Swap the handler only for this server; no request may reach a redirect target.
@@ -387,18 +452,24 @@ def test_transport_does_not_follow_loopback_redirect(loopback_server, monkeypatc
             ca_file=None, allow_private_http=True, timeout_ms=1000,
             payload={"space": "a" * 64, "request_id": "test-id", "kind": "query", "inputs": ["q"]},
         )
+    assert RedirectHandler.seen_paths == [("/redirect", "Bearer redirect-secret")]
+    assert all(path != "/redirect-target" for path, _auth in RedirectHandler.seen_paths)
 
 
 def test_transport_trickling_response_obeys_total_deadline(loopback_server, monkeypatch):
     monkeypatch.setattr(_LoopbackHandler, "trickle", True)
-    monkeypatch.setattr(_LoopbackHandler, "response_body", b"unused")
+    monkeypatch.setattr(_LoopbackHandler, "response_body", b'{"ok":true}')
     host, port = loopback_server.server_address
     monkeypatch.setenv("TEST_PROVIDER_TOKEN", "deadline-secret")
     started = time.monotonic()
-    with pytest.raises(provider_http.RemoteProviderError):
+    with pytest.raises(provider_http.RemoteProviderError, match="timeout"):
         provider_http.request_json(
             url=f"http://{host}:{port}/slow", token_env="TEST_PROVIDER_TOKEN",
             ca_file=None, allow_private_http=True, timeout_ms=250,
             payload={"space": "a" * 64, "request_id": "test-id", "kind": "query", "inputs": ["q"]},
         )
     assert time.monotonic() - started < 2.0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

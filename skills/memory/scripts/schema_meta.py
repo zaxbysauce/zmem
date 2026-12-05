@@ -307,6 +307,7 @@ SCHEMA_VERSION_KEY = "schema_version"
 # silently truncating it (#36 M17 unified the cap; #37 L8 made the local Hermes
 # path enforce it). Edit HERE and every consumer stays in sync.
 MAX_CONTENT_CHARS = 65536
+MANAGED_EMBEDDING_MARKER_PREFIX = "zmem-space-v1:"
 
 # Issue #98 cross-project hazard tier. The tier is precision-gated: a foreign
 # project:* row is admitted only when its grounded signal is one of these four

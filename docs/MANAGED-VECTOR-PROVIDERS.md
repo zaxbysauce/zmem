@@ -8,8 +8,9 @@ Set `ZMEM_PROVIDER_CONFIG` to the absolute path of a protected JSON file owned
 by the hub operator. Restart the process after changing it. The top-level
 fields are `version` (currently `1`), `embedding`, and `reranking`. Set an
 unused field to `null`. To select managed embeddings, explicitly set
-`ZMEM_EMBED_PROFILE=managed`. To select a configured reranker, enable the
-existing cross-encoder opt-in for the relevant recall surface. Managed
+`ZMEM_EMBED_PROFILE=managed`. The configured reranker uses the existing
+`ZMEM_CROSS_ENCODER` switch, which defaults on. Set `ZMEM_CROSS_ENCODER_PASSIVE=1`
+to also use it for passive recall. Managed
 embeddings and `ZMEM_EMBEDDING_WORKER=1` require separate configurations.
 
 ## Identity and enrollment
@@ -26,8 +27,8 @@ Each provider has five fields.
 
 Embedding spaces use `mean` or `last` pooling and `l2` normalization. Reranker
 spaces use `logit`, `none`, and one dimension. A canonical SHA-256 fingerprint
-identifies the space. Changing a model or tokenizer pin, revision, encoding
-limit, pooling, normalization or either instruction changes this fingerprint.
+identifies the space. Changing a model or tokenizer pin, revision, dimensions,
+encoding limit, pooling, normalization or either instruction changes this fingerprint.
 Device and transport may change when the backend passes the same enrollment.
 
 Generate reference values with the pinned trusted CPU pipeline independently
@@ -60,7 +61,8 @@ variable. Credentials stay out of URLs and model configuration files.
 The remote service accepts a JSON POST with `space`, `request_id`, `kind`,
 and `inputs`. The kind is `query`, `document`, or `rerank`. Query and
 document inputs are strings. Rerank inputs are query/document pairs. The hub
-applies the configured instructions before sending inputs. The provider
+caps each text input at its first 16,000 characters and then applies the
+configured instructions before sending inputs. The provider
 returns JSON with the same `space` and `request_id` and ordered `outputs`.
 Embedding outputs are finite unit-length vectors of the declared dimension.
 Reranking outputs are finite scalar scores. Remote provider telemetry should
@@ -87,10 +89,15 @@ profile alone leaves the space marker in place and blocks use of the
 incompatible vectors. If inference is unavailable, the hub uses an enrolled
 same-space CPU fallback when configured. Otherwise queries can continue with
 lexical evidence and reranking keeps its input order. Writes that already run
-inside a caller-owned transaction may retain text alone. An explicit managed
+inside a caller-owned transaction may retain text alone. `ingest-jsonl`
+uses such a transaction and warns when it stores live text without vectors.
+An explicit managed
 rebuild can fill those vectors without doing remote inference under that lock.
 The rebuild replaces live vectors and clears retired vectors. Keep a backup
 if you need to restore the previous historical vectors. A failed remote
 primary may take up to its request timeout on each call before CPU fallback.
 Inline fleet snapshots omit managed vectors because the row payload carries no
 authoritative model-space binding. Offline consumers can still search the text.
+Remote reranking shares the recall budget across enrollment and every batch.
+Local inference checks the budget before and after execution. A local ONNX
+call already in progress runs to completion, and late scores are discarded.

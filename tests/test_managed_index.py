@@ -174,3 +174,33 @@ def test_rebuild_pins_provider_across_batches(db, monkeypatch):
     assert recall.reembed_embeddings(db, profile="managed", rebuild_all=True, confirm=True, batch=1) == 0
     assert len(calls) == 2 and all(provider is first for provider in calls)
     assert space_marker(db) == SPACE
+
+
+def test_rebuild_accepts_a_live_memory_above_the_provider_character_limit(db, monkeypatch):
+    import managed_provider
+    from storelib import recall
+
+    content = "x" * 20_000
+    db.execute("UPDATE memory SET content=? WHERE id='b'", (content,))
+    db.commit()
+    provider = SimpleNamespace(space=SimpleNamespace(
+        dimensions=2, marker=SPACE, document_instruction="document: ",
+    ))
+    encoded = []
+
+    def run(selected, kind, items):
+        assert selected is provider
+        encoded.extend(managed_provider._inputs(selected.space, kind, items))
+        return [[1.0, 0.0] for _ in items]
+
+    monkeypatch.setattr(recall._profiles, "resolve_active_profile", lambda: "managed")
+    monkeypatch.setattr(recall._profiles, "is_valid_profile", lambda name: name == "managed")
+    monkeypatch.setattr(managed_provider, "selected_embedding", lambda: provider)
+    monkeypatch.setattr(managed_provider, "run", run)
+    assert recall.reembed_embeddings(db, profile="managed", rebuild_all=True, confirm=True) == 0
+    assert encoded[-1] == "document: " + content[:managed_provider.MAX_INPUT]
+    assert db.execute("SELECT content, embedding_model FROM memory WHERE id='b'").fetchone() == (content, SPACE)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
