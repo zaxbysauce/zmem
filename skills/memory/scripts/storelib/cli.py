@@ -3517,6 +3517,10 @@ def main():
     p_add.add_argument("--capture-mode", default=None, choices=list(CAPTURE_MODES),
                        help="manual/reviewed keep the original text with warnings; "
                              "auto redacts likely secrets by default before writing")
+    p_add.add_argument("--capture-op-id", default=None,
+                       help="stable UUID for an automatic local capture")
+    p_add.add_argument("--capture-source-ts", default=None,
+                       help="source event timestamp in UTC for a keyed automatic capture")
     p_add.add_argument("--evidence", default=None,
                        help="comma-separated existing evidence ids to attach")
     p_add.add_argument("--no-dedup", dest="no_dedup", action="store_true",
@@ -3549,6 +3553,17 @@ def main():
                        type=str, default="",
                        help="time the event was mentioned in the prompt "
                             "(canonical UTC; default: the write instant)")
+
+    p_backlog = _add_parser("capture-backlog", help="inspect or replay local automatic captures")
+    backlog_cmds = p_backlog.add_subparsers(dest="backlog_cmd", required=True)
+    backlog_status = backlog_cmds.add_parser("status", help="summarize queue state without memory content")
+    backlog_status.add_argument("--json", action="store_true")
+    backlog_replay = backlog_cmds.add_parser("replay", help="apply a bounded batch to the bound store")
+    backlog_replay.add_argument("--limit", type=nonnegative_int, default=1)
+    backlog_replay.add_argument("--json", action="store_true")
+    backlog_retry = backlog_cmds.add_parser("retry", help="make a quarantined operation eligible again")
+    backlog_retry.add_argument("--op-id", required=True)
+    backlog_retry.add_argument("--json", action="store_true")
 
     p_recall = _add_parser("recall", help="recall relevant memories")
     p_recall.add_argument("--query", required=True)
@@ -5675,6 +5690,8 @@ def main():
     # ALLOW-LOCAL band, letting this local path continue unchanged.
     from storelib import remote_gate  # noqa: PLC0415 - lazy: local path free
     if remote_gate.is_remote_mode():
+        if args.cmd == "add" and (args.capture_op_id is not None or args.capture_source_ts is not None):
+            ap.error("local capture identity options are unavailable in fleet mode")
         remote_gate.handle_remote(args)
 
     # PR1 (knowledge companion): dispatches EARLY — the command owns its
@@ -7344,8 +7361,51 @@ def main():
             sys.exit(cmd_hermes_convention(conn, payload=payload))
         elif args.cmd == "apply-ops":
             sys.exit(_cmd_apply_ops(conn, args))
-        elif args.cmd == "add":
+        elif args.cmd == "capture-backlog":
+            from storelib import capture_backlog, capture_write
+
             try:
+                if args.backlog_cmd == "status":
+                    result = capture_backlog.status(conn)
+                    result["receipts"] = capture_write.receipt_status(conn)
+                elif args.backlog_cmd == "retry":
+                    op_id = capture_write.operation_id(args.op_id)
+                    result = {"ok": capture_backlog.retry(conn, op_id), "op_id": op_id}
+                else:
+                    if not 1 <= args.limit <= capture_backlog.MAX_REPLAY:
+                        ap.error(f"capture-backlog replay --limit must be 1 through {capture_backlog.MAX_REPLAY}")
+
+                    def apply_capture(target_conn, op_id, payload, target):
+                        effect = capture_write.apply(target_conn, op_id, payload, target)
+                        if effect.deduped:
+                            procedure_cli.reconcile_after_source_change(target_conn, str(effect))
+                        return effect
+
+                    # Normal write progress is not a queue diagnostic and may contain
+                    # content. Preserve the small content-free operator contract.
+                    with open(os.devnull, "w", encoding="utf-8") as quiet:
+                        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                            result = capture_backlog.replay(conn, apply_capture, limit=args.limit)
+                print(json.dumps(result, sort_keys=True))
+                sys.exit(0 if result["ok"] else 2)
+            except (OSError, sqlite3.Error, ValueError):
+                print("[zmem] capture_backlog_unavailable", file=sys.stderr)
+                sys.exit(75)
+        elif args.cmd == "add":
+            from storelib import capture_write
+
+            try:
+                capture_options = {}
+                if args.capture_op_id is not None:
+                    if args.capture_mode != "auto":
+                        raise ValueError("capture operation ID requires --capture-mode auto")
+                    capture_options["_capture_op_id"] = capture_write.operation_id(args.capture_op_id)
+                    if args.capture_source_ts is not None:
+                        capture_options["now"] = capture_write.source_timestamp(
+                            args.capture_source_ts, capture_options["_capture_op_id"],
+                        )
+                elif args.capture_source_ts is not None:
+                    raise ValueError("capture source timestamp requires a capture operation ID")
                 validate_write_content(args.content)
                 # Under --json the human progress lines ([zmem] added …,
                 # dedup/links notices) go to STDERR so stdout is pure JSON —
@@ -7376,6 +7436,7 @@ def main():
                         occurred_end=args.occurred_end,
                         mentioned_at=args.mentioned_at,
                         skip_dedup=getattr(args, "no_dedup", False),
+                        **capture_options,
                     )
                 finally:
                     if _human_out is not None:
@@ -7400,6 +7461,14 @@ def main():
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
                     }))
+            except capture_write.QueuedCapture as exc:
+                if args.json:
+                    print(json.dumps({"ok": True, "result": "queued", "op_id": exc.op_id}))
+                else:
+                    print(f"[zmem] automatic capture queued ({exc.op_id})")
+            except capture_write.AdmissionUnavailable:
+                print("[zmem] capture_backlog_unavailable", file=sys.stderr)
+                sys.exit(75)
             except (StalePreparedEmbedding, VectorPreparationUnavailable):
                 print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
                 sys.exit(75)

@@ -24,6 +24,49 @@ recall may still record that a memory was surfaced (`surfaced_count` and
 options. The contract test validates these examples against the `recall`
 subparser and its inherited common options.
 
+## Automatic capture backlog
+
+Local producers can submit an automatic add with a stable UUID in
+`--capture-op-id`. Keep that UUID and the same payload across delivery retries.
+When the originating event has a stable UTC timestamp, pass it as
+`--capture-source-ts`. A JSON result of `queued` carries the operation UUID
+and means the private SQLite sidecar has committed custody. A `stored` or
+`deduped` result carries the canonical memory ID. Queued payloads become
+searchable after successful replay.
+
+```sh
+<interpreter> <store.py> capture-backlog status --json
+<interpreter> <store.py> capture-backlog replay --limit 8 --json
+<interpreter> <store.py> capture-backlog retry --op-id <operation-uuid>
+```
+
+Replay processes eligible operations against the same local store, using its
+current embedding profile and ordinary deduplication. After addressing the
+reported condition, `retry` makes an operation quarantined for that store
+eligible again. Retry refusals and status reports expose operation metadata
+without capture text. Retryable admission failures leave delivery with the
+producer.
+
+The sidecar bounds active custody by payload and database-page quotas. After
+replay commits the effect and target receipt, the queue drops the payload and
+keeps a short history of applied IDs and fingerprints. An active SQLite
+reader may temporarily pin older WAL pages. A pinned WAL can defer admission
+or replay transitions while status and healthy writes remain available.
+
+Time-bound UUIDv7 operations have a 30-day new-delivery window based on their
+embedded event time. A key outside that window can return an existing receipt
+or continue accepted custody. It cannot start a new write. At receipt capacity,
+retirement reclaims expired receipts together with a durable cutoff, protecting
+operations still pending, leased or quarantined. Older UUID formats have a
+separate fixed quota because they carry no proven retry deadline. Status shows
+both receipt limits.
+
+Each pending item is permanently bound to the original store incarnation.
+After a store replacement, status marks operations from the prior incarnation
+with the boolean field `target_matches`. Replay quarantines those operations for
+investigation.
+Fleet writes use the configured hub and its receipt path.
+
 ## Diagnostics
 
 Run general install diagnostics or the opt-in miss-rate join against an

@@ -21,6 +21,7 @@
 // must never share an injection identity (plan F2).
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -225,6 +226,136 @@ export async function runInjection(request, spawnEnv) {
     return emptyEnvelope(req.budget_tokens || 1500, "no-session");
   }
   return await callBridge(req, spawnEnv || process.env);
+}
+
+// OpenCode 1.18.3 spreads runtime toolCtx into plugin execute ctx;
+// the pinned source traces toolCtx.callID:
+// https://github.com/anomalyco/opencode/blob/v1.18.3/packages/opencode/src/tool/registry.ts#L130-L163
+export const CAPTURE_IDENTITY_TIMEOUT_MS = 1000;
+export const CAPTURE_IDENTITY_MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_CAPTURE_ID_PART_BYTES = 512;
+const MAX_UUID7_TIMESTAMP_MS = 0xffffffffffff;
+
+function captureContextParts(context) {
+  const parts = [context && context.sessionID, context && context.messageID,
+    context && context.callID];
+  if (parts.some((value) => typeof value !== "string" || !value
+      || value.trim() !== value
+      || Buffer.byteLength(value, "utf-8") > MAX_CAPTURE_ID_PART_BYTES)) {
+    return null;
+  }
+  return parts;
+}
+
+export function captureOperationId(context, sourceCreatedMs) {
+  const parts = captureContextParts(context);
+  if (!parts || !Number.isSafeInteger(sourceCreatedMs)
+      || sourceCreatedMs < 0 || sourceCreatedMs > MAX_UUID7_TIMESTAMP_MS) return "";
+  const identity = JSON.stringify(["zmem-opencode-capture-v1", ...parts]);
+  const bytes = createHash("sha256").update(identity, "utf-8").digest();
+  let timestamp = BigInt(sourceCreatedMs);
+  for (let i = 5; i >= 0; i--) {
+    bytes[i] = Number(timestamp & 0xffn);
+    timestamp >>= 8n;
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16),
+    hex.slice(16, 20), hex.slice(20, 32)].join("-");
+}
+
+function fleetConfigured(env) {
+  const explicit = String((env && env.ZMEM_HERMES_MODE) || "").trim();
+  if (explicit === "mcp") return true;
+  if (explicit) return false; // local or invalid mode takes precedence over URLs
+  return !!(String((env && env.ZMEM_MCP_URL) || "").trim()
+    || String((env && env.ZMEM_REMOTE_URL) || "").trim());
+}
+
+function boundedIdentityFetch(client) {
+  const sdkClient = client && client.session && client.session._client;
+  if (!sdkClient || typeof sdkClient.getConfig !== "function") {
+    throw new Error("OpenCode SDK fetch config unavailable");
+  }
+  const config = sdkClient.getConfig();
+  const underlyingFetch = config && (config.fetch || globalThis.fetch);
+  if (typeof underlyingFetch !== "function") {
+    throw new Error("OpenCode SDK fetch unavailable");
+  }
+  return async (request, init) => {
+    const response = await underlyingFetch(request, init);
+    const contentLength = Number(response.headers && response.headers.get("content-length"));
+    const cancelBody = () => {
+      if (!response.body) return;
+      try {
+        const pendingCancel = response.body.cancel();
+        if (pendingCancel && typeof pendingCancel.catch === "function") {
+          pendingCancel.catch(() => {});
+        }
+      } catch { /* bounded refusal */ }
+    };
+    if (Number.isFinite(contentLength)
+        && contentLength > CAPTURE_IDENTITY_MAX_RESPONSE_BYTES) {
+      cancelBody();
+      throw new RangeError("OpenCode source response exceeds byte limit");
+    }
+    const bodylessStatus = [204, 205, 304].includes(response.status);
+    if (!response.body) return response;
+    if (bodylessStatus) {
+      cancelBody();
+      throw new TypeError("OpenCode bodyless response had a body");
+    }
+    let totalBytes = 0;
+    const limitedBody = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        if (!(chunk instanceof Uint8Array)) {
+          throw new TypeError("OpenCode response chunk was not bytes");
+        }
+        totalBytes += chunk.byteLength;
+        if (totalBytes > CAPTURE_IDENTITY_MAX_RESPONSE_BYTES) {
+          throw new RangeError("OpenCode source response exceeds byte limit");
+        }
+        controller.enqueue(chunk);
+      },
+    }));
+    return new Response(limitedBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
+}
+
+export async function resolveCaptureIdentity(context, client, env = process.env) {
+  if (fleetConfigured(env)) return {};
+  const parts = captureContextParts(context);
+  if (!parts) return {}; // older/partial hosts retain unkeyed behavior
+  try {
+    if (!client || !client.session || typeof client.session.message !== "function") {
+      return { capture_identity_unavailable: true };
+    }
+    const response = await client.session.message({
+      path: { id: parts[0], messageID: parts[1] },
+      signal: AbortSignal.timeout(CAPTURE_IDENTITY_TIMEOUT_MS),
+      fetch: boundedIdentityFetch(client),
+    });
+    const info = response && response.data && response.data.info;
+    const created = info && info.time && info.time.created;
+    if (!info || info.id !== parts[1] || info.sessionID !== parts[0]
+        || !Number.isSafeInteger(created) || created < 0
+        || created > MAX_UUID7_TIMESTAMP_MS) {
+      return { capture_identity_unavailable: true };
+    }
+    let captureOpId;
+    try { captureOpId = captureOperationId(context, created); }
+    catch { captureOpId = ""; }
+    if (!captureOpId) return { capture_identity_unavailable: true };
+    return { capture_op_id: captureOpId,
+      capture_source_ts: new Date(created).toISOString() };
+  } catch {
+    return { capture_identity_unavailable: true };
+  }
 }
 
 export async function runCapture(request, spawnEnv) {
@@ -801,8 +932,8 @@ export default async function zmemPlugin(input, options = {}) {
       zmem_add: tool({
         description: "Capture a reusable memory in the shared ZMem fleet. "
           + "OpenCode records session provenance automatically; do not include "
-          + "credentials or private data. Check result for stored, deduped, or "
-          + "quarantined. A quarantined capture is held for review.",
+          + "credentials or private data. Check result for stored, deduped, queued, "
+          + "or quarantined. A queued local capture is awaiting replay. A quarantined capture is held for review.",
         args: {
           type: z.enum(["fact", "lesson", "convention", "preference",
             "decision", "constraint", "state"])
@@ -820,18 +951,24 @@ export default async function zmemPlugin(input, options = {}) {
           inject_until: z.string().optional()
             .describe("optional UTC expiry for a state memory"),
         },
-        execute: async (args, ctx) => JSON.stringify(await runCapture({
-          type: args.type,
-          content: args.content,
-          namespace: args.namespace,
-          tags: args.tags,
-          signal: args.signal,
-          taint: args.taint,
-          expiry_class: args.expiry_class,
-          inject_until: args.inject_until,
-          session_id: (ctx && ctx.sessionID) || "",
-          worktree: (ctx && ctx.worktree) || (input && input.worktree),
-        }, bridgeEnv())),
+        execute: async (args, ctx) => {
+          const env = bridgeEnv();
+          const identity = await resolveCaptureIdentity(
+            ctx, input && input.client, env);
+          return JSON.stringify(await runCapture({
+            type: args.type,
+            content: args.content,
+            namespace: args.namespace,
+            tags: args.tags,
+            signal: args.signal,
+            taint: args.taint,
+            expiry_class: args.expiry_class,
+            inject_until: args.inject_until,
+            session_id: (ctx && ctx.sessionID) || "",
+            ...identity,
+            worktree: (ctx && ctx.worktree) || (input && input.worktree),
+          }, env));
+        },
       }),
     },
     dispose: async () => {
