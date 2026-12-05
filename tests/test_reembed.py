@@ -241,6 +241,30 @@ class LegacyFlaglessContract(ReembedBase):
         self.assertEqual(left, 0)
 
 
+class FlaglessFeedbackRegressions(ReembedBase):
+    def test_nonpositive_batch_uses_default_progress_granularity(self):
+        self.patch_stub(dim=384)
+        self.seed(64)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(self.R.reembed_embeddings(self._conn, batch=0), 0)
+        lines = [line for line in err.getvalue().splitlines()
+                 if line.startswith("[zmem] reembed:")]
+        self.assertEqual(lines, ["[zmem] reembed: 64/64"],
+                         "flagless batch <= 0 falls back to the default 64")
+
+    def test_blank_legacy_content_is_not_embedded(self):
+        stub = self.patch_stub(dim=384)
+        self.seed(1)
+        self._conn.execute("UPDATE memory SET content='' WHERE id='row0'")
+        self._conn.commit()
+        self.assertEqual(self.R.reembed_embeddings(self._conn), 0)
+        self.assertEqual(stub.calls, 0)
+        self.assertIsNone(self._conn.execute(
+            "SELECT embedding FROM memory WHERE id='row0'"
+        ).fetchone()[0])
+
+
 class AllRebuildSemantics(ReembedBase):
     @unittest.skipUnless(_sqlite_vec_available(), "sqlite-vec required")
     def test_all_idempotent_and_metadata_recorded(self):

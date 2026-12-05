@@ -10,8 +10,8 @@ fields are `version` (currently `1`), `embedding`, and `reranking`. Set an
 unused field to `null`. To select managed embeddings, explicitly set
 `ZMEM_EMBED_PROFILE=managed`. The configured reranker uses the existing
 `ZMEM_CROSS_ENCODER` switch, which defaults on. Set `ZMEM_CROSS_ENCODER_PASSIVE=1`
-to also use it for passive recall. Managed
-embeddings and `ZMEM_EMBEDDING_WORKER=1` require separate configurations.
+to also use it for passive recall. Managed inference uses the backend selected
+by this configuration. It does not use the legacy MiniLM embedding worker.
 
 ## Identity and enrollment
 
@@ -46,6 +46,9 @@ reranking must stay within `1e-4` with matching stable order.
 For local ONNX inference, set `device` to `cpu` or `gpu` and provide the
 absolute `model_file` and `tokenizer_file`. CPU requires ONNX Runtime,
 NumPy and Tokenizers. GPU requires OpenVINO in addition to NumPy and Tokenizers.
+Install it in the hub's inference environment with
+`python -m pip install openvino==2025.4.0`, the version used for the Arc Pro
+B50 validation. GPU execution requires a supported adapter and driver.
 The hub checks model and tokenizer bytes against the space's pins.
 The CPU adapter also accepts ONNX embedding exports with position IDs and
 paired empty decoder-cache inputs. Enroll each concrete export before use.
@@ -62,7 +65,9 @@ The remote service accepts a JSON POST with `space`, `request_id`, `kind`,
 and `inputs`. The kind is `query`, `document`, or `rerank`. Query and
 document inputs are strings. Rerank inputs are query/document pairs. The hub
 caps each text input at its first 16,000 characters and then applies the
-configured instructions before sending inputs. The provider
+configured instructions before sending inputs. An enabled remote backend receives
+recall queries and, for document embedding or reranking, selected memory text.
+Use an endpoint authorized to receive that content. The provider
 returns JSON with the same `space` and `request_id` and ordered `outputs`.
 Embedding outputs are finite unit-length vectors of the declared dimension.
 Reranking outputs are finite scalar scores. Remote provider telemetry should
@@ -85,19 +90,26 @@ managed store receive a SQLite write refusal.
 
 For rollback, restore the backup and its original settings, or explicitly
 rebuild from the pinned previous profile while it is active. Unsetting the
-profile alone leaves the space marker in place and blocks use of the
-incompatible vectors. If inference is unavailable, the hub uses an enrolled
+profile alone leaves the space marker in place. Processes opening that store
+must select the matching managed profile and configuration, including hook
+processes and text-only CLI reads and writes. A profile mismatch is refused.
+When the matching profile is configured but inference is unavailable, the hub uses an enrolled
 same-space CPU fallback when configured. Otherwise queries can continue with
 lexical evidence and reranking keeps its input order. Writes that already run
-inside a caller-owned transaction may retain text alone. `ingest-jsonl`
-uses such a transaction and warns when it stores live text without vectors.
-An explicit managed
-rebuild can fill those vectors without doing remote inference under that lock.
+inside a caller-owned transaction may retain text alone. Ordinary `ingest-jsonl`
+can prepare vectors before taking the writer lock. The strict import path uses
+one transaction and warns if it stores live text without vectors. An explicit
+managed rebuild can fill those vectors without doing inference under that lock.
 The rebuild replaces live vectors and clears retired vectors. Keep a backup
 if you need to restore the previous historical vectors. A failed remote
 primary may take up to its request timeout on each call before CPU fallback.
 Inline fleet snapshots omit managed vectors because the row payload carries no
 authoritative model-space binding. Offline consumers can still search the text.
 Remote reranking shares the recall budget across enrollment and every batch.
+The default `ZMEM_CROSS_ENCODER_BUDGET_MS=250` may be too short for a fresh
+process, which starts a transport worker and enrolls before its first batch.
+Set the budget to cover measured enrollment and batch latency on your hub and
+keep it within the latency allowed for that recall surface. Query and document
+embedding use the configured per-request `timeout_ms`.
 Local inference checks the budget before and after execution. A local ONNX
 call already in progress runs to completion, and late scores are discarded.

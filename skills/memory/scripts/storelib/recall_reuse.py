@@ -97,6 +97,7 @@ CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     ("ZMEM_CROSS_ENCODER_SHADOW", "recall"),
     ("ZMEM_UNTRUSTED_FENCE", "recall"),
     ("ZMEM_EMBED_PROFILE", "recall"),
+    ("ZMEM_PROVIDER_CONFIG", "recall"),
     # Both the mode and discovery directory select the embedding source.
     ("ZMEM_EMBEDDING_WORKER", "recall"),
     ("ZMEM_EMBEDDING_WORKER_DIR", "recall"),

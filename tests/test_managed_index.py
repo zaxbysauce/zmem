@@ -2,7 +2,7 @@ import _store_guard  # noqa: F401
 
 import sqlite3
 import struct
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -50,7 +50,7 @@ def _rebuild(conn, embed_batch, *, managed=True, dry_run=False):
     return rebuild(
         conn, target_dim=2, marker=SPACE if managed else OLD, managed=managed,
         embed_batch=embed_batch, bump_generation=_bump, vec_create_sql=_vec0_create_sql,
-        batch_size=1, dry_run=dry_run,
+        batch_size=1, dry_run=dry_run, profile="managed" if managed else "minilm",
     )
 
 
@@ -63,6 +63,7 @@ def test_same_dimension_foreign_write_refused_and_rollback_is_explicit(db):
     assert db.execute("SELECT * FROM memory ORDER BY id").fetchall() == before
     assert _rebuild(db, lambda items: [VECTOR for _ in items]) == 2
     assert space_marker(db) == SPACE
+    assert db.execute("SELECT value FROM meta WHERE key='embedding_profile'").fetchone()[0] == "managed"
     require_space(db, SPACE)
     with pytest.raises(ManagedIndexError):
         require_space(db, None)
@@ -72,6 +73,7 @@ def test_same_dimension_foreign_write_refused_and_rollback_is_explicit(db):
     assert db.execute("SELECT embedding FROM memory WHERE id='r'").fetchone()[0] is None
     assert _rebuild(db, lambda items: [VECTOR for _ in items], managed=False) == 2
     assert space_marker(db) is None
+    assert db.execute("SELECT value FROM meta WHERE key='embedding_profile'").fetchone()[0] == "minilm"
     assert db.execute("SELECT embedding_model FROM memory WHERE id='a'").fetchone()[0] == OLD
     db.execute("UPDATE memory SET embedding_model=? WHERE id='a'", (FOREIGN,))
 
@@ -123,6 +125,7 @@ def test_native_mirror_contains_only_exact_live_rows(db):
 
 
 def test_update_prepares_managed_embedding_before_taking_write_lock(tmp_path, monkeypatch):
+    import managed_provider
     from storelib import schema, write
 
     monkeypatch.setenv("ZMEM_EMBED_PROFILE", "fake")
@@ -134,16 +137,21 @@ def test_update_prepares_managed_embedding_before_taking_write_lock(tmp_path, mo
                                content="original shipment", signal="test")
         _rebuild(conn, lambda items: [VECTOR for _ in items])
 
-        def embed(content, *, expected_marker):
+        provider = SimpleNamespace(space=SimpleNamespace(marker=SPACE),
+                                   backend=SimpleNamespace(device="remote"), fallback=None)
+
+        def embed(selected, kind, inputs):
             assert not conn.in_transaction
-            assert content == "replacement shipment"
-            assert expected_marker == SPACE
-            return VECTOR
+            assert selected is provider
+            assert kind == "document"
+            assert inputs == ["replacement shipment"]
+            return [[1.0, 0.0]]
 
         monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
         monkeypatch.setattr(schema._profiles, "embedding_model_name", lambda *_: SPACE)
         monkeypatch.setattr(schema._profiles, "resolve_active_profile", lambda: "managed")
-        monkeypatch.setattr(write._embeddings, "embed_text", embed)
+        monkeypatch.setattr(managed_provider, "selected_embedding", lambda: provider)
+        monkeypatch.setattr(managed_provider, "run", embed)
         replacement, created = write.update_memory(conn, mid=mid, content="replacement shipment",
                                                     skip_dedup=True)
         assert created
@@ -151,11 +159,49 @@ def test_update_prepares_managed_embedding_before_taking_write_lock(tmp_path, mo
         assert tuple(row) == (VECTOR, SPACE)
 
 
+def test_managed_prepared_vector_refuses_replaced_provider_in_same_space(db, monkeypatch):
+    import managed_provider
+    from storelib import prepared_embedding as staging
+
+    _rebuild(db, lambda items: [VECTOR for _ in items])
+    space = SimpleNamespace(marker=SPACE)
+    first = SimpleNamespace(space=space, backend=SimpleNamespace(device="remote"),
+                            fallback=SimpleNamespace(device="cpu"))
+    lease_held = False
+
+    @contextmanager
+    def lease():
+        nonlocal lease_held
+        assert not db.in_transaction
+        lease_held = True
+        try:
+            yield
+        finally:
+            lease_held = False
+
+    def run(*_):
+        assert lease_held
+        return [[1.0, 0.0]]
+
+    monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
+    monkeypatch.setattr(managed_provider, "selected_embedding", lambda: first)
+    monkeypatch.setattr(managed_provider, "run", run)
+    monkeypatch.setattr(staging, "_LocalInferenceLease", lease)
+    prepared = staging.prepare_embedding(db, "live alpha")
+    assert not lease_held
+    assert prepared.vector_for("live alpha", conn=db) == VECTOR
+    replacement = SimpleNamespace(space=space, backend=SimpleNamespace(device="gpu"), fallback=None)
+    monkeypatch.setattr(managed_provider, "selected_embedding", lambda: replacement)
+    with pytest.raises(staging.StalePreparedEmbedding):
+        prepared.vector_for("live alpha", conn=db)
+
+
 def test_rebuild_pins_provider_across_batches(db, monkeypatch):
     import managed_provider
     from storelib import recall
 
-    first = SimpleNamespace(space=SimpleNamespace(dimensions=2, marker=SPACE))
+    first = SimpleNamespace(space=SimpleNamespace(dimensions=2, marker=SPACE),
+                            backend=SimpleNamespace(device="cpu"))
     replacement = SimpleNamespace(space=SimpleNamespace(dimensions=2, marker=FOREIGN))
     current = first
     calls = []
@@ -176,6 +222,22 @@ def test_rebuild_pins_provider_across_batches(db, monkeypatch):
     assert space_marker(db) == SPACE
 
 
+@pytest.mark.parametrize(("device", "expected"), [("cpu", 16), ("remote", 4)])
+def test_rebuild_batch_limit_follows_primary_backend(db, monkeypatch, device, expected):
+    import managed_provider
+    from storelib import managed_index, recall
+
+    provider = SimpleNamespace(space=SimpleNamespace(dimensions=2, marker=SPACE),
+                               backend=SimpleNamespace(device=device))
+    observed = []
+    monkeypatch.setattr(recall._profiles, "resolve_active_profile", lambda: "managed")
+    monkeypatch.setattr(recall._profiles, "is_valid_profile", lambda name: name == "managed")
+    monkeypatch.setattr(managed_provider, "selected_embedding", lambda: provider)
+    monkeypatch.setattr(managed_index, "rebuild", lambda *args, **kwargs: observed.append(kwargs["batch_size"]) or 0)
+    assert recall.reembed_embeddings(db, profile="managed", rebuild_all=True, confirm=True) == 0
+    assert observed == [expected]
+
+
 def test_rebuild_accepts_a_live_memory_above_the_provider_character_limit(db, monkeypatch):
     import managed_provider
     from storelib import recall
@@ -185,7 +247,7 @@ def test_rebuild_accepts_a_live_memory_above_the_provider_character_limit(db, mo
     db.commit()
     provider = SimpleNamespace(space=SimpleNamespace(
         dimensions=2, marker=SPACE, document_instruction="document: ",
-    ))
+    ), backend=SimpleNamespace(device="remote"))
     encoded = []
 
     def run(selected, kind, items):

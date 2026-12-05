@@ -49,7 +49,7 @@ def test_decoder_binds_empty_paired_cache():
         _decoder_inputs({"past_key_values.0.key": tensor}, {"position_ids": object()}, 3)
 
 
-def test_pair_truncation_preserves_separator_and_second_segment():
+def test_truncation_preserves_special_tokens_and_pair_segments():
     np = pytest.importorskip("numpy")
     tokenizers = pytest.importorskip("tokenizers")
     from managed_provider_local import _build_feed
@@ -83,6 +83,10 @@ def test_pair_truncation_preserves_separator_and_second_segment():
                    for token_id, token_type in zip(ids, types))
         assert any(token_type == 1 and token_id not in (2, 3)
                    for token_id, token_type in zip(ids, types))
+    assert tokenizer.truncation is None
+    single, _mask = _build_feed(SimpleNamespace(get_inputs=lambda: inputs), tokenizer,
+                                ["a b c d"], 4)
+    assert np.asarray(single["input_ids"]).tolist() == [[2, 4, 5, 3]]
     assert tokenizer.truncation is None
 
 

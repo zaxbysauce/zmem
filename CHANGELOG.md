@@ -8,6 +8,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Opt-in managed vector providers bind hub embeddings and reranking to pinned
+  model spaces. Operators can enroll local CPU, GPU, or authenticated remote
+  backends and rebuild or roll back the live vector index (#558).
+- Prepare content embeddings before SQLite write transactions, revalidate staged
+  vectors before applying writes, and limit local write inference to one
+  process per OS user. Re-embedding applies a validated snapshot atomically
+  (#476).
 - An opt-in foreground worker reuses verified MiniLM inference for local
   recall. Worker failure falls back to lexical recall, and writes keep the
   local embedding pipeline (#475).

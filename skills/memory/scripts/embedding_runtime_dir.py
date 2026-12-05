@@ -35,13 +35,14 @@ _ERROR_ALREADY_EXISTS = 183
 class RuntimeDirectory:
     """Pin the directory, verify its security, and optionally own its lock."""
 
-    def __init__(self, path, create=False):
+    def __init__(self, path, create=False, *, inherit_children=False):
+        self.inherit_children = inherit_children
         self.path = Path(os.path.abspath(os.fspath(path)))
         self.create = create
         self._impl = None
 
     def __enter__(self):
-        impl = _WindowsDirectory(self.path, self.create) if os.name == "nt" else _PosixDirectory(self.path, self.create)
+        impl = _WindowsDirectory(self.path, self.create, self.inherit_children) if os.name == "nt" else _PosixDirectory(self.path, self.create)
         try:
             impl.open()
         except BaseException:
@@ -206,11 +207,12 @@ class _PosixDirectory:
 class _WindowsDirectory:
     """Use non-delete-sharing handles to pin every component and read by handle."""
 
-    def __init__(self, path, create):
+    def __init__(self, path, create, inherit_children=False):
         import ctypes
         from ctypes import wintypes
         self.c, self.w = ctypes, wintypes
         self.path, self.create = path, create
+        self.inherit_children = inherit_children
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
         self.a = ctypes.WinDLL("advapi32", use_last_error=True)
         p, d, h = ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE
@@ -285,7 +287,8 @@ class _WindowsDirectory:
                 self.k.LocalFree(sid_string)
             sd = c.c_void_p()
             if not self.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                "O:" + text + "D:P(A;;FA;;;" + text + ")", 1, c.byref(sd), None
+                "O:" + text + "D:P(A;" + ("OICI" if self.inherit_children else "")
+                + ";FA;;;" + text + ")", 1, c.byref(sd), None
             ):
                 self._error()
             self.descriptor = sd

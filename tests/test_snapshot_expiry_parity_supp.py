@@ -264,6 +264,37 @@ class ProducerExpiryFamilyTest(unittest.TestCase):
                                         (self.fact_id,)).fetchone()
         self.assertEqual(restored, (None, None))
 
+    def test_inline_snapshot_fallback_keeps_only_known_legacy_vectors(self):
+        import base64
+
+        managed_marker = "zmem-space-v1:" + "a" * 64
+        legacy_marker = "minilm-onnx"
+        unknown_marker = "unrecognized-model"
+        saved_prefix = MCP_SERVER._MANAGED_EMBEDDING_MARKER_PREFIX
+        self.conn.execute("SAVEPOINT snapshot_marker_fallback_test")
+        try:
+            for memory_id, marker in (
+                (self.live_id, managed_marker),
+                (self.dead_id, legacy_marker),
+                (self.fact_id, unknown_marker),
+            ):
+                self.conn.execute(
+                    "UPDATE memory SET embedding=?, embedding_model=? WHERE id=?",
+                    (b"vec!", marker, memory_id),
+                )
+            MCP_SERVER._MANAGED_EMBEDDING_MARKER_PREFIX = None
+            payload = self._build()
+        finally:
+            MCP_SERVER._MANAGED_EMBEDDING_MARKER_PREFIX = saved_prefix
+            self.conn.execute("ROLLBACK TO snapshot_marker_fallback_test")
+            self.conn.execute("RELEASE snapshot_marker_fallback_test")
+
+        rows = {row[0]: row for row in payload["rows"]}
+        self.assertEqual(rows[self.dead_id][19:21],
+                         [base64.b64encode(b"vec!").decode("ascii"), legacy_marker])
+        self.assertEqual(rows[self.live_id][19:21], [None, None])
+        self.assertEqual(rows[self.fact_id][19:21], [None, None])
+
     def test_leg_c_restore_refuses_malformed_families(self):
         """F5 (second review): the broker restore REFUSES malformed
         families (ValueError -> the refresh's designed degrade) instead of

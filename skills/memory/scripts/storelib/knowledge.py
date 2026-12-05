@@ -73,6 +73,7 @@ __all__ = [
     "KnowledgePayloadError",
     "KnowledgePointerConflict",
     "KnowledgePointerCasError",
+    "KnowledgePointerPreparationRequired",
     "KnowledgePointerRefusal",
     "POINTER_TYPE",
     "POINTER_TAG",
@@ -141,6 +142,10 @@ class KnowledgePointerConflict(KnowledgeError):
 class KnowledgePointerCasError(KnowledgeError):
     """A stale/lost compare-and-swap: the caller's expected_row_id is not
     the live verified row (or an initial create found one)."""
+
+
+class KnowledgePointerPreparationRequired(KnowledgeError):
+    """A caller-owned transaction needs an embedding staged before BEGIN."""
 
 
 # --- internal capability ---------------------------------------------------
@@ -613,6 +618,63 @@ def _tombstone_pointer_rows(
     return n
 
 
+def prepare_link_pointer_embedding(
+    conn: sqlite3.Connection,
+    *,
+    target: str,
+    key: str,
+    version: int,
+    full_sha256: str,
+    summary: str,
+    locator: str | None = None,
+    date: str | None = None,
+    allow_worker: bool = True,
+):
+    """Prepare the exact pointer payload embedding before a write transaction.
+
+    Callers that already own a transaction (notably ops batches) should call
+    this before entering that transaction and pass the result to
+    ``link_pointer`` as ``_prepared_embedding``.
+    """
+    fields = validate_pointer_fields(
+        target=target, key=key, version=version, full_sha256=full_sha256,
+        summary=summary, date=date, locator=locator,
+    )
+    target, key = parse_ref(fields["logical_id"])
+    payload = build_payload(
+        target=target, key=key, version=fields["version"],
+        full_sha256=fields["full_sha256"], summary=fields["summary"],
+        date=fields["date"], verified=True,
+    )
+    return _write.prepare_add_embedding(
+        conn, content=payload, source_ref=fields["logical_id"],
+        tags=POINTER_TAG, capture_mode="manual", allow_worker=allow_worker,
+    )
+
+
+def _is_pointer_noop_candidate(
+    conn: sqlite3.Connection, namespace: str, source_ref: str,
+    version: int, full_sha256: str,
+) -> bool:
+    """Read-only hint to preserve the no-model path for an existing no-op.
+
+    This is never authoritative: link_pointer repeats CAS and immutable
+    version checks under its transaction before returning.
+    """
+    rows = _live_rows_for_ref(conn, namespace, source_ref)
+    verified = []
+    for row in rows:
+        parsed = parse_payload(row["content"])
+        if (parsed is not None and parsed["verified"]
+                and parsed["logical_id"] == row["source_ref"]):
+            verified.append(parsed)
+    return (
+        len(verified) == 1
+        and verified[0]["version"] == version
+        and verified[0]["full_sha256"] == full_sha256
+    )
+
+
 def link_pointer(
     conn: sqlite3.Connection,
     *,
@@ -626,6 +688,7 @@ def link_pointer(
     date: str | None = None,
     expected_row_id: str | None,
     now: str | None = None,
+    _prepared_embedding=None,
 ) -> dict:
     """Atomically create or advance the authoritative pointer for one ref.
 
@@ -653,8 +716,19 @@ def link_pointer(
     Transactions: owns BEGIN IMMEDIATE when the connection is idle; nests
     in a SAVEPOINT when the caller already holds a transaction (ops
     applies handlers under per-op savepoints — this composes without a
-    nested BEGIN). A refusal rolls back only this operation's work.
+    nested BEGIN). A refusal rolls back only this operation's work. For a
+    caller-owned transaction, call ``prepare_link_pointer_embedding`` before
+    BEGIN and pass its result as ``_prepared_embedding`` when a real model
+    may be needed; otherwise KnowledgePointerPreparationRequired is raised.
     """
+    # Reuse the staged payload timestamp when the caller omitted date.
+    # Otherwise staging and application across a second boundary would bind
+    # different payloads even though the caller supplied identical inputs.
+    if date is None and _prepared_embedding is not None:
+        staged = parse_payload(getattr(_prepared_embedding, "content", ""))
+        if staged is not None:
+            date = staged["date"]
+
     fields = validate_pointer_fields(
         target=target, key=key, version=version, full_sha256=full_sha256,
         summary=summary, date=date, locator=locator,
@@ -669,6 +743,18 @@ def link_pointer(
         raise KnowledgeRefError(
             "expected_row_id must be a row id string or an explicit None "
             "for the initial create"
+        )
+
+    # Prepare model work before acquiring the pointer write lock. Preserve the
+    # historical no-model behavior for a stable immutable-version no-op; the
+    # subsequent locked checks remain authoritative if the database changes.
+    if (_prepared_embedding is None and not conn.in_transaction
+            and not _is_pointer_noop_candidate(
+                conn, namespace, source_ref, version, fields["full_sha256"])):
+        _prepared_embedding = prepare_link_pointer_embedding(
+            conn, target=target, key=key, version=fields["version"],
+            full_sha256=fields["full_sha256"], summary=fields["summary"],
+            locator=fields["locator"], date=fields["date"],
         )
 
     started_tx = False
@@ -803,26 +889,35 @@ def link_pointer(
             full_sha256=fields["full_sha256"], summary=fields["summary"],
             date=fields["date"], verified=True,
         )
-        result = _write.add_memory(
-            conn,
-            namespace=namespace,
-            type_=POINTER_TYPE,
-            content=payload,
-            tags=POINTER_TAG,
-            source_ref=source_ref,
-            signal="none",
-            taint=POINTER_TAINT,
-            capture_mode="manual",
-            # The pointer is born as its own row: never dedup-folded (the
-            # reserved prefix is excluded from every candidate lane anyway,
-            # the bypasses make the intent explicit) and its structural tag
-            # never propagates onto neighbors.
-            force_append=True,
-            skip_dedup=True,
-            link_attr_propagate=False,
-            now=tx_now,
-            _knowledge_cap=_KNOWLEDGE_WRITE_CAPABILITY,
-        )
+        try:
+            result = _write.add_memory(
+                conn,
+                namespace=namespace,
+                type_=POINTER_TYPE,
+                content=payload,
+                tags=POINTER_TAG,
+                source_ref=source_ref,
+                signal="none",
+                taint=POINTER_TAINT,
+                capture_mode="manual",
+                # The pointer is born as its own row: never dedup-folded (the
+                # reserved prefix is excluded from every candidate lane anyway,
+                # the bypasses make the intent explicit) and its structural tag
+                # never propagates onto neighbors.
+                force_append=True,
+                skip_dedup=True,
+                link_attr_propagate=False,
+                now=tx_now,
+                _prepared_embedding=_prepared_embedding,
+                _knowledge_cap=_KNOWLEDGE_WRITE_CAPABILITY,
+            )
+        except _write.VectorPreparationUnavailable as exc:
+            if savepoint and _prepared_embedding is None:
+                raise KnowledgePointerPreparationRequired(
+                    "call prepare_link_pointer_embedding before BEGIN and pass "
+                    "the result as _prepared_embedding"
+                ) from exc
+            raise
         new_id = str(result)
 
         if started_tx:

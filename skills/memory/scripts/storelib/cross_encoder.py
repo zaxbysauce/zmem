@@ -498,7 +498,7 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
         if provider is None:
             fn = _local_scorer()
         else:
-            def fn(prompt, documents):
+            def score_managed(prompt, documents):
                 if (not isinstance(prompt, str) or not prompt or
                         any(not isinstance(text, str) or not text for text in documents)):
                     raise ProviderInputError("invalid provider text field")
@@ -524,6 +524,8 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
                     scores.extend(run(provider, "rerank", [[prompt, text] for text in chunk],
                                       deadline=deadline))
                 return scores
+
+            fn = score_managed
         if expired():
             emit_reason("budget-exhausted")
             return rows

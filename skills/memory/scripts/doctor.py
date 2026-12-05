@@ -1002,6 +1002,7 @@ def _check_embeddings() -> dict:
     worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     status = "pass" if st["available"] else "warn"
     if st.get("profile") == "managed" and st.get("available"):
+        status = "warn"
         summary = (
             "Managed embedding provider is configured; provider inference and "
             "vector retrieval are unverified."

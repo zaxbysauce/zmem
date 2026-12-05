@@ -227,31 +227,29 @@ def _build_feed(
         else:
             first, second = pairs[index]
             encoding = tokenizer.encode(first, second)
-            if len(encoding.ids) > max_tokens:
-                # Truncation is mutable tokenizer state. Configure a call-local
-                # clone so concurrent requests continue using the pinned object.
-                if truncating is None:
-                    truncating = type(tokenizer).from_str(tokenizer.to_str())
-                    truncating.enable_truncation(
-                        max_length=max_tokens, strategy="longest_first",
-                    )
+        if len(encoding.ids) > max_tokens:
+            # Configure a call-local clone so truncation keeps special tokens
+            # and concurrent requests continue using the pinned tokenizer.
+            if truncating is None:
+                truncating = type(tokenizer).from_str(tokenizer.to_str())
+                truncating.enable_truncation(max_length=max_tokens, strategy="longest_first")
+            if pairs is None:
+                encoding = truncating.encode(text)
+            else:
                 original_sequences = set(encoding.sequence_ids)
                 encoding = truncating.encode(first, second)
-                if len(encoding.ids) > max_tokens:
-                    raise LocalProviderError("pair exceeds token limit")
                 sequence_ids = list(encoding.sequence_ids)
                 if first and 0 in original_sequences and 0 not in sequence_ids:
                     raise LocalProviderError("pair truncation dropped first segment")
                 if second and 1 in original_sequences and 1 not in sequence_ids:
                     raise LocalProviderError("pair truncation dropped second segment")
+            if len(encoding.ids) > max_tokens:
+                raise LocalProviderError("encoding exceeds token limit")
         ids = list(encoding.ids)
         type_ids = list(encoding.type_ids)
         attention_mask = list(encoding.attention_mask)
         if not (len(ids) == len(type_ids) == len(attention_mask)):
             raise LocalProviderError("invalid encoding")
-        ids = ids[:max_tokens]
-        type_ids = type_ids[:max_tokens]
-        attention_mask = attention_mask[:max_tokens]
         type_rows.append(type_ids)
         mask_rows.append(attention_mask)
         rows.append(ids)

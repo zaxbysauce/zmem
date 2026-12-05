@@ -85,7 +85,7 @@ def _install_guards(conn: sqlite3.Connection) -> None:
 
 def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: bool,
             embed_batch, bump_generation, vec_create_sql, batch_size: int,
-            dry_run: bool = False) -> int:
+            dry_run: bool = False, profile: str | None = None) -> int:
     """Stage packed float32 vectors outside the writer transaction, then swap atomically.
 
     The caller holds maintenance admission for this operation. Concurrent changes
@@ -144,6 +144,9 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (BYTES_KEY, str(vector_bytes)))
         else:
             conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SPACE_KEY, BYTES_KEY))
+        if profile is not None:
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                         ("embedding_profile", profile))
         conn.execute("UPDATE memory SET embedding=NULL, embedding_model=NULL, embedded_at=NULL "
                      "WHERE superseded_at IS NOT NULL")
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()

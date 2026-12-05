@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+
 import argparse
 import calendar
 import contextlib
@@ -7398,6 +7400,9 @@ def main():
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
                     }))
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180: in auto mode a quarantineable refusal records the
                 # ORIGINAL input row in the quarantine JSONL and reports
@@ -7543,6 +7548,9 @@ def main():
                         "created_new": created_new,
                         "warnings": res.warnings,
                     }))
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180 wording contract: capture-policy refusals print
                 # the stable reason label; namespace validation keeps its
@@ -8346,10 +8354,14 @@ def main():
                         "--trust untrusted-peer (issue #282)")
                 _trust_policy = None
             ingest = cmd_ingest_jsonl_strict if args.strict else cmd_ingest_jsonl
-            rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
-                        allow_tombstones=args.allow_tombstones,
-                        capture_mode=args.capture_mode,
-                        trust_policy=_trust_policy)
+            try:
+                rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
+                            allow_tombstones=args.allow_tombstones,
+                            capture_mode=args.capture_mode,
+                            trust_policy=_trust_policy)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
+                sys.exit(75)
             sys.exit(rc)
         elif args.cmd == "entity-list":
             sys.exit(cmd_entity_list(conn, kind=args.kind, as_json=args.json))
@@ -8386,6 +8398,10 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the entity-card "
+                      "operation", file=sys.stderr)
+                sys.exit(75)
             except ValueError as exc:
                 # Refused BEFORE the write: invalid card configuration,
                 # unresolvable/ambiguous entity, or a duplicate build. Exit
@@ -8478,6 +8494,9 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
+                sys.exit(75)
             except EpisodeError as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(2)

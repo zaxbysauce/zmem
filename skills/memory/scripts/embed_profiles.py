@@ -130,6 +130,10 @@ def profile_names() -> tuple[str, ...]:
 
 def get_profile(name: str) -> dict:
     """Return the registry entry for `name`; unknown names raise ProfileError."""
+    # Legacy profiles must work even when the optional managed provider is not
+    # importable (for example, after a replay restores its temporary sys.path).
+    if name in PROFILES:
+        return PROFILES[name]
     from managed_provider import PROFILE, ProviderError, selected_embedding
 
     if name == PROFILE and is_valid_profile(name):
@@ -184,13 +188,15 @@ def embedding_model_name(profile_name: str) -> str:
     `profile_name`'s embedder. Real profiles are '<name>-onnx'; fake carries
     its own distinct marker so doctor/stats can always tell rows apart."""
     get_profile(profile_name)  # validate first
+    if profile_name in PROFILES:
+        if profile_name == DEFAULT_PROFILE:
+            return "minilm-onnx"
+        return f"{profile_name}-onnx" if PROFILES[profile_name]["sha256"] else profile_name
     from managed_provider import PROFILE, selected_embedding
 
     if profile_name == PROFILE:
         return selected_embedding().space.marker
-    if profile_name == DEFAULT_PROFILE:
-        return "minilm-onnx"
-    return f"{profile_name}-onnx" if PROFILES[profile_name]["sha256"] else profile_name
+    raise ProfileError(f"unknown embedding profile {profile_name!r}")
 
 
 def normalize_for_fake(s: str) -> str:

@@ -48,6 +48,15 @@ def _save_env(*names):
 
 
 class RegistryShape(unittest.TestCase):
+    def test_legacy_profiles_do_not_import_managed_provider(self):
+        from unittest.mock import patch
+
+        with patch.dict(sys.modules, {"managed_provider": None}):
+            for name, marker in (("fake", "fake"), ("minilm", "minilm-onnx")):
+                self.assertIs(ep.get_profile(name), ep.PROFILES[name])
+                self.assertEqual(ep.resolve_active_profile({ep.PROFILE_ENV: name}), name)
+                self.assertEqual(ep.embedding_model_name(name), marker)
+
     def test_exact_shipped_set(self):
         # set-equality surfaces silent registry growth (critic round C6)
         self.assertEqual(set(ep.PROFILES), {"minilm", "fake"})

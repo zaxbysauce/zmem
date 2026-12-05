@@ -31,6 +31,7 @@ branch's history is a disruptive, user-opt-in follow-up — NOT done here
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import struct
 import sys
@@ -326,6 +327,44 @@ def _resolve_models_dir() -> Path:
     except Exception:
         pass  # never raise; fall through to the bundled default below
     return bundled
+
+
+def local_backend_absence_status() -> dict | None:
+    """Describe a conclusively absent backend without importing its runtime."""
+    profile = current_profile_name()
+    if not profile or profile == "fake" or _session is not None:
+        return None
+
+    missing = []
+    for module in ("onnxruntime", "tokenizers", "numpy"):
+        try:
+            if importlib.util.find_spec(module) is None:
+                missing.append(module)
+        except (ImportError, ValueError):
+            # A broken import spec is not proof that the package is absent.
+            return None
+
+    try:
+        models_dir = _resolve_models_dir()
+        if missing:
+            reason = "imports_missing"
+        elif not (models_dir / "minilm.onnx").is_file():
+            if os.environ.get("ZMEM_MODEL_AUTODOWNLOAD") == "1":
+                return None
+            reason = "model_file_missing"
+        elif not (models_dir / "tokenizer.json").is_file():
+            reason = "tokenizer_missing"
+        else:
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return {"available": False, "reason": "imports_missing", "missing_imports": missing} if missing else None
+    return {"available": False, "reason": reason, "missing_imports": missing,
+            "models_dir": str(models_dir)}
+
+
+def local_backend_unavailable_reason() -> str | None:
+    status = local_backend_absence_status()
+    return status["reason"] if status is not None else None
 
 
 def _sha256_file(path: Path) -> str:

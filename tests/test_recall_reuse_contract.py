@@ -614,7 +614,7 @@ def _run(selectors: list[str]) -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for cls in (HitPath, EffectReplay, CoalesceTests, FailureNotCached,
-                ABPins, WorkerModeFingerprint):
+                ABPins, WorkerModeFingerprint, ManagedProviderBypass):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     if selectors:
         filtered = unittest.TestSuite()

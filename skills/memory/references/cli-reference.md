@@ -47,9 +47,13 @@ unset:
 embedding profile, and `reason` explains degradation. The health report covers
 that diagnostic process. A configured managed provider reports `degraded`
 with `effective_lane` set to `unverified`. This passive check does not load the
-legacy model or contact the provider. A separate inference operation can verify
-the selected provider. A Codex hook decision records what was delivered on a
-particular prompt.
+legacy model, contact the provider, create a degradation notice, or emit the
+usual degraded-lane warning. To verify inference, configure the managed profile
+on a disposable hub store with a live test memory and run
+`store.py reembed --all --profile managed --confirm`. The rebuild must enroll
+an eligible backend against the pinned reference and write a complete index.
+The command can use an enrolled CPU fallback. A Codex hook decision records
+what was delivered on a particular prompt.
 
 `--miss-rate` refuses the host-default store. Take a snapshot and pass it with
 `--store`; the join is read-only. `--miss-db` selects the episodic database

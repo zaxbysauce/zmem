@@ -78,6 +78,11 @@ _PREFETCH_MAX_BUDGET_TOKENS = 6000
 # Falls back to the historical literals if schema_meta can't be located.
 _MAX_CONTENT_CHARS = 65536
 _MANAGED_EMBEDDING_MARKER_PREFIX: str | None = None
+# Markers for the local embedding profiles that predate managed model spaces.
+# Snapshot vectors cross into an older loader context, so only these known
+# local markers are safe to retain when schema_meta cannot provide the shared
+# managed-space prefix. Unknown markers must not cross that legacy boundary.
+_LEGACY_EMBEDDING_MODEL_MARKERS = frozenset(("minilm-onnx", "fake"))
 _ALLOWED_SIGNALS = ("test", "compile", "lint", "reviewer", "user", "none")
 # #326: `state` joined BOTH sets when the add/update tools gained the expiry
 # params — loaded and degraded paths must agree (the F23 split-brain guard).
@@ -1903,10 +1908,16 @@ def _build_snapshot_payload(
         for r in chunk:
             row = list(r)
             # The inline format carries no authoritative model-space binding.
-            # Keep managed vectors on the hub so legacy edges only see text.
+            # Keep managed vectors on the hub. Without the shared prefix,
+            # retain only vectors whose legacy provenance is known.
             marker = row[model_idx]
             prefix = _MANAGED_EMBEDDING_MARKER_PREFIX
-            if not prefix or (isinstance(marker, str) and marker.startswith(prefix)):
+            managed = (
+                isinstance(marker, str)
+                and bool(prefix)
+                and marker.startswith(prefix)
+            )
+            if managed or (not prefix and marker not in _LEGACY_EMBEDDING_MODEL_MARKERS):
                 row[embedding_idx] = row[model_idx] = None
             elif row[embedding_idx] is not None:
                 row[embedding_idx] = base64.b64encode(

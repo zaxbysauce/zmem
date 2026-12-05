@@ -2926,8 +2926,11 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         import doctor
         from storelib import cli
 
-        def forbidden_checksum(*_args, **_kwargs):
-            self.fail("managed diagnostics must not inspect legacy MiniLM files")
+        verify_checksum_cached = Mock(
+            side_effect=AssertionError(
+                "managed diagnostics must not inspect legacy MiniLM files"
+            )
+        )
 
         fake_embeddings = SimpleNamespace(
             availability_status=lambda **_kwargs: {
@@ -2941,7 +2944,7 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
                 "models_dir": "unused",
                 "dim": 384,
             },
-            verify_checksum_cached=forbidden_checksum,
+            verify_checksum_cached=verify_checksum_cached,
             _ensure_loaded=Mock(),
             _DEGRADED_REASONS={"managed_configured_unverified"},
             degraded_notice=Mock(),
@@ -2955,6 +2958,7 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
             with (patch.object(cli, "_connect_existing_store_readonly", return_value=handle),
                   patch.object(sys, "stdout", stdout)):
                 self.assertEqual(cli.cmd_embedding_health(as_json=True), 0)
+        verify_checksum_cached.assert_not_called()
         self.assertEqual(result["details"]["effective_lane"], "unverified")
         self.assertIn("provider inference and vector retrieval are unverified",
                       result["summary"])
