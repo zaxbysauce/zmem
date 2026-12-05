@@ -31,6 +31,7 @@ from storelib.entity import (
 )
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
+from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
 from storelib import recall_reuse as _reuse
@@ -7006,7 +7007,10 @@ def _embed_for_profile(text: str, profile_name: str):
     if profile_name == "fake":
         return _profiles.fake_embed(text)
     assert _embeddings is not None  # readiness checked by caller
-    return _embeddings.embed_text(text)
+    # Rebuilds can be long. Release between rows so ordinary writes can
+    # acquire the same process-wide resource while the snapshot is staged.
+    with _LocalInferenceLease():
+        return _embeddings.embed_text(text)
 
 
 def _row_needs_rebuild(conn: sqlite3.Connection, target_dim: int, marker: str) -> int:
@@ -7020,6 +7024,184 @@ def _row_needs_rebuild(conn: sqlite3.Connection, target_dim: int, marker: str) -
         (target_dim, marker),
     ).fetchone()
     return int(row[0]) if row else 0
+
+
+def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
+                    confirm):
+    """Stage a consistent snapshot on disk, then validate and apply it atomically."""
+    import itertools
+    import tempfile
+    from embedding_runtime_dir import RuntimeDirectory
+
+    if conn.in_transaction:
+        print("[zmem] reembed requires a connection without an active transaction",
+              file=sys.stderr)
+        return 1
+
+    memory_sql = ("SELECT id, content, embedding, embedding_model, embedded_at "
+                  "FROM memory WHERE superseded_at IS NULL ORDER BY id")
+    vec_sql = "SELECT rowid, memory_id, embedding FROM memory_vec"
+    schema_sql = ("SELECT sql FROM sqlite_master WHERE type='table' "
+                  "AND name='memory_vec'")
+    meta_sql = "SELECT value FROM meta WHERE key='embedding_profile'"
+    old_iso = conn.isolation_level
+    if not rebuild_all and (batch is None or batch <= 0):
+        batch = 64
+    embed_count = vec_count = 0
+    try:
+        conn.isolation_level = None
+        with tempfile.TemporaryDirectory(prefix="zmem-reembed-") as directory, \
+                RuntimeDirectory(os.path.join(directory, "private"), create=True,
+                                 inherit_children=True) as private:
+            stage = sqlite3.connect(os.path.join(private.path, "stage.sqlite"))
+            try:
+                stage.execute("PRAGMA cache_size=-1024")
+                stage.execute("PRAGMA temp_store=FILE")
+                stage.execute("CREATE TABLE snapshot (id TEXT PRIMARY KEY, content, "
+                              "embedding BLOB, model, embedded_at, staged BLOB)")
+                stage.execute("CREATE TABLE vectors (rid INTEGER PRIMARY KEY, "
+                              "memory_id TEXT, embedding BLOB)")
+                stage.execute("CREATE INDEX vector_memory_id ON vectors(memory_id)")
+
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+                conn.execute("BEGIN")
+                ddl = conn.execute(schema_sql).fetchone()
+                ddl = tuple(ddl) if ddl else None
+                profile = conn.execute(meta_sql).fetchone()
+                profile = tuple(profile) if profile else None
+                snapshot_dim = _declared_vec0_dim(conn)
+                if snapshot_dim is not None and not 0 < snapshot_dim <= _MAX_PLAUSIBLE_VEC_DIM:
+                    raise RuntimeError("implausible memory_vec dimension")
+                if rebuild_all and target == "fake" and not confirm:
+                    real = conn.execute(
+                        "SELECT 1 FROM memory WHERE superseded_at IS NULL "
+                        "AND embedding IS NOT NULL AND COALESCE(embedding_model,'') <> ? LIMIT 1",
+                        (_profiles.embedding_model_name("fake"),),
+                    ).fetchone()
+                    if real:
+                        raise RuntimeError("--confirm is required to overwrite real vectors")
+                for row in conn.execute(memory_sql):
+                    stage.execute("INSERT INTO snapshot(id,content,embedding,model,embedded_at) "
+                                  "VALUES (?,?,?,?,?)", tuple(row))
+                vec_available = bool(ddl)
+                if ddl:
+                    try:
+                        for row in conn.execute(vec_sql):
+                            stage.execute("INSERT INTO vectors VALUES (?,?,?)", tuple(row))
+                    except sqlite3.OperationalError as exc:
+                        # A store can retain its virtual-table DDL while this
+                        # connection lacks sqlite-vec. Flagless backfill still
+                        # updates memory embeddings atomically, but must not
+                        # hide unrelated SQL errors or silently accept --all.
+                        if rebuild_all or str(exc).lower() != "no such module: vec0":
+                            raise
+                        vec_available = False
+                conn.execute("COMMIT")
+                stage.commit()
+
+                condition = "1" if rebuild_all else "embedding IS NULL"
+                total = stage.execute(f"SELECT COUNT(*) FROM snapshot WHERE {condition}").fetchone()[0]
+                for row in stage.execute(f"SELECT id, content FROM snapshot WHERE {condition} ORDER BY id"):
+                    if not rebuild_all and not (row[1] or "").strip():
+                        continue  # blank legacy rows have no backfill source
+                    emb = _embed_for_profile(row[1] or "", target)
+                    if emb is None or len(emb) != target_dim * 4:
+                        raise RuntimeError(f"the '{target}' embedder returned an invalid vector for id {row[0]}")
+                    stage.execute("UPDATE snapshot SET staged=? WHERE id=?", (emb, row[0]))
+                    embed_count += 1
+                    if batch > 0 and embed_count % batch == 0:
+                        print(f"[zmem] reembed: {embed_count}/{total}", file=sys.stderr)
+                if rebuild_all and batch > 0 and total and embed_count % batch:
+                    print(f"[zmem] reembed: {embed_count}/{total}", file=sys.stderr)
+                stage.commit()
+
+                conn.execute("BEGIN IMMEDIATE")
+                current_ddl = conn.execute(schema_sql).fetchone()
+                current_profile = conn.execute(meta_sql).fetchone()
+                if (conn.execute("PRAGMA data_version").fetchone()[0] != version
+                        or (tuple(current_ddl) if current_ddl else None) != ddl
+                        or (tuple(current_profile) if current_profile else None) != profile):
+                    raise RuntimeError("stale reembed snapshot; retry")
+                missing = object()
+                old_rows = stage.execute("SELECT id,content,embedding,model,embedded_at "
+                                         "FROM snapshot ORDER BY id")
+                if any(tuple(a) != tuple(b) if a is not missing and b is not missing else True
+                       for a, b in itertools.zip_longest(conn.execute(memory_sql), old_rows,
+                                                        fillvalue=missing)):
+                    raise RuntimeError("stale reembed snapshot; retry")
+                if ddl and vec_available:
+                    # vec0 needs a temporary sort for ORDER BY rowid. Compare
+                    # the unordered scan against the private indexed spool.
+                    expected = stage.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+                    matched = 0
+                    for rid, mid, embedding in conn.execute(vec_sql):
+                        original = stage.execute(
+                            "SELECT memory_id, embedding FROM vectors WHERE rid=?", (rid,)
+                        ).fetchone()
+                        if original != (mid, embedding):
+                            raise RuntimeError("stale reembed snapshot; retry")
+                        matched += 1
+                    if matched != expected:
+                        raise RuntimeError("stale reembed snapshot; retry")
+
+                if rebuild_all and ddl and vec_available:
+                    if snapshot_dim != target_dim:
+                        conn.execute("DROP TABLE memory_vec")
+                        conn.execute(_vec0_create_sql(target_dim))
+                    else:
+                        conn.execute("DELETE FROM memory_vec")
+                for mid, emb in stage.execute("SELECT id, staged FROM snapshot "
+                                              "WHERE staged IS NOT NULL ORDER BY id"):
+                    conn.execute("UPDATE memory SET embedding=?, embedding_model=?, embedded_at=? WHERE id=?",
+                                 (emb, marker, now_iso(), mid))
+                    if ddl and vec_available:
+                        if not rebuild_all:
+                            for (rid,) in stage.execute("SELECT rid FROM vectors WHERE memory_id=?", (mid,)):
+                                conn.execute("DELETE FROM memory_vec WHERE rowid=?", (rid,))
+                        conn.execute("INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)", (emb, mid))
+                if not rebuild_all and ddl and vec_available:
+                    for mid, emb in stage.execute(
+                        "SELECT s.id,s.embedding FROM snapshot s WHERE s.embedding IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.memory_id=s.id) ORDER BY s.id"
+                    ):
+                        conn.execute("INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)", (emb, mid))
+                        vec_count += 1
+                if rebuild_all:
+                    set_meta(conn, "embedding_profile", target)
+                if rebuild_all or embed_count or vec_count:
+                    _store_generation.bump_mutation_generation(conn)
+                conn.execute("COMMIT")
+            finally:
+                stage.close()
+    except BaseException as exc:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if not isinstance(exc, Exception):
+            raise
+        print(f"[zmem] reembed failed ({type(exc).__name__}: {exc}). Rolled back — the store is unchanged.",
+              file=sys.stderr)
+        return 1
+    finally:
+        conn.isolation_level = old_iso
+
+    if rebuild_all or embed_count or vec_count:
+        try:
+            _reuse_mod.clear_recall_reuse_cache()
+        except Exception:
+            pass
+    if rebuild_all:
+        print(f"[zmem] reembed --all complete: rebuilt {embed_count} memories "
+              f"(profile '{target}', dim {target_dim})")
+    elif embed_count or vec_count:
+        parts = []
+        if embed_count:
+            parts.append(f"embedded {embed_count}")
+        if vec_count:
+            parts.append(f"populated vec0 for {vec_count}")
+        print(f"[zmem] {' + '.join(parts)} memories")
+    else:
+        print("[zmem] all live memories already have embeddings and vec0 entries")
+    return 0
 
 
 def reembed_embeddings(
@@ -7040,15 +7222,11 @@ def reembed_embeddings(
 
     --all form (issue #63, 8.3): rebuild EVERY live row's vector under the
     selected profile, recreating memory_vec at the target dimension when it
-    changes. ATOMICITY CONTRACT — everything happens inside ONE explicit
-    transaction (BEGIN IMMEDIATE .. COMMIT): SQLite DDL is transactional, so
-    the DROP/re-CREATE of the virtual table rolls back together with every
-    blob update on any crash or embed failure. The issue's 'a crash mid-run
-    never leaves a half-dim index' guarantee therefore holds absolutely: the
-    post-commit state is ALWAYS uniform-dimension + complete-index +
-    meta('embedding_profile') recorded; anything pre-commit leaves the store
-    byte-identical to before. --batch paces PROGRESS REPORTING ONLY (stderr);
-    batches are display chunks inside the one transaction, not commits.
+    changes. Inference runs against a disk-backed snapshot with no store write
+    transaction held. A single BEGIN IMMEDIATE revalidates that snapshot and
+    atomically applies all vector, schema, metadata, and generation changes.
+    SQLite DDL is transactional, so failures leave the prior index intact.
+    --batch paces progress reporting only; it does not commit batches.
 
     Idempotent: a second identical run recomputes identical blobs and reports
     0 changed rows. --dry-run writes nothing anywhere and reports exactly what
@@ -7087,9 +7265,13 @@ def reembed_embeddings(
             return True
         if not _embeddings:
             return False
-        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
-            return bool(_embeddings.is_available(purpose="write"))
-        return bool(_embeddings.is_available())
+        probe = getattr(_embeddings, "local_backend_unavailable_reason", None)
+        if callable(probe) and probe() is not None:
+            return False
+        with _LocalInferenceLease():
+            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+                return bool(_embeddings.is_available(purpose="write"))
+            return bool(_embeddings.is_available())
 
     if dry_run:
         total = conn.execute(
@@ -7106,7 +7288,16 @@ def reembed_embeddings(
     # Readiness: an EXPLICIT operator-commanded rebuild refuses loudly rather
     # than silently degrading; only the legacy flagless path keeps fail-open
     # semantics. Fake needs no runtime.
-    if rebuild_all and not provider_ready(target):
+    if conn.in_transaction:
+        print("[zmem] reembed requires a connection without an active transaction",
+              file=sys.stderr)
+        return 1
+    try:
+        ready = provider_ready(target if rebuild_all else active)
+    except VectorPreparationUnavailable as exc:
+        print(f"[zmem] reembed preparation unavailable: {exc}; retry", file=sys.stderr)
+        return 1
+    if rebuild_all and not ready:
         print(
             f"[zmem] reembed --all requires the '{target}' embedding runtime "
             "(onnxruntime + tokenizers + checksum-passing model files), which "
@@ -7125,7 +7316,6 @@ def reembed_embeddings(
         print("[zmem] repair or restore the store before running reembed.",
               file=sys.stderr)
         return 1
-    vec_table_exists = declared_dim is not None
     if declared_dim is not None and (
             declared_dim <= 0 or declared_dim > _MAX_PLAUSIBLE_VEC_DIM):
         # Defensive cap over hostile/hand-edited DDL floats: parsed dims feed
@@ -7159,170 +7349,10 @@ def reembed_embeddings(
                 file=sys.stderr,
             )
             return 2
-    if rebuild_all:
-        old_iso = conn.isolation_level
-        rc = 0
-        summary_done = 0
-        error_note = ""
-        conn.isolation_level = None  # manual transaction control (DDL-safe)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            # issue #474: reembed rewrites every vector under the new
-            # profile — a selection-changing mutation; bump so recall reuse
-            # keys invalidate (the reembed apply is recall.py's ONLY
-            # non-telemetry mutation; _bump_telemetry deliberately does NOT
-            # bump — telemetry is not a selection mutation).
-            _store_generation.bump_mutation_generation(conn)
-            if vec_table_exists and declared_dim != target_dim:
-                conn.execute("DROP TABLE memory_vec")
-                conn.execute(_vec0_create_sql(target_dim))
-                vec_table_exists = True  # recreated at the target dimension
-            elif vec_table_exists:
-                conn.execute("DELETE FROM memory_vec")
-
-            live_rows = conn.execute(
-                "SELECT id, content FROM memory WHERE superseded_at IS NULL ORDER BY id"
-            ).fetchall()
-            total = len(live_rows)
-            for i, r in enumerate(live_rows):
-                emb = _embed_for_profile(r["content"] or "", target)
-                if emb is None:
-                    raise RuntimeError(
-                        f"the '{target}' embedder returned no vector for id "
-                        f"{r['id']} — aborting; nothing will be committed"
-                    )
-                conn.execute(
-                    "UPDATE memory SET embedding=?, embedding_model=?, "
-                    "embedded_at=? WHERE id=?",
-                    (emb, marker, now_iso(), r["id"]),
-                )
-                if vec_table_exists:
-                    conn.execute(
-                        "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                        [emb, r["id"]],
-                    )
-                summary_done = i + 1
-                if batch > 0 and summary_done % batch == 0:
-                    print(f"[zmem] reembed: {summary_done}/{total}",
-                          file=sys.stderr)
-            if batch > 0 and total and summary_done % batch != 0:
-                # ceil-semantics: the final partial batch still reports, so
-                # progress tick count is exactly ceil(total/batch)
-                print(f"[zmem] reembed: {summary_done}/{total}",
-                      file=sys.stderr)
-
-            set_meta(conn, "embedding_profile", target)
-            conn.execute("COMMIT")
-        except BaseException as exc:  # KeyboardInterrupt/SystemExit included
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            if isinstance(exc, Exception):
-                rc = 1
-                error_note = f"{type(exc).__name__}: {exc}"
-            else:
-                raise
-        finally:
-            conn.isolation_level = old_iso
-        if rc == 0:
-            print(
-                f"[zmem] reembed --all complete: rebuilt {summary_done} memories "
-                f"(profile '{target}', dim {target_dim})"
-            )
-        else:
-            print(
-                f"[zmem] reembed failed ({error_note}). Rolled back — the "
-                "store is unchanged.",
-                file=sys.stderr,
-            )
-        return rc
-
-    # ---------------- Legacy flagless backfill ----------------
-    # NOTE: an unparseable memory_vec DDL reaches the clean refusal above only
-    # for --all/--dry-run forms; the flagless path degrades before touching
-    # declared dims when no runtime exists (historical contract). Deliberate.
-    if not provider_ready(active):
+    if not rebuild_all and not ready:
         print("[zmem] embeddings unavailable — install onnxruntime + tokenizers "
               "and ensure the model file is present.", file=sys.stderr)
         return 0
-    if batch <= 0:
-        batch = 64
-
-    need_embed = conn.execute(
-        "SELECT id, content FROM memory WHERE superseded_at IS NULL AND embedding IS NULL"
-    ).fetchall()
-
-    try:
-        vec_ids = set(
-            r["memory_id"]
-            for r in conn.execute("SELECT memory_id FROM memory_vec").fetchall()
-        )
-    except sqlite3.OperationalError:
-        vec_ids = set()  # vec0 table not available
-
-    if not need_embed and not vec_ids and not _has_any_embedding(conn):
-        print("[zmem] all live memories already have embeddings and vec0 entries")
-        return 0
-
-    embed_count = 0
-    for r in need_embed:
-        emb = _embed_for_profile(r["content"], active)
-        if emb is None:
-            continue
-        conn.execute(
-            "UPDATE memory SET embedding=?, embedding_model=?, embedded_at=? WHERE id=?",
-            (emb, marker, now_iso(), r["id"]),
-        )
-        vec_ids.add(r["id"])  # track unconditionally — we embedded it
-        try:
-            conn.execute(
-                "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                [emb, r["id"]],
-            )
-        except sqlite3.OperationalError:
-            pass
-        embed_count += 1
-        if batch > 0 and embed_count % batch == 0:
-            print(f"[zmem] reembed: {embed_count}/{len(need_embed)}",
-                  file=sys.stderr)
-
-    # Phase 2: populate vec0 for memories that have embeddings but are missing
-    # from memory_vec (e.g. embedded before sqlite-vec was available on
-    # connect).
-    need_vec = conn.execute(
-        "SELECT id, embedding FROM memory "
-        "WHERE superseded_at IS NULL AND embedding IS NOT NULL"
-    ).fetchall()
-    need_vec = [r for r in need_vec if r["id"] not in vec_ids]
-
-    vec_count = 0
-    for r in need_vec:
-        try:
-            conn.execute(
-                "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                [r["embedding"], r["id"]],
-            )
-            vec_count += 1
-        except sqlite3.OperationalError:
-            pass
-
-    if embed_count or vec_count:
-        # Issue #474 (review UR-002): the flagless backfill changes recall
-        # selection (rows enter vector search) — advance the mutation
-        # generation inside the same commit and free cached envelopes now
-        # rather than serving pre-backfill results until the TTL.
-        _store_generation.bump_mutation_generation(conn)
-        try:
-            _reuse_mod.clear_recall_reuse_cache()
-        except Exception:
-            pass
-
-    conn.commit()
-    parts = []
-    if embed_count:
-        parts.append(f"embedded {embed_count}")
-    if vec_count:
-        parts.append(f"populated vec0 for {vec_count}")
-    print(f"[zmem] {' + '.join(parts)} memories")
-    return 0
+    return _reembed_staged(conn, rebuild_all=rebuild_all, target=target,
+                           target_dim=target_dim, marker=marker, batch=batch,
+                           confirm=confirm)
