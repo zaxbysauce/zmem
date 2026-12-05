@@ -1851,6 +1851,7 @@ def add_memory(
     # ordinary writer can never claim a reserved knowledge: ref.
     _knowledge_cap: object | None = None,
     _prepared_embedding: PreparedEmbedding | None = None,
+    _capture_op_id: str | None = None,
 ) -> WriteResult:
     # #179 (issue #179, Workstream K PR 8): the two append-only card controls.
     # Both are appended AFTER the live keyword set (the #177/#178 signature
@@ -1977,6 +1978,26 @@ def add_memory(
     occurrence_eff = _resolve_occurrence(
         type_, occurred_start, occurred_end, mentioned_at, tx_now
     )
+    if _capture_op_id is not None:
+        if (_normalize_capture_mode(capture_mode) != "auto" or conn.in_transaction
+                or _prepared_embedding is not None or _knowledge_cap is not None
+                or force_append or update_of is not None or not link_attr_propagate):
+            raise ValueError("capture operation ID requires a standalone automatic add")
+        from storelib.capture_write import submit
+
+        # The queue contains only the policy-screened, validated write intent.
+        # Generated wall time stays outside the immutable operation fingerprint.
+        result = submit(conn, _capture_op_id, {
+            "namespace": namespace, "type_": type_, "content": content,
+            "tags": tags, "source_ref": source_ref, "confidence": confidence,
+            "signal": signal, "valid_from": valid_from, "taint": taint,
+            "evidence_ids": _validated_evidence_ids(conn, evidence_ids),
+            "expiry_class": expiry_class, "inject_until": inject_until, "now": now,
+            "skip_dedup": skip_dedup, "occurred_start": occurred_start,
+            "occurred_end": occurred_end, "mentioned_at": mentioned_at,
+        })
+        result.warnings[:0] = warns
+        return result
     if (not conn.in_transaction
             and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"):
         _validated_evidence_ids(conn, evidence_ids)

@@ -88,6 +88,26 @@ function readJsonLines(file) {
 
 async function main() {
   const mod = await import(PLUGIN_URL);
+  const sdkUrl = pathToFileURL(path.join(REPO, "opencode-plugin", "node_modules",
+    "@opencode-ai", "sdk", "dist", "client.js")).href;
+  const sdk = await import(sdkUrl);
+
+  const CAPTURE_SOURCE_CREATED_MS = Date.parse("2026-09-10T00:00:00.123Z");
+  let fixtureCreatedMs = CAPTURE_SOURCE_CREATED_MS;
+  const fixtureMessages = [];
+  const fixtureClient = sdk.createOpencodeClient({
+    baseUrl: "http://fixture.invalid",
+    fetch: async (request) => {
+      fixtureMessages.push(request);
+      const segments = new URL(request.url).pathname.split("/").filter(Boolean);
+      const sessionID = decodeURIComponent(segments[1] || "");
+      const messageID = decodeURIComponent(segments[3] || "");
+      return new Response(JSON.stringify({ info: { id: messageID, sessionID,
+        time: { created: fixtureCreatedMs } } }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    },
+  });
 
   // --- testSelectedProbeOnly ------------------------------------------------
   {
@@ -119,10 +139,126 @@ async function main() {
   ok("plugin exports buildOpenCodeEnv", typeof mod.buildOpenCodeEnv === "function");
   ok("plugin exports runInjection", typeof mod.runInjection === "function");
   ok("plugin exports runCapture", typeof mod.runCapture === "function");
+  ok("plugin exports resolveCaptureIdentity",
+    typeof mod.resolveCaptureIdentity === "function");
+  ok("identity response body cap is 1 MiB",
+    mod.CAPTURE_IDENTITY_MAX_RESPONSE_BYTES === 1024 * 1024);
   ok("plugin exports drainPending", typeof mod.drainPending === "function");
   ok("plugin exports normalizeOpenCodeMessage",
     typeof mod.normalizeOpenCodeMessage === "function");
   ok("pending event cap is 32", mod.OPENCODE_PENDING_EVENT_CAP === 32);
+
+  // --- stable automatic capture identity ------------------------------------
+  {
+    const source = { sessionID: "session-stable", messageID: "message-stable",
+      callID: "call-stable" };
+    const created = CAPTURE_SOURCE_CREATED_MS;
+    const firstId = mod.captureOperationId(source, created);
+    const retryId = mod.captureOperationId({ ...source }, created);
+    const otherCallId = mod.captureOperationId({ ...source, callID: "call-other" },
+      created);
+    const forgedId = mod.captureOperationId({ ...source,
+      capture_op_id: "00000000-0000-4000-8000-000000000000" }, created);
+    const timestampHex = BigInt(created).toString(16).padStart(12, "0");
+    ok("capture identity is UUIDv7 with exact source creation milliseconds",
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(firstId)
+      && firstId.split("-").slice(0, 2).join("") === timestampHex);
+    ok("capture identity is stable across same-call retries", firstId === retryId);
+    ok("same-content calls remain distinct by trusted callID",
+      firstId !== otherCallId);
+    ok("model-supplied identity fields are ignored", firstId === forgedId);
+    ok("capture identity refuses missing IDs or timestamp",
+      mod.captureOperationId({ ...source, callID: "" }, created) === ""
+      && mod.captureOperationId(source, undefined) === "");
+
+    fixtureMessages.length = 0;
+    const configuredFetch = fixtureClient.session._client.getConfig().fetch;
+    const identity = await mod.resolveCaptureIdentity(source, fixtureClient,
+      { ZMEM_HERMES_MODE: "local", ZMEM_REMOTE_URL: "configured-but-overridden" });
+    ok("local capture identity uses verified SDK message timestamp",
+      identity.capture_op_id === firstId
+      && identity.capture_source_ts === "2026-09-10T00:00:00.123Z");
+    ok("one source identity lookup uses trusted session and message IDs",
+      fixtureMessages.length === 1
+      && new URL(fixtureMessages[0].url).pathname.includes(source.sessionID)
+      && new URL(fixtureMessages[0].url).pathname.includes(source.messageID)
+      && fixtureMessages[0].signal instanceof AbortSignal);
+    ok("bounded override preserves configured SDK fetch",
+      fixtureClient.session._client.getConfig().fetch === configuredFetch);
+    const identityRetry = await mod.resolveCaptureIdentity(source, fixtureClient,
+      { ZMEM_HERMES_MODE: "local" });
+    ok("verified source timestamp and ID repeat for the same call",
+      identityRetry.capture_op_id === identity.capture_op_id
+      && identityRetry.capture_source_ts === identity.capture_source_ts
+      && fixtureMessages.length === 2);
+    const beforeFleet = fixtureMessages.length;
+    const fleetIdentity = await mod.resolveCaptureIdentity(source, fixtureClient,
+      { ZMEM_REMOTE_URL: "http://fleet.invalid/mcp" });
+    ok("fleet URL precedence skips local source timestamp lookup",
+      Object.keys(fleetIdentity).length === 0
+      && fixtureMessages.length === beforeFleet);
+    const explicitFleetIdentity = await mod.resolveCaptureIdentity(source,
+      fixtureClient, { ZMEM_HERMES_MODE: "mcp" });
+    ok("explicit MCP mode also skips local source timestamp lookup",
+      Object.keys(explicitFleetIdentity).length === 0
+      && fixtureMessages.length === beforeFleet);
+    const unavailable = await mod.resolveCaptureIdentity(source, {
+      session: { message: async () => ({ data: { info: {
+        id: "wrong-message", sessionID: source.sessionID,
+        time: { created } } } }) },
+    }, { ZMEM_HERMES_MODE: "local" });
+    ok("local lookup mismatch returns typed unavailable marker",
+      unavailable.capture_identity_unavailable === true
+      && !("capture_op_id" in unavailable));
+    const olderHost = await mod.resolveCaptureIdentity(
+      { sessionID: source.sessionID, messageID: source.messageID }, fixtureClient,
+      { ZMEM_HERMES_MODE: "local" });
+    ok("older host without callID preserves unkeyed behavior",
+      Object.keys(olderHost).length === 0
+      && fixtureMessages.length === beforeFleet);
+  }
+
+  // --- bounded actual SDK success and error bodies ---------------------------
+  {
+    const source = { sessionID: "bounded-session", messageID: "bounded-message",
+      callID: "bounded-call" };
+    const created = CAPTURE_SOURCE_CREATED_MS;
+    const fixture = JSON.stringify({ info: { id: source.messageID,
+      sessionID: source.sessionID, time: { created } } });
+    const oversized = fixture + " ".repeat(
+      mod.CAPTURE_IDENTITY_MAX_RESPONSE_BYTES + 128);
+    const encoded = new TextEncoder().encode(oversized);
+    const makeResponse = (status, contentType) => {
+      const chunks = [encoded.slice(0, 400000), encoded.slice(400000, 800000),
+        encoded.slice(800000)];
+      let cursor = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (cursor >= chunks.length) controller.close();
+          else controller.enqueue(chunks[cursor++]);
+        },
+      });
+      return new Response(body, { status, headers: { "content-type": contentType } });
+    };
+    for (const [name, status, contentType] of [
+      ["success", 200, "application/json"],
+      ["error", 500, "text/plain"],
+    ]) {
+      let fetchCalls = 0;
+      const client = sdk.createOpencodeClient({
+        baseUrl: "http://bounded.fixture.invalid",
+        fetch: async () => {
+          fetchCalls += 1;
+          return makeResponse(status, contentType);
+        },
+      });
+      const identity = await mod.resolveCaptureIdentity(source, client,
+        { ZMEM_HERMES_MODE: "local" });
+      ok("oversized " + name + " body fails closed after one bound fetch",
+        identity.capture_identity_unavailable === true
+        && !("capture_op_id" in identity) && fetchCalls === 1);
+    }
+  }
 
   // --- buildOpenCodeEnv -----------------------------------------------------
   {
@@ -150,7 +286,8 @@ async function main() {
   // --- tool registration (via the live plugin factory) ----------------------
   let hooks = null;
   {
-    const input = { worktree: "/tmp/oc-wt", directory: "/tmp/oc-wt" };
+    const input = { worktree: "/tmp/oc-wt", directory: "/tmp/oc-wt",
+      client: fixtureClient };
     hooks = await mod.default(input, {});
     ok("plugin factory returns hook map",
       hooks !== null && typeof hooks === "object");
@@ -191,7 +328,8 @@ async function main() {
       && add.input.args) || {};
     ok("testToolSchemas: zmem_add keeps provenance host-owned",
       "type" in addArgs && "content" in addArgs && "namespace" in addArgs
-      && !("source_ref" in addArgs) && !("session_id" in addArgs));
+      && !("source_ref" in addArgs) && !("session_id" in addArgs)
+      && !("capture_op_id" in addArgs));
   }
 
   // --- bridge parity + envelopes (REAL bridge + REAL selector) --------------
@@ -336,15 +474,28 @@ async function main() {
   {
     const dir = scratchDir("explicit-capture");
     pinStore(dir);
+    const oldCaptureMode = process.env.ZMEM_HERMES_MODE;
+    const oldCaptureMcpUrl = process.env.ZMEM_MCP_URL;
+    const oldCaptureRemoteUrl = process.env.ZMEM_REMOTE_URL;
+    process.env.ZMEM_HERMES_MODE = "local";
+    delete process.env.ZMEM_MCP_URL;
+    delete process.env.ZMEM_REMOTE_URL;
+    fixtureMessages.length = 0;
+    fixtureCreatedMs = Date.now();
     const result = await hooks.tool.zmem_add.execute({
       type: "fact", content: "OpenCode explicit capture test marker.",
       namespace: "project:opencode-capture", signal: "user",
-    }, { sessionID: "oc-explicit-capture" });
+    }, { sessionID: "oc-explicit-capture", messageID: "oc-message-1",
+      callID: "oc-call-1" });
     let receipt = null;
     try { receipt = JSON.parse(result); } catch { receipt = null; }
     ok("zmem_add returns a structured local write receipt",
       receipt !== null && receipt.ok === true && typeof receipt.id === "string"
-      && receipt.result === "stored");
+      && receipt.result === "stored", JSON.stringify(receipt));
+    ok("zmem_add performs one trusted source-message lookup",
+      fixtureMessages.length === 1
+      && new URL(fixtureMessages[0].url).pathname.includes("oc-explicit-capture")
+      && new URL(fixtureMessages[0].url).pathname.includes("oc-message-1"));
     const verify = spawnSync(PYTHON, ["-c", [
       "import sqlite3, sys",
       "conn=sqlite3.connect(sys.argv[1])",
@@ -362,6 +513,52 @@ async function main() {
     }, {}));
     ok("zmem_add refuses an anonymous capture identity",
       missingSession.ok === false && missingSession.reason === "no-session");
+    if (oldCaptureMode === undefined) delete process.env.ZMEM_HERMES_MODE;
+    else process.env.ZMEM_HERMES_MODE = oldCaptureMode;
+    if (oldCaptureMcpUrl === undefined) delete process.env.ZMEM_MCP_URL;
+    else process.env.ZMEM_MCP_URL = oldCaptureMcpUrl;
+    if (oldCaptureRemoteUrl === undefined) delete process.env.ZMEM_REMOTE_URL;
+    else process.env.ZMEM_REMOTE_URL = oldCaptureRemoteUrl;
+  }
+
+  // --- source identity lookup failure is a typed local refusal ---------------
+  {
+    const dir = scratchDir("capture-identity-unavailable");
+    pinStore(dir);
+    const oldMode = process.env.ZMEM_HERMES_MODE;
+    const oldMcp = process.env.ZMEM_MCP_URL;
+    const oldRemote = process.env.ZMEM_REMOTE_URL;
+    process.env.ZMEM_HERMES_MODE = "local";
+    delete process.env.ZMEM_MCP_URL;
+    delete process.env.ZMEM_REMOTE_URL;
+    const badClient = sdk.createOpencodeClient({
+      baseUrl: "http://identity-mismatch.fixture.invalid",
+      fetch: async (request) => {
+        const segments = new URL(request.url).pathname.split("/").filter(Boolean);
+        return new Response(JSON.stringify({ info: { id: "wrong-message",
+          sessionID: decodeURIComponent(segments[1] || ""),
+          time: { created: CAPTURE_SOURCE_CREATED_MS } } }), {
+          status: 200, headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    const badHooks = await mod.default({ worktree: "/tmp/oc-wt",
+      client: badClient }, {});
+    const receipt = JSON.parse(await badHooks.tool.zmem_add.execute({
+      type: "fact", content: "must not claim source identity",
+    }, { sessionID: "oc-identity-fail", messageID: "oc-message-fail",
+      callID: "oc-call-fail" }));
+    ok("zmem_add reports identity lookup failure as a typed refusal",
+      receipt.ok === false
+      && receipt.reason === "capture_identity_unavailable");
+    ok("identity refusal leaves local store unopened",
+      !fs.existsSync(process.env.ZMEM_STORE));
+    if (oldMode === undefined) delete process.env.ZMEM_HERMES_MODE;
+    else process.env.ZMEM_HERMES_MODE = oldMode;
+    if (oldMcp === undefined) delete process.env.ZMEM_MCP_URL;
+    else process.env.ZMEM_MCP_URL = oldMcp;
+    if (oldRemote === undefined) delete process.env.ZMEM_REMOTE_URL;
+    else process.env.ZMEM_REMOTE_URL = oldRemote;
   }
 
   // --- transform / compaction hooks --------------------------------------------
