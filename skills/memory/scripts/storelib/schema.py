@@ -544,6 +544,19 @@ _VEC_DIM_UNKNOWN_MSG = (
 )
 
 
+def require_embedding_space(conn: sqlite3.Connection) -> str | None:
+    from storelib.managed_index import require_space
+
+    expected = None
+    if _profiles is not None and (_profiles.get_env_raw() or "").strip().lower() == "managed":
+        try:
+            expected = _profiles.embedding_model_name("managed")
+        except _profiles.ProfileError as exc:
+            raise RuntimeError(str(exc)) from None
+    require_space(conn, expected)
+    return expected
+
+
 def assert_embedding_compatible(conn: sqlite3.Connection, *, allow_rebuild: bool = False) -> None:
     """Fail-closed dim gate (issue #63, 8.2): refuse any command whose success
     depends on generating or querying vectors when the ACTIVE profile's dim
@@ -554,19 +567,21 @@ def assert_embedding_compatible(conn: sqlite3.Connection, *, allow_rebuild: bool
     query crash recall. `allow_rebuild=True` exempts reembed --all / --dry-run,
     which are precisely the tools that RESOLVE a mismatch.
     """
+    if not allow_rebuild:
+        require_embedding_space(conn)
     prof_name = "minilm"
     if _profiles is not None:
         try:
             prof_name = _profiles.resolve_active_profile()
+            prof_dim = _profiles.get_profile(prof_name)["dim"]
         except Exception:
             prof_name = ""  # unreachable via CLI; guard mirrors registry
         if not prof_name:
             raise RuntimeError(
                 "unknown ZMEM_EMBED_PROFILE value "
                 f"{(_profiles.get_env_raw() or '')!r} — valid profiles: "
-                f"{', '.join(sorted(_profiles.PROFILES))}"
+                f"{', '.join(sorted(_profiles.profile_names()))}"
             )
-        prof_dim = _profiles.PROFILES[prof_name]["dim"]
     else:
         prof_dim = 384
     live_dim = None

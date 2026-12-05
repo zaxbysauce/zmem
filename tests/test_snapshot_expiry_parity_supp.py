@@ -238,6 +238,30 @@ class ProducerExpiryFamilyTest(unittest.TestCase):
         env["ZMEM_STORE"] = os.path.join(tmp, "store.sqlite")
         env["ZMEM_DATA"] = tmp
         snap._build_from_payload(payload, env)
+        return snap._snapshot_paths(env)[0]
+
+    def test_inline_snapshot_keeps_managed_vectors_on_the_hub(self):
+        import sqlite3
+        from contextlib import closing
+
+        marker = "zmem-space-v1:" + "a" * 64
+        self.conn.execute("SAVEPOINT managed_vector_test")
+        try:
+            self.conn.execute("UPDATE memory SET embedding=?, embedding_model=? WHERE id=?",
+                              (b"vec!", marker, self.fact_id))
+            payload = self._build()
+        finally:
+            self.conn.execute("ROLLBACK TO managed_vector_test")
+            self.conn.execute("RELEASE managed_vector_test")
+
+        row = next(row for row in payload["rows"] if row[0] == self.fact_id)
+        self.assertEqual(row[19:21], [None, None])
+        # A producer that still sends the pair must not recreate it at the edge.
+        row[19:21] = ["dmVjIQ==", marker]
+        with closing(sqlite3.connect(self._restore(payload))) as snapshot:
+            restored = snapshot.execute("SELECT embedding, embedding_model FROM memory WHERE id=?",
+                                        (self.fact_id,)).fetchone()
+        self.assertEqual(restored, (None, None))
 
     def test_leg_c_restore_refuses_malformed_families(self):
         """F5 (second review): the broker restore REFUSES malformed

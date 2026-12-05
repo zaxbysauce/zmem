@@ -119,17 +119,35 @@ PROFILES: dict[str, dict] = {
 
 
 def is_valid_profile(name: str) -> bool:
-    return name in PROFILES
+    return name in profile_names()
+
+
+def profile_names() -> tuple[str, ...]:
+    from managed_provider import CONFIG_ENV, PROFILE
+
+    return (*PROFILES, PROFILE) if os.environ.get(CONFIG_ENV) else tuple(PROFILES)
 
 
 def get_profile(name: str) -> dict:
     """Return the registry entry for `name`; unknown names raise ProfileError."""
+    from managed_provider import PROFILE, ProviderError, selected_embedding
+
+    if name == PROFILE and is_valid_profile(name):
+        try:
+            space = selected_embedding().space
+        except ProviderError as exc:
+            raise ProfileError(str(exc)) from None
+        return {
+            "hf_id": "", "dim": space.dimensions, "sha256": space.model_sha256,
+            "model_file": "", "tokenizer_file": "",
+            "notes": "Versioned model space selected by the hub provider configuration.",
+        }
     try:
         return PROFILES[name]
     except KeyError:
         raise ProfileError(
             f"unknown embedding profile {name!r} (valid: "
-            f"{', '.join(sorted(PROFILES))})"
+            f"{', '.join(sorted(profile_names()))})"
         ) from None
 
 
@@ -166,6 +184,10 @@ def embedding_model_name(profile_name: str) -> str:
     `profile_name`'s embedder. Real profiles are '<name>-onnx'; fake carries
     its own distinct marker so doctor/stats can always tell rows apart."""
     get_profile(profile_name)  # validate first
+    from managed_provider import PROFILE, selected_embedding
+
+    if profile_name == PROFILE:
+        return selected_embedding().space.marker
     if profile_name == DEFAULT_PROFILE:
         return "minilm-onnx"
     return f"{profile_name}-onnx" if PROFILES[profile_name]["sha256"] else profile_name

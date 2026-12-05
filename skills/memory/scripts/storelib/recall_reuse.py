@@ -380,7 +380,9 @@ def recall_with_reuse(conn, call_kwargs: dict, impl, capture_dict):
     if not serving and not observing:
         return impl()
 
-    components = key_components(conn, call_kwargs)
+    # Managed provider availability and enrollment can change independently
+    # of the store generation. Recompute so an outage or recovery is observed.
+    components = None if os.environ.get("ZMEM_PROVIDER_CONFIG") else key_components(conn, call_kwargs)
     if components is None:
         if observing:
             _observe(conn, None, None, "bypass-unresolvable", ok=None)

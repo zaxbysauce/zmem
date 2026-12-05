@@ -716,8 +716,29 @@ def _worker_diagnostics_enabled(purpose: str | None) -> bool:
     return _embedding_worker_enabled() and purpose in (None, "recall")
 
 
-def embed_text(text: str, *, purpose: str | None = None) -> bytes | None:
+def managed_profile_enabled() -> bool:
+    return (os.environ.get(_profiles.PROFILE_ENV) or "").strip().lower() == "managed"
+
+
+def embed_text(text: str, *, purpose: str | None = None,
+               expected_marker: str | None = None) -> bytes | None:
     """Generate an embedding, routing only explicit recall work to the worker."""
+    if managed_profile_enabled():
+        from managed_provider import ProviderError, pack_vector, run, selected_embedding
+
+        if not text or not text.strip():
+            return None
+        try:
+            provider = selected_embedding()
+            if expected_marker is not None and provider.space.marker != expected_marker:
+                return None
+            kind = "query" if purpose == "recall" else "document"
+            vectors = run(provider, kind, [text])
+            return pack_vector(vectors[0])
+        except ProviderError:
+            return None
+    if expected_marker is not None:
+        return None
     if purpose == "recall" and _embedding_worker_enabled():
         if not text or not text.strip():
             return None
@@ -748,6 +769,14 @@ def cosine_similarity_from_blob(blob1: bytes, blob2: bytes) -> float:
 
 def is_available(*, purpose: str | None = None) -> bool:
     """Public API: check if embeddings are available without loading the model."""
+    if managed_profile_enabled():
+        from managed_provider import ProviderError, selected_embedding
+
+        try:
+            selected_embedding()
+            return True
+        except ProviderError:
+            return False
     if _worker_diagnostics_enabled(purpose):
         try:
             import embedding_client
@@ -763,6 +792,16 @@ def availability_status(*, purpose: str | None = None) -> dict:
     effective ONNX resource policy (`resource_options` key — caps, spin
     policy, and any invalid env overrides recorded by the last policy
     resolution)."""
+    if managed_profile_enabled():
+        from managed_provider import ProviderError, selected_embedding
+
+        try:
+            provider = selected_embedding()
+        except ProviderError:
+            return {"available": False, "reason": "managed_configuration_invalid"}
+        return {"available": True, "reason": "managed_configured", "profile": "managed",
+                "space": provider.space.identity, "device": provider.backend.device,
+                "dim": provider.space.dimensions}
     if _worker_diagnostics_enabled(purpose):
         try:
             import embedding_client

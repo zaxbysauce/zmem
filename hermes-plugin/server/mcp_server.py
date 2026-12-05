@@ -1869,6 +1869,7 @@ def _build_snapshot_payload(
         "surfaced_count, last_surfaced"
     )
     embedding_idx = 19
+    model_idx = 20
     type_idx = 2  # id, namespace, type — positional in `columns` above
     cutoff = _time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_time.time() - 30 * 86400))
@@ -1897,7 +1898,12 @@ def _build_snapshot_payload(
             break
         for r in chunk:
             row = list(r)
-            if row[embedding_idx] is not None:
+            # The inline format carries no authoritative model-space binding.
+            # Keep managed vectors on the hub so legacy edges only see text.
+            marker = row[model_idx]
+            if isinstance(marker, str) and marker.startswith("zmem-space-v1:"):
+                row[embedding_idx] = row[model_idx] = None
+            elif row[embedding_idx] is not None:
                 row[embedding_idx] = base64.b64encode(
                     row[embedding_idx]).decode("ascii")
             payload_bytes += sum(len(str(v)) for v in row if v is not None)

@@ -1,0 +1,404 @@
+"""Contract tests for managed-provider configuration, enrollment, and transport."""
+
+import _store_guard  # noqa: F401  (import runs the guard)
+
+import hashlib
+import json
+import math
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import pathlib
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT_DIR = ROOT / "skills" / "memory" / "scripts"
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import managed_provider as provider  # noqa: E402
+import managed_provider_http as provider_http  # noqa: E402
+
+
+def test_embed_refuses_provider_replaced_after_space_check(monkeypatch):
+    import embeddings
+
+    monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
+    monkeypatch.setattr(provider, "selected_embedding", lambda: SimpleNamespace(
+        space=SimpleNamespace(marker="zmem-space-v1:" + "b" * 64),
+    ))
+    monkeypatch.setattr(provider, "run", lambda *_: pytest.fail("foreign space reached inference"))
+    assert embeddings.embed_text("query", purpose="recall", expected_marker="zmem-space-v1:" + "a" * 64) is None
+
+
+def test_decoder_binds_empty_paired_cache():
+    pytest.importorskip("numpy")
+    from managed_provider_local import LocalProviderError, _decoder_inputs
+
+    shape = ["batch", 8, "past", 128]
+    tensor = SimpleNamespace(shape=shape, type="tensor(float)")
+    names = {"past_key_values.0.key": tensor, "past_key_values.0.value": tensor}
+    feed = {"position_ids": object()}
+    _decoder_inputs(names, feed, 3)
+    assert feed["past_key_values.0.key"].shape == (3, 8, 0, 128)
+    assert feed["past_key_values.0.value"].dtype.name == "float32"
+    with pytest.raises(LocalProviderError, match="cache layout"):
+        _decoder_inputs({"past_key_values.0.key": tensor}, {"position_ids": object()}, 3)
+
+def _space_config(**changes):
+    value = {
+        "revision": "rev-2026-01",
+        "model_sha256": "1" * 64,
+        "tokenizer_sha256": "2" * 64,
+        "dimensions": 2,
+        "max_tokens": 64,
+        "pooling": "mean",
+        "normalization": "l2",
+        "query_instruction": "query: ",
+        "document_instruction": "document: ",
+    }
+    value.update(changes)
+    return value
+
+
+def _cpu_backend(model="model.bin", tokenizer="tokenizer.bin"):
+    return {
+        "device": "cpu",
+        "model_file": str(pathlib.Path(model).resolve()),
+        "tokenizer_file": str(pathlib.Path(tokenizer).resolve()),
+    }
+
+
+def _remote_backend(url="https://provider.invalid/v1", token_env="PROVIDER_TOKEN"):
+    return {
+        "device": "remote",
+        "url": url,
+        "token_env": token_env,
+        "ca_file": None,
+        "allow_private_http": False,
+        "timeout_ms": 700,
+    }
+
+
+def _provider_config(tmp_path, *, backend=None, fallback=None, space=None, fixture=None):
+    fixture_path = tmp_path / "enrollment.json"
+    fixture_bytes = json.dumps(fixture or {}).encode("utf-8")
+    fixture_path.write_bytes(fixture_bytes)
+    entry = {
+        "space": space or _space_config(),
+        "backend": backend or _cpu_backend(),
+        "fallback": fallback,
+        "fixture_path": str(fixture_path),
+        "fixture_sha256": hashlib.sha256(fixture_bytes).hexdigest(),
+    }
+    return {"version": 1, "embedding": entry, "reranking": None}, fixture_path
+
+
+def _load_provider(tmp_path, monkeypatch, **kwargs):
+    config, fixture_path = _provider_config(tmp_path, **kwargs)
+    config_path = tmp_path / "provider.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    provider._load_config.cache_clear()
+    monkeypatch.setenv(provider.CONFIG_ENV, str(config_path))
+    loaded = provider.configured("embedding")
+    return loaded, config_path, fixture_path
+
+
+def test_config_is_bounded_strict_and_keeps_fixture_under_temp_root(tmp_path, monkeypatch):
+    loaded, config_path, fixture_path = _load_provider(tmp_path, monkeypatch)
+    assert loaded.fixture_path == fixture_path
+    assert loaded.fixture_path.parent == tmp_path
+    assert loaded.space.dimensions == 2
+
+    config_path.write_text("{" + " " * 32768 + "}", encoding="utf-8")
+    provider._load_config.cache_clear()
+    with pytest.raises(provider.ProviderError):
+        provider._load_config(str(config_path))
+
+    config_path.write_text('{"version":1,"version":1,"embedding":null,"reranking":null}', encoding="utf-8")
+    provider._load_config.cache_clear()
+    with pytest.raises(provider.ProviderError):
+        provider._load_config(str(config_path))
+
+
+def test_fingerprint_tracks_model_semantics_but_not_backend(tmp_path, monkeypatch):
+    first, _, _ = _load_provider(tmp_path, monkeypatch, backend=_cpu_backend("one.bin"))
+    cpu_identity = first.space.identity
+    remote, _, _ = _load_provider(tmp_path, monkeypatch, backend=_remote_backend())
+    assert remote.space.identity == cpu_identity
+    other_endpoint, _, _ = _load_provider(
+        tmp_path, monkeypatch, backend=_remote_backend("https://another.invalid/v2"),
+    )
+    assert other_endpoint.space.identity == cpu_identity
+
+    changed, _, _ = _load_provider(
+        tmp_path, monkeypatch, backend=_cpu_backend("one.bin"),
+        space=_space_config(document_instruction="passage: "),
+    )
+    assert changed.space.identity != cpu_identity
+    assert changed.space.marker != first.space.marker
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"dimensions": True},
+        {"dimensions": 4097},
+        {"max_tokens": 0},
+        {"model_sha256": "not-a-digest"},
+        {"pooling": "max"},
+        {"normalization": "none"},
+        {"query_instruction": "q" * 1025},
+    ],
+)
+def test_config_rejects_invalid_or_unbounded_space_fields(tmp_path, monkeypatch, changes):
+    config, _ = _provider_config(tmp_path, space=_space_config(**changes))
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    provider._load_config.cache_clear()
+    with pytest.raises(provider.ProviderError):
+        provider._load_config(str(path))
+
+
+def test_remote_inputs_keep_query_document_and_pair_instructions_distinct(monkeypatch):
+    space = provider._space("embedding", _space_config())
+    backend = provider._backend(_remote_backend())
+    seen = []
+
+    def fake_request_json(**kwargs):
+        seen.append(kwargs["payload"])
+        payload = kwargs["payload"]
+        if payload["kind"] == "rerank":
+            outputs = [0.25]
+        else:
+            outputs = [[1.0, 0.0] for _ in payload["inputs"]]
+        return {"space": payload["space"], "request_id": payload["request_id"], "outputs": outputs}
+
+    monkeypatch.setitem(sys.modules, "managed_provider_http", SimpleNamespace(
+        RemoteProviderError=RuntimeError, request_json=fake_request_json,
+    ))
+    assert provider._execute(space, backend, "query", ["find me"]) == [[1.0, 0.0]]
+    assert provider._execute(space, backend, "document", ["read me"]) == [[1.0, 0.0]]
+    assert seen[0]["inputs"] == ["query: find me"]
+    assert seen[1]["inputs"] == ["document: read me"]
+    assert seen[0]["request_id"] != seen[1]["request_id"]
+
+
+@pytest.mark.parametrize("outputs", [[[0.0, 0.0]], [[1.0]], [[float("nan"), 0.0]], [[1.0, float("inf")]]])
+def test_remote_outputs_reject_nonfinite_wrong_shape_and_unnormalized_vectors(monkeypatch, outputs):
+    space = provider._space("embedding", _space_config())
+    backend = provider._backend(_remote_backend())
+    monkeypatch.setitem(sys.modules, "managed_provider_http", SimpleNamespace(
+        RemoteProviderError=RuntimeError,
+        request_json=lambda **kwargs: {
+            "space": kwargs["payload"]["space"],
+            "request_id": kwargs["payload"]["request_id"],
+            "outputs": outputs,
+        },
+    ))
+    with pytest.raises(provider.ProviderError):
+        provider._execute(space, backend, "query", ["x"])
+
+
+@pytest.mark.parametrize("mismatch", ["space", "request_id"])
+def test_remote_response_must_match_space_and_request_id(monkeypatch, mismatch):
+    space = provider._space("embedding", _space_config())
+    backend = provider._backend(_remote_backend())
+
+    def wrong_identity(**kwargs):
+        payload = kwargs["payload"]
+        return {
+            "space": "0" * 64 if mismatch == "space" else payload["space"],
+            "request_id": "stale-id" if mismatch == "request_id" else payload["request_id"],
+            "outputs": [[1.0, 0.0]],
+        }
+
+    monkeypatch.setitem(sys.modules, "managed_provider_http", SimpleNamespace(
+        RemoteProviderError=RuntimeError, request_json=wrong_identity,
+    ))
+    with pytest.raises(provider.ProviderError, match="identity mismatch"):
+        provider._execute(space, backend, "query", ["x"])
+
+
+def test_enrollment_uses_pinned_reference_and_preserves_neighbor_order(tmp_path, monkeypatch):
+    space = provider._space("embedding", _space_config())
+    backend = provider._backend(_cpu_backend())
+    reference = {
+        "space": space.identity,
+        "reference": "independent pinned golden set v1",
+        "query": {"inputs": ["q1", "q2"], "outputs": [[1.0, 0.0], [0.0, 1.0]]},
+        "document": {
+            "inputs": ["d1", "d2"],
+            "outputs": [[1.0, 0.0], [math.cos(0.001), math.sin(0.001)]],
+        },
+    }
+    fixture_path = tmp_path / "pinned.json"
+    fixture_bytes = json.dumps(reference, sort_keys=True).encode("utf-8")
+    fixture_path.write_bytes(fixture_bytes)
+    enrolled = provider.Provider(
+        space, backend, None, fixture_path, hashlib.sha256(fixture_bytes).hexdigest(),
+    )
+    vectors = {
+        "query": [[1.0, 0.0], [0.0, 1.0]],
+        "document": reference["document"]["outputs"],
+    }
+    def correct_execution(_space, _backend, kind, _items):
+        return vectors[kind]
+
+    monkeypatch.setattr(provider, "_execute", correct_execution)
+    provider._enroll(enrolled, backend)
+    provider._enroll.cache_clear()
+    vectors["document"] = list(reversed(vectors["document"]))
+    with pytest.raises(provider.ProviderError, match="neighbor order"):
+        provider._enroll(enrolled, backend)
+
+    fixture_path.write_bytes(fixture_bytes + b" ")
+    with pytest.raises(provider.ProviderError, match="checksum mismatch"):
+        provider._enroll(enrolled, backend)
+
+
+def test_reranker_enrollment_preserves_pinned_rank_order(tmp_path, monkeypatch):
+    rerank_space = provider._space("reranking", {
+        **_space_config(), "dimensions": 1, "pooling": "logit", "normalization": "none",
+    })
+    backend = provider._backend(_cpu_backend())
+    reference = {
+        "space": rerank_space.identity,
+        "reference": "independent reranker golden set v1",
+        "rerank": {
+            "inputs": [["q1", "d1"], ["q1", "d2"]],
+            "outputs": [0.50002, 0.50001],
+        },
+    }
+    fixture_path = tmp_path / "reranker-pinned.json"
+    fixture_bytes = json.dumps(reference, sort_keys=True).encode("utf-8")
+    fixture_path.write_bytes(fixture_bytes)
+    enrolled = provider.Provider(
+        rerank_space, backend, None, fixture_path, hashlib.sha256(fixture_bytes).hexdigest(),
+    )
+    monkeypatch.setattr(
+        provider, "_execute", lambda _space, _backend, _kind, _items: [0.50001, 0.50002],
+    )
+    with pytest.raises(provider.ProviderError, match="rank order"):
+        provider._enroll(enrolled, backend)
+
+
+def test_run_uses_cpu_fallback_after_remote_failure(tmp_path, monkeypatch):
+    remote = provider._backend(_remote_backend())
+    fallback = provider._backend(_cpu_backend("fallback.bin", "fallback-tokenizer.bin"))
+    space = provider._space("embedding", _space_config())
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text("{}", encoding="utf-8")
+    managed = provider.Provider(space, remote, fallback, fixture_path, hashlib.sha256(b"{}").hexdigest())
+    calls = []
+    monkeypatch.setattr(provider, "_enroll", lambda _provider, backend: calls.append(("enroll", backend.device)))
+
+    def execute(_space, backend, _kind, _items):
+        calls.append(("execute", backend.device))
+        if backend.device == "remote":
+            raise provider.ProviderError("remote unavailable")
+        return [[1.0, 0.0]]
+
+    monkeypatch.setattr(provider, "_execute", execute)
+    assert provider.run(managed, "query", ["x"]) == [[1.0, 0.0]]
+    assert calls == [("enroll", "remote"), ("execute", "remote"), ("enroll", "cpu"), ("execute", "cpu")]
+
+
+class _LoopbackHandler(BaseHTTPRequestHandler):
+    response_body = b'{"ok":true}'
+    trickle = False
+    captured_headers = None
+
+    def do_POST(self):
+        type(self).captured_headers = dict(self.headers.items())
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = self.response_body
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.trickle:
+            for byte in body:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+                time.sleep(0.12)
+        else:
+            self.wfile.write(body)
+
+    def log_message(self, _format, *_args):
+        return
+
+
+@pytest.fixture
+def loopback_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+
+def test_transport_loopback_sends_bearer_without_echoing_secret(loopback_server, monkeypatch, capsys):
+    _LoopbackHandler.trickle = False
+    _LoopbackHandler.captured_headers = None
+    secret = "test-secret-that-must-not-leak"
+    monkeypatch.setenv("TEST_PROVIDER_TOKEN", secret)
+    host, port = loopback_server.server_address
+    result = provider_http.request_json(
+        url=f"http://{host}:{port}/embedding", token_env="TEST_PROVIDER_TOKEN",
+        ca_file=None, allow_private_http=True, timeout_ms=1500,
+        payload={"space": "a" * 64, "request_id": "test-id", "kind": "query", "inputs": ["q"]},
+    )
+    assert result == {"ok": True}
+    assert _LoopbackHandler.captured_headers["Authorization"] == f"Bearer {secret}"
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+
+
+def test_transport_does_not_follow_loopback_redirect(loopback_server, monkeypatch):
+    _LoopbackHandler.response_body = b'{"ok":true}'
+    _LoopbackHandler.trickle = False
+    host, port = loopback_server.server_address
+
+    class RedirectHandler(_LoopbackHandler):
+        def do_POST(self):
+            type(self).captured_headers = dict(self.headers.items())
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(302)
+            self.send_header("Location", f"http://{host}:{port}/redirect-target")
+            self.end_headers()
+
+    # Swap the handler only for this server; no request may reach a redirect target.
+    loopback_server.RequestHandlerClass = RedirectHandler
+    monkeypatch.setenv("TEST_PROVIDER_TOKEN", "redirect-secret")
+    with pytest.raises(provider_http.RemoteProviderError):
+        provider_http.request_json(
+            url=f"http://{host}:{port}/redirect", token_env="TEST_PROVIDER_TOKEN",
+            ca_file=None, allow_private_http=True, timeout_ms=1000,
+            payload={"space": "a" * 64, "request_id": "test-id", "kind": "query", "inputs": ["q"]},
+        )
+
+
+def test_transport_trickling_response_obeys_total_deadline(loopback_server, monkeypatch):
+    monkeypatch.setattr(_LoopbackHandler, "trickle", True)
+    monkeypatch.setattr(_LoopbackHandler, "response_body", b"unused")
+    host, port = loopback_server.server_address
+    monkeypatch.setenv("TEST_PROVIDER_TOKEN", "deadline-secret")
+    started = time.monotonic()
+    with pytest.raises(provider_http.RemoteProviderError):
+        provider_http.request_json(
+            url=f"http://{host}:{port}/slow", token_env="TEST_PROVIDER_TOKEN",
+            ca_file=None, allow_private_http=True, timeout_ms=250,
+            payload={"space": "a" * 64, "request_id": "test-id", "kind": "query", "inputs": ["q"]},
+        )
+    assert time.monotonic() - started < 2.0

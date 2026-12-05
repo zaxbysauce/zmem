@@ -1149,7 +1149,7 @@ def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
-    emit: bool = True,
+    emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1167,8 +1167,16 @@ def _detect_duplicate(
     ingest path from O(n²) full scans to one initial scan + n O(1) lookups
     (#36 M9). ``add_memory`` passes None (single-row path, unchanged).
     """
+    from storelib.schema import require_embedding_space
+
+    expected_marker = require_embedding_space(conn)
     emb = None
-    if _embeddings:
+    if _embeddings and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed":
+        if prepared_managed is not None and prepared_managed[0] == expected_marker:
+            emb = prepared_managed[1]
+        elif not conn.in_transaction and expected_marker is not None:
+            emb = _embeddings.embed_text(content, expected_marker=expected_marker)
+    elif _embeddings:
         if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
             available = _embeddings.is_available(purpose="write")
         else:
@@ -1924,6 +1932,16 @@ def add_memory(
         type_, occurred_start, occurred_end, mentioned_at, tx_now
     )
 
+    prepared_managed = None
+    if (_embeddings and not conn.in_transaction
+            and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"):
+        from storelib.schema import require_embedding_space
+
+        marker = require_embedding_space(conn)
+        _validated_evidence_ids(conn, evidence_ids)
+        if marker is not None:
+            prepared_managed = (marker, _embeddings.embed_text(content, expected_marker=marker))
+
     started_tx = False
     try:
         if not conn.in_transaction:
@@ -1943,7 +1961,7 @@ def add_memory(
         _bypass = force_append or skip_dedup
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content, namespace, tags=tags,
-            type_=type_, emit=not _bypass)
+            type_=type_, emit=not _bypass, prepared_managed=prepared_managed)
         if _bypass:
             # #179: the card refresh path appends unconditionally — dedup
             # would fold the replacement card into the live card it is
@@ -2373,7 +2391,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, emit=True,
+    tags=None, type_=None, emit=True, prepared_managed=None,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2390,17 +2408,18 @@ def call_detect_duplicate(
     """
     import inspect
 
+    options = {} if prepared_managed is None else {"prepared_managed": prepared_managed}
     try:
         inspect.signature(detector).bind(
             conn, content, namespace, dedup_cache=dedup_cache,
-            tags=tags, type_=type_, emit=emit,
+            tags=tags, type_=type_, emit=emit, **options,
         )
     except TypeError:
         out = detector(conn, content, namespace, dedup_cache=dedup_cache)
         return out[0], out[1], out[2], True
     out = detector(
         conn, content, namespace, dedup_cache=dedup_cache,
-        tags=tags, type_=type_, emit=emit,
+        tags=tags, type_=type_, emit=emit, **options,
     )
     return out[0], out[1], out[2], False
 
@@ -2832,6 +2851,15 @@ def update_memory(
     _emit_capture_policy_warnings(_pre_warns, capture_mode=capture_mode)
     _pre_warn_keys = {(w.get("type"), w.get("message")) for w in _pre_warns}
 
+    prepared_managed = None
+    if (_embeddings and not conn.in_transaction
+            and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"):
+        from storelib.schema import require_embedding_space
+
+        marker = require_embedding_space(conn)
+        if marker is not None:
+            prepared_managed = (marker, _embeddings.embed_text(pre_content, expected_marker=marker))
+
     started_tx = False
     try:
         if not conn.in_transaction:
@@ -3110,7 +3138,8 @@ def update_memory(
         _bypass = skip_dedup
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content_eff, ns, tags=tags_eff,
-            type_=type_eff, emit=not _bypass)
+            type_=type_eff, emit=not _bypass,
+            prepared_managed=prepared_managed if content_eff == pre_content else None)
         if _bypass:
             existing = None
         # Issue #472 (PR #485 broad-review r2): the exact-keeper search runs

@@ -4481,11 +4481,11 @@ def main():
                                 "the profile's dimension when it changes")
     try:
         import embed_profiles as _ep_mod
-        _PROFILE_CHOICES = sorted(_ep_mod.PROFILES)
+        _PROFILE_CHOICES = sorted(_ep_mod.profile_names())
     except ImportError:  # pragma: no cover — repo always ships it
-        from embed_profiles import PROFILES as _P  # type: ignore
+        from embed_profiles import profile_names as _profile_names  # type: ignore
 
-        _PROFILE_CHOICES = sorted(_P)
+        _PROFILE_CHOICES = sorted(_profile_names())
     p_reembed.add_argument("--profile", choices=_PROFILE_CHOICES, default=None,
                            help="with --all: embedding profile to convert "
                                 "the store to (default: active "

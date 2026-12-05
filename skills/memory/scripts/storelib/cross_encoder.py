@@ -487,7 +487,18 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
 
     fn = _scorer_fn
     if fn is None:
-        fn = _local_scorer()
+        from managed_provider import ProviderError, configured, run
+
+        try:
+            provider = configured("reranking")
+        except ProviderError:
+            emit_reason("load-error")
+            return rows
+        if provider is None:
+            fn = _local_scorer()
+        else:
+            def fn(prompt, documents):
+                return run(provider, "rerank", [[prompt, text] for text in documents])
         if expired():
             emit_reason("budget-exhausted")
             return rows
