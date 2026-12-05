@@ -35,14 +35,18 @@ _ERROR_ALREADY_EXISTS = 183
 class RuntimeDirectory:
     """Pin the directory, verify its security, and optionally own its lock."""
 
-    def __init__(self, path, create=False, *, inherit_children=False):
+    def __init__(self, path, create=False, *, inherit_children=False, lock_existing=False):
         self.inherit_children = inherit_children
+        self.lock_existing = lock_existing
         self.path = Path(os.path.abspath(os.fspath(path)))
         self.create = create
         self._impl = None
 
     def __enter__(self):
-        impl = _WindowsDirectory(self.path, self.create, self.inherit_children) if os.name == "nt" else _PosixDirectory(self.path, self.create)
+        if os.name == "nt":
+            impl = _WindowsDirectory(self.path, self.create, self.inherit_children, self.lock_existing)
+        else:
+            impl = _PosixDirectory(self.path, self.create, self.lock_existing)
         try:
             impl.open()
         except BaseException:
@@ -55,7 +59,15 @@ class RuntimeDirectory:
         self._impl.close()
         self._impl = None
 
+    def sync_directory(self):
+        """Persist the pinned directory and its entry in its parent on POSIX."""
+        if os.name != "nt":
+            for directory in reversed(self._impl.dirs[-2:]):
+                os.fsync(directory)
+
     def publish(self, record):
+        if not self.create:
+            raise RuntimeError("directory is not an unpublished owner")
         if not isinstance(record, dict):
             raise ValueError("record must be an object")
         data = json.dumps(record, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -75,8 +87,9 @@ class RuntimeDirectory:
 
 
 class _PosixDirectory:
-    def __init__(self, path, create):
+    def __init__(self, path, create, lock_existing):
         self.path, self.create = path, create
+        self.lock_existing = lock_existing
         self.dirs = []
         self.lock = None
         self.published = False
@@ -118,10 +131,14 @@ class _PosixDirectory:
             if not last:
                 self._check_ancestor(current)
         self._check(current, 0o700, True)
-        if self.create:
-            self.lock = os.open(_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=current)
+        if self.create or self.lock_existing:
+            flags = os.O_RDWR | os.O_NOFOLLOW
+            if self.create:
+                flags |= os.O_CREAT
+            self.lock = os.open(_LOCK, flags, 0o600, dir_fd=current)
             self._check(self.lock, 0o600)
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if self.create:
             # A previous owner may have died without removing its record.
             try:
                 os.unlink(_ENDPOINT, dir_fd=current)
@@ -207,12 +224,13 @@ class _PosixDirectory:
 class _WindowsDirectory:
     """Use non-delete-sharing handles to pin every component and read by handle."""
 
-    def __init__(self, path, create, inherit_children=False):
+    def __init__(self, path, create, inherit_children, lock_existing):
         import ctypes
         from ctypes import wintypes
         self.c, self.w = ctypes, wintypes
         self.path, self.create = path, create
         self.inherit_children = inherit_children
+        self.lock_existing = lock_existing
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
         self.a = ctypes.WinDLL("advapi32", use_last_error=True)
         p, d, h = ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE
@@ -382,15 +400,17 @@ class _WindowsDirectory:
                                            directory=True, secure=last))
         if len(parts) == 1:
             raise OSError("runtime directory cannot be a volume root")
-        if self.create:
+        if self.create or self.lock_existing:
+            disposition = _OPEN_ALWAYS if self.create else _OPEN_EXISTING
             self.lock = self._open(path / _LOCK, _GENERIC_READ | _GENERIC_WRITE | _READ_CONTROL,
-                                   _OPEN_ALWAYS, secure=True)
+                                   disposition, secure=True)
             class Overlapped(c.Structure):
                 _fields_ = [("internal", c.c_size_t), ("internal_high", c.c_size_t),
                             ("offset", self.w.DWORD), ("offset_high", self.w.DWORD), ("event", self.w.HANDLE)]
             self.overlapped = Overlapped()
             if not self.k.LockFileEx(self.lock, 3, 0, 1, 0, c.byref(self.overlapped)):
                 self._error()
+        if self.create:
             self._retry_path_operation(self.k.DeleteFileW, path / _ENDPOINT, missing_ok=True)
 
     def publish(self, data):

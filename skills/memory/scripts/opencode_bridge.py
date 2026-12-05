@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 _BRIDGE_PATH = os.path.dirname(os.path.abspath(__file__))
 
@@ -193,7 +194,8 @@ def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
     return out
 
 
-def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-refused") -> dict:
+def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-refused",
+                               allow_queued: bool = False) -> dict:
     """Normalize current and older hub/CLI write receipts.
 
     The hub's established ``_write_response`` success shape is
@@ -207,6 +209,19 @@ def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-re
         return _capture_result(ok=False, reason="capture-invalid-response")
     explicit_ok = payload.get("ok")
     if isinstance(explicit_ok, bool) and not explicit_ok:
+        if (allow_queued and payload.get("result") == "quarantined"
+                and payload.get("reason") == "capture_backlog_quarantined"):
+            operation_id = payload.get("op_id")
+            try:
+                parsed_id = (uuid.UUID(operation_id)
+                             if isinstance(operation_id, str) else None)
+            except (ValueError, AttributeError, TypeError):
+                parsed_id = None
+            if (parsed_id is not None and str(parsed_id) == operation_id):
+                return _capture_result(
+                    ok=False, reason="capture_backlog_quarantined",
+                    op_id=operation_id)
+            return _capture_result(ok=False, reason="capture-invalid-response")
         return payload
     if payload.get("error"):
         # Do not reflect raw hub/store error text into model context.  Scoped
@@ -214,6 +229,16 @@ def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-re
         # ``ok:false, reason=<code>`` result and were handled above.
         return _capture_result(ok=False, reason=refusal)
     result = payload.get("result")
+    if allow_queued and result == "queued":
+        operation_id = payload.get("op_id")
+        try:
+            parsed_id = uuid.UUID(operation_id) if isinstance(operation_id, str) else None
+        except (ValueError, AttributeError, TypeError):
+            parsed_id = None
+        if (payload.get("ok") is True and parsed_id is not None
+                and str(parsed_id) == operation_id):
+            return _capture_result(ok=True, result="queued", op_id=str(parsed_id))
+        return _capture_result(ok=False, reason="capture-invalid-response")
     memory_id = payload.get("id")
     if result in ("stored", "deduped") and isinstance(memory_id, str) \
             and memory_id:
@@ -278,7 +303,8 @@ def _drain_capture_pipe(pipe, sink: bytearray, cap: int,
 
 def _capture_local(*, content: str, type_: str, namespace: str,
                    session_id: str, tags: str, signal: str, taint: str,
-                   expiry_class: str, inject_until: str) -> dict:
+                   expiry_class: str, inject_until: str,
+                   capture_op_id: str = "", capture_source_ts: str = "") -> dict:
     """Use the normal ``store.py add --capture-mode auto`` contract locally.
 
     This intentionally does not reimplement capture policy or dedup in the
@@ -291,17 +317,21 @@ def _capture_local(*, content: str, type_: str, namespace: str,
     # for otherwise-valid 32KiB+ captures.
     argv = [
         sys.executable, store_py, "add",
-        "--namespace", namespace, "--type", type_,
+        f"--namespace={namespace}", "--type", type_,
         "--content", "-", "--signal", signal, "--taint", taint,
         "--source-ref", "session:" + session_id,
         "--capture-mode", "auto", "--json",
     ]
     if tags:
-        argv += ["--tags", tags]
+        argv += [f"--tags={tags}"]
     if expiry_class:
         argv += ["--expiry-class", expiry_class]
     if inject_until:
         argv += ["--inject-until", inject_until]
+    if capture_op_id:
+        argv += ["--capture-op-id", capture_op_id]
+    if capture_source_ts:
+        argv += ["--capture-source-ts", capture_source_ts]
     # store.py bounds persisted content; bridge input is independently capped
     # below.  Read each pipe on its own bounded reader so an invalid child
     # cannot deadlock on stderr or grow bridge memory without limit.  We do
@@ -336,16 +366,32 @@ def _capture_local(*, content: str, type_: str, namespace: str,
         return _capture_result(ok=False, reason="local-capture-output-too-large")
     if child.returncode is None:
         return _capture_result(ok=False, reason="local-capture-timeout")
+    raw = bytes(stdout).decode("utf-8", errors="replace").strip()
+    if child.returncode == 2:
+        try:
+            error_payload = json.loads(raw)
+        except (TypeError, ValueError):
+            error_payload = None
+        normalized_error = _normalize_capture_response(
+            error_payload, refusal="local-write-refused", allow_queued=True)
+        if (normalized_error.get("reason") == "capture_backlog_quarantined"
+                and capture_op_id
+                and normalized_error.get("op_id") == capture_op_id):
+            return normalized_error
+        return _capture_result(ok=False, reason="local-capture-failed")
     if child.returncode != 0:
         return _capture_result(ok=False, reason="local-capture-failed")
-    raw = bytes(stdout).decode("utf-8", errors="replace").strip()
     # A clean local CLI receipt includes ok=true even for the policy's
     # successful quarantine outcome, so preserve it verbatim.
     try:
         payload = json.loads(raw)
     except (TypeError, ValueError):
         payload = None
-    normalized = _normalize_capture_response(payload, refusal="local-write-refused")
+    normalized = _normalize_capture_response(
+        payload, refusal="local-write-refused", allow_queued=True)
+    if normalized.get("result") == "queued" and (
+            not capture_op_id or normalized.get("op_id") != capture_op_id):
+        return _capture_result(ok=False, reason="local-capture-invalid-response")
     if normalized.get("reason") == "capture-invalid-response":
         return _capture_result(ok=False, reason="local-capture-invalid-response")
     return normalized
@@ -429,6 +475,8 @@ def run_capture_request(request: dict) -> dict:
             return _capture_result(ok=False, reason="invalid-taint")
         expiry_class = str(request.get("expiry_class") or "").strip()
         inject_until = str(request.get("inject_until") or "").strip()
+        capture_op_id = str(request.get("capture_op_id") or "").strip()
+        capture_source_ts = str(request.get("capture_source_ts") or "").strip()
         sys.path.insert(0, _BRIDGE_PATH)
         from fleet.transport import TransportMode, resolve_transport_mode
         mode, reason = resolve_transport_mode(os.environ)
@@ -438,13 +486,34 @@ def run_capture_request(request: dict) -> dict:
                 session_id=session_id, tags=tags, signal=signal, taint=taint,
                 expiry_class=expiry_class, inject_until=inject_until)
         elif mode is TransportMode.local:
+            if request.get("capture_identity_unavailable") is True:
+                # Keep explicit captures writable if the host cannot provide
+                # verified identity. Without a verified key, custody is not
+                # claimed and the ordinary automatic writer decides outcome.
+                capture_op_id = ""
+                capture_source_ts = ""
+            if capture_op_id:
+                try:
+                    parsed_id = uuid.UUID(capture_op_id)
+                except (ValueError, AttributeError, TypeError):
+                    return _capture_result(ok=False, reason="invalid-capture-op-id")
+                if str(parsed_id) != capture_op_id:
+                    return _capture_result(ok=False, reason="invalid-capture-op-id")
+                capture_op_id = str(parsed_id)
+            if capture_source_ts:
+                if not capture_op_id or re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z",
+                        capture_source_ts) is None:
+                    return _capture_result(ok=False, reason="invalid-capture-source-ts")
             result = _capture_local(
                 content=content, type_=type_, namespace=namespace,
                 session_id=session_id, tags=tags, signal=signal, taint=taint,
-                expiry_class=expiry_class, inject_until=inject_until)
+                expiry_class=expiry_class, inject_until=inject_until,
+                capture_op_id=capture_op_id, capture_source_ts=capture_source_ts)
         else:
             return _capture_result(ok=False, reason="transport-unavailable:" + str(reason))
-        return _normalize_capture_response(result)
+        return _normalize_capture_response(
+            result, allow_queued=(mode is TransportMode.local))
     except Exception as exc:  # noqa: BLE001 - explicit writes report failure
         try:
             sys.stderr.write("[zmem-opencode] capture failure: %s\n" % (exc,))
