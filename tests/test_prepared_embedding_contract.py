@@ -6,6 +6,7 @@ before importing storelib, and tests/_store_guard remains active.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -311,15 +312,42 @@ class PreparedEmbeddingContractTest(unittest.TestCase):
 
     def test_strict_and_auto_strict_propagate_retry_without_partial_commit(self):
         path = Path(self._test_tmp.name) / "strict.jsonl"
-        path.write_text('{"table": "memory"}\n', encoding="utf-8")
+        ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+        stamp = "2026-11-16T15:00:00Z"
+        rows = [
+            {"id": mid, "namespace": "project:prepared-476", "type": "fact",
+             "content": content, "signal": "test", "confidence": 0.9,
+             "ingestion_ts": stamp, "valid_from": stamp}
+            for mid, content in zip(ids, ("lighthouse graphite", "saffron meadow"))
+        ]
+        # An evidence record selects strict processing in the automatic path.
+        rows.append({
+            "table": "evidence", "id": str(uuid.uuid4()), "session_id": "strict-test",
+            "lane": "codex", "moment": "user_prompt", "kind": "turn", "ts": stamp,
+            "hash": hashlib.sha256(f"turn|{stamp}|Strict test evidence".encode()).hexdigest(),
+            "excerpt": "Strict test evidence", "ref_path": "x", "ref_offset": 0,
+        })
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        ingest_row = sync._ingest_row
+
+        def fail_second_apply(conn, obj, **kwargs):
+            if obj["id"] == ids[1]:
+                self.assertTrue(conn.in_transaction)
+                self.assertIsNotNone(conn.execute(
+                    "SELECT 1 FROM memory WHERE id=?", (ids[0],),
+                ).fetchone())
+                raise VectorPreparationUnavailable("test retry during strict apply")
+            return ingest_row(conn, obj, **kwargs)
+
+        # Strict import preserves IDs and skips embedding, so inject at the
+        # row-apply boundary while retaining the real importer and first insert.
         for command in (sync.cmd_ingest_jsonl_strict, sync.cmd_ingest_jsonl):
             with self.subTest(command=command.__name__):
-                with patch.object(
-                    sync, "_strict_ingest_staged",
-                    side_effect=VectorPreparationUnavailable("busy"),
-                ):
-                    with self.assertRaises(VectorPreparationUnavailable):
+                with patch.object(sync, "_ingest_row", side_effect=fail_second_apply) as apply:
+                    with self.assertRaisesRegex(VectorPreparationUnavailable, "strict apply"):
                         command(self.conn, in_path=str(path), source_ref=None)
+                self.assertEqual(apply.call_count, 2)
                 self.assertFalse(self.conn.in_transaction)
                 self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
 

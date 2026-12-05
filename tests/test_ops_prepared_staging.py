@@ -158,6 +158,49 @@ class OpsPreparedStagingTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 0)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM applied_ops").fetchone()[0], 0)
 
+    def test_caller_owned_batch_never_runs_real_embedding_or_worker(self):
+        from unittest.mock import Mock
+        from storelib import prepared_embedding
+        import embedding_client
+
+        seeded = self.apply([{"op_id": "seed-caller-tx", "op": "add", "args": {
+            "namespace": "project:ops-staged", "content": "Seed the update target."}}])
+        target_id = seeded[0]["canonical_id"]
+        cases = [
+            ("add", {"namespace": "project:ops-staged", "content": "New batch add."}),
+            ("capture", {"namespace": "project:ops-staged", "content": "New batch capture."}),
+            ("update", {"id": target_id, "content": "Changed batch update."}),
+        ]
+        backend = Mock()
+        worker_request = Mock(side_effect=AssertionError("worker IPC must not run"))
+        for index, (kind, args) in enumerate(cases):
+            with self.subTest(kind=kind):
+                self.conn.execute("BEGIN IMMEDIATE")
+                with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "minilm",
+                                             "ZMEM_WRITE_EMBEDDING_WORKER": "0",
+                                             "ZMEM_MODEL_AUTODOWNLOAD": "0"}), \
+                     patch.object(embed_profiles, "resolve_active_profile", return_value="minilm"), \
+                     patch.object(prepared_embedding, "_local_absence", return_value=None), \
+                     patch.object(self.write, "_embeddings", backend), \
+                     patch.object(self.write, "prepare_embedding") as prepare, \
+                     patch.object(embedding_client, "request", worker_request):
+                    receipt = self.apply([{"op_id": f"caller-{kind}-{index}",
+                                           "op": kind, "args": args}])[0]
+                    self.assertEqual(receipt["status"], "rejected", receipt)
+                    self.assertEqual(receipt.get("error"), "vector_preparation_retry", receipt)
+                    prepare.assert_not_called()
+                    backend.embed_text.assert_not_called()
+                    worker_request.assert_not_called()
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.conn.execute(
+                    "SELECT COUNT(*) FROM memory WHERE content IN (?, ?)",
+                    ("New batch add.", "New batch capture."),
+                ).fetchone()[0], 0)
+                self.assertIsNone(self.conn.execute(
+                    "SELECT superseded_at FROM memory WHERE id=?", (target_id,),
+                ).fetchone()[0])
+                self.conn.rollback()
+
     def test_pointer_preparation_error_is_retryable_only_for_owned_batch(self):
         from storelib import knowledge
         from types import SimpleNamespace
