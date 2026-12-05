@@ -308,12 +308,17 @@ def _source_rows(conn: sqlite3.Connection, *, query: str, namespace: str,
            "trust_score,ingestion_ts,valid_from,valid_until FROM memory WHERE " + " AND ".join(clauses))
     live = [dict(r) for r in conn.execute(sql, params).fetchall()]
     from storelib.recall import _annotate_expiry, _annotate_virtual_expiry
+    from storelib.schema import _parse_iso_to_epoch
     _annotate_expiry(conn, live)
     _annotate_virtual_expiry(conn, heads)
     from storelib.recall import derived_lane_ineligible
-    live = [row for row in live if derived_lane_ineligible(row) is None]
+    expiry_now_epoch = (
+        _parse_iso_to_epoch(temporal_at) if temporal_at is not None else None
+    )
+    live = [row for row in live
+            if derived_lane_ineligible(row, now_epoch=expiry_now_epoch) is None]
     heads = [head for head in heads
-             if derived_lane_ineligible(head) is None]
+             if derived_lane_ineligible(head, now_epoch=expiry_now_epoch) is None]
     if tags:
         # Stored tags are comma-separated text. Match each normalized field
         # literally, preserving case and internal spaces (``my tag`` is not

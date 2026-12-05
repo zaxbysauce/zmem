@@ -1217,6 +1217,154 @@ class EntityCardTocTouTest(_CardStoreTestCase):
         self.assertIsNotNone(tomb["superseded_at"])
         self.assertTrue(tomb["valid_until"])
 
+    @staticmethod
+    def _prepared(content):
+        from storelib.prepared_embedding import PreparedEmbedding
+        from schema_meta import normalize_content
+        import embed_profiles
+        return PreparedEmbedding(
+            content=content,
+            normalized_content=normalize_content(content),
+            profile=embed_profiles.resolve_active_profile(),
+            vector=None,
+        )
+
+    def test_source_snapshot_drift_rolls_back_card_replacement(self):
+        """A card body built before inference cannot replace the current card
+        if aliases change while its write embedding is being prepared."""
+        from storelib.entity import (
+            EntityCardSnapshotStale, build_entity_card_text,
+            live_card_row, refresh_entity_card,
+        )
+        mod, conn = self.make_store()
+        _seed(self.store, SIX_RECORDS)
+        initial, _ids, initial_taint = build_entity_card_text(
+            conn, entity_id=ENTITY_ID, min_mentions=5, top_n=8)
+        with mock.patch("storelib.write.prepare_add_embedding",
+                        side_effect=lambda _conn, **kw:
+                        self._prepared(kw["content"])):
+            refresh_entity_card(
+                conn, entity_id=ENTITY_ID, content=initial,
+                taint=initial_taint, now=NOW,
+                _source_config=(5, 8))
+        prior = live_card_row(conn, ENTITY_ID)["id"]
+
+        conn.execute(
+            "INSERT INTO memory (id, namespace, type, content, tags,"
+            " source_ref, confidence, signal, valid_from, valid_until,"
+            " update_of, ingestion_ts, superseded_at, content_norm, taint)"
+            " VALUES (?, 'project:entity-card', 'fact', 'Acme deployment 7',"
+            " '', 'fixture:acme:007', 0.99, 'none', '', '', '',"
+            " '2026-09-10T00:00:07Z', NULL, 'acme deployment 7',"
+            " 'trusted_internal')",
+            ("00000000-0000-4000-8000-000000000177",))
+        conn.execute(
+            "INSERT INTO memory_entity (memory_id, entity_id, role)"
+            " VALUES (?, ?, 'mentions')",
+            ("00000000-0000-4000-8000-000000000177", ENTITY_ID))
+        conn.commit()
+        planned, _ids, planned_taint = build_entity_card_text(
+            conn, entity_id=ENTITY_ID, min_mentions=5, top_n=8)
+
+        def drift_during_prepare(c, **kw):
+            self.assertFalse(c.in_transaction,
+                             "inference must precede the write transaction")
+            c.execute(
+                "INSERT INTO entity_alias(entity_id, alias_norm) VALUES (?,?)",
+                (ENTITY_ID, "acme labs"))
+            c.commit()
+            return self._prepared(kw["content"])
+
+        with mock.patch("storelib.write.prepare_add_embedding",
+                        side_effect=drift_during_prepare):
+            with self.assertRaises(EntityCardSnapshotStale):
+                refresh_entity_card(
+                    conn, entity_id=ENTITY_ID, content=planned,
+                    taint=planned_taint, now="2026-09-10T01:00:00Z",
+                    _source_config=(5, 8))
+
+        self.assertFalse(conn.in_transaction)
+        live = conn.execute(
+            "SELECT id, superseded_at FROM memory WHERE type='entity_card'"
+            " AND source_ref=? AND superseded_at IS NULL",
+            (f"card:{ENTITY_ID}",)).fetchall()
+        self.assertEqual([row["id"] for row in live], [prior])
+        self.assertIsNone(live[0]["superseded_at"])
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM memory WHERE type='entity_card'"
+            " AND superseded_at IS NOT NULL").fetchone()[0], 0)
+
+        from storelib.prepared_embedding import StalePreparedEmbedding
+        self.assertIsInstance(EntityCardSnapshotStale("stale"),
+                              StalePreparedEmbedding)
+
+    def test_card_embedding_is_prepared_before_write_transaction(self):
+        from storelib.entity import build_entity_card_text, refresh_entity_card
+        mod, conn = self.make_store()
+        _seed(self.store, SIX_RECORDS)
+        content, _ids, taint = build_entity_card_text(
+            conn, entity_id=ENTITY_ID, min_mentions=5, top_n=8)
+        observations = []
+
+        def prepare(c, **kw):
+            observations.append(c.in_transaction)
+            return self._prepared(kw["content"])
+
+        with mock.patch("storelib.write.prepare_add_embedding",
+                        side_effect=prepare):
+            _card_id, changed = refresh_entity_card(
+                conn, entity_id=ENTITY_ID, content=content, taint=taint,
+                now=NOW, _source_config=(5, 8))
+
+        self.assertEqual(observations, [False])
+        self.assertTrue(changed)
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(len(self.live_card(conn)), 1)
+
+    def test_build_duplicate_race_keeps_existing_card(self):
+        """A build whose pre-lock read missed a concurrent card still refuses
+        after the authoritative read under BEGIN IMMEDIATE."""
+        from storelib.entity import (
+            build_entity_card_text, live_card_row, refresh_entity_card,
+        )
+        mod, conn = self.make_store()
+        _seed(self.store, SIX_RECORDS)
+        content, _ids, taint = build_entity_card_text(
+            conn, entity_id=ENTITY_ID, min_mentions=5, top_n=8)
+        with mock.patch("storelib.write.prepare_add_embedding",
+                        side_effect=lambda _conn, **kw:
+                        self._prepared(kw["content"])):
+            refresh_entity_card(
+                conn, entity_id=ENTITY_ID, content=content,
+                taint=taint, now=NOW, _source_config=(5, 8))
+        prior = live_card_row(conn, ENTITY_ID)["id"]
+
+        real_live_card_row = live_card_row
+        calls = {"count": 0}
+
+        def stale_then_real(c, eid):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return None
+            return real_live_card_row(c, eid)
+
+        with mock.patch("storelib.entity.live_card_row", stale_then_real), \
+             mock.patch("storelib.write.prepare_add_embedding",
+                        side_effect=lambda _conn, **kw:
+                        self._prepared(kw["content"])):
+            with self.assertRaisesRegex(ValueError, "build refuses a duplicate"):
+                refresh_entity_card(
+                    conn, entity_id=ENTITY_ID, content=content,
+                    taint=taint, now=NOW, _source_config=(5, 8),
+                    _require_absent=True)
+
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual([row["id"] for row in
+                          conn.execute(
+                              "SELECT id FROM memory WHERE type='entity_card'"
+                              " AND superseded_at IS NULL").fetchall()], [prior])
+
 
 class EntityCardCliRefusalTest(_CardStoreTestCase):
     """PR #385 review F-7e: the behavioral CLI pin for the add refusal."""

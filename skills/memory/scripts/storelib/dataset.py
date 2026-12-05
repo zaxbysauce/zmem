@@ -82,10 +82,10 @@ MEMORY_DATASET_COLUMNS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "source_hash",
     "signal", "confidence", "taint", "trust_score", "valid_from",
     "valid_until", "superseded_at", "supersede_reason", "update_of",
-    "merged_from", "applied_count", "violated_count", "state_rev", "retrieval_count",
+    "merged_from", "applied_count", "violated_count", "retrieval_count",
     "surfaced_count", "ingestion_ts", "last_retrieved", "last_surfaced",
 ) + MEMORY_GOVERNANCE_FIELDS + ("export_snapshot_id", "generator_revision",
-                                "row_checksum")
+                                "row_checksum", "state_rev")
 EPISODE_COLUMNS = ("id", "namespace", "started_at", "ended_at",
                    "summary_memory_id", "token_count")
 MEMBER_COLUMNS = ("episode_id", "memory_id", "added_at")

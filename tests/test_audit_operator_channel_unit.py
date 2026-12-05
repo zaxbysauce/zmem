@@ -23,7 +23,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
 STORE_PY = SCRIPTS_DIR / "store.py"
-PY = r"C:\Python311\python.exe"
+PY = sys.executable
 NS = "project:audit517-unit"
 
 # Pin the guard before importing any storelib module.
@@ -394,6 +394,39 @@ class _UnitCase(unittest.TestCase):
         self.assertNotEqual(rendered["shell"], "both")
         self.assertTrue(rendered["action_powershell"].startswith("& "))
 
+    def test_shell_arguments_fail_closed_and_quote_curly_apostrophe(self):
+        self.assertFalse(opcmds._cmd_token_supported("path%NAME%"))
+        self.assertFalse(opcmds._cmd_token_supported("two\nlines"))
+        self.assertEqual(opcmds.shell_token("a\u2019b", "powershell"), "'a\u2019\u2019b'")
+        with mock.patch.object(opcmds.os, "name", "nt"):
+            rendered = opcmds.render_command([r"C:\Python\python.exe", "cost-$5.txt"])
+        self.assertEqual(rendered["shell"], "PowerShell")
+        self.assertTrue(rendered["action_cmd"])
+
+    def test_non_uuid_sidecar_names_are_stable_safe_digests(self):
+        result = hygiene._upgrade_command("lesson-\u00e9", "content", "test", "ref",
+                                          report_path=self.tmp / "report.json")
+        content_path = Path(result["content_file"])
+        self.assertEqual(content_path.parent, self.tmp)
+        self.assertTrue(content_path.name.startswith(".zmem-hygiene-sha256-"))
+        self.assertEqual(content_path.read_bytes(), b"content")
+
+    def test_owned_marker_after_interruption_can_be_reused(self):
+        path = self.tmp / "recoverable-sidecar.txt"
+        owner = path.with_suffix(path.suffix + ".owner")
+        owner.write_text(json.dumps({"path": str(path), "issue": 517}), encoding="ascii")
+        hygiene._write_sidecar(path, "recovered")
+        self.assertEqual(path.read_bytes(), b"recovered")
+
+    def test_report_cannot_alias_a_sidecar(self):
+        target = str(uuid.uuid4())
+        for suffix in ("-content.txt", "-content.txt.owner"):
+            with self.subTest(suffix=suffix):
+                report = self.tmp / (".zmem-hygiene-" + target + suffix)
+                with self.assertRaisesRegex(hygiene.SidecarError, "aliases"):
+                    hygiene._upgrade_command(target, "content", "test", "ref", report_path=report)
+                self.assertFalse(report.exists())
+
     def test_purge_scrub_default_and_no_backups(self):
         # #517: omitted --out-dir follows env, then store-local default.
         self._init()
@@ -465,8 +498,8 @@ class _UnitCase(unittest.TestCase):
             for shell in ("PowerShell", "cmd"):
                 command = commands["both" if "both" in commands else shell]
                 with self.subTest(shell=shell):
-                    paste = self.tmp / ("hint-" + shell + (".ps1" if shell == "powershell" else ".cmd"))
-                    if shell == "powershell":
+                    paste = self.tmp / ("hint-" + shell + (".ps1" if shell == "PowerShell" else ".cmd"))
+                    if shell == "PowerShell":
                         paste.write_text(command + "\n", encoding="utf-8-sig",
                                          newline="\r\n")
                         argv = ["powershell.exe", "-NoProfile", "-ExecutionPolicy",

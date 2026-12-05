@@ -16,9 +16,8 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["**"]
-    # labeled/unlabeled: a release-label change re-evaluates the work-PR
-    # version guard against the PR's CURRENT labels (the workflow expression
-    # reads the event payload's label snapshot).
+    # Recheck App PR authorization when its autorelease: pending label is
+    # added or removed. Pull request events carry the current label snapshot.
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 # A new push to a PR supersedes the in-flight PR run, so cancel it. Only
@@ -99,18 +98,42 @@ jobs:
         run: python -m pip install --disable-pip-version-check "jsonschema>=4,<5" "pytest>=8"
 
       # Release ownership (owner decision 2026-11-15): ordinary work PRs never
-      # reserve release versions — the designated release step assigns them.
-      # This guard fails fast (before the long matrix) when a work PR bumps a
-      # canonical manifest, ending the version-collision retarget ritual for
-      # ordinary merges. `release`-labeled PRs skip it (that is the release
-      # step's own bump, assigned after the work PRs it carries merged).
-      - name: Work-PR version guard
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'release')
+      # reserve release versions. The configured release App's pending PR
+      # owns managed version changes, with evidence checked before merge.
+      - name: Work-PR version and release automation guards
+        if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
+          set -euo pipefail
           BASE="${{ github.event.pull_request.base.sha }}"
           git cat-file -e "$BASE" 2>/dev/null || git fetch --depth=1 origin "$BASE"
-          python scripts/check_work_pr_no_bump.py --base "$BASE"
+          labels="$PR_LABELS_JSON"
+          app_pending="false"
+          if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" ]] && \
+             [[ "$(printf '%s' "$labels" | jq -r 'index("autorelease: pending") != null')" == "true" ]]; then
+            app_pending="true"
+          fi
+          if [[ "$app_pending" == "true" ]]; then
+            python scripts/check_work_pr_no_bump.py --base "$BASE" --label-exempt
+          else
+            python scripts/check_work_pr_no_bump.py --base "$BASE"
+          fi
+          # Release Please's version guard runs on every PR after label handling.
+          python scripts/check_release_please_pr.py \
+            --base "$BASE" \
+            --author-id "$PR_AUTHOR_ID" \
+            --app-bot-id "$RELEASE_APP_BOT_ID" \
+            --labels-json "$labels"
+          if [[ "$app_pending" == "true" ]]; then
+            if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+              git fetch --no-tags --unshallow origin
+            fi
+            python -m scripts.release_candidates --verify-pr-evidence "$BASE"
+          fi
 
 
       # Issue #159 (Workstream H-2): the MCP transport is a first-class
@@ -364,6 +387,13 @@ jobs:
           # silently skipping.
           git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 
+      - name: Verify vector preparation precedes SQLite writes
+        env:
+          ZMEM_EMBEDDING_WORKER: '0'
+          ZMEM_WRITE_EMBEDDING_WORKER: '0'
+        # Local: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
+        run: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
+
       - name: Run Python test suites
         shell: bash
         run: |
@@ -381,6 +411,12 @@ jobs:
               echo "=== $f (skipped here: dependency-enforcing smoke test runs in test-embeddings) ==="
               continue
             fi
+            # These frozen worker-footprint probes require the ML runtime to
+            # be importable; their authoritative run is in test-embeddings.
+            if [ "$f" = "tests/test_worker_client_footprint.py" ]; then
+              echo "=== $f (runs in test-embeddings with ML dependencies) ==="
+              continue
+            fi
             # Issue #473 byte-parity gate: model-dependent by design — its
             # class-level SkipTest on a model-absent runner reports "Ran 0
             # tests", which this loop's zero-tests gate correctly treats as
@@ -390,6 +426,12 @@ jobs:
               echo "=== $f (skipped here: model-dependent parity gate runs in test-real-model) ==="
               continue
             fi
+            # The required test-real-model job runs all seven frozen #376
+            # cases with a checksum-verified model. This matrix has no model.
+            if [ "$f" = "tests/test_subject_dedup_contract.py" ]; then
+              echo "=== $f (runs in test-real-model with pinned model bytes) ==="
+              continue
+            fi
             # (Issue #256 gate removed: #180 landed, so the full
             # test_q02_passive_secret_withhold.py file — AC6 class included —
             # runs in this loop.)
@@ -397,7 +439,7 @@ jobs:
             log="$(mktemp)"
             command=(python "$f")
             case "$f" in
-              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py)
+              tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;
             esac
@@ -725,12 +767,20 @@ jobs:
           python-version: "3.11"
       - name: Install embedding requirements (declares sqlite-vec)
         shell: bash
-        run: python -m pip install --disable-pip-version-check -r hermes-plugin/server/requirements-embeddings.txt
+        run: python -m pip install --disable-pip-version-check -r hermes-plugin/server/requirements-embeddings.txt "pytest>=8"
       - name: Run sqlite-vec / fake-profile smoke test (no skip)
         shell: bash
         run: |
           set -e
           python -m unittest -v tests/test_embeddings_ci.py
+      - name: Run worker client footprint and ML import contracts
+        shell: bash
+        run: python tests/test_worker_client_footprint.py -v
+      - name: Run managed provider and index contracts with embedding dependencies
+        run: |
+          python -c "import numpy, sqlite_vec, tokenizers"
+          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py
+        shell: bash
       - name: Run vec-gated suites under sqlite-vec (issue #77)
         # These suites hand-craft minilm-shaped (384-dim) vectors, so they
         # need the DEFAULT embed profile's column dimension — the job-level

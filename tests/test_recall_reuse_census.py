@@ -149,25 +149,34 @@ class CensusGuardrails(unittest.TestCase):
         non_telemetry = [s for s in sites if s[1] != "_bump_telemetry"]
         self.assertTrue(non_telemetry,
                         "expected the reembed-apply write sites")
-        # review Stage-B FIX-2: the whole-function check was satisfied by
-        # the rebuild_all branch's bump even with the flagless bump removed.
-        # The BUMP FOLLOWING THE FLAGLESS GUARD must exist on its own: the
-        # text between "if embed_count or vec_count:" and that function's
-        # commit must contain the generation bump.
-        fn_end = next(end for name, _s, end in func_spans
-                      if name == "reembed_embeddings")
-        fn_body = "\n".join(lines[:fn_end])
-        guard = fn_body.find("if embed_count or vec_count:")
-        self.assertGreater(guard, 0, "flagless bump guard missing")
-        commit = fn_body.find("conn.commit()", guard)
-        self.assertGreater(commit, guard, "flagless commit missing after guard")
-        flagless_window = fn_body[guard:commit]
-        self.assertIn(
-            "_store_generation.bump_mutation_generation(conn)",
-            flagless_window,
-            "the FLAGLESS backfill branch must advance the mutation "
-            "generation before its commit — the rebuild branch's bump does "
-            "not cover it (review TF-005/UR-002)")
+        # Reembed now routes both flagless backfill and --all through one
+        # staged apply transaction. Pin that common invariant directly: the
+        # generation bump is inside the guarded mutation path, after the
+        # writer reservation and before its commit.
+        staged_end = next(end for name, _s, end in func_spans
+                          if name == "_reembed_staged")
+        staged = "\n".join(lines[:staged_end])
+        writer = staged.find('conn.execute("BEGIN IMMEDIATE")')
+        bump = staged.find("_store_generation.bump_mutation_generation(conn)")
+        commit = staged.find('conn.execute("COMMIT")', writer)
+        self.assertGreater(writer, 0, "staged writer reservation missing")
+        self.assertGreater(bump, writer,
+                           "staged writes must reserve before generation bump")
+        self.assertGreater(commit, bump,
+                           "staged generation bump must precede commit")
+        mutation_guard = staged.rfind("if rebuild_all or embed_count or vec_count:",
+                                      writer, bump)
+        self.assertGreater(mutation_guard, writer,
+                           "generation must advance when staged data changed")
+        self.assertLess(mutation_guard, bump)
+        for lineno, fname in non_telemetry:
+            self.assertEqual(fname, "_reembed_staged",
+                             "recall memory writes must remain in the staged writer")
+            site = sum(len(line) + 1 for line in lines[:lineno - 1])
+            self.assertLess(writer, site,
+                            "memory/vector write must follow BEGIN IMMEDIATE")
+            self.assertLess(site, commit,
+                            "memory/vector write must precede common COMMIT")
         # and the per-function law still holds for every writer function
         for lineno, fname in non_telemetry:
             fn_start = next(start for name, start, _ in func_spans

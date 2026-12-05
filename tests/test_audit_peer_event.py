@@ -233,7 +233,7 @@ class _PeerEventCase(_StoreCase):
             "AC15 (b, strict lane): NOTHING from a refused peer file may land; "
             "the store holds %r" % sorted(landed))
         self.assertTrue(
-            ("event" in (r.stderr or "").lower()) or (EVENT_ID in (r.stderr or "")),
+            ("refused type 'event'" in (r.stderr or "").lower()),
             "AC15 (b, strict lane): stderr must NAME the refusal; stderr=%r"
             % ((r.stderr or "")[-400:]))
         self.assertTrue(out.strip(), "AC15 (b, strict lane): the refusal must "

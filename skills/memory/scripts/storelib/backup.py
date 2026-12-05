@@ -1666,10 +1666,10 @@ def _finish_failed_restore(*, dest, dest_exists, dest_nonempty,
             # #517: expose labelled rollback commands using the shared renderer.
             hint = render_command([sys.executable, STORE_PY, "restore", "--from",
                                    str(prerestore_path), "--force"])
-            for shell_name in (("both",) if hint["shell"] == "both" else
+            for shell_name in ((hint["shell"],) if hint["shell"] in ("both", "posix") else
                                ("cmd", "PowerShell")):
 
-                command = (hint["action"] if shell_name == "both" else
+                command = (hint["action"] if shell_name in ("both", "posix") else
                            hint["action_cmd"] if shell_name == "cmd" else
                            hint["action_powershell"])
                 if command:
@@ -2127,9 +2127,9 @@ def _restore_locked(*, from_path: str, force: bool = False, out_dir: str | None 
             if prerestore_path is not None:
                 hint = render_command([sys.executable, STORE_PY, "restore",
                                        "--from", str(prerestore_path), "--force"])
-                for shell_name in (("both",) if hint["shell"] == "both" else
+                for shell_name in ((hint["shell"],) if hint["shell"] in ("both", "posix") else
                                    ("cmd", "PowerShell")):
-                    command = (hint["action"] if shell_name == "both" else
+                    command = (hint["action"] if shell_name in ("both", "posix") else
                                hint["action_cmd"] if shell_name == "cmd" else
                                hint["action_powershell"])
                     if command:

@@ -81,6 +81,7 @@ CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     ("ZMEM_UNFOLD_BUDGET", "recall"),
     ("ZMEM_GRAPH_SEED", "recall"),
     ("ZMEM_ARM_CAP_FTS", "recall"),
+    ("ZMEM_MULTI_HOP_EVIDENCE", "recall"),
     ("ZMEM_ARM_CAP_VEC", "recall"),
     ("ZMEM_ARM_CAP_ENTITY", "recall"),
     ("ZMEM_ARM_CAP_GRAPH", "recall"),
@@ -96,6 +97,10 @@ CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     ("ZMEM_CROSS_ENCODER_SHADOW", "recall"),
     ("ZMEM_UNTRUSTED_FENCE", "recall"),
     ("ZMEM_EMBED_PROFILE", "recall"),
+    ("ZMEM_PROVIDER_CONFIG", "recall"),
+    # Both the mode and discovery directory select the embedding source.
+    ("ZMEM_EMBEDDING_WORKER", "recall"),
+    ("ZMEM_EMBEDDING_WORKER_DIR", "recall"),
     # injection floors / budget (selector + for-injection lane)
     ("ZMEM_INJECT_FLOOR_COS", "inject"),
     ("ZMEM_INJECT_FLOOR_ENT", "inject"),
@@ -178,6 +183,31 @@ def _canonical(value) -> str:
         return json.dumps(value, sort_keys=True, default=_default)
     except (TypeError, ValueError):
         return repr(value)
+
+
+def _managed_reuse_bypass_reason(call_kwargs: dict) -> str | None:
+    """Keep cached results out of recall paths whose managed providers can
+    change the result. Provider selection/config parsing is local and passive;
+    it never submits inference requests.
+    """
+    hybrid = call_kwargs.get("hybrid")
+    if ((os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
+            and hybrid is not False):
+        return "managed-embedding-active"
+
+    config_path = os.environ.get("ZMEM_PROVIDER_CONFIG")
+    if not config_path or not call_kwargs.get("cross_rerank"):
+        return None
+
+    try:
+        from managed_provider import ProviderError, configured
+
+        return ("managed-reranker-active" if configured("reranking") is not None
+                else None)
+    except ProviderError:
+        # Malformed configuration may still be corrected/replaced between
+        # calls. A routeable call must recompute until that state is clear.
+        return "managed-reranker-config-invalid"
 
 
 def key_components(conn, call_kwargs: dict) -> dict | None:
@@ -376,10 +406,15 @@ def recall_with_reuse(conn, call_kwargs: dict, impl, capture_dict):
     if not serving and not observing:
         return impl()
 
-    components = key_components(conn, call_kwargs)
+    # Managed provider availability and enrollment can change independently
+    # of the store generation. Recompute so an outage or recovery is observed.
+    managed_bypass_reason = _managed_reuse_bypass_reason(call_kwargs)
+    components = (None if managed_bypass_reason else
+                  key_components(conn, call_kwargs))
     if components is None:
+        bypass_reason = managed_bypass_reason or "bypass-unresolvable"
         if observing:
-            _observe(conn, None, None, "bypass-unresolvable", ok=None)
+            _observe(conn, None, None, bypass_reason, ok=None)
         with _reuse_lock:
             _counters["bypass"] += 1
         # review closeout (RP-002 residual): while a winner records, its

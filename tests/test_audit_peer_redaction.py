@@ -315,7 +315,7 @@ class _PeerSecretCase(unittest.TestCase):
             "row is stored verbatim; the stored content is %r" % (stored,))
         low = ((r.stderr or "") + (r.stdout or "")).lower()
         self.assertTrue(
-            "capture" in low or "secret" in low,
+            "capture policy: possible secret-like text matched pattern" in low,
             "AC18 (d): the authoritative import must still emit the advisory; "
             "the output was %r" % ((r.stderr or "")[-300:],))
 

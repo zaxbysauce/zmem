@@ -262,10 +262,7 @@ class _StateRevCase(unittest.TestCase):
                     conn.execute('DROP %s IF EXISTS "%s"' % (typ, name))
                 except sqlite3.OperationalError:
                     pass
-            try:
-                conn.execute("ALTER TABLE memory DROP COLUMN state_rev")
-            except sqlite3.OperationalError:
-                pass
+            conn.execute("ALTER TABLE memory DROP COLUMN state_rev")
             conn.execute("UPDATE meta SET value='19' WHERE key='schema_version'")
             conn.commit()
         finally:
@@ -337,9 +334,11 @@ class _StateRevCase(unittest.TestCase):
         self._contradict(tmp, rid, self._add(tmp, PARTNER_CONTENT))
         self._expect_rev(tmp, rid, 1, "contradict", "one `contradict` write")
         # 4. a support link
-        tmp, rid = self._one_row_store("rev-support-link")
-        self._supports(tmp, rid, self._add(tmp, PARTNER_CONTENT))
-        self._expect_rev(tmp, rid, 1, "support link", "one `links --add --relation supports` write")
+        tmp = self._store("rev-support-link")
+        self._seed(tmp, [_wire_row(trust_score=0.8)])
+        self._supports(tmp, ROW_ID, self._add(tmp, PARTNER_CONTENT))
+        self.assertAlmostEqual(self._state(tmp)["trust_score"], 0.85)
+        self._expect_rev(tmp, ROW_ID, 1, "support link", "one `links --add --relation supports` write")
         # 5. an update that dedup-folds onto an existing row
         tmp = self._store("rev-update-dedup")
         r = self._run(tmp, "init")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+
 import argparse
 import calendar
 import contextlib
@@ -1888,18 +1890,28 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         return 1
 
     try:
-        st = _embeddings.availability_status()
+        shallow = os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW") == "1"
+        worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+        local_only = not shallow and worker_enabled
+        worker_probe = shallow and worker_enabled
+        probe = _embeddings.availability_status
+        st = probe(purpose="write") if local_only else probe()
         # Presence-only probes cannot see a tampered or unloadable model
         # (checksum_ok is None until the first load attempt). Force the same
         # seam production uses so the reported reason is the real one. The
         # per-recall hook probe sets ZMEM_EMBEDDING_HEALTH_SHALLOW=1 to skip
         # the force (it only needs the notice bits; the write path's own load
         # covers the tampered case) — an explicit operator run stays deep.
+        managed_unverified = (
+            st.get("profile") == "managed"
+            and st.get("reason") == "managed_configured_unverified"
+        )
         if (st.get("available") and st.get("checksum_ok") is None
                 and st.get("profile") != "fake"
-                and os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW", "0") != "1"):
+                and st.get("profile") != "managed"
+                and not shallow):
             _embeddings._ensure_loaded()
-            st = _embeddings.availability_status()
+            st = probe(purpose="write") if local_only else probe()
         reason = st.get("reason")
         if reason == "ok":
             reason = None
@@ -1907,7 +1919,8 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         vector_status = "degraded" if degraded else "active"
 
         notice_created = False
-        if degraded and reason in _embeddings._DEGRADED_REASONS:
+        if (degraded and not managed_unverified and not worker_probe
+                and reason in _embeddings._DEGRADED_REASONS):
             try:
                 notice_created = _embeddings.degraded_notice(reason)
             except Exception:
@@ -1971,8 +1984,14 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
         }
+        if managed_unverified:
+            result["effective_lane"] = "unverified"
+        if local_only:
+            result["availability_scope"] = "local_write"
+        elif worker_probe:
+            result["availability_scope"] = "recall_worker"
 
-        if degraded:
+        if degraded and not managed_unverified:
             try:
                 sys.stderr.write(
                     f"vector lane: degraded ({reason})\n")
@@ -1993,7 +2012,9 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             print(
                 f"embedding lane: {vector_status}"
                 + (f" reason={reason}" if reason else "")
-                + f" backlog={backlog} notice={notice_state}")
+                + f" backlog={backlog} notice={notice_state}"
+                + (" scope=local_write" if local_only else
+                   " scope=recall_worker" if worker_probe else ""))
         return 0
     finally:
         try:
@@ -4473,11 +4494,11 @@ def main():
                                 "the profile's dimension when it changes")
     try:
         import embed_profiles as _ep_mod
-        _PROFILE_CHOICES = sorted(_ep_mod.PROFILES)
+        _PROFILE_CHOICES = sorted(_ep_mod.profile_names())
     except ImportError:  # pragma: no cover — repo always ships it
-        from embed_profiles import PROFILES as _P  # type: ignore
+        from embed_profiles import profile_names as _profile_names  # type: ignore
 
-        _PROFILE_CHOICES = sorted(_P)
+        _PROFILE_CHOICES = sorted(_profile_names())
     p_reembed.add_argument("--profile", choices=_PROFILE_CHOICES, default=None,
                            help="with --all: embedding profile to convert "
                                 "the store to (default: active "
@@ -7383,6 +7404,9 @@ def main():
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
                     }))
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180: in auto mode a quarantineable refusal records the
                 # ORIGINAL input row in the quarantine JSONL and reports
@@ -7486,7 +7510,7 @@ def main():
                     try:
                         with open(args.content_file, "r", encoding="utf-8",
                                   errors="strict", newline="") as stream:
-                            content = stream.read()
+                            content = stream.read(65537)
                     except (OSError, UnicodeError) as exc:
                         print(f"[zmem] update: cannot read --content-file "
                               f"{args.content_file} as UTF-8: {exc}", file=sys.stderr)
@@ -7500,8 +7524,10 @@ def main():
                     try:
                         with open(args.source_ref_file, "r", encoding="utf-8",
                                   errors="strict", newline="") as stream:
-                            source_ref = stream.read()
-                    except (OSError, UnicodeError) as exc:
+                            source_ref = stream.read(1048577)
+                            if len(source_ref) > 1048576:
+                                raise ValueError("source reference file exceeds 1048576 characters")
+                    except (OSError, UnicodeError, ValueError) as exc:
                         print(f"[zmem] update: cannot read --source-ref-file "
                               f"{args.source_ref_file} as UTF-8: {exc}", file=sys.stderr)
                         sys.exit(2)
@@ -7561,6 +7587,9 @@ def main():
                         "created_new": created_new,
                         "warnings": res.warnings,
                     }))
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180 wording contract: capture-policy refusals print
                 # the stable reason label; namespace validation keeps its
@@ -8364,10 +8393,14 @@ def main():
                         "--trust untrusted-peer (issue #282)")
                 _trust_policy = None
             ingest = cmd_ingest_jsonl_strict if args.strict else cmd_ingest_jsonl
-            rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
-                        allow_tombstones=args.allow_tombstones,
-                        capture_mode=args.capture_mode,
-                        trust_policy=_trust_policy)
+            try:
+                rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
+                            allow_tombstones=args.allow_tombstones,
+                            capture_mode=args.capture_mode,
+                            trust_policy=_trust_policy)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
+                sys.exit(75)
             sys.exit(rc)
         elif args.cmd == "entity-list":
             sys.exit(cmd_entity_list(conn, kind=args.kind, as_json=args.json))
@@ -8404,6 +8437,10 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the entity-card "
+                      "operation", file=sys.stderr)
+                sys.exit(75)
             except ValueError as exc:
                 # Refused BEFORE the write: invalid card configuration,
                 # unresolvable/ambiguous entity, or a duplicate build. Exit
@@ -8496,6 +8533,9 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
+                sys.exit(75)
             except EpisodeError as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(2)

@@ -29,6 +29,10 @@ except ImportError:
 
 from storelib.entity import link_memory_entities, relink_memory
 from storelib.links import TRUST_DELTA_SUPPORTS, adjust_trust, generate_links_on_write
+from storelib.prepared_embedding import (
+    PreparedEmbedding, VectorPreparationUnavailable, prepare_embedding,
+    prepare_nested_embedding,
+)
 from storelib.state_expiry import (
     STATE_EXPIRY_CLASSES,
     compute_inject_until,
@@ -927,6 +931,9 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
                            peer_import: bool = False) -> Path | None:
     """Append one refused import row to the deterministic quarantine JSONL.
 
+    Peer refusals are sanitized field by field before writing; unredactable
+    payloads are dropped and return None. Raw peer payloads are never recorded.
+
     Issue #180: importers that catch a quarantineable ``CapturePolicyRefusal``
     (``QUARANTINE_REASONS``) record the ORIGINAL row here instead of silently
     dropping it, so an operator can review and re-ingest it. The record is a
@@ -950,8 +957,29 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
     the buffered text-mode ``open("a")`` this whole design replaced was
     worse still.
     """
-    if peer_import and reason == REASON_UNREDACTABLE_SECRET:
-        return None
+    if peer_import:
+        if reason == REASON_UNREDACTABLE_SECRET:
+            return None
+        def sanitize(value):
+            if isinstance(value, str):
+                cleaned, _, _, _ = apply_capture_policy(
+                    content=value, source_ref="", tags="", capture_mode="auto")
+                return cleaned
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    safe_key = sanitize(key)
+                    if safe_key in result:
+                        raise AutoCaptureRuntimeError("sanitized quarantine keys collide")
+                    result[safe_key] = sanitize(item)
+                return result
+            if isinstance(value, list):
+                return [sanitize(item) for item in value]
+            return value
+        try:
+            row = sanitize(row)
+        except (CapturePolicyRefusal, AutoCaptureRuntimeError, RecursionError):
+            return None
     stamp = now if now is not None else now_iso()
     quarantine_dir, target = _quarantine_target(data_dir, stamp)
     _append_locked(target, _quarantine_line(row, reason, stamp))
@@ -1068,7 +1096,8 @@ def _source_hash(source_ref: str) -> str:
               f"(staleness detection disabled for this memory)", file=sys.stderr)
         return ""
 
-def _warn_degraded_embeddings_once(content: str) -> None:
+def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False,
+                                  diagnostic: dict | None = None) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
 
@@ -1088,11 +1117,20 @@ def _warn_degraded_embeddings_once(content: str) -> None:
     if not content or not content.strip():
         return
     _degraded_embedding_warned = True
+    if managed_ingest:
+        reason = (diagnostic or {}).get("reason") or "managed_ingest"
+        print(f"[zmem] managed ingest stores text without vectors ({reason}) to keep provider inference "
+              "outside the writer transaction. Run reembed --all --profile managed --confirm "
+              "after backing up to rebuild the live vectors.", file=sys.stderr)
+        return
+    reason = (diagnostic or {}).get("reason")
+    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"}:
+        print(f"[zmem] WARNING: memory stored without a vector ({reason}). "
+              "Check the configured provider and run a managed full rebuild "
+              "after backing up to fill missing vectors.", file=sys.stderr)
+        return
     if _embeddings:
-        try:
-            st = _embeddings.availability_status()
-        except Exception:
-            st = None
+        st = diagnostic
         if st and not st.get("available"):
             reason = st.get("reason") or "unknown"
             models_dir = st.get("models_dir") or "(unknown)"
@@ -1149,7 +1187,8 @@ def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
-    emit: bool = True,
+    emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
+    prepared: PreparedEmbedding | None = None,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1167,9 +1206,26 @@ def _detect_duplicate(
     ingest path from O(n²) full scans to one initial scan + n O(1) lookups
     (#36 M9). ``add_memory`` passes None (single-row path, unchanged).
     """
+    from storelib.schema import require_embedding_space
+
+    expected_marker = require_embedding_space(conn)
     emb = None
-    if _embeddings and _embeddings.is_available():
-        emb = _embeddings.embed_text(content)
+    if prepared is not None:
+        emb = prepared.vector_for(content, conn=conn)
+    elif _embeddings and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed":
+        if prepared_managed is not None and prepared_managed[0] == expected_marker:
+            emb = prepared_managed[1]
+        elif not conn.in_transaction and expected_marker is not None:
+            emb = _embeddings.embed_text(content, expected_marker=expected_marker)
+    elif getattr(conn, "in_transaction", False):
+        raise VectorPreparationUnavailable("duplicate detection requires a prepared vector in a transaction")
+    elif _embeddings:
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            available = _embeddings.is_available(purpose="write")
+        else:
+            available = _embeddings.is_available()
+        if available:
+            emb = _embeddings.embed_text(content)
     # NOTE: the degraded-embedding warning is NOT emitted here. _detect_duplicate
     # is called before dedup resolution, so warning here would fire (and consume
     # the one-time-per-process flag) even on a duplicate add that inserts NO new
@@ -1754,6 +1810,35 @@ def _emit_capture_policy_warnings(
         print(f"[zmem] {prefix}: {warning['message']}", file=sys.stderr)
 
 
+def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
+                          allow_worker=True):
+    content, _, _, _ = apply_capture_policy(
+        content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
+    )
+    validate_write_content(content)
+    return prepare_embedding(conn, content, embeddings_module=_embeddings,
+                             allow_worker=allow_worker)
+
+
+def prepare_update_embedding(conn, *, mid, content, tags=None, source_ref=None,
+                             capture_mode="manual", exempt_values=frozenset(), allow_worker=True):
+    row = conn.execute("SELECT tags, source_ref FROM memory WHERE id=?", (mid,)).fetchone()
+    if row is None:
+        raise ValueError(f"no memory with id {mid}")
+    effective, _, _, _ = apply_capture_policy(
+        content=content,
+        tags=row[0] if tags is None else tags,
+        source_ref=row[1] if source_ref is None else source_ref,
+        capture_mode=capture_mode, exempt_values=exempt_values,
+    )
+    validate_write_content(effective)
+    if len(effective) > MAX_CONTENT_CHARS:
+        raise ContentTooLarge(
+            f"content is {len(effective)} chars, over the {MAX_CONTENT_CHARS} limit")
+    return prepare_embedding(conn, effective, embeddings_module=_embeddings,
+                             allow_worker=allow_worker)
+
+
 def add_memory(
     conn: sqlite3.Connection,
     *,
@@ -1794,6 +1879,7 @@ def add_memory(
     # and underscore-private: no CLI/ops/JSONL surface can supply it, so an
     # ordinary writer can never claim a reserved knowledge: ref.
     _knowledge_cap: object | None = None,
+    _prepared_embedding: PreparedEmbedding | None = None,
 ) -> WriteResult:
     # #179 (issue #179, Workstream K PR 8): the two append-only card controls.
     # Both are appended AFTER the live keyword set (the #177/#178 signature
@@ -1920,6 +2006,15 @@ def add_memory(
     occurrence_eff = _resolve_occurrence(
         type_, occurred_start, occurred_end, mentioned_at, tx_now
     )
+    if (not conn.in_transaction
+            and (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"):
+        _validated_evidence_ids(conn, evidence_ids)
+    if _prepared_embedding is None:
+        if conn.in_transaction:
+            _prepared_embedding = prepare_nested_embedding(content, embeddings_module=_embeddings)
+        else:
+            _prepared_embedding = prepare_embedding(conn, content, embeddings_module=_embeddings)
+    _prepared_embedding.vector_for(content)
 
     started_tx = False
     try:
@@ -1940,7 +2035,7 @@ def add_memory(
         _bypass = force_append or skip_dedup
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content, namespace, tags=tags,
-            type_=type_, emit=not _bypass)
+            type_=type_, emit=not _bypass, prepared=_prepared_embedding)
         if _bypass:
             # #179: the card refresh path appends unconditionally — dedup
             # would fold the replacement card into the live card it is
@@ -2151,17 +2246,16 @@ def add_memory(
             valid_from = ts
 
         # Determine embedding model name for the embedding_model column.
-        # Issue #63 critic C2: marker derives from the ACTIVE profile so a
-        # converted store never accumulates mislabeled vectors.
+        # Use the same validated profile as the prepared vector.
         emb_model = _profiles.embedding_model_name(
-            _profiles.resolve_active_profile()
+            _prepared_embedding.profile
         ) if emb is not None else ""
         # This insert-site guard is the PRIMARY warning site (the warning was
         # moved out of _detect_duplicate, which runs before dedup resolution and
         # would consume the one-time flag on a no-op duplicate add). See
         # _warn_degraded_embeddings_once.
         if emb is None:
-            _warn_degraded_embeddings_once(content)
+            _warn_degraded_embeddings_once(content, diagnostic=_prepared_embedding.availability)
 
         conn.execute(
             """INSERT INTO memory
@@ -2374,7 +2468,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, emit=True,
+    tags=None, type_=None, emit=True, prepared_managed=None, prepared=None,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2391,18 +2485,21 @@ def call_detect_duplicate(
     """
     import inspect
 
+    signature = inspect.signature(detector)
     try:
-        inspect.signature(detector).bind(
+        signature.bind(
             conn, content, namespace, dedup_cache=dedup_cache,
             tags=tags, type_=type_, emit=emit,
         )
     except TypeError:
         out = detector(conn, content, namespace, dedup_cache=dedup_cache)
         return out[0], out[1], out[2], True
-    out = detector(
-        conn, content, namespace, dedup_cache=dedup_cache,
-        tags=tags, type_=type_, emit=emit,
-    )
+    options = dict(dedup_cache=dedup_cache, tags=tags, type_=type_, emit=emit)
+    if prepared is not None and "prepared" in signature.parameters:
+        options["prepared"] = prepared
+    if prepared_managed is not None and "prepared_managed" in signature.parameters:
+        options["prepared_managed"] = prepared_managed
+    out = detector(conn, content, namespace, **options)
     return out[0], out[1], out[2], False
 
 
@@ -2710,6 +2807,7 @@ def update_memory(
     skip_dedup: bool = False,
     exempt_values: frozenset[str] = frozenset(),
     _legacy_metadata_repair: bool = False,
+    _prepared_embedding: PreparedEmbedding | None = None,
 ) -> tuple[WriteResult, bool]:
     """Append-only knowledge update (issue #59, 4.2): create a NEW live row
     that replaces ``mid``, tombstone ``mid``, and link the new row back to it
@@ -2848,6 +2946,14 @@ def update_memory(
         validate_write_content(pre_content)
     _emit_capture_policy_warnings(_pre_warns, capture_mode=capture_mode)
     _pre_warn_keys = {(w.get("type"), w.get("message")) for w in _pre_warns}
+    if _prepared_embedding is None:
+        if conn.in_transaction:
+            _prepared_embedding = prepare_nested_embedding(pre_content, embeddings_module=_embeddings)
+        else:
+            _prepared_embedding = prepare_embedding(
+                conn, pre_content, embeddings_module=_embeddings,
+                allow_legacy_blank=_legacy_metadata_repair,
+            )
 
     started_tx = False
     try:
@@ -3048,6 +3154,8 @@ def update_memory(
                 )
 
         normalized_evidence_ids = _validated_evidence_ids(conn, evidence_ids)
+        if _prepared_embedding is not None:
+            _prepared_embedding.vector_for(content_eff, conn=conn)
 
         # Issue #472: parse the update-fold gate STRICTLY and LAZILY, before
         # the step-1 tombstone below — a malformed knob refuses the whole
@@ -3127,7 +3235,7 @@ def update_memory(
         _bypass = skip_dedup
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content_eff, ns, tags=tags_eff,
-            type_=type_eff, emit=not _bypass)
+            type_=type_eff, emit=not _bypass, prepared=_prepared_embedding)
         if _bypass:
             existing = None
         # Issue #472 (PR #485 broad-review r2): the exact-keeper search runs
@@ -3396,13 +3504,12 @@ def update_memory(
         # 3) No dedup hit — insert the NEW live row replacing `mid`.
         new_id = str(uuid.uuid4())
         shash = _source_hash(source_ref_eff)
-        # Issue #63 critic C2: marker derives from the ACTIVE profile so a
-        # converted store never accumulates mislabeled vectors.
+        # Use the same validated profile as the prepared vector.
         emb_model = _profiles.embedding_model_name(
-            _profiles.resolve_active_profile()
+            _prepared_embedding.profile
         ) if emb is not None else ""
         if emb is None:
-            _warn_degraded_embeddings_once(content_eff)
+            _warn_degraded_embeddings_once(content_eff, diagnostic=_prepared_embedding.availability)
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,
@@ -3674,6 +3781,14 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
     if not apply:
         return result
 
+    prepared = {}
+    if not conn.in_transaction:
+        for mid, content, _tags, _ref in candidates:
+            prepared[mid] = prepare_embedding(
+                conn, content, embeddings_module=_embeddings,
+                allow_worker=False, allow_legacy_blank=True,
+            )
+
     captured = _io.StringIO()
     started_tx = False
     savepoint: str | None = None
@@ -3719,6 +3834,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
                     capture_mode="auto",
                     exempt_values=exempt_now,
                     _legacy_metadata_repair=True,
+                    _prepared_embedding=prepared.get(mid),
                 )
                 if not created_new:
                     raise ValueError(

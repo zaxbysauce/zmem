@@ -2859,9 +2859,8 @@ class TrainingOperatorDocsTest(unittest.TestCase):
 
     def test_docs_state_local_privacy_and_optional_dependency_boundary(self):
         docs = (REPO_ROOT / "docs" / "CLOUD.md").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
+        skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                 "historical-overlay.md").read_text(encoding="utf-8")
         for text in (docs, skill):
             for token in (
                 "capture-training-review", "ZMEM_TRAINING_CALLER_ID",
@@ -2916,6 +2915,59 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         ids = [c["id"] for c in rep["checks"]]
         self.assertIn("embeddings", ids)
         self.assertIn("embeddings_health", ids)
+
+    def test_managed_embedding_diagnostic_does_not_hash_or_load_minilm(self):
+        import io
+        import sqlite3
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        sys.path.insert(0, str(self.scripts))
+        import doctor
+        from storelib import cli
+
+        verify_checksum_cached = Mock(
+            side_effect=AssertionError(
+                "managed diagnostics must not inspect legacy MiniLM files"
+            )
+        )
+
+        fake_embeddings = SimpleNamespace(
+            availability_status=lambda **_kwargs: {
+                "available": True,
+                "reason": "managed_configured_unverified",
+                "profile": "managed",
+                "requested_profile": "managed",
+                "effective_lane": "unverified",
+                "lane_reason": "managed_provider_not_probed",
+                "missing_imports": [],
+                "models_dir": "unused",
+                "dim": 384,
+            },
+            verify_checksum_cached=verify_checksum_cached,
+            _ensure_loaded=Mock(),
+            _DEGRADED_REASONS={"managed_configured_unverified"},
+            degraded_notice=Mock(),
+        )
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        handle = SimpleNamespace(conn=conn, close=conn.close)
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        with patch.dict(sys.modules, {"embeddings": fake_embeddings}):
+            result = doctor._check_embeddings()
+            with (patch.object(cli, "_connect_existing_store_readonly", return_value=handle),
+                  patch.object(sys, "stdout", stdout)):
+                self.assertEqual(cli.cmd_embedding_health(as_json=True), 0)
+        verify_checksum_cached.assert_not_called()
+        self.assertEqual(result["details"]["effective_lane"], "unverified")
+        self.assertIn("provider inference and vector retrieval are unverified",
+                      result["summary"])
+        health = json.loads(stdout.buffer.getvalue())
+        self.assertEqual(health["vector_status"], "degraded")
+        self.assertEqual(health["effective_lane"], "unverified")
+        self.assertFalse(health["notice_created"])
+        fake_embeddings._ensure_loaded.assert_not_called()
+        fake_embeddings.degraded_notice.assert_not_called()
 
     def test_details_shape_on_minimal_fixture_store(self):
         sys.path.insert(0, str(self.scripts))
@@ -3186,6 +3238,12 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         self.assertEqual(d["checksum_artifact"], "tokenizer", d)
         self.assertIs(d["available"], False)
         self.assertIs(d["checksum_ok"], False)
+        self.assertEqual(d["effective_lane"], "lexical")
+        self.assertEqual(d["lane_reason"], "model_checksum_mismatch")
+        self.assertIn("Effective lane: lexical", check["summary"])
+        health = doctor._check_embeddings_health(tmp / "data" / "store.sqlite", d)
+        self.assertEqual(health["details"]["effective_lane"], "lexical")
+        self.assertEqual(health["details"]["lane_reason"], "model_checksum_mismatch")
         # ...and the REAL remediation branch names tokenizer.json only.
         recs = "\n".join(doctor._recommendations([check]))
         self.assertIn("tokenizer.json FAILED its SHA-256 pin", recs)
@@ -3231,6 +3289,8 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         eh = next(c for c in rep["checks"] if c["id"] == "embeddings_health")
         self.assertIn("unembedded_backlog", eh["details"], eh)
         self.assertIn("last_successful_embed", eh["details"], eh)
+        self.assertEqual(eh["details"]["effective_lane"], "lexical", eh)
+        self.assertEqual(eh["details"]["lane_reason"], vector["reason"], eh)
         self.assertIn("last_successful_index", eh["details"], eh)
 
     def test_degraded_lane_is_not_top_level_fail(self):
@@ -4020,6 +4080,91 @@ class SecondStoresTombstoneTest(unittest.TestCase):
         self.assertEqual(res["status"], "warn", res)
         self.assertIn("tombstoned", res["summary"])
         self.assertIn("second_a", res["summary"])
+
+
+class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from unittest import mock
+
+        sys.path.insert(0, str(DOCTOR_PY.parent))
+        import doctor  # noqa: E402
+
+        cls.doctor = doctor
+        cls.mock = mock
+
+    def test_import_failure_reports_resolved_profile_and_lexical_lane(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}):
+            check = self.doctor._check_embeddings()
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertNotEqual(details["requested_profile"], "unknown")
+        self.assertEqual(details["effective_lane"], "lexical")
+        self.assertEqual(details["lane_reason"], "embeddings_module_missing")
+        self.assertIn("Effective lane: lexical", check["summary"])
+
+    def test_import_failure_reports_invalid_profile_setting(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}), self.mock.patch.dict(
+            os.environ, {"ZMEM_EMBED_PROFILE": "not-a-profile"}
+        ):
+            check = self.doctor._check_embeddings()
+        self.assertEqual(check["details"]["requested_profile"], "not-a-profile")
+        self.assertIn("Requested profile: not-a-profile", check["summary"])
+
+    def test_probe_failure_keeps_unknown_lane_and_health_uses_error_details(self):
+        import types
+
+        def fail_probe():
+            raise RuntimeError("probe unavailable")
+
+        fake_embeddings = types.SimpleNamespace(availability_status=fail_probe)
+        with self.mock.patch.dict(sys.modules, {"embeddings": fake_embeddings}):
+            check = self.doctor._check_embeddings()
+            health = self.doctor._check_embeddings_health(
+                Path(tempfile.gettempdir()) / "missing-doctor-store.sqlite",
+                check["details"],
+            )
+        details = check["details"]
+        self.assertEqual(check["status"], "warn")
+        self.assertEqual(details["effective_lane"], "unknown")
+        self.assertEqual(details["lane_reason"], "availability_probe_failed")
+        self.assertEqual(details["available"], None)
+        self.assertIn("Effective lane: unknown", check["summary"])
+        self.assertIn(health["status"], {"pass", "info", "warn"})
+        self.assertEqual(health["details"]["effective_lane"], "unknown")
+
+    def test_worker_recall_and_local_write_are_separate_diagnostics(self):
+        import types
+
+        def probe(*, purpose=None):
+            if purpose == "write":
+                return {"available": False, "reason": "model_missing"}
+            return {"available": True, "reason": "ok"}
+
+        with self.mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), self.mock.patch.dict(
+            sys.modules, {"embeddings": types.SimpleNamespace(availability_status=probe)}
+        ):
+            local = self.doctor._check_embeddings()
+            recall = self.doctor._check_hybrid_default()
+            with self.mock.patch("pathlib.Path.exists", return_value=False):
+                missing_store = Path("absent.sqlite")
+                store_health = self.doctor._check_embeddings_health(missing_store)
+                lanes = self.doctor._report_lane_status(missing_store)
+        self.assertEqual(local["status"], "warn")
+        self.assertEqual(local["details"]["reason"], "model_missing")
+        self.assertIn("local write", local["summary"])
+        self.assertEqual(recall["status"], "pass")
+        self.assertEqual(recall["details"]["scope"], "recall_status_probe")
+        self.assertIn("may fall back", recall["summary"])
+        self.assertEqual(store_health["details"]["availability_scope"], "local_write")
+        self.assertEqual(lanes["vector"]["availability_scope"], "local_write")
+
+    def test_invalid_profile_preserves_exact_setting_on_import_failure(self):
+        with self.mock.patch.dict(sys.modules, {"embeddings": None}), self.mock.patch.dict(
+            os.environ, {"ZMEM_EMBED_PROFILE": " Invalid PROFILE "}
+        ):
+            check = self.doctor._check_embeddings()
+        self.assertEqual(check["details"]["requested_profile"], " Invalid PROFILE ")
 
 
 if __name__ == "__main__":

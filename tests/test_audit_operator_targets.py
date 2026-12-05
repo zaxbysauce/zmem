@@ -57,6 +57,7 @@ GROUNDED_CONTENT = "audit517 grounded neighbour content"
 # values once per process and restores them at module teardown.
 # ---------------------------------------------------------------------------
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-517-operator-"))
+atexit.register(shutil.rmtree, _SCRATCH, True)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _store_env_pin  # noqa: E402  (shared pin/restore helper)
 
@@ -224,10 +225,13 @@ class _HygieneFixtureMixin:
         self.assertEqual(len(plan), 1,
                          "the fixture must produce exactly one hygiene action; "
                          "the report was %r" % data)
-        action = plan[0]["action"]
+        entry = plan[0]
+        self.assertEqual(Path(entry["content_file"]).read_bytes(), none_content.encode("utf-8"))
+        self.assertEqual(Path(entry["source_ref_file"]).read_bytes(), b"session:audit517")
+        action = entry["action"]
         self.assertIsInstance(action, str)
         self.assertTrue(action.strip(), "the rendered action must not be empty")
-        return none_id, grounded_id, action
+        return none_id, grounded_id, entry
 
 
 # ---------------------------------------------------------------------------
@@ -238,8 +242,11 @@ class _HygieneActionTargetCase(_StoreCase, _HygieneFixtureMixin):
     def test_action_targets_the_none_row_with_its_own_content(self):
         tmp = self.dir / "target"
         tmp.mkdir(parents=True, exist_ok=True)
-        none_id, _grounded_id, action = self._hygiene_action(
+        none_id, _grounded_id, entry = self._hygiene_action(
             tmp, HOSTILE_CONTENT, GROUNDED_CONTENT)
+        action = entry["action"]
+        for flag in ("--id", "--content-file", "--signal", "--source-ref-file", "--json"):
+            self.assertIn(flag, action)
         self.assertIn(
             none_id, action,
             "AC5 (target): the hygiene action must target the row it names "
@@ -285,8 +292,10 @@ class _ShellRoundTripCase(_StoreCase, _HygieneFixtureMixin):
         for shell in ("powershell", "cmd"):
             tmp = self.dir / shell
             tmp.mkdir(parents=True, exist_ok=True)
-            none_id, _grounded_id, action = self._hygiene_action(
+            none_id, _grounded_id, entry = self._hygiene_action(
                 tmp, HOSTILE_CONTENT, GROUNDED_CONTENT)
+            action = entry["action_powershell" if shell == "powershell" else "action_cmd"]
+            self.assertTrue(action, "the selected shell must have a supported command")
             r = self._paste(tmp, action, shell)
             rows = self._updated_row(tmp, none_id)
             self.assertEqual(
@@ -416,6 +425,8 @@ def test_shell_roundtrip_and_hygiene():
          "test_action_targets_the_none_row_with_its_own_content"),
         (_ShellRoundTripCase, "test_shell_roundtrip_and_hygiene"),
     ])
+    if os.name != "nt":
+        raise unittest.SkipTest("Windows shell round-trip requires Windows")
 
 
 def test_default_backup_scrub():

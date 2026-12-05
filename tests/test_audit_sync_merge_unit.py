@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +28,7 @@ ROW_ID = "c5300000-0000-4000-8000-000000000001"
 EPISODE_ID = "c5300000-0000-4000-8000-000000000002"
 
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-503-merge-unit-"))
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _store_env_pin  # noqa: E402
 
@@ -113,7 +115,9 @@ class _SyncMergeCase(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="audit503-merge-unit-"))
+        scratch = tempfile.TemporaryDirectory(prefix="audit503-merge-unit-")
+        self.addCleanup(scratch.cleanup)
+        self.dir = Path(scratch.name)
 
     def _run(self, tmp: Path, *args):
         return subprocess.run(
@@ -139,24 +143,44 @@ class _SyncMergeCase(unittest.TestCase):
         return result
 
     def _query(self, tmp: Path, sql: str, params=()):
-        with sqlite3.connect(str(tmp / "store.sqlite")) as conn:
+        with closing(sqlite3.connect(str(tmp / "store.sqlite"))) as conn:
             return conn.execute(sql, params).fetchall()
 
     def _row_bytes(self, tmp: Path, row_id=ROW_ID):
-        with sqlite3.connect(str(tmp / "store.sqlite")) as conn:
+        with closing(sqlite3.connect(str(tmp / "store.sqlite"))) as conn:
             cursor = conn.execute("SELECT * FROM memory WHERE id=?", (row_id,))
             columns = [item[0] for item in cursor.description]
             row = cursor.fetchone()
         return (columns, tuple(row)) if row is not None else None
+
+    def test_peer_revision_does_not_block_authoritative_replay(self):
+        self._init(self.dir)
+        peer = self._write(self.dir, "peer.jsonl", [_row(state_rev=12)])
+        result = self._run(self.dir, "ingest-jsonl", "--in", peer,
+                           "--trust", "untrusted-peer", "--allow-namespace", NS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._query(self.dir, "SELECT state_rev FROM memory WHERE id=?", (ROW_ID,)),
+                         [(0,)])
+
+        update = self._write(self.dir, "authoritative.jsonl",
+                             [_row(state_rev=2, applied_count=1)])
+        result = self._run(self.dir, "ingest-jsonl", "--in", update)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self._query(self.dir, "SELECT state_rev, applied_count FROM memory WHERE id=?",
+                                     (ROW_ID,)), [(2, 1)])
 
     def test_closed_episode_stays_closed_on_older_open_replay(self):
         local = self.dir / "closed-local"
         older = self.dir / "older-source"
         local.mkdir()
         older.mkdir()
-        summary = _row(id="c5300000-0000-4000-8000-000000000003")
+        summary = _row(id="c5300000-0000-4000-8000-000000000003",
+                       content="distinct episode summary")
         self._seed(local, [_row(), summary,
                            _episode("2026-11-02T09:00:00Z", 42, summary["id"])])
+        self.assertEqual(self._query(local,
+            "SELECT summary_memory_id FROM episode WHERE id=?", (EPISODE_ID,)),
+            [(summary["id"],)])
         self._seed(older, [_row(), _episode()])
         export = self._run(older, "export-jsonl", "--out", str(older / "open.jsonl"))
         self.assertEqual(export.returncode, 0, export.stdout + export.stderr)
@@ -164,7 +188,7 @@ class _SyncMergeCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self._query(local,
             "SELECT ended_at, token_count, summary_memory_id FROM episode WHERE id=?",
-            (EPISODE_ID,)), [("2026-11-02T09:00:00Z", 42, "")])
+            (EPISODE_ID,)), [("2026-11-02T09:00:00Z", 42, summary["id"])])
 
     def test_episode_close_is_one_reported_payload_update(self):
         local = self.dir / "episode-open-local"
@@ -263,10 +287,10 @@ class _SyncMergeCase(unittest.TestCase):
                                  applied_count=2, confidence=0.9)])
         self._seed(local, [_row(tags="alpha", trust_score=0.8,
                                 applied_count=0, confidence=0.7)])
-        with sqlite3.connect(str(source / "store.sqlite")) as conn:
+        with closing(sqlite3.connect(str(source / "store.sqlite"))) as conn, conn:
             conn.execute("UPDATE memory SET state_rev=2 WHERE id=?",
                          (ROW_ID,))
-        with sqlite3.connect(str(local / "store.sqlite")) as conn:
+        with closing(sqlite3.connect(str(local / "store.sqlite"))) as conn, conn:
             conn.execute("UPDATE memory SET state_rev=1 WHERE id=?",
                          (ROW_ID,))
         export_path = source / "newer.jsonl"
@@ -366,7 +390,7 @@ class _SyncMergeCase(unittest.TestCase):
         local.mkdir()
         source.mkdir()
         self._seed(local, [_row(tags="alpha,beta")])
-        with sqlite3.connect(str(local / "store.sqlite")) as conn:
+        with closing(sqlite3.connect(str(local / "store.sqlite"))) as conn, conn:
             conn.execute("UPDATE memory SET tags=? WHERE id=?",
                          (" beta,alpha ", ROW_ID))
         self._seed(source, [_row(tags="alpha,beta")])

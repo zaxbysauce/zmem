@@ -1062,7 +1062,27 @@ _PA_DEST_CUES = [
     r"\bissued\s+at\s+" + _PA_VALUE,
     r"\bsends?\s+[^.]{0,40}?\bto\s+" + _PA_VALUE,
 ]
-_PA_DEST_Q = (r"\bwhat\s+destination\b|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
+_PA_DEST_IDENTIFIER_CUES = [
+    # A fact can assert both an identifier and a routing location. They have
+    # distinct values and must be compared independently.
+    # Require an explicit identifier label and a complete structured value.
+    # Require uppercase segments or a digit-bearing identifier so capitalized
+    # prose such as "QA-managed" is not treated as an identifier. A period
+    # terminates the identifier only at sentence end, never before an internal
+    # dot.
+    r"\bdestination\s+identifier\s+(?:is|defaults?\s+to)\s+"
+    r"((?:[A-Z][A-Z0-9]*(?:[-_][A-Z0-9]+)*|"
+    r"(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*))"
+    r"(?=\s*(?:[,;!?]|\.(?=\s|$)|$))",
+]
+_PA_DEST_IDENTIFIER_Q = (
+    r"\b(?:what|which)\s+destination\s+identifier\b"
+    r"|"
+    r"\bwhat\s+is\s+(?:the\s+)?"
+    r"(?:[A-Za-z0-9][A-Za-z0-9'-]*\s+){0,3}"
+    r"destination\s+identifier\b(?=\s*[?!.]?\s*$)"
+)
+_PA_DEST_Q = (r"\bwhat\s+destination\b(?!\s+identifier\b)|\bwhere\s+[^.?]{0,40}\b(?:go|goes|"
               r"get\s+handled|handled|sent|issued|processed)\b|\bwhich\s+"
               r"(?:register|location|dock|yard|desk|siding)\b|\bwhere\s+does\b")
 _PA_APPROVER_CUES = [
@@ -1089,6 +1109,7 @@ _PA_DURATION_Q = r"\bhow\s+long\b"
 
 _PA_RELATIONS = {
     "destination": (_PA_DEST_CUES, _PA_DEST_Q),
+    "destination_identifier": (_PA_DEST_IDENTIFIER_CUES, _PA_DEST_IDENTIFIER_Q),
     "approver": (_PA_APPROVER_CUES, _PA_APPROVER_Q),
     "frequency": (_PA_FREQUENCY_CUES, _PA_FREQUENCY_Q),
     "cost": (_PA_COST_CUES, _PA_COST_Q),
@@ -1485,15 +1506,16 @@ def _pa_parse_row_assertions(content):
                 break
     return found
 
+# Leave a terminal question mark on its clause so questions with declarative
+# word order remain distinct from assertions, even before another clause.
 _PA_SENTENCE_SPLIT = re.compile(
-    r"[.!?;]\s+|\s+-\s+|\n+|[;?](?=[A-Za-z])")
+    r"[.!;]\s+|(?<=\?)\s+|\s+-\s+|\n+|;(?=[A-Za-z])|(?<=\?)(?=[A-Za-z])")
 _PA_QUESTION_MARK = re.compile(r"\?")
 _PA_Q_STARTERS = re.compile(
     r"^(?:who|what|where|which|how|whose|why|when)\b", re.IGNORECASE)
 # PR #526 feedback (parallel-review P-F2): a clause OPENING with a
 # yes/no auxiliary (interrogative inversion) is a question — the wh-word
-# starter list alone missed "Does the CLI send errors to stderr?", whose
-# terminal '?' the splitter consumes before the next clause.
+# starter list alone misses "Does the CLI send errors to stderr".
 _PA_Q_AUX = re.compile(
     r"^(?:is|are|was|were|am|do|does|did|has|have|had|can|could|should|"
     r"would|will|shall|may|might|must)\b", re.IGNORECASE)
@@ -1529,9 +1551,8 @@ def _pa_terms(text):
 
 
 def _pa_clause_is_question(clause):
-    """A clause is a question when it still carries its terminal '?' (only
-    the FINAL clause of a split retains punctuation), starts with a
-    question word, opens with a yes/no auxiliary (interrogative inversion),
+    """A clause is a question when it carries '?', starts with a question
+    word, opens with a yes/no auxiliary (interrogative inversion),
     or embeds 'whether' (hedged/indirect question frames)."""
     return bool(_PA_QUESTION_MARK.search(clause)
                 or _PA_Q_STARTERS.match(clause.strip())
@@ -1740,6 +1761,17 @@ def _pa_row_drop_type(frame, row_asserts):
     if len(foci) == 1 and foci[0]["relation"] in _PA_UNSUPPORTED_FOCI:
         if any(ra["relation"] == foci[0]["relation"] for ra in row_asserts):
             return None  # qualified fact: the row answers the asked attribute
+    # A mixed routing fact can answer one slot while the prompt asserts the
+    # other. Keep the answer even if the other slot would trigger suppression.
+    routing_slots = {"destination", "destination_identifier"}
+    if routing_slots <= {ra["relation"] for ra in row_asserts} and any(
+        not focus["answered"] and focus["relation"] in routing_slots
+        and any(ra["relation"] == focus["relation"]
+                and _pa_subject_compat(focus["subject"], ra["subject"])
+                for ra in row_asserts)
+        for focus in foci
+    ):
+        return None
     for row_assert in row_asserts:
         r_subj = row_assert["subject"]
         r_rel = row_assert["relation"]

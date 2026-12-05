@@ -870,6 +870,30 @@ def _check_sqlite_fts5() -> dict:
     return _check("sqlite-fts5", "pass", "SQLite FTS5 is available.")
 
 
+def _requested_embed_profile_for_diagnostics() -> str:
+    """Resolve the configured/default profile without loading a model."""
+    saved_path = sys.path[:]
+    sys.path.insert(0, os.path.dirname(__file__))
+    try:
+        import embed_profiles  # type: ignore
+
+        try:
+            return embed_profiles.resolve_active_profile()
+        except embed_profiles.ProfileError:
+            return embed_profiles.get_env_raw() or "unknown"
+    except Exception:
+        return "unknown"
+    finally:
+        sys.path[:] = saved_path
+
+
+def _local_embedding_status(embeddings) -> dict:
+    """Inspect local write-side artifacts even when recall uses a worker."""
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        return embeddings.availability_status(purpose="write")
+    return embeddings.availability_status()
+
+
 def _check_embeddings() -> dict:
     """Embedding availability (semantic recall/dedup).
 
@@ -890,24 +914,38 @@ def _check_embeddings() -> dict:
         finally:
             sys.path[:] = saved_path
     except Exception as exc:
+        requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
             "embeddings",
             "warn",
-            "Embeddings module is not importable; semantic recall/dedup disabled.",
+            f"Embeddings module is not importable; semantic recall/dedup disabled. "
+            f"Requested profile: {requested_profile}. Effective lane: lexical "
+            "(reason=embeddings_module_missing).",
             reason="embeddings_module_missing",
             error=f"{type(exc).__name__}: {exc}",
             interpreter=sys.executable,
+            requested_profile=requested_profile,
+            effective_lane="lexical",
+            lane_reason="embeddings_module_missing",
+            available=False,
         )
     try:
-        st = embeddings.availability_status()
+        st = _local_embedding_status(embeddings)
     except Exception as exc:
+        requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
             "embeddings",
             "warn",
-            "Embedding availability could not be determined.",
+            f"Embedding availability could not be determined. Requested profile: "
+            f"{requested_profile}. Effective lane: unknown "
+            "(reason=availability_probe_failed).",
             reason="probe_failed",
             error=f"{type(exc).__name__}: {exc}",
             interpreter=sys.executable,
+            requested_profile=requested_profile,
+            effective_lane="unknown",
+            lane_reason="availability_probe_failed",
+            available=None,
         )
     # Issue #63, 8.1: doctor OWNS the pin verdict. The module-level probe is
     # presence-only by design ("never hashes"), but in a fresh doctor process
@@ -918,6 +956,7 @@ def _check_embeddings() -> dict:
     if (
         st.get("available")
         and st.get("profile") != "fake"
+        and st.get("profile") != "managed"
         and not st.get("missing_imports")
         and st.get("models_dir")
     ):
@@ -954,22 +993,42 @@ def _check_embeddings() -> dict:
                 "reason": "model_checksum_mismatch",
                 "checksum_ok": False,
                 "checksum_artifact": mismatch_artifact,
+                "effective_lane": "lexical",
+                "lane_reason": "model_checksum_mismatch",
             }
         elif ck_ok is True and tok_ok is True and st.get("checksum_ok") is None:
             st = {**st, "checksum_ok": True}
 
+    worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     status = "pass" if st["available"] else "warn"
-    if st["available"]:
-        summary = "Embeddings available; semantic recall/dedup active."
+    if st.get("profile") == "managed" and st.get("available"):
+        status = "warn"
+        summary = (
+            "Managed embedding provider is configured; provider inference and "
+            "vector retrieval are unverified."
+        )
+    elif st["available"]:
+        summary = "Embedding prerequisites are present; model load and vector retrieval are unverified."
+    elif worker_enabled:
+        summary = (
+            f"Local write embeddings unavailable (reason={st['reason']}); "
+            "local embedding and semantic dedup are disabled."
+        )
     else:
         summary = (
             f"Embeddings unavailable (reason={st['reason']}); semantic "
             "recall/dedup disabled — degraded FTS5/lexical mode is supported."
         )
+    if worker_enabled:
+        summary += " This check describes local write embeddings; see hybrid-default for worker recall status."
     # Issue #63, 8.1/8.4: surface the profile dimension and the checksum
     # verdict with the Xenova-vs-sentence-transformers NOTE so an operator is
     # never left reasoning that disabling verification is the fix.
     profile = st.get("profile")
+    requested_profile = st.get("requested_profile") or profile
+    effective_lane = st.get("effective_lane") or ("unverified" if st["available"] else "lexical")
+    lane_reason = st.get("lane_reason") or (None if st["available"] else st.get("reason"))
+    summary += f" Requested profile: {requested_profile or 'unknown'}. Effective lane: {effective_lane}."
     if profile == "fake":
         summary += " (test profile: ZMEM_EMBED_PROFILE=fake — placeholder vectors)"
     return _check(
@@ -984,10 +1043,14 @@ def _check_embeddings() -> dict:
         model_file=st.get("model_file"),
         tokenizer_file=st.get("tokenizer_file"),
         profile=profile,
+        requested_profile=requested_profile,
+        effective_lane=effective_lane,
+        lane_reason=lane_reason,
         dim=st.get("dim"),
         checksum_ok=st.get("checksum_ok"),
         checksum_artifact=st.get("checksum_artifact"),
         resource_options=st.get("resource_options"),
+        **({"scope": "local_write"} if worker_enabled else {}),
         **({"note": st["note"]} if st.get("note") else {}),
     )
 
@@ -4926,13 +4989,18 @@ def _check_hybrid_default() -> dict:
     available = bool(st.get("available"))
     reason = st.get("reason") or "unknown"
     status = "pass" if available else "info"
+    worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     summary = f"hybrid-default: embeddings.available={available} reason={reason}"
+    if worker_enabled:
+        summary += (" (worker recall status probe; actual recall may fall back to lexical "
+                    "if its embedding request fails)")
     return _check(
         "hybrid-default",
         status,
         summary,
         available=available,
         reason=reason,
+        **({"backend": "worker", "scope": "recall_status_probe"} if worker_enabled else {}),
         missing_imports=st.get("missing_imports", []),
     )
 
@@ -4985,7 +5053,7 @@ def _embedding_health_warnings(
     return warnings
 
 
-def _check_embeddings_health(resolved_store: Path) -> dict:
+def _check_embeddings_health(resolved_store: Path, availability: dict | None = None) -> dict:
     """Store-side embedding health (issue #63, 8.4).
 
     One read-only aggregation over the resolved store: active profile vs the
@@ -5007,12 +5075,17 @@ def _check_embeddings_health(resolved_store: Path) -> dict:
             f"embeddings module unavailable ({type(exc).__name__})",
         )
 
-    st = embeddings.availability_status()
+    st = availability if availability is not None else _local_embedding_status(embeddings)
     details: dict = {
         "active_profile": st.get("profile"),
+        "requested_profile": st.get("requested_profile"),
+        "effective_lane": st.get("effective_lane"),
+        "lane_reason": st.get("lane_reason"),
         "dim": st.get("dim"),
         "checksum_ok": st.get("checksum_ok"),
     }
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        details["availability_scope"] = "local_write"
     if st.get("note"):
         details["note"] = st["note"]
 
@@ -6584,9 +6657,11 @@ def build_report(
         checks.extend(_fleet_checks(resolved_store,
                                     now_epoch=_parse_now_epoch(now)))
     checks.append(_check_tier0_size(project))
-    checks.append(_check_embeddings())
+    embeddings_check = _check_embeddings()
+    checks.append(embeddings_check)
     # Issue #63, 8.4: store-side embedding health (profile/dim/coverage).
-    checks.append(_check_embeddings_health(resolved_store))
+    availability = embeddings_check["details"]
+    checks.append(_check_embeddings_health(resolved_store, availability if "available" in availability else None))
     # Issue #58, 3.7: hybrid-default (3.3) + vec-ns-overfetch (3.1).
     # PRR-031: scope the vec count to the resolved namespace when available.
     checks.append(_check_hybrid_default())
@@ -6874,7 +6949,7 @@ def _report_lane_status(resolved_store: Path) -> dict:
     """
     try:
         import embeddings  # type: ignore
-        st = embeddings.availability_status() or {}
+        st = _local_embedding_status(embeddings) or {}
         # availability_status() is presence-only by contract and already
         # folds any CACHED load verdict into available=False. That left a
         # present-but-never-loaded TAMPERED model reporting "ok" here while
@@ -7035,6 +7110,8 @@ def _report_lane_status(resolved_store: Path) -> dict:
             "last_successful_embed": last_embed,
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
+            **({"availability_scope": "local_write"}
+               if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1" else {}),
         },
         "entity": entity,
         "graph": graph,

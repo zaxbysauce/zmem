@@ -31,20 +31,21 @@ def shell_token(value: str, shell: str) -> str:
     if shell == "posix":
         return shlex.quote(value)
     if shell == "powershell":
-        return "'" + value.replace("'", "''") + "'"
+        # PowerShell recognizes typographic apostrophes as quote delimiters too.
+        for quote in "'\u2018\u2019\u201a\u201b":
+            value = value.replace(quote, quote + quote)
+        return "'" + value + "'"
     if shell in ("cmd", "both"):
         if _CMD_BARE.fullmatch(value):
             return value
-        return '"' + value.replace('"', '""') + '"'
+        # The Windows argv parser consumes backslashes before a closing quote.
+        trailing_slashes = len(value) - len(value.rstrip("\\"))
+        return '"' + value.replace('"', '""') + "\\" * trailing_slashes + '"'
     raise ValueError("unknown operator command shell: %s" % shell)
 
 
-def _cmd_executable_supported(value: str) -> bool:
-    try:
-        value.encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    return not any(char in value for char in _CMD_UNSAFE)
+def _cmd_token_supported(value: str) -> bool:
+    return all(" " <= char <= "~" and char not in _CMD_UNSAFE for char in value)
 
 
 def _cmd_command(tokens: list[str]) -> str:
@@ -70,9 +71,9 @@ def render_command(tokens: list[str], *, shell: str | None = None) -> dict[str, 
         action = " ".join(shell_token(token, "posix") for token in values)
         return {"action": action, "action_cmd": "",
                 "action_powershell": _powershell_command(values),
-                "shell": "both"}
+                "shell": "posix"}
 
-    cmd_supported = _cmd_executable_supported(values[0])
+    cmd_supported = all(_cmd_token_supported(value) for value in values)
     if shell == "cmd" and not cmd_supported:
         return {"action": _powershell_command(values), "action_cmd": "",
                 "action_powershell": _powershell_command(values),
@@ -81,8 +82,10 @@ def render_command(tokens: list[str], *, shell: str | None = None) -> dict[str, 
     action_powershell = _powershell_command(values)
     # PowerShell accepts a bare executable path followed by quoted arguments;
     # a quoted executable requires &, which cmd.exe cannot parse.
-    both_supported = (cmd_supported and " " not in values[0]
-                      and "\t" not in values[0])
+    both_supported = (cmd_supported and bool(_CMD_BARE.fullmatch(values[0]))
+                      and all(not any(char in value for char in "$`")
+                              and not value.endswith("\\")
+                              for value in values[1:]))
     if both_supported:
         action, label = action_cmd, "both"
     else:
@@ -93,6 +96,5 @@ def render_command(tokens: list[str], *, shell: str | None = None) -> dict[str, 
 
 def command_prefix() -> str:
     """Return a string prefix for existing schema and doctor callers."""
-    return _cmd_command([sys.executable, STORE_PY]) if os.name == "nt" else (
-        shell_token(sys.executable, "posix") + " "
-        + shell_token(STORE_PY, "posix"))
+    return (shell_token(sys.executable, "posix") + " "
+            + shell_token(STORE_PY, "posix"))

@@ -1189,7 +1189,13 @@ def consolidate(
     """
     if lexical_safe and (not namespace or not namespace.strip()):
         raise ValueError("lexical-safe consolidation requires a namespace")
-    use_lexical = lexical_safe or not (_embeddings and _embeddings.is_available())
+    local_embedding_available = False
+    if _embeddings:
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            local_embedding_available = _embeddings.is_available(purpose="write")
+        else:
+            local_embedding_available = _embeddings.is_available()
+    use_lexical = lexical_safe or not local_embedding_available
     if use_lexical and not lexical_safe:
         print("[zmem] embeddings unavailable — consolidating via lexical token overlap", file=sys.stderr)
 

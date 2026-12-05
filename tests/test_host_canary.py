@@ -1454,6 +1454,27 @@ class CanaryHermeticityTest(unittest.TestCase):
                 pass
         return out
 
+    def test_worker_mode_canary_checks_local_model_checksum(self):
+        from unittest import mock
+        import types
+
+        mod = load_canary_module()
+        model_dir = Path(_TMP) / "models"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        probe = mock.Mock(return_value={"available": True, "reason": "ok", "models_dir": str(model_dir)})
+        checksum = mock.Mock(side_effect=[False, True])
+        fake = types.SimpleNamespace(availability_status=probe, verify_checksum_cached=checksum)
+        with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), \
+             mock.patch.dict(sys.modules, {"embeddings": fake,
+                                          "embed_profiles": types.SimpleNamespace(TOKENIZER_SHA256="pin")}):
+            lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
+        probe.assert_called_once_with(purpose="write")
+        self.assertEqual(lanes["vector"]["reason"], "model_checksum_mismatch")
+        self.assertEqual(checksum.call_args_list, [
+            mock.call(model_dir / "minilm.onnx"),
+            mock.call(model_dir / "tokenizer.json", expected="pin"),
+        ])
+
     def test_cadence_worker_not_started_with_knob(self):
         """#351 B8/C: with ZMEM_SESSION_CADENCE=0 in the driven child env no
         session-cadence child ever spawns from hooks/zmem-session-start.sh
@@ -1610,13 +1631,13 @@ class ReadmeCanaryDocTest(unittest.TestCase):
         )
 
     def test_negative_lane_is_structured_failure(self):
-        """Issue #96 AC1/AC7 (docs): README and skills/memory/SKILL.md
+        """Issue #96 AC1/AC7 (docs): README and the detailed memory guide
         document the schema-valid structured fail semantics, the measured
         SHA/version values, the lane exit-code contract, and the nine exact
         artifact paths."""
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text(
-            encoding="utf-8")
+        skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                 "historical-overlay.md").read_text(encoding="utf-8")
         for lane in CANARY_LANES:
             artifact = "canary/%s.json" % lane
             self.assertIn(artifact, readme,
@@ -1626,7 +1647,7 @@ class ReadmeCanaryDocTest(unittest.TestCase):
                        "scripts/canary-schema.json"):
             self.assertIn(needle, readme, "README missing %r" % needle)
         self.assertIn("structured", skill,
-                      "SKILL.md must document schema-valid fail results")
+                      "historical overlay must document schema-valid fail results")
         self.assertIn("host_canary", skill)
         for needle in ("measured", "verdict"):
             self.assertIn(needle, readme,

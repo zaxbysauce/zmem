@@ -1459,6 +1459,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         print("[zmem] purge: --strict-scrub requires --scrub-backups", file=sys.stderr)
         return 2
     if scrub_backups:
+        if out_dir == "":
+            print("[zmem] purge: --out-dir must not be empty", file=sys.stderr)
+            return 2
         from storelib.backup import _backup_dir
         out_dir = str(_backup_dir(out_dir))
         print("[zmem] purge: scrubbing backup directory %s" % out_dir,

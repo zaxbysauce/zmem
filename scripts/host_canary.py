@@ -330,7 +330,9 @@ def lane_health(data_dir, store_path):
                 import embeddings as _embeddings
             finally:
                 sys.path.pop(0)
-            availability = _embeddings.availability_status() or {}
+            availability = (_embeddings.availability_status(purpose="write")
+                            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+                            else _embeddings.availability_status()) or {}
             # Same deep-checksum probe doctor uses: presence-only availability
             # reports "ok" for a present-but-tampered model, which would let
             # the lane say "active" while store.py embedding-health says
@@ -413,6 +415,8 @@ def lane_health(data_dir, store_path):
     vector["last_successful_embed"] = last_embed
     vector["last_successful_index"] = last_index
     vector["unembedded_backlog"] = backlog
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        vector["availability_scope"] = "local_write"
     lanes["vector"] = vector
 
     if conn is not None:

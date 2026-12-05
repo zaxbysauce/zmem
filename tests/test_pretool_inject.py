@@ -847,7 +847,8 @@ class RegistrationAndContractTest(unittest.TestCase):
         # pin now ratchets the WIRED-state claim set (presence needles per
         # the host-capability-rot convention — dated probe, matcher, MCP-out
         # decision, PostCompact deferral owner).
-        memory_skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md") \
+        memory_skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                        "historical-overlay.md") \
             .read_text(encoding="utf-8")
         self.assertIn("`Bash|apply_patch`", memory_skill,
                       "SKILL.md must state the dump-verified Codex matcher")
@@ -896,7 +897,8 @@ class RegistrationAndContractTest(unittest.TestCase):
 
     def test_skill_contract_names_the_checkpoint_verbs(self):
         # E: the shipped skill text MUST name the hazardous operations.
-        memory_skill = (REPO_ROOT / "skills" / "memory" / "SKILL.md") \
+        memory_skill = (REPO_ROOT / "skills" / "memory" / "references" /
+                        "historical-overlay.md") \
             .read_text(encoding="utf-8")
         closeout_skill = (REPO_ROOT / "skills" / "closeout" / "SKILL.md") \
             .read_text(encoding="utf-8")
@@ -914,7 +916,8 @@ class RegistrationAndContractTest(unittest.TestCase):
             (REPO_ROOT / "hooks" / "hooks.zcode.json").read_text(encoding="utf-8"))
         self.assertNotIn("SubagentStart", zcode["hooks"])
         self.assertNotIn("PreCompact", zcode["hooks"])
-        issue_note = (REPO_ROOT / "skills" / "memory" / "SKILL.md") \
+        issue_note = (REPO_ROOT / "skills" / "memory" / "references" /
+                      "historical-overlay.md") \
             .read_text(encoding="utf-8")
         self.assertIn("SubagentStart", issue_note,
                       "the ZCode SubagentStart gap must be stated where "

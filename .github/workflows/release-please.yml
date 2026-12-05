@@ -1,0 +1,51 @@
+name: Release Please proposal
+
+on:
+  workflow_call:
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  propose:
+    name: Maintain the pending release PR
+    # This knob pauses only proposal maintenance. The publisher workflow is
+    # independent and remains enabled while maintainers prepare evidence.
+    if: vars.ZMEM_RELEASE_PREP_PAUSED != 'true' && (vars.ZMEM_RELEASE_APP_CLIENT_ID != '' || vars.ZMEM_RELEASE_APP_BOT_ID != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require complete release App configuration
+        shell: bash
+        env:
+          APP_CLIENT_ID: ${{ vars.ZMEM_RELEASE_APP_CLIENT_ID }}
+          APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APP_CLIENT_ID" || ! "$APP_BOT_ID" =~ ^[0-9]+$ || -z "$APP_PRIVATE_KEY" ]]; then
+            echo "::error::Release Please is unpaused but its App client ID, immutable bot user ID, and private key are not all configured. Set vars.ZMEM_RELEASE_APP_CLIENT_ID, vars.ZMEM_RELEASE_APP_BOT_ID, and secrets.RELEASE_APP_PRIVATE_KEY, or set vars.ZMEM_RELEASE_PREP_PAUSED=true during preparation."
+            exit 1
+          fi
+
+      - name: Create repository-scoped release App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.ZMEM_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the manifest release PR only
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true

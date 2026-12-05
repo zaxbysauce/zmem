@@ -83,6 +83,7 @@ def tearDownModule():  # noqa: N802 - unittest hook
 @atexit.register
 def _release_env_at_exit():
     _store_env_pin.release(_ENV_TOKEN)
+    shutil.rmtree(_SCRATCH, ignore_errors=True)
 
 
 os.environ.update({

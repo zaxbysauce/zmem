@@ -68,8 +68,10 @@ class HygieneInterpreterPin(unittest.TestCase):
         self.assertTrue(os.path.isfile(first), first)
         self.assertEqual(
             sorted(p.name for p in scratch.iterdir()),
-            [".zmem-hygiene-x-content.txt", ".zmem-hygiene-x-content.txt.owner",
-             ".zmem-hygiene-x-source-ref.txt", ".zmem-hygiene-x-source-ref.txt.owner"],
+            sorted([Path(rendered["content_file"]).name,
+                    Path(rendered["content_file"]).name + ".owner",
+                    Path(rendered["source_ref_file"]).name,
+                    Path(rendered["source_ref_file"]).name + ".owner"]),
         )
 
     def test_payload_note_binds_sys_executable(self):
@@ -321,6 +323,8 @@ class OperatorCommandPrefixPin(unittest.TestCase):
         text = OPCMDS.read_text(encoding="utf-8")
         self.assertIn("sys.executable", text,
                       "opcmds.command_prefix must bind sys.executable")
+        self.assertIn('shell_token(sys.executable, "posix")', text,
+                      "legacy command prefix must quote the interpreter")
         self.assertIn('parents[1] / "store.py"', text,
                       "opcmds must resolve the store path from its location")
 

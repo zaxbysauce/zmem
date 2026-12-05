@@ -20,7 +20,7 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
 STORE_PY = SCRIPTS_DIR / "store.py"
-PY = r"C:\Python311\python.exe"
+PY = sys.executable
 NS = "project:audit505-unit"
 
 # Pin the process before any storelib import, as required by the store guard.
@@ -310,6 +310,7 @@ class _LaneAdmissionCase(unittest.TestCase):
                                "--memory", memory_id, "--json")
             self.assertEqual(member.returncode, 0, member.stdout + member.stderr)
         conn = sqlite3.connect(str(src / "store.sqlite"))
+        matching_episode_id = episode_id + "-matching"
         try:
             conn.execute("DELETE FROM memory_link WHERE relation='related'")
             for left, right in ((carried_a, carried_b), (carried_b, carried_a),
@@ -321,6 +322,10 @@ class _LaneAdmissionCase(unittest.TestCase):
             conn.execute("UPDATE episode SET summary_memory_id=?, ended_at=?, "
                          "token_count=17 WHERE id=?",
                          (excluded, "2026-11-01T12:00:00Z", episode_id))
+            conn.execute(
+                "INSERT INTO episode (id,namespace,started_at,ended_at,"
+                "summary_memory_id,token_count) VALUES (?,?,?,'source-ended',?,93)",
+                (matching_episode_id, NS, "2026-10-30T00:00:00Z", excluded))
             conn.commit()
         finally:
             conn.close()
@@ -331,7 +336,11 @@ class _LaneAdmissionCase(unittest.TestCase):
             conn.execute(
                 "INSERT INTO episode (id,namespace,started_at,ended_at,"
                 "summary_memory_id,token_count) VALUES (?,?,?,'destination-ended',?,91)",
-                (episode_id, NS, "2026-10-30T00:00:00Z", excluded))
+                (episode_id, NS, "2026-10-30T00:00:00Z", unrelated))
+            conn.execute(
+                "INSERT INTO episode (id,namespace,started_at,ended_at,"
+                "summary_memory_id,token_count) VALUES (?,?,?,'destination-ended',?,92)",
+                (matching_episode_id, NS, "2026-10-30T00:00:00Z", excluded))
             conn.commit()
         finally:
             conn.close()
@@ -357,7 +366,10 @@ class _LaneAdmissionCase(unittest.TestCase):
             dst, "SELECT id FROM episode WHERE id=?", (episode_id,)), [(episode_id,)])
         self.assertEqual(self._query(
             dst, "SELECT summary_memory_id FROM episode WHERE id=?",
-            (episode_id,)), [(excluded,)])
+            (episode_id,)), [(unrelated,)])
+        self.assertEqual(self._query(
+            dst, "SELECT summary_memory_id FROM episode WHERE id=?",
+            (matching_episode_id,)), [(excluded,)])
         self.assertEqual(self._query(
             dst, "SELECT memory_id FROM memory_expiry WHERE memory_id=?",
             (excluded,)), [])
@@ -377,7 +389,10 @@ class _LaneAdmissionCase(unittest.TestCase):
                                          (unrelated,))), 1)
         self.assertEqual(self._query(
             dst, "SELECT ended_at,token_count,summary_memory_id FROM episode WHERE id=?",
-            (episode_id,)), [("destination-ended", 91, "")])
+            (episode_id,)), [("destination-ended", 91, unrelated)])
+        self.assertEqual(self._query(
+            dst, "SELECT ended_at,token_count,summary_memory_id FROM episode WHERE id=?",
+            (matching_episode_id,)), [("destination-ended", 92, "")])
         self.assertEqual(self._query(
             dst, "SELECT src_id,dst_id FROM memory_link WHERE "
             "(src_id=? AND dst_id=?) OR (src_id=? AND dst_id=?) "

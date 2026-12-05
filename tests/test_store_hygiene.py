@@ -71,7 +71,7 @@ FIXTURE_DIGESTS = {
     "origin-map.json": "85c8f54cb4c69e922b4e243222b89cb11f4a1d35d453d036e3e075db3f039972",
     "evidence-map.json": "1ae0ed47b76f84b0959195fe604c7caf4751c32e72767a2f3754015ce2d69155",
     # #517 updates the expected target content and sidecar command shape.
-    "expected-report.json": "b42b7e143d2fbd1b1588a1bec6a61a60577b7b44d7dbd7b0924ec59d3b772d9e",
+    "expected-report.json": "afb855304686f547eba6422105c9cdcd515a0c664739ed3613f55b8eca21142d",
 }
 
 # Machine-prefix normalization: everything machine-varying ahead of the
@@ -117,6 +117,7 @@ def _norm_obj(obj):
         return [_norm_obj(x) for x in obj]
     if isinstance(obj, dict):
         return {k: (_SIDECAR_SENTINEL if k in ("content_file", "source_ref_file")
+                    else "<<PLATFORM SHELLS>>" if k in ("shell", "commands")
                     else "<<OPERATOR COMMAND>>" if k in
                     ("action", "action_cmd", "action_powershell", "command")
                     else _norm_obj(v)) for k, v in obj.items()}
@@ -452,8 +453,11 @@ class StoreHygieneCliTest(unittest.TestCase):
         self.assertIn("snapshot_sha256:", text)
         self.assertIn("namespaces:", text)
         self.assertIn("none-upgrade actions: 1", text)
-        self.assertIn("cmd: ", text)
-        self.assertIn("PowerShell: & ", text)
+        if os.name == "nt":
+            self.assertIn("cmd: ", text)
+            self.assertIn("PowerShell: & ", text)
+        else:
+            self.assertIn("posix: ", text)
         self.assertIn("--content-file", text)
         self.assertIn("--source-ref-file", text)
         self.assertNotIn("grounded test lesson for valid case", text)

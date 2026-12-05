@@ -153,7 +153,7 @@ class WritersReconcileInstalledProcedures(unittest.TestCase):
         conn.row_factory = sqlite3.Row
         noise = io.StringIO()
         with contextlib.redirect_stdout(noise), contextlib.redirect_stderr(noise):
-            outcome = _ingest_row(conn, row, **{**DEFAULT_LANE, **override})
+            outcome = _ingest_row(conn, row, **{**DEFAULT_LANE, "merge_stats": {"merged": 0, "conflict_skipped": 0}, **override})
         conn.close()
         return outcome
 

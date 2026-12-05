@@ -4,10 +4,9 @@ How to file issues. This repository originated the workstream convention; the pe
 
 ## Release rules — serialized release ownership (owner decision 2026-11-15; supersedes the bump-in-PR rule, issues #325/#354/#359/#388)
 
-Version assignment belongs to the **designated release step**, not to work
-PRs. Work PRs never reserve a version; the release step (a `release`-labeled
-PR, and from issue #484 onward a release-please PR) owns the version bump,
-the dated CHANGELOG section, the tag, and the GitHub Release. The gate still
+The Release App's release PR carries the version bump and the dated CHANGELOG
+section. The serialized Release workflow creates the tag and GitHub Release
+after merge. Ordinary work PRs leave the version unchanged. The gate
 verifies the committed `release-manifest.json` on EVERY pull request and
 fails a PR whose *version bump* claims an already-published tag (version
 collision) or a target below the newest published tag (version ordering).
@@ -25,8 +24,9 @@ The practical consequences, all enforced:
   version guard (`scripts/check_work_pr_no_bump.py`, CI step "Work-PR version
   guard") fails such PRs. Put release notes under `## [Unreleased]`; the
   release step promotes them when it assigns the version.
-- `release`-labeled PRs are the designated release step: their version bump
-  is expected, and the work-PR guard skips them. A release-step PR bumps all
+- Release App release-please PRs are the designated release step: their version
+  bump is expected, and they follow the release-preparation checks. The legacy
+  `release` label no longer exempts a PR from the work-PR guard. A release-step PR bumps all
   eight manifests, promotes `## [Unreleased]` into a dated newest-first
   `## [X.Y.Z]` section, re-emits `release-manifest.json` after `git add`,
   and regenerates the five-lanes fixtures + dsh host-gate evidence.

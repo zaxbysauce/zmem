@@ -9,7 +9,7 @@ Both the default (legacy) ingest lane and the ``--strict`` lane are driven.
 
 AC2 (``test_authority_and_rollback``) -- the authority GUARD: a malformed
 strict import rolls back entirely, a peer file that carries privileged
-scoped state is refused as a whole (nothing lands), and the SAME file under
+scoped state is refused as a whole (nothing lands), and a mixed file under
 the authoritative trust lands every row it carries (evidence included).  This
 check is GREEN at base by design (issue #282's all-or-nothing peer contract
 is deliberate); its discrimination comes from mutation probes, not from a
@@ -412,7 +412,7 @@ class _AuthorityAndRollbackCase(_StoreCase):
         self.assertEqual(self._q(tmp, "SELECT id FROM memory"), [],
                          "AC2 (b): nothing may land from a refused peer tombstone file")
 
-    def test_authoritative_import_of_the_same_file_lands_every_row(self):
+    def test_authoritative_import_of_mixed_file_lands_every_row(self):
         tmp = self.dir / "authoritative"
         tmp.mkdir(parents=True, exist_ok=True)
         self._init(tmp)
@@ -488,7 +488,7 @@ def test_authority_and_rollback():
                  (_AuthorityAndRollbackCase,
                   "test_peer_tombstone_flag_combination_is_refused"),
                  (_AuthorityAndRollbackCase,
-                  "test_authoritative_import_of_the_same_file_lands_every_row")])
+                  "test_authoritative_import_of_mixed_file_lands_every_row")])
 
 
 if __name__ == "__main__":

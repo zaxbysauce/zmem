@@ -22,6 +22,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -172,7 +173,9 @@ def main() -> int:
         )
         conn.commit()
 
-        expected = build_report(conn, origin_map=origin_map, evidence_map=evidence_map)
+        with tempfile.TemporaryDirectory(prefix="hygiene-fixture-", dir=out) as sidecars:
+            expected = build_report(conn, origin_map=origin_map, evidence_map=evidence_map,
+                                    report_path=Path(sidecars) / "expected-report.json")
     finally:
         conn.close()
 

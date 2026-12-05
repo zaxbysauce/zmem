@@ -381,9 +381,10 @@ class RegistrationNeedleTest(unittest.TestCase):
         self.assertEqual(hooks["hooks"]["PreToolUse"][0]["matcher"],
                          "Bash|apply_patch")
 
-    def test_skill_carries_dated_tasktext_entry(self):
+    def test_historical_overlay_carries_dated_tasktext_entry(self):
         import re
-        text = (REPO_ROOT / "skills" / "memory" / "SKILL.md").read_text("utf-8")
+        text = (REPO_ROOT / "skills" / "memory" / "references" /
+                "historical-overlay.md").read_text("utf-8")
         # F-005 fix: pin the citation PARAGRAPH-scoped (split on blank
         # lines), not file-wide DOTALL — a file-wide lazy regex was proven
         # vacuous by mutation (an unrelated Agent token in a different
@@ -397,10 +398,10 @@ class RegistrationNeedleTest(unittest.TestCase):
             para,
                       "the #119 paragraph must carry the full matcher")
         self.assertIn("UNVERIFIED by #119", text,
-                      "SKILL.md must mark the Codex delegation surface "
+                      "historical overlay must mark the Codex delegation surface "
                       "unverified by #119")
         self.assertIn("#96", text,
-                      "SKILL.md must name #96 as the live-probe owner")
+                      "historical overlay must name #96 as the live-probe owner")
 
 
     def test_body_uses_event_payload_without_retired_sidecars(self):

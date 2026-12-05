@@ -602,33 +602,32 @@ ingest-jsonl --in FILE --trust untrusted-peer \
   --capture-mode auto
 ```
 
-Peer mode clamps every trust-bearing field the rows self-declare (taint,
-signal grounding, confidence, trust_score, usage counters), stamps
+Peer mode clamps self-declared trust fields (taint, signal grounding,
+confidence, trust score, usage counters and state revision), stamps
 caller-derived attribution and provenance, gates EVERY record kind against
 the allow-list (evidence records refused outright), refuses `type: event`
 rows (issue #503: the default lane refuses the row and ends its summary line
 with `peer_type_refused=N`; `--strict` refuses the whole file), and refuses
-tombstone authority. A corrupt row still never aborts the file (legacy
-lane); `--strict` makes violations fatal. Your own export/rebuild keeps the
-default `--trust authoritative` path for NEW rows byte-identical; for a row
-whose id already exists locally an authoritative import converges it forward
-when the exported row's `state_rev` (schema 20's per-row state revision) is
-greater than the local row's — the exported counters, confidence, tags and
-`trust_score` then replace the local values in one write; an equal or lower
-revision, or a pre-schema-20 export that carries none, merges nothing (see
-the `ingest-jsonl` section of the memory skill). A peer file also may not aim
-an authority-bearing link (`contradicts`, `supports`, `updates`) at a row it
-did not author: the default lane refuses the edge and counts it in
-`authorship_refused`, `--strict` refuses the whole file.
+tombstone authority. The default lane can continue past a corrupt row.
+`--strict` makes violations fatal. The default `--trust authoritative`
+path imports new rows from a trusted export. For an existing row, a greater
+`state_rev` advances the counters, confidence, tags and trust score in one
+write when content, namespace and type match. Equal or lower revisions
+preserve local state. Pre-v20 exports read as revision zero. A peer file can
+submit an authority-bearing link (`contradicts`, `supports`, `updates`)
+only when it authored both endpoints. The default lane refuses other such
+edges and counts them in `authorship_refused`. `--strict` refuses the whole
+file.
 
 Peer mode also decides how secrets are handled (issue #505): a peer file is
 never treated as your own writing, so it always gets the `auto` secret
 policy whatever `--capture-mode` says. A credential-shaped value is redacted
-before it is stored; a value that cannot be redacted safely is refused and
-NO copy of it is written anywhere (not to the quarantine ledger either — the
-original peer file is the only copy). Other refusals, such as a secret-like
-`source_ref`, keep their redacted quarantine record so they stay reviewable
-and replayable. `--strict` refuses the whole file on an unredactable value.
+before it is stored. Rows containing values that cannot be redacted safely
+are refused without writing a quarantine copy. The original peer file
+retains the refused input. Other refusals enter the quarantine ledger only
+after their payload has been sanitized. The default lane reports dropped
+and quarantined rows separately. `--strict` refuses the whole file on an
+unredactable value.
 
 Operator-side argument values stay out of the shell (issue #517): `update`
 reads its content and source reference from `--content-file` / `--source-ref-file`

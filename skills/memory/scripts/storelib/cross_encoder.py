@@ -487,7 +487,45 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
 
     fn = _scorer_fn
     if fn is None:
-        fn = _local_scorer()
+        from managed_provider import MAX_BATCH, MAX_INPUT, ProviderError, ProviderInputError, configured, run
+        from managed_provider_http import MAX_REQUEST_BYTES
+
+        try:
+            provider = configured("reranking")
+        except ProviderError:
+            emit_reason("load-error")
+            return rows
+        if provider is None:
+            fn = _local_scorer()
+        else:
+            def score_managed(prompt, documents):
+                if (not isinstance(prompt, str) or not prompt or
+                        any(not isinstance(text, str) or not text for text in documents)):
+                    raise ProviderInputError("invalid provider text field")
+                remaining = budget_ms / 1000.0 - (now() - start)
+                if remaining <= 0:
+                    return None
+                deadline = time.monotonic() + remaining
+                scores = []
+                chunks, chunk, size = [], [], 0
+                for document in documents:
+                    # ensure_ascii JSON uses at most 12 bytes per character;
+                    # reserve space for both 1024-character instructions and
+                    # for the request envelope. Short inputs retain 16 per batch.
+                    estimate = 12 * (len(prompt[:MAX_INPUT]) + len(document[:MAX_INPUT]) + 2048) + 16
+                    if chunk and (len(chunk) == MAX_BATCH or size + estimate > MAX_REQUEST_BYTES - 8192):
+                        chunks.append(chunk)
+                        chunk, size = [], 0
+                    chunk.append(document)
+                    size += estimate
+                if chunk:
+                    chunks.append(chunk)
+                for chunk in chunks:
+                    scores.extend(run(provider, "rerank", [[prompt, text] for text in chunk],
+                                      deadline=deadline))
+                return scores
+
+            fn = score_managed
         if expired():
             emit_reason("budget-exhausted")
             return rows
@@ -519,7 +557,15 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
         scored.sort(key=lambda t: (-t[0], t[1]))
         emit_reason("applied")
         return [r for _s, _i, r in scored]
-    except Exception:
+    except Exception as exc:
+        from managed_provider import ProviderDeadlineError, ProviderInputError
+
+        if isinstance(exc, ProviderDeadlineError):
+            emit_reason("budget-exhausted")
+            return rows
+        if isinstance(exc, ProviderInputError):
+            emit_reason("invalid-score")
+            return rows
         # Degrade unconditionally — issue 8.6: missing/broken model must not
         # fail the recall that requested rerank. Additionally evict a
         # PRODUCTION scorer entry that just threw: a build that succeeds but

@@ -63,18 +63,16 @@ def _sidecar_directory(report_path: Path | None) -> Path:
 def _validate_sidecar_owner(path: Path) -> None:
     """Refuse existing sidecars unless their marker proves target ownership."""
     owner_path = path.with_suffix(path.suffix + ".owner")
-    if owner_path.exists() and not path.exists():
-        raise SidecarError(
-            "refusing pre-existing unrelated sidecar owner marker %s"
-            % owner_path)
-    if not path.exists():
+    if not path.exists() and not owner_path.exists():
         return
+    refusal = ("refusing pre-existing unrelated sidecar %s" % path if path.exists()
+               else "refusing pre-existing unrelated sidecar owner marker %s" % owner_path)
     try:
         metadata = json.loads(owner_path.read_text(encoding="ascii"))
     except (OSError, ValueError, UnicodeError):
-        raise SidecarError("refusing pre-existing unrelated sidecar %s" % path)
+        raise SidecarError(refusal)
     if metadata != {"path": str(path), "issue": 517}:
-        raise SidecarError("refusing pre-existing unrelated sidecar %s" % path)
+        raise SidecarError(refusal)
 
 
 def _write_sidecar(path: Path, value: str) -> None:
@@ -83,6 +81,9 @@ def _write_sidecar(path: Path, value: str) -> None:
     _validate_sidecar_owner(path)
     fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
     temp_path = Path(temp_name)
+    owner = path.with_suffix(path.suffix + ".owner")
+    new_owner = not owner.exists()
+    owner_installed = False
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
@@ -90,8 +91,6 @@ def _write_sidecar(path: Path, value: str) -> None:
             stream.write(value)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_path, path)
-        owner = path.with_suffix(path.suffix + ".owner")
         owner_fd, owner_temp = tempfile.mkstemp(prefix=owner.name + ".",
                                                 dir=str(owner.parent))
         try:
@@ -102,13 +101,19 @@ def _write_sidecar(path: Path, value: str) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(owner_temp, owner)
+            owner_installed = True
+            os.replace(temp_path, path)
         except BaseException:
             try:
                 os.close(owner_fd)
             except OSError:
                 pass
+            if os.path.exists(owner_temp):
+                os.unlink(owner_temp)
             raise
     except BaseException:
+        if new_owner and owner_installed:
+            owner.unlink(missing_ok=True)
         try:
             os.close(fd)
         except OSError:
@@ -121,9 +126,22 @@ def _write_sidecar(path: Path, value: str) -> None:
 def _upgrade_command(none_id: str, content: str, signal: str,
                      proof_ref: str, *, report_path: Path | None) -> dict[str, str]:
     directory = _sidecar_directory(report_path)
-    content_file = directory / (".zmem-hygiene-" + none_id + "-content.txt")
-    source_ref_file = directory / (".zmem-hygiene-" + none_id + "-source-ref.txt")
+    # Keep conventional UUID names stable, and never interpret arbitrary IDs as paths.
+    try:
+        name_id = str(uuid.UUID(none_id))
+        if name_id != none_id:
+            raise ValueError("noncanonical UUID")
+    except ValueError:
+        name_id = "sha256-" + hashlib.sha256(none_id.encode("utf-8")).hexdigest()
+    content_file = directory / (".zmem-hygiene-" + name_id + "-content.txt")
+    source_ref_file = directory / (".zmem-hygiene-" + name_id + "-source-ref.txt")
+    report_key = os.path.normcase(str(report_path.resolve())) if report_path is not None else None
     for path in (content_file, source_ref_file):
+        if report_key is not None:
+            sidecar_paths = (path, path.with_suffix(path.suffix + ".owner"))
+            if any(report_key == os.path.normcase(str(item.resolve()))
+                   for item in sidecar_paths):
+                raise SidecarError("report path aliases a hygiene sidecar")
         _validate_sidecar_owner(path)
     _write_sidecar(content_file, content)
     _write_sidecar(source_ref_file, proof_ref)
@@ -139,9 +157,9 @@ def _upgrade_command(none_id: str, content: str, signal: str,
             {"shell": "cmd", "command": rendered["action_cmd"]},
             {"shell": "PowerShell", "command": rendered["action_powershell"]},
         ]
-    elif rendered["shell"] == "both":
+    elif rendered["shell"] == "posix":
         # The POSIX form is also the control command for this host.
-        rendered["commands"] = [{"shell": "both", "command": rendered["action"]}]
+        rendered["commands"] = [{"shell": "posix", "command": rendered["action"]}]
     else:
         rendered["commands"] = [{"shell": "PowerShell",
                                  "command": rendered["action_powershell"]}]
@@ -377,6 +395,15 @@ def main(argv: list[str] | None = None) -> int:
     if not out_path.parent.is_dir():
         return _invalid()
 
+    # Validate output aliases before report generation writes any sidecars.
+    try:
+        out_resolved = os.path.normcase(str(out_path.resolve()))
+        for input_path in (snapshot, Path(args.origin_map), Path(args.evidence_map)):
+            if out_resolved == os.path.normcase(str(input_path.resolve())):
+                return _invalid()
+    except OSError:
+        return _invalid()
+
     try:
         origin_map = _load_json_no_dup_keys(Path(args.origin_map))
         evidence_map = _load_json_no_dup_keys(Path(args.evidence_map))
@@ -415,21 +442,10 @@ def main(argv: list[str] | None = None) -> int:
     except SidecarError as exc:
         print("[zmem] hygiene: %s" % exc, file=sys.stderr)
         return 2
-    except ValueError:
+    except (ValueError, OSError):
         return _invalid()
 
     report["snapshot_sha256"] = digest.hexdigest()
-
-    # Read-only safety (PR #199 review V3): the report must never destroy one
-    # of its own inputs. Refuse an --out that resolves onto the snapshot or
-    # either input map BEFORE anything is written.
-    try:
-        out_resolved = os.path.normcase(str(out_path.resolve()))
-        for input_path in (snapshot, Path(args.origin_map), Path(args.evidence_map)):
-            if out_resolved == os.path.normcase(str(input_path.resolve())):
-                return _invalid()
-    except OSError:
-        return _invalid()
 
     if args.format == "json":
         rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"

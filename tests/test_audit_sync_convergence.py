@@ -64,6 +64,7 @@ STATE_FIELDS = ("trust_score", "applied_count", "violated_count", "confidence")
 # values once per process and restores them at module teardown.
 # ---------------------------------------------------------------------------
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-503-convergence-"))
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _store_env_pin  # noqa: E402  (shared pin/restore helper)
 

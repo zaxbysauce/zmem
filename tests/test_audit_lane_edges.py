@@ -84,6 +84,9 @@ def _release_env_at_exit():
     _store_env_pin.release(_ENV_TOKEN)
 
 
+atexit.register(shutil.rmtree, _SCRATCH, ignore_errors=True)
+
+
 os.environ.update({"ZMEM_STORE": str(_SCRATCH / "store.sqlite"),
                    "ZMEM_DATA": str(_SCRATCH),
                    "ZMEM_BACKUP_DIR": str(_SCRATCH / "backups"),
@@ -143,6 +146,8 @@ def _row(mid: str, type_: str, content: str, confidence: float, **over) -> dict:
 
 
 class _LaneEdgeCase(unittest.TestCase):
+    __test__ = False
+
     """AC22 -- the derived-lane edges."""
 
     maxDiff = None
@@ -178,14 +183,14 @@ class _LaneEdgeCase(unittest.TestCase):
         return r.stdout.strip().splitlines()[-1].strip()
 
     def _add(self, tmp, type_, content, confidence=0.9, taint=None,
-             expired=False, evidence=None):
+             expired=False, evidence=None, inject_until=None):
         argv = ["add", "--namespace", NS, "--type", type_, "--content", content,
                 "--signal", "test", "--confidence", str(confidence), "--json"]
         if taint:
             argv += ["--taint", taint]
-        if expired:
+        if expired or inject_until is not None:
             argv += ["--expiry-class", "setting",
-                     "--inject-until", "2020-01-01T00:00:00Z"]
+                     "--inject-until", inject_until or "2020-01-01T00:00:00Z"]
         if evidence:
             argv += ["--evidence", evidence]
         r = self._run(tmp, *argv)
@@ -297,6 +302,41 @@ class _LaneEdgeCase(unittest.TestCase):
         self._assert_page(self._page(tmp, page_id="audit505-tainted-page"),
                           tainted, TAINTED_CONTENT, [live, tool], "(b)")
 
+    def test_historical_page_snapshot_uses_its_expiry_clock(self):
+        tmp = self.dir / "historical-page"
+        tmp.mkdir(parents=True, exist_ok=True)
+        self._init(tmp)
+        historical_expired = self._add(
+            tmp, "state", "AC22LANE historically expired source",
+            evidence=self._evidence(tmp, "historical-expired"),
+            inject_until="2099-01-01T00:00:00Z")
+        historical_live = self._add(
+            tmp, "lesson", LIVE1_CONTENT,
+            evidence=self._evidence(tmp, "historical-live"))
+        self._link(tmp, historical_expired, historical_live)
+        organized = self._run(tmp, "organize", "--belief-heads", "--force")
+        self.assertEqual(organized.returncode, 0, organized.stdout + organized.stderr)
+        historical_heads = [
+            "belief:" + head_id
+            for head_id, source_ids in self._heads(tmp).items()
+            if historical_expired in source_ids
+        ]
+        self.assertTrue(historical_heads, "the fixture must produce a derived head")
+        conn = sqlite3.connect(str(tmp / "store.sqlite"))
+        conn.row_factory = sqlite3.Row
+        try:
+            from storelib.pages import _source_rows
+            rows = _source_rows(
+                conn, query="AC22LANE", namespace=NS, tags=(),
+                as_of="2100-01-01T00:00:00Z", data_dir=str(tmp),
+                now="2100-01-01T00:00:00Z")
+        finally:
+            conn.close()
+        source_ids = {row["id"] for row in rows}
+        self.assertIn(historical_live, source_ids)
+        self.assertNotIn(historical_expired, source_ids)
+        self.assertTrue(set(historical_heads).isdisjoint(source_ids))
+
     # -- (c) tainted promote-store ---------------------------------------
     def test_promote_store_drops_the_tainted_row_and_its_associations(self):
         """A tainted row is not carried into the destination, and neither
@@ -392,10 +432,10 @@ class _LaneEdgeCase(unittest.TestCase):
             len(self._q(tmp, "SELECT id FROM memory")), 3051,
             "AC22 (e): the fixture must hold 3 051 rows (3 000 expired + 50 "
             "live + 1 eligible)")
-        started = time.time()
+        started = time.monotonic()
         pack = self._run(tmp, "export-pack", "--namespace", NS,
                          "--project-limit", "1")
-        elapsed = time.time() - started
+        elapsed = time.monotonic() - started
         self.assertEqual(
             pack.returncode, 0,
             "AC22 (e): export-pack must exit 0 for the large namespace; "
@@ -485,6 +525,7 @@ def test_virtual_taint_and_associations():
         (_LaneEdgeCase,
          "test_expired_source_row_is_not_presented_by_a_belief_head"),
         (_LaneEdgeCase, "test_tainted_row_is_not_presented_as_a_page_source"),
+        (_LaneEdgeCase, "test_historical_page_snapshot_uses_its_expiry_clock"),
         (_LaneEdgeCase,
          "test_promote_store_drops_the_tainted_row_and_its_associations"),
         (_LaneEdgeCase,

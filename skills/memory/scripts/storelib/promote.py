@@ -117,7 +117,8 @@ def promote_memory(
 ) -> None:
     """Promote high-confidence lessons to reusable SKILL.md files.
 
-    Candidates (issue #64 ladder): type=lesson, signal in (test/compile/lint),
+    Candidates (issue #64 ladder): type=lesson, not expired or tainted
+    (``untrusted_web``), signal in (test/compile/lint),
     confidence>=0.85, applied_count >= PROMOTE_APPLIED_FLOOR (3) via explicit
     `store.py feedback --applied`, violated_count == 0 (any violation blocks;
     a violated_count crossing to 2 has already dropped the row's trust_score

@@ -8,6 +8,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Opt-in managed vector providers bind hub embeddings and reranking to pinned
+  model spaces. Operators can enroll local CPU, GPU, or authenticated remote
+  backends and rebuild or roll back the live vector index (#558).
+- Prepare content embeddings before SQLite write transactions, revalidate staged
+  vectors before applying writes, and limit local write inference to one
+  process per OS user. Re-embedding applies a validated snapshot atomically
+  (#476).
+- An opt-in foreground worker reuses verified MiniLM inference for local
+  recall. Worker failure falls back to lexical recall, and writes keep the
+  local embedding pipeline (#475).
 - Local procedures can pin evidence from successful use and counterexamples,
   require approval of the exact rendered skill before installation, and archive
   stale or revoked copies while preserving operator edits (#513).
@@ -24,9 +34,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 - Schema 20 (UPGRADE-REQUIRED): every `memory` row carries `state_rev`, a
-  per-row state revision that one database trigger raises by exactly 1
-  whenever a write changes its `trust_score`, `confidence`, `applied_count`,
-  `violated_count` or `tags`; recall telemetry and rekeys do not move it.
+  per-row state revision that one database trigger raises by one when a write
+  changes its `trust_score`, `confidence`, `applied_count`, `violated_count`
+  or `tags`. A change at the integer ceiling fails with
+  `state revision exhausted`. Same-value writes,
+  recall telemetry and rekeys leave the revision unchanged.
   `SUPPORTED_SCHEMA_VERSION` and `FORWARD_COMPAT_SCHEMA_VERSION` are both
   20. OPERATOR NOTE: a client whose forward ceiling is 19 refuses a v20
   store — update every zmem client that shares a store before the first
@@ -62,8 +74,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `state_rev` is greater than the local row's, the exported counters,
   confidence, `trust_score` and tags replace the local values in one write
   and the row is relinked; an equal or lower revision, or a different
-  content, namespace or type, merges nothing. A peer import never raises a
-  local row's revision. An open episode takes the exported close payload as
+  content, namespace or type, merges nothing. Peer-supplied revisions are
+  ignored. An open episode takes the exported close payload as
   one update. The stdout summary line is unchanged; merges are reported on
   stderr. A peer file can no longer land a `type: event` row (default lane:
   refused and counted in `peer_type_refused`; `--strict`: whole file
@@ -82,8 +94,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (exit 2, nothing written). `promote-store` no longer carries an expired or
   `untrusted_web` row or anything that depends on it (expiry record, link
   edges, episode memberships), clears an episode summary that names one, and
-  reports the exclusions in `--dry-run`. `export-jsonl`, `export-dataset`
-  and backups are unchanged. A peer import now always applies the `auto`
+  reports the exclusions in `--dry-run`. Round-trip exports and backups
+  retain expired rows and their expiry records. JSONL and dataset exports
+  now carry `state_rev`. A peer import always applies the `auto`
   secret policy; a peer value that cannot be redacted is refused with no
   copy written, not even to the quarantine ledger (#505).
 - Operator commands no longer carry argument values as shell text. `update`
@@ -94,7 +107,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (it previously substituted the grounded row's content), writes the content
   and the proof reference to `.owner`-marked UTF-8 sidecars beside the report
   (or in `$ZMEM_DATA`, or the temp directory — the first plain-ASCII path)
-  and renders a command per shell (`cmd`, `PowerShell`, `both`); a pre-existing
+  and renders commands for the supported shells. A pre-existing
   file or marker that is not its own sidecar is refused. Restore's rollback
   hints are rendered per shell the same way. `purge --scrub-backups` no longer
   requires `--out-dir`: it scrubs the store's default backup directory

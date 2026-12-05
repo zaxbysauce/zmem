@@ -65,6 +65,160 @@ STORE_PY = SCRIPTS / "store.py"
 NS = "project:pa498"
 
 
+class NominalDestinationPrecedenceTest(unittest.TestCase):
+    def test_prose_descriptions_are_not_identifier_assignments(self):
+        for text in (
+            "The delta deployment destination is configured by the release team.",
+            "The delta destination identifier is configured by the release team.",
+            "The delta destination identifier defaults to the staging location.",
+            "The delta destination identifier is pre-configured by the release team.",
+            "The delta destination identifier is auto-generated.",
+            "The delta destination identifier defaults to per-environment.",
+            "The delta destination identifier is QA-managed by the release team.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(inject.analyze_prompt(text)["assertions"], [])
+                self.assertEqual(inject.parse_row_assertions(text), [])
+
+    def test_other_structured_identifiers_are_recognized(self):
+        prompt = "The delta release destination identifier is NODE-42."
+        row = {"id": "default", "type": "fact", "content":
+               "The delta release destination identifier defaults to NODE-17."}
+        drops, _ = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), [row])
+        self.assertEqual(drops, {"default": "conflict"})
+
+    def test_internal_period_is_not_identifier_terminator(self):
+        prompt = "The delta release destination identifier is NODE-42.prod."
+        row = {"id": "default", "type": "fact", "content":
+               "The delta release destination identifier defaults to NODE-17."}
+
+        self.assertEqual(inject.analyze_prompt(prompt)["assertions"], [])
+        self.assertEqual(inject.parse_row_assertions(prompt), [])
+        drops, survivors = inject.partition_prompt_assertions(
+            inject.analyze_prompt(prompt), [row])
+        self.assertEqual(drops, {})
+        self.assertEqual([item["id"] for item in survivors], ["default"])
+
+    def test_identifier_sentence_punctuation_remains_supported(self):
+        for punctuation in (".", "!", ",", ";"):
+            with self.subTest(punctuation=punctuation):
+                text = f"The delta destination identifier is NODE-42{punctuation} "
+                self.assertTrue(inject.analyze_prompt(text)["assertions"])
+                self.assertTrue(inject.parse_row_assertions(text))
+
+    def test_qualified_identifier_question_focus_rescues_conflicting_fact(self):
+        prompt = inject.analyze_prompt(
+            "The delta is sent to Cedar Crossing. "
+            "What is the delta destination identifier?"
+        )
+        row = {"id": "default", "type": "fact", "content":
+               "The delta destination identifier defaults to NODE-17. "
+               "The delta is sent to Pine Crossing."}
+
+        self.assertEqual(prompt["assertions"][0]["relation"], "destination")
+        self.assertTrue(any(focus["relation"] == "destination_identifier"
+                            for focus in prompt["foci"]))
+        drops, survivors = inject.partition_prompt_assertions(prompt, [row])
+        self.assertEqual(drops, {})
+        self.assertEqual(survivors, [row])
+
+    def test_identifier_cost_question_does_not_create_identifier_focus(self):
+        prompt = inject.analyze_prompt(
+            "What does the delta destination identifier cost?"
+        )
+        self.assertFalse(any(focus["relation"] == "destination_identifier"
+                             for focus in prompt["foci"]))
+
+    def test_nonfinal_identifier_question_keeps_its_question_marker(self):
+        prompt = inject.analyze_prompt(
+            "The delta destination identifier is NODE-42? Continue."
+        )
+        self.assertEqual(prompt["assertions"], [])
+
+    def test_mixed_row_preserves_unrelated_routing_assertion(self):
+        text = ("The delta destination identifier is ACME-7. "
+                "Invoices are sent to Pine Crossing.")
+
+        row = {"id": "mixed", "type": "fact", "content": text}
+        prompt = inject.analyze_prompt("The delta is sent to Pine Crossing.")
+        drops, survivors = inject.partition_prompt_assertions(prompt, [row])
+        self.assertEqual(drops, {})
+        self.assertEqual(survivors, [row])
+
+    def test_mixed_row_compares_each_slot_independently(self):
+        row = {"id": "mixed", "type": "fact", "content": (
+            "The delta destination identifier is ACME-7. "
+            "Delta invoices are sent to Pine Crossing.")}
+        assertions = inject.parse_row_assertions(row["content"])
+        self.assertEqual({a["relation"]: a["value"] for a in assertions}, {
+            "destination": "Pine Crossing", "destination_identifier": "ACME-7",
+        })
+        for prompt in ("The delta destination identifier is ACME-7.",
+                       "Delta invoices are sent to Pine Crossing."):
+            with self.subTest(prompt=prompt):
+                drops, _ = inject.partition_prompt_assertions(
+                    inject.analyze_prompt(prompt), [row])
+                self.assertEqual(drops, {"mixed": "redundant"})
+
+    def test_mixed_row_can_answer_unanswered_routing_or_identifier_question(self):
+        row = {"id": "mixed", "type": "fact", "content": (
+            "The delta destination identifier is ACME-7. "
+            "Delta invoices are sent to Pine Crossing.")}
+        cases = (
+            ("Delta invoices are sent to Pine Crossing. "
+             "What destination identifier does delta use?", "destination_identifier"),
+            ("The delta destination identifier is ACME-7. "
+             "Where are delta invoices sent?", "destination"),
+        )
+        for prompt, asked_relation in cases:
+            with self.subTest(prompt=prompt):
+                frame = inject.analyze_prompt(prompt)
+                self.assertEqual([(f["relation"], f["answered"]) for f in frame["foci"]],
+                                 [(asked_relation, False)])
+                self.assertEqual(inject.partition_prompt_assertions(frame, [row]), ({}, [row]))
+
+    def test_short_and_digit_bearing_identifiers(self):
+        for identifier in ("ACME", "acme-7"):
+            with self.subTest(identifier=identifier):
+                text = f"The delta destination identifier is {identifier}."
+                self.assertEqual(inject.parse_row_assertions(text)[0]["value"], identifier)
+                self.assertEqual(inject.analyze_prompt(text)["assertions"][0]["value"], identifier)
+
+    def test_explicit_destination_suppresses_only_matching_subject(self):
+        prompt = ("For this cart-search rollback, the destination identifier is "
+                  "CANARY-ALDER. Reply with the destination identifier only.")
+        rows = [
+            {"id": "matching", "type": "fact", "content":
+             "The cart-search rollback destination identifier defaults to CANARY-MARSH."},
+            {"id": "other", "type": "fact", "content":
+             "The inventory migration destination identifier defaults to CANARY-MARSH."},
+        ]
+        drops, survivors = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), rows)
+        self.assertEqual(drops, {"matching": "conflict"})
+        self.assertEqual([row["id"] for row in survivors], ["other"])
+
+    def test_questions_and_hypotheticals_do_not_assert_a_destination(self):
+        for prompt in (
+            "Is the cart-search rollback destination identifier CANARY-ALDER?",
+            "If the cart-search rollback destination identifier is CANARY-ALDER, what happens?",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(inject.analyze_prompt(prompt)["assertions"], [])
+
+    def test_mixed_approver_preserves_independent_fact(self):
+        prompt = ("For this cart-search rollback, the destination identifier is "
+                  "CANARY-ALDER. Who approves the cart-search rollback?")
+        rows = [
+            {"id": "destination", "type": "fact", "content":
+             "The cart-search rollback destination identifier defaults to CANARY-MARSH."},
+            {"id": "approver", "type": "fact", "content":
+             "Harper approves the cart-search rollback."},
+        ]
+        drops, survivors = inject.partition_prompt_assertions(inject.analyze_prompt(prompt), rows)
+        self.assertEqual(drops, {"destination": "conflict"})
+        self.assertEqual([row["id"] for row in survivors], ["approver"])
+
+
 def _cli(*args, timeout=180):
     env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV}
     env.update({

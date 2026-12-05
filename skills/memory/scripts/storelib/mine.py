@@ -2498,14 +2498,15 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             assoc_skipped.append(table)
             continue
         srows = sconn_read(table, common)
-        episode_clear_ids: set[str] = set()
+        episode_clear_ids: dict[str, str] = {}
         if table == "episode":
             source_episode_cols = sconn_cols_cache[table]
             if "summary_memory_id" in source_episode_cols:
                 episode_id_index = source_episode_cols.index("id")
                 source_summary_index = source_episode_cols.index("summary_memory_id")
                 episode_clear_ids = {
-                    srow[episode_id_index] for srow in assoc_rows[table]
+                    srow[episode_id_index]: srow[source_summary_index]
+                    for srow in assoc_rows[table]
                     if srow[source_summary_index] in excluded_ids
                 }
             summary_index = common.index("summary_memory_id") if "summary_memory_id" in common else None
@@ -2518,17 +2519,21 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
         pk_idxs = [common.index(c) for c in pk if c in common]
         for srow in srows:
             if table == "episode" and srow[common.index("id")] in episode_clear_ids:
+                episode_id = srow[common.index("id")]
+                excluded_summary_id = episode_clear_ids[episode_id]
                 existing_episode = conn.execute(
-                    "SELECT 1 FROM episode WHERE id=?",
-                    (srow[common.index("id")],)).fetchone()
-                if existing_episode:
+                    "SELECT summary_memory_id FROM episode WHERE id=?",
+                    (episode_id,)).fetchone()
+                if (existing_episode
+                        and existing_episode[0] == excluded_summary_id):
                     if dry_run:
                         tallies["episode_summary_cleared"] = tallies.get(
                             "episode_summary_cleared", 0) + 1
                     else:
                         conn.execute(
-                            "UPDATE episode SET summary_memory_id='' WHERE id=?",
-                            (srow[common.index("id")],))
+                            "UPDATE episode SET summary_memory_id='' "
+                            "WHERE id=? AND summary_memory_id=?",
+                            (episode_id, excluded_summary_id))
                         from storelib.schema import _commit
                         _commit(conn)
                 # Existing destination episodes retain all unrelated history.

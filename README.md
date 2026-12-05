@@ -1186,6 +1186,10 @@ Embedding model (the model file is gitignored; these control how/whether it is o
 | `ZMEM_MODEL_AUTODOWNLOAD` | Set `1` to attempt a lazy download of the embedding model when absent. Defaults to `0` (off; the download is opt-in and the CI sets it to `0`). | `0` |
 | `ZMEM_MODEL_URL` | URL fetched for the lazy download. The default Xenova export is NOT byte-identical to the pinned checksum (`_MODEL_SHA256` in `embeddings.py`, a deliberately hard-coded trust root — there is no env override for it); see the PLAN.md §7-P10 known gap. | Xenova HF URL |
 | `ZMEM_MODELS_DIR` | Override the directory holding `minilm.onnx` (+ tokenizer/config). | `<checkout>/skills/memory/models` |
+| `ZMEM_EMBEDDING_WORKER` | Set `1` to use the [local embedding worker](docs/EMBEDDING-WORKER.md) for recall queries. | Off |
+| `ZMEM_WRITE_EMBEDDING_WORKER` | Set `1` to use the local embedding worker for eligible write vector preparation. If it is unavailable, the writer tries local inference before opening the database transaction. | Off |
+| `ZMEM_EMBEDDING_WORKER_DIR` | Absolute path to the worker's private discovery directory. Use the same path in the worker and recall client. | `~/.zmem-embedding-worker` |
+| `ZMEM_EMBEDDING_WORKER_TRACE` | Set `1` to report successful worker use on stderr. Fallback reasons are reported by default. | Off |
 
 MCP server:
 
@@ -1289,15 +1293,20 @@ is omitted for legacy callers.
 
 The host tool (ZCode / Claude Code / Codex) discovers new versions by comparing
 the `version` field in your installed plugin manifest against the marketplace
-entry. Releases are **cut automatically**: whenever a version bump merges to
-main, the [Release workflow](.github/workflows/release.yml) verifies that every
-host-facing manifest agrees on the version and that
-[`CHANGELOG.md`](CHANGELOG.md) carries the matching section, then tags the
-merge commit and publishes the GitHub Release with those notes. A merge
-without a version bump publishes nothing; a partial bump, a bump without
-its changelog section, or a CHANGELOG whose dated release headings violate
-the heading contract (a duplicated release version, or headings that are not
-strictly descending newest-first) fails the workflow.
+entry. The configured Release App opens a release PR for maintainers to
+[prepare and review](docs/release-please.md). The release proposal job waits for
+the publisher in the [Release workflow](.github/workflows/release.yml) to
+successfully reconcile `main`. The publisher checks manifest parity, the matching
+[CHANGELOG section](CHANGELOG.md), and release evidence on the exact main
+commit before publishing the tag, notes, and verified manifest asset.
+
+The publisher rejects partial version bumps, a missing matching changelog
+section, duplicate release headings, or headings that are not newest-first in
+descending version order. A normal merge with no version bump creates no new
+release candidate, though the workflow run can still reconcile a previously
+pending candidate. If no candidate is ready after reconciliation, no new
+release is published. For an irreparably invalid merge, follow the
+[unpublished candidate recovery procedure](docs/release-please.md#recover-an-unpublished-candidate).
 
 To pick up a new release:
 
@@ -1323,7 +1332,8 @@ Notes:
 A version string cannot tell you which code is actually running: a partially
 refreshed plugin cache can serve different bytes under the same `version`. Since
 0.17.0 every release ships `release-manifest.json` — a sha-256 content hash of
-the runtime surface (`hooks/**`, `skills/memory/scripts/**`, `skills/**/SKILL.md`,
+the runtime surface (`hooks/**`, `skills/memory/scripts/**`,
+`skills/memory/references/**`, `skills/**/SKILL.md`,
 `hermes-plugin/**`, `scripts/**` — the last joined in 0.18.0 so the canary is
 integrity-visible — plus every version-bearing host manifest
 `plugin.json`/`plugin.yaml`/`marketplace.json` outside the test fixtures,
@@ -1589,8 +1599,8 @@ ships the type — cards are born only through the refresh path. Since 0.107.0
 live in `user:global` with `source_ref=card:<entity_id>`, are written only by
 `store.py entity-card build|refresh` and the organize cadence sweep, and every
 interactive add surface (CLI `add --type`, the Hermes/MCP add tools, jsonl
-ingest) refuses the type. See skills/memory/SKILL.md (entity cards) for the
-rendering, provenance, refresh lifecycle, and same-fence recall suppression.
+ingest) refuses the type. See the [entity card guidance](skills/memory/references/historical-overlay.md)
+for rendering, provenance, refresh lifecycle, and same-fence recall suppression.
 
 ### Entity classification, reclassification and lane weights (issue #176)
 
@@ -2068,6 +2078,9 @@ long-lived recall callers (the Workstream V embedding worker, in-process
 selector consumers, eval harnesses). Telemetry (retrieval/surfaced counters),
 `_capture` population, and stdout output are replayed identically on hits.
 
+For an opt-in foreground session shared across local recall processes, see
+[Local recall embedding worker](docs/EMBEDDING-WORKER.md).
+
 **To enable embeddings:**
 
 1. Make sure the embedding + vector-recall runtime is installed in the Python
@@ -2122,6 +2135,9 @@ lose semantic recall.
    profiles"); profiles are selected with `ZMEM_EMBED_PROFILE`.
    `--profile` requires `--all`: without it the command refuses with exit 2
    rather than silently doing nothing.
+
+Operators can also opt in to [managed vector providers](docs/MANAGED-VECTOR-PROVIDERS.md)
+on the authoritative hub for versioned local CPU, GPU, or remote inference.
 
    Shipped profiles: `minilm` (all-MiniLM-L6-v2 ONNX, 384-d,
    checksum-pinned) and `fake` (16-d deterministic placeholders for

@@ -282,6 +282,9 @@ SUPPORTED_SCHEMA_VERSION = 20
 # SUPPORTED and FORWARD_COMPAT the client prints a one-time stderr NOTICE and
 # proceeds; above FORWARD_COMPAT it still refuses (ZMEM_ALLOW_NEWER_SCHEMA=1
 # overrides, at the operator's own risk).
+# v20 adds a defaulted memory column and trigger. A maintenance client must
+# independently verify its own SQL before raising its ceiling; deployed v19
+# clients still refuse v20 stores.
 FORWARD_COMPAT_SCHEMA_VERSION = 20
 # (PR #385 review F-1, 2026-10-18) held FORWARD at 15 across the v17 bump
 # because that bump was STAMP-ONLY, not additive: there was nothing an older
@@ -307,6 +310,7 @@ SCHEMA_VERSION_KEY = "schema_version"
 # silently truncating it (#36 M17 unified the cap; #37 L8 made the local Hermes
 # path enforce it). Edit HERE and every consumer stays in sync.
 MAX_CONTENT_CHARS = 65536
+MANAGED_EMBEDDING_MARKER_PREFIX = "zmem-space-v1:"
 
 # Largest per-row state revision (`memory.state_rev`, schema v20) any lane
 # accepts. A revision is stored in a SQLite INTEGER column, so a larger value

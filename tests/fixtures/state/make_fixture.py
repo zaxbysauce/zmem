@@ -2,7 +2,7 @@
 
 Contract step 12 (zaxbysauce/zmem#173) fixes every literal below: three
 `state` rows (endpoint / setting / metric), their UUID-shaped ids, and their
-expiry timestamps. This script seeds them into a fresh v15 store through the
+expiry timestamps. This script seeds them into a fresh store through the
 REAL writer (so the side-table rows come from the same code path production
 uses), exports `expiry.jsonl`, ingests that file into a SECOND fresh store,
 and exports again as `expected.json` — the canonical round-trip oracle that

@@ -29,12 +29,6 @@ Legs:
       an orphan owner marker must be REFUSED (exit 2, nothing written, the
       pre-existing bytes untouched); (own-d) a target-owned pair is REPLACED.
 
-SCOPE FACT (leg (d), NOT asserted here): ``update --content X --content -``
-is accepted by argparse today (the last value wins) and the update LANDS a
-row with EMPTY content -- base rc=0, a new live row is written.  The mutual
-exclusion the contract wants cannot be expressed without knowing the new flag
-name, so this file records the observation instead of freezing it.
-
 Every leg drives the REAL ``store.py`` CLI in child processes against
 throwaway stores; the module pins the store env BEFORE any storelib import.
 Run: python -X utf8 tests/test_audit_operator_channel.py
@@ -68,6 +62,7 @@ LONG_CONTENT = (("audit517 long content caf\u00e9 \u4e2d\u6587 \"quoted\" "
 # Module-top env pin (before ANY storelib import -- storelib freezes
 # STORE_PATH at first import).
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-517-operator-"))
+atexit.register(shutil.rmtree, _SCRATCH, True)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _store_env_pin  # noqa: E402  (shared pin/restore helper)
 
@@ -133,9 +128,9 @@ class _OperatorCase(unittest.TestCase):
         self._seq = 0
 
     def _run(self, store_path, *args, backup_dir=None):
-        return subprocess.run([PY, "-X", "utf8", str(STORE_PY), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, env=_child_env(store_path, backup_dir), timeout=300)
+        return subprocess.run([PY, "-X", "utf8", str(STORE_PY), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", env=_child_env(store_path, backup_dir), timeout=300)
     def _run_with(self, store_path, store_py, *args):
-        return subprocess.run([PY, "-X", "utf8", str(store_py), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, env=_child_env(store_path), timeout=300)
+        return subprocess.run([PY, "-X", "utf8", str(store_py), *args], cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8", env=_child_env(store_path), timeout=300)
 
     def _init(self, store_path):
         r = self._run(store_path, "init")
@@ -188,7 +183,7 @@ class _OperatorCase(unittest.TestCase):
             script = paste / ("paste-%d.cmd" % self._seq)
             script.write_bytes((command + "\r\n").encode(self._oem_encoding(), errors="replace"))
             argv = ["cmd.exe", "/d", "/s", "/c", str(script)]
-        return subprocess.run(argv, cwd=str(work), capture_output=True, text=True, env=_child_env(store_path), timeout=300, input=stdin_text)
+        return subprocess.run(argv, cwd=str(work), capture_output=True, text=True, encoding="utf-8", env=_child_env(store_path), timeout=300, input=stdin_text)
 
     def _updated(self, store_path, none_id):
         return self._q(store_path, "SELECT id, content FROM memory WHERE superseded_at IS NULL AND update_of=?", (none_id,))
@@ -236,14 +231,16 @@ class _ShellChannelCase(_OperatorCase):
     def _exercise(self, store_path, store_py, none_content, proof_ref):
         """Read the report, execute EVERY offered command in BOTH shells."""
         none_id, entry = self._fixture(store_path, store_py, none_content, proof_ref)
-        commands = [s for s in _strings(entry) if " update " in s]
+        commands = entry["commands"]
         self.assertTrue(commands, "AC20: the hygiene action must offer at least one runnable command; the entry was %r" % (entry,))
         pristine = store_path.parent / "pristine.sqlite"
         self._pristine(store_path, pristine)
         work = store_path.parent
         results = []
-        for command in commands:
-            for shell in ("powershell", "cmd"):
+        for item in commands:
+            command = item["command"]
+            shells = ("powershell", "cmd") if item["shell"] == "both" else (item["shell"].lower(),)
+            for shell in shells:
                 self._restore(store_path, pristine)
                 r = self._paste(store_path, work, command, shell, none_content)
                 rows = self._updated(store_path, none_id)
@@ -304,7 +301,7 @@ class _ShellChannelCase(_OperatorCase):
         content = "audit517 posix target content"
         none_id, entry = self._fixture(store, STORE_PY, content,
                                        "session:audit517")
-        commands = [s for s in _strings(entry) if " update " in s]
+        commands = [item["command"] for item in entry["commands"] if item["shell"] == "posix"]
         self.assertTrue(commands, "AC20 (posix): the hygiene action must offer at least one runnable command; the entry was %r" % (entry,))
         pristine = store.parent / "pristine.sqlite"
         self._pristine(store, pristine)
@@ -313,7 +310,7 @@ class _ShellChannelCase(_OperatorCase):
             self._restore(store, pristine)
             script = store.parent / "paste.sh"
             script.write_text(command + "\n", encoding="utf-8", newline="\n")
-            r = subprocess.run(["/bin/sh", str(script)], cwd=str(store.parent), capture_output=True, text=True, env=_child_env(store), timeout=300, input=content)
+            r = subprocess.run(["/bin/sh", str(script)], cwd=str(store.parent), capture_output=True, text=True, encoding="utf-8", env=_child_env(store), timeout=300, input=content)
             rows = self._updated(store, none_id)
             if r.returncode == 0 and rows and rows[0][1] == content:
                 delivered.append(command)

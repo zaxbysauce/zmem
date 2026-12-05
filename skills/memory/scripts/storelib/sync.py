@@ -5,6 +5,7 @@ import calendar
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -26,6 +27,7 @@ from storelib.entity import link_memory_entities, relink_memory, split_tag_token
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
 from storelib.state_expiry import validate_inject_until
+from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
 from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
 # payloads. storelib.knowledge imports storelib.write only, so this import
@@ -62,12 +64,10 @@ def _pack_query(conn: sqlite3.Connection, namespace: str, limit: int, min_confid
     before the last selected eligible row remain in the render stream (#443).
     """
     if limit <= 0:
-        return []
+        return
     from storelib.recall import _annotate_expiry, derived_lane_ineligible
 
-    selected: list[dict] = []
-    withheld_rows: list[dict] = []
-    encountered = 0
+    selected = 0
     last = None
     while True:
         where = (
@@ -100,27 +100,15 @@ def _pack_query(conn: sqlite3.Connection, namespace: str, limit: int, min_confid
         for row in raw_page:
             if derived_lane_ineligible(row) is not None:
                 continue
-            normalized_content = _normalize_content(row.get("content"))
-            rank = encountered
-            encountered += 1
             row = _withhold_pack_rows([row])[0]
-            row["_pack_normalized_content"] = normalized_content
-            row["_pack_rank"] = rank
-            if row.get("withheld_for_secret"):
-                withheld_rows.append(row)
-            elif len(selected) < limit:
-                selected.append(row)
-        if len(selected) >= limit:
-            break
+            if not row.get("withheld_for_secret"):
+                row["_pack_normalized_content"] = _normalize_content(row.get("content"))
+                selected += 1
+            yield row
+            if selected >= limit:
+                return
         if len(raw_page) < 500:
             break
-    if len(selected) < limit:
-        # At exhaustion there was no later eligible row to truncate marker rows.
-        return sorted(selected + withheld_rows, key=lambda row: row["_pack_rank"])
-    last_rank = selected[-1]["_pack_rank"]
-    return sorted((row for row in selected + withheld_rows
-                   if row.get("_pack_rank", 0) <= last_rank),
-                  key=lambda row: row["_pack_rank"])
 
 
 PACK_WITHHELD_MARKER = "[WITHHELD: SECRET]"
@@ -188,13 +176,11 @@ def _render_pack(namespace: str, store_path: str, project_rows, global_rows, max
 
     def _emit_section(title: str, rows, *, project: bool) -> None:
         lines.append(f"## {title}")
-        if not rows:
-            lines.append("(none)")
-            lines.append("")
-            return
+        any_row = False
         for row in rows:
+            any_row = True
             normalized = row.get("_pack_normalized_content")
-            if not project and normalized in rendered_project_content:
+            if not project and normalized is not None and normalized in rendered_project_content:
                 continue
             # #443 AC3: a withheld row renders the shared marker in place of
             # its content -- never dropped, never truncated, never raw.
@@ -214,6 +200,8 @@ def _render_pack(namespace: str, store_path: str, project_rows, global_rows, max
             lines.append(bullet)
             if project and normalized is not None:
                 rendered_project_content.add(normalized)
+        if not any_row:
+            lines.append("(none)")
         lines.append("")
 
     _emit_section("Project knowledge", project_rows, project=True)
@@ -245,7 +233,12 @@ def cmd_export_pack(
     global_rows = ([] if global_limit <= 0 else
                    _pack_query(conn, GLOBAL_NAMESPACE, global_limit,
                                min_confidence))
-    if not project_rows and not global_rows:
+    project_iter, global_iter = iter(project_rows), iter(global_rows)
+    project_first = next(project_iter, None)
+    global_first = next(global_iter, None)
+    project_rows = itertools.chain(() if project_first is None else (project_first,), project_iter)
+    global_rows = itertools.chain(() if global_first is None else (global_first,), global_iter)
+    if project_first is None and global_first is None:
         # #443 AC3: the refusal line is a render arm too -- a credential-shaped
         # namespace must not echo verbatim on stderr (critic-reproduced).
         print(
@@ -992,6 +985,10 @@ def apply_trust_policy(row: dict, policy, *, caller_source_ref=None,
     or confidence can never launder onto an existing row via merge.
     """
     changed = False
+    # A peer cannot claim authority over the local revision sequence.
+    if row.get("state_rev", 0) != 0:
+        row["state_rev"] = 0
+        changed = True
     # taint: peers may never ship trusted_internal.
     if row.get("taint") == "trusted_internal":
         row["taint"] = "untrusted_tool"
@@ -1652,9 +1649,10 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                  preserve_ids: bool = False,
                  quarantine_ledger: bool = True,
                  merge_existing: bool = False,
-    peer_import: bool = False,
-    merge_stats: dict | None = None,
-    source_changes: list | None = None) -> str:
+                 peer_import: bool = False,
+                 merge_stats: dict | None = None,
+                 source_changes: list | None = None,
+                 prepared=None) -> str:
     """Apply one VALIDATED JSONL sync row (a _validate_sync_row result) to the
     local store.
 
@@ -1714,17 +1712,38 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
     # restores event history; it does not re-run the events).
     applied_count = obj.get("applied_count", 0)
     violated_count = obj.get("violated_count", 0)
-    state_rev = obj.get("state_rev", 0)
+    state_rev = 0 if peer_import else obj.get("state_rev", 0)
 
-    # Existing-local-row short-circuit FIRST (issue #35 refinement): an id
-    # already present locally is NEVER content-overwritten by a sync import --
-    # the only thing it can receive is a tombstone. So resolve that path before
-    # paying for capture policy (which only matters for rows we will actually
-    # INSERT). This read-only SELECT runs under the writer lease held for the
-    # whole ingest command, so there is no concurrent-writer race between this
-    # probe and the BEGIN below. Capture policy thus applies ONLY to genuinely
-    # new rows (live inserts + tombstoned-history inserts) -- exactly the rows
-    # whose content/tags/source_ref will be written to disk.
+    # Stage inference before obtaining SQLite's writer lock.  These reads are
+    # only an optimization: the row and purge checks are repeated under the
+    # lock below.  Run exactly the same capture policy first so unsanitized
+    # auto-capture content is never sent to the embedding provider.
+    if (prepared is None and not conn.in_transaction and not superseded_at
+            and not preserve_ids and not obj.get("_peer_no_dedup")
+            and not _has_knowledge_prefix(source_ref)):
+        preexisting = conn.execute(
+            "SELECT 1 FROM memory WHERE id=?", (mid,),
+        ).fetchone()
+        if preexisting is None and not _is_purged(conn, mid):
+            try:
+                effective, _, _, _ = apply_capture_policy(
+                    content=content, source_ref=source_ref, tags=tags,
+                    capture_mode=capture_mode,
+                )
+            except CapturePolicyRefusal:
+                # The normal locked path owns refusal/quarantine accounting.
+                pass
+            else:
+                if len(effective) <= INGEST_MAX_CONTENT_CHARS:
+                    from storelib import write as _write
+                    prepared = prepare_embedding(
+                        conn, effective, embeddings_module=_write._embeddings,
+                    )
+
+    # Resolve existing ids before applying the new-row policy. Only a permitted
+    # tombstone or a newer authoritative state revision can change an existing
+    # row, and state convergence preserves its identity and lineage.
+    # The earlier probe only avoids preparing vectors for rows already present.
     started_tx = False
     try:
         if not conn.in_transaction:
@@ -1741,7 +1760,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             # Issue #503: peer rows remain skips; authoritative existing ids
             # converge only the approved state fields, never row identity or lineage.
             if (merge_existing and not peer_import and not superseded_at
-                    and local["superseded_at"] is None):
+                    and local["superseded_at"] is None
+                    and not _has_knowledge_prefix(local["source_ref"])):
                 if (_normalize_content(content) !=
                         _normalize_content(local["content"] or "")
                         or namespace != local["namespace"]
@@ -1754,7 +1774,23 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     local_rev = local["state_rev"] or 0
                     if incoming_rev > local_rev:
                         local_tags = local["tags"] or ""
-                        incoming_tags = tags or ""
+                        try:
+                            _, _, incoming_tags, merge_warnings = apply_capture_policy(
+                                content="", source_ref="", tags=tags or "",
+                                capture_mode=capture_mode)
+                        except CapturePolicyRefusal as exc:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            print(f"[zmem] ingest-jsonl: refused merge for {mid}: {exc}",
+                                  file=sys.stderr)
+                            return "capture_refused"
+                        for warning in merge_warnings:
+                            print(f"[zmem] ingest-jsonl: capture policy: {warning['message']}",
+                                  file=sys.stderr)
+                        if len(incoming_tags) > INGEST_MAX_TAGS_CHARS:
+                            if started_tx and conn.in_transaction:
+                                conn.rollback()
+                            return "capture_refused"
                         values = (
                             applied_count,
                             violated_count,
@@ -1898,9 +1934,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                           file=sys.stderr)
                     return "quarantined"
                 try:
-                    quarantine_import_row(
+                    target = quarantine_import_row(
                         os.path.dirname(STORE_PATH), obj, reason=exc.reason,
                         peer_import=peer_import)
+                    if target is None:
+                        print(f"[zmem] ingest-jsonl: dropped peer row {mid} under capture policy",
+                              file=sys.stderr)
+                        return "dropped"
                 except OSError as q_exc:
                     print(f"[zmem] ingest-jsonl: quarantine write failed for "
                           f"row {mid}: {q_exc}", file=sys.stderr)
@@ -2002,9 +2042,14 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
             # unverified row; the handler's relink owns folding them later.
             existing, _sim, emb = None, None, None
         else:
+            if prepared is None:
+                raise VectorPreparationUnavailable(
+                    "ingest dedup requires an embedding prepared before the "
+                    "caller-owned transaction; retry with a prepared embedding"
+                )
             existing, _sim, emb, _legacy_det = _detect_duplicate_subject(
                 conn, content, namespace, dedup_cache=dedup_cache,
-                tags=tags, type_=type_,
+                tags=tags, type_=type_, prepared=prepared,
             )
             if _legacy_det and existing is not None:
                 # Legacy 4-arg detector (patched stub): apply the issue #376
@@ -2148,7 +2193,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
         shash = ""
         emb_model = (
-            _profiles.embedding_model_name(_profiles.resolve_active_profile())
+            _profiles.embedding_model_name(prepared.profile)
             if emb is not None
             else ""
         )
@@ -2157,7 +2202,12 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
         # _detect_duplicate so a no-op duplicate add cannot consume the one-time
         # flag). See _warn_degraded_embeddings_once.
         if emb is None:
-            _warn_degraded_embeddings_once(content)
+            _warn_degraded_embeddings_once(
+                content,
+                managed_ingest=((os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
+                                and (prepared is None or (prepared.availability or {}).get("reason") == "managed_ingest")),
+                diagnostic=prepared.availability if prepared is not None else None,
+            )
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,
@@ -2251,7 +2301,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
 def _detect_duplicate_subject(
     conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None,
+    tags=None, type_=None, prepared=None,
 ):
     """Issue #376: call the currently-installed ``_detect_duplicate`` with
     identity inputs when its signature accepts them.
@@ -2268,7 +2318,7 @@ def _detect_duplicate_subject(
     from storelib.write import call_detect_duplicate
     existing, sim, emb, legacy = call_detect_duplicate(
         _detect_duplicate, conn, content, namespace, dedup_cache=dedup_cache,
-        tags=tags, type_=type_, emit=True,
+        tags=tags, type_=type_, emit=True, prepared=prepared,
     )
     return existing, sim, emb, legacy
 
@@ -3050,6 +3100,8 @@ def cmd_ingest_jsonl_strict(
             allow_tombstones=allow_tombstones, capture_mode=capture_mode,
             trust_policy=trust_policy,
         )
+    except (StalePreparedEmbedding, VectorPreparationUnavailable):
+        raise
     except _MemoryEvidenceEndpointMissing as exc:
         print(
             f"[zmem] ingest-jsonl: line {exc.lineno}: memory_evidence endpoint not found",
@@ -3125,6 +3177,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 capture_mode=capture_mode,
                 trust_policy=trust_policy,
             )
+        except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            raise
         except _MemoryEvidenceEndpointMissing as e:
             print(
                 f"[zmem] ingest-jsonl: line {e.lineno}: memory_evidence endpoint not found",
@@ -3251,6 +3305,7 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     authorship_refused = 0
     capture_refused = 0
     quarantined = 0
+    dropped = 0
     quarantine_failed = 0
     links_added = links_skipped = 0
     first_refused_id = None
@@ -3538,31 +3593,20 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 except CapturePolicyRefusal as exc:
                     if (exc.reason in QUARANTINE_REASONS
                             and _normalize_capture_mode(capture_mode) == "auto"):
+                        # Preserve safe quarantine records, sanitizing every
+                        # field and dropping any unredactable peer payload.
+                        obj["source_ref"] = _row_ref_original or ""
                         try:
-                            # Issue #378 ADV5: the ledger entry keeps the
-                            # PRE-policy row (the contract above — "the
-                            # original is what was refused"), so restore the
-                            # original ref the refusal is about before the
-                            # quarantine snapshot, instead of recording the
-                            # clean caller override. PR #393 review V7: the
-                            # restored value is REDACTED first — the ledger
-                            # is a durable 0600 file and must not become a
-                            # cleartext copy of the credential shape the
-                            # policy just refused; the redacted ref keeps
-                            # the forensic shape without the secret.
-                            # redact_text returns (text, count) — unpack it
-                            # (review round 2: the tuple leaked into the
-                            # ledger as a JSON array and broke re-ingest).
-                            _redacted_ref, _n = redact_text(
-                                _row_ref_original or "")
-                            obj["source_ref"] = _redacted_ref
-                            if exc.reason != REASON_UNREDACTABLE_SECRET:
-                                quarantine_import_row(
-                                    os.path.dirname(STORE_PATH), obj,
-                                    reason=exc.reason, peer_import=True)
-                            quarantined += 1
+                            target = quarantine_import_row(
+                                os.path.dirname(STORE_PATH), obj,
+                                reason=exc.reason, peer_import=True)
                         except OSError:
                             quarantine_failed += 1
+                        else:
+                            if target is None:
+                                dropped += 1
+                            else:
+                                quarantined += 1
                     else:
                         capture_refused += 1
                     continue
@@ -3599,6 +3643,9 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                                       merge_existing=True,
                                       peer_import=trust_policy is not None,
                                       merge_stats=merge_stats)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                # Retryable inference failures do not make the input malformed.
+                raise
             except Exception as e:
                 # A row that raises mid-apply must not abort the file and silently
                 # drop every row after it. Roll back first: _ingest_row commits at
@@ -3661,6 +3708,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                 capture_refused += 1
             elif outcome == "quarantined":
                 quarantined += 1
+            elif outcome == "dropped":
+                dropped += 1
             elif outcome == "quarantine_failed":
                 quarantine_failed += 1
             elif outcome == "deduped":
@@ -3742,8 +3791,12 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
         # JSONL (one line per row under <data>/quarantine/) — durable, not a
         # silent drop. One summary note, same noise policy as above.
         print(f"[zmem] ingest-jsonl: quarantined {quarantined} row(s) under the "
-              f"capture policy (auto mode); the original rows are recorded under "
+              f"capture policy (auto mode); quarantine records are stored under "
               f"the store's quarantine/ directory for operator review.", file=sys.stderr)
+
+    if dropped:
+        print(f"[zmem] ingest-jsonl: dropped {dropped} peer row(s) under the capture policy",
+              file=sys.stderr)
 
     if quarantine_failed:
         print(f"[zmem] ingest-jsonl: quarantine write FAILED for "
@@ -4002,7 +4055,7 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
              f"authorship_refused={authorship_refused} "
              f"trust_clamped={trust_clamped}"
              if trust_policy is not None else "")
-          + (f" peer_type_refused={peer_type_refused}"
+          + (f" dropped={dropped} peer_type_refused={peer_type_refused}"
              if trust_policy is not None else ""))
     if decode_error is not None:
         return 2

@@ -125,6 +125,18 @@ class HealthHelperCITest(unittest.TestCase):
         self.assertIsInstance(h["store_resolved"], bool)
         self.assertIsInstance(h["embeddings_available"], bool)
 
+    def test_worker_mode_health_reports_local_write_readiness(self):
+        from unittest import mock
+        import types
+
+        probe = mock.Mock(return_value={"available": False, "reason": "model_missing"})
+        with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), \
+             mock.patch.dict(sys.modules, {"embeddings": types.SimpleNamespace(availability_status=probe)}), \
+             mock.patch.object(self.mcp_server, "_resolve_store_py", return_value=REPO_ROOT / "skills/memory/scripts/store.py"):
+            status = self.mcp_server._log_embedding_availability(return_status=True)
+        self.assertFalse(status["available"])
+        probe.assert_called_once_with(purpose="write")
+
     def test_compute_health_leaks_no_paths_or_tokens(self):
         """The server is unauthenticated by design; the response must not leak
         install details (paths, tokens, model dirs, namespace)."""
