@@ -252,6 +252,7 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
                 "taint": "untrusted_web",
                 # A hostile payload cannot forge a different provenance.
                 "source_ref": "session:forged",
+                "capture_identity_unavailable": True,
             })
 
         self.assertEqual(result, {
@@ -269,6 +270,30 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
         })
         self.assertFalse(client_store.exists(),
                          "remote capture opened client SQLite")
+
+    def test_local_capture_identity_unavailable_falls_back_to_unkeyed_write(self):
+        self._install_mcp_transport()
+        transport = sys.modules["fleet.transport"]
+        transport.resolve_transport_mode = lambda _env: (
+            transport.TransportMode.local, "mode=local")
+        store_path = str(Path(self.tmp.name) / "identity-refused.sqlite")
+        with mock.patch.dict(os.environ, {"ZMEM_STORE": store_path}, clear=True):
+            with mock.patch.object(self.bridge, "_capture_local") as local:
+                local.return_value = {"ok": True, "id": "stored-id",
+                                      "result": "stored"}
+                result = self.bridge.run_capture_request({
+                    "content": "cannot checkpoint without source identity",
+                    "type": "fact", "namespace": "user:global",
+                    "session_id": "oc-identity-refused",
+                    "capture_identity_unavailable": True,
+                    "capture_op_id": "a2f37dd1-9838-4b66-b15d-9ccbc89c3147",
+                    "capture_source_ts": "2026-12-05T14:15:16Z",
+                })
+        self.assertEqual(result, {"ok": True, "id": "stored-id",
+                                  "result": "stored"})
+        local.assert_called_once()
+        self.assertEqual(local.call_args.kwargs["capture_op_id"], "")
+        self.assertEqual(local.call_args.kwargs["capture_source_ts"], "")
 
     def test_capture_hub_refusal_is_returned_without_local_fallback(self):
         self._install_mcp_transport()
@@ -304,6 +329,90 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
             "result": "stored", "raw": "legacy success without id"})
         self.assertEqual(rejected, {
             "ok": False, "reason": "capture-invalid-response"})
+
+    def test_local_capture_accepts_queued_only_with_valid_receipt_and_source_id(self):
+        """A local durable queue acknowledgement carries its stable source operation ID."""
+        operation_id = "a2f37dd1-9838-4b66-b15d-9ccbc89c3147"
+        source_ts = "2026-12-05T14:15:16Z"
+        seen: dict = {}
+
+        class FakeChild:
+            def __init__(self, payload):
+                self.stdout = io.BytesIO(payload)
+                self.stderr = io.BytesIO()
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        def fake_popen(argv, **kwargs):
+            seen.setdefault("argv", list(argv))
+            return FakeChild(('{"ok":true,"result":"queued","op_id":"'
+                              + operation_id + '"}\n').encode("utf-8"))
+
+        with mock.patch.object(self.bridge.subprocess, "Popen", side_effect=fake_popen):
+            result = self.bridge._capture_local(
+                content="queued local capture", type_="fact",
+                namespace="-user:global", session_id="oc-local-queued",
+                tags="-leading", signal="none", taint="untrusted_tool",
+                expiry_class="", inject_until="",
+                capture_op_id=operation_id, capture_source_ts=source_ts)
+
+        self.assertEqual(result, {
+            "ok": True, "result": "queued", "op_id": operation_id})
+        with mock.patch.object(self.bridge.subprocess, "Popen", side_effect=fake_popen):
+            missing_identity = self.bridge._capture_local(
+                content="queued local capture", type_="fact",
+                namespace="user:global", session_id="oc-local-queued",
+                tags="", signal="none", taint="untrusted_tool",
+                expiry_class="", inject_until="")
+        self.assertEqual(missing_identity, {
+            "ok": False, "reason": "local-capture-invalid-response"})
+        self.assertEqual(seen["argv"][seen["argv"].index("--capture-op-id") + 1],
+                         operation_id)
+        self.assertEqual(seen["argv"][seen["argv"].index("--capture-source-ts") + 1],
+                         source_ts)
+        self.assertIn("--namespace=-user:global", seen["argv"])
+        self.assertIn("--tags=-leading", seen["argv"])
+        self.assertEqual(self.bridge._normalize_capture_response(
+            {"ok": True, "result": "queued", "op_id": operation_id}),
+            {"ok": False, "reason": "capture-invalid-response"},
+            "remote normalization must not accept local queue custody")
+        self.assertEqual(self.bridge._normalize_capture_response(
+            {"ok": True, "result": "queued"}, allow_queued=True),
+            {"ok": False, "reason": "capture-invalid-response"},
+            "missing operation IDs cannot acknowledge durable custody")
+
+    def test_local_quarantined_capture_receipt_requires_a_valid_operation_id(self):
+        operation_id = "a2f37dd1-9838-4b66-b15d-9ccbc89c3147"
+        receipt = {
+            "ok": False, "result": "quarantined", "op_id": operation_id,
+            "reason": "capture_backlog_quarantined",
+        }
+        self.assertEqual(self.bridge._normalize_capture_response(
+            receipt, allow_queued=True), {
+                "ok": False, "reason": "capture_backlog_quarantined",
+                "op_id": operation_id,
+            })
+        receipt["op_id"] = "not-the-requested-operation"
+        self.assertEqual(self.bridge._normalize_capture_response(
+            receipt, allow_queued=True), {
+                "ok": False, "reason": "capture-invalid-response"})
+
+    def test_local_refusal_remains_non_custodial(self):
+        """The OpenCode bridge has no checkpoint owner; refusal remains non-custodial."""
+        response = self.bridge._normalize_capture_response(
+            {"ok": False, "reason": "capture-backlog-unavailable"},
+            allow_queued=True)
+        self.assertEqual(response, {
+            "ok": False, "reason": "capture-backlog-unavailable"})
+        self.assertNotIn("op_id", response)
 
     def test_local_capture_rejects_nonzero_success_payload(self):
         """A malicious/buggy CLI cannot turn ``ok:true`` stdout into an
@@ -353,7 +462,7 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
                 self.returncode = -9
 
         def fake_popen(argv, **kwargs):
-            seen["argv"] = list(argv)
+            seen.setdefault("argv", list(argv))
             seen["stdin"] = kwargs["stdin"].read()
             return FakeChild(b"x" * (self.bridge.LOCAL_CAPTURE_STDOUT_BYTES + 1))
 
