@@ -1,4 +1,5 @@
 """AC1-2: acknowledgement follows durable admission, or is refused."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import errno
 import json
 import uuid

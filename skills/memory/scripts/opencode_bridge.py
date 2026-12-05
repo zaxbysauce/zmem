@@ -209,6 +209,19 @@ def _normalize_capture_response(payload: object, *, refusal: str = "hub-write-re
         return _capture_result(ok=False, reason="capture-invalid-response")
     explicit_ok = payload.get("ok")
     if isinstance(explicit_ok, bool) and not explicit_ok:
+        if (allow_queued and payload.get("result") == "quarantined"
+                and payload.get("reason") == "capture_backlog_quarantined"):
+            operation_id = payload.get("op_id")
+            try:
+                parsed_id = (uuid.UUID(operation_id)
+                             if isinstance(operation_id, str) else None)
+            except (ValueError, AttributeError, TypeError):
+                parsed_id = None
+            if (parsed_id is not None and str(parsed_id) == operation_id):
+                return _capture_result(
+                    ok=False, reason="capture_backlog_quarantined",
+                    op_id=operation_id)
+            return _capture_result(ok=False, reason="capture-invalid-response")
         return payload
     if payload.get("error"):
         # Do not reflect raw hub/store error text into model context.  Scoped
@@ -304,13 +317,13 @@ def _capture_local(*, content: str, type_: str, namespace: str,
     # for otherwise-valid 32KiB+ captures.
     argv = [
         sys.executable, store_py, "add",
-        "--namespace", namespace, "--type", type_,
+        f"--namespace={namespace}", "--type", type_,
         "--content", "-", "--signal", signal, "--taint", taint,
         "--source-ref", "session:" + session_id,
         "--capture-mode", "auto", "--json",
     ]
     if tags:
-        argv += ["--tags", tags]
+        argv += [f"--tags={tags}"]
     if expiry_class:
         argv += ["--expiry-class", expiry_class]
     if inject_until:
@@ -353,9 +366,21 @@ def _capture_local(*, content: str, type_: str, namespace: str,
         return _capture_result(ok=False, reason="local-capture-output-too-large")
     if child.returncode is None:
         return _capture_result(ok=False, reason="local-capture-timeout")
+    raw = bytes(stdout).decode("utf-8", errors="replace").strip()
+    if child.returncode == 2:
+        try:
+            error_payload = json.loads(raw)
+        except (TypeError, ValueError):
+            error_payload = None
+        normalized_error = _normalize_capture_response(
+            error_payload, refusal="local-write-refused", allow_queued=True)
+        if (normalized_error.get("reason") == "capture_backlog_quarantined"
+                and capture_op_id
+                and normalized_error.get("op_id") == capture_op_id):
+            return normalized_error
+        return _capture_result(ok=False, reason="local-capture-failed")
     if child.returncode != 0:
         return _capture_result(ok=False, reason="local-capture-failed")
-    raw = bytes(stdout).decode("utf-8", errors="replace").strip()
     # A clean local CLI receipt includes ok=true even for the policy's
     # successful quarantine outcome, so preserve it verbatim.
     try:
@@ -462,8 +487,11 @@ def run_capture_request(request: dict) -> dict:
                 expiry_class=expiry_class, inject_until=inject_until)
         elif mode is TransportMode.local:
             if request.get("capture_identity_unavailable") is True:
-                return _capture_result(
-                    ok=False, reason="capture_identity_unavailable")
+                # Keep explicit captures writable if the host cannot provide
+                # verified identity. Without a verified key, custody is not
+                # claimed and the ordinary automatic writer decides outcome.
+                capture_op_id = ""
+                capture_source_ts = ""
             if capture_op_id:
                 try:
                     parsed_id = uuid.UUID(capture_op_id)

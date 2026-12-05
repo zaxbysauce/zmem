@@ -3573,6 +3573,13 @@ def main():
                                             help="make a quarantined operation eligible again")
     backlog_retry.add_argument("--op-id", required=True)
     backlog_retry.add_argument("--json", action="store_true")
+    backlog_discard = backlog_cmds.add_parser(
+        "discard-stranded", parents=backlog_parents,
+        help="discard one quarantined operation bound to a replaced store",
+    )
+    backlog_discard.add_argument("--op-id", required=True)
+    backlog_discard.add_argument("--confirm", action="store_true", required=True)
+    backlog_discard.add_argument("--json", action="store_true")
 
     p_recall = _add_parser("recall", help="recall relevant memories")
     p_recall.add_argument("--query", required=True)
@@ -7004,7 +7011,7 @@ def main():
                      "capture-training-completion", "capture-training-review",
                      "capture-training-revoke", "purge-training-captures"}
         or (args.cmd == "evidence" and args.evidence_cmd == "write")
-        or (args.cmd == "capture-backlog" and args.backlog_cmd in {"replay", "retry"})
+        or (args.cmd == "capture-backlog" and args.backlog_cmd in {"replay", "retry", "discard-stranded"})
         or (
             args.cmd == "procedure"
             and args.procedure_action in {"create", "approve", "install", "revoke", "retire", "reconcile"}
@@ -7378,9 +7385,14 @@ def main():
                 if args.backlog_cmd == "status":
                     result = capture_backlog.status(conn)
                     result["receipts"] = capture_write.receipt_status(conn)
-                elif args.backlog_cmd == "retry":
-                    op_id = capture_write.operation_id(args.op_id)
-                    result = {"ok": capture_backlog.retry(conn, op_id), "op_id": op_id}
+                elif args.backlog_cmd in {"retry", "discard-stranded"}:
+                    try:
+                        op_id = capture_write.operation_id(args.op_id)
+                    except ValueError as exc:
+                        ap.error(str(exc))
+                    transition = (capture_backlog.retry if args.backlog_cmd == "retry"
+                                  else capture_backlog.discard_stranded)
+                    result = {"ok": transition(conn, op_id), "op_id": op_id}
                 else:
                     if not 1 <= args.limit <= capture_backlog.MAX_REPLAY:
                         ap.error(f"capture-backlog replay --limit must be 1 through {capture_backlog.MAX_REPLAY}")
@@ -7402,7 +7414,7 @@ def main():
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)
         elif args.cmd == "add":
-            from storelib import capture_write
+            from storelib import capture_backlog, capture_write
 
             try:
                 capture_options = {}
@@ -7476,6 +7488,13 @@ def main():
                     print(json.dumps({"ok": True, "result": "queued", "op_id": exc.op_id}))
                 else:
                     print(f"[zmem] automatic capture queued ({exc.op_id})")
+            except capture_backlog.QuarantinedCapture as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "result": "quarantined",
+                                      "op_id": exc.op_id, "reason": "capture_backlog_quarantined"}))
+                else:
+                    print("[zmem] capture_backlog_quarantined: run capture-backlog retry", file=sys.stderr)
+                sys.exit(2)
             except capture_write.AdmissionUnavailable:
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)

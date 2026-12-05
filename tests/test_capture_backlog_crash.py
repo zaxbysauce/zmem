@@ -1,4 +1,5 @@
 """Cover abrupt process death and durable replay binding on restart."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing
 import json
 import os

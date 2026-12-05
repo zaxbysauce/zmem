@@ -93,6 +93,7 @@ def _documented_invocations() -> dict[str, list[set[str]]]:
         "doctor.py": [], "store.py capture-backlog status": [],
         "store.py capture-backlog replay": [],
         "store.py capture-backlog retry": [],
+        "store.py capture-backlog discard-stranded": [],
     }
     for block in FENCE_RE.findall(text):
         for line in block.splitlines():
@@ -180,6 +181,7 @@ class MemorySkillContractTests(unittest.TestCase):
             "store.py capture-backlog status": {"--json"},
             "store.py capture-backlog replay": {"--limit", "--json"},
             "store.py capture-backlog retry": {"--op-id"},
+            "store.py capture-backlog discard-stranded": {"--op-id", "--confirm"},
             "doctor.py": {
                 "--project", "--repo-root", "--format", "--miss-rate",
                 "--store", "--miss-db", "--miss-limit",
@@ -191,7 +193,7 @@ class MemorySkillContractTests(unittest.TestCase):
             "store.py embedding-health": _store_long_options("embedding-health"),
             "doctor.py": _doctor_long_options(),
             **{f"store.py capture-backlog {name}": _store_long_options(name, "backlog_cmds")
-               for name in ("status", "replay", "retry")},
+               for name in ("status", "replay", "retry", "discard-stranded")},
         }
         for owner, invocations in examples.items():
             used = set().union(*invocations)

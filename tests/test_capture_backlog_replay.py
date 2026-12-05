@@ -1,4 +1,5 @@
 """AC3: retries reach the current store once, including the commit/ack gap."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import json
 import os
 import uuid
@@ -25,7 +26,9 @@ class ReplayContract(BacklogCase):
         with patch.object(write, "prepare_embedding", side_effect=VectorPreparationUnavailable("busy")):
             code, out, err = self.add(op, extra=("--no-dedup",))
         self.assertEqual(code, 0, (out, err))
-        self.replay()
+        code, out, err = self.replay()
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(json.loads(out)["applied"], 0)
         self.assertEqual(self.rows(), first)
 
     def test_effect_commit_then_queue_ack_failure_is_recovered_without_duplicate(self):

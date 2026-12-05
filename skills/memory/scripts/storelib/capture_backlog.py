@@ -23,6 +23,7 @@ from storelib.generation import INCARNATION_KEY
 
 MAX_PENDING = 1000
 MAX_APPLIED = 128
+MAX_DISCARDED = 4096
 MAX_PAYLOAD_BYTES = 256 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_DB_BYTES = 48 * 1024 * 1024
@@ -43,6 +44,12 @@ class BacklogPressure(BacklogError):
 
 class TerminalError(BacklogError):
     """An operation cannot proceed without operator intervention."""
+
+
+class QuarantinedCapture(TerminalError):
+    def __init__(self, op_id):
+        self.op_id = op_id
+        super().__init__("automatic capture requires operator retry")
 
 
 def now():
@@ -337,9 +344,14 @@ def _existing(db, op_id, payload, target):
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
     if row[0] != digest or row[1] != target:
         raise BacklogError("capture operation identity conflict")
-    if row[2] not in {"pending", "leased", "quarantined", "applied"}:
+    state = row[2]
+    if state == "quarantined":
+        raise QuarantinedCapture(op_id)
+    if state == "discarded":
+        raise TerminalError("capture operation was explicitly discarded")
+    if state not in {"pending", "leased", "applied"}:
         raise BacklogError("invalid capture backlog state")
-    return row[2]
+    return state
 
 
 def lookup(conn, op_id, payload, *, expected_identity=None):
@@ -373,7 +385,7 @@ def direct_custody(conn, op_id, payload, target, *, include_active=False):
 
 
 def _active_ids(db):
-    rows = db.execute("SELECT op_id FROM captures WHERE state != 'applied' LIMIT ?",
+    rows = db.execute("SELECT op_id FROM captures WHERE state NOT IN ('applied','discarded') LIMIT ?",
                       (MAX_PENDING + 1,)).fetchall()
     if len(rows) > MAX_PENDING:
         raise BacklogPressure("capture backlog active capacity exceeded")
@@ -412,7 +424,7 @@ def enqueue(conn, op_id, payload, *, expected_identity=None, applied=None, reser
                 return
             if reserve is not None:
                 reserve(_active_ids(db))
-            count, used = db.execute("SELECT count(*),coalesce(sum(payload_bytes),0) FROM captures WHERE state != 'applied'").fetchone()
+            count, used = db.execute("SELECT count(*),coalesce(sum(payload_bytes),0) FROM captures WHERE state NOT IN ('applied','discarded')").fetchone()
             if count >= MAX_PENDING or used + size > MAX_TOTAL_BYTES:
                 raise BacklogPressure("capture backlog capacity exceeded")
             db.execute("""INSERT INTO captures
@@ -425,7 +437,7 @@ def enqueue(conn, op_id, payload, *, expected_identity=None, applied=None, reser
 
 def status(conn):
     identity = target_identity(conn)
-    counts = dict.fromkeys(("pending", "leased", "quarantined", "applied"), 0)
+    counts = dict.fromkeys(("pending", "leased", "quarantined", "applied", "discarded"), 0)
     empty = {"ok": True, "counts": counts, "items": []}
     if not os.path.lexists(_queue_directory(identity)):
         return empty
@@ -438,7 +450,7 @@ def status(conn):
             counts[state] = count
         rows = db.execute("""SELECT op_id,state,attempts,eligible,lease_until,
                            created,updated,error_code,target = ? FROM captures
-                           ORDER BY CASE WHEN state='applied' THEN 1 ELSE 0 END,created,op_id
+                           ORDER BY CASE state WHEN 'discarded' THEN 2 WHEN 'applied' THEN 1 ELSE 0 END,created,op_id
                            LIMIT ?""", (_canonical(identity), MAX_PENDING + MAX_APPLIED)).fetchall()
     keys = ("op_id", "state", "attempts", "eligible", "lease_until", "created", "updated", "error_code")
     return {"ok": True, "counts": counts, "items": [
@@ -456,6 +468,27 @@ def retry(conn, op_id):
                 WHERE op_id=? AND state='quarantined' AND target=?""",
                 (now(), now(), op_id, _canonical(identity)))
             return result.rowcount == 1
+
+
+def discard_stranded(conn, op_id):
+    """Release quota only for a quarantined operation bound to another target."""
+    op_id = _operation_id(op_id)
+    identity = target_identity(conn)
+    with _sidecar(identity) as db, _transaction(db):
+        if target_identity(conn) != identity:
+            raise TerminalError("capture target changed")
+        result = db.execute(
+            """UPDATE captures SET state='discarded', payload='', payload_bytes=0,
+                lease_until=NULL, updated=?, error_code='discarded'
+               WHERE op_id=? AND state='quarantined' AND target<>?""",
+            (now(), op_id, _canonical(identity)),
+        )
+        if result.rowcount != 1:
+            return False
+        discarded = db.execute("SELECT count(*) FROM captures WHERE state='discarded'").fetchone()[0]
+        if discarded > MAX_DISCARDED:
+            raise BacklogPressure("discarded capture receipt capacity exceeded")
+        return True
 
 
 def _claim(identity):
@@ -507,14 +540,15 @@ def acknowledge(identity, op_id, generation):
 def _failure(identity, op_id, generation, attempts, terminal):
     stamp = now()
     quarantine = terminal or attempts >= MAX_ATTEMPTS
-    delay = 0 if attempts <= 1 else min(300, 2 ** min(attempts - 2, 8))
+    delay = 0 if quarantine or attempts <= 1 else 2 ** (attempts - 2)
+    error_code = "terminal" if terminal else ("attempt_limit" if quarantine else "transient")
     with _sidecar(identity) as db:
         with _transaction(db):
             result = db.execute("""UPDATE captures SET state=?,lease_until=NULL,
                 eligible=?,updated=?,error_code=? WHERE op_id=? AND state='leased' AND generation=?
                 AND lease_until>?""",
                 ("quarantined" if quarantine else "pending", stamp + delay, stamp,
-                 "terminal" if terminal else "transient", op_id, generation, stamp))
+                 error_code, op_id, generation, stamp))
             return result.rowcount == 1, quarantine
 
 

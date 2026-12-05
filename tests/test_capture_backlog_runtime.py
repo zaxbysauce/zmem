@@ -1,4 +1,5 @@
 """Check CAPTURE sidecar custody through real SQLite locks and file permissions."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
@@ -99,15 +100,22 @@ class BacklogRuntimeContract(BacklogCase):
         def submit(index, op_id):
             with closing(connect_path(self.store)) as conn:
                 start.wait()
-                try:
-                    write.add_memory(
-                        conn, namespace=NAMESPACE, type_="fact",
-                        content=f"Station {index} has a dedicated relay.",
-                        capture_mode="auto", _capture_op_id=op_id,
-                    )
-                except capture_write.QueuedCapture as queued:
-                    return queued.op_id
-                self.fail("embedding failure must admit to the sidecar")
+                # A busy sidecar can refuse one delivery without taking custody.
+                # The producer retries the same operation while the target stays locked.
+                for attempt in range(5):
+                    try:
+                        write.add_memory(
+                            conn, namespace=NAMESPACE, type_="fact",
+                            content=f"Station {index} has a dedicated relay.",
+                            capture_mode="auto", _capture_op_id=op_id,
+                        )
+                    except capture_write.QueuedCapture as queued:
+                        return queued.op_id
+                    except capture_write.AdmissionUnavailable:
+                        if attempt == 4:
+                            raise
+                    else:
+                        self.fail("embedding failure must admit to the sidecar")
 
         with closing(connect_path(self.store)) as target:
             target.execute("BEGIN IMMEDIATE")
@@ -310,6 +318,20 @@ class BacklogRuntimeContract(BacklogCase):
             self.assertEqual(out, "")
         finally:
             alias.unlink()
+        self.assertEqual(self.status()["items"][0]["op_id"], op_id)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes")
+    def test_group_readable_queue_is_refused_without_losing_custody(self):
+        op_id = self.enqueue()
+        queue = next(self.root.glob(".capture-backlog-*/queue.sqlite3"))
+        queue.chmod(0o640)
+        try:
+            code, out, err = self.run_cli("capture-backlog", "status", "--json")
+            self.assertEqual(code, 75, (out, err))
+            self.assertEqual(out, "")
+            self.assertIn("capture_backlog_unavailable", err)
+        finally:
+            queue.chmod(0o600)
         self.assertEqual(self.status()["items"][0]["op_id"], op_id)
 
     @unittest.skipUnless(os.name == "nt", "Windows DACLs")

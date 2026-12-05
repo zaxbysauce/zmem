@@ -1,4 +1,5 @@
 """AC5: private, bounded admission and content-free diagnostics."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import os
 import uuid
 from unittest.mock import patch

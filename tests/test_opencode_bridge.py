@@ -271,7 +271,7 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
         self.assertFalse(client_store.exists(),
                          "remote capture opened client SQLite")
 
-    def test_local_capture_identity_unavailable_is_typed_refusal(self):
+    def test_local_capture_identity_unavailable_falls_back_to_unkeyed_write(self):
         self._install_mcp_transport()
         transport = sys.modules["fleet.transport"]
         transport.resolve_transport_mode = lambda _env: (
@@ -279,15 +279,21 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
         store_path = str(Path(self.tmp.name) / "identity-refused.sqlite")
         with mock.patch.dict(os.environ, {"ZMEM_STORE": store_path}, clear=True):
             with mock.patch.object(self.bridge, "_capture_local") as local:
+                local.return_value = {"ok": True, "id": "stored-id",
+                                      "result": "stored"}
                 result = self.bridge.run_capture_request({
                     "content": "cannot checkpoint without source identity",
                     "type": "fact", "namespace": "user:global",
                     "session_id": "oc-identity-refused",
                     "capture_identity_unavailable": True,
+                    "capture_op_id": "a2f37dd1-9838-4b66-b15d-9ccbc89c3147",
+                    "capture_source_ts": "2026-12-05T14:15:16Z",
                 })
-        self.assertEqual(result, {
-            "ok": False, "reason": "capture_identity_unavailable"})
-        local.assert_not_called()
+        self.assertEqual(result, {"ok": True, "id": "stored-id",
+                                  "result": "stored"})
+        local.assert_called_once()
+        self.assertEqual(local.call_args.kwargs["capture_op_id"], "")
+        self.assertEqual(local.call_args.kwargs["capture_source_ts"], "")
 
     def test_capture_hub_refusal_is_returned_without_local_fallback(self):
         self._install_mcp_transport()
@@ -353,8 +359,8 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
         with mock.patch.object(self.bridge.subprocess, "Popen", side_effect=fake_popen):
             result = self.bridge._capture_local(
                 content="queued local capture", type_="fact",
-                namespace="user:global", session_id="oc-local-queued",
-                tags="", signal="none", taint="untrusted_tool",
+                namespace="-user:global", session_id="oc-local-queued",
+                tags="-leading", signal="none", taint="untrusted_tool",
                 expiry_class="", inject_until="",
                 capture_op_id=operation_id, capture_source_ts=source_ts)
 
@@ -372,6 +378,8 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
                          operation_id)
         self.assertEqual(seen["argv"][seen["argv"].index("--capture-source-ts") + 1],
                          source_ts)
+        self.assertIn("--namespace=-user:global", seen["argv"])
+        self.assertIn("--tags=-leading", seen["argv"])
         self.assertEqual(self.bridge._normalize_capture_response(
             {"ok": True, "result": "queued", "op_id": operation_id}),
             {"ok": False, "reason": "capture-invalid-response"},
@@ -380,6 +388,22 @@ class OpenCodeBridgeFleetTest(unittest.TestCase):
             {"ok": True, "result": "queued"}, allow_queued=True),
             {"ok": False, "reason": "capture-invalid-response"},
             "missing operation IDs cannot acknowledge durable custody")
+
+    def test_local_quarantined_capture_receipt_requires_a_valid_operation_id(self):
+        operation_id = "a2f37dd1-9838-4b66-b15d-9ccbc89c3147"
+        receipt = {
+            "ok": False, "result": "quarantined", "op_id": operation_id,
+            "reason": "capture_backlog_quarantined",
+        }
+        self.assertEqual(self.bridge._normalize_capture_response(
+            receipt, allow_queued=True), {
+                "ok": False, "reason": "capture_backlog_quarantined",
+                "op_id": operation_id,
+            })
+        receipt["op_id"] = "not-the-requested-operation"
+        self.assertEqual(self.bridge._normalize_capture_response(
+            receipt, allow_queued=True), {
+                "ok": False, "reason": "capture-invalid-response"})
 
     def test_local_refusal_remains_non_custodial(self):
         """The OpenCode bridge has no checkpoint owner; refusal remains non-custodial."""

@@ -1,5 +1,6 @@
 """CLI option placement and lease contracts for capture backlog commands."""
 from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 from contextlib import nullcontext
 from unittest.mock import patch

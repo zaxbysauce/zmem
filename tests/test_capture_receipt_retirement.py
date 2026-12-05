@@ -1,4 +1,5 @@
 """Exercise safe receipt retirement, live replay custody and late delivery."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing
 import json
 import sqlite3

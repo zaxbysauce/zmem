@@ -1,5 +1,7 @@
 """AC4: bounded attempts, explicit recovery and interrupted-lease reclaim."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing
+import hashlib
 import json
 import sqlite3
 from unittest.mock import patch
@@ -10,10 +12,19 @@ class QuarantineContract(BacklogCase):
     def test_decoded_noncanonical_payload_is_quarantined_immediately(self):
         op_id = self.enqueue()
         queue = next(self.root.glob(".capture-backlog-*/queue.sqlite3"))
+        from storelib import capture_write
+
         with closing(sqlite3.connect(queue)) as conn, conn:
-            conn.execute("UPDATE captures SET payload=? WHERE op_id=?",
-                         ('{"confidence":NaN}', op_id))
-        code, out, err = self.replay()
+            row = conn.execute("SELECT payload FROM captures WHERE op_id=?", (op_id,)).fetchone()
+            payload = json.loads(row[0])
+            payload["confidence"] = float("nan")
+            raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            conn.execute("UPDATE captures SET payload=?, payload_hash=? WHERE op_id=?",
+                         (raw, digest, op_id))
+        with patch.object(capture_write, "apply") as apply:
+            code, out, err = self.replay()
+        apply.assert_not_called()
         self.assertEqual(code, 0, (out, err))
         result = json.loads(out)
         self.assertEqual(result["quarantined"], 1)
@@ -33,7 +44,15 @@ class QuarantineContract(BacklogCase):
         item = next(item for item in status["items"] if item["op_id"] == op)
         self.assertEqual(item["state"], "quarantined")
         self.assertEqual(item["attempts"], 2)
+        self.assertEqual(item["error_code"], "attempt_limit")
         self.assertEqual(self.rows(), [])
+        code, out, err = self.add(op)
+        self.assertEqual(code, 2, (out, err))
+        self.assertEqual(json.loads(out), {
+            "ok": False, "result": "quarantined", "op_id": op,
+            "reason": "capture_backlog_quarantined",
+        })
+        self.assertEqual(self.status()["counts"]["pending"], 0)
         code, out, err = self.run_cli("capture-backlog", "retry", "--op-id", op, "--json")
         self.assertEqual(code, 0, (out, err))
         code, out, err = self.replay()

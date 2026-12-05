@@ -222,42 +222,63 @@ async function main() {
   {
     const source = { sessionID: "bounded-session", messageID: "bounded-message",
       callID: "bounded-call" };
-    const created = CAPTURE_SOURCE_CREATED_MS;
-    const fixture = JSON.stringify({ info: { id: source.messageID,
-      sessionID: source.sessionID, time: { created } } });
-    const oversized = fixture + " ".repeat(
-      mod.CAPTURE_IDENTITY_MAX_RESPONSE_BYTES + 128);
-    const encoded = new TextEncoder().encode(oversized);
-    const makeResponse = (status, contentType) => {
-      const chunks = [encoded.slice(0, 400000), encoded.slice(400000, 800000),
-        encoded.slice(800000)];
-      let cursor = 0;
-      const body = new ReadableStream({
-        pull(controller) {
-          if (cursor >= chunks.length) controller.close();
-          else controller.enqueue(chunks[cursor++]);
-        },
-      });
-      return new Response(body, { status, headers: { "content-type": contentType } });
-    };
-    for (const [name, status, contentType] of [
-      ["success", 200, "application/json"],
-      ["error", 500, "text/plain"],
+    const totalChunks = 16;
+    const chunkBytes = 256 * 1024;
+    for (const [name, status, declared, bodyless] of [
+      ["success", 200, false, false], ["error", 500, false, false],
+      ["declared oversize", 200, true, false], ["invalid bodyless", 204, false, true],
     ]) {
       let fetchCalls = 0;
+      let chunks = 0;
+      let cancelStream;
+      const cancelled = new Promise(resolve => { cancelStream = resolve; });
       const client = sdk.createOpencodeClient({
         baseUrl: "http://bounded.fixture.invalid",
         fetch: async () => {
           fetchCalls += 1;
-          return makeResponse(status, contentType);
+          const body = new ReadableStream({
+            pull(controller) {
+              if (chunks === totalChunks) return controller.close();
+              chunks += 1;
+              controller.enqueue(new Uint8Array(chunkBytes).fill(32));
+            },
+            cancel() { cancelStream(true); },
+          });
+          const headers = { "content-type": "application/json" };
+          if (declared) headers["content-length"] = String(totalChunks * chunkBytes);
+          const response = new Response(body, { status: bodyless ? 200 : status, headers });
+          // A native Response will not let an invalid 204 carry a body.
+          if (bodyless) Object.defineProperty(response, "status", { value: status });
+          return response;
         },
       });
       const identity = await mod.resolveCaptureIdentity(source, client,
         { ZMEM_HERMES_MODE: "local" });
-      ok("oversized " + name + " body fails closed after one bound fetch",
+      let timer;
+      const didCancel = await Promise.race([cancelled,
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), 1000); })]);
+      clearTimeout(timer);
+      ok("bounded " + name + " body is cancelled before full buffering",
         identity.capture_identity_unavailable === true
-        && !("capture_op_id" in identity) && fetchCalls === 1);
+        && !("capture_op_id" in identity) && fetchCalls === 1 && didCancel
+        && chunks < totalChunks && (!(declared || bodyless) || chunks <= 1));
     }
+    let deadlineObserved = false;
+    const deadlineClient = sdk.createOpencodeClient({
+      baseUrl: "http://deadline.fixture.invalid",
+      fetch: request => new Promise((_, reject) => {
+        const timer = setTimeout(() => reject(new Error("deadline did not fire")), 2000);
+        request.signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          deadlineObserved = request.signal.reason?.name === "TimeoutError";
+          reject(request.signal.reason);
+        }, { once: true });
+      }),
+    });
+    const deadlineIdentity = await mod.resolveCaptureIdentity(source, deadlineClient,
+      { ZMEM_HERMES_MODE: "local" });
+    ok("identity lookup observes its deadline and returns unavailable",
+      deadlineObserved && deadlineIdentity.capture_identity_unavailable === true);
   }
 
   // --- buildOpenCodeEnv -----------------------------------------------------
@@ -548,11 +569,11 @@ async function main() {
       type: "fact", content: "must not claim source identity",
     }, { sessionID: "oc-identity-fail", messageID: "oc-message-fail",
       callID: "oc-call-fail" }));
-    ok("zmem_add reports identity lookup failure as a typed refusal",
-      receipt.ok === false
-      && receipt.reason === "capture_identity_unavailable");
-    ok("identity refusal leaves local store unopened",
-      !fs.existsSync(process.env.ZMEM_STORE));
+    ok("zmem_add returns an actual stored receipt when identity lookup fails",
+      receipt.ok === true && receipt.result === "stored" && !!receipt.id
+      && !receipt.op_id);
+    ok("identity fallback uses the existing local store",
+      fs.existsSync(process.env.ZMEM_STORE));
     if (oldMode === undefined) delete process.env.ZMEM_HERMES_MODE;
     else process.env.ZMEM_HERMES_MODE = oldMode;
     if (oldMcp === undefined) delete process.env.ZMEM_MCP_URL;

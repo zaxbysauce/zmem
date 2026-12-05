@@ -38,12 +38,15 @@ has a stable UTC timestamp, pass it as `--capture-source-ts`. For example:
 A JSON result of `queued` carries the operation UUID
 and means the private SQLite sidecar has committed custody. A `stored` or
 `deduped` result carries the canonical memory ID. Queued payloads become
-searchable after successful replay.
+searchable after successful replay. Resubmitting a quarantined operation
+returns `quarantined` and exits 2. Use `status` to inspect its state and
+`retry` after addressing the underlying condition.
 
 ```sh
 <interpreter> <store.py> capture-backlog status --json
 <interpreter> <store.py> capture-backlog replay --limit 8 --json
 <interpreter> <store.py> capture-backlog retry --op-id <operation-uuid>
+<interpreter> <store.py> capture-backlog discard-stranded --op-id <operation-uuid> --confirm
 ```
 
 Replay processes eligible operations against the same local store, using its
@@ -51,13 +54,17 @@ current embedding profile and ordinary deduplication. After addressing the
 reported condition, `retry` makes an operation quarantined for that store
 eligible again. Retry refusals and status reports expose operation metadata
 without capture text. Retryable admission failures leave delivery with the
-producer.
+producer. A successful replay command reports a completed batch; use
+`applied`, `deferred`, `quarantined`, and `lost_lease` to check outcomes.
 
 The sidecar bounds active custody by payload and database-page quotas. After
 replay commits the effect and target receipt, the queue drops the payload and
-keeps a short history of applied IDs and fingerprints. An active SQLite
-reader may temporarily pin older WAL pages. A pinned WAL can defer admission
-or replay transitions while status and healthy writes remain available.
+keeps a short history of applied IDs and fingerprints. Older WAL frames
+can retain prior payload bytes until SQLite can checkpoint them. An active SQLite
+reader may temporarily pin those pages. Store row purge does not remove
+independently queued operations or their WAL history. A pinned WAL can defer admission
+or replay transitions. Status can also report a temporary refusal while
+another process holds the sidecar lock.
 
 Time-bound UUIDv7 operations have a 30-day new-delivery window based on their
 embedded event time. A key outside that window can return an existing receipt
@@ -70,7 +77,15 @@ both receipt limits.
 Each pending item is permanently bound to the original store incarnation.
 After a store replacement, status marks operations from the prior incarnation
 with the boolean field `target_matches`. Replay quarantines those operations for
-investigation.
+investigation. A retry cannot move them into the replacement store. They
+continue to count against the queue limits. Preserve the complete private
+sidecar alongside its original store if you need to recover that custody.
+Use `discard-stranded --confirm` only when intentionally abandoning the
+original capture. It releases capacity for one quarantined operation from a
+replaced store and cannot remove pending or current-store custody. The sidecar
+retains a bounded record of operator discards so a delayed delivery cannot
+recreate the discarded operation.
+A client without backlog support will leave these operations pending.
 Fleet writes use the configured hub and its receipt path.
 
 ## Diagnostics
