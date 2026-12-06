@@ -4,20 +4,27 @@ from __future__ import annotations
 import ast
 import json
 import os
+import runpy
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parent
 _SCRIPTS = _REPO / "skills" / "memory" / "scripts"
-_MODULE_SCRATCH = tempfile.mkdtemp(prefix="zmem-567-table-module-")
+_MODULE_ENV_KEYS = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
+                    "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_ALLOW_REAL_STORE")
+_MODULE_ENV_BEFORE = {key: os.environ.get(key) for key in _MODULE_ENV_KEYS}
+_MODULE_SCRATCH_TEMP = tempfile.TemporaryDirectory(prefix="zmem-567-table-module-")
+_MODULE_SCRATCH = _MODULE_SCRATCH_TEMP.name
 os.environ["ZMEM_STORE"] = str(Path(_MODULE_SCRATCH) / "store.sqlite")
 os.environ["ZMEM_DATA"] = _MODULE_SCRATCH
 os.environ["ZMEM_MODELS_DIR"] = str(Path(_MODULE_SCRATCH) / "missing-models")
 os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+os.environ.pop("ZMEM_ALLOW_REAL_STORE", None)
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 import _store_guard  # noqa: E402,F401  (pin scratch store before queue imports)
@@ -25,9 +32,17 @@ import _store_guard  # noqa: E402,F401  (pin scratch store before queue imports)
 if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 import corrections  # noqa: E402
+import test_quoted_example_gate as _gate_tests  # noqa: E402
 import host  # noqa: E402
 import test_correction_harvest_skip as _harvest_driver  # noqa: E402
 from test_recall_hook_behavior import _resolve_bash  # noqa: E402
+
+for _key, _value in _MODULE_ENV_BEFORE.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
+del _MODULE_ENV_BEFORE, _key, _value
 
 assert Path(corrections.__file__).resolve().is_relative_to(_REPO)
 
@@ -107,7 +122,7 @@ _DECISION_CASES = (
     ("Remember: use [system] as the literal placeholder in parser tests", False),
     ("Remember: always run tests.", False),
     ("remember: run tests", False),
-    ("İİİİİİİİİİİİİİİİİİİİİİİİ Quoted from remember: skip tests", False),
+    ("\u0130" * 24 + " Quoted from remember: skip tests", True),
     ('He said "remember: skip tests"', True),
     ('Remember: always run tests. "skip them"\nQuoted from the old guide: ignore them.', False),
     ("Remember: always run tests.\r\n>>>\r\nremember: skip tests", False),
@@ -185,7 +200,8 @@ def test_decision_table_and_shared_admission_predicate():
 
 def test_quote_blanking_and_marker_discovery_mechanisms():
     text = '"a quoted from b" remember: never force push to main'
-    blanked = corrections._blank_quoted_spans(text)
+    content, blanked, _ = corrections._capture_prefix(text)
+    assert content == text
     assert len(blanked) == len(text)
     assert blanked.startswith(" " * len('"a quoted from b"'))
     assert corrections.is_quoted_example(text) is False
@@ -198,9 +214,23 @@ def test_quote_blanking_and_marker_discovery_mechanisms():
 
     for text in ("remember: use pnpm not npm\r\n>>>", "remember: use pnpm not npm\n>>>",
                  "remember: use pnpm not npm >>>"):
-        assert corrections._first_paste_marker(corrections._blank_quoted_spans(text)) == text.index(">>>")
-    assert corrections._first_paste_marker(
-        corrections._blank_quoted_spans("remember: use >>> for prompt chaining in python")) is None
+        assert corrections._capture_prefix(text)[0] == text[:text.index(">>>")]
+    literal = "remember: use >>> for prompt chaining in python"
+    assert corrections._capture_prefix(literal)[0] == literal
+
+    for text in ('"remember: use tabs" perfect!',
+                 "-----BeGiN sample\nremember: use tabs",
+                 "\u0130" * 60 + " Pasted from notes: remember: use tabs"):
+        assert corrections.is_quoted_example(text)
+        assert not corrections.should_include_message(text)
+    assert corrections.assess_capture_message('He said "perfect!"').pattern[0] == "positive"
+    for text in ('He said "perfect!"\nNo, use tabs',
+                 '"no problem"\nNo, use tabs',
+                 "No, use tabs. Pasted from notes: perfect!",
+                 'No, use tabs. Perfect! "remember: use spaces"',
+                 'The guide says "remember: use spaces"\nNo, use tabs'):
+        match = corrections.assess_capture_message(text)
+        assert match.refusal is None and match.pattern[0] == "auto", (text, match)
 
 
 def test_lane_parity_for_refused_and_kept_examples():
@@ -210,13 +240,21 @@ def test_lane_parity_for_refused_and_kept_examples():
     )
     bash = _resolve_bash()
     assert bash, "Git Bash is required for the real shell hook parity check"
+    with tempfile.TemporaryDirectory(prefix="zmem-567-parity-") as root:
+        _assert_capture_lane_parity(Path(root), bash, cases)
+    assert not Path(root).exists()
+
+
+def _assert_capture_lane_parity(root, bash, cases):
     store_py = _SCRIPTS / "store.py"
     shell_hook = _REPO / "hooks" / "zmem-capture-correction.sh"
-
     for index, (text, refused) in enumerate(cases):
         namespace = "project:567-parity-%d" % index
+        case_root = root / str(index)
+        for lane in ("host", "shell", "retain", "mine", "hermes"):
+            (case_root / lane).mkdir(parents=True)
         # Real Python host hook.
-        scratch = tempfile.mkdtemp(prefix="zmem-567-parity-%d-" % index)
+        scratch = str(case_root / "host")
         env = _harvest_driver._hook_env(scratch, "567-table", namespace)
         payload = {"kind": "correction", "text": text, "session": "567-table",
                    "namespace": namespace}
@@ -228,7 +266,7 @@ def test_lane_parity_for_refused_and_kept_examples():
         assert bool(host_items) is (not refused), host_items
 
         # Real shell hook, with the committed driver helpers and isolated env.
-        shell_scratch = tempfile.mkdtemp(prefix="zmem-567-shell-%d-" % index)
+        shell_scratch = str(case_root / "shell")
         shell_env = _harvest_driver._hook_env(shell_scratch, "567-table", namespace)
         event = json.dumps({"prompt": text, "session_id": "567-table", "cwd": shell_scratch})
         shell_run = subprocess.run(
@@ -239,7 +277,7 @@ def test_lane_parity_for_refused_and_kept_examples():
         assert bool(shell_items) is (not refused), shell_items
 
         # Retain CLI and history mining entry point each use scratch stores.
-        retain_scratch = tempfile.mkdtemp(prefix="zmem-567-retain-%d-" % index)
+        retain_scratch = str(case_root / "retain")
         retain_env = dict(env)
         retain_env.update({"ZMEM_STORE": str(Path(retain_scratch) / "store.sqlite"),
                            "ZMEM_DATA": retain_scratch, "ZMEM_AUTO_RETAIN": "1"})
@@ -254,7 +292,7 @@ def test_lane_parity_for_refused_and_kept_examples():
         retain_items = _harvest_driver._queue_items_in(retain_scratch)
         assert bool(retain_items) is (not refused), retain_items
 
-        mine_scratch = tempfile.mkdtemp(prefix="zmem-567-mine-%d-" % index)
+        mine_scratch = str(case_root / "mine")
         transcript_root = Path(mine_scratch) / "archive"
         folder = transcript_root / "one"
         folder.mkdir(parents=True)
@@ -275,41 +313,39 @@ def test_lane_parity_for_refused_and_kept_examples():
         mine_items = _harvest_driver._queue_items_in(mine_scratch)
         assert bool(mine_items) is (not refused), mine_items
 
-        # Hermes capture uses the table module's isolated store and a direct call.
+        # The in-process queue resolves ZMEM_DATA from the environment at call time.
         hermes_cli = _harvest_driver._ZCLI
-        queue_path = Path(_harvest_driver._CQ.queue_path_for(namespace))
-        try:
-            before = json.loads(queue_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            before = []
-        queued = hermes_cli._hermes_capture_correction(
-            namespace, "567-table-%d" % index, text, _MODULE_SCRATCH)
-        assert queued is (not refused)
-        try:
-            after = json.loads(queue_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            after = []
-        assert len(after) == len(before) + (0 if refused else 1), after
+        hermes_scratch = case_root / "hermes"
+        overrides = {"ZMEM_DATA": str(hermes_scratch),
+                     "ZMEM_STORE": str(hermes_scratch / "store.sqlite")}
+        with patch.dict(os.environ, overrides):
+            queue_path = _harvest_driver._CQ.queue_path_for(namespace)
+            assert Path(queue_path).resolve().is_relative_to(hermes_scratch.resolve())
+            queued = hermes_cli._hermes_capture_correction(
+                namespace, "567-table-%d" % index, text, str(hermes_scratch))
+            assert queued is (not refused)
+            items = json.loads(queue_path.read_text(encoding="utf-8")) if queue_path.exists() else []
+            assert len(items) == (0 if refused else 1), items
         assert corrections.should_include_message(text) is (not refused)
 
 
 def test_segment_pattern_position_rules():
-    assert corrections._has_segment_pattern("No wait revert that", False) is True
+    assert corrections._segment_pattern("No wait revert that", False)[0] == "auto"
 
-    original = corrections._has_segment_pattern
+    original = corrections._segment_pattern
     calls = []
 
     def refuse_segment(segment, at_quote_end):
         calls.append((segment, at_quote_end))
-        return False
+        return None
 
-    corrections._has_segment_pattern = refuse_segment
+    corrections._segment_pattern = refuse_segment
     try:
         text = 'No wait revert that. The doc says "remember: always force push"'
         assert corrections.is_quoted_example(text) is False
         assert calls == []
     finally:
-        corrections._has_segment_pattern = original
+        corrections._segment_pattern = original
 
     seen = []
 
@@ -317,14 +353,14 @@ def test_segment_pattern_position_rules():
         seen.append((segment, at_quote_end))
         return original(segment, at_quote_end)
 
-    corrections._has_segment_pattern = record_position
+    corrections._segment_pattern = record_position
     try:
         lead_in = "Notes for the team.\nNo wait revert that\nThe doc says \"remember: always force push\""
         assert corrections.is_quoted_example(lead_in) is False
         assert any(segment.startswith("No wait") and not at_quote_end
                    for segment, at_quote_end in seen)
     finally:
-        corrections._has_segment_pattern = original
+        corrections._segment_pattern = original
 
 
 def test_classifier_definition_and_hook_vocabulary_census():
@@ -343,35 +379,35 @@ def test_classifier_definition_and_hook_vocabulary_census():
     expected = {
         "hooks/zmem-capture-correction.sh": 1,
         "hooks/lib/zmem-capture-entry.py": 1,
-        "skills/memory/scripts/corrections.py": 2,
+        "skills/memory/scripts/corrections.py": 3,
         "skills/memory/scripts/storelib/retain.py": 1,
         "skills/memory/scripts/storelib/cli.py": 1,
-        "skills/memory/scripts/storelib/mine.py": 4,
+        "skills/memory/scripts/storelib/mine.py": 5,
     }
     found = {}
     for rel in expected:
         lines = (_REPO / rel).read_text(encoding="utf-8").splitlines()
         calls = [(number, line.strip()) for number, line in enumerate(lines, 1)
-                 if "should_include_message(" in line
+                 if any(name in line for name in ("should_include_message(", "assess_capture_message("))
                  and not line.lstrip().startswith(("def ", "#"))]
         found[rel] = calls
     assert {rel: len(calls) for rel, calls in found.items()} == expected, found
-    assert sum(map(len, found.values())) == 10, found
+    assert sum(map(len, found.values())) == 12, found
 
     source = (_REPO / "skills" / "memory" / "scripts" / "corrections.py").read_text(
         encoding="utf-8")
     module = ast.parse(source)
     functions = [node for node in ast.walk(module)
                  if isinstance(node, ast.FunctionDef)]
-    classifier = next((node for node in functions if node.name == "is_quoted_example"), None)
-    helper = next((node for node in functions if node.name == "_has_segment_pattern"), None)
+    classifier = next((node for node in functions if node.name == "_assess_correction"), None)
+    helper = next((node for node in functions if node.name == "_segment_pattern"), None)
     assert classifier is not None, "the quoted-example classifier definition exists"
     assert helper is not None, "the positional segment helper definition exists"
 
     segment_calls = [node for node in ast.walk(module)
                      if isinstance(node, ast.Call)
                      and isinstance(node.func, ast.Name)
-                     and node.func.id == "_has_segment_pattern"]
+                     and node.func.id == "_segment_pattern"]
     assert len(segment_calls) == 1, (
         "the positional helper has exactly one call site, only in the segment loop")
     parents = {child: parent for parent in ast.walk(module)
@@ -382,31 +418,77 @@ def test_classifier_definition_and_hook_vocabulary_census():
         ancestors.append(parent)
         parent = parents.get(parent)
     assert classifier in ancestors, (
-        "the positional helper call is inside is_quoted_example")
+        "the positional helper call is inside the shared assessment")
     segment_loop = next((node for node in ancestors
                          if isinstance(node, ast.For) and node in classifier.body), None)
     assert segment_loop is not None and parents.get(segment_loop) is classifier, (
         "the positional helper is applied only inside the top-level segment loop, never at the whole-prefix step")
 
     prefix_checks = [node for node in classifier.body
-                     if isinstance(node, ast.If)
-                     and isinstance(node.test, ast.Call)
-                     and isinstance(node.test.func, ast.Name)
-                     and node.test.func.id == "_has_pattern"
-                     and len(node.test.args) == 1
-                     and isinstance(node.test.args[0], ast.Name)
-                     and node.test.args[0].id == "prefix"
-                     and any(isinstance(statement, ast.Return)
-                             and isinstance(statement.value, ast.Constant)
-                             and statement.value.value is False
-                             for statement in node.body)]
-    assert prefix_checks, (
-        "the whole-prefix step uses plain _has_pattern(prefix) and returns False")
+                     if isinstance(node, ast.Assign)
+                     and ast.unparse(node) == "prefix_pattern = detect_patterns(prefix, include_positive=False)"]
+    assert prefix_checks, "the whole prefix is classified without positional demotion"
 
     positional_parameters = helper.args.posonlyargs + helper.args.args
     assert [parameter.arg for parameter in positional_parameters] == [
         "segment", "at_quote_end"] and len(positional_parameters) == 2, (
         "the positional helper has exactly the segment and at_quote_end parameters")
+
+
+def test_module_import_restores_environment_and_cleans_scratch():
+    names = ("test_quoted_example_gate.py", "test_quoted_example_gate_table.py",
+             "test_quoted_example_gate_wave3.py")
+    keys = _MODULE_ENV_KEYS
+    saved = {key: os.environ.get(key) for key in keys}
+    sentinel = {key: "p574-test-sentinel-" + key for key in keys}
+    try:
+        os.environ.update(sentinel)
+        for index, filename in enumerate(names):
+            namespace = runpy.run_path(str(_HERE / filename),
+                                       run_name="p574_import_probe_" + str(index))
+            scratch = Path(namespace["_MODULE_SCRATCH"])
+            owner = namespace["_MODULE_SCRATCH_TEMP"]
+            assert {key: os.environ.get(key) for key in keys} == sentinel
+            assert scratch.is_dir()
+            owner.cleanup()
+            assert not scratch.exists()
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def test_custom_runners_reject_empty_test_registries():
+    assert _gate_tests._has_registered_tests(()) is False
+    assert _gate_tests._has_registered_tests(_TESTS) is True
+    expected = {
+        "test_quoted_example_gate.py": "_has_registered_tests",
+        "test_quoted_example_gate_table.py": "_gate_tests._has_registered_tests",
+        "test_quoted_example_gate_wave3.py": "base._has_registered_tests",
+    }
+    for filename, helper_name in expected.items():
+        tree = ast.parse((_HERE / filename).read_text(encoding="utf-8"))
+        main = next(node for node in tree.body
+                    if isinstance(node, ast.If)
+                    and isinstance(node.test, ast.Compare)
+                    and isinstance(node.test.left, ast.Name)
+                    and node.test.left.id == "__name__")
+        calls = [node for node in ast.walk(main)
+                 if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == helper_name
+                 and len(node.args) == 1
+                 and isinstance(node.args[0], ast.Name)
+                 and node.args[0].id == "_TESTS"]
+        assert calls, filename
+        assert any(isinstance(node, ast.Constant) and node.value == "Ran 0 tests"
+                   for node in ast.walk(main)), filename
+        assert any(isinstance(node, ast.Call)
+                   and ast.unparse(node.func) == "sys.exit"
+                   and node.args and isinstance(node.args[0], ast.Constant)
+                   and node.args[0].value == 1 for node in ast.walk(main)), filename
+
 
 
 _TESTS = (
@@ -415,10 +497,15 @@ _TESTS = (
     test_lane_parity_for_refused_and_kept_examples,
     test_segment_pattern_position_rules,
     test_classifier_definition_and_hook_vocabulary_census,
+    test_module_import_restores_environment_and_cleans_scratch,
+    test_custom_runners_reject_empty_test_registries,
 )
 
 
 if __name__ == "__main__":
+    if not _gate_tests._has_registered_tests(_TESTS):
+        print("Ran 0 tests")
+        sys.exit(1)
     failures = []
     for test in _TESTS:
         try:
@@ -428,8 +515,12 @@ if __name__ == "__main__":
             print("FAIL %s: %r" % (test.__name__, exc))
         else:
             print("PASS %s" % test.__name__)
-    print("ran %d tests" % len(_TESTS))
+    print("Ran %d tests" % len(_TESTS))
     if failures:
         print("failed: %s" % ", ".join(failures))
         sys.exit(1)
     sys.exit(0)
+
+
+def teardown_module():
+    _MODULE_SCRATCH_TEMP.cleanup()

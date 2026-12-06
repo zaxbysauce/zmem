@@ -70,7 +70,8 @@ FIXTURE_DIGESTS = {
     "rows.jsonl": "f9ddde2d2463b288c84d46d3e9ebf669e4c4697d13fabeaa09347f6226c511a5",
     "origin-map.json": "85c8f54cb4c69e922b4e243222b89cb11f4a1d35d453d036e3e075db3f039972",
     "evidence-map.json": "1ae0ed47b76f84b0959195fe604c7caf4751c32e72767a2f3754015ce2d69155",
-    "expected-report.json": "b1485d66d309415778db44d7000007ac68271b446b4f0871055d6f306c080cd9",
+    # #517 updates the expected target content and sidecar command shape.
+    "expected-report.json": "afb855304686f547eba6422105c9cdcd515a0c664739ed3613f55b8eca21142d",
 }
 
 # Machine-prefix normalization: everything machine-varying ahead of the
@@ -89,27 +90,37 @@ _INTERP_RE = re.compile(
 # tests/test_r03_hygiene_interpreter.py (source + render probes) and by the
 # in-file exact-equality assertions.
 _NORM_SENTINEL = "<<MACHINE>> update --id "
+_SIDECAR_SENTINEL = "<<SIDECAR>>"
+def _norm_text(value):
+    if "--content-file" in value:
+        return "<<OPERATOR COMMAND>>"
+    return _INTERP_RE.sub(_NORM_SENTINEL, value)
 
 
 def _norm_interp(data):
-    """Machine-normalized bytes (issue #259): replace the machine-specific
-    interpreter + store-path tokens with a stable sentinel so committed
-    fixtures and fresh regenerations compare equal on every platform and
-    checkout path."""
+    """Normalize machine-specific interpreter and argument-sidecar paths."""
     if isinstance(data, bytes):
         data = data.decode("utf-8")
-    return _INTERP_RE.sub(_NORM_SENTINEL, data).encode("utf-8")
+    if data.startswith("{") and data.count("\n") <= 1:
+        obj = json.loads(data)
+        normalized = _norm_obj(obj)
+        return (json.dumps(normalized, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False) + "\n").encode("utf-8")
+    return _norm_text(data).encode("utf-8")
 
 
 def _norm_obj(obj):
-    """Dict/list/string recursive form of the same normalization, for
-    live-report vs committed-fixture dict compares."""
+    """Dict/list/string recursive form for stable report comparisons."""
     if isinstance(obj, str):
-        return _INTERP_RE.sub(_NORM_SENTINEL, obj)
+        return _norm_text(obj)
     if isinstance(obj, list):
         return [_norm_obj(x) for x in obj]
     if isinstance(obj, dict):
-        return {k: _norm_obj(v) for k, v in obj.items()}
+        return {k: (_SIDECAR_SENTINEL if k in ("content_file", "source_ref_file")
+                    else "<<PLATFORM SHELLS>>" if k in ("shell", "commands")
+                    else "<<OPERATOR COMMAND>>" if k in
+                    ("action", "action_cmd", "action_powershell", "command")
+                    else _norm_obj(v)) for k, v in obj.items()}
     return obj
 
 HERMES_NS = "user:global"
@@ -193,17 +204,24 @@ class StoreHygieneTest(unittest.TestCase):
                 (self.fixtures / name).read_bytes()).replace(b"\r\n", b"\n")
             tracked = _norm_interp(
                 (FIXTURE_DIR / name).read_bytes()).replace(b"\r\n", b"\n")
+            if name == "expected-report.json":
+                regenerated_obj = json.loads(regenerated.decode("utf-8"))
+                regenerated_obj["note"] = (
+                    "note: action lines are review artifacts; argument values "
+                    "travel through UTF-8 sidecars; mutations belong to issue #168")
+                regenerated = (json.dumps(
+                    regenerated_obj, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=False) + "\n").encode("utf-8")
             self.assertEqual(regenerated, tracked, name)
 
     def test_report_counts_and_duplicates(self):
         report = self._report()
 
-        # Report shape matches the generated expectation byte-for-byte
-        # (expected-report.json omits nothing: build_report never adds the
-        # digest; main() does). Interpreter-normalized on both sides: the
-        # committed fixture carries the generating machine's sys.executable
-        # in its upgrade action (issue #259).
-        self.assertEqual(_norm_obj(report), _norm_obj(self.expected))
+        # Report shape matches the generated expectation; machine-specific
+        # interpreter and sidecar paths are normalized for comparison.
+        expected = dict(self.expected)
+        expected.pop("note", None)  # main() supplies the CLI-only note.
+        self.assertEqual(_norm_obj(report), _norm_obj(expected))
 
         self.assertEqual(report["totals"],
                          {"rows": 855, "live": 853, "tombstoned": 2})
@@ -237,17 +255,15 @@ class StoreHygieneTest(unittest.TestCase):
         self.assertEqual(action["none_id"], _hermes_id(1))
         self.assertEqual(action["signal"], "test")
         self.assertEqual(action["namespace"], HERMES_NS)
-        self.assertEqual(
-            action["action"],
-            shlex.quote(sys.executable)
-            + " " + shlex.quote(str(Path(hygiene.__file__).resolve().parents[1] / "store.py"))
-            + " update"
-            + " --id " + shlex.quote(_hermes_id(1))
-            + " --content " + shlex.quote("grounded test lesson for valid case")
-            + " --signal " + shlex.quote("test")
-            + " --source-ref " + shlex.quote("session:fixture-valid-case")
-            + " --json",
-        )
+        # #517: the action names the target's sidecar-based file channels.
+        self.assertEqual(action["none_id"], _hermes_id(1))
+        self.assertIn("--content-file", action["action"])
+        self.assertIn("--source-ref-file", action["action"])
+        self.assertNotIn("grounded test lesson for valid case", action["action"])
+        self.assertEqual(Path(action["content_file"]).read_text(encoding="utf-8"),
+                         "hermes imported lesson number 1")
+        self.assertEqual(Path(action["source_ref_file"]).read_text(encoding="utf-8"),
+                         "session:fixture-valid-case")
         self.assertIn("session:fixture-valid-case", action["reason"])
 
         # Discipline: drop each gate and the action disappears.
@@ -437,12 +453,22 @@ class StoreHygieneCliTest(unittest.TestCase):
         self.assertIn("snapshot_sha256:", text)
         self.assertIn("namespaces:", text)
         self.assertIn("none-upgrade actions: 1", text)
-        self.assertIn(
-            shlex.quote(sys.executable)
-            + " " + shlex.quote(str(Path(hygiene.__file__).resolve().parents[1] / "store.py"))
-            + " update --id "
-            + shlex.quote("00000000-0000-4000-8000-000000000001"),
+        if os.name == "nt":
+            self.assertIn("cmd: ", text)
+            self.assertIn("PowerShell: & ", text)
+        else:
+            self.assertIn("posix: ", text)
+        self.assertIn("--content-file", text)
+        self.assertIn("--source-ref-file", text)
+        self.assertNotIn("grounded test lesson for valid case", text)
+        # The rendered command names this process's interpreter (bare or
+        # quoted, by its file name) ahead of the store script, then the
+        # target id and the file flags. No machine path is spelled here.
+        self.assertIn(Path(sys.executable).name, text)
+        self.assertRegex(
             text,
+            r"store\.py[\"']? update --id "
+            r"00000000-0000-4000-8000-000000000001 --content-file ",
         )
         self.assertIn("review artifacts", text)
 

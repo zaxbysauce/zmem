@@ -24,6 +24,8 @@ from pathlib import Path
 
 import schema_meta  # single authority for ENTITY_KINDS (issue #356)
 
+_STATE_REVISION_TRIGGER_UPDATE_SQL = "UPDATE memory SET state_rev = OLD.state_rev + 1 WHERE id = NEW.id;"
+
 try:
     from storelib.opcmds import command_prefix
 except ImportError:  # direct-script import context
@@ -544,6 +546,19 @@ _VEC_DIM_UNKNOWN_MSG = (
 )
 
 
+def require_embedding_space(conn: sqlite3.Connection) -> str | None:
+    from storelib.managed_index import require_space
+
+    expected = None
+    if _profiles is not None and (_profiles.get_env_raw() or "").strip().lower() == "managed":
+        try:
+            expected = _profiles.embedding_model_name("managed")
+        except _profiles.ProfileError as exc:
+            raise RuntimeError(str(exc)) from None
+    require_space(conn, expected)
+    return expected
+
+
 def assert_embedding_compatible(conn: sqlite3.Connection, *, allow_rebuild: bool = False) -> None:
     """Fail-closed dim gate (issue #63, 8.2): refuse any command whose success
     depends on generating or querying vectors when the ACTIVE profile's dim
@@ -554,19 +569,25 @@ def assert_embedding_compatible(conn: sqlite3.Connection, *, allow_rebuild: bool
     query crash recall. `allow_rebuild=True` exempts reembed --all / --dry-run,
     which are precisely the tools that RESOLVE a mismatch.
     """
+    if not allow_rebuild:
+        require_embedding_space(conn)
     prof_name = "minilm"
     if _profiles is not None:
         try:
             prof_name = _profiles.resolve_active_profile()
-        except Exception:
-            prof_name = ""  # unreachable via CLI; guard mirrors registry
-        if not prof_name:
+            prof_dim = _profiles.get_profile(prof_name)["dim"]
+        except _profiles.ProfileError as exc:
+            # resolve_active_profile validates through get_profile(), whose
+            # managed entry reports provider-config errors as ProfileError.
+            # Preserve that actionable message instead of calling the valid
+            # profile name "managed" an unknown environment value.
+            if (_profiles.get_env_raw() or "").strip().lower() == "managed":
+                raise RuntimeError(str(exc)) from None
             raise RuntimeError(
                 "unknown ZMEM_EMBED_PROFILE value "
                 f"{(_profiles.get_env_raw() or '')!r} — valid profiles: "
-                f"{', '.join(sorted(_profiles.PROFILES))}"
-            )
-        prof_dim = _profiles.PROFILES[prof_name]["dim"]
+                f"{', '.join(sorted(_profiles.profile_names()))}"
+            ) from None
     else:
         prof_dim = 384
     live_dim = None
@@ -1491,6 +1512,47 @@ def _entity_ddl_sql() -> str:
     return ", ".join(f"'{k}'" for k in schema_meta.ENTITY_KINDS)
 
 
+def _state_revision_trigger_sql() -> str:
+    """Render the v20 row revision trigger shared by fresh and upgraded stores.
+
+    The trigger writes only state_rev, never feedback counters.
+    """
+    watched = "trust_score, confidence, applied_count, violated_count, tags"
+    return (
+        "CREATE TRIGGER IF NOT EXISTS memory_state_rev_au "
+        f"AFTER UPDATE OF {watched} ON memory "
+        "WHEN NEW.state_rev = OLD.state_rev AND ("
+        "NEW.trust_score IS NOT OLD.trust_score OR "
+        "NEW.confidence IS NOT OLD.confidence OR "
+        "NEW.applied_count IS NOT OLD.applied_count OR "
+        "NEW.violated_count IS NOT OLD.violated_count OR "
+        "NEW.tags IS NOT OLD.tags) BEGIN "
+        "SELECT CASE WHEN OLD.state_rev >= 9223372036854775807 "
+        "THEN RAISE(ABORT, 'state revision exhausted') END; "
+        + _STATE_REVISION_TRIGGER_UPDATE_SQL + " END"
+    )
+
+
+def _install_state_revision_trigger(conn: sqlite3.Connection) -> None:
+    """Replace pre-fix v20 triggers as well as installing fresh ones."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' "
+                       "AND name='memory_state_rev_au'").fetchone()
+    if not row:
+        conn.execute(_state_revision_trigger_sql())
+        return
+    if "state revision exhausted" in (row[0] or ""):
+        return
+    conn.execute("SAVEPOINT replace_state_revision_trigger")
+    try:
+        conn.execute("DROP TRIGGER memory_state_rev_au")
+        conn.execute(_state_revision_trigger_sql())
+    except sqlite3.Error:
+        conn.execute("ROLLBACK TO replace_state_revision_trigger")
+        raise
+    finally:
+        conn.execute("RELEASE replace_state_revision_trigger")
+
+
 def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> None:
     """Create schema if absent. Idempotent."""
     _recover_search_index(conn)
@@ -1586,7 +1648,8 @@ def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> Non
             -- violated_count crossing to 2 applies a ONE-TIME
             -- TRUST_VIOLATION_FLOOR_DROP to trust_score (signal untouched).
             applied_count   INTEGER NOT NULL DEFAULT 0,
-            violated_count  INTEGER NOT NULL DEFAULT 0
+            violated_count  INTEGER NOT NULL DEFAULT 0,
+            state_rev       INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_memory_namespace ON memory(namespace);
         CREATE INDEX IF NOT EXISTS idx_memory_live ON memory(superseded_at) WHERE superseded_at IS NULL;
@@ -1726,6 +1789,8 @@ def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> Non
         conn.execute("ALTER TABLE memory ADD COLUMN applied_count INTEGER NOT NULL DEFAULT 0")
     if "violated_count" not in cols:
         conn.execute("ALTER TABLE memory ADD COLUMN violated_count INTEGER NOT NULL DEFAULT 0")
+    if "state_rev" in cols and _au_stamp <= SUPPORTED_SCHEMA_VERSION:
+        _install_state_revision_trigger(conn)
     # v9 (issue #59): temporal-history index. Created ONLY when the v9 columns
     # already exist — on a fresh store the CREATE TABLE above added them, but
     # on a legacy pre-v9 store init_db()'s CREATE TABLE is a no-op and the v9
@@ -2193,6 +2258,40 @@ def _migrate_v19(conn: sqlite3.Connection) -> None:
         raise
 
 
+
+
+def _migrate_v20(conn: sqlite3.Connection) -> None:
+    """Add the per-row state revision and database-enforced revision trigger."""
+    savepoint = "zmem_v20_state_revision"
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN")
+    else:
+        conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(memory)")}
+        if "state_rev" not in columns:
+            conn.execute(
+                "ALTER TABLE memory ADD COLUMN state_rev INTEGER NOT NULL DEFAULT 0"
+            )
+        _install_state_revision_trigger(conn)
+        conn.execute(
+            "UPDATE meta SET value='20' WHERE key=?",
+            (SCHEMA_VERSION_KEY,),
+        )
+        if own_transaction:
+            conn.commit()
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except Exception:
+        if own_transaction:
+            conn.rollback()
+        else:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            finally:
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise
 
 
 def _migrate_v15(conn: sqlite3.Connection) -> None:
@@ -3793,6 +3892,8 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
     # additive, v18-template discipline.
     if ver < 19:
         _migrate_v19(conn)
+    if ver < 20:
+        _migrate_v20(conn)
 
     # Version-independent evidence-first lookup index: this repairs existing
     # v14 stores without a version bump and is idempotent on every open.
@@ -3804,8 +3905,8 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
     # outside the index and a (namespace, content_norm) group dominated by
     # knowledge-ref rows costs an O(group) row-fetch walk per query.
     # Stores created before this predicate landed carry the narrower index
-    # under a schema stamp that must not move (SUPPORTED stays 19), so this
-    # ensure re-inspects sqlite_master on every open and rebuilds only the
+    # at the same schema stamp, so this repair inspects sqlite_master on
+    # every open and rebuilds only the
     # old shape — the _ensure_evidence_lookup_index discipline: idempotent
     # steady state, savepoint-atomic, no version bump.
     _ensure_content_norm_index(conn)

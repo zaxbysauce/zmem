@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import unicodedata
 from pathlib import Path
@@ -11,10 +12,10 @@ from tempfile import NamedTemporaryFile
 
 if __package__:
     from .eval_adapters import convert_locomo_official
-    from .eval_locomo_store import retrieve
+    from .eval_locomo_store import retrieve, retrieve_comparison_arm
 else:
     from eval_adapters import convert_locomo_official
-    from eval_locomo_store import retrieve
+    from eval_locomo_store import retrieve, retrieve_comparison_arm
 
 
 _METRICS = (
@@ -34,6 +35,8 @@ _SCORING = {
     "injection_filtered": "recall filter omissions summed across queries; turns can recur",
     "upstream_score_compatible": False,
 }
+_COMPARISON_ARMS = ("lexical", "hybrid", "matched", "multihop")
+_COMPARISON_NONLEXICAL = ("hybrid", "matched", "multihop")
 
 
 def _by_id(rows: list[dict], description: str) -> dict[str, dict]:
@@ -172,6 +175,148 @@ def _write_report(path: Path, report: dict, force: bool) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _percentile(samples: list[float], percentile: float) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    index = max(0, min(len(ordered) - 1, math.ceil(percentile * len(ordered)) - 1))
+    return ordered[index]
+
+
+def _comparison_report(
+    history: list[dict], questions: list[dict], answers: list[dict], queries: list[dict], *,
+    top_k: int, token_budget: int, responses: dict[str, dict],
+    model_dir: Path | None,
+) -> tuple[dict, dict, dict]:
+    """Run isolated arms and score candidate, top-k, and rendered evidence."""
+    reports: dict[str, dict] = {}
+    arm_outputs: dict[str, dict] = {}
+    for name in _COMPARISON_ARMS:
+        result = retrieve_comparison_arm(
+            # Every worker reimports the identical history into a private store.
+            history,
+            queries,
+            top_k,
+            token_budget,
+            arm=name,
+            model_dir=str(model_dir) if model_dir is not None else None,
+        )
+        status = result.get("status", "available")
+        if status not in {"available", "unavailable"}:
+            raise RuntimeError(f"LoCoMo {name} worker returned status {status!r}")
+        rows_by_id = {
+            row.get("id"): row for row in result.get("observations", [])
+            if isinstance(row, dict) and isinstance(row.get("id"), str)
+        }
+        expected_ids = {query["id"] for query in queries}
+        if status == "available" and rows_by_id.keys() != expected_ids:
+            raise RuntimeError(f"LoCoMo {name} worker did not return the same question IDs")
+
+        candidate_observations = []
+        top_k_observations = []
+        rendered_observations = []
+        for query in queries:
+            row = rows_by_id.get(query["id"], {})
+            answer = responses.get(query["id"])
+            candidate = {
+                "id": query["id"],
+                "retrieved_ids": row.get("candidate_ids", []) if status == "available" else [],
+                "injection_filtered": row.get("injection_filtered", 0),
+            }
+            top = {
+                "id": query["id"],
+                "retrieved_ids": row.get("retrieved_ids", []) if status == "available" else [],
+                "injection_filtered": row.get("injection_filtered", 0),
+            }
+            rendered = {
+                "id": query["id"],
+                "retrieved_ids": row.get("rendered_ids", []) if status == "available" else [],
+                "injection_filtered": row.get("injection_filtered", 0),
+            }
+            if answer is not None:
+                candidate["answer"] = answer["answer"]
+                top["answer"] = answer["answer"]
+                rendered["answer"] = answer["answer"]
+            candidate_observations.append(candidate)
+            top_k_observations.append(top)
+            rendered_observations.append(rendered)
+
+        candidate_report = score_run(questions, answers, candidate_observations)
+        top_k_report = score_run(questions, answers, top_k_observations)
+        rendered_report = score_run(questions, answers, rendered_observations)
+        reports[name] = {
+            "candidate": candidate_report,
+            "top_k": top_k_report,
+            "rendered": rendered_report,
+        }
+        arm = {
+            "top_k": top_k,
+            "token_budget": token_budget,
+            "counts": top_k_report["counts"],
+            "categories": top_k_report["categories"],
+            "candidate_counts": candidate_report["counts"],
+            "top_k_counts": top_k_report["counts"],
+            "rendered_counts": rendered_report["counts"],
+            "candidate_complete": candidate_report["counts"]["evidence_all"],
+            "top_k_complete": top_k_report["counts"]["evidence_all"],
+            "rendered_complete": rendered_report["counts"]["evidence_all"],
+            "latency_ms": {"p50": None, "p95": None},
+            "latency_definition": (
+                "passive for-injection recall plus production gate and budget admission; "
+                "excludes indexing and the active candidate/top-k pass"
+            ),
+            "status": status,
+        }
+        if status == "unavailable":
+            reason = result.get("unavailable_reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise RuntimeError(f"LoCoMo {name} unavailable arm omitted its reason")
+            arm["unavailable_reason"] = reason
+        else:
+            resources = result.get("resources")
+            if not isinstance(resources, dict):
+                raise RuntimeError(f"LoCoMo {name} worker omitted resource measurements")
+            arm["resources"] = resources
+            samples = result.get("latency_samples_ms", [])
+            if not isinstance(samples, list) or any(
+                type(sample) not in (int, float) or not math.isfinite(sample) or sample < 0
+                for sample in samples
+            ):
+                raise RuntimeError(f"LoCoMo {name} worker returned invalid latency samples")
+            arm["latency_ms"] = {
+                "p50": _percentile(samples, 0.50),
+                "p95": _percentile(samples, 0.95),
+            }
+        arm_outputs[name] = arm
+
+    lexical_items = reports["lexical"]["top_k"]["items"]
+    for name in _COMPARISON_NONLEXICAL:
+        if arm_outputs[name]["status"] == "available":
+            arm_outputs[name]["paired_vs_lexical"] = paired_flips(
+                lexical_items, reports[name]["top_k"]["items"],
+            )
+            arm_outputs[name]["paired_rendered_vs_lexical"] = paired_flips(
+                reports["lexical"]["rendered"]["items"], reports[name]["rendered"]["items"],
+            )
+
+    paired_by_category = {}
+    categories = sorted({row["category"] for row in lexical_items})
+    for category in categories:
+        reference = [row for row in lexical_items if row["category"] == category]
+        comparisons = {}
+        for name in _COMPARISON_NONLEXICAL:
+            if arm_outputs[name]["status"] == "unavailable":
+                comparisons[name] = {}
+            else:
+                candidate = [
+                    row for row in reports[name]["top_k"]["items"]
+                    if row["category"] == category
+                ]
+                comparisons[name] = paired_flips(reference, candidate)
+        paired_by_category[str(category)] = comparisons
+    return reports["lexical"]["top_k"], arm_outputs, paired_by_category
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True, help="official locomo10.json")
@@ -181,19 +326,42 @@ def main() -> int:
     parser.add_argument("--max-items", type=int, help="evaluate only the first N questions")
     parser.add_argument("--responses", type=Path, help="optional JSONL rows with id and answer")
     parser.add_argument("--baseline", type=Path, help="optional prior evaluation report")
+    parser.add_argument(
+        "--compare-multihop", action="store_true",
+        help="compare isolated lexical, hybrid, matched and multi-hop retrieval arms",
+    )
+    parser.add_argument(
+        "--token-budget", type=int, default=512,
+        help="shared whole-row render budget for --compare-multihop (default: 512)",
+    )
+    parser.add_argument(
+        "--model-dir", type=Path,
+        help="read-only directory with a preinstalled minilm model for the hybrid arm",
+    )
     args = parser.parse_args()
     if not 1 <= args.top_k <= 50:
         parser.error("--top-k must be between 1 and 50")
+    if args.compare_multihop and not 1 <= args.token_budget <= 6000:
+        parser.error("--token-budget must be between 1 and 6000")
     out = args.out.absolute()
     retrieval = {"mode": "lexical+entity", "top_k": args.top_k, "scope": "sample"}
     try:
         resolved_out = out.resolve()
+        if args.model_dir is not None:
+            model_root = args.model_dir.expanduser().resolve()
+            if resolved_out == model_root or model_root in resolved_out.parents:
+                raise ValueError("--out must not be inside --model-dir")
         if any(path is not None and (path.resolve() == resolved_out
                                     or (path.exists() and out.exists() and path.samefile(out)))
                for path in (args.input, args.responses, args.baseline)):
             raise ValueError("--out must not overwrite an input file")
         if not args.force and (out.exists() or out.is_symlink()):
             raise ValueError("--out already exists; use --force to replace it")
+        if args.compare_multihop and args.responses is not None:
+            raise ValueError(
+                "--responses cannot be used with --compare-multihop; "
+                "comparison responses must be keyed by arm"
+            )
         converted = convert_locomo_official(args.input, args.max_items)
         questions = converted["questions"]
         if not questions:
@@ -217,11 +385,24 @@ def main() -> int:
                 raise ValueError("baseline must use the same corpus, questions and scoring policy")
 
         queries = [{key: q[key] for key in ("id", "namespace", "question")} for q in questions]
-        observations = retrieve(converted["history"], queries, args.top_k)
-        for row in observations:
-            if row["id"] in responses:
-                row["answer"] = responses[row["id"]]["answer"]
-        report = score_run(questions, converted["answers"], observations)
+        if args.compare_multihop:
+            report, arms, paired_by_category = _comparison_report(
+                converted["history"], questions, converted["answers"], queries,
+                top_k=args.top_k, token_budget=args.token_budget,
+                responses=responses, model_dir=args.model_dir,
+            )
+            report.update(
+                arms=arms,
+                paired_by_category=paired_by_category,
+                top_k=args.top_k,
+                token_budget=args.token_budget,
+            )
+        else:
+            observations = retrieve(converted["history"], queries, args.top_k)
+            for row in observations:
+                if row["id"] in responses:
+                    row["answer"] = responses[row["id"]]["answer"]
+            report = score_run(questions, converted["answers"], observations)
         report.update(corpus=converted["report"], scoring=_SCORING, retrieval=retrieval)
         if baseline is not None:
             report["paired"] = paired_flips(baseline["items"], report["items"])

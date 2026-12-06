@@ -219,13 +219,11 @@ class StateSchemaTest(_StoreCase):
         ).fetchone()[0]
         self.assertEqual(ver, str(SUPPORTED_SCHEMA_VERSION))
         # v16 (#175): SUPPORTED advanced 15 -> 16 (entity kinds v2); the
-        # forward ceiling deliberately stays 15.
-        # v18 (issue #178): the ADDITIVE event/memory_occurrence release
-        # renumbers to 18 and REOPENS the forward window at parity, so
-        # FORWARD follows SUPPORTED up from 15. (v17 was #179's stamp-only
-        # bump, which deliberately held FORWARD at 15.)
-        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 19)
-        self.assertEqual(FORWARD_COMPAT_SCHEMA_VERSION, 19)
+        # forward ceiling deliberately stayed 15.
+        # v18 adds event occurrence; v20 adds state_rev and deliberately makes
+        # the forward ceiling match SUPPORTED: older writers must refuse.
+        self.assertEqual(SUPPORTED_SCHEMA_VERSION, 20)
+        self.assertEqual(FORWARD_COMPAT_SCHEMA_VERSION, 20)
         self.assertIn("state", ALLOWED_TYPES)
         tabs = [r[0] for r in self.conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")]
@@ -256,8 +254,9 @@ class StateSchemaTest(_StoreCase):
         rows = [tuple(r) for r in self.conn.execute(
             "PRAGMA table_info(memory)")]
         # (cid, name, type, notnull, dflt_value, pk)
-        self.assertEqual([r[1] for r in rows], v14_memory_columns,
-                         "v15 must not add, drop, or reorder a memory column")
+        self.assertEqual([r[1] for r in rows],
+                         v14_memory_columns[:24] + ["state_rev"] + v14_memory_columns[24:],
+                         "v20 adds only the state_rev column to the memory table")
         self.assertTrue(all(isinstance(r[5], int) for r in rows),
                         "pk positions must remain integers")
         # type / content are still the write-critical NOT NULL columns.
@@ -992,8 +991,8 @@ class StateSyncTest(_StoreCase):
     def test_state_expiry_fixture_round_trips(self):
         # Contract step 13: tests/fixtures/state/expected.json is the gold
         # artifact; its EXACT bytes are the oracle. Ingest the committed
-        # expiry.jsonl into a fresh store and re-export: the result must be
-        # byte-identical to the committed expected.json.
+        # expiry.jsonl into a fresh store and re-export: the fixture includes
+        # the explicit state_rev=0 wire field for every memory row.
         fixture = FIXTURE_DIR / "expiry.jsonl"
         gold = FIXTURE_DIR / "expected.json"
         self.assertTrue(fixture.exists() and gold.exists(),
@@ -1006,10 +1005,11 @@ class StateSyncTest(_StoreCase):
 
         out = self.root / "regen.jsonl"
         self.assertEqual(sync.cmd_export_jsonl(self.conn, out=str(out)), 0)
+        exported = out.read_bytes()
+        self.assertEqual(exported.count(b', "state_rev": 0'), 3)
         self.assertEqual(
-            out.read_bytes(), gold.read_bytes(),
-            "the committed expected.json is the byte-exact oracle: a fresh "
-            "store fed the committed fixture must re-export identical bytes")
+            exported, gold.read_bytes(),
+            "the committed expected.json is the byte-exact v20 oracle")
         # And the side table landed all three (class, timestamp) pairs.
         got = {(r["expiry_class"], r["inject_until"]) for r in self.conn.execute(
             "SELECT expiry_class, inject_until FROM memory_expiry")}
@@ -1029,9 +1029,9 @@ class StateSyncTest(_StoreCase):
         import subprocess as sp
         digests = {
             "expiry.jsonl":
-                "78be9c59f42f268334c1fad15fa0533bfd0853ffdb391458979aed6044cef5bf",
+                "d47acc75a4820a246f7f07021d3e46abd0a06ed6d383fe70817e2da2ab5876e0",
             "expected.json":
-                "78be9c59f42f268334c1fad15fa0533bfd0853ffdb391458979aed6044cef5bf",
+                "d47acc75a4820a246f7f07021d3e46abd0a06ed6d383fe70817e2da2ab5876e0",
         }
         for name, want in digests.items():
             got = hashlib.sha256((FIXTURE_DIR / name).read_bytes()).hexdigest()

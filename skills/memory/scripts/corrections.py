@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 # =============================================================================
 # Pattern definitions (ported verbatim from claude-reflect reflect_utils.py)
@@ -149,11 +149,12 @@ ZMEM_INJECTION_MARKERS = [
 ]
 
 
-def detect_patterns(text: str) -> Tuple[Optional[str], str, float, str, int]:
+def detect_patterns(text: str, *, include_positive: bool = True) -> Tuple[Optional[str], str, float, str, int]:
     """Detect correction/positive/explicit patterns in text.
 
     Returns a (type, matched_patterns, confidence, sentiment, decay_days) tuple.
     ``type`` is one of "explicit", "positive", "auto", "guardrail", or None.
+    Capture can exclude positive signals while looking for a genuine correction.
     Ported from claude-reflect reflect_utils.py ``detect_patterns``.
     """
     # Too short to be actionable (e.g. "OK", "好", "yes"). CJK characters carry
@@ -201,12 +202,13 @@ def detect_patterns(text: str) -> Tuple[Optional[str], str, float, str, int]:
             return (None, "", 0.0, "correction", 90)
 
     # Positive patterns.
-    matched_positive = []
-    for pattern, name, confidence, decay in POSITIVE_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
-            matched_positive.append(name)
-    if matched_positive:
-        return ("positive", " ".join(matched_positive), 0.70, "positive", 90)
+    if include_positive:
+        matched_positive = []
+        for pattern, name, confidence, decay in POSITIVE_PATTERNS:
+            if re.search(pattern, text, re.IGNORECASE):
+                matched_positive.append(name)
+        if matched_positive:
+            return ("positive", " ".join(matched_positive), 0.70, "positive", 90)
 
     # Skip long messages for weak patterns (likely task requests).
     text_length = len(text)
@@ -332,90 +334,110 @@ _PASTE_MARKERS = (
     "<<<zmem_untrusted_fence>>>", ">>>\n", "quoted from", "pasted from",
     "verbatim:", "[system]", "<system-reminder>", "-----BEGIN",
 )
-_QUOTED_SPAN_RE = re.compile(r'"[^"\n]+"|\u201c[^\u201d\n]+\u201d')
 _LINE_BREAKS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_LINE_BREAK_CLASS = re.escape(_LINE_BREAKS)
+_LINE_BREAK_RE = re.compile(r"\r\n|[" + _LINE_BREAK_CLASS + "]")
+_QUOTED_SPAN_RE = re.compile(
+    rf'"[^"{_LINE_BREAK_CLASS}]+"|“[^“”{_LINE_BREAK_CLASS}]+”'
+)
+_PASTE_MARKER_RE = re.compile(
+    "|".join(re.escape(marker) if marker != ">>>\n" else
+             r">>>(?=[" + _LINE_BREAK_CLASS + r"]|\Z)" for marker in _PASTE_MARKERS),
+    re.IGNORECASE,
+)
 _LEADING_NONWORD_RE = re.compile(r"[\W_]+")
+_Pattern = Tuple[Optional[str], str, float, str, int]
+_NO_PATTERN: _Pattern = (None, "", 0.0, "correction", 90)
 
 
-def _blank_quoted_spans(text: str) -> str:
-    """Replace each supported quoted span with equal-length spaces."""
-    return _QUOTED_SPAN_RE.sub(lambda match: " " * len(match.group(0)), text)
+class CaptureAssessment(NamedTuple):
+    text: str
+    pattern_text: str
+    pattern: _Pattern
+    refusal: Optional[str] = None
 
 
-def _first_paste_marker(text: str) -> Optional[int]:
-    """Find the earliest case-insensitive paste marker in already-blanked text."""
-    lowered = text.lower()
-    first = None
-    for marker in _PASTE_MARKERS:
-        if marker == ">>>\n":
-            match = re.search(
-                r">>>(?:\r\n|[%s]|$)" % re.escape(_LINE_BREAKS), text)
-            position = match.start() if match else None
-        else:
-            position = lowered.find(marker)
-            if position < 0:
-                position = None
-        if position is not None and (first is None or position < first):
-            first = position
-    return first
+def _capture_prefix(text: str) -> tuple[str, str, list[tuple[int, int]]]:
+    spans = [match.span() for match in _QUOTED_SPAN_RE.finditer(text)]
+    pieces = []
+    previous = 0
+    for start, end in spans:
+        pieces.extend((text[previous:start], " " * (end - start)))
+        previous = end
+    pieces.append(text[previous:])
+    blanked = "".join(pieces)
+    # Search the original offsets, since lowercasing can expand Unicode text.
+    marker = _PASTE_MARKER_RE.search(blanked)
+    end = marker.start() if marker else len(text)
+    return text[:end], blanked[:end], spans
 
 
-def _has_pattern(text: str) -> bool:
-    return bool(detect_patterns(text)[0])
+def _is_correction(pattern: _Pattern) -> bool:
+    return pattern[0] in ("explicit", "guardrail", "auto")
 
 
-def _has_segment_pattern(segment: str, at_quote_end: bool) -> bool:
+def _segment_pattern(segment: str, at_quote_end: bool) -> Optional[_Pattern]:
     """Demote comma-less ``no`` only after a quote; bare-No corrections there are refused."""
-    classification = detect_patterns(segment)
-    if not classification[0]:
-        return False
+    classification = detect_patterns(segment, include_positive=False)
+    if not _is_correction(classification):
+        return None
     if at_quote_end and classification[1] == "no," and not re.match(
             r"no,", segment, re.IGNORECASE):
-        return False
-    return True
+        return None
+    return classification
 
 
-def is_quoted_example(text: str) -> bool:
-    """Return True when a detected correction exists only in quoted/pasted text.
+def _assess_correction(text: str, *, trim_paste: bool = False) -> CaptureAssessment:
+    original = detect_patterns(text)
+    if (not trim_paste and original[0] is None and '"' not in text and "“" not in text
+            and not _PASTE_MARKER_RE.search(text)):
+        return CaptureAssessment(text, text, original)
 
-    The original message remains intact for callers. Only quote spans are
-    blanked for finding the evaluated prefix; that prefix is checked whole and
-    in segments bounded by quote edges and line breaks, never punctuation.
-    """
-    quote_spans = [match.span() for match in _QUOTED_SPAN_RE.finditer(text)]
-    blanked = _blank_quoted_spans(text)
-    marker = _first_paste_marker(blanked)
-    end = len(blanked) if marker is None else marker
-    prefix = blanked[:end]
-
-    if not _has_pattern(text):
-        return False
-    if _has_pattern(prefix):
-        return False
+    content, prefix, quote_spans = _capture_prefix(text)
+    if prefix == text:
+        return CaptureAssessment(text, text, original)
+    prefix_pattern = detect_patterns(prefix, include_positive=False)
+    if _is_correction(prefix_pattern):
+        return CaptureAssessment(content, prefix, prefix_pattern)
 
     cuts = {0, len(prefix)}
     for start, stop in quote_spans:
-        if start < end:
+        if start < len(prefix):
             cuts.add(start)
-            cuts.add(min(stop, end))
-    for match in re.finditer(r"\r\n|[%s]" % re.escape(_LINE_BREAKS), prefix):
+            cuts.add(min(stop, len(prefix)))
+    for match in _LINE_BREAK_RE.finditer(prefix):
         cuts.add(match.start())
         cuts.add(match.end())
 
-    points = sorted(cut for cut in cuts if 0 <= cut <= len(prefix))
-    quote_ends = {min(stop, end) for _start, stop in quote_spans}
+    points = sorted(cuts)
+    quote_ends = {stop for _start, stop in quote_spans if stop < len(prefix)}
     for start, stop in zip(points, points[1:]):
         segment = prefix[start:stop]
         leading = _LEADING_NONWORD_RE.match(segment)
         if leading:
             segment = segment[leading.end():]
-        if segment and _has_segment_pattern(segment, start in quote_ends):
-            return False
-    return True
+        if segment:
+            classification = _segment_pattern(segment, start in quote_ends)
+            if classification is not None:
+                return CaptureAssessment(content, segment, classification)
+    if original[0] == "positive":
+        # Keep the established positive-only behavior unless retain is clipping
+        # a paste that supplied the positive signal.
+        if trim_paste and content != text:
+            return CaptureAssessment(content, prefix, detect_patterns(prefix))
+        return CaptureAssessment(content, text, original)
+    if original[0] is None:
+        return CaptureAssessment(content, content, original)
+    return CaptureAssessment(content, prefix, prefix_pattern, "quoted_example")
 
 
-def should_include_message(text: str) -> bool:
-    """Check if a message should be included in correction detection.
+def is_quoted_example(text: str) -> bool:
+    """Return whether a correction signal occurs only in quoted or pasted text."""
+    return _assess_correction(text).refusal == "quoted_example"
+
+
+def assess_capture_message(text: str, *, trim_paste: bool = False) -> CaptureAssessment:
+    """Return the capture decision and the classification supported by the user's text.
 
     Filters out system content like XML tags, JSON, tool results, and session
     continuations that should never be treated as user corrections. Used by the
@@ -424,7 +446,7 @@ def should_include_message(text: str) -> bool:
     output is never detected as a correction (issue #46).
     """
     if not text.strip():
-        return False
+        return CaptureAssessment(text, text, _NO_PATTERN, "system_content")
 
     skip_patterns = [
         r"^<",              # XML tags (<task-notification>, <system-reminder>, etc.)
@@ -443,9 +465,13 @@ def should_include_message(text: str) -> bool:
 
     for pattern in skip_patterns:
         if re.search(pattern, text):
-            return False
+            return CaptureAssessment(text, text, _NO_PATTERN, "system_content")
 
-    return not is_quoted_example(text)
+    return _assess_correction(text, trim_paste=trim_paste)
+
+def should_include_message(text: str) -> bool:
+    """Check if a message is eligible for correction detection."""
+    return assess_capture_message(text).refusal is None
 
 
 def render_rejection_section(rejections, detail_limit: int = 5) -> str:

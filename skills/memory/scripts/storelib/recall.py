@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -16,6 +17,7 @@ import sys
 import time
 import uuid
 import glob
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.entity import (
@@ -29,6 +31,7 @@ from storelib.entity import (
 )
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
+from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
 from storelib import recall_reuse as _reuse
@@ -1325,6 +1328,176 @@ def _apply_state_hazard_bump(
     return out
 
 
+def _multi_hop_prefix(query: str) -> tuple[str | None, str]:
+    """Recognize one unambiguous shared literal ID before interrogatives."""
+    match = re.match(r"^for\s+([^,;?!\n\r]{1,160}),\s*(?=(?:who|what|where|when|why|how|which)\b)",
+                     query.strip(), re.I)
+    if not match:
+        return None, query.strip()
+    identifiers = [m.group(0) for m in re.finditer(
+        r"(?<![\w/-])[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![\w/-])",
+        match.group(1)) if re.search(r"[a-z]", m.group(0), re.I)
+        and re.search(r"[0-9]", m.group(0))]
+    if len(identifiers) != 1:
+        return None, query.strip()
+    return identifiers[0], query.strip()[match.end():]
+
+
+def _multi_hop_identifier(term: str) -> bool:
+    """The same distinctive identifier criterion used by coverage."""
+    return (len(term) >= 4 and bool(re.search(r"[a-z]", term, re.I))
+            and bool(re.search(r"[0-9]", term)))
+
+
+def _multi_hop_clauses(query: str, limit: int, as_of: str | None) -> list[list[str]]:
+    """Recognize only clearly separated interrogatives with distinct terms."""
+    # Quoted text can contain clause separators. Permit apostrophes inside
+    # words and after a terminal s, while still rejecting opening quotes.
+    if (limit < 2 or as_of or not query or
+            re.search(r"[\"`‘“”\n\r]|(?<!\w)['’]|(?<![sS])['’](?!\w)", query)):
+        return []
+    anchor, text = _multi_hop_prefix(query)
+    if text.endswith("?"):
+        text = text[:-1]
+    parts = re.split(
+        r"\s*(?:[?;]\s*|,\s*and\s+|\s+and\s+(?=(?:who|what|where|when|why|how|which)\b))",
+        text, flags=re.IGNORECASE)
+    if not 2 <= len(parts) <= 3:
+        return []
+    if any(not re.match(r"^(?:who|what|where|when|why|how|which)\b", p.strip(), re.I)
+           or re.search(r"[?;]", p) for p in parts):
+        return []
+    terms = [[term for term in _normalize_query_terms(p)
+              if not anchor or term != anchor.casefold()] for p in parts]
+    whole_terms = set(_normalize_query_terms(query))
+    unique = [set(ts) - set().union(*(set(t) for j, t in enumerate(terms) if j != i))
+              for i, ts in enumerate(terms)]
+    unique = [u & whole_terms for u in unique]
+    if (any(not u or (len(u) == 1 and not _multi_hop_identifier(next(iter(u))))
+            for u in unique)
+            or len({p.strip().casefold() for p in parts}) != len(parts)):
+        return []
+    return [list(t for t in ts if t in unique[i]) for i, ts in enumerate(terms)]
+
+
+def _multi_hop_select(scored, limit, clauses, term_hit_ids, *,
+                      eligible_ids, for_injection=False, anchor=None):
+    """Improve distinct lexical coverage without bypassing downstream gates."""
+    if not clauses or limit < 2 or len(scored) <= limit:
+        return scored
+
+    def coverage(item):
+        # Negative or untrusted text is not affirmative evidence. Existing
+        # admission and fence checks still apply to every selected row.
+        content = item.get("content") or ""
+        if (item["id"] not in eligible_ids
+                or (anchor and not re.search(r"(?<![\w/-])" + re.escape(anchor)
+                                             + r"(?![\w/-])", content, re.I))
+                or item.get("stale")
+                or item.get("taint") in ("untrusted_web", "untrusted_tool")
+                or _classify_injection(item) or _is_credential_shaped(content)
+                or re.search(r"\b(?:not|never|no|neither|nor|unknown|cannot|can't|isn't|wasn't)\b", content, re.I)):
+            return set()
+        # Use the actual shared gate, including configured trust, confidence
+        # and relevance floors, before a passive candidate can displace one.
+        if for_injection and not selective_inject_filter([item])[0]:
+            return set()
+        def supports(terms):
+            hits = [t for t in terms if item["id"] in term_hit_ids.get(t, ())]
+            if len(hits) >= 2 and (item.get("_rel_lex") or 0.0) > 0.0:
+                return True
+            # A literal identifier stays distinctive when a verb inflects
+            # differently; require the exact identifier in content.
+            return any(_multi_hop_identifier(term)
+                       and re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)",
+                                     content, re.I) for term in hits)
+        return {i for i, terms in enumerate(clauses) if supports(terms)}
+
+    selected = list(scored[:limit])
+    remaining = list(scored[limit:])
+    while remaining:
+        covered = set().union(*(coverage(item) for _, item in selected))
+        choice = None
+        for pos, pair in enumerate(remaining):
+            gain = coverage(pair[1]) - covered
+            if not gain:
+                continue
+            for victim in range(len(selected) - 1, -1, -1):
+                if selected[victim][1].get("type") in PROTECTED_INJECT_TYPES:
+                    continue
+                others = selected[:victim] + selected[victim + 1:]
+                retained = set().union(*(coverage(item) for _, item in others))
+                if covered <= retained | coverage(pair[1]):
+                    choice = (pos, victim)
+                    break
+            if choice is not None:
+                break
+        if choice is None:
+            break
+        pos, victim = choice
+        selected[victim] = remaining.pop(pos)
+    return selected + [pair for pair in scored if pair not in selected]
+
+
+def _worker_embedding_opt_in() -> bool:
+    """Whether recall embeddings should use the explicitly enabled worker."""
+    return os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+
+
+_worker_recall_embedding_cache: contextvars.ContextVar[dict[str, bytes | None] | None] = (
+    contextvars.ContextVar("zmem_worker_recall_embedding_cache", default=None)
+)
+
+
+def _memoize_worker_recall_embeddings(fn):
+    """Scope worker vectors to one logical recall, resetting even on failure."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        if not _worker_embedding_opt_in() or _worker_recall_embedding_cache.get() is not None:
+            return fn(*args, **kwargs)
+        token = _worker_recall_embedding_cache.set({})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _worker_recall_embedding_cache.reset(token)
+
+    return wrapped
+
+
+def _worker_recall_embedding(query: str) -> bytes | None:
+    """Return one worker result per exact query, including a cached None."""
+    cache = _worker_recall_embedding_cache.get()
+    if cache is None:
+        return _embeddings.embed_text(query, purpose="recall")
+    if query not in cache:
+        cache[query] = _embeddings.embed_text(query, purpose="recall")
+    return cache[query]
+
+
+def _default_hybrid_enabled() -> bool:
+    """Avoid a worker status round trip before the one recall embed request."""
+    if _worker_embedding_opt_in():
+        return True
+    return bool(_embeddings and _embeddings.is_available())
+
+
+def _pin_vector_read_snapshot(fn):
+    @wraps(fn)
+    def run(conn, *args, **kwargs):
+        if not kwargs.get("hybrid") or conn.in_transaction:
+            return fn(conn, *args, **kwargs)
+        # Keep the space check and the vector reads on one SQLite snapshot.
+        # The savepoint is read-only. Concurrent WAL writers remain free to run.
+        conn.execute("SAVEPOINT zmem_vector_read")
+        try:
+            return fn(conn, *args, **kwargs)
+        finally:
+            conn.execute("RELEASE SAVEPOINT zmem_vector_read")
+
+    return run
+
+
+@_pin_vector_read_snapshot
 def _recall_one_tier(
     conn: sqlite3.Connection,
     *,
@@ -1346,6 +1519,8 @@ def _recall_one_tier(
     expiry_acc: dict | None = None,
     prompt_timestamp: str | None = None,
     state_hazard_bump: bool = False,
+    coverage_limit: int | None = None,
+    coverage_for_injection: bool = False,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
 
@@ -1383,6 +1558,13 @@ def _recall_one_tier(
     # #113's relevance-floor territory, not this fix.
     fts_terms = _normalize_query_terms(query)
     fts_query = _fts_expression(fts_terms)
+    multi_mode = os.environ.get("ZMEM_MULTI_HOP_EVIDENCE", "")
+    coverage_slots = coverage_limit if coverage_limit is not None else limit
+    multi_clauses = (_multi_hop_clauses(query, coverage_slots, as_of)
+                     if multi_mode in ("1", "matched") else [])
+    multi_anchor = _multi_hop_prefix(query)[0] if multi_clauses else None
+    fts_executions = 0
+    expression_ranks: list[dict[str, float]] = []
     floor = min_confidence if min_confidence is not None else CONFIDENCE_FLOOR
     # v9 (#59, 4.4): full as-of predicate from the shared helper (issue #58
     # 3.6 built only the valid_from half; the valid_until half was a (1=1)
@@ -1429,10 +1611,47 @@ def _recall_one_tier(
             ORDER BY rank
             LIMIT ?
         """
-        try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            rows = []
+        rows = []
+        if multi_clauses:
+            # Shares include the whole-query pass and stay within BOTH the
+            # existing fetch window and the configured lexical arm cap.
+            total = min(fetch_limit, _arm_cap("ZMEM_ARM_CAP_FTS", max(limit * 3, limit + 5)))
+            expressions = [fts_query]
+            for clause in multi_clauses:
+                expression = _fts_expression(clause)
+                if multi_anchor:
+                    # FTS phrase plus an exact literal content check at
+                    # coverage time rejects different anchor identifiers.
+                    anchor_expr = _fts_expression([multi_anchor.casefold()]).replace('"*', '"')
+                    expression = anchor_expr + " AND " + expression
+                expressions.append(expression)
+            shares = [total // len(expressions) + (i < total % len(expressions))
+                      for i in range(len(expressions))]
+            seen = set()
+            for expression, share in zip(expressions, shares):
+                if not share:
+                    continue
+                try:
+                    fts_executions += 1
+                    expression_rows = conn.execute(
+                        sql, [expression] + params[1:-1] + [share]).fetchall()
+                    # Keep every measured rank, including duplicate arrivals.
+                    # The first arrival still owns candidate order/provenance.
+                    expression_ranks.append({row["id"]: row["fts_rank"]
+                                             for row in expression_rows
+                                             if row["fts_rank"] is not None})
+                    for row in expression_rows:
+                        if row["id"] not in seen:
+                            seen.add(row["id"])
+                            rows.append(row)
+                except sqlite3.OperationalError:
+                    continue
+        else:
+            try:
+                fts_executions += 1
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
 
     # --- Hybrid + entity RRF fusion ---
     vec_sim_map: dict[str, float] = {}  # memory_id -> cosine similarity (for hybrid scoring)
@@ -1445,9 +1664,25 @@ def _recall_one_tier(
     entity_rel_map: dict[str, float] = {}  # memory_id -> matched/total entities
     entity_weight_map: dict[str, float] = {}  # memory_id -> per-kind RRF weight
     query_emb: bytes | None = None
+    managed_profile = (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
+    vector_compatible = True
+    expected_marker = None
+    if hybrid and _embeddings and terms:
+        from storelib.schema import require_embedding_space
+
+        try:
+            expected_marker = require_embedding_space(conn)
+        except RuntimeError:
+            vector_compatible = False
     if terms:
-        if hybrid and _embeddings and _embeddings.is_available():
-            query_emb = _embeddings.embed_text(query)
+        if hybrid and _embeddings and vector_compatible:
+            if managed_profile:
+                if expected_marker is not None:
+                    query_emb = _embeddings.embed_text(query, purpose="recall", expected_marker=expected_marker)
+            elif _worker_embedding_opt_in():
+                query_emb = _worker_recall_embedding(query)
+            elif _embeddings.is_available():
+                query_emb = _embeddings.embed_text(query)
         matched_kinds: dict[str, set[str]] = {}
         entity_ids, entity_rel_map = entity_match_ids(
             conn, query, ns_list=ns_list, as_of=as_of, limit=limit,
@@ -1471,8 +1706,13 @@ def _recall_one_tier(
                 for mid, kinds in matched_kinds.items()
             }
     vec_ids: list[str] = []
-    if hybrid and _embeddings and _embeddings.is_available() and terms:
-        if query_emb is None:
+    if hybrid and _embeddings and terms and vector_compatible:
+        if managed_profile or _worker_embedding_opt_in():
+            # The worker embed request already ran above. A missing vector is
+            # a lexical fallback, never a second availability or embed request.
+            pass
+        elif _embeddings.is_available() and query_emb is None:
+            # Keep the legacy local availability gate ordering unchanged.
             query_emb = _embeddings.embed_text(query)
         if query_emb is not None:
             # Get vec results WITH distances for the similarity map. Issue
@@ -1617,6 +1857,8 @@ def _recall_one_tier(
                 cur["pre"] += pre
                 cur["post"] += post
                 cur["cap"] = max(cur["cap"], caps[arm])
+        if multi_mode in ("1", "matched"):
+            arm_stats["fts"]["executions"] = arm_stats["fts"].get("executions", 0) + fts_executions
 
     if vec_ids or entity_ids or graph_ids or temporal_ids:
         # Fuse whenever ANY lane beyond FTS produced ids (v10: that includes
@@ -1701,6 +1943,22 @@ def _recall_one_tier(
             ar_ = abs(fr)
             if best_rank is None or ar_ > best_rank:
                 best_rank = ar_
+    # BM25 magnitudes depend on the MATCH expression. Compare ranks only
+    # within their own executed expression, after removing unscorable rows.
+    # Duplicate arrivals participate in each expression that measured them.
+    # Both experimental modes feed the calibrated relevance into the same
+    # admission thresholds, so borderline rows can have a different outcome.
+    expression_rr: dict[str, float] = {}
+    if multi_clauses:
+        surviving_ids = {row["id"] for row in rows}
+        for measured in expression_ranks:
+            best = max((abs(rank) for mid, rank in measured.items()
+                        if mid in surviving_ids), default=0.0)
+            if best:
+                for mid, rank in measured.items():
+                    if mid in surviving_ids:
+                        expression_rr[mid] = max(expression_rr.get(mid, 0.0),
+                                                 abs(rank) / best)
     # Re-rank by composite score (relevance + confidence + recency + popularity).
     scored: list[tuple[float, dict]] = []
     # v10 (issue #60, 5.5): per-candidate content_norm for MMR's Jaccard
@@ -1755,7 +2013,7 @@ def _recall_one_tier(
         if fts_r is not None and best_rank and fts_terms:
             matched = sum(1 for t in fts_terms if r["id"] in term_hit_ids.get(t, ()))
             cov = matched / len(fts_terms)
-            rr = abs(fts_r) / best_rank
+            rr = expression_rr.get(r["id"], abs(fts_r) / best_rank)
             # A row WITH a lexical rank always has a MEASURED lex lane: 0.0
             # when ineligible (matched < 2 and not full coverage) so the
             # gate's lex floor judges it; None (absent/exempt) is reserved
@@ -1900,17 +2158,42 @@ def _recall_one_tier(
         scored = _gate_passive_expiry(
             conn, scored, limit=limit,
             now_iso=_epoch_to_inject_iso(now_epoch), acc=expiry_acc)
-        if mmr and limit > 1 and len(scored) > 1:
-            emb_map = _fetch_embeddings_for_ids(
-                conn, [item["id"] for _score, item in scored]
-            )
-            scored = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
-        return scored[:limit]
     if mmr and limit > 1 and len(scored) > 1:
         emb_map = _fetch_embeddings_for_ids(
             conn, [item["id"] for _score, item in scored]
         )
-        scored = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
+        ordered = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
+        if multi_clauses and multi_mode == "1":
+            chosen_ids = {item["id"] for _, item in ordered}
+            scored = ordered + [pair for pair in scored if pair[1]["id"] not in chosen_ids]
+        else:
+            scored = ordered
+    if multi_clauses and multi_mode == "1" and len(scored) > coverage_slots:
+        # Check coverage eligibility on copies: explicit recall may still
+        # display an expired row in its ordinary rank, with its usual marker.
+        # The existing expiry reader/gate handles absent tables and unread
+        # deadlines; source validity uses the shared as-of SQL predicate.
+        expiry_view = [dict(item) for _, item in scored]
+        _annotate_expiry(conn, expiry_view)
+        now_iso = _epoch_to_inject_iso(now_epoch)
+        live_view, _ = _expiry_filter(expiry_view, now_iso=now_iso)
+        live_ids = [item["id"] for item in live_view]
+        eligible_ids: set[str] = set()
+        validity_sql, validity_params = _as_of_temporal_predicate(now_iso, alias="m")
+        for start in range(0, len(live_ids), 500):
+            chunk = live_ids[start:start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            try:
+                valid_rows = conn.execute(
+                    f"SELECT m.id FROM memory m WHERE m.id IN ({placeholders}) "
+                    + validity_sql, chunk + validity_params).fetchall()
+                eligible_ids.update(row[0] for row in valid_rows)
+            except sqlite3.Error:
+                # Unknown validity never gives a candidate coverage credit.
+                continue
+        scored = _multi_hop_select(scored, coverage_slots, multi_clauses, term_hit_ids,
+                                   eligible_ids=eligible_ids,
+                                   for_injection=coverage_for_injection, anchor=multi_anchor)
     return scored[:limit]
 
 def _exact_one_tier(
@@ -2209,6 +2492,7 @@ def _merge_reserved_tiers(
     return results
 
 
+@_memoize_worker_recall_embeddings
 def _scoped_tier_pools(
     conn: sqlite3.Connection,
     *,
@@ -2227,6 +2511,7 @@ def _scoped_tier_pools(
     moment: str | None = None,
     lane: str | None = None,
     prompt_timestamp: str | None = None,
+    coverage_for_injection: bool = False,
 ) -> tuple[dict[str, list[tuple[float, dict]]], list[str]]:
     """Score the independent scoped pools and apply tier provenance labels."""
     namespace_tiers, selected_namespaces = _scoped_namespaces(
@@ -2256,7 +2541,8 @@ def _scoped_tier_pools(
             hybrid=hybrid, now_epoch=now_epoch, as_of=as_of, mmr=mmr,
             weights=weights, arm_stats=arm_stats, collect_lanes=collect_lanes,
             stable_ties=True, moment=moment, lane=lane,
-            prompt_timestamp=prompt_timestamp,
+            prompt_timestamp=prompt_timestamp, coverage_limit=slots[tier],
+            coverage_for_injection=coverage_for_injection,
         )
         for _score, item in scored:
             item["tier"] = tier
@@ -2374,6 +2660,7 @@ def hazard_verbs() -> frozenset:
     return frozenset(ordered)
 
 
+@_memoize_worker_recall_embeddings
 def cross_project_admissions(
     conn: sqlite3.Connection,
     *,
@@ -3083,6 +3370,26 @@ def _annotate_expiry(conn: sqlite3.Connection, rows: list) -> None:
         r.setdefault("inject_until", found.get(r["id"]))
 
 
+def derived_lane_ineligible(
+    row: dict, *, now_epoch: float | None = None,
+) -> str | None:
+    """Return the shared derived-lane exclusion reason for one annotated row (#505).
+
+    Callers attach the ordinary or virtual expiry side-table value before
+    invoking this pure predicate; confidence and signal remain lane-specific.
+    """
+    if row.get("_expiry_unread"):
+        return "expired"
+    inject_until = row.get("inject_until")
+    if inject_until:
+        effective_now = _now_epoch() if now_epoch is None else now_epoch
+        if _parse_iso_to_epoch(inject_until) <= effective_now:
+            return "expired"
+    if row.get("taint") == "untrusted_web":
+        return "taint"
+    return None
+
+
 def _expiry_filter(rows: list[dict], *, now_iso: str) -> tuple[list[dict], int]:
     """Live-expiry gate (issue #174): drop rows whose inject_until elapsed.
 
@@ -3593,6 +3900,7 @@ def _recall_injection_details(
     return details, surfaced
 
 
+@_memoize_worker_recall_embeddings
 def _recall_memory_impl(
     conn: sqlite3.Connection,
     *,
@@ -3786,7 +4094,7 @@ def _recall_memory_impl(
     # requested, fall back to lexical-only and emit a one-line note —
     # matches the no-op semantics of the old ``--hybrid`` flag.
     if hybrid is None:
-        hybrid = bool(_embeddings and _embeddings.is_available())
+        hybrid = _default_hybrid_enabled()
 
     # The public parameter wins; the established selector seam is the
     # compatible fallback for callers that already carry a runtime moment.
@@ -3828,6 +4136,7 @@ def _recall_memory_impl(
             now_epoch=now_epoch, as_of=as_of, mmr=not no_mmr,
             weights=weights, arm_stats=arms, moment=effective_moment,
             lane=lane, prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=for_injection,
         )
         # Expansion and belief surfaces must stay inside the selected scoped
         # namespace union; foreign candidates enter only through the explicit
@@ -3866,6 +4175,7 @@ def _recall_memory_impl(
                 prompt_timestamp=prompt_timestamp,
                 expiry_lane=expiry_active, expiry_acc=expiry_acc,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
+                coverage_for_injection=for_injection,
             )
 
     global_scored: list[tuple[float, dict]] = []
@@ -3884,6 +4194,7 @@ def _recall_memory_impl(
                 expiry_lane=expiry_active, expiry_acc=expiry_acc,
                 prompt_timestamp=prompt_timestamp,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
+                coverage_for_injection=for_injection,
             )
 
     # Issue #235: the user:global tier floor.  The selector threads the
@@ -4604,6 +4915,7 @@ def _explain_nearest_neighbors(
     return out
 
 
+@_memoize_worker_recall_embeddings
 def _explain_run_pipeline(
     conn: sqlite3.Connection, *, query: str, ns_list: list[str] | None,
     global_ns_list: list[str] | None, limit: int, global_limit: int,
@@ -4613,7 +4925,7 @@ def _explain_run_pipeline(
     arm_stats: dict | None = None,
     scopes: dict[str, str] | None = None,
     scoped_slots: dict[str, int] | None = None,
-    prompt_timestamp: str | None = None,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
+    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
            dict[str, list[tuple[float, dict]]], dict[str, int] | None]:
     """Run the SAME orchestration recall_memory runs (same helpers, same
     order, same real `limit`) and return (presented_pre_omit, project_deep,
@@ -4638,6 +4950,7 @@ def _explain_run_pipeline(
             now_epoch=now_epoch, as_of=as_of, mmr=not no_mmr,
             weights=weights, arm_stats=arm_stats, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
         )
         # Issue #179: same suppression pass as recall_memory's scoped merge
         # so explain's presented set is the same fence.
@@ -4652,6 +4965,7 @@ def _explain_run_pipeline(
         as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
         arm_stats=arm_stats,
         prompt_timestamp=prompt_timestamp,
+        coverage_for_injection=coverage_for_injection,
     )
     global_scored: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -4661,6 +4975,7 @@ def _explain_run_pipeline(
             as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
             arm_stats=arm_stats,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
         )
     for _s, item in project_scored:
         item["prompt_injection_risk"] = _classify_injection(item)
@@ -4913,6 +5228,7 @@ def _format_explain_blameline(v: dict) -> str:
     return " ".join(bits)
 
 
+@_memoize_worker_recall_embeddings
 def explain_recall(
     conn: sqlite3.Connection,
     *,
@@ -4978,7 +5294,7 @@ def explain_recall(
         # read-only; this also makes omit/filter semantics match recall.
         no_bump = True
     if hybrid is None:
-        hybrid = bool(_embeddings and _embeddings.is_available())
+        hybrid = _default_hybrid_enabled()
     as_of = _normalize_as_of(as_of)
     scoped_slots = _tier_slots() if scopes is not None else None
     if scopes is not None:
@@ -5049,6 +5365,7 @@ def explain_recall(
             as_of=as_of, no_mmr=no_mmr, weights=weights,
             arm_stats=explain_arms, scopes=scopes, scoped_slots=scoped_slots,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=for_injection,
         )
         # Keep test and extension seams that stubbed the pre-#167 three-value
         # helper compatible while the scoped path carries its tier pools.
@@ -6587,11 +6904,14 @@ def stats(conn):
     print(f"  with_embedding={n_live_emb} without_embedding={n_live_noemb}")
     if _embeddings:
         try:
-            st = _embeddings.availability_status()
+            st = (_embeddings.availability_status(purpose="write")
+                  if _worker_embedding_opt_in() else _embeddings.availability_status())
             print(
                 f"  embeddings={'available' if st['available'] else 'unavailable'} "
-                f"(reason={st['reason']}, models_dir={st['models_dir']})"
+                f"(reason={st['reason']}, models_dir={st.get('models_dir', 'n/a')})"
             )
+            if _worker_embedding_opt_in():
+                print("  availability scope=local writes")
         except Exception:
             print("  embeddings=unknown (availability probe failed)")
     else:
@@ -6737,7 +7057,10 @@ def _embed_for_profile(text: str, profile_name: str):
     if profile_name == "fake":
         return _profiles.fake_embed(text)
     assert _embeddings is not None  # readiness checked by caller
-    return _embeddings.embed_text(text)
+    # Rebuilds can be long. Release between rows so ordinary writes can
+    # acquire the same process-wide resource while the snapshot is staged.
+    with _LocalInferenceLease():
+        return _embeddings.embed_text(text)
 
 
 def _row_needs_rebuild(conn: sqlite3.Connection, target_dim: int, marker: str) -> int:
@@ -6751,6 +7074,184 @@ def _row_needs_rebuild(conn: sqlite3.Connection, target_dim: int, marker: str) -
         (target_dim, marker),
     ).fetchone()
     return int(row[0]) if row else 0
+
+
+def _reembed_staged(conn, *, rebuild_all, target, target_dim, marker, batch,
+                    confirm):
+    """Stage a consistent snapshot on disk, then validate and apply it atomically."""
+    import itertools
+    import tempfile
+    from embedding_runtime_dir import RuntimeDirectory
+
+    if conn.in_transaction:
+        print("[zmem] reembed requires a connection without an active transaction",
+              file=sys.stderr)
+        return 1
+
+    memory_sql = ("SELECT id, content, embedding, embedding_model, embedded_at "
+                  "FROM memory WHERE superseded_at IS NULL ORDER BY id")
+    vec_sql = "SELECT rowid, memory_id, embedding FROM memory_vec"
+    schema_sql = ("SELECT sql FROM sqlite_master WHERE type='table' "
+                  "AND name='memory_vec'")
+    meta_sql = "SELECT value FROM meta WHERE key='embedding_profile'"
+    old_iso = conn.isolation_level
+    if not rebuild_all and (batch is None or batch <= 0):
+        batch = 64
+    embed_count = vec_count = 0
+    try:
+        conn.isolation_level = None
+        with tempfile.TemporaryDirectory(prefix="zmem-reembed-") as directory, \
+                RuntimeDirectory(os.path.join(directory, "private"), create=True,
+                                 inherit_children=True) as private:
+            stage = sqlite3.connect(os.path.join(private.path, "stage.sqlite"))
+            try:
+                stage.execute("PRAGMA cache_size=-1024")
+                stage.execute("PRAGMA temp_store=FILE")
+                stage.execute("CREATE TABLE snapshot (id TEXT PRIMARY KEY, content, "
+                              "embedding BLOB, model, embedded_at, staged BLOB)")
+                stage.execute("CREATE TABLE vectors (rid INTEGER PRIMARY KEY, "
+                              "memory_id TEXT, embedding BLOB)")
+                stage.execute("CREATE INDEX vector_memory_id ON vectors(memory_id)")
+
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+                conn.execute("BEGIN")
+                ddl = conn.execute(schema_sql).fetchone()
+                ddl = tuple(ddl) if ddl else None
+                profile = conn.execute(meta_sql).fetchone()
+                profile = tuple(profile) if profile else None
+                snapshot_dim = _declared_vec0_dim(conn)
+                if snapshot_dim is not None and not 0 < snapshot_dim <= _MAX_PLAUSIBLE_VEC_DIM:
+                    raise RuntimeError("implausible memory_vec dimension")
+                if rebuild_all and target == "fake" and not confirm:
+                    real = conn.execute(
+                        "SELECT 1 FROM memory WHERE superseded_at IS NULL "
+                        "AND embedding IS NOT NULL AND COALESCE(embedding_model,'') <> ? LIMIT 1",
+                        (_profiles.embedding_model_name("fake"),),
+                    ).fetchone()
+                    if real:
+                        raise RuntimeError("--confirm is required to overwrite real vectors")
+                for row in conn.execute(memory_sql):
+                    stage.execute("INSERT INTO snapshot(id,content,embedding,model,embedded_at) "
+                                  "VALUES (?,?,?,?,?)", tuple(row))
+                vec_available = bool(ddl)
+                if ddl:
+                    try:
+                        for row in conn.execute(vec_sql):
+                            stage.execute("INSERT INTO vectors VALUES (?,?,?)", tuple(row))
+                    except sqlite3.OperationalError as exc:
+                        # A store can retain its virtual-table DDL while this
+                        # connection lacks sqlite-vec. Flagless backfill still
+                        # updates memory embeddings atomically, but must not
+                        # hide unrelated SQL errors or silently accept --all.
+                        if rebuild_all or str(exc).lower() != "no such module: vec0":
+                            raise
+                        vec_available = False
+                conn.execute("COMMIT")
+                stage.commit()
+
+                condition = "1" if rebuild_all else "embedding IS NULL"
+                total = stage.execute(f"SELECT COUNT(*) FROM snapshot WHERE {condition}").fetchone()[0]
+                for row in stage.execute(f"SELECT id, content FROM snapshot WHERE {condition} ORDER BY id"):
+                    if not rebuild_all and not (row[1] or "").strip():
+                        continue  # blank legacy rows have no backfill source
+                    emb = _embed_for_profile(row[1] or "", target)
+                    if emb is None or len(emb) != target_dim * 4:
+                        raise RuntimeError(f"the '{target}' embedder returned an invalid vector for id {row[0]}")
+                    stage.execute("UPDATE snapshot SET staged=? WHERE id=?", (emb, row[0]))
+                    embed_count += 1
+                    if batch > 0 and embed_count % batch == 0:
+                        print(f"[zmem] reembed: {embed_count}/{total}", file=sys.stderr)
+                if rebuild_all and batch > 0 and total and embed_count % batch:
+                    print(f"[zmem] reembed: {embed_count}/{total}", file=sys.stderr)
+                stage.commit()
+
+                conn.execute("BEGIN IMMEDIATE")
+                current_ddl = conn.execute(schema_sql).fetchone()
+                current_profile = conn.execute(meta_sql).fetchone()
+                if (conn.execute("PRAGMA data_version").fetchone()[0] != version
+                        or (tuple(current_ddl) if current_ddl else None) != ddl
+                        or (tuple(current_profile) if current_profile else None) != profile):
+                    raise RuntimeError("stale reembed snapshot; retry")
+                missing = object()
+                old_rows = stage.execute("SELECT id,content,embedding,model,embedded_at "
+                                         "FROM snapshot ORDER BY id")
+                if any(tuple(a) != tuple(b) if a is not missing and b is not missing else True
+                       for a, b in itertools.zip_longest(conn.execute(memory_sql), old_rows,
+                                                        fillvalue=missing)):
+                    raise RuntimeError("stale reembed snapshot; retry")
+                if ddl and vec_available:
+                    # vec0 needs a temporary sort for ORDER BY rowid. Compare
+                    # the unordered scan against the private indexed spool.
+                    expected = stage.execute("SELECT COUNT(*) FROM vectors").fetchone()[0]
+                    matched = 0
+                    for rid, mid, embedding in conn.execute(vec_sql):
+                        original = stage.execute(
+                            "SELECT memory_id, embedding FROM vectors WHERE rid=?", (rid,)
+                        ).fetchone()
+                        if original != (mid, embedding):
+                            raise RuntimeError("stale reembed snapshot; retry")
+                        matched += 1
+                    if matched != expected:
+                        raise RuntimeError("stale reembed snapshot; retry")
+
+                if rebuild_all and ddl and vec_available:
+                    if snapshot_dim != target_dim:
+                        conn.execute("DROP TABLE memory_vec")
+                        conn.execute(_vec0_create_sql(target_dim))
+                    else:
+                        conn.execute("DELETE FROM memory_vec")
+                for mid, emb in stage.execute("SELECT id, staged FROM snapshot "
+                                              "WHERE staged IS NOT NULL ORDER BY id"):
+                    conn.execute("UPDATE memory SET embedding=?, embedding_model=?, embedded_at=? WHERE id=?",
+                                 (emb, marker, now_iso(), mid))
+                    if ddl and vec_available:
+                        if not rebuild_all:
+                            for (rid,) in stage.execute("SELECT rid FROM vectors WHERE memory_id=?", (mid,)):
+                                conn.execute("DELETE FROM memory_vec WHERE rowid=?", (rid,))
+                        conn.execute("INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)", (emb, mid))
+                if not rebuild_all and ddl and vec_available:
+                    for mid, emb in stage.execute(
+                        "SELECT s.id,s.embedding FROM snapshot s WHERE s.embedding IS NOT NULL "
+                        "AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.memory_id=s.id) ORDER BY s.id"
+                    ):
+                        conn.execute("INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)", (emb, mid))
+                        vec_count += 1
+                if rebuild_all:
+                    set_meta(conn, "embedding_profile", target)
+                if rebuild_all or embed_count or vec_count:
+                    _store_generation.bump_mutation_generation(conn)
+                conn.execute("COMMIT")
+            finally:
+                stage.close()
+    except BaseException as exc:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if not isinstance(exc, Exception):
+            raise
+        print(f"[zmem] reembed failed ({type(exc).__name__}: {exc}). Rolled back — the store is unchanged.",
+              file=sys.stderr)
+        return 1
+    finally:
+        conn.isolation_level = old_iso
+
+    if rebuild_all or embed_count or vec_count:
+        try:
+            _reuse_mod.clear_recall_reuse_cache()
+        except Exception:
+            pass
+    if rebuild_all:
+        print(f"[zmem] reembed --all complete: rebuilt {embed_count} memories "
+              f"(profile '{target}', dim {target_dim})")
+    elif embed_count or vec_count:
+        parts = []
+        if embed_count:
+            parts.append(f"embedded {embed_count}")
+        if vec_count:
+            parts.append(f"populated vec0 for {vec_count}")
+        print(f"[zmem] {' + '.join(parts)} memories")
+    else:
+        print("[zmem] all live memories already have embeddings and vec0 entries")
+    return 0
 
 
 def reembed_embeddings(
@@ -6771,15 +7272,11 @@ def reembed_embeddings(
 
     --all form (issue #63, 8.3): rebuild EVERY live row's vector under the
     selected profile, recreating memory_vec at the target dimension when it
-    changes. ATOMICITY CONTRACT — everything happens inside ONE explicit
-    transaction (BEGIN IMMEDIATE .. COMMIT): SQLite DDL is transactional, so
-    the DROP/re-CREATE of the virtual table rolls back together with every
-    blob update on any crash or embed failure. The issue's 'a crash mid-run
-    never leaves a half-dim index' guarantee therefore holds absolutely: the
-    post-commit state is ALWAYS uniform-dimension + complete-index +
-    meta('embedding_profile') recorded; anything pre-commit leaves the store
-    byte-identical to before. --batch paces PROGRESS REPORTING ONLY (stderr);
-    batches are display chunks inside the one transaction, not commits.
+    changes. Inference runs against a disk-backed snapshot with no store write
+    transaction held. A single BEGIN IMMEDIATE revalidates that snapshot and
+    atomically applies all vector, schema, metadata, and generation changes.
+    SQLite DDL is transactional, so failures leave the prior index intact.
+    --batch paces progress reporting only; it does not commit batches.
 
     Idempotent: a second identical run recomputes identical blobs and reports
     0 changed rows. --dry-run writes nothing anywhere and reports exactly what
@@ -6803,20 +7300,76 @@ def reembed_embeddings(
             "adding matching vectors.",
             file=sys.stderr,
         )
-    if requested and requested not in _profiles.PROFILES:
+    if requested and not _profiles.is_valid_profile(requested):
         # Library callers bypass the CLI's argparse choices; refuse with the
         # house convention instead of an opaque KeyError traceback (PRR-008).
         msg = _profiles.ProfileError(f"unknown profile {requested!r}")
         print(f"[zmem] {msg}", file=sys.stderr)
         return 2
-    entry = _profiles.PROFILES[target]
-    target_dim = entry["dim"]
-    marker = _profiles.embedding_model_name(target)
+    from managed_provider import ProviderError, pack_vector, run, selected_embedding
+
+    try:
+        provider = selected_embedding() if target == "managed" else None
+        if provider is None:
+            target_dim = _profiles.get_profile(target)["dim"]
+            marker = _profiles.embedding_model_name(target)
+        else:
+            target_dim = provider.space.dimensions
+            marker = provider.space.marker
+    except (_profiles.ProfileError, ProviderError) as exc:
+        print(f"[zmem] {exc}", file=sys.stderr)
+        return 2
+
+    from storelib.managed_index import ManagedIndexError, rebuild, space_marker
+
+    if target == "managed" or space_marker(conn) is not None:
+        if (not (rebuild_all or dry_run) or target != active or target == "fake"
+                or (target != "managed" and requested is None)):
+            print("[zmem] managed vector spaces require reembed --all with an explicitly selected profile",
+                  file=sys.stderr)
+            return 2
+        if not dry_run and not confirm:
+            print("[zmem] use --confirm to rebuild the model space after backing up", file=sys.stderr)
+            return 2
+
+        def embed_batch(texts):
+            if provider is not None:
+                return [pack_vector(row) for row in run(provider, "document", texts)]
+            return [_embed_for_profile(text, target) for text in texts]
+
+        try:
+            # Four maximum-size managed inputs fit even under worst-case
+            # supplementary-plane JSON escaping in the remote transport.
+            batch_limit = 4 if provider is not None and provider.backend.device == "remote" else 16
+            count = rebuild(
+                conn, target_dim=target_dim, marker=marker, managed=target == "managed",
+                embed_batch=embed_batch, bump_generation=_store_generation.bump_mutation_generation,
+                vec_create_sql=_vec0_create_sql, batch_size=min(batch_limit, max(1, batch)),
+                dry_run=dry_run, profile=target,
+            )
+        except (ManagedIndexError, ProviderError) as exc:
+            print(f"[zmem] managed rebuild failed: {exc}; the previous vector index was preserved",
+                  file=sys.stderr)
+            return 1
+        except sqlite3.Error:
+            print("[zmem] managed rebuild failed in SQLite; the previous vector index was preserved",
+                  file=sys.stderr)
+            return 1
+        print(f"[zmem] {'would rebuild' if dry_run else 'rebuilt'} {count} live memory vectors")
+        return 0
 
     def provider_ready(name: str) -> bool:
         if name == "fake":
             return True
-        return bool(_embeddings and _embeddings.is_available())
+        if not _embeddings:
+            return False
+        probe = getattr(_embeddings, "local_backend_unavailable_reason", None)
+        if callable(probe) and probe() is not None:
+            return False
+        with _LocalInferenceLease():
+            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+                return bool(_embeddings.is_available(purpose="write"))
+            return bool(_embeddings.is_available())
 
     if dry_run:
         total = conn.execute(
@@ -6833,7 +7386,16 @@ def reembed_embeddings(
     # Readiness: an EXPLICIT operator-commanded rebuild refuses loudly rather
     # than silently degrading; only the legacy flagless path keeps fail-open
     # semantics. Fake needs no runtime.
-    if rebuild_all and not provider_ready(target):
+    if conn.in_transaction:
+        print("[zmem] reembed requires a connection without an active transaction",
+              file=sys.stderr)
+        return 1
+    try:
+        ready = provider_ready(target if rebuild_all else active)
+    except VectorPreparationUnavailable as exc:
+        print(f"[zmem] reembed preparation unavailable: {exc}; retry", file=sys.stderr)
+        return 1
+    if rebuild_all and not ready:
         print(
             f"[zmem] reembed --all requires the '{target}' embedding runtime "
             "(onnxruntime + tokenizers + checksum-passing model files), which "
@@ -6852,7 +7414,6 @@ def reembed_embeddings(
         print("[zmem] repair or restore the store before running reembed.",
               file=sys.stderr)
         return 1
-    vec_table_exists = declared_dim is not None
     if declared_dim is not None and (
             declared_dim <= 0 or declared_dim > _MAX_PLAUSIBLE_VEC_DIM):
         # Defensive cap over hostile/hand-edited DDL floats: parsed dims feed
@@ -6886,170 +7447,10 @@ def reembed_embeddings(
                 file=sys.stderr,
             )
             return 2
-    if rebuild_all:
-        old_iso = conn.isolation_level
-        rc = 0
-        summary_done = 0
-        error_note = ""
-        conn.isolation_level = None  # manual transaction control (DDL-safe)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            # issue #474: reembed rewrites every vector under the new
-            # profile — a selection-changing mutation; bump so recall reuse
-            # keys invalidate (the reembed apply is recall.py's ONLY
-            # non-telemetry mutation; _bump_telemetry deliberately does NOT
-            # bump — telemetry is not a selection mutation).
-            _store_generation.bump_mutation_generation(conn)
-            if vec_table_exists and declared_dim != target_dim:
-                conn.execute("DROP TABLE memory_vec")
-                conn.execute(_vec0_create_sql(target_dim))
-                vec_table_exists = True  # recreated at the target dimension
-            elif vec_table_exists:
-                conn.execute("DELETE FROM memory_vec")
-
-            live_rows = conn.execute(
-                "SELECT id, content FROM memory WHERE superseded_at IS NULL ORDER BY id"
-            ).fetchall()
-            total = len(live_rows)
-            for i, r in enumerate(live_rows):
-                emb = _embed_for_profile(r["content"] or "", target)
-                if emb is None:
-                    raise RuntimeError(
-                        f"the '{target}' embedder returned no vector for id "
-                        f"{r['id']} — aborting; nothing will be committed"
-                    )
-                conn.execute(
-                    "UPDATE memory SET embedding=?, embedding_model=?, "
-                    "embedded_at=? WHERE id=?",
-                    (emb, marker, now_iso(), r["id"]),
-                )
-                if vec_table_exists:
-                    conn.execute(
-                        "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                        [emb, r["id"]],
-                    )
-                summary_done = i + 1
-                if batch > 0 and summary_done % batch == 0:
-                    print(f"[zmem] reembed: {summary_done}/{total}",
-                          file=sys.stderr)
-            if batch > 0 and total and summary_done % batch != 0:
-                # ceil-semantics: the final partial batch still reports, so
-                # progress tick count is exactly ceil(total/batch)
-                print(f"[zmem] reembed: {summary_done}/{total}",
-                      file=sys.stderr)
-
-            set_meta(conn, "embedding_profile", target)
-            conn.execute("COMMIT")
-        except BaseException as exc:  # KeyboardInterrupt/SystemExit included
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            if isinstance(exc, Exception):
-                rc = 1
-                error_note = f"{type(exc).__name__}: {exc}"
-            else:
-                raise
-        finally:
-            conn.isolation_level = old_iso
-        if rc == 0:
-            print(
-                f"[zmem] reembed --all complete: rebuilt {summary_done} memories "
-                f"(profile '{target}', dim {target_dim})"
-            )
-        else:
-            print(
-                f"[zmem] reembed failed ({error_note}). Rolled back — the "
-                "store is unchanged.",
-                file=sys.stderr,
-            )
-        return rc
-
-    # ---------------- Legacy flagless backfill ----------------
-    # NOTE: an unparseable memory_vec DDL reaches the clean refusal above only
-    # for --all/--dry-run forms; the flagless path degrades before touching
-    # declared dims when no runtime exists (historical contract). Deliberate.
-    if not provider_ready(active):
+    if not rebuild_all and not ready:
         print("[zmem] embeddings unavailable — install onnxruntime + tokenizers "
               "and ensure the model file is present.", file=sys.stderr)
         return 0
-    if batch <= 0:
-        batch = 64
-
-    need_embed = conn.execute(
-        "SELECT id, content FROM memory WHERE superseded_at IS NULL AND embedding IS NULL"
-    ).fetchall()
-
-    try:
-        vec_ids = set(
-            r["memory_id"]
-            for r in conn.execute("SELECT memory_id FROM memory_vec").fetchall()
-        )
-    except sqlite3.OperationalError:
-        vec_ids = set()  # vec0 table not available
-
-    if not need_embed and not vec_ids and not _has_any_embedding(conn):
-        print("[zmem] all live memories already have embeddings and vec0 entries")
-        return 0
-
-    embed_count = 0
-    for r in need_embed:
-        emb = _embed_for_profile(r["content"], active)
-        if emb is None:
-            continue
-        conn.execute(
-            "UPDATE memory SET embedding=?, embedding_model=?, embedded_at=? WHERE id=?",
-            (emb, marker, now_iso(), r["id"]),
-        )
-        vec_ids.add(r["id"])  # track unconditionally — we embedded it
-        try:
-            conn.execute(
-                "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                [emb, r["id"]],
-            )
-        except sqlite3.OperationalError:
-            pass
-        embed_count += 1
-        if batch > 0 and embed_count % batch == 0:
-            print(f"[zmem] reembed: {embed_count}/{len(need_embed)}",
-                  file=sys.stderr)
-
-    # Phase 2: populate vec0 for memories that have embeddings but are missing
-    # from memory_vec (e.g. embedded before sqlite-vec was available on
-    # connect).
-    need_vec = conn.execute(
-        "SELECT id, embedding FROM memory "
-        "WHERE superseded_at IS NULL AND embedding IS NOT NULL"
-    ).fetchall()
-    need_vec = [r for r in need_vec if r["id"] not in vec_ids]
-
-    vec_count = 0
-    for r in need_vec:
-        try:
-            conn.execute(
-                "INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
-                [r["embedding"], r["id"]],
-            )
-            vec_count += 1
-        except sqlite3.OperationalError:
-            pass
-
-    if embed_count or vec_count:
-        # Issue #474 (review UR-002): the flagless backfill changes recall
-        # selection (rows enter vector search) — advance the mutation
-        # generation inside the same commit and free cached envelopes now
-        # rather than serving pre-backfill results until the TTL.
-        _store_generation.bump_mutation_generation(conn)
-        try:
-            _reuse_mod.clear_recall_reuse_cache()
-        except Exception:
-            pass
-
-    conn.commit()
-    parts = []
-    if embed_count:
-        parts.append(f"embedded {embed_count}")
-    if vec_count:
-        parts.append(f"populated vec0 for {vec_count}")
-    print(f"[zmem] {' + '.join(parts)} memories")
-    return 0
+    return _reembed_staged(conn, rebuild_all=rebuild_all, target=target,
+                           target_dim=target_dim, marker=marker, batch=batch,
+                           confirm=confirm)

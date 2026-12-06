@@ -427,6 +427,47 @@ def test_s8_cross_principal_id_isolation():
     assert r3["receipts"][0]["status"] == "duplicate", r3
 
 
+def test_s13_retry_replays_nearest_committed_ancestor_only():
+    """A retry child after long committed history needs one replay anchor."""
+    from fleet import opqueue
+
+    env = dict(os.environ)
+    env["ZMEM_OPQUEUE_MAX_BYTES"] = "10485760"
+    env["ZMEM_OPQUEUE_MAX_AGE_DAYS"] = "7"
+    parent = None
+    receipts = []
+    for i in range(300):
+        entry = opqueue.enqueue(
+            "s13", "capture", {"content": f"s13 ancestor {i}"},
+            depends_on=parent, client_seq=i + 1, env=env)
+        parent = entry["op_id"]
+        receipts.append({"op_id": parent, "status": "committed"})
+    opqueue.mark_receipts("s13", receipts, env=env)
+    child = opqueue.enqueue(
+        "s13", "update", {"id_or_dep": parent, "content": "retry child"},
+        depends_on=parent, client_seq=301, env=env)
+    opqueue.mark_receipts("s13", [{"op_id": child["op_id"],
+                                  "status": "rejected",
+                                  "error": "vector_preparation_retry"}],
+                          env=env)
+    assert [row["op_id"] for row in opqueue.pending("s13", env=env)] == [
+        child["op_id"]]
+    calls = []
+
+    class _RetryHttp:
+        def apply_ops(self, ops, **kwargs):
+            calls.append(ops)
+            return {"ok": True, "receipts": [
+                {"op_id": op["op_id"], "status": "committed"}
+                for op in ops]}
+
+    result = opqueue.flush("s13", _RetryHttp(), env)
+    assert result is not None and result.get("ok") is True, result
+    assert len(calls) == 1, len(calls)
+    assert [op["op_id"] for op in calls[0]] == [parent, child["op_id"]], calls
+    assert len(opqueue.pending("s13", env=env)) == 0
+
+
 class _Scoped:
     revoked = False
     capabilities = frozenset({"mutate"})
@@ -671,7 +712,8 @@ def main() -> int:
                    test_s9_namespace_scope_enforced_engine_side,
                    test_s10_poison_op_is_per_op_rejected,
                    test_s11_quarantine_under_default_intent,
-                   test_s12_apply_ops_deadline_failure_routes_through_choke):
+                   test_s12_apply_ops_deadline_failure_routes_through_choke,
+                   test_s13_retry_replays_nearest_committed_ancestor_only):
             try:
                 fn()
                 print(f"PASS {fn.__name__}")

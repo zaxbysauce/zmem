@@ -24,6 +24,72 @@ recall may still record that a memory was surfaced (`surfaced_count` and
 options. The contract test validates these examples against the `recall`
 subparser and its inherited common options.
 
+## Automatic capture backlog
+
+Local producers can submit an automatic add with a stable UUID in
+`--capture-op-id`. Set `--capture-mode auto` on the add command; keep the
+UUID and the same payload across delivery retries. When the originating event
+has a stable UTC timestamp, pass it as `--capture-source-ts`. For example:
+
+```sh
+<interpreter> <store.py> add --namespace <namespace> --type fact --content "<capture text>" --capture-mode auto --capture-op-id <operation-uuid> --json
+```
+
+A JSON result of `queued` carries the operation UUID
+and means the private SQLite sidecar has committed custody. A `stored` or
+`deduped` result carries the canonical memory ID. Queued payloads become
+searchable after successful replay. Resubmitting an operation quarantined
+for the current store returns `quarantined` and exits 2. Use `status` to
+inspect its state and `retry` after addressing the underlying condition.
+An operation bound to a replaced store is refused as an identity conflict.
+
+```sh
+<interpreter> <store.py> capture-backlog status --json
+<interpreter> <store.py> capture-backlog replay --limit 8 --json
+<interpreter> <store.py> capture-backlog retry --op-id <operation-uuid>
+<interpreter> <store.py> capture-backlog discard-stranded --op-id <operation-uuid> --confirm
+```
+
+Replay processes eligible operations against the same local store, using its
+current embedding profile and ordinary deduplication. After addressing the
+reported condition, `retry` makes an operation quarantined for that store
+eligible again. Retry refusals and status reports expose operation metadata
+without capture text. Retryable admission failures leave delivery with the
+producer. A successful replay command reports a completed batch; use
+`applied`, `deferred`, `quarantined`, and `lost_lease` to check outcomes.
+
+The sidecar bounds active custody by payload and database-page quotas. After
+replay commits the effect and target receipt, the queue drops the payload and
+keeps a short history of applied IDs and fingerprints. Older WAL frames
+can retain prior payload bytes until SQLite can checkpoint them. An active SQLite
+reader may temporarily pin those pages. Store row purge does not remove
+independently queued operations or their WAL history. A pinned WAL can defer admission
+or replay transitions. Status can also report a temporary refusal while
+another process holds the sidecar lock.
+
+Time-bound UUIDv7 operations have a 30-day new-delivery window based on their
+embedded event time. A key outside that window can return an existing receipt
+or continue accepted custody. It cannot start a new write. At receipt capacity,
+retirement reclaims expired receipts together with a durable cutoff, protecting
+operations still pending, leased or quarantined. Older UUID formats have a
+separate fixed quota because they carry no proven retry deadline. Status shows
+both receipt limits.
+
+Each pending item is permanently bound to the original store incarnation.
+After a store replacement, status marks operations from the prior incarnation
+with the boolean field `target_matches`. Replay quarantines those operations for
+investigation. A retry cannot move them into the replacement store. They
+continue to count against the queue limits. Preserve the complete private
+sidecar alongside its original store if you need to recover that custody.
+Use `discard-stranded --confirm` only when intentionally abandoning the
+original capture. It releases capacity for one quarantined operation from a
+replaced store and cannot remove pending or current-store custody. The sidecar
+retains up to 4,096 operator discard receipts so delayed deliveries cannot
+recreate discarded operations. When that limit is reached, further discard
+requests leave the quarantine record intact.
+A client without backlog support will leave these operations pending.
+Fleet writes use the configured hub and its receipt path.
+
 ## Diagnostics
 
 Run general install diagnostics or the opt-in miss-rate join against an
@@ -45,8 +111,15 @@ unset:
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers
-that diagnostic process. A Codex hook decision records what was delivered on a
-particular prompt.
+that diagnostic process. A configured managed provider reports `degraded`
+with `effective_lane` set to `unverified`. This passive check does not load the
+legacy model, contact the provider, create a degradation notice, or emit the
+usual degraded-lane warning. To verify inference, configure the managed profile
+on a disposable hub store with a live test memory and run
+`store.py reembed --all --profile managed --confirm`. The rebuild must enroll
+an eligible backend against the pinned reference and write a complete index.
+The command can use an enrolled CPU fallback. A Codex hook decision records
+what was delivered on a particular prompt.
 
 `--miss-rate` refuses the host-default store. Take a snapshot and pass it with
 `--store`; the join is read-only. `--miss-db` selects the episodic database
@@ -58,6 +131,39 @@ workflow in the [historical overlay](historical-overlay.md) and use read-only
 diagnostics before store mutations. Remote mode routes store operations to the
 configured backend; it does not make local maintenance commands available
 remotely.
+
+## Operator actions
+
+`store.py update` accepts exactly one of `--content TEXT`, `--content -`
+for stdin, and `--content-file FILE`. Use `--source-ref-file FILE` instead
+of `--source-ref TEXT` when passing a reference that contains shell syntax.
+File inputs must be UTF-8. File carriage preserves the supplied text and
+line endings. Content files are limited to 65,536 characters and source
+reference files to 1,048,576 characters. Stdin normalizes CRLF to LF. An
+invalid input is refused before the store is changed.
+
+`store.py purge --scrub-backups` uses the same default backup directory as
+`backup` and `restore` when `--out-dir` is omitted. The resolved directory
+is printed before scrubbing. An explicit directory must be an existing local
+directory.
+
+Hygiene reports label commands for the shell that can run them. These
+commands read the target row's own content and proof reference from UTF-8
+sidecar files. The files contain plaintext. Keep them private and remove them
+after the proposed action is used or discarded.
+
+## Ingest and derived lanes
+
+`ingest-jsonl` accepts exported `state_rev` values. A newer authoritative
+revision can update an existing row with matching identity. Equal or older
+revisions preserve the local state. A peer-supplied revision does not
+establish authority. See [cloud sync and peer trust](../../../docs/CLOUD.md)
+for the merge and refusal rules.
+
+Expired and `untrusted_web` rows are excluded before selection for
+`export-pack`, page refresh, training capture, and skill promotion. An
+explicit `promote --id` still enforces those exclusions. Backups and
+round-trip exports retain expired rows and their expiry records.
 
 The examples in this file are checked against the literal long options on the
 owning `argparse` subparser. When parser options change, update this reference

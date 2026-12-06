@@ -43,7 +43,7 @@ def _literal_long_options(tree: ast.AST, parser_name: str) -> set[str]:
     return options
 
 
-def _store_long_options(subcommand: str) -> set[str]:
+def _store_long_options(subcommand: str, owner: str | None = None) -> set[str]:
     """Options on an individual store subparser and its shared parent flags."""
     tree = ast.parse(STORE_CLI.read_text(encoding="utf-8"), filename=str(STORE_CLI))
     parser_name: str | None = None
@@ -51,9 +51,15 @@ def _store_long_options(subcommand: str) -> set[str]:
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
             continue
         call = node.value
+        direct = isinstance(call.func, ast.Name) and call.func.id == "_add_parser"
+        nested = (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "add_parser"
+            and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == owner
+        )
         if not (
-            isinstance(call.func, ast.Name)
-            and call.func.id == "_add_parser"
+            (nested if owner else direct)
             and call.args
             and isinstance(call.args[0], ast.Constant)
             and call.args[0].value == subcommand
@@ -83,7 +89,11 @@ def _documented_invocations() -> dict[str, list[set[str]]]:
     """Map each active example to the actual entrypoint/subcommand it calls."""
     text = CLI_REFERENCE.read_text(encoding="utf-8")
     result: dict[str, list[set[str]]] = {
-        "store.py recall": [], "store.py embedding-health": [], "doctor.py": [],
+        "store.py recall": [], "store.py add": [], "store.py embedding-health": [],
+        "doctor.py": [], "store.py capture-backlog status": [],
+        "store.py capture-backlog replay": [],
+        "store.py capture-backlog retry": [],
+        "store.py capture-backlog discard-stranded": [],
     }
     for block in FENCE_RE.findall(text):
         for line in block.splitlines():
@@ -94,7 +104,8 @@ def _documented_invocations() -> dict[str, list[set[str]]]:
             args = invocation.group("args")
             if script == "store":
                 tokens = args.split()
-                owner = f"store.py {tokens[0]}" if tokens else ""
+                depth = 2 if tokens and tokens[0] == "capture-backlog" else 1
+                owner = "store.py " + " ".join(tokens[:depth])
                 if owner not in result:
                     raise AssertionError("documented store.py example must name its subcommand")
                 result[owner].append(set(FLAG_RE.findall(args)))
@@ -162,7 +173,15 @@ class MemorySkillContractTests(unittest.TestCase):
                 "--query", "--explain", "--target", "--as-of",
                 "--min-confidence", "--include-global", "--global-limit",
             },
+            "store.py add": {
+                "--namespace", "--type", "--content", "--capture-mode",
+                "--capture-op-id", "--json",
+            },
             "store.py embedding-health": {"--json"},
+            "store.py capture-backlog status": {"--json"},
+            "store.py capture-backlog replay": {"--limit", "--json"},
+            "store.py capture-backlog retry": {"--op-id"},
+            "store.py capture-backlog discard-stranded": {"--op-id", "--confirm"},
             "doctor.py": {
                 "--project", "--repo-root", "--format", "--miss-rate",
                 "--store", "--miss-db", "--miss-limit",
@@ -170,8 +189,11 @@ class MemorySkillContractTests(unittest.TestCase):
         }
         declared = {
             "store.py recall": _store_long_options("recall"),
+            "store.py add": _store_long_options("add"),
             "store.py embedding-health": _store_long_options("embedding-health"),
             "doctor.py": _doctor_long_options(),
+            **{f"store.py capture-backlog {name}": _store_long_options(name, "backlog_cmds")
+               for name in ("status", "replay", "retry", "discard-stranded")},
         }
         for owner, invocations in examples.items():
             used = set().union(*invocations)
@@ -183,6 +205,11 @@ class MemorySkillContractTests(unittest.TestCase):
             )
         for invocation in examples["store.py recall"]:
             self.assertIn("--query", invocation, "each recall needs its required query")
+        for invocation in examples["store.py add"]:
+            self.assertTrue(
+                expectations["store.py add"] <= invocation,
+                "each automatic capture example needs its required add options",
+            )
         for invocation in examples["doctor.py"]:
             if "--miss-rate" in invocation:
                 self.assertIn(

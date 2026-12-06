@@ -103,6 +103,8 @@ from storelib.entity import (
     build_entity_card_text,
     card_config_from_env,
     card_matches_content,
+    card_source_ref,
+    card_watermark_tag,
     extract_entities,
     link_memory_entities,
     live_card_row,
@@ -114,6 +116,7 @@ from storelib.links import (
     _link_neighbors_vec,
     generate_links_on_write,
 )
+from storelib.prepared_embedding import VectorPreparationUnavailable
 from storelib.schema import (
     MAX_CONTENT_CHARS,
     _embeddings,
@@ -128,6 +131,8 @@ from storelib.write import (
     _clear_occurrence,
     _update_fold_threshold,
     add_memory,
+    prepare_add_embedding,
+    prepare_update_embedding,
     supersede_memory,
     update_memory,
 )
@@ -326,6 +331,26 @@ def _build_bullets(members: list[str], rows_by_id: dict) -> str:
         out.append(b)
         total += len(b)
     return "".join(out)
+
+
+def _find_topic_summary(conn, source_ref, topic_key):
+    return conn.execute(
+        "SELECT id FROM memory WHERE superseded_at IS NULL AND type='fact' "
+        "AND source_ref=? AND merged_from=?", (source_ref, topic_key),
+    ).fetchone()
+
+
+def _topic_sources_match(conn, members, planned_rows):
+    fields = ("namespace", "content", "tags", "source_ref", "embedding", "embedding_model")
+    placeholders = ",".join("?" for _ in members)
+    rows = conn.execute(
+        f"SELECT id, {', '.join(fields)} FROM memory "
+        f"WHERE superseded_at IS NULL AND id IN ({placeholders})", members,
+    ).fetchall()
+    return len(rows) == len(members) and all(
+        all(row[field] == planned_rows[row["id"]][field] for field in fields)
+        for row in rows
+    )
 
 
 def _components_from_edges(ids: list[str],
@@ -737,6 +762,12 @@ def refresh_entity_cards(
             counts[action] += 1
             continue
         try:
+            prepared = None
+            if action != "removed":
+                prepared = prepare_add_embedding(
+                    conn, content=content, source_ref=card_source_ref(eid),
+                    tags=card_watermark_tag(content), capture_mode="manual",
+                )
             with _scoped_tx(conn):
                 if action == "removed":
                     # F-4(c): the plan's live_id was read BEFORE this
@@ -756,8 +787,9 @@ def refresh_entity_cards(
                 else:
                     refresh_entity_card(
                         conn, entity_id=eid, content=content, taint=taint,
-                        now=ts)
-        except ValueError as exc:
+                        now=ts, _prepared_embedding=prepared,
+                        _source_config=(min_mentions, top_n))
+        except (ValueError, VectorPreparationUnavailable) as exc:
             # F-4(b): per-entity isolation. ContentTooLarge (a >64KiB card),
             # a stale-plan supersede refusal, a config-derived ValueError —
             # one failure logs one line, counts as skipped, and the sweep
@@ -849,7 +881,13 @@ def organize(
          already applied, then prune (7.6) via consolidate's ``prune`` flag
          only (never automatic).
     """
-    use_lexical = not (_embeddings and _embeddings.is_available())
+    local_embedding_available = False
+    if _embeddings:
+        if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+            local_embedding_available = _embeddings.is_available(purpose="write")
+        else:
+            local_embedding_available = _embeddings.is_available()
+    use_lexical = not local_embedding_available
     report: dict = {
         "dry_run": dry_run,
         "mode": "lexical" if use_lexical else "cosine",
@@ -1076,7 +1114,20 @@ def organize(
             comp["would_count"] += 1
             continue
         try:
+            prepared = prepare_update_embedding(
+                conn, mid=mid, content=compressed, tags=keeper["tags"],
+                source_ref=keeper["source_ref"], capture_mode="auto",
+            )
             with _scoped_tx(conn):
+                # Compression was derived from this snapshot; do not overwrite
+                # a keeper changed by another writer while embedding ran.
+                current = conn.execute(
+                    "SELECT content, tags, source_ref, signal, confidence FROM memory "
+                    "WHERE id=? AND superseded_at IS NULL", (mid,),
+                ).fetchone()
+                if current is None or tuple(current) != tuple(keeper):
+                    comp["skipped"] += 1
+                    continue
                 result_id, created_new = update_memory(
                     conn, mid=mid, content=compressed,
                     tags=keeper["tags"], source_ref=keeper["source_ref"],
@@ -1084,7 +1135,7 @@ def organize(
                     # Issue #77: synthesized rows declare their policy — auto
                     # (redact secret-like content, refuse credential-shaped refs)
                     # rather than inheriting the manual default / ambient env.
-                    capture_mode="auto",
+                    capture_mode="auto", _prepared_embedding=prepared,
                 )
                 if created_new:
                     _copy_merged_from(conn, mid, result_id)
@@ -1139,11 +1190,7 @@ def organize(
         # capture policy and (on any write path) attribute evolution can
         # mutate. A summary whose tags were polluted is still the same summary;
         # a user row that absorbed the summary,topic marker is NOT one.
-        existing = conn.execute(
-            "SELECT id FROM memory WHERE superseded_at IS NULL AND type='fact' "
-            "AND source_ref=? AND merged_from=?",
-            (src_ref, topic_key),
-        ).fetchone()
+        existing = _find_topic_summary(conn, src_ref, topic_key)
         ns = topic["namespace"]
         if dry_run:
             if existing:
@@ -1153,7 +1200,16 @@ def organize(
             continue
         if existing:
             try:
+                prepared = prepare_update_embedding(
+                    conn, mid=existing["id"], content=bullets, tags=SUMMARY_TAGS,
+                    source_ref=src_ref, capture_mode="auto",
+                )
                 with _scoped_tx(conn):
+                    current = _find_topic_summary(conn, src_ref, topic_key)
+                    if (current is None or current["id"] != existing["id"]
+                            or not _topic_sources_match(conn, topic["members"], by_id)):
+                        sm["skipped"] += 1
+                        continue
                     result_id, created_new = update_memory(
                         conn, mid=existing["id"], content=bullets, type_="fact",
                         tags=SUMMARY_TAGS, source_ref=src_ref, signal="none",
@@ -1162,7 +1218,7 @@ def organize(
                         capture_mode="auto",
                         # F-004: a summary's tags are a structural marker, not
                         # content tags — never evolve them onto user neighbors.
-                        link_attr_propagate=False,
+                        link_attr_propagate=False, _prepared_embedding=prepared,
                     )
                     if created_new:
                         # Pin the 7.3 EXACT-tags contract back (capture policy may
@@ -1188,14 +1244,22 @@ def organize(
                 continue
         else:
             try:
+                prepared = prepare_add_embedding(
+                    conn, content=bullets, tags=SUMMARY_TAGS,
+                    source_ref=src_ref, capture_mode="auto",
+                )
                 with _scoped_tx(conn):
+                    if (_find_topic_summary(conn, src_ref, topic_key) is not None
+                            or not _topic_sources_match(conn, topic["members"], by_id)):
+                        sm["skipped"] += 1
+                        continue
                     new_id = add_memory(
                         conn, namespace=ns, type_="fact", content=bullets,
                         tags=SUMMARY_TAGS, source_ref=src_ref, signal="none",
                         confidence=SUMMARY_CONFIDENCE,
                         # Issue #77: synthesized summary rows declare auto policy.
                         capture_mode="auto",
-                        link_attr_propagate=False,
+                        link_attr_propagate=False, _prepared_embedding=prepared,
                     )
                     row = conn.execute(
                         "SELECT content FROM memory WHERE id=?", (new_id,)

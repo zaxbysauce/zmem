@@ -54,15 +54,17 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-_MODULE_SCRATCH = tempfile.mkdtemp(prefix="zmem-567-gate-w3b-module-")
+_MODULE_ENV_KEYS = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
+                    "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_ALLOW_REAL_STORE")
+_MODULE_ENV_BEFORE = {key: os.environ.get(key) for key in _MODULE_ENV_KEYS}
+_MODULE_SCRATCH_TEMP = tempfile.TemporaryDirectory(prefix="zmem-567-gate-w3b-module-")
+_MODULE_SCRATCH = _MODULE_SCRATCH_TEMP.name
 os.environ["ZMEM_STORE"] = os.path.join(_MODULE_SCRATCH, "store.sqlite")
 os.environ["ZMEM_DATA"] = _MODULE_SCRATCH
 os.environ["ZMEM_MODELS_DIR"] = os.path.join(_MODULE_SCRATCH, "missing-models")
 os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
-
-# The operator's real store is never touched: the opt-out is never set, so
-# the isolation guard below stays armed.
 os.environ.pop("ZMEM_ALLOW_REAL_STORE", None)
+
 
 import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 
@@ -70,13 +72,6 @@ import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 # the shared predicate and the real capture entry point of THIS tree.
 import test_quoted_example_gate as base  # noqa: E402
 
-# Re-pin: the imported module set its own throwaway store/data, which is
-# equally safe, but this file's own pin must be the one in force.
-os.environ["ZMEM_STORE"] = os.path.join(_MODULE_SCRATCH, "store.sqlite")
-os.environ["ZMEM_DATA"] = _MODULE_SCRATCH
-os.environ["ZMEM_MODELS_DIR"] = os.path.join(_MODULE_SCRATCH, "missing-models")
-os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
-os.environ.pop("ZMEM_ALLOW_REAL_STORE", None)
 
 REPO_ROOT = _HERE.parent
 assert base.REPO_ROOT == REPO_ROOT, (
@@ -88,6 +83,13 @@ assert base.REPO_ROOT == REPO_ROOT, (
 assert Path(base._corrections.__file__).resolve().is_relative_to(REPO_ROOT), (
     "issue #567 wave 3b: corrections.py resolved outside the tree under "
     "test: %r" % (base._corrections.__file__,))
+
+for _key, _value in _MODULE_ENV_BEFORE.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
+del _MODULE_ENV_BEFORE, _key, _value
 
 # AC16 - a comma-backed `No, ...` and any other correction opener after a
 # quoted example are the user's OWN correction and are kept.  The lowercase
@@ -256,6 +258,9 @@ _TESTS = (
 
 
 if __name__ == "__main__":
+    if not base._has_registered_tests(_TESTS):
+        print("Ran 0 tests")
+        sys.exit(1)
     failures = []
     for _fn in _TESTS:
         try:
@@ -268,8 +273,12 @@ if __name__ == "__main__":
             print("ERROR %s: %r" % (_fn.__name__, exc))
         else:
             print("PASS %s: ok" % _fn.__name__)
-    print("ran %d tests" % len(_TESTS))
+    print("Ran %d tests" % len(_TESTS))
     if failures:
         print("failed: %s" % ", ".join(failures))
         sys.exit(1)
     sys.exit(0)
+
+
+def teardown_module():
+    _MODULE_SCRATCH_TEMP.cleanup()

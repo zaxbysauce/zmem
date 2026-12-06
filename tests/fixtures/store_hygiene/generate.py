@@ -22,6 +22,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -172,9 +173,47 @@ def main() -> int:
         )
         conn.commit()
 
-        expected = build_report(conn, origin_map=origin_map, evidence_map=evidence_map)
+        with tempfile.TemporaryDirectory(prefix="hygiene-fixture-", dir=out) as sidecars:
+            expected = build_report(conn, origin_map=origin_map, evidence_map=evidence_map,
+                                    report_path=Path(sidecars) / "expected-report.json")
     finally:
         conn.close()
+
+    # The upgrade action renders this machine's interpreter, checkout and
+    # scratch paths. The committed fixture must be path-neutral: the
+    # comparison in tests/test_store_hygiene.py masks every one of these
+    # strings anyway, and an absolute home path in a tracked file trips the
+    # home-path ratchet (tests/test_doc_drift.py). Swap each machine-varying
+    # token for a fixed placeholder BEFORE dumping, so a regeneration on any
+    # machine yields the same bytes.
+    for entry in expected.get("none_upgrade_plan", []):
+        sidecar_dirs = sorted(
+            {str(Path(entry[k]).parent) for k in ("content_file", "source_ref_file")
+             if entry.get(k)},
+            key=len, reverse=True)
+
+        def neutral(value, _dirs=sidecar_dirs):
+            if not isinstance(value, str):
+                return value
+            for directory in _dirs:
+                value = value.replace(directory, "<scratch>")
+            value = value.replace(str(SCRIPTS_DIR / "store.py"), "<repo>/store.py")
+            value = value.replace(sys.executable, "<python>")
+            return value
+
+        for key in ("action", "action_cmd", "action_powershell",
+                    "content_file", "source_ref_file"):
+            if key in entry:
+                entry[key] = neutral(entry[key])
+        for offered in entry.get("commands", []):
+            offered["command"] = neutral(offered["command"])
+
+    # The CLI appends this note when it writes a report (hygiene._render
+    # callers); build_report() alone does not, so the committed fixture
+    # carries it explicitly — the same text the digest test compares with.
+    expected["note"] = (
+        "note: action lines are review artifacts; argument values travel "
+        "through UTF-8 sidecars; mutations belong to issue #168")
 
     def dump(path: Path, obj) -> None:
         with path.open("w", encoding="utf-8", newline="\n") as fh:

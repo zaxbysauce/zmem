@@ -109,11 +109,16 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-_MODULE_SCRATCH = tempfile.mkdtemp(prefix="zmem-567-gate-module-")
+_MODULE_ENV_KEYS = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
+                    "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_ALLOW_REAL_STORE")
+_MODULE_ENV_BEFORE = {key: os.environ.get(key) for key in _MODULE_ENV_KEYS}
+_MODULE_SCRATCH_TEMP = tempfile.TemporaryDirectory(prefix="zmem-567-gate-module-")
+_MODULE_SCRATCH = _MODULE_SCRATCH_TEMP.name
 os.environ["ZMEM_STORE"] = os.path.join(_MODULE_SCRATCH, "store.sqlite")
 os.environ["ZMEM_DATA"] = _MODULE_SCRATCH
 os.environ["ZMEM_MODELS_DIR"] = os.path.join(_MODULE_SCRATCH, "missing-models")
 os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+os.environ.pop("ZMEM_ALLOW_REAL_STORE", None)
 
 import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 
@@ -124,6 +129,13 @@ if str(SCRIPTS) not in sys.path:
 
 import corrections as _corrections  # noqa: E402
 import host as _host  # noqa: E402
+
+for _key, _value in _MODULE_ENV_BEFORE.items():
+    if _value is None:
+        os.environ.pop(_key, None)
+    else:
+        os.environ[_key] = _value
+del _MODULE_ENV_BEFORE, _key, _value
 
 # The shared predicate must be the one in the tree under test, never an
 # installed copy that happens to be importable.
@@ -231,6 +243,11 @@ _STRIP_ENV = (
     "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_ROOT",
     "ZCODE_PLUGIN_ROOT", "PLUGIN_ROOT", "PLUGIN_DATA",
 )
+
+
+def _has_registered_tests(test_functions):
+    """Return whether the standalone test runner has checks."""
+    return bool(test_functions)
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +732,9 @@ def test_unquoted_unmarked_message_unchanged():
             assert predicate(text) is False, (
                 "AC11: is_quoted_example must be False for the unquoted, "
                 "unmarked correction %r" % (text,))
+            assert _corrections.should_include_message(text) is True, (
+                "AC11: the shared predicate must still INCLUDE the "
+                "unquoted, unmarked correction %r" % (text,))
 
 
 # ---------------------------------------------------------------------------
@@ -926,6 +946,9 @@ _TESTS = (
 
 
 if __name__ == "__main__":
+    if not _has_registered_tests(_TESTS):
+        print("Ran 0 tests")
+        sys.exit(1)
     failures = []
     for _fn in _TESTS:
         try:
@@ -938,8 +961,12 @@ if __name__ == "__main__":
             print("ERROR %s: %r" % (_fn.__name__, exc))
         else:
             print("PASS %s" % _fn.__name__)
-    print("ran %d tests" % len(_TESTS))
+    print("Ran %d tests" % len(_TESTS))
     if failures:
         print("failed: %s" % ", ".join(failures))
         sys.exit(1)
     sys.exit(0)
+
+
+def teardown_module():
+    _MODULE_SCRATCH_TEMP.cleanup()

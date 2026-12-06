@@ -33,7 +33,7 @@ import uuid
 from storelib.inject import row_token_cost
 from storelib.promote import _first_sentence
 from storelib.schema import _commit, now_iso
-from storelib.write import _validate_namespace, add_memory
+from storelib.write import _validate_namespace, add_memory, prepare_add_embedding
 from storelib import generation as _store_generation
 
 # Structural identity of an episode summary row, mirroring organize's
@@ -187,7 +187,8 @@ def build_extractive_summary(contents: list[str]) -> str:
 
 
 def episode_close(
-    conn: sqlite3.Connection, *, episode_id: str, with_summary: bool = False
+    conn: sqlite3.Connection, *, episode_id: str, with_summary: bool = False,
+    _prepared_embedding=None,
 ) -> dict:
     """Close an open episode; optionally attach an extractive summary row."""
 
@@ -198,6 +199,29 @@ def episode_close(
         raise EpisodeError(
             f"[zmem] episode-close: episode {episode_id} is already closed "
             f"(at {ep['ended_at']}); history is append-only"
+        )
+
+    # Build and embed the summary before taking our write lock. The summary
+    # depends on the live membership snapshot, so the same snapshot is checked
+    # again under BEGIN IMMEDIATE before any row is changed.
+    members = conn.execute(
+        """SELECT em.memory_id, m.content FROM episode_memory em
+           JOIN memory m ON m.id = em.memory_id
+           WHERE em.episode_id=? AND m.superseded_at IS NULL
+           ORDER BY em.added_at, em.memory_id""",
+        (episode_id,),
+    ).fetchall()
+    bullets = (build_extractive_summary([r["content"] for r in members])
+               if with_summary and members else "")
+    if bullets and _prepared_embedding is None:
+        if conn.in_transaction:
+            raise RuntimeError(
+                "episode-close with summary inside a caller-owned transaction "
+                "requires a prepared embedding staged before that transaction"
+            )
+        _prepared_embedding = prepare_add_embedding(
+            conn, content=bullets, source_ref=f"episode:{episode_id}",
+            tags=EPISODE_SUMMARY_TAGS, capture_mode="auto",
         )
 
     # PR-review F4 (PR #81 round 2): close is ATOMIC — open one transaction
@@ -211,28 +235,44 @@ def episode_close(
             conn.execute("BEGIN IMMEDIATE")
             started_tx = True
 
+        # Revalidate the episode itself under the write lock. A close or
+        # namespace change while the summary vector was being prepared makes
+        # that staged write stale and must fail before any mutation.
+        locked_ep = _episode_row(conn, episode_id)
+        if (locked_ep is None or locked_ep["ended_at"]
+                or locked_ep["namespace"] != ep["namespace"]):
+            raise EpisodeError(
+                f"[zmem] episode-close: episode {episode_id} changed while "
+                "preparing summary; retry"
+            )
+
         # token_count = admission cost over LIVE members at close time (same
         # row_token_cost the inject budget uses — one definition everywhere).
-        members = conn.execute(
-            """SELECT m.content FROM episode_memory em
+        locked_members = conn.execute(
+            """SELECT em.memory_id, m.content FROM episode_memory em
                JOIN memory m ON m.id = em.memory_id
                WHERE em.episode_id=? AND m.superseded_at IS NULL
                ORDER BY em.added_at, em.memory_id""",
             (episode_id,),
         ).fetchall()
+        if ([(r["memory_id"], r["content"]) for r in locked_members]
+                != [(r["memory_id"], r["content"]) for r in members]):
+            raise EpisodeError(
+                f"[zmem] episode-close: live members changed while preparing "
+                f"summary for episode {episode_id}; retry"
+            )
         token_count = sum(row_token_cost({"content": r["content"]}) for r in members)
 
         summary_memory_id = ""
+        folded_keeper = None  # an EXISTING row the summary dedup-folded into
         if with_summary and members:
-            # LIVE member ids for the fold rule below (members were selected
-            # with superseded_at IS NULL above).
+            # Member ids for the fold rule below.
             member_ids = {
                 r["memory_id"] for r in conn.execute(
                     "SELECT memory_id FROM episode_memory WHERE episode_id=?",
                     (episode_id,),
                 ).fetchall()
             }
-            bullets = build_extractive_summary([r["content"] for r in members])
             if bullets:
                 # Route through add_memory so the SHARED capture policy (secret
                 # redaction in auto mode, injection tagging) runs on this write
@@ -249,33 +289,20 @@ def episode_close(
                     taint="trusted_internal",
                     capture_mode="auto",
                     link_attr_propagate=False,
+                    _dedup_marker_tags="episode-summary",
+                    _dedup_marker_ids=member_ids,
+                    _prepared_embedding=_prepared_embedding,
                 )
                 if res.warnings:
                     for w in res.warnings:
                         print(f"[zmem] episode summary: {w['message']}",
                               file=sys.stderr)
+                if res.deduped:
+                    # The fold rewrote that row's confidence, signal, tags and
+                    # taint (#568 digest fields); reconciled after the commit.
+                    folded_keeper = str(res)
                 if res.deduped and str(res) in member_ids:
-                    # The summary quoted its member closely enough to dedup-fold
-                    # INTO that member (a 1-2 member episode's bullets are mostly
-                    # the members' own first sentences). The member already says
-                    # what the summary would say: pin the summary link to it and
-                    # NEVER touch its tags/merged_from (organize's no-clobber
-                    # rule for structural markers).
                     summary_memory_id = str(res)
-                    # Union (never replace) a discoverable marker tag so the
-                    # operator can tell this row doubles as the episode summary
-                    # — get/recall surface tags, not episode.summary_memory_id.
-                    from storelib.write import _merge_tag_strings
-                    row = conn.execute(
-                        "SELECT tags FROM memory WHERE id=?", (summary_memory_id,)
-                    ).fetchone()
-                    if row is not None:
-                        conn.execute(
-                            "UPDATE memory SET tags=? WHERE id=?",
-                            (_merge_tag_strings(row["tags"] or "", "episode-summary"),
-                             summary_memory_id),
-                        )
-                        _store_generation.bump_mutation_generation(conn)  # issue #474 census
                     print(
                         f"[zmem] episode summary: folded into member memory "
                         f"{res}; linked as this episode's summary"
@@ -318,6 +345,9 @@ def episode_close(
         if started_tx and conn.in_transaction:
             conn.rollback()
         raise
+    if folded_keeper is not None:
+        from storelib.procedure_cli import reconcile_after_source_change
+        reconcile_after_source_change(conn, folded_keeper)
     return episode_get(conn, episode_id)
 
 

@@ -106,20 +106,19 @@ storage is documented below.
   The next session shows a pending count, and the closeout skill reviews the
   queue and writes only what clears the bar as `--signal user` rows.
 
-Quoted spans and text after the first paste marker are not considered when deciding
-whether a correction is the user's own instruction. A correction before a marker is
-queued as the whole original message, pasted portion included. The rule deliberately
-refuses a self-quoted restatement of an earlier instruction (including a
-non-`remember:` correction), a marker phrase in the user's own lead-in, a correction
-on a line after pasted material, and a correction following prose after a quote with
-no line break. Text that begins directly after the closing quote mark on the same
-line and whose only correction signal is the `no` opener written without a comma
-(`no matter ...`, `no doubt ...`, or a bare `No ...`) is treated as commentary on the
-quoted text and refused. A comma-backed `No, ...` and every other opener after a
-quote are kept; a comma-less `no` correction before the first quote or on a line of
-its own after a quote is kept as before. Declared residual: a genuine correction
-written directly after a quote on the same line as a bare `No ...` is refused, so
-write `No, ...` or put it on its own line.
+Correction capture classifies the user's own words outside closed, single-line
+double quotes (straight or curly) and before the first paste marker. Single
+quotes, backticks, and unmatched quotes remain ordinary text. Live and history
+capture can keep the original message for context. Auto-retain keeps only the
+text preceding the paste marker. A self-quoted restatement and a correction
+after pasted material are refused. Positive feedback alone cannot authorize a
+quoted or pasted correction.
+
+A line-anchored correction opener after a quote must start directly after the
+closing quote or on a new line. On the same line, a bare `No ...` such as
+`no matter ...` is treated as commentary. Use `No, ...` or start a new line for
+a genuine correction. An unanchored signal such as `remember:` can also match
+elsewhere in the user's own text.
 
 Signal tiers set how trustworthy a memory is: `test/compile/lint` (high, grounded
 in deterministic verification) > `reviewer/user` (medium) > `none` (low, below the
@@ -1201,6 +1200,10 @@ Embedding model (the model file is gitignored; these control how/whether it is o
 | `ZMEM_MODEL_AUTODOWNLOAD` | Set `1` to attempt a lazy download of the embedding model when absent. Defaults to `0` (off; the download is opt-in and the CI sets it to `0`). | `0` |
 | `ZMEM_MODEL_URL` | URL fetched for the lazy download. The default Xenova export is NOT byte-identical to the pinned checksum (`_MODEL_SHA256` in `embeddings.py`, a deliberately hard-coded trust root — there is no env override for it); see the PLAN.md §7-P10 known gap. | Xenova HF URL |
 | `ZMEM_MODELS_DIR` | Override the directory holding `minilm.onnx` (+ tokenizer/config). | `<checkout>/skills/memory/models` |
+| `ZMEM_EMBEDDING_WORKER` | Set `1` to use the [local embedding worker](docs/EMBEDDING-WORKER.md) for recall queries. | Off |
+| `ZMEM_WRITE_EMBEDDING_WORKER` | Set `1` to use the local embedding worker for eligible write vector preparation. If it is unavailable, the writer tries local inference before opening the database transaction. | Off |
+| `ZMEM_EMBEDDING_WORKER_DIR` | Absolute path to the worker's private discovery directory. Use the same path in the worker and recall client. | `~/.zmem-embedding-worker` |
+| `ZMEM_EMBEDDING_WORKER_TRACE` | Set `1` to report successful worker use on stderr. Fallback reasons are reported by default. | Off |
 
 MCP server:
 
@@ -2089,6 +2092,9 @@ long-lived recall callers (the Workstream V embedding worker, in-process
 selector consumers, eval harnesses). Telemetry (retrieval/surfaced counters),
 `_capture` population, and stdout output are replayed identically on hits.
 
+For an opt-in foreground session shared across local recall processes, see
+[Local recall embedding worker](docs/EMBEDDING-WORKER.md).
+
 **To enable embeddings:**
 
 1. Make sure the embedding + vector-recall runtime is installed in the Python
@@ -2143,6 +2149,9 @@ lose semantic recall.
    profiles"); profiles are selected with `ZMEM_EMBED_PROFILE`.
    `--profile` requires `--all`: without it the command refuses with exit 2
    rather than silently doing nothing.
+
+Operators can also opt in to [managed vector providers](docs/MANAGED-VECTOR-PROVIDERS.md)
+on the authoritative hub for versioned local CPU, GPU, or remote inference.
 
    Shipped profiles: `minilm` (all-MiniLM-L6-v2 ONNX, 384-d,
    checksum-pinned) and `fake` (16-d deterministic placeholders for

@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
+    from corrections import assess_capture_message as _assess_capture_message
     from corrections import detect_patterns as _detect_patterns
     from corrections import extract_user_messages as _extract_user_messages
     from corrections import classify_error_type as _classify_error_type
@@ -27,6 +28,7 @@ try:
     from corrections import SAMPLE_EXTRACT_LIMIT as _SAMPLE_EXTRACT_LIMIT
 except ImportError:
     sys.path.insert(0, os.path.dirname(__file__))
+    from corrections import assess_capture_message as _assess_capture_message  # type: ignore
     from corrections import detect_patterns as _detect_patterns  # type: ignore
     from corrections import extract_user_messages as _extract_user_messages  # type: ignore
     from corrections import classify_error_type as _classify_error_type  # type: ignore
@@ -895,12 +897,10 @@ def cmd_corrections(*, transcript: str) -> int:
     return 0
 
 def _classify_correction(text: str):
-    """Run the ported detect_patterns and return a correction item dict (or None
-    when the text is not a detectable correction/positive); the `message` key is
-    filled in by the caller with the sanitized text. Defined as a small shim so
-    cmd_corrections stays readable."""
-    item_type, patterns, confidence, sentiment, decay_days = _detect_patterns(text)
-    if not item_type:
+    """Classify the user's own signal. The caller attaches sanitized context."""
+    assessment = _assess_capture_message(text)
+    item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
+    if assessment.refusal or not item_type:
         return None
     return {
         "type": item_type,
@@ -1169,11 +1169,11 @@ def _mine_hermes_candidates(sessions_dir: str) -> list[dict]:
             if role not in ("user", "human") or not isinstance(content, str):
                 continue
             text = content.strip()
-            if len(text) < 5 or not _corr.should_include_message(text):
+            if len(text) < 5:
                 continue
-            item_type, patterns, confidence, sentiment, decay = \
-                _corr.detect_patterns(text)
-            if not item_type:
+            assessment = _corr.assess_capture_message(text)
+            item_type, patterns, confidence, sentiment, decay = assessment.pattern
+            if assessment.refusal or not item_type:
                 continue
             candidates.append({
                 "message": text,
@@ -1465,11 +1465,10 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                 user_text = " ".join(
                     (b.get("text") or "") for b in turn["blocks"]
                     if isinstance(b, dict) and b.get("type") == "text").strip()
-                if turn["role"] == "user" and len(user_text) >= 5 \
-                        and _corr.should_include_message(user_text):
-                    item_type, patterns, confidence, sentiment, decay = \
-                        _corr.detect_patterns(user_text)
-                    if item_type:
+                if turn["role"] == "user" and len(user_text) >= 5:
+                    assessment = _corr.assess_capture_message(user_text)
+                    item_type, patterns, confidence, sentiment, decay = assessment.pattern
+                    if not assessment.refusal and item_type:
                         item = {
                             "message": _sanitize_correction_message(user_text),
                             "type": item_type,
@@ -2178,7 +2177,7 @@ _PROMOTE_COLUMNS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "confidence",
     "signal", "ingestion_ts", "valid_from", "valid_until", "update_of",
     "taint", "superseded_at", "supersede_reason",
-    "merged_from", "trust_score", "applied_count", "violated_count",
+    "merged_from", "trust_score", "applied_count", "violated_count", "state_rev",
 )
 
 # PRR-015: associated (non-derivable) tables promoted alongside memory rows —
@@ -2195,8 +2194,10 @@ _ASSOCIATED_TABLES = (
 
 def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                       dry_run: bool = False) -> int:
-    """Merge every row of another zmem store into THIS (canonical) one.
+    """Merge eligible source rows from another zmem store (#505).
 
+    Expired and ``untrusted_web`` memories and their dependent associations
+    are excluded from the derived destination projection.
     Read-only on the source (opened mode=ro; it may even be an old schema —
     the column intersection below skips columns it does not have, and a
     NEWER source schema is refused outright: promoting v14 rows into a v13
@@ -2213,8 +2214,9 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     here — the destination's normal reembed/embeddings lane owns vectors
     (same as ingest-jsonl).
 
-    --dry-run reports the per-outcome tallies and the aggregate defaulting
-    counts without writing.
+    --dry-run reports row outcomes and stable association tallies: memory_link,
+    episode_memory and memory_expiry count copied records; each *_excluded_skipped
+    counter counts source records omitted because an endpoint was excluded.
     """
     src = Path(from_path).expanduser()
     if not src.is_file():
@@ -2249,8 +2251,24 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     try:
         src_cols = {r["name"] for r in sconn.execute("PRAGMA table_info(memory)")}
         cols = [c for c in _PROMOTE_COLUMNS if c in src_cols]
-        rows = sconn.execute(
-            f"SELECT {', '.join(cols)} FROM memory").fetchall()
+        rows = [dict(r) for r in sconn.execute(
+            f"SELECT {', '.join(cols)} FROM memory").fetchall()]
+        expiry_cols: list[str] = []
+        try:
+            expiry_cols = [r["name"] for r in
+                           sconn.execute("PRAGMA table_info(memory_expiry)")]
+        except sqlite3.Error:
+            expiry_cols = []
+        for row in rows:
+            row["_expiry_unread"] = False
+        from storelib.recall import _annotate_expiry, derived_lane_ineligible
+        if expiry_cols:
+            _annotate_expiry(sconn, rows)
+        excluded_reasons = {
+            row["id"]: reason for row in rows
+            if (reason := derived_lane_ineligible(row)) is not None
+        }
+        excluded_ids = set(excluded_reasons)
         # PRR-015: capture the source's ASSOCIATED-table shapes and pre-read
         # their rows while the read-only source connection is open. Bounded:
         # links/episode memberships are small relative to memory rows.
@@ -2273,13 +2291,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
         # dedup-remapped parents), which the generic INSERT OR IGNORE loop
         # cannot express — and foreign keys are inert, so nothing else would
         # stop a revived orphan.
-        expiry_cols: list[str] = []
         expiry_rows: list[tuple] = []
-        try:
-            expiry_cols = [r["name"] for r in
-                           sconn.execute("PRAGMA table_info(memory_expiry)")]
-        except sqlite3.Error:
-            expiry_cols = []
         if expiry_cols:
             expiry_rows = sconn.execute(
                 f"SELECT {', '.join(expiry_cols)} FROM memory_expiry"
@@ -2383,6 +2395,11 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     return _kid
             return None
     for row in rows:
+        if row["id"] in excluded_ids:
+            reason = excluded_reasons[row["id"]]
+            key = f"excluded_{reason}"
+            tallies[key] = tallies.get(key, 0) + 1
+            continue
         obj = {c: row[c] for c in cols if row[c] is not None}
         try:
             validated = _validate_sync_row(obj)
@@ -2480,10 +2497,56 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             assoc_skipped.append(table)
             continue
         srows = sconn_read(table, common)
+        episode_clear_ids: dict[str, str] = {}
+        if table == "episode":
+            source_episode_cols = sconn_cols_cache[table]
+            if "summary_memory_id" in source_episode_cols:
+                episode_id_index = source_episode_cols.index("id")
+                source_summary_index = source_episode_cols.index("summary_memory_id")
+                episode_clear_ids = {
+                    srow[episode_id_index]: srow[source_summary_index]
+                    for srow in assoc_rows[table]
+                    if srow[source_summary_index] in excluded_ids
+                }
+            summary_index = common.index("summary_memory_id") if "summary_memory_id" in common else None
+            srows = [tuple(
+                "" if index == summary_index and value in excluded_ids else value
+                for index, value in enumerate(srow)
+            ) for srow in srows]
         col_list = ", ".join(common)
         placeholders = ", ".join("?" * len(common))
         pk_idxs = [common.index(c) for c in pk if c in common]
         for srow in srows:
+            if table == "episode" and srow[common.index("id")] in episode_clear_ids:
+                episode_id = srow[common.index("id")]
+                excluded_summary_id = episode_clear_ids[episode_id]
+                existing_episode = conn.execute(
+                    "SELECT summary_memory_id FROM episode WHERE id=?",
+                    (episode_id,)).fetchone()
+                if (existing_episode
+                        and existing_episode[0] == excluded_summary_id):
+                    if dry_run:
+                        tallies["episode_summary_cleared"] = tallies.get(
+                            "episode_summary_cleared", 0) + 1
+                    else:
+                        conn.execute(
+                            "UPDATE episode SET summary_memory_id='' "
+                            "WHERE id=? AND summary_memory_id=?",
+                            (episode_id, excluded_summary_id))
+                        from storelib.schema import _commit
+                        _commit(conn)
+                # Existing destination episodes retain all unrelated history.
+            if table == "memory_link" and any(
+                    srow[common.index(endpoint)] in excluded_ids
+                    for endpoint in ("src_id", "dst_id") if endpoint in common):
+                tallies["memory_link_excluded_skipped"] = tallies.get(
+                    "memory_link_excluded_skipped", 0) + 1
+                continue
+            if table == "episode_memory" and "memory_id" in common and \
+                    srow[common.index("memory_id")] in excluded_ids:
+                tallies["episode_memory_excluded_skipped"] = tallies.get(
+                    "episode_memory_excluded_skipped", 0) + 1
+                continue
             if dry_run:
                 # Dry-run purity (reviewer gate on the PRR-015 fix):
                 # --dry-run must never write. Report would-insert counts
@@ -2538,6 +2601,10 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 src_mid = erow[mid_idx] if mid_idx is not None else None
                 if src_mid is None:
                     continue
+                if src_mid in excluded_ids:
+                    tallies["memory_expiry_excluded_skipped"] = tallies.get(
+                        "memory_expiry_excluded_skipped", 0) + 1
+                    continue
                 if dry_run:
                     # Projected liveness: the parent either already sits live
                     # in the destination, or is a state row this dry run
@@ -2551,7 +2618,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     # re-read: a destination-original state row this pass
                     # projected as tombstoned must NOT count as a
                     # would-copy.
-                    projected = (src_mid in dry_live_model
+                    projected = (src_mid not in excluded_ids
+                                 and src_mid in dry_live_model
                                  and dry_live_model[src_mid]["type"]
                                  == "state")
                     if not projected:

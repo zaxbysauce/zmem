@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+
 import argparse
 import calendar
 import contextlib
@@ -314,14 +316,14 @@ def _hermes_capture_correction(namespace: str, session_id: str,
     try:
         import corrections  # type: ignore
         import correction_queue as cq  # type: ignore
-        if not corrections.should_include_message(text):
+        assessment = corrections.assess_capture_message(text)
+        if assessment.refusal:
             return False
         # Issue #247: pasted harvest blocks are not corrections on this
         # lane either (same modules, same shape rule).
         if corrections.is_harvest_paste(text):
             return False
-        item_type, patterns, confidence, sentiment, decay_days = \
-            corrections.detect_patterns(text)
+        item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
         if not item_type:
             return False
         item = cq.make_item(
@@ -1888,18 +1890,28 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         return 1
 
     try:
-        st = _embeddings.availability_status()
+        shallow = os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW") == "1"
+        worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+        local_only = not shallow and worker_enabled
+        worker_probe = shallow and worker_enabled
+        probe = _embeddings.availability_status
+        st = probe(purpose="write") if local_only else probe()
         # Presence-only probes cannot see a tampered or unloadable model
         # (checksum_ok is None until the first load attempt). Force the same
         # seam production uses so the reported reason is the real one. The
         # per-recall hook probe sets ZMEM_EMBEDDING_HEALTH_SHALLOW=1 to skip
         # the force (it only needs the notice bits; the write path's own load
         # covers the tampered case) — an explicit operator run stays deep.
+        managed_unverified = (
+            st.get("profile") == "managed"
+            and st.get("reason") == "managed_configured_unverified"
+        )
         if (st.get("available") and st.get("checksum_ok") is None
                 and st.get("profile") != "fake"
-                and os.environ.get("ZMEM_EMBEDDING_HEALTH_SHALLOW", "0") != "1"):
+                and st.get("profile") != "managed"
+                and not shallow):
             _embeddings._ensure_loaded()
-            st = _embeddings.availability_status()
+            st = probe(purpose="write") if local_only else probe()
         reason = st.get("reason")
         if reason == "ok":
             reason = None
@@ -1907,7 +1919,8 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         vector_status = "degraded" if degraded else "active"
 
         notice_created = False
-        if degraded and reason in _embeddings._DEGRADED_REASONS:
+        if (degraded and not managed_unverified and not worker_probe
+                and reason in _embeddings._DEGRADED_REASONS):
             try:
                 notice_created = _embeddings.degraded_notice(reason)
             except Exception:
@@ -1971,8 +1984,14 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
         }
+        if managed_unverified:
+            result["effective_lane"] = "unverified"
+        if local_only:
+            result["availability_scope"] = "local_write"
+        elif worker_probe:
+            result["availability_scope"] = "recall_worker"
 
-        if degraded:
+        if degraded and not managed_unverified:
             try:
                 sys.stderr.write(
                     f"vector lane: degraded ({reason})\n")
@@ -1993,7 +2012,9 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             print(
                 f"embedding lane: {vector_status}"
                 + (f" reason={reason}" if reason else "")
-                + f" backlog={backlog} notice={notice_state}")
+                + f" backlog={backlog} notice={notice_state}"
+                + (" scope=local_write" if local_only else
+                   " scope=recall_worker" if worker_probe else ""))
         return 0
     finally:
         try:
@@ -3450,11 +3471,15 @@ def main():
     # Issue #71 C: the automatic near-miss rekey (see _auto_near_miss_rekey)
     # runs on every store-opening command, so its opt-out must exist on every
     # subcommand — shared via a parent parser rather than 40 copies.
-    _auto_rekey_parent = argparse.ArgumentParser(add_help=False)
-    _auto_rekey_parent.add_argument(
-        "--no-auto-rekey", action="store_true",
-        help="disable the automatic near-miss namespace rekey for this "
-             "invocation (same as ZMEM_AUTO_REKEY=0)")
+    def _rekey_parent(default=False):
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument(
+            "--no-auto-rekey", action="store_true", default=default,
+            help="disable the automatic near-miss namespace rekey for this "
+                 "invocation (same as ZMEM_AUTO_REKEY=0)")
+        return parser
+
+    _auto_rekey_parent = _rekey_parent()
 
     def _add_parser(name: str, **kwargs):
         kwargs.setdefault("parents", [_auto_rekey_parent])
@@ -3496,6 +3521,10 @@ def main():
     p_add.add_argument("--capture-mode", default=None, choices=list(CAPTURE_MODES),
                        help="manual/reviewed keep the original text with warnings; "
                              "auto redacts likely secrets by default before writing")
+    p_add.add_argument("--capture-op-id", default=None,
+                       help="stable UUID for an automatic local capture")
+    p_add.add_argument("--capture-source-ts", default=None,
+                       help="source event timestamp in UTC for a keyed automatic capture")
     p_add.add_argument("--evidence", default=None,
                        help="comma-separated existing evidence ids to attach")
     p_add.add_argument("--no-dedup", dest="no_dedup", action="store_true",
@@ -3528,6 +3557,29 @@ def main():
                        type=str, default="",
                        help="time the event was mentioned in the prompt "
                             "(canonical UTC; default: the write instant)")
+
+    p_backlog = _add_parser("capture-backlog", help="inspect or replay local automatic captures")
+    backlog_cmds = p_backlog.add_subparsers(dest="backlog_cmd", required=True)
+    # Omitted child flags must preserve a value already parsed by the parent.
+    backlog_parents = [_rekey_parent(argparse.SUPPRESS)]
+    backlog_status = backlog_cmds.add_parser("status", parents=backlog_parents,
+                                             help="summarize queue state without memory content")
+    backlog_status.add_argument("--json", action="store_true")
+    backlog_replay = backlog_cmds.add_parser("replay", parents=backlog_parents,
+                                             help="apply a bounded batch to the bound store")
+    backlog_replay.add_argument("--limit", type=nonnegative_int, default=1)
+    backlog_replay.add_argument("--json", action="store_true")
+    backlog_retry = backlog_cmds.add_parser("retry", parents=backlog_parents,
+                                            help="make a quarantined operation eligible again")
+    backlog_retry.add_argument("--op-id", required=True)
+    backlog_retry.add_argument("--json", action="store_true")
+    backlog_discard = backlog_cmds.add_parser(
+        "discard-stranded", parents=backlog_parents,
+        help="discard one quarantined operation bound to a replaced store",
+    )
+    backlog_discard.add_argument("--op-id", required=True)
+    backlog_discard.add_argument("--confirm", action="store_true", required=True)
+    backlog_discard.add_argument("--json", action="store_true")
 
     p_recall = _add_parser("recall", help="recall relevant memories")
     p_recall.add_argument("--query", required=True)
@@ -4179,11 +4231,11 @@ def main():
                             "add's --no-dedup — an explicit correction must "
                             "not be silently folded away; local mode only, "
                             "remote use is refused)")
-    p_upd.add_argument("--content", required=True,
-                       help="the new content; the literal '-' reads content from "
-                            "stdin, decoded as UTF-8 with CRLF normalized to LF "
-                            "(use for payloads near the content cap — "
-                            "Windows argv caps far below MAX_CONTENT_CHARS)")
+    p_update_content = p_upd.add_mutually_exclusive_group(required=True)
+    p_update_content.add_argument("--content", default=None,
+                                  help="new content; '-' reads UTF-8 from stdin")
+    p_update_content.add_argument("--content-file", default=None,
+                                  help="read the new content from a UTF-8 file")
     p_upd.add_argument("--namespace", default=None)
     p_upd.add_argument("--expected-old-namespace", default=None,
                        help="same guard family as `supersede --expected-namespace`: "
@@ -4194,7 +4246,10 @@ def main():
                             "out of scope (issue #109 follow-up).")
     p_upd.add_argument("--type", default=None, choices=list(ALLOWED_TYPES))
     p_upd.add_argument("--tags", default=None)
-    p_upd.add_argument("--source-ref", default=None)
+    p_update_source_ref = p_upd.add_mutually_exclusive_group()
+    p_update_source_ref.add_argument("--source-ref", default=None)
+    p_update_source_ref.add_argument("--source-ref-file", default=None,
+                                     help="read source_ref from a UTF-8 file")
     p_upd.add_argument("--confidence", type=float, default=None)
     p_upd.add_argument("--signal", default=None, choices=list(ALLOWED_SIGNALS))
     p_upd.add_argument("--taint", default=None, choices=list(ALLOWED_TAINTS),
@@ -4470,11 +4525,11 @@ def main():
                                 "the profile's dimension when it changes")
     try:
         import embed_profiles as _ep_mod
-        _PROFILE_CHOICES = sorted(_ep_mod.PROFILES)
+        _PROFILE_CHOICES = sorted(_ep_mod.profile_names())
     except ImportError:  # pragma: no cover — repo always ships it
-        from embed_profiles import PROFILES as _P  # type: ignore
+        from embed_profiles import profile_names as _profile_names  # type: ignore
 
-        _PROFILE_CHOICES = sorted(_P)
+        _PROFILE_CHOICES = sorted(_profile_names())
     p_reembed.add_argument("--profile", choices=_PROFILE_CHOICES, default=None,
                            help="with --all: embedding profile to convert "
                                 "the store to (default: active "
@@ -4755,7 +4810,8 @@ def main():
                               "in --out-dir, or <store>.restore-stash-* directories "
                               "beside the live store.")
     p_purge.add_argument("--out-dir", default=None,
-                         help="backup directory for --scrub-backups")
+                         help="optional backup directory for --scrub-backups "
+                              "(default: $ZMEM_BACKUP_DIR, else <store dir>/backups)")
     p_purge.add_argument("--json", dest="as_json", action="store_true",
                          help="print the purge summary as JSON")
 
@@ -5654,6 +5710,8 @@ def main():
     # ALLOW-LOCAL band, letting this local path continue unchanged.
     from storelib import remote_gate  # noqa: PLC0415 - lazy: local path free
     if remote_gate.is_remote_mode():
+        if args.cmd == "add" and (args.capture_op_id is not None or args.capture_source_ts is not None):
+            ap.error("local capture identity options are unavailable in fleet mode")
         remote_gate.handle_remote(args)
 
     # PR1 (knowledge companion): dispatches EARLY — the command owns its
@@ -6957,6 +7015,7 @@ def main():
                      "capture-training-completion", "capture-training-review",
                      "capture-training-revoke", "purge-training-captures"}
         or (args.cmd == "evidence" and args.evidence_cmd == "write")
+        or (args.cmd == "capture-backlog" and args.backlog_cmd in {"replay", "retry", "discard-stranded"})
         or (
             args.cmd == "procedure"
             and args.procedure_action in {"create", "approve", "install", "revoke", "retire", "reconcile"}
@@ -7323,8 +7382,56 @@ def main():
             sys.exit(cmd_hermes_convention(conn, payload=payload))
         elif args.cmd == "apply-ops":
             sys.exit(_cmd_apply_ops(conn, args))
-        elif args.cmd == "add":
+        elif args.cmd == "capture-backlog":
+            from storelib import capture_backlog, capture_write
+
             try:
+                if args.backlog_cmd == "status":
+                    result = capture_backlog.status(conn)
+                    result["receipts"] = capture_write.receipt_status(conn)
+                elif args.backlog_cmd in {"retry", "discard-stranded"}:
+                    try:
+                        op_id = capture_write.operation_id(args.op_id)
+                    except ValueError as exc:
+                        ap.error(str(exc))
+                    transition = (capture_backlog.retry if args.backlog_cmd == "retry"
+                                  else capture_backlog.discard_stranded)
+                    result = {"ok": transition(conn, op_id), "op_id": op_id}
+                else:
+                    if not 1 <= args.limit <= capture_backlog.MAX_REPLAY:
+                        ap.error(f"capture-backlog replay --limit must be 1 through {capture_backlog.MAX_REPLAY}")
+
+                    def apply_capture(target_conn, op_id, payload, target):
+                        effect = capture_write.apply(target_conn, op_id, payload, target)
+                        if effect.deduped:
+                            procedure_cli.reconcile_after_source_change(target_conn, str(effect))
+                        return effect
+
+                    # Normal write progress is not a queue diagnostic and may contain
+                    # content. Preserve the small content-free operator contract.
+                    with open(os.devnull, "w", encoding="utf-8") as quiet:
+                        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                            result = capture_backlog.replay(conn, apply_capture, limit=args.limit)
+                print(json.dumps(result, sort_keys=True))
+                sys.exit(0 if result["ok"] else 2)
+            except (OSError, sqlite3.Error, ValueError):
+                print("[zmem] capture_backlog_unavailable", file=sys.stderr)
+                sys.exit(75)
+        elif args.cmd == "add":
+            from storelib import capture_backlog, capture_write
+
+            try:
+                capture_options = {}
+                if args.capture_op_id is not None:
+                    if args.capture_mode != "auto":
+                        raise ValueError("capture operation ID requires --capture-mode auto")
+                    capture_options["_capture_op_id"] = capture_write.operation_id(args.capture_op_id)
+                    if args.capture_source_ts is not None:
+                        capture_options["now"] = capture_write.source_timestamp(
+                            args.capture_source_ts, capture_options["_capture_op_id"],
+                        )
+                elif args.capture_source_ts is not None:
+                    raise ValueError("capture source timestamp requires a capture operation ID")
                 validate_write_content(args.content)
                 # Under --json the human progress lines ([zmem] added …,
                 # dedup/links notices) go to STDERR so stdout is pure JSON —
@@ -7355,6 +7462,7 @@ def main():
                         occurred_end=args.occurred_end,
                         mentioned_at=args.mentioned_at,
                         skip_dedup=getattr(args, "no_dedup", False),
+                        **capture_options,
                     )
                 finally:
                     if _human_out is not None:
@@ -7379,6 +7487,24 @@ def main():
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
                     }))
+            except capture_write.QueuedCapture as exc:
+                if args.json:
+                    print(json.dumps({"ok": True, "result": "queued", "op_id": exc.op_id}))
+                else:
+                    print(f"[zmem] automatic capture queued ({exc.op_id})")
+            except capture_backlog.QuarantinedCapture as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "result": "quarantined",
+                                      "op_id": exc.op_id, "reason": "capture_backlog_quarantined"}))
+                else:
+                    print("[zmem] capture_backlog_quarantined: run capture-backlog retry", file=sys.stderr)
+                sys.exit(2)
+            except capture_write.AdmissionUnavailable:
+                print("[zmem] capture_backlog_unavailable", file=sys.stderr)
+                sys.exit(75)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180: in auto mode a quarantineable refusal records the
                 # ORIGINAL input row in the quarantine JSONL and reports
@@ -7477,22 +7603,50 @@ def main():
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
             try:
-                validate_write_content(args.content)
+                # #517: resolve file channels before the shared validation path.
+                if args.content_file is not None:
+                    try:
+                        with open(args.content_file, "r", encoding="utf-8",
+                                  errors="strict", newline="") as stream:
+                            content = stream.read(65537)
+                    except (OSError, UnicodeError) as exc:
+                        print(f"[zmem] update: cannot read --content-file "
+                              f"{args.content_file} as UTF-8: {exc}", file=sys.stderr)
+                        sys.exit(2)
+                elif args.content == "-":
+                    content = sys.stdin.read()
+                    content = content.replace("\r\n", "\n")
+                else:
+                    content = args.content
+                if args.source_ref_file is not None:
+                    try:
+                        with open(args.source_ref_file, "r", encoding="utf-8",
+                                  errors="strict", newline="") as stream:
+                            source_ref = stream.read(1048577)
+                            if len(source_ref) > 1048576:
+                                raise ValueError("source reference file exceeds 1048576 characters")
+                    except (OSError, UnicodeError, ValueError) as exc:
+                        print(f"[zmem] update: cannot read --source-ref-file "
+                              f"{args.source_ref_file} as UTF-8: {exc}", file=sys.stderr)
+                        sys.exit(2)
+                else:
+                    source_ref = args.source_ref
+                validate_write_content(content)
                 # Same stdout discipline as add --json (issue #65, 10.8).
                 if args.json:
                     sys.stdout, _human_out = sys.stderr, sys.stdout
                 else:
                     _human_out = None
                 try:
-                    _warn_reserved_source_ref(args.source_ref)
+                    _warn_reserved_source_ref(source_ref)
                     res, created_new = update_memory(
                         conn,
                         mid=args.id,
-                        content=args.content,
+                        content=content,
                         namespace=args.namespace,
                         type_=args.type,
                         tags=args.tags,
-                        source_ref=args.source_ref,
+                        source_ref=source_ref,
                         confidence=args.confidence,
                         signal=args.signal,
                         taint=args.taint,
@@ -7515,8 +7669,15 @@ def main():
                     if _human_out is not None:
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
-                _session_write_marker(args.source_ref)
+                _session_write_marker(source_ref)
+                # #568 binds an installation to the substantive fields of its
+                # source rows. A dedup fold tombstones args.id and merges the
+                # change into a DIFFERENT live row (write.py: the keeper's
+                # confidence, signal, tags and taint are rewritten), so the
+                # keeper's installations must be reconciled as well.
                 procedure_cli.reconcile_after_source_change(conn, args.id)
+                if str(res) != args.id:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     print(json.dumps({
                         "id": str(res),
@@ -7524,6 +7685,9 @@ def main():
                         "created_new": created_new,
                         "warnings": res.warnings,
                     }))
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
+                sys.exit(75)
             except CapturePolicyRefusal as exc:
                 # Issue #180 wording contract: capture-policy refusals print
                 # the stable reason label; namespace validation keeps its
@@ -8327,10 +8491,14 @@ def main():
                         "--trust untrusted-peer (issue #282)")
                 _trust_policy = None
             ingest = cmd_ingest_jsonl_strict if args.strict else cmd_ingest_jsonl
-            rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
-                        allow_tombstones=args.allow_tombstones,
-                        capture_mode=args.capture_mode,
-                        trust_policy=_trust_policy)
+            try:
+                rc = ingest(conn, in_path=args.in_path, source_ref=args.source_ref,
+                            allow_tombstones=args.allow_tombstones,
+                            capture_mode=args.capture_mode,
+                            trust_policy=_trust_policy)
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
+                sys.exit(75)
             sys.exit(rc)
         elif args.cmd == "entity-list":
             sys.exit(cmd_entity_list(conn, kind=args.kind, as_json=args.json))
@@ -8367,6 +8535,10 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the entity-card "
+                      "operation", file=sys.stderr)
+                sys.exit(75)
             except ValueError as exc:
                 # Refused BEFORE the write: invalid card configuration,
                 # unresolvable/ambiguous entity, or a duplicate build. Exit
@@ -8459,6 +8631,9 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
+            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+                print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
+                sys.exit(75)
             except EpisodeError as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(2)

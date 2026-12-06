@@ -87,15 +87,16 @@ def main() -> int:
         if kind == "correction":
             if len(text) < 5:
                 return 0
-            if corrections.is_quoted_example(text):
+            assessment = corrections.assess_capture_message(text)
+            if assessment.refusal == "quoted_example":
                 print(json.dumps({"ok": False, "retryable": False,
                                   "reason": "quoted_example"}))
                 return 0
-            if not corrections.should_include_message(text):
+            if assessment.refusal:
                 return 0
             if corrections.is_harvest_paste(text):
                 return 0
-            detected_type = corrections.detect_patterns(text)[0]
+            detected_type = assessment.pattern[0]
             # DeepSeek sends original user messages through this entry point.
             # Keep ordinary task messages out of the queue, while recognizing
             # a polite directive to use the existing project configuration.

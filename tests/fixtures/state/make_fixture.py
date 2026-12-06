@@ -2,7 +2,7 @@
 
 Contract step 12 (zaxbysauce/zmem#173) fixes every literal below: three
 `state` rows (endpoint / setting / metric), their UUID-shaped ids, and their
-expiry timestamps. This script seeds them into a fresh v15 store through the
+expiry timestamps. This script seeds them into a fresh store through the
 REAL writer (so the side-table rows come from the same code path production
 uses), exports `expiry.jsonl`, ingests that file into a SECOND fresh store,
 and exports again as `expected.json` — the canonical round-trip oracle that
@@ -153,10 +153,10 @@ def _seed(conn: sqlite3.Connection) -> None:
             "surfaced_count, last_surfaced, merged_from, content_norm, "
             "valid_until, update_of, taint, trust_score, applied_count, "
             "violated_count, embedding, embedding_model, embedded_at, "
-            "consolidated_at, supersede_reason) "
+            "consolidated_at, supersede_reason, state_rev) "
             "VALUES (?, ?, 'state', ?, '', ?, '', 0.5, 'none', ?, NULL, ?, "
             "0, NULL, 0, NULL, NULL, '', '', '', 'trusted_internal', 1.0, 0, "
-            "0, NULL, '', NULL, NULL, '')",
+            "0, NULL, '', NULL, NULL, '', 0)",
             (mid, NAMESPACE, content, NAMESPACE, SEED_TS, SEED_TS),
         )
         conn.execute(
@@ -223,10 +223,10 @@ def _write_classify_expected(scratch: Path, out: Path) -> None:
                 "last_retrieved, surfaced_count, last_surfaced, merged_from, "
                 "content_norm, valid_until, update_of, taint, trust_score, "
                 "applied_count, violated_count, embedding, embedding_model, "
-                "embedded_at, consolidated_at, supersede_reason) "
+                "embedded_at, consolidated_at, supersede_reason, state_rev) "
                 "VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, "
                 "0, NULL, 0, NULL, NULL, '', '', '', 'trusted_internal', "
-                "1.0, 0, 0, NULL, '', NULL, NULL, '')",
+                "1.0, 0, 0, NULL, '', NULL, NULL, '', 0)",
                 (rec["id"], rec["namespace"], rec["type"], rec["content"],
                  rec["tags"], rec["source_ref"], rec["confidence"],
                  rec["signal"], rec["valid_from"], rec["ingestion_ts"]),

@@ -32,7 +32,7 @@ try:
         classify_error_type as _classify_error_type,
         detect_patterns as _detect_patterns,
         is_harvest_paste as _is_harvest_paste,
-        should_include_message as _should_include_message,
+        assess_capture_message as _assess_capture_message,
     )
     from correction_queue import _append_queue_locked
     from correction_queue import make_item as _make_item
@@ -45,7 +45,7 @@ except ImportError:  # pragma: no cover - direct-module loads in tests
         classify_error_type as _classify_error_type,
         detect_patterns as _detect_patterns,
         is_harvest_paste as _is_harvest_paste,
-        should_include_message as _should_include_message,
+        assess_capture_message as _assess_capture_message,
     )
     from correction_queue import _append_queue_locked  # type: ignore
     from correction_queue import make_item as _make_item  # type: ignore
@@ -128,12 +128,13 @@ def _retain_hash(namespace: str, text: str, earliest_ts: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _correction_values(text: str) -> tuple[str, float, str, int] | None:
+def _correction_values(
+    text: str, classification: tuple[str | None, str, float, str, int] | None = None,
+) -> tuple[str, float, str, int] | None:
     """Classifier values for a correction row, pre-boost and FP-gated.
 
-    The UNPADDED call is authoritative for the decision: its type (including
-    the ``$``-anchored FALSE_POSITIVE_PATTERNS suppression) decides whether
-    the row is a correction at all.  Only when it says "auto" are the values
+    The unpadded classification is authoritative for the decision, including
+    the ``$``-anchored false-positive suppression. When it says "auto", values
     re-derived from a length-neutralized copy (padded with trailing spaces
     up to MIN_SHORT_CORRECTION_LENGTH when shorter): the capture path's
     short-message boost (+0.10) is a live-conversation heuristic that the
@@ -142,12 +143,14 @@ def _correction_values(text: str) -> tuple[str, float, str, int] | None:
     reduction fires either.  patterns/sentiment are identical across both
     calls for every text the unpadded call accepts.
     """
-    type_, patterns, confidence, sentiment, decay = _detect_patterns(text)
+    if classification is None:
+        classification = _detect_patterns(text)
+    type_, patterns, confidence, sentiment, decay = classification
     if type_ != "auto":
         return None
     if len(text) < _MIN_SHORT_CORRECTION_LENGTH:
         padded = text + " " * (_MIN_SHORT_CORRECTION_LENGTH - len(text))
-        _, p2, c2, s2, d2 = _detect_patterns(padded)
+        _, p2, c2, s2, d2 = _detect_patterns(padded, include_positive=False)
         return (p2 or patterns, c2, s2, d2)
     return (patterns, confidence, sentiment, decay)
 
@@ -213,23 +216,23 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
             continue
         timestamp = canonical_ts
 
-        text = _normalize_text(_strip_zmem_fence(text_raw))
-        if not text or not _should_include_message(text):
+        source = _strip_zmem_fence(text_raw)
+        assessment = _assess_capture_message(source, trim_paste=True)
+        text = _normalize_text(assessment.text)
+        if assessment.refusal or not text:
             continue
         # Issue #247 parity (PR #407 review PRR-003): the auto-retain lane
         # queues correction candidates exactly like the manual hook lane, so
         # a pasted harvest block must be gated here too — otherwise the same
         # multi-KB paste re-enters the queue through this lane.
-        if _is_harvest_paste(text):
+        if _is_harvest_paste(_normalize_text(source)):
             continue
 
         cls: str | None = None
         legacy: tuple[str, str, float, str, int] | None = None
         evidence_ids = [evidence_id]
 
-        detected_type, detected_patterns, detected_conf, detected_sent, detected_decay = (
-            _detect_patterns(text)
-        )
+        detected_type = assessment.pattern[0]
 
         if (isinstance(row.get("runner_error"), str) and row["runner_error"]
                 and (kind == "runner" or kind is None or kind == "user"
@@ -254,18 +257,15 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
                 })
             continue
 
-        if kind == "explicit" or detected_type == "explicit":
-            # Text detected as an explicit correction was admitted by the shared
-            # admission rule at intake, so it is the user's own instruction.
-            # (A hand-fed row with kind="explicit" and no detectable pattern is not
-            # filtered by that rule and is staged as given.)
+        if detected_type == "explicit" or (kind == "explicit" and assessment.pattern_text == source):
+            # Keep the explicit tag of a hand-fed row when no source text was excluded.
             cls = "explicit"
             legacy = ("lesson", "remember:", 0.90, "correction", 120)
         elif kind == "decision" and _has_decision_marker(text):
             cls = "decision"
             legacy = ("decision", "decision", 0.70, "correction", 90)
         else:
-            values = _correction_values(text)
+            values = _correction_values(assessment.pattern_text, assessment.pattern)
             if values is not None:
                 cls = "correction"
                 legacy = ("constraint", values[0], values[1], values[2], values[3])

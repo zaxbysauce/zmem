@@ -8,6 +8,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Opt-in managed vector providers bind hub embeddings and reranking to pinned
+  model spaces. Operators can enroll local CPU, GPU, or authenticated remote
+  backends and rebuild or roll back the live vector index (#558).
+- Give identified local automatic captures durable SQLite custody when vector
+  preparation is temporarily unavailable. Replay uses the current model and
+  commits an idempotency receipt with the memory effect (#477).
+- Prepare content embeddings before SQLite write transactions, revalidate staged
+  vectors before applying writes, and limit local write inference to one
+  process per OS user. Re-embedding applies a validated snapshot atomically
+  (#476).
+- An opt-in foreground worker reuses verified MiniLM inference for local
+  recall. Worker failure falls back to lexical recall, and writes keep the
+  local embedding pipeline (#475).
 - Local procedures can pin evidence from successful use and counterexamples,
   require approval of the exact rendered skill before installation, and archive
   stale or revoked copies while preserving operator edits (#513).
@@ -22,10 +35,33 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   (`ZMEM_INJECT_ABSTAIN=1`, `ZMEM_INJECT_MARGIN`) are opt-in. Abstention
   preserves decisions and constraints (#515).
 
+### Changed
+- Schema 20 (UPGRADE-REQUIRED): every `memory` row carries `state_rev`, a
+  per-row state revision that one database trigger raises by one when a write
+  changes its `trust_score`, `confidence`, `applied_count`, `violated_count`
+  or `tags`. A change at the integer ceiling fails with
+  `state revision exhausted`. Same-value writes,
+  recall telemetry and rekeys leave the revision unchanged.
+  `SUPPORTED_SCHEMA_VERSION` and `FORWARD_COMPAT_SCHEMA_VERSION` are both
+  20. OPERATOR NOTE: a client whose forward ceiling is 19 refuses a v20
+  store — update every zmem client that shares a store before the first
+  v20 client opens it (`ZMEM_ALLOW_NEWER_SCHEMA=1` remains the stopgap). An
+  export written before schema 20 carries no `state_rev` and reads as
+  revision 0, so it no longer converges a local row forward even when its
+  usage counters are larger; re-export it from an updated client (#503).
+
 ### Fixed
 - Quoted and pasted correction examples are excluded by the shared capture
-  rule; user corrections outside those spans remain reviewable except in the documented cases (README); comma-less
-  `no` directly after a quote on the same line is treated as commentary (issue #567).
+  rule. A genuine correction in an earlier part of the message can still be
+  reviewed. A comma-less `no` directly after a quote on the same line is
+  treated as commentary (#567).
+- Writers that change the digest fields of an existing row (the ingest
+  forward merge and dedup fold, a permitted ingest tombstone, the `update`
+  dedup fold, the `episode-close` summary fold) now retire installed
+  procedures backed by that row, as the `add` command already did (#568).
+  An `ingest-jsonl` (either lane) on a connection that is already inside a
+  transaction is refused with exit code 2 before the file is read; an import
+  owns its transaction.
 - Redact the value in a bare `pass` assignment at the start of a line.
   Mid-line status prose such as `all checks pass: ...` stays intact (#545).
 - Trusted-source repair refuses credential labels in the source excerpt or
@@ -40,6 +76,50 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   to receive exit 7 for restore forensic or work directories in the backup
   directory or restore stashes beside the live store. Stderr reports whether
   the live purge was applied, and late failures retain the JSON summary (#542).
+- An authoritative `ingest-jsonl` import now converges a row that already
+  exists locally instead of skipping it: when the exported row's
+  `state_rev` is greater than the local row's, the exported counters,
+  confidence, `trust_score` and tags replace the local values in one write
+  and the row is relinked; an equal or lower revision, or a different
+  content, namespace or type, merges nothing. Peer-supplied revisions are
+  ignored. An open episode takes the exported close payload as
+  one update. The stdout summary line is unchanged; merges are reported on
+  stderr. A peer file can no longer land a `type: event` row (default lane:
+  refused and counted in `peer_type_refused`; `--strict`: whole file
+  refused), nor aim a `contradicts`, `supports` or `updates` link at a row
+  it did not author (default lane: the edge is refused and counted in
+  `authorship_refused`; `--strict`: whole file refused) (#503).
+- The derived lanes apply one shared eligibility rule before they select.
+  `export-pack` no longer spends a slot on an expired or `untrusted_web` row
+  or on a credential-withheld row: it pages the namespace in a fixed order
+  until it has the requested number of eligible rows, does not repeat the
+  same content in the project and cross-project sections, and its header no
+  longer names the local store path. `page refresh` drops expired and
+  `untrusted_web` rows (directly and through a belief head) before ranking;
+  training capture excludes them with the named reasons `expired` and
+  `taint`; `promote` never offers such a row and `promote --id` refuses it
+  (exit 2, nothing written). `promote-store` no longer carries an expired or
+  `untrusted_web` row or anything that depends on it (expiry record, link
+  edges, episode memberships), clears an episode summary that names one, and
+  reports the exclusions in `--dry-run`. Round-trip exports and backups
+  retain expired rows and their expiry records. JSONL and dataset exports
+  now carry `state_rev`. A peer import always applies the `auto`
+  secret policy; a peer value that cannot be redacted is refused with no
+  copy written, not even to the quarantine ledger (#505).
+- Operator commands no longer carry argument values as shell text. `update`
+  accepts `--content-file FILE` and `--source-ref-file FILE`, read as strict
+  UTF-8 with no newline translation (exit 2 before any write when the file is
+  missing or not UTF-8); `--content -` keeps its stdin form. The `hygiene`
+  action plan now targets each `signal=none` row with that row's own content
+  (it previously substituted the grounded row's content), writes the content
+  and the proof reference to `.owner`-marked UTF-8 sidecars beside the report
+  (or in `$ZMEM_DATA`, or the temp directory — the first plain-ASCII path)
+  and renders commands for the supported shells. A pre-existing
+  file or marker that is not its own sidecar is refused. Restore's rollback
+  hints are rendered per shell the same way. `purge --scrub-backups` no longer
+  requires `--out-dir`: it scrubs the store's default backup directory
+  (`$ZMEM_BACKUP_DIR`, else `<store dir>/backups`) and prints the directory
+  first (#517).
 - Local and remote store adds and updates now exit 2 for whitespace-only or
   Unicode format-only content. Queued blank operations return `bad_op` on
   apply, including previously queued adds. Secret rescan can still repair a

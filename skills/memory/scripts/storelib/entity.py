@@ -72,6 +72,7 @@ from schema_meta import (
     worse_taint,
 )
 from storelib.ops_tokens import RUNNER_HEADS
+from storelib.prepared_embedding import StalePreparedEmbedding
 from storelib.schema import (
     GLOBAL_NAMESPACE,
     _as_of_temporal_predicate,
@@ -2134,6 +2135,10 @@ def build_entity_card_text(
 ENTITY_CARD_CONFIDENCE = 0.5
 
 
+class EntityCardSnapshotStale(StalePreparedEmbedding):
+    """The source rows changed while a card's write embedding was prepared."""
+
+
 def refresh_entity_card(
     conn: sqlite3.Connection,
     *,
@@ -2141,6 +2146,9 @@ def refresh_entity_card(
     content: str,
     taint: str | None = None,
     now: str | None = None,
+    _prepared_embedding=None,
+    _source_config: tuple[int, int] | None = None,
+    _require_absent: bool = False,
 ) -> tuple[str, bool]:
     """Create or replace entity_id's card; returns (card_id, changed).
 
@@ -2181,7 +2189,7 @@ def refresh_entity_card(
     """
     # Imported here (not at module scope) because write.py imports this
     # module's link helpers — a top-level import would be circular.
-    from storelib.write import add_memory, supersede_memory
+    from storelib.write import add_memory, prepare_add_embedding, supersede_memory
 
     ts = now if now is not None else now_iso()
     watermark = card_watermark_tag(content)
@@ -2189,15 +2197,40 @@ def refresh_entity_card(
     # without taking the write lock; every other decision is re-made on the
     # post-lock re-read below.
     live = live_card_row(conn, entity_id)
-    if live is not None and card_matches_content(live, content):
+    staged_noop = bool(_source_config and live is not None
+                       and card_matches_content(live, content))
+    if live is not None and card_matches_content(live, content) and not _source_config:
         _ensure_direct_card_link(conn, live["id"], entity_id)
         return live["id"], False
+
+    if _prepared_embedding is None and not staged_noop:
+        if conn.in_transaction:
+            raise RuntimeError(
+                "entity-card refresh inside a caller-owned transaction "
+                "requires a prepared embedding staged before that transaction"
+            )
+        _prepared_embedding = prepare_add_embedding(
+            conn,
+            content=content,
+            source_ref=card_source_ref(entity_id),
+            tags=watermark,
+            capture_mode="manual",
+        )
 
     started_tx = False
     try:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
             started_tx = True
+        if _source_config is not None:
+            current = build_entity_card_text(
+                conn, entity_id=entity_id,
+                min_mentions=_source_config[0], top_n=_source_config[1],
+            )
+            if current is None or current[0] != content or current[2] != taint:
+                raise EntityCardSnapshotStale(
+                    f"entity card source changed while preparing entity {entity_id}; retry"
+                )
         # F-6: the AUTHORITATIVE read. Between the pre-lock read above and
         # this BEGIN IMMEDIATE a concurrent writer (another entity-card CLI
         # under the shared consolidate lock, or a cadence sweep) may have
@@ -2205,6 +2238,11 @@ def refresh_entity_card(
         # stale pre-lock row would leave that card live alongside the
         # replacement (the executed duplicate-live-card probe).
         live = live_card_row(conn, entity_id)
+        if _require_absent and live is not None:
+            raise ValueError(
+                f"entity {entity_id} already has a live card ({live['id']}); "
+                "build refuses a duplicate (use refresh)"
+            )
         if live is not None and card_matches_content(live, content):
             # Byte-identical under the lock: a no-op after all. The empty
             # transaction commits (nothing was written); WD-08 repairs the
@@ -2213,6 +2251,13 @@ def refresh_entity_card(
             if started_tx:
                 _commit(conn)
             return live["id"], False
+        if staged_noop:
+            # A card that matched before the lock changed before the source
+            # snapshot could be checked. This attempt has no prepared vector;
+            # let the caller rebuild and stage a fresh one before retrying.
+            raise EntityCardSnapshotStale(
+                f"entity card changed while validating entity {entity_id}; retry"
+            )
         old_id = live["id"] if live is not None else None
         if old_id is not None:
             supersede_memory(conn, old_id, "entity_card_refresh", at=ts)
@@ -2234,6 +2279,7 @@ def refresh_entity_card(
             # precedent).
             link_attr_propagate=False,
             now=ts,
+            _prepared_embedding=_prepared_embedding,
         )
         # Direct provenance link: the card's ONLY entity link is the entity
         # it summarizes. add_memory's deterministic extractor ran over the
@@ -2355,22 +2401,47 @@ def cmd_entity_card(
                     "source_ref": None, "warnings": warnings}
         content, _source_ids, taint = built
         new_id, _changed = refresh_entity_card(
-            conn, entity_id=entity_id, content=content, taint=taint, now=ts)
+            conn, entity_id=entity_id, content=content, taint=taint, now=ts,
+            _source_config=(min_mentions, top_n), _require_absent=True)
         return {"result": "created", "id": new_id, "entity_id": entity_id,
                 "source_ref": ref, "warnings": warnings}
     if action == "refresh":
         if built is None:
             if live is not None:
                 # Below-threshold refresh tombstones the previously live
-                # card, then reports no_card.
+                # card, then reports no_card. Recheck the threshold and card
+                # under the write lock so a concurrent qualifying source
+                # write cannot leave a newly valid entity without its card.
                 from storelib.write import supersede_memory
-                supersede_memory(
-                    conn, live["id"], "entity_card_below_threshold", at=ts)
+                started_tx = False
+                try:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                        started_tx = True
+                    if build_entity_card_text(
+                            conn, entity_id=entity_id,
+                            min_mentions=min_mentions, top_n=top_n) is not None:
+                        raise EntityCardSnapshotStale(
+                            f"entity card sources changed while refreshing "
+                            f"entity {entity_id}; retry"
+                        )
+                    live_now = live_card_row(conn, entity_id)
+                    if live_now is not None:
+                        supersede_memory(
+                            conn, live_now["id"],
+                            "entity_card_below_threshold", at=ts)
+                    if started_tx:
+                        _commit(conn)
+                except Exception:
+                    if started_tx and conn.in_transaction:
+                        conn.rollback()
+                    raise
             return {"result": "no_card", "id": None, "entity_id": entity_id,
                     "source_ref": None, "warnings": warnings}
         content, _source_ids, taint = built
         new_id, changed = refresh_entity_card(
-            conn, entity_id=entity_id, content=content, taint=taint, now=ts)
+            conn, entity_id=entity_id, content=content, taint=taint, now=ts,
+            _source_config=(min_mentions, top_n))
         if not changed:
             result = "unchanged"
         elif live is not None:

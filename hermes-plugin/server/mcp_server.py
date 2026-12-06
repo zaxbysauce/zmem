@@ -77,6 +77,12 @@ _PREFETCH_MAX_BUDGET_TOKENS = 6000
 # hard-coded 65536 / the signal tuple while the local Hermes path had no cap.
 # Falls back to the historical literals if schema_meta can't be located.
 _MAX_CONTENT_CHARS = 65536
+_MANAGED_EMBEDDING_MARKER_PREFIX: str | None = None
+# Markers for the local embedding profiles that predate managed model spaces.
+# Snapshot vectors cross into an older loader context, so only these known
+# local markers are safe to retain when schema_meta cannot provide the shared
+# managed-space prefix. Unknown markers must not cross that legacy boundary.
+_LEGACY_EMBEDDING_MODEL_MARKERS = frozenset(("minilm-onnx", "fake"))
 _ALLOWED_SIGNALS = ("test", "compile", "lint", "reviewer", "user", "none")
 # #326: `state` joined BOTH sets when the add/update tools gained the expiry
 # params — loaded and degraded paths must agree (the F23 split-brain guard).
@@ -152,7 +158,7 @@ _ERROR_PROTOCOL_INCOMPATIBLE = "protocol_incompatible"
 _INJECT_REASON_PROTOCOL_INCOMPATIBLE = "protocol-incompatible"
 # Fallbacks for hello's identity fields when the checkout (and therefore
 # schema_meta / the profile registries) cannot be loaded at import.
-_STORE_SCHEMA_VERSION_FALLBACK = 18
+_STORE_SCHEMA_VERSION_FALLBACK = 20
 _EMBED_PROFILE_FALLBACK = "minilm"
 _RERANKER_PROFILE_FALLBACK = "mini-pair-scorer"
 
@@ -507,6 +513,7 @@ def _load_store_constants() -> None:
     validator loading, matching the store.py subprocess it will execute.
     """
     global _MAX_CONTENT_CHARS, _ALLOWED_SIGNALS, _ALLOWED_TYPES, _ALLOWED_TAINTS
+    global _MANAGED_EMBEDDING_MARKER_PREFIX
     global _ALLOWED_TYPES_ADDABLE, _STATE_EXPIRY_CLASSES
 
     global _NAMESPACE_VALIDATOR
@@ -514,6 +521,7 @@ def _load_store_constants() -> None:
     global _INJECT_SILENT_REASONS, _INJECT_REASON_INJECTED
     global _INJECT_REASON_DISABLED
     _NAMESPACE_VALIDATOR = None
+    _MANAGED_EMBEDDING_MARKER_PREFIX = None
     try:
         import importlib.util
         # Resolve schema_meta with the SAME precedence _resolve_zmem_home() uses
@@ -540,6 +548,7 @@ def _load_store_constants() -> None:
             return
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        _MANAGED_EMBEDDING_MARKER_PREFIX = getattr(mod, "MANAGED_EMBEDDING_MARKER_PREFIX", None)
         _MAX_CONTENT_CHARS = int(getattr(mod, "MAX_CONTENT_CHARS", _MAX_CONTENT_CHARS))
         sig = getattr(mod, "ALLOWED_SIGNALS", None)
         if sig:
@@ -1023,11 +1032,13 @@ def _log_embedding_availability(return_status: bool = False):
         sys.path.insert(0, scripts_dir)
         try:
             emb = importlib.import_module("embeddings")
-            status = emb.availability_status()
+            status = (emb.availability_status(purpose="write")
+                      if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+                      else emb.availability_status())
         finally:
             sys.path[:] = saved_path
         if status.get("available"):
-            logger.info("zmem embeddings: available (semantic recall/dup active)")
+            logger.info("zmem embeddings: local write prerequisites available (model load unverified)")
         else:
             reason = status.get("reason")
             if reason == "imports_missing":
@@ -1867,6 +1878,7 @@ def _build_snapshot_payload(
         "surfaced_count, last_surfaced"
     )
     embedding_idx = 19
+    model_idx = 20
     type_idx = 2  # id, namespace, type — positional in `columns` above
     cutoff = _time.strftime(
         "%Y-%m-%dT%H:%M:%SZ", _time.gmtime(_time.time() - 30 * 86400))
@@ -1895,7 +1907,19 @@ def _build_snapshot_payload(
             break
         for r in chunk:
             row = list(r)
-            if row[embedding_idx] is not None:
+            # The inline format carries no authoritative model-space binding.
+            # Keep managed vectors on the hub. Without the shared prefix,
+            # retain only vectors whose legacy provenance is known.
+            marker = row[model_idx]
+            prefix = _MANAGED_EMBEDDING_MARKER_PREFIX
+            managed = (
+                isinstance(marker, str)
+                and bool(prefix)
+                and marker.startswith(prefix)
+            )
+            if managed or (not prefix and marker not in _LEGACY_EMBEDDING_MODEL_MARKERS):
+                row[embedding_idx] = row[model_idx] = None
+            elif row[embedding_idx] is not None:
                 row[embedding_idx] = base64.b64encode(
                     row[embedding_idx]).decode("ascii")
             payload_bytes += sum(len(str(v)) for v in row if v is not None)

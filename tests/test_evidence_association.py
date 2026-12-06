@@ -779,12 +779,12 @@ class SchemaInvariantTest(unittest.TestCase):
             # is untouched.
             # v16 (#175): SUPPORTED advanced 15 -> 16 (entity kinds v2);
             # FORWARD deliberately stays 15 — the rebuild is not additive.
-            # v17 (PR #385 review F-1/PRR-006, 2026-10-18): stamp-only bump
-            # for the entity_card type; FORWARD stays 15 (upgrade-required).
-            self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 19)
-            self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 19)
-            self.assertEqual(schema.SUPPORTED_SCHEMA_VERSION, 19)
-            self.assertEqual(schema.FORWARD_COMPAT_SCHEMA_VERSION, 19)
+            # v20 adds state_rev and its database trigger; older writers must
+            # refuse because they cannot maintain the revision invariant.
+            self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 20)
+            self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 20)
+            self.assertEqual(schema.SUPPORTED_SCHEMA_VERSION, 20)
+            self.assertEqual(schema.FORWARD_COMPAT_SCHEMA_VERSION, 20)
 
 
 class CliEvidenceAssociationTest(unittest.TestCase):

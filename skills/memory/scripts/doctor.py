@@ -880,11 +880,18 @@ def _requested_embed_profile_for_diagnostics() -> str:
         try:
             return embed_profiles.resolve_active_profile()
         except embed_profiles.ProfileError:
-            return (embed_profiles.get_env_raw() or "").strip().lower() or "unknown"
+            return embed_profiles.get_env_raw() or "unknown"
     except Exception:
         return "unknown"
     finally:
         sys.path[:] = saved_path
+
+
+def _local_embedding_status(embeddings) -> dict:
+    """Inspect local write-side artifacts even when recall uses a worker."""
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        return embeddings.availability_status(purpose="write")
+    return embeddings.availability_status()
 
 
 def _check_embeddings() -> dict:
@@ -923,7 +930,7 @@ def _check_embeddings() -> dict:
             available=False,
         )
     try:
-        st = embeddings.availability_status()
+        st = _local_embedding_status(embeddings)
     except Exception as exc:
         requested_profile = _requested_embed_profile_for_diagnostics()
         return _check(
@@ -949,6 +956,7 @@ def _check_embeddings() -> dict:
     if (
         st.get("available")
         and st.get("profile") != "fake"
+        and st.get("profile") != "managed"
         and not st.get("missing_imports")
         and st.get("models_dir")
     ):
@@ -991,14 +999,28 @@ def _check_embeddings() -> dict:
         elif ck_ok is True and tok_ok is True and st.get("checksum_ok") is None:
             st = {**st, "checksum_ok": True}
 
+    worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     status = "pass" if st["available"] else "warn"
-    if st["available"]:
+    if st.get("profile") == "managed" and st.get("available"):
+        status = "warn"
+        summary = (
+            "Managed embedding provider is configured; provider inference and "
+            "vector retrieval are unverified."
+        )
+    elif st["available"]:
         summary = "Embedding prerequisites are present; model load and vector retrieval are unverified."
+    elif worker_enabled:
+        summary = (
+            f"Local write embeddings unavailable (reason={st['reason']}); "
+            "local embedding and semantic dedup are disabled."
+        )
     else:
         summary = (
             f"Embeddings unavailable (reason={st['reason']}); semantic "
             "recall/dedup disabled — degraded FTS5/lexical mode is supported."
         )
+    if worker_enabled:
+        summary += " This check describes local write embeddings; see hybrid-default for worker recall status."
     # Issue #63, 8.1/8.4: surface the profile dimension and the checksum
     # verdict with the Xenova-vs-sentence-transformers NOTE so an operator is
     # never left reasoning that disabling verification is the fix.
@@ -1028,6 +1050,7 @@ def _check_embeddings() -> dict:
         checksum_ok=st.get("checksum_ok"),
         checksum_artifact=st.get("checksum_artifact"),
         resource_options=st.get("resource_options"),
+        **({"scope": "local_write"} if worker_enabled else {}),
         **({"note": st["note"]} if st.get("note") else {}),
     )
 
@@ -4966,13 +4989,18 @@ def _check_hybrid_default() -> dict:
     available = bool(st.get("available"))
     reason = st.get("reason") or "unknown"
     status = "pass" if available else "info"
+    worker_enabled = os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
     summary = f"hybrid-default: embeddings.available={available} reason={reason}"
+    if worker_enabled:
+        summary += (" (worker recall status probe; actual recall may fall back to lexical "
+                    "if its embedding request fails)")
     return _check(
         "hybrid-default",
         status,
         summary,
         available=available,
         reason=reason,
+        **({"backend": "worker", "scope": "recall_status_probe"} if worker_enabled else {}),
         missing_imports=st.get("missing_imports", []),
     )
 
@@ -5047,7 +5075,7 @@ def _check_embeddings_health(resolved_store: Path, availability: dict | None = N
             f"embeddings module unavailable ({type(exc).__name__})",
         )
 
-    st = availability if availability is not None else embeddings.availability_status()
+    st = availability if availability is not None else _local_embedding_status(embeddings)
     details: dict = {
         "active_profile": st.get("profile"),
         "requested_profile": st.get("requested_profile"),
@@ -5056,6 +5084,8 @@ def _check_embeddings_health(resolved_store: Path, availability: dict | None = N
         "dim": st.get("dim"),
         "checksum_ok": st.get("checksum_ok"),
     }
+    if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1":
+        details["availability_scope"] = "local_write"
     if st.get("note"):
         details["note"] = st["note"]
 
@@ -6919,7 +6949,7 @@ def _report_lane_status(resolved_store: Path) -> dict:
     """
     try:
         import embeddings  # type: ignore
-        st = embeddings.availability_status() or {}
+        st = _local_embedding_status(embeddings) or {}
         # availability_status() is presence-only by contract and already
         # folds any CACHED load verdict into available=False. That left a
         # present-but-never-loaded TAMPERED model reporting "ok" here while
@@ -7080,6 +7110,8 @@ def _report_lane_status(resolved_store: Path) -> dict:
             "last_successful_embed": last_embed,
             "last_successful_index": last_index,
             "unembedded_backlog": backlog,
+            **({"availability_scope": "local_write"}
+               if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1" else {}),
         },
         "entity": entity,
         "graph": graph,

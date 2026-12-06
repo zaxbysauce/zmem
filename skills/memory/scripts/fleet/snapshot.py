@@ -453,6 +453,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
     vector-absent snapshot serves through the lexical lanes.
     """
     import base64
+    from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
 
     tmp_dir = _broker_dir(env) / "payload-src"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -463,14 +464,17 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
     os.chmod(src, 0o600)  # owner-only (review D: the scratch holds the decoded payload)
     ncols = len(_SNAPSHOT_COLUMNS.split(","))
     embedding_idx = 19  # position of `embedding` in _SNAPSHOT_COLUMNS
+    model_idx = 20
 
     def _decode(row):
         row = list(row)
-        if len(row) == ncols and isinstance(row[embedding_idx], str):
-            # The hub tool base64-encodes embedding blobs for JSON
-            # transport (payload["embedding_b64"]); decode back to the
-            # BLOB the store expects.
-            row[embedding_idx] = base64.b64decode(row[embedding_idx])
+        if len(row) == ncols:
+            marker = row[model_idx]
+            if isinstance(marker, str) and marker.startswith(MANAGED_EMBEDDING_MARKER_PREFIX):
+                row[embedding_idx] = row[model_idx] = None
+            elif isinstance(row[embedding_idx], str):
+                # The hub tool encodes legacy embedding blobs for JSON transport.
+                row[embedding_idx] = base64.b64decode(row[embedding_idx])
         return tuple(row)
 
     try:

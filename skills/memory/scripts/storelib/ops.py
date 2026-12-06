@@ -51,6 +51,7 @@ from typing import Any, Callable, Mapping, Optional
 from schema_meta import allowed_types
 from storelib import write as writelib
 from storelib.write import CapturePolicyRefusal
+from storelib.prepared_embedding import VectorPreparationUnavailable, StalePreparedEmbedding
 # PR1: the knowledge pointer CAS handler's exception taxonomy — imported
 # eagerly so the per-op savepoint handler can distinguish a retryable
 # stale CAS from an immutability conflict (storelib.knowledge imports
@@ -58,6 +59,7 @@ from storelib.write import CapturePolicyRefusal
 from storelib.knowledge import (
     KnowledgePointerCasError as _KnowledgeCasError,
     KnowledgePointerConflict as _KnowledgeConflictError,
+    KnowledgePointerPreparationRequired as _KnowledgePreparationRequired,
 )
 
 _OP_KINDS = ("add", "update", "supersede", "invalidate",
@@ -440,6 +442,121 @@ def _strip_attribution(tags: Any) -> str:
     return ",".join(kept)
 
 
+def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
+    """Prepare eligible vectors before the batch's single write transaction.
+
+    Admission is repeated under the lock. Hints here may only avoid work;
+    they never establish authority, a replay outcome, or a dedup winner.
+    """
+    prepared = {}
+    errors = {}
+    if conn.in_transaction:
+        return prepared, errors
+    for index, raw in enumerate(ops):
+        checking_replay = False
+        try:
+            kind = raw["op"]
+            if kind not in ("add", "capture", "update", "knowledge_link"):
+                continue
+            args = raw.get("args") or {}
+            if principal and effective is None:
+                continue
+            if kind in _MUTATING_KINDS and not mutate_allowed(effective):
+                continue
+            if kind == "knowledge_link" and (
+                    not _namespace_allowed(effective, _effective_namespace(args))
+                    or not write_allowed(effective)):
+                continue
+            # Replay is checked again under the transaction. Avoid inference for
+            # an already-recorded operation, including recorded refusals.
+            checking_replay = True
+            recorded = conn.execute(
+                "SELECT status FROM applied_ops WHERE op_id=? AND principal=?",
+                (raw["op_id"], principal or ""),
+            ).fetchone()
+            checking_replay = False
+            if recorded is not None:
+                continue
+            candidate_type = (str(args.get("type") or "fact")
+                              if kind in ("add", "capture") else args.get("type"))
+            if candidate_type is not None and str(candidate_type) not in batch_types:
+                continue
+            if kind in ("add", "capture"):
+                namespace = _effective_namespace(args)
+                if not _namespace_allowed(effective, namespace):
+                    continue
+                content = _scrub(args.get("content", ""))
+                if writelib.is_blank_write_content(content):
+                    continue
+                if _identical_content_row(conn, namespace, content) is not None:
+                    continue
+                prepared[index] = writelib.prepare_add_embedding(
+                    conn, content=content,
+                    tags=_scrub(_strip_attribution(args.get("tags") or "")),
+                    source_ref=_scrub(str(args.get("source_ref") or "")),
+                    capture_mode=_capture_mode(args),
+                    allow_worker=(not raw.get("depends_on") and write_allowed(effective)),
+                )
+            elif kind == "update":
+                destination = args.get("namespace")
+                if destination and not _namespace_allowed(effective, str(destination)):
+                    continue
+                target = _resolve_target(args, {})
+                if not target:
+                    continue
+                content = _scrub(args.get("content", ""))
+                if writelib.is_blank_write_content(content):
+                    continue
+                target_ns = _target_namespace(conn, target)
+                tags = _scrub(_strip_attribution(str(args.get("tags") or ""))) or None
+                source_ref = _scrub(str(args.get("source_ref") or "")) or None
+                if target_ns is not None:
+                    if not _namespace_allowed(effective, target_ns):
+                        continue
+                    prepared[index] = writelib.prepare_update_embedding(
+                        conn, mid=target, content=content, tags=tags,
+                        source_ref=source_ref, capture_mode=_capture_mode(args),
+                        # A target can be re-keyed after this preflight read.
+                        # Its authorization is authoritative only under the
+                        # write lock, so never send update content remotely.
+                        allow_worker=False,
+                    )
+                elif any(prior.get("op_id") == target for prior in ops[:index]):
+                    # A same-batch canonical id is only determined under the
+                    # lock. A local provisional vector is safe to validate
+                    # against the actual locked update content later.
+                    prepared[index] = writelib.prepare_add_embedding(
+                        conn, content=content, tags=tags or "",
+                        source_ref=source_ref or "", capture_mode=_capture_mode(args),
+                        allow_worker=False,
+                    )
+            else:
+                from storelib import knowledge as _store_knowledge
+
+                fields = _knowledge_link_fields(args)
+                current = _store_knowledge.get_pointer(
+                    conn, fields["namespace"], fields["target"], fields["key"])
+                replacing = (fields["expected_row_id"] is not None or
+                             (current is not None and not (
+                                 current.version == fields["version"] and
+                                 current.full_sha256 == fields["full_sha256"])))
+                if replacing and not mutate_allowed(effective):
+                    continue
+                if current is not None and not replacing and not raw.get("depends_on"):
+                    continue
+                prepared[index] = _store_knowledge.prepare_link_pointer_embedding(
+                    conn, target=fields["target"], key=fields["key"],
+                    version=fields["version"], full_sha256=fields["full_sha256"],
+                    summary=fields["summary"], locator=fields["locator"],
+                    date=fields["date"], allow_worker=False,
+                )
+        except Exception as exc:  # Per-op preparation must not abort the batch.
+            if checking_replay and isinstance(exc, sqlite3.DatabaseError):
+                raise
+            errors[index] = exc
+    return prepared, errors
+
+
 def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
               principal: str = "",
               principal_lookup: Optional[Callable[[str], Any]] = None,
@@ -472,6 +589,9 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     # call (~428 us); one read per batch is enough — a gate change still
     # takes effect on the next batch (PR #534 feedback F-07f).
     _batch_types: tuple = allowed_types()
+
+    prepared, preparation_errors = _prepare_batch_embeddings(
+        conn, ops, principal, effective, _batch_types)
 
     own_transaction = not conn.in_transaction
     if own_transaction:
@@ -777,7 +897,10 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             savepoint = f"zmem_op_{index}"
             conn.execute(f"SAVEPOINT {savepoint}")
             try:
-                receipt = _apply_one(conn, op_id, kind, args, canonical)
+                if index in preparation_errors:
+                    raise preparation_errors[index]
+                receipt = _apply_one(conn, op_id, kind, args, canonical,
+                                     prepared.get(index))
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 if receipt["status"] == "committed":
                     conn.execute(
@@ -789,6 +912,16 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     if receipt.get("canonical_id"):
                         canonical[op_id] = receipt["canonical_id"]
                     committed_ids.add(op_id)
+            except _KnowledgePreparationRequired:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                code = ("vector_preparation_retry" if own_transaction
+                        else "pointer_preparation_required")
+                receipt = _receipt(op_id, kind, "rejected", error=code)
+            except (VectorPreparationUnavailable, StalePreparedEmbedding):
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                receipt = _receipt(op_id, kind, "rejected", error="vector_preparation_retry")
             except CapturePolicyRefusal:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -867,7 +1000,7 @@ def _capture_mode(args: Mapping[str, Any]) -> str:
 
 def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                args: Mapping[str, Any],
-               canonical: Mapping[str, str]) -> dict[str, Any]:
+               canonical: Mapping[str, str], prepared_embedding=None) -> dict[str, Any]:
     if kind == "knowledge_link":
         # PR1: the authoritative pointer CAS. The fields are revalidated
         # here (the admission block's check is the gate; this is the single
@@ -890,6 +1023,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             summary=fields["summary"],
             date=fields["date"],
             expected_row_id=fields["expected_row_id"],
+            _prepared_embedding=prepared_embedding,
         )
         noop = result["status"] == "noop"
         receipt = _receipt(
@@ -913,6 +1047,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             signal=str(args.get("signal") or "none"),
             source_ref=_scrub(str(args.get("source_ref") or "")),
             capture_mode=_capture_mode(args),
+            _prepared_embedding=prepared_embedding,
             taint="untrusted_tool",  # network-fed route: client taint claims
             # are never trusted (the T-03 clamp; the hub's own tools hardcode
             # untrusted_tool for remote submissions).
@@ -951,6 +1086,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             taint="untrusted_tool",
             capture_mode=_capture_mode(args),
             expected_old_namespace=target_ns,
+            _prepared_embedding=prepared_embedding,
             # #326: expiry updates ride the queue (the same forwarding the
             # standalone update tool has had since #173).
             expiry_class=(str(args["expiry_class"])

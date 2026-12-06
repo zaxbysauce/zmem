@@ -148,7 +148,8 @@ except Exception:
     sys.exit(0)
 
 # zmem never captures its own injected context as a user correction.
-if not corrections.should_include_message(prompt):
+assessment = corrections.assess_capture_message(prompt)
+if assessment.refusal:
     print("{}")
     sys.exit(0)
 
@@ -158,7 +159,7 @@ if corrections.is_harvest_paste(prompt):
     print("{}")
     sys.exit(0)
 
-item_type, patterns, confidence, sentiment, decay_days = corrections.detect_patterns(prompt)
+item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
 if not item_type:
     print("{}")
     sys.exit(0)

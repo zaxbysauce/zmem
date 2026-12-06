@@ -118,7 +118,7 @@ store or host config. Checks:
 - Python version (supported floor 3.11) + SQLite FTS5
 - Node and a usable Git Bash/Cygwin shell on Windows
 - best-effort read/write access to the store path
-- schema compatibility against current v19
+- schema compatibility against current v20
 - v9 append-only lineage columns present (`valid_until`/`update_of`/`taint`)
 - v10 entity identity tables present and non-vacuous (`entity`/`entity_alias`/
   `memory_entity`); inspect deeper with `store.py entity-list`
@@ -1242,6 +1242,7 @@ gate refuses any store newer than the client's FORWARD ceiling: a
 `ZMEM_ALLOW_NEWER_SCHEMA=1` message — update all zmem clients on
 shared-store machines before the first v19 client opens the store
 (a FORWARD-15 client refuses it the same way).
+
 NUMBERING: #179's `entity_card` bump owns schema 17 as a STAMP-ONLY step
 (no DDL); this PR's `memory_occurrence` DDL therefore renumbered to 18 at
 rebase — one integer can never carry two schema definitions, or the
@@ -1750,8 +1751,8 @@ Legacy rows already stranded under a near-miss namespace
 
 ### update / invalidate — append-only revision and contradiction corrections (v9, issue #59)
 ```
-<interpreter> <store.py> update --id <full-uuid> --content "<new content>" \
-  [--namespace NS] [--type ...] [--tags ...] [--source-ref ...] [--confidence F]
+<interpreter> <store.py> update --id <full-uuid> (--content "<new content>" | --content - | --content-file FILE) \
+  [--namespace NS] [--type ...] [--tags ...] [--source-ref ... | --source-ref-file FILE] [--confidence F]
   [--signal ...] [--taint ...] [--capture-mode manual|reviewed|auto]
   [--expiry-class <endpoint|setting|metric>] [--inject-until <UTC ISO8601>]
   [--no-dedup]
@@ -1760,6 +1761,14 @@ Legacy rows already stranded under a near-miss namespace
 - **`update`** is append-only knowledge revision: it creates a NEW live row with the
   new content, tombstones the target row (`superseded_at=now, valid_until=now,
   supersede_reason='updated'`), and links the new row back to it via `update_of`.
+  The new content and the source reference can come from files instead of the
+  command line (issue #517): `--content-file FILE` and `--source-ref-file FILE`
+  read a UTF-8 file byte-exactly (no newline translation, CRLF kept), so a value
+  that a shell would reshape — quotes, `%`, `!`, newlines, non-ASCII text, a
+  payload near the content cap — arrives unchanged. A missing or invalid UTF-8
+  file exits 2 before anything is written. `--content -` keeps its stdin form
+  (UTF-8, CRLF normalized to LF). Each pair is mutually exclusive and exactly
+  one of `--content`/`--content-file` is required.
   Namespace/type/tags/source_ref/confidence/signal inherit from the target unless
   overridden; the old row's content is NEVER mutated. An unknown or
   already-superseded id is refused (exit 2, nothing written). Dedup runs against
@@ -2125,6 +2134,11 @@ and never prints the token value.
 `--confirm` writes a review candidate; `--install-approved` is the additional
 explicit gate that installs the reviewed skill into Codex, Claude Code, Zcode,
 and OpenCode skill directories. Promotion is never an unattended hook action.
+
+Issue #505: independently of the ladder below, an expired lesson or one whose
+`taint` is `untrusted_web` is never a candidate, and `promote --id` refuses
+such a row (exit 2, the reason on stderr, nothing written). `--id` overrides
+the candidate BAR, not this eligibility floor.
 
 The promote ladder (issue #64, schema v12) decides which lessons are
 candidates. A lesson is eligible only when its EXPLICIT usage feedback says it
@@ -2651,6 +2665,16 @@ re-runs are no-ops; a NEWER source schema is refused. doctor's
 outside it (rows already tombstoned in canonical are only a WARN — nothing
 to promote) and recommends this command.
 
+Issue #505: the merge covers every live source row whose expiry has not
+passed and whose `taint` is not `untrusted_web`. An expired or `untrusted_web`
+row is not carried, and neither is anything that depends on it: its
+`memory_expiry` record, any `memory_link` edge with that row as an endpoint,
+and its `episode_memory` memberships. An episode whose summary names such a
+row is carried with the summary pointer cleared, also when the destination
+already holds that episode. Nothing already in the destination is deleted.
+`--dry-run` projects the same exclusions; its `*_excluded_skipped` tallies
+count the associations not carried.
+
 ### backup — verified snapshot with retention
 ```
 <interpreter> <store.py> backup [--retention 7] [--out-dir DIR] [--if-due]
@@ -2777,7 +2801,7 @@ run.
 
 ### purge — durably remove a memory's content (issue #255)
 ```
-<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups --out-dir DIR] [--json]
+<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups [--out-dir DIR]] [--json]
 ```
 `update`/`invalidate` **tombstone** a row — the plaintext survives in the row,
 the FTS index, side tables, derived copies and ledger files. `purge` is the
@@ -2850,8 +2874,11 @@ What one purge does:
 Vector erasure is fail-closed: when a `memory_vec` table exists, purge must
 load sqlite-vec and verify that no vector rows remain for the deleted ids. If
 the extension cannot be loaded, the purge refuses rather than claiming the
-vectors were erased. `--scrub-backups --out-dir DIR` also requires DIR to be
-an existing local directory.
+vectors were erased. `--scrub-backups` scrubs the directory `--out-dir` names,
+or, when it is omitted, the store's default backup directory (`$ZMEM_BACKUP_DIR`,
+else `<store dir>/backups`) — the same directory `backup` and `restore` use
+(issue #517); the resolved directory is printed before anything is touched.
+That directory must be an existing local directory.
 
 Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
@@ -3089,20 +3116,18 @@ channel that always survives.
 Retention is idempotent: candidates are keyed by a stable id, already-present
 ids are skipped, and the batch runs under a per-namespace lock, so repeated
 Stop/SessionEnd fires over one transcript add nothing on the second run. The
-`remember:` classifier is unanchored, so quoted spans and text after the first
-paste marker are not considered; a correction before a marker is queued as the
-whole original message, pasted portion included. The rule deliberately refuses
-a self-quoted restatement of an earlier instruction (including a non-`remember:`
-one), a marker phrase in the user's own lead-in, a correction on a line after
-pasted material, and a correction following prose after a quote with no line
-break. Text that begins directly after the closing quote mark on the same line
-and whose only correction signal is the `no` opener written without a comma
-(`no matter ...`, `no doubt ...`, or a bare `No ...`) is treated as commentary
-on the quoted text and refused. A comma-backed `No, ...` and every other opener
-after a quote are kept; a comma-less `no` correction before the first quote or
-on a line of its own after a quote is kept as before. Declared residual: a
-genuine correction written directly after a quote on the same line as a bare
-`No ...` is refused, so write `No, ...` or put it on its own line.
+shared capture rule classifies a correction from the user's own words. It
+ignores closed, single-line double quotes (straight or curly) and text after
+the first paste marker. Single quotes, backticks, and unmatched quotes remain
+ordinary text. Auto-retain removes the paste marker and everything after it
+before storing the candidate. Positive feedback alone cannot authorize a quoted
+or pasted correction.
+
+Line breaks matter during classification. A line-anchored opener must start
+directly after a quote or on a new line. A bare `No ...` immediately after a
+quote on the same line is treated as commentary. Use `No, ...` or start a new
+line for a genuine correction. Signals such as `remember:` can match elsewhere
+in the user's own text.
 The `decision` classification needs a `kind` field no wired adapter emits, so
 it is currently reachable only by callers that set `kind` explicitly.
 
@@ -3146,6 +3171,20 @@ truncated), smaller rows behind it are still emitted, and only framing
 appended after the walk (an empty section's heading and the trailing
 omitted-count note) can exceed the budget. Refuses (exit 2) if
 both sections are empty.
+
+Issue #505: eligibility is applied BEFORE the limit. A row whose expiry has
+passed (its `memory_expiry` record) or whose `taint` is `untrusted_web` never
+takes a pack slot, however highly it ranks; a `untrusted_tool` row is
+eligible. A credential-shaped row is withheld (rendered as the shared
+`[WITHHELD: SECRET]` marker) and likewise takes no slot — the pack keeps
+looking until it has `--project-limit` eligible rows or the namespace is
+exhausted. The same content is not rendered in both sections (the project
+copy wins), and the header comment no longer names the local store path.
+`--project-limit 0` renders an empty project section without scanning the
+namespace. The pack, `page refresh`, training capture and `promote` all apply
+the one shared eligibility rule (`derived_lane_ineligible` in `recall.py`).
+`export-jsonl`, `export-dataset` and backups are round-trip lanes and keep
+carrying expired rows and their expiry records.
 
 ### export-jsonl — export Tier 3 sync JSONL
 ```
@@ -3325,6 +3364,42 @@ row inserted this run (default: keep each row's own incoming source_ref).
 `--allow-tombstones` lets an incoming superseded row tombstone a live local
 row with the same id — off by default; use it only when the file is an
 export of a store you trust as authoritative for those ids.
+
+Issue #503: a peer file may not carry a `type: event` row. The default lane
+refuses that row (the summary line ends with `peer_type_refused=N`) and lands
+the file's other rows; `--strict` refuses the whole file. A peer file may not
+aim an authority-bearing link (`contradicts`, `supports`, `updates`) at a row
+it did not author: such a link is admitted only when the file authored BOTH
+endpoints. The default lane refuses the edge and counts it
+(`authorship_refused=N`; the row itself still lands); `--strict` refuses the
+whole file. `related`, `extends` and `derives` are not affected.
+
+Every row carries a state revision, `state_rev` (schema 20). A database
+trigger raises it by one when a write changes a row's `trust_score`,
+`confidence`, `applied_count`, `violated_count` or `tags`. A change at the
+integer ceiling is refused. Same-value writes, recall telemetry and rekeys
+leave the revision unchanged.
+An AUTHORITATIVE import of a row whose id already exists locally converges it
+forward instead of skipping it when the exported row's `state_rev` is
+GREATER than the local row's: the exported `applied_count`, `violated_count`,
+`confidence`, `trust_score`, `tags` and `state_rev` then replace the local
+values in one write (tags are replaced, not unioned) and the row is
+relinked. An equal or lower revision merges nothing. Peer-supplied revisions
+are ignored. A row whose content, namespace or type differs
+from the local row merges nothing. Content, namespace, type, `source_ref`
+and lineage are never overwritten. `state_rev` is carried in `export-jsonl`
+output; on import a missing field reads as 0 and a value that is not a
+non-negative integer makes the row malformed (refused, counted, not stored).
+The stdout summary line is unchanged — a merged row still counts as
+`skipped` there — and real merges, conflict skips and episode closures are
+reported on stderr (`merged N existing row(s) forward`,
+`conflict_skipped=N`, `episodes_closed=N`). An open episode takes the
+exported close payload (`ended_at`, `token_count`, `summary_memory_id`) as
+one update; a closed episode is never reopened. Limitation: a file exported
+before schema 20 carries no `state_rev`, so it reads as revision 0 and
+converges nothing — an older export can no longer move a local row forward
+even when its usage counters are larger; re-export it from an updated
+client.
 
 v11 (issue #61) notes: rows carry `trust_score` (restored verbatim, default
 1.0 for pre-v11 files; a PRESENT but non-numeric/non-finite value makes the
@@ -4180,8 +4255,20 @@ Operator workflow:
    **dry-run rekey** (`rekey-namespace --dry-run`) if namespaces must move.
 
 4. **Mutation boundary.** The action plan emits `store.py update ...`
-   commands as REVIEW ARTIFACTS — verbatim and unquoted by contract, so read
-   them before running anything; it executes nothing. Every proposed upgrade
+   commands as REVIEW ARTIFACTS, labelled for the shell that can run them.
+   Read them before running anything. The report executes nothing. The
+   command updates the `none` row with THAT ROW'S OWN content and raises its
+   signal (issue #517) — it never writes the grounded row's content over it.
+   The content and the proof reference never appear as shell text: each is
+   written to a UTF-8 sidecar file. Its filename uses the target row's UUID
+   or a digest of a non-UUID id. Sidecars are beside the report, or in `$ZMEM_DATA`,
+   or the system temp directory — the first of those whose path is plain
+   ASCII) and the command reads them with `--content-file`/`--source-ref-file`.
+   Each sidecar carries an `.owner` marker; a pre-existing file or marker that
+   is not a sidecar this command wrote for the same id is refused (exit 2,
+   `[zmem] hygiene: refusing pre-existing unrelated sidecar ...`), and the
+   report's own directory must already exist. The report is still read-only
+   for the store: only these sidecars are written. Every proposed upgrade
    requires a live later grounded row, a live `supports`/`updates`/
    `extends`/`derives` link, a non-empty proof source reference, and a
    justification. A rerun omits a target whose current row is superseded.

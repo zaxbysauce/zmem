@@ -14,3 +14,17 @@ Optional `--responses` accepts JSONL rows with the question `id` and a recorded 
 The report distinguishes any evidence, all resolvable evidence and the entire labeled evidence set within the top K. A missing reference disqualifies the question from the complete-evidence denominator. Recall's safety filter still applies. The report counts omissions per query, which can count the same turn on multiple queries. The retrieval mode is `lexical+entity` because recall fuses FTS and entity matches in this configuration.
 
 Use `--max-items` to limit evaluated questions. History and its counts still cover the full input. Add `--baseline earlier-run.json` to compare the same corpus, question IDs, scoring policy and retrieval configuration. Each paired metric lists both beneficial and harmful changes. The evaluator requires an unused output path unless `--force` is given.
+
+## Experimental multi-hop recall
+
+Set `ZMEM_MULTI_HOP_EVIDENCE=1` to try clause-aware recall for questions with two or three explicit parts. Recall looks for candidates that cover each part and uses the existing ranker for the remaining slots. The experiment is disabled by default. A question with a single part, an ambiguous split, or too few result slots uses the regular path. Namespace, recency, safety, and injection budget checks still apply.
+
+A leading phrase such as “For instrument NS-41, …” can anchor each clause to the same identifier. The identifier alone does not count as evidence of either clause.
+
+```text
+python scripts/eval_locomo.py --input locomo10.json --out comparison.json --compare-multihop --top-k 5 --token-budget 512 --model-dir /path/to/preinstalled/minilm
+```
+
+The comparison runs lexical retrieval, installed hybrid retrieval, a control with the same clause candidate work as the selector, and the selector itself. Each run uses a separate disposable store. The report measures evidence at the scored-candidate, top-K, and passive for-injection delivery stages, using the production gate and token-budget admission result. It records paired changes by question category, candidate work, and p50/p95 timing for passive retrieval through gate and budget admission; these timings exclude indexing and the active candidate/top-K pass.
+
+Pass a local `--model-dir` containing the MiniLM model and tokenizer to measure hybrid. The report records why hybrid is unavailable when the assets or vector coverage are missing. Comparison mode scores retrieval only. Use the single-run `--responses` option to score recorded answers and abstentions for that run.

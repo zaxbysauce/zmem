@@ -34,6 +34,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -62,7 +63,9 @@ import storelib.write as write_mod  # noqa: E402
 from storelib.recall import recall_memory  # noqa: E402
 
 ENV_NAMES = ("ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODEL_AUTODOWNLOAD",
-             "ZMEM_EMBED_PROFILE", rr.SERVE_ENV, rr.TTL_ENV,
+             "ZMEM_EMBED_PROFILE", "ZMEM_EMBEDDING_WORKER", "ZMEM_EMBEDDING_WORKER_DIR",
+             "ZMEM_PROVIDER_CONFIG", "ZMEM_CROSS_ENCODER", "ZMEM_CROSS_ENCODER_PASSIVE",
+             rr.SERVE_ENV, rr.TTL_ENV,
              rr.REFRESH_ENV, rr.OBSERVE_ENV, "ZMEM_FENCE_TOKEN")
 
 
@@ -71,6 +74,10 @@ class _ReuseBase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-reuse-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self._saved = {n: os.environ.get(n) for n in ENV_NAMES}
+        # Isolate both worker modes before opening the store or invoking any
+        # inference path; inherited worker settings can alter routing.
+        os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+        os.environ.pop("ZMEM_EMBEDDING_WORKER_DIR", None)
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
         os.environ["ZMEM_DATA"] = str(self.tmp)
         os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
@@ -120,6 +127,40 @@ class _ReuseBase(unittest.TestCase):
             os.environ.pop(rr.SERVE_ENV, None)
 
 
+class ManagedProviderBypass(unittest.TestCase):
+    def test_managed_embedding_always_bypasses_reuse(self):
+        with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "managed"}, clear=True):
+            self.assertEqual(
+                rr._managed_reuse_bypass_reason({}), "managed-embedding-active")
+
+    def test_managed_reranker_bypasses_only_when_current_mode_can_route(self):
+        fd, config_name = tempfile.mkstemp(prefix="managed-provider-invalid-")
+        os.close(fd)
+        config = Path(config_name)
+        self.addCleanup(config.unlink, missing_ok=True)
+        config.write_text("{", encoding="utf-8")
+        env = {
+            "ZMEM_PROVIDER_CONFIG": str(config),
+            "ZMEM_CROSS_ENCODER": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                rr._managed_reuse_bypass_reason(
+                    {"cross_rerank": True, "hybrid": None}),
+                "managed-reranker-config-invalid")
+            self.assertIsNone(
+                rr._managed_reuse_bypass_reason(
+                    {"cross_rerank": False, "hybrid": False}))
+            with patch("managed_provider.configured", return_value=object()):
+                self.assertEqual(
+                    rr._managed_reuse_bypass_reason({"cross_rerank": True, "hybrid": False}),
+                    "managed-reranker-active")
+
+    def test_legacy_path_with_no_managed_provider_keeps_reuse(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(rr._managed_reuse_bypass_reason({}))
+
+
 class HitPath(_ReuseBase):
     def test_hit_reuses_identical_result_and_stdout(self):
         self._serving()
@@ -153,6 +194,18 @@ class HitPath(_ReuseBase):
         self._recall(query="beacon")
         self._recall(query="alpha")
         self.assertEqual(rr.reuse_stats()["misses"], 2)
+
+    def test_multi_hop_mode_change_misses(self):
+        mode = "ZMEM_MULTI_HOP_EVIDENCE"
+        self._saved[mode] = os.environ.pop(mode, None)
+        self._serving()
+        self._recall()
+        self._recall()
+        os.environ[mode] = "1"
+        self._recall()
+        stats = rr.reuse_stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["misses"], 2)
 
     def test_fence_change_misses_session_boundary(self):
         # two distinct sessions with identical everything else must NOT
@@ -533,11 +586,35 @@ class ABPins(_ReuseBase):
         self.assertEqual(out_off, out_on)
 
 
+class WorkerModeFingerprint(_ReuseBase):
+    def test_public_recall_worker_configuration_invalidates_cached_result(self):
+        from unittest.mock import patch
+
+        self._serving()
+        os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+        os.environ["ZMEM_EMBEDDING_WORKER_DIR"] = str(self.tmp / "worker-a")
+        self._recall(hybrid=True)
+        misses = rr.reuse_stats().get("misses", 0)
+        # Count real recall routing without a live worker dependency.
+        with patch.object(recall_mod, "_worker_recall_embedding",
+                          return_value=None) as worker_route:
+            os.environ["ZMEM_EMBEDDING_WORKER"] = "1"
+            self._recall(hybrid=True)
+            worker_route.assert_called_once_with("beacon")
+            self._recall(hybrid=True)
+            self.assertEqual(rr.reuse_stats()["hits"], 1)
+            worker_route.reset_mock()
+            os.environ["ZMEM_EMBEDDING_WORKER_DIR"] = str(self.tmp / "worker-b")
+            self._recall(hybrid=True)
+            worker_route.assert_called_once_with("beacon")
+        self.assertEqual(rr.reuse_stats().get("misses", 0), misses + 2)
+
+
 def _run(selectors: list[str]) -> int:
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for cls in (HitPath, EffectReplay, CoalesceTests, FailureNotCached,
-                ABPins):
+                ABPins, WorkerModeFingerprint, ManagedProviderBypass):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     if selectors:
         filtered = unittest.TestSuite()

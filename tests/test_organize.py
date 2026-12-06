@@ -973,6 +973,53 @@ class OrganizeFoldGuardTest(unittest.TestCase):
         self.conn.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_summary_prepares_before_transaction_on_create_and_update(self):
+        """Both summary paths prepare outside the writer lock and write normally."""
+        calls = []
+        original_add = self.org_mod.prepare_add_embedding
+        original_update = self.org_mod.prepare_update_embedding
+
+        def prepare_add(conn, **kwargs):
+            self.assertFalse(conn.in_transaction)
+            calls.append(("add", kwargs["content"]))
+            return original_add(conn, **kwargs)
+
+        def prepare_update(conn, **kwargs):
+            self.assertFalse(conn.in_transaction)
+            calls.append(("update", kwargs["content"]))
+            return original_update(conn, **kwargs)
+
+        with (mock.patch.object(self.org_mod, "prepare_add_embedding", prepare_add),
+              mock.patch.object(self.org_mod, "prepare_update_embedding", prepare_update)):
+            first = self.org_mod.organize(self.conn, force=True)
+            second = self.org_mod.organize(self.conn, force=True)
+
+        self.assertEqual(first["summaries"]["created"], 1, first)
+        self.assertEqual(second["summaries"]["updated"], 1, second)
+        summary_calls = [(kind, content) for kind, content in calls
+                         if content.startswith("- ")]
+        self.assertEqual([kind for kind, _ in summary_calls], ["add", "update"])
+        self.assertEqual(summary_calls[0][1], summary_calls[1][1])
+
+    def test_summary_does_not_apply_after_staged_sources_change(self):
+        original_prepare = self.org_mod.prepare_add_embedding
+
+        def change_source(conn, **kwargs):
+            self.assertFalse(conn.in_transaction)
+            prepared = original_prepare(conn, **kwargs)
+            if kwargs["source_ref"].startswith("organize:"):
+                self.mod.supersede_memory(conn, self.member_ids[0], "test source drift")
+            return prepared
+
+        with mock.patch.object(self.org_mod, "prepare_add_embedding", change_source):
+            result = self.org_mod.organize(self.conn, force=True)
+
+        self.assertEqual(result["summaries"]["created"], 0, result)
+        self.assertEqual(result["summaries"]["skipped"], 1, result)
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM memory WHERE source_ref LIKE 'organize:%'",
+        ).fetchone()[0], 0)
+
     def test_summary_create_fold_is_skipped_not_rewritten(self):
         """add_memory returns a dedup target (content != bullets) -> the summary
         is skipped this run; no identity rewrite of the target."""

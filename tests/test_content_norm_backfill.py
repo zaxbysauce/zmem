@@ -623,7 +623,13 @@ class WriterUniformityTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO memory_expiry (memory_id, inject_until, "
             "expiry_class) VALUES (?,?,?)",
-            (state_id, "2026-12-01T00:00:00Z", "session"))
+            # The premise is a LIVE row carrying an expiry record. promote-store
+            # no longer carries an expired row (issue #505), so the record must
+            # expire in the future: computed, because the literal this replaced
+            # ("2026-12-01T00:00:00Z") rotted and turned the row ineligible.
+            (state_id, time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                     time.gmtime(time.time() + 365 * 86400)),
+             "session"))
         conn.commit()
         conn.close()
         # (1) the dry-run prediction: the row WOULD land under its own id

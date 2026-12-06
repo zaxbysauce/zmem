@@ -277,8 +277,14 @@ def _source_rows(conn: sqlite3.Connection, *, query: str, namespace: str,
     """Read the bounded canonical snapshot with evidence as a hard floor."""
     from storelib.beliefs import belief_head_rows
     from storelib.evidence import evidence_ids_for_memories
+    # Heads are locally derived; inspect all so ineligible entries in the
+    # first 50 cannot hide an eligible head behind them (#505).
+    head_count = int(conn.execute(
+        "SELECT COUNT(*) FROM belief_head WHERE namespace=?",
+        (namespace,)).fetchone()[0])
     heads = [head for head in belief_head_rows(
-        conn, query=query, namespace=namespace, limit=50, as_of=as_of
+        conn, query=query, namespace=namespace, limit=head_count,
+        as_of=as_of
     ) if head.get("head_state") == "active"]
     clauses = ["namespace=?", "superseded_at IS NULL", "(source_ref IS NULL OR source_ref NOT LIKE 'page:%')"]
     params: list[object] = [namespace]
@@ -301,6 +307,18 @@ def _source_rows(conn: sqlite3.Connection, *, query: str, namespace: str,
     sql = ("SELECT id,namespace,type,content,tags,source_ref,confidence,signal,taint,"
            "trust_score,ingestion_ts,valid_from,valid_until FROM memory WHERE " + " AND ".join(clauses))
     live = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    from storelib.recall import _annotate_expiry, _annotate_virtual_expiry
+    from storelib.schema import _parse_iso_to_epoch
+    _annotate_expiry(conn, live)
+    _annotate_virtual_expiry(conn, heads)
+    from storelib.recall import derived_lane_ineligible
+    expiry_now_epoch = (
+        _parse_iso_to_epoch(temporal_at) if temporal_at is not None else None
+    )
+    live = [row for row in live
+            if derived_lane_ineligible(row, now_epoch=expiry_now_epoch) is None]
+    heads = [head for head in heads
+             if derived_lane_ineligible(head, now_epoch=expiry_now_epoch) is None]
     if tags:
         # Stored tags are comma-separated text. Match each normalized field
         # literally, preserving case and internal spaces (``my tag`` is not

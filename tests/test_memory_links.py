@@ -179,6 +179,9 @@ class SchemaTest(_Store):
         b = self.add(_UNRELATED)
         conn = self.db()
         n_mem = conn.execute("SELECT count(*) FROM memory").fetchone()[0]
+        # Remove v20 revision tracking before dropping the v11 column it watches.
+        conn.execute("DROP TRIGGER memory_state_rev_au")
+        conn.execute("ALTER TABLE memory DROP COLUMN state_rev")
         conn.execute("DROP TABLE memory_link")
         conn.execute("ALTER TABLE memory DROP COLUMN trust_score")
         # Hand-plant a duplicated merged_from (the pre-v11 writer's possible
@@ -197,6 +200,9 @@ class SchemaTest(_Store):
         ver = conn.execute(
             "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
         self.assertEqual(ver, str(SUPPORTED_SCHEMA_VERSION))
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='memory_state_rev_au'"
+        ).fetchone(), "migration must restore revision tracking")
         self.assertEqual(
             conn.execute("SELECT count(*) FROM memory").fetchone()[0], n_mem,
             "migration must preserve every memory row")
