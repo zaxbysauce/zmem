@@ -319,19 +319,22 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_deeply_nested_manifest_lands_in_corrupt_diagnostic(self):
-        import drift as _  # noqa: F401  (probe below goes through subprocess)
-        tmp, repo, git = _scratch_repo()
+        tmp, repo, _git = _scratch_repo()
         try:
-            nested = json.dumps({"files": json.loads("[" * 200 + "]" * 200)})
+            nested = '{"files":' + "[" * 2000 + "]" * 2000 + "}"
+            with self.assertRaises(RecursionError):
+                json.loads(nested)
+            manifest_path = repo / "release-manifest.json"
+            manifest_path.write_text(nested, encoding="utf-8")
             r = _run_gate(repo, "--verify-manifest")
-            # Sanity: our nesting is deep enough to overflow a naive parser
-            # only if CPython recurses; the gate must answer with its
-            # diagnostic either way, never a traceback.
             combined = r.stdout + r.stderr
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("::error::", combined)
+            self.assertIn(
+                "::error::release-manifest.json is present but fails its "
+                "algorithm/digest integrity gate",
+                combined,
+            )
             self.assertNotIn("Traceback", combined)
-            del nested
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
