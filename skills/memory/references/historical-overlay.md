@@ -3116,11 +3116,20 @@ channel that always survives.
 Retention is idempotent: candidates are keyed by a stable id, already-present
 ids are skipped, and the batch runs under a per-namespace lock, so repeated
 Stop/SessionEnd fires over one transcript add nothing on the second run. The
-`remember:` classifier is unanchored, so material that reads as quoted or
-machine-authored (a pasted answer, a project instruction file, a diff) is
-skipped rather than promoted as the user's own standing fact. The `decision`
-classification needs a `kind` field no wired adapter emits, so it is
-currently reachable only by callers that set `kind` explicitly.
+shared capture rule classifies a correction from the user's own words. It
+ignores closed, single-line double quotes (straight or curly) and text after
+the first paste marker. Single quotes, backticks, and unmatched quotes remain
+ordinary text. Auto-retain removes the paste marker and everything after it
+before storing the candidate. Positive feedback alone cannot authorize a quoted
+or pasted correction.
+
+Line breaks matter during classification. A line-anchored opener must start
+directly after a quote or on a new line. A bare `No ...` immediately after a
+quote on the same line is treated as commentary. Use `No, ...` or start a new
+line for a genuine correction. Signals such as `remember:` can match elsewhere
+in the user's own text.
+The `decision` classification needs a `kind` field no wired adapter emits, so
+it is currently reachable only by callers that set `kind` explicitly.
 
 ### convention-drift — surface conventions a queued correction contradicts (read-only)
 ```

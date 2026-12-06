@@ -51,6 +51,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   usage counters are larger; re-export it from an updated client (#503).
 
 ### Fixed
+- Quoted and pasted correction examples are excluded by the shared capture
+  rule. A genuine correction in an earlier part of the message can still be
+  reviewed. A comma-less `no` directly after a quote on the same line is
+  treated as commentary (#567).
 - Writers that change the digest fields of an existing row (the ingest
   forward merge and dedup fold, a permitted ingest tombstone, the `update`
   dedup fold, the `episode-close` summary fold) now retire installed

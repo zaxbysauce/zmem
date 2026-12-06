@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 try:
+    from corrections import assess_capture_message as _assess_capture_message
     from corrections import detect_patterns as _detect_patterns
     from corrections import extract_user_messages as _extract_user_messages
     from corrections import classify_error_type as _classify_error_type
@@ -27,6 +28,7 @@ try:
     from corrections import SAMPLE_EXTRACT_LIMIT as _SAMPLE_EXTRACT_LIMIT
 except ImportError:
     sys.path.insert(0, os.path.dirname(__file__))
+    from corrections import assess_capture_message as _assess_capture_message  # type: ignore
     from corrections import detect_patterns as _detect_patterns  # type: ignore
     from corrections import extract_user_messages as _extract_user_messages  # type: ignore
     from corrections import classify_error_type as _classify_error_type  # type: ignore
@@ -895,12 +897,10 @@ def cmd_corrections(*, transcript: str) -> int:
     return 0
 
 def _classify_correction(text: str):
-    """Run the ported detect_patterns and return a correction item dict (or None
-    when the text is not a detectable correction/positive); the `message` key is
-    filled in by the caller with the sanitized text. Defined as a small shim so
-    cmd_corrections stays readable."""
-    item_type, patterns, confidence, sentiment, decay_days = _detect_patterns(text)
-    if not item_type:
+    """Classify the user's own signal. The caller attaches sanitized context."""
+    assessment = _assess_capture_message(text)
+    item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
+    if assessment.refusal or not item_type:
         return None
     return {
         "type": item_type,
@@ -1169,11 +1169,11 @@ def _mine_hermes_candidates(sessions_dir: str) -> list[dict]:
             if role not in ("user", "human") or not isinstance(content, str):
                 continue
             text = content.strip()
-            if len(text) < 5 or not _corr.should_include_message(text):
+            if len(text) < 5:
                 continue
-            item_type, patterns, confidence, sentiment, decay = \
-                _corr.detect_patterns(text)
-            if not item_type:
+            assessment = _corr.assess_capture_message(text)
+            item_type, patterns, confidence, sentiment, decay = assessment.pattern
+            if assessment.refusal or not item_type:
                 continue
             candidates.append({
                 "message": text,
@@ -1465,11 +1465,10 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                 user_text = " ".join(
                     (b.get("text") or "") for b in turn["blocks"]
                     if isinstance(b, dict) and b.get("type") == "text").strip()
-                if turn["role"] == "user" and len(user_text) >= 5 \
-                        and _corr.should_include_message(user_text):
-                    item_type, patterns, confidence, sentiment, decay = \
-                        _corr.detect_patterns(user_text)
-                    if item_type:
+                if turn["role"] == "user" and len(user_text) >= 5:
+                    assessment = _corr.assess_capture_message(user_text)
+                    item_type, patterns, confidence, sentiment, decay = assessment.pattern
+                    if not assessment.refusal and item_type:
                         item = {
                             "message": _sanitize_correction_message(user_text),
                             "type": item_type,

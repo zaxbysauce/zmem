@@ -316,14 +316,14 @@ def _hermes_capture_correction(namespace: str, session_id: str,
     try:
         import corrections  # type: ignore
         import correction_queue as cq  # type: ignore
-        if not corrections.should_include_message(text):
+        assessment = corrections.assess_capture_message(text)
+        if assessment.refusal:
             return False
         # Issue #247: pasted harvest blocks are not corrections on this
         # lane either (same modules, same shape rule).
         if corrections.is_harvest_paste(text):
             return False
-        item_type, patterns, confidence, sentiment, decay_days = \
-            corrections.detect_patterns(text)
+        item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
         if not item_type:
             return False
         item = cq.make_item(
