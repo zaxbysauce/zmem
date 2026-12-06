@@ -3451,6 +3451,34 @@ def _cmd_closeout_ack(args) -> None:
                      separators=(",", ":")) + "\n", end="")
 
 
+def _run_capture_replay(conn, *, limit=1, if_idle=False):
+    from storelib import capture_backlog, capture_write, procedure_cli
+    from storelib.prepared_embedding import _LocalInferenceLease
+
+    def replay(lease=None):
+        def apply_capture(target_conn, op_id, payload, target):
+            effect = capture_write.apply(target_conn, op_id, payload, target,
+                                         inference_lease=lease)
+            if effect.deduped:
+                procedure_cli.reconcile_after_source_change(target_conn, str(effect))
+            return effect
+
+        # The normal writer may include content in progress output.
+        with open(os.devnull, "w", encoding="utf-8") as quiet:
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                return capture_backlog.replay(conn, apply_capture, limit=limit)
+
+    if not if_idle:
+        return replay()
+    if not capture_backlog.replay_ready(conn):
+        return {"ok": True, "applied": 0, "status": "idle"}
+    try:
+        with _LocalInferenceLease(timeout=0) as lease:
+            return replay(lease)
+    except VectorPreparationUnavailable:
+        return {"ok": True, "applied": 0, "status": "busy"}
+
+
 def main():
     # Production-stream encoding hardening (issue #62 editorial round, Claude
     # Code F-005): every ``print`` in store.py, including consolidate's
@@ -3568,6 +3596,8 @@ def main():
     backlog_replay = backlog_cmds.add_parser("replay", parents=backlog_parents,
                                              help="apply a bounded batch to the bound store")
     backlog_replay.add_argument("--limit", type=nonnegative_int, default=1)
+    backlog_replay.add_argument("--if-idle", action="store_true",
+                                help="apply at most one due operation without waiting for inference")
     backlog_replay.add_argument("--json", action="store_true")
     backlog_retry = backlog_cmds.add_parser("retry", parents=backlog_parents,
                                             help="make a quarantined operation eligible again")
@@ -7401,17 +7431,9 @@ def main():
                     if not 1 <= args.limit <= capture_backlog.MAX_REPLAY:
                         ap.error(f"capture-backlog replay --limit must be 1 through {capture_backlog.MAX_REPLAY}")
 
-                    def apply_capture(target_conn, op_id, payload, target):
-                        effect = capture_write.apply(target_conn, op_id, payload, target)
-                        if effect.deduped:
-                            procedure_cli.reconcile_after_source_change(target_conn, str(effect))
-                        return effect
-
-                    # Normal write progress is not a queue diagnostic and may contain
-                    # content. Preserve the small content-free operator contract.
-                    with open(os.devnull, "w", encoding="utf-8") as quiet:
-                        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-                            result = capture_backlog.replay(conn, apply_capture, limit=args.limit)
+                    if args.if_idle and args.limit != 1:
+                        ap.error("capture-backlog replay --if-idle requires --limit 1")
+                    result = _run_capture_replay(conn, limit=args.limit, if_idle=args.if_idle)
                 print(json.dumps(result, sort_keys=True))
                 sys.exit(0 if result["ok"] else 2)
             except (OSError, sqlite3.Error, ValueError):
@@ -8198,7 +8220,7 @@ def main():
                             if_due=args.if_due)
             sys.exit(rc)
         elif args.cmd == "session-cadence":
-            # Batch the three session-start cadence ops into one process (#39 E9).
+            # Batch session-start cadence operations into one process (#39 E9).
             # Each op keeps its EXACT standalone semantics: organize takes its
             # single-flight lock + shared cadence gate (force=False respects it —
             # issue #62 7.7 wired SessionStart to organize, NOT consolidate; the
@@ -8274,6 +8296,14 @@ def main():
                         "training-captures: error - "
                         f"{type(exc).__name__}: {exc}"
                     )
+                    failures += 1
+                # Give a single due capture a chance before the backup takes its snapshot.
+                try:
+                    capture_replay = _run_capture_replay(conn, if_idle=True)
+                    if capture_replay.get("status") != "idle":
+                        steps.append("capture-backlog: applied=" + str(capture_replay["applied"]))
+                except (OSError, sqlite3.Error, ValueError):
+                    steps.append("capture-backlog: unavailable")
                     failures += 1
                 # 3) backup --if-due (cheap no-op almost every session)
                 try:

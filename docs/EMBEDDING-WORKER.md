@@ -51,6 +51,28 @@ and shutdown. Ctrl+C in the foreground shell also stops it.
 The client stops waiting at its deadline. Shutdown waits for any inference
 already running in the native runtime to return.
 
+### Local capture backlog
+
+With local session cadence enabled, startup maintenance and Hermes session-end
+maintenance each try one due capture. A busy local inference lease skips the
+pass without spending an attempt. To run periodic replay between sessions,
+use the store owner's existing scheduler to invoke this bounded command with the
+same local store and embedding settings:
+
+```text
+python skills/memory/scripts/store.py capture-backlog replay --if-idle --json
+```
+
+Check `capture-backlog status --json` for pending work and quarantine. A queued
+response confirms durable custody. The memory itself is available after replay.
+
+Native Hermes can key local `zmem_add` and notes from `zmem_session_end` when the
+runtime supplies session and tool-call IDs through execution middleware.
+These identities use the existing 4,096-entry legacy receipt limit per store
+because Hermes does not provide an original event timestamp through this
+interface. An unkeyed invocation uses the ordinary write path. Remote
+transport and local review queues keep their existing behavior.
+
 ## Runtime directory
 
 The default is `~/.zmem-embedding-worker`. To use a different local runtime

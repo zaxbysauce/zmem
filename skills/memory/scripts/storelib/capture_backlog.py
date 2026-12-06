@@ -552,6 +552,21 @@ def _failure(identity, op_id, generation, attempts, terminal):
             return result.rowcount == 1, quarantine
 
 
+def replay_ready(conn):
+    """Check for due work without creating a queue on an empty store."""
+    identity = target_identity(conn)
+    if not os.path.lexists(_queue_directory(identity)):
+        return False
+    stamp = now()
+    with _sidecar(identity, readonly=True) as db:
+        return db is not None and db.execute(
+            """SELECT 1 FROM captures
+               WHERE (state='pending' AND (eligible<=? OR attempts>=?))
+                  OR (state='leased' AND lease_until<=?) LIMIT 1""",
+            (stamp, MAX_ATTEMPTS, stamp),
+        ).fetchone() is not None
+
+
 def replay(conn, apply, limit=1):
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_REPLAY:
         raise BacklogError("invalid replay limit")

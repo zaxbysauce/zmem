@@ -2056,7 +2056,29 @@ def _tool_error(msg: str) -> str:
     return _safe_json_dumps({"error": msg}) or "{}"
 
 
-def _structured_write_response(r: Dict[str, Any], *, ok_result: str) -> str:
+_CAPTURE_TOOLS = frozenset({"zmem_add", "zmem_session_end"})
+_capture_call = contextvars.ContextVar("zmem_hermes_capture_call", default=None)
+
+
+def _capture_identity_middleware(*, tool_name, args, next_call, session_id=None,
+                                 tool_call_id=None, **_metadata):
+    identity = None
+    if (tool_name in _CAPTURE_TOOLS and isinstance(session_id, str)
+            and isinstance(tool_call_id, str)
+            and 0 < len(session_id) <= 512 and 0 < len(tool_call_id) <= 512):
+        # Host IDs are opaque. Use the source tuple, independent of the payload.
+        name = json.dumps(["zmem-hermes-capture", session_id, tool_name, tool_call_id],
+                          separators=(",", ":"))
+        identity = (tool_name, str(uuid.uuid5(uuid.NAMESPACE_URL, name)))
+    marker = _capture_call.set(identity)
+    try:
+        return next_call(args)
+    finally:
+        _capture_call.reset(marker)
+
+
+def _structured_write_response(r: Dict[str, Any], *, ok_result: str,
+                               capture_op_id: str | None = None) -> str:
     """Shape an add/update tool response from store.py ``--json`` output.
 
     v13 (issue #65, 10.8): the CLI prints ``{"id", "result", "warnings"}``
@@ -2075,6 +2097,11 @@ def _structured_write_response(r: Dict[str, Any], *, ok_result: str) -> str:
         except json.JSONDecodeError:
             parsed = None
     if parsed is not None:
+        if parsed.get("result") == "queued":
+            if (capture_op_id is None or parsed.get("op_id") != capture_op_id
+                    or parsed.get("ok") is not True):
+                return _tool_error("Capture response did not confirm durable custody")
+            return json.dumps({"result": "queued", "op_id": capture_op_id})
         resp: Dict[str, Any] = {"result": parsed.get("result", ok_result), "id": parsed.get("id")}
         if parsed.get("created_new") is not None:
             resp["created_new"] = parsed.get("created_new")
@@ -4115,8 +4142,18 @@ class ZmemMemoryProvider(MemoryProvider):
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "zmem_search":
             return self._tool_search(args)
-        if tool_name == "zmem_add":
-            return self._tool_add(args)
+        if tool_name in _CAPTURE_TOOLS:
+            capture = _capture_call.get()
+            op_id = capture[1] if capture is not None and capture[0] == tool_name else None
+            # A dispatch may call helpers or plugins recursively. Don't lend
+            # the outer tool's identity to a nested direct provider request.
+            marker = _capture_call.set(None)
+            try:
+                if tool_name == "zmem_add":
+                    return self._tool_add(args, capture_op_id=op_id)
+                return self._tool_session_end(args, capture_op_id=op_id)
+            finally:
+                _capture_call.reset(marker)
         if tool_name == "zmem_supersede":
             return self._tool_supersede(args)
         if tool_name == "zmem_update":
@@ -4125,8 +4162,6 @@ class ZmemMemoryProvider(MemoryProvider):
             return self._tool_invalidate(args)
         if tool_name == "zmem_session_start":
             return self._tool_session_start(args)
-        if tool_name == "zmem_session_end":
-            return self._tool_session_end(args)
         return _tool_error(f"Unknown tool: {tool_name}")
 
     def _tool_search(self, args: Dict[str, Any]) -> str:
@@ -4257,7 +4292,7 @@ class ZmemMemoryProvider(MemoryProvider):
             if isinstance(it, dict)
         ]
 
-    def _tool_add(self, args: Dict[str, Any]) -> str:
+    def _tool_add(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         consts = _store_constants()
         mtype = (args.get("type") or "").strip()
         content = (args.get("content") or "").strip()
@@ -4363,9 +4398,11 @@ class ZmemMemoryProvider(MemoryProvider):
             # instead of hitting the CLI stdin sentinel.
             cli_args[cli_args.index("--content") + 1] = "-"
             input_text = content
+        if capture_op_id is not None:
+            cli_args += ["--capture-op-id", capture_op_id]
         r = _run_store(cli_args, input_text=input_text)
         # v13 (issue #65, 10.8): structured result + warnings from --json.
-        return _structured_write_response(r, ok_result="stored")
+        return _structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id)
 
     def _tool_supersede(self, args: Dict[str, Any]) -> str:
         mid = (args.get("id") or "").strip()
@@ -4753,7 +4790,7 @@ class ZmemMemoryProvider(MemoryProvider):
             "tokens_budget": payload.get("tokens_budget"),
         })
 
-    def _tool_session_end(self, args: Dict[str, Any]) -> str:
+    def _tool_session_end(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         """End-of-session pairing (issue #65, 10.5 — MCP session_end twin).
 
         No note ⇒ no-write ack (never organizes/consolidates). Note ⇒ exactly
@@ -4798,11 +4835,17 @@ class ZmemMemoryProvider(MemoryProvider):
             resp = _transport_write_response(r2, ok_result="session_ended",
                                              action="Add")
         else:
+            if capture_op_id is not None:
+                cli_args += ["--capture-op-id", capture_op_id]
             r = _run_store(cli_args, input_text=input_text)
-            resp = _structured_write_response(r, ok_result="session_ended")
+            resp = _structured_write_response(r, ok_result="session_ended",
+                                              capture_op_id=capture_op_id)
         try:
             parsed = json.loads(resp)
             if isinstance(parsed, dict) and "error" not in parsed:
+                if parsed.get("result") == "queued":
+                    parsed["written"] = False
+                    return json.dumps(parsed)
                 parsed["written"] = True
                 parsed["result"] = "session_ended"
                 return json.dumps(parsed)
@@ -5469,3 +5512,9 @@ def register(ctx) -> None:
     if not _active_provider_is_zmem():
         return
     _register_provider_hooks(ctx, provider)
+    register_middleware = getattr(ctx, "register_middleware", None)
+    if callable(register_middleware):
+        try:
+            register_middleware("tool_execution", _capture_identity_middleware)
+        except Exception:
+            logger.debug("zmem: capture identity middleware unavailable", exc_info=True)

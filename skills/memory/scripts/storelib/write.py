@@ -1811,13 +1811,14 @@ def _emit_capture_policy_warnings(
 
 
 def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
-                          allow_worker=True):
+                          allow_worker=True, inference_lease=None):
     content, _, _, _ = apply_capture_policy(
         content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
     )
     validate_write_content(content)
+    options = {} if inference_lease is None else {"inference_lease": inference_lease}
     return prepare_embedding(conn, content, embeddings_module=_embeddings,
-                             allow_worker=allow_worker)
+                             allow_worker=allow_worker, **options)
 
 
 def prepare_update_embedding(conn, *, mid, content, tags=None, source_ref=None,
