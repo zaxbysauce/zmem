@@ -18,6 +18,9 @@ Run: python tests/test_explain_recall.py   (no pytest required — repo conventi
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import hashlib
@@ -135,7 +138,7 @@ class ExplainFixtureBase(unittest.TestCase):
                 ("future-row",
                  "the migration window opens after the freeze lifts",
                  0.9,
-                 {"valid_from": "2027-01-01T00:00:00Z"}),
+                 {"valid_from": FUTURE_EXPIRY}),
                 ("hist-row",
                  "the quarterly archive rotation moved to the glacier tier",
                  0.9,

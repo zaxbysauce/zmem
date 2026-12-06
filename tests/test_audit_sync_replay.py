@@ -25,6 +25,9 @@ RED at base, GREEN after the fix (AC1); GUARD -- green at base (AC2).
 Run: python -X utf8 tests/test_audit_sync_replay.py
 """
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 
 import atexit
 import hashlib
@@ -387,7 +390,7 @@ class _AuthorityAndRollbackCase(_StoreCase):
         self._peer_leg("peer-expiry",
                        [_mem_row(content="audit503 peer admissible row"),
                         {"kind": "memory_expiry", "memory_id": local["id"],
-                         "inject_until": "2027-01-01T00:00:00Z",
+                         "inject_until": FUTURE_EXPIRY,
                          "expiry_class": "setting"}],
                        "memory_expiry targets row",
                        forbidden=[("memory_expiry", local["id"])],
@@ -429,7 +432,7 @@ class _AuthorityAndRollbackCase(_StoreCase):
                              supersede_reason="authoritative tombstone")
         ev = _evidence_row()
         expiry = {"kind": "memory_expiry", "memory_id": local["id"],
-                  "inject_until": "2027-01-01T00:00:00Z",
+                  "inject_until": FUTURE_EXPIRY,
                   "expiry_class": "setting"}
         path = self._write(tmp, "mixed.jsonl",
                            [admissible, ev, foreign, expiry, tombstone])

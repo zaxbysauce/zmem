@@ -39,6 +39,9 @@ operator's real store is never resolved.
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 
 import atexit
 import builtins
@@ -274,7 +277,7 @@ class DryRunLaneParityTest(unittest.TestCase):
                 _insert_memory_row(conn, mid, self.NS, "state", self.SHARED)
             conn.execute(
                 "INSERT INTO memory_expiry (memory_id, inject_until,"
-                " expiry_class) VALUES (?, '2027-01-01T00:00:00Z', 'metric')",
+                f" expiry_class) VALUES (?, '{FUTURE_EXPIRY}', 'metric')",
                 (self.ID_B,))
             conn.commit()
         finally:

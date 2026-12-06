@@ -51,6 +51,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   usage counters are larger; re-export it from an updated client (#503).
 
 ### Fixed
+- Retire stale installed procedures after a committed apply-ops write folds
+  into their source. Offline snapshots accept per-row revisions and continue
+  to read payloads from older hubs (#572).
 - Writers that change the digest fields of an existing row (the ingest
   forward merge and dedup fold, a permitted ingest tombstone, the `update`
   dedup fold, the `episode-close` summary fold) now retire installed
