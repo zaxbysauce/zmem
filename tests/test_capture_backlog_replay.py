@@ -51,6 +51,35 @@ class ReplayContract(BacklogCase):
         self.assertEqual(self.rows(), first)
         self.assertEqual(self.status()["counts"]["pending"], 0)
 
+    def test_idle_receipt_recovery_releases_inference_before_reconcile(self):
+        from storelib import capture_backlog, procedure_cli
+        from storelib.prepared_embedding import _LocalInferenceLease
+
+        code, out, err = self.add(mode="manual")
+        self.assertEqual(code, 0, (out, err))
+        original_id = self.rows()[0][0]
+        self.enqueue()
+        clock = [2000000000.0]
+        with patch.object(capture_backlog, "now", side_effect=lambda: clock[0]):
+            with patch.object(capture_backlog, "acknowledge", side_effect=OSError("lost ack")):
+                code, _, _ = self.replay()
+            self.assertEqual(code, 75)
+            clock[0] += capture_backlog.LEASE_SECONDS + 1
+
+            reconciled = []
+
+            def observe_reconcile(conn, memory_id):
+                with _LocalInferenceLease(timeout=0):
+                    reconciled.append(memory_id)
+
+            with patch.object(procedure_cli, "reconcile_after_source_change",
+                              side_effect=observe_reconcile):
+                code, out, err = self.run_cli("capture-backlog", "replay", "--if-idle", "--json")
+        self.assertEqual(code, 0, (out, err))
+        self.assertEqual(json.loads(out)["applied"], 1)
+        self.assertEqual(reconciled, [original_id])
+        self.assertEqual(len(self.rows()), 1)
+
     def test_replay_prepares_under_current_profile_outside_transaction(self):
         import embed_profiles
         observed = []

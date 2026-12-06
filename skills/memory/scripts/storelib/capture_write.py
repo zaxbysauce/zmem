@@ -181,6 +181,10 @@ def apply(conn, op_id: str, payload: dict, target, *, direct=False, inference_le
         if direct:
             raise
         raise capture_backlog.TerminalError("capture refused by current policy") from exc
+    finally:
+        if inference_lease is not None:
+            # Receipt hits and validation failures can return before preparation.
+            inference_lease.close()
 
 
 def _apply(conn, op_id, payload, target, *, direct, inference_lease):

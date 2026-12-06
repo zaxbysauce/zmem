@@ -41,6 +41,16 @@ tries local inference under a per-user lease before it opens a SQLite write
 transaction. Temporary inference failures return a retryable write error.
 Re-embedding continues to run locally.
 
+The worker caps pending connections and runs one inference at a time. Recall
+can fall back during local contention. If `protocol-error` persists after an
+upgrade, restart the worker from the same installation as the recall client.
+
+Use `python skills/memory/scripts/embedding_worker.py stop` from the same account
+to stop the foreground service. The owning account can request both status
+and shutdown. Ctrl+C in the foreground shell also stops it.
+The client stops waiting at its deadline. Shutdown waits for any inference
+already running in the native runtime to return.
+
 ### Local capture backlog
 
 With local session cadence enabled, startup maintenance and Hermes session-end
@@ -62,16 +72,6 @@ These identities use the existing 4,096-entry legacy receipt limit per store
 because Hermes does not provide an original event timestamp through this
 interface. An unkeyed invocation uses the ordinary write path. Remote
 transport and local review queues keep their existing behavior.
-
-The worker caps pending connections and runs one inference at a time. Recall
-can fall back during local contention. If `protocol-error` persists after an
-upgrade, restart the worker from the same installation as the recall client.
-
-Use `python skills/memory/scripts/embedding_worker.py stop` from the same account
-to stop the foreground service. The owning account can request both status
-and shutdown. Ctrl+C in the foreground shell also stops it.
-The client stops waiting at its deadline. Shutdown waits for any inference
-already running in the native runtime to return.
 
 ## Runtime directory
 

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "f0feb9139b9e69762eeb330d5aa6cbd9dcf4b17f43aad25319ebcf1338b4d5e8",
+  "digest": "ba4b89736843dac1bce6df1dab707aa2b2a197a77a985ff0f9cbde9ceb5c3498",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -148,7 +148,7 @@
     "skills/memory/scripts/storelib/backup.py": "8f0ac9cc917985ec815f135c986c5e04f4192a3bdd9c30e6120c84a0ec5a1db9",
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
-    "skills/memory/scripts/storelib/capture_write.py": "41e68b974139b5edccbb36c98a2e54a2a0bce693f7472df58b4776aaf65cae7c",
+    "skills/memory/scripts/storelib/capture_write.py": "609c9508e5e9a1f01fd5948ec4def742b5a3f9858158f2ff94a1b259e3f905b8",
     "skills/memory/scripts/storelib/cli.py": "622904cf429823be0f1a84ac21b7434c7f8106c05d29062296103d1db534224a",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "3541600303af3b3b56dff6093f78356865bcc8e5e9e316c5140919cb9940f65b",
