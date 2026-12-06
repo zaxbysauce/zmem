@@ -27,7 +27,7 @@
    },
    "reason": "",
    "telemetry": {
-    "latency_s_total": 6.452,
+    "latency_s_total": 7.469,
     "requests": 0,
     "rows_added": 12,
     "rss_mb_writer_side": 24,
@@ -164,7 +164,7 @@
  "evidence_run": {
   "generator": "tests/support/nightly_curator/evidence_run.py",
   "regenerate_command": "python tests/support/nightly_curator/evidence_run.py",
-  "tree_dirty_at_run": true
+  "tree_dirty_at_run": false
  },
  "go_no_go": {
   "deterministic_shadow_go": true,
@@ -183,7 +183,7 @@
   "judge_vs_model_reviewed label-coverage gap: the keyword-rule judge emits 3 of the fixture's 5 verdict labels (out_of_scope / was_valid_fixed unreachable), so part of the measured disagreement is structural label mismatch, not verdict error (agrees=8, disagrees=8)"
  ],
  "os_runtime": "win32",
- "raw_artifact_digest": "1981ba1a8b1b4d23e713fc59ce9b0f1ef784addf2e1ae3de8403ef9da7ffcbfe",
+ "raw_artifact_digest": "e30f3d362a759e8b06d890354439fae9afed92ce0edd8252eef0bdd1e4ae57eb",
  "rubric": {
   "awaiting_human_labels": true,
   "critical_findings": [],
@@ -338,7 +338,7 @@
      "tokens": 0
     },
     "deterministic-zmem": {
-     "latency_s": 6.452,
+     "latency_s": 7.469,
      "requests": 0,
      "rss_mb_writer_side": 24,
      "storage_bytes": 2334720,
