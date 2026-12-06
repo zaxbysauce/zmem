@@ -16,14 +16,26 @@ from storelib import opcmds  # noqa: E402
 class CmdScreeningTest(unittest.TestCase):
     def test_unsupported_script_path_tokens_fail_closed_for_cmd(self):
         unsupported = ("%TEMP%", "bang!path", "caret^path", 'quote"path', "café")
-        for token in unsupported:
-            with self.subTest(token=token), mock.patch.object(opcmds.os, "name", "nt"):
-                rendered = opcmds.render_command(
-                    ["python.exe", f"C:/scripts/{token}/run.py", "screen"]
-                )
-                self.assertEqual(rendered["shell"], "PowerShell")
-                self.assertEqual(rendered["action_cmd"], "")
-                self.assertTrue(rendered["action_powershell"])
+        for shell in (None, "cmd"):
+            for token in unsupported:
+                with self.subTest(shell=shell, token=token), mock.patch.object(
+                    opcmds.os, "name", "nt"
+                ):
+                    rendered = opcmds.render_command(
+                        ["python.exe", f"C:/scripts/{token}/run.py", "screen"],
+                        shell=shell,
+                    )
+                    self.assertEqual(rendered["shell"], "PowerShell")
+                    self.assertEqual(rendered["action_cmd"], "")
+                    self.assertTrue(rendered["action_powershell"])
+
+    def test_supported_script_path_has_cmd_form(self):
+        with mock.patch.object(opcmds.os, "name", "nt"):
+            rendered = opcmds.render_command(
+                ["python.exe", "C:/scripts/plain/run.py", "screen"], shell="cmd"
+            )
+
+        self.assertTrue(rendered["action_cmd"])
 
 
 if __name__ == "__main__":

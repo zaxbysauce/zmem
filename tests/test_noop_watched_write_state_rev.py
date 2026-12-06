@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "memory" / "scripts"
@@ -18,6 +20,11 @@ class NoopWatchedWriteStateRevisionTest(unittest.TestCase):
     def test_second_episode_close_repins_marker_without_extra_revision(self):
         # Reuse the audited CLI fixture so this covers the actual episode-close
         # dedup and marker-write path, with deterministic fake embeddings.
+        # Pin the write threshold alongside the fake embedding profile so
+        # an inherited operator threshold cannot create a separate summary.
+        threshold = patch.dict(os.environ, {"ZMEM_DEDUP_THRESHOLD": "0.85"})
+        threshold.start()
+        self.addCleanup(threshold.stop)
         fixture = compound._CompoundWriteCase("runTest")
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)

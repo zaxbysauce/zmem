@@ -20,7 +20,8 @@ Run: python tests/test_explain_recall.py   (no pytest required — repo conventi
 from __future__ import annotations
 from _future_expiry import future_timestamp
 
-FUTURE_EXPIRY = future_timestamp()
+EXPLAIN_TEST_NOW = "2026-06-01T00:00:00Z"
+FUTURE_EXPIRY = future_timestamp(relative_to=EXPLAIN_TEST_NOW)
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import hashlib
@@ -87,7 +88,7 @@ def _pin_env(store: str) -> dict:
         "ZMEM_EMBED_PROFILE": "fake",
         "ZMEM_MODEL_AUTODOWNLOAD": "0",
         "ZMEM_MODELS_DIR": "/nonexistent-zmem-models-dir",
-        "ZMEM_TEST_NOW": "2026-06-01T00:00:00Z",
+        "ZMEM_TEST_NOW": EXPLAIN_TEST_NOW,
     }
 
 
@@ -472,7 +473,7 @@ class ExplainReasonCoverageTests(ExplainFixtureBase):
 
     def test_not_valid_at_as_of(self):
         doc = self._explain_json("--query", "migration window freeze",
-                                 "--namespace", NS, "--as-of", "2026-06-01T00:00:00Z",
+                                 "--namespace", NS, "--as-of", EXPLAIN_TEST_NOW,
                                  "--target", self.ids["future-row"])
         v = doc["explain"]["verdicts"][0]
         self.assertEqual(v["reason"], "not_valid_at_as_of")

@@ -11,6 +11,9 @@ def future_timestamp(*, days=30, relative_to=None, fractional_seconds=None):
         base = datetime.fromisoformat(relative_to.replace("Z", "+00:00"))
     else:
         base = relative_to
+    if base.tzinfo is None or base.utcoffset() is None:
+        raise ValueError("relative_to must be timezone-aware")
+    base = base.astimezone(timezone.utc)
 
     value = (base + timedelta(days=days)).replace(microsecond=0)
     result = value.strftime("%Y-%m-%dT%H:%M:%S")
