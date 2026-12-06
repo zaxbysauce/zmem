@@ -67,18 +67,22 @@ def _bump_and_commit(repo, git, *, version=None, edit_hook=True):
     git("commit", "-qm", "claim")
 
 
-def _freshness(repo, base, env_extra=None):
-    """Run the gate as a subprocess (real behavior, incl. GITHUB_ACTIONS)."""
+def _run_gate(repo, *args, env_extra=None):
+    """Capture fixture gate diagnostics with a pinned UTF-8 pipe encoding."""
     import os
     env = dict(os.environ)
     env.pop("GITHUB_ACTIONS", None)
     env.update(env_extra or {})
     env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
-        [PYTHON, str(GATE_PY), "--check-manifest-freshness", "--base", base,
-         "--repo-root", str(repo)],
+        [PYTHON, str(GATE_PY), *args, "--repo-root", str(repo)],
         cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
         timeout=120, env=env)
+
+
+def _freshness(repo, base, env_extra=None):
+    return _run_gate(repo, "--check-manifest-freshness", "--base", base,
+                     env_extra=env_extra)
 
 
 def _captured(fn, *args, **kwargs):
@@ -233,9 +237,7 @@ class CollisionMatchingTest(unittest.TestCase):
             # re-emit reserves nothing and passes when fresh; the collision
             # remedy names the retarget only for a real version bump.
             (repo / "hooks" / "a.txt").write_text("s2\n", encoding="utf-8")
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--emit-manifest", "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120)
+            r = _run_gate(repo, "--emit-manifest")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             git("add", "-A")
             git("commit", "-qm", "reemit")
@@ -321,11 +323,7 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
         tmp, repo, git = _scratch_repo()
         try:
             nested = json.dumps({"files": json.loads("[" * 200 + "]" * 200)})
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--verify-manifest",
-                 "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True,
-                timeout=120)
+            r = _run_gate(repo, "--verify-manifest")
             # Sanity: our nesting is deep enough to overflow a naive parser
             # only if CPython recurses; the gate must answer with its
             # diagnostic either way, never a traceback.
@@ -344,9 +342,7 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
             # version AND edit a runtime file WITHOUT re-emitting: the claim
             # collides AND the manifest is stale — both diagnostics must print
             # (the collision return must not hide the staleness).
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--emit-manifest", "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120)
+            r = _run_gate(repo, "--emit-manifest")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             git("add", "-A")
             git("commit", "-qm", "base manifest")

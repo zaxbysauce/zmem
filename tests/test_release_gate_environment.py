@@ -26,9 +26,12 @@ def _isolated_env() -> dict[str, str]:
 
 def _run_tests(*names: str, env: dict[str, str]) -> int:
     """Run selected methods in one bounded child; let output stream normally."""
+    # The selected suite may run six Git calls (60 s each) and two gate
+    # calls (120 s each). Give their own deadlines and cleanup time to fire
+    # before timing out the enclosing runner.
     result = subprocess.run(
         [sys.executable, "-X", "utf8", str(FEEDBACK), *names],
-        cwd=str(TESTS.parent), env=env, timeout=120, stdin=subprocess.DEVNULL)
+        cwd=str(TESTS.parent), env=env, timeout=660, stdin=subprocess.DEVNULL)
     return result.returncode
 
 
