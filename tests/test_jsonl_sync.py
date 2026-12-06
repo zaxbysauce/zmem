@@ -44,6 +44,9 @@ Run: python -m pytest tests/test_jsonl_sync.py -q
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import json
@@ -351,7 +354,7 @@ class RoundTripTest(_TwoStoreCase):
     def test_memory_expiry_round_trip_preserves_class_and_timestamp(self):
         # Explicit --inject-until makes the wire bytes deterministic.
         self.a.add(NS, "staging api base url", type_="state",
-                   expiry_class="endpoint", inject_until="2027-01-01T00:00:00Z")
+                   expiry_class="endpoint", inject_until=FUTURE_EXPIRY)
         self.a.add(NS, "build timeout seconds", type_="state",
                    expiry_class="setting", inject_until="2027-02-01T00:00:00Z")
         self.a.add(NS, "a plain fact with no expiry", type_="fact")
@@ -386,7 +389,7 @@ class RoundTripTest(_TwoStoreCase):
         self.assertEqual(counts["malformed"], 0)
         self.assertEqual(
             self._expiry_pairs(self.b),
-            {("endpoint", "2027-01-01T00:00:00Z"),
+            {("endpoint", FUTURE_EXPIRY),
              ("setting", "2027-02-01T00:00:00Z")},
             "ingest must land both side rows with class and timestamp intact")
 
@@ -472,7 +475,7 @@ class RoundTripTest(_TwoStoreCase):
     def test_memory_expiry_rejects_bad_class_and_timestamp(self):
         # AC6: strict ingest refuses a bad class and a non-UTC timestamp.
         self.a.add(NS, "strict validation state row", type_="state",
-                   expiry_class="endpoint", inject_until="2027-01-01T00:00:00Z")
+                   expiry_class="endpoint", inject_until=FUTURE_EXPIRY)
         export_a = os.path.join(self.a.tmp, "export_a.jsonl")
         self.a.run("export-jsonl", "--out", export_a)
         rows = self._read_jsonl(export_a)
@@ -681,14 +684,14 @@ class TombstonePropagationTest(_TwoStoreCase):
         # test's subject.)
         mid = self.a.add(NS, "state row rotated upstream", type_="state",
                          expiry_class="endpoint",
-                         inject_until="2027-01-01T00:00:00Z")
+                         inject_until=FUTURE_EXPIRY)
         export_a = os.path.join(self.a.tmp, "live_state.jsonl")
         r = self.a.run("export-jsonl", "--out", export_a)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.b.run("ingest-jsonl", "--in", export_a)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self._expiry_pairs(self.b),
-                         {("endpoint", "2027-01-01T00:00:00Z")},
+                         {("endpoint", FUTURE_EXPIRY)},
                          "B must hold the synced side row for the live parent")
 
         # A tombstones the row, then ships the tombstone downstream.

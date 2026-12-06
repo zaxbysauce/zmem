@@ -585,6 +585,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     receipts: list[dict[str, Any]] = []
     canonical: dict[str, str] = {}
     committed_ids: set[str] = set()
+    folded_memory_ids: set[str] = set()
     # The #172 observation gate is re-read by allowed_types() on every
     # call (~428 us); one read per batch is enough — a gate change still
     # takes effect on the next batch (PR #534 feedback F-07f).
@@ -912,6 +913,12 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     if receipt.get("canonical_id"):
                         canonical[op_id] = receipt["canonical_id"]
                     committed_ids.add(op_id)
+                    # Only this branch actually ran the writer. The earlier
+                    # exact-content and receipt replay paths do not mutate a
+                    # source, even though their receipts may say deduped.
+                    if (kind in ("add", "capture") and receipt.get("deduped")
+                            and receipt.get("canonical_id")):
+                        folded_memory_ids.add(receipt["canonical_id"])
             except _KnowledgePreparationRequired:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -967,6 +974,15 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
         if own_transaction:
             conn.rollback()
         raise
+
+    # Installed procedures are filesystem artifacts and may only be retired
+    # after a successful commit. A caller-owned transaction remains pending;
+    # its owner is responsible for post-commit reconciliation instead.
+    if own_transaction and folded_memory_ids:
+        from storelib import procedure_cli
+
+        for memory_id in sorted(folded_memory_ids):
+            procedure_cli.reconcile_after_source_change(conn, memory_id)
 
     return {"ok": True, "receipts": receipts}
 

@@ -820,7 +820,7 @@ def test_payload_built_snapshot_serves_offline():
             "trust_score": 1.0, "applied_count": 0, "violated_count": 0,
             "embedding": None, "embedding_model": "",
             "retrieval_count": 0, "last_retrieved": None,
-            "surfaced_count": 0, "last_surfaced": None,
+            "surfaced_count": 0, "last_surfaced": None, "state_rev": 0,
         }
         row = [by_name[c.strip()] for c in snap._SNAPSHOT_COLUMNS.split(",")]
         payload = {

@@ -7,6 +7,8 @@ import tempfile
 import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _future_expiry import future_timestamp
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -102,7 +104,7 @@ class ReviewR1OversizeNumberingTest(unittest.TestCase):
                                  "supersede_reason": ""}) + "\n").encode())
             f.write((json.dumps({"kind": "memory_expiry",
                                  "memory_id": "81000000-0000-4000-8000-000000000001",
-                                 "inject_until": "2027-01-01T00:00:00Z",
+                                 "inject_until": FUTURE_EXPIRY,
                                  "expiry_class": "setting"}) + "\n").encode())
 
         from storelib import sync as sync_mod

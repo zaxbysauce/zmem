@@ -73,7 +73,7 @@ _COLS = [c.strip() for c in fsnap._SNAPSHOT_COLUMNS.split(",")]
 
 
 def _schema_row(mid: str, scratch: Path) -> list:
-    """Build a 25-column payload row satisfying every NOT NULL / CHECK
+    """Build a payload row satisfying every NOT NULL / CHECK
     constraint, deriving the constraint set from the live schema."""
     from storelib.schema import init_db, migrate
 

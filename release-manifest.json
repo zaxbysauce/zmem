@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c7456934dd57a4683a4136f025450801a26738cb0e7789c40c206dd423dd289d",
+  "digest": "0e62a91846a3890926fca5311e9181443f995570be4af01f78f42ff8aac34180",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -122,7 +122,7 @@
     "skills/memory/scripts/fleet/broker_cli.py": "3fff83f4fe59922cb3b5bedc4ad7fa4e0fdec25c506e3ba584f95754efba6e2d",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
     "skills/memory/scripts/fleet/opqueue.py": "2ece40fc05c939da9aa210116e0ce3c1af035edcdcd4d11c90680e1e913755fa",
-    "skills/memory/scripts/fleet/snapshot.py": "9c9308dbba56949fa465f4d03481ed9ac43eace79964e671bef97693b0db01f0",
+    "skills/memory/scripts/fleet/snapshot.py": "d0428b72726293b175eb0aaf467c1a0b2c96f3afd4b60f32638b870be4b462ff",
     "skills/memory/scripts/fleet/transport.py": "5a03ba3502f6131788d3e160435a3bc6778370c1b021e5f2cc7102af9e1d6ba5",
     "skills/memory/scripts/history_mining.py": "83cf4930a502fb581818ef174a17753bc525e28e7295cf7d3d48292ca42f6672",
     "skills/memory/scripts/host.py": "0aed58d0088c0bba2d7d49151c5d1c6771d2fa787bacfd4b154bcb508083e7d5",
@@ -174,7 +174,7 @@
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/obligations.py": "3d261ed00625b578a4ce6d4583e49cfe936be8dee6a658505fc0829542b3f62f",
     "skills/memory/scripts/storelib/opcmds.py": "6f09189cd7b12f853e31c7651b9750d9bc2ae9dc0977d546dec232da3b6c45cc",
-    "skills/memory/scripts/storelib/ops.py": "21a101a2f59bd9987abf3e2b230e74d92b35d2c91412818cbfef7c3a64e5f101",
+    "skills/memory/scripts/storelib/ops.py": "b4e2e83899adab2857567f718789084ad2b5f6d1a3b72ae35ff2f2d607892218",
     "skills/memory/scripts/storelib/ops_tokens.py": "4f109bb3ace8b9af2b32ad4cc3c5ab1b4850f98650489fd5fc90fed41f9cbcf6",
     "skills/memory/scripts/storelib/organize.py": "dde2356d4205d4f32294f1c50bcdada768ae1af6e2dbd4f264b6fbcfd42d35a4",
     "skills/memory/scripts/storelib/pages.py": "166030b4c5e4e8034a74d627390630cc70ab3f1f1bbb62ad8db23c7b78f6d1cd",

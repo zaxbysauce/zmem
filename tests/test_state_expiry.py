@@ -14,6 +14,10 @@ BEFORE importing storelib (the operator store is never opened) and passes
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
+FUTURE_EXPIRY_HALF_SECOND = future_timestamp(fractional_seconds="5")
 # Pin the store env BEFORE the isolation guard (PR #422 review 422R-014).
 import os as _os
 import tempfile as _tempfile
@@ -504,7 +508,7 @@ class StateWriteTest(_StoreCase):
         for kwargs in (
             dict(expiry_class="bogus"),
             dict(expiry_class="bogus",
-                 inject_until="2027-01-01T00:00:00Z"),
+                 inject_until=FUTURE_EXPIRY),
         ):
             with self.assertRaises(ValueError) as cm:
                 write.update_memory(
@@ -535,7 +539,7 @@ class StateWriteTest(_StoreCase):
         res = write.add_memory(
             self.conn, namespace=NS, type_="state",
             content="dedup target state row", signal="test",
-            expiry_class="metric", inject_until="2027-01-01T00:00:00Z",
+            expiry_class="metric", inject_until=FUTURE_EXPIRY,
             now="2026-09-11T00:00:00Z")
         self.assertEqual(str(res), keeper)
         self.assertTrue(res.deduped)
@@ -609,7 +613,7 @@ class StateWriteTest(_StoreCase):
             res = write.add_memory(self.conn, namespace=NS, type_="state",
                                    content="shared content A", signal="test",
                                    expiry_class="metric",
-                                   inject_until="2027-01-01T00:00:00Z",
+                                   inject_until=FUTURE_EXPIRY,
                                    now="2026-09-11T00:00:00Z")
         self.assertEqual(str(res), str(fact))
         self.assertTrue(res.deduped)
@@ -706,9 +710,9 @@ class StateWriteTest(_StoreCase):
                 "2026-11-12T09:00:00.123456789+00:00"),
             "2026-11-12T09:00:00.123456789Z")
         mid = self.add_state("fractional expiry row", cls="metric",
-                             inject_until="2027-01-01T00:00:00.5Z")
+                             inject_until=FUTURE_EXPIRY_HALF_SECOND)
         self.assertEqual(self.side_row(mid)["inject_until"],
-                         "2027-01-01T00:00:00.5Z")
+                         FUTURE_EXPIRY_HALF_SECOND)
         # TTL-derived values keep the base's fraction through the arithmetic.
         self.assertEqual(
             state_expiry.compute_inject_until(
@@ -751,8 +755,8 @@ class StateWriteTest(_StoreCase):
 
     def test_explicit_inject_until_bypasses_ttl(self):
         mid = self.add_state("explicit expiry row", cls="metric",
-                             inject_until="2027-01-01T00:00:00Z")
-        self.assertEqual(self.side_row(mid)["inject_until"], "2027-01-01T00:00:00Z")
+                             inject_until=FUTURE_EXPIRY)
+        self.assertEqual(self.side_row(mid)["inject_until"], FUTURE_EXPIRY)
 
     def test_state_update_transitions_inherit_replace_and_cleanup(self):
         # state -> state, no expiry args: inherit class + timestamp unchanged.
@@ -903,7 +907,7 @@ class StateCleanupTest(_StoreCase):
         # still clear it defensively when it tombstones the summary).
         self.conn.execute(
             "INSERT OR REPLACE INTO memory_expiry VALUES (?,?,?)",
-            (stale, "2027-01-01T00:00:00Z", "endpoint"))
+            (stale, FUTURE_EXPIRY, "endpoint"))
         self.conn.commit()
         self.assertIsNotNone(self.side_row(stale))
         keep_id = "00000000-0000-4000-8000-00000000ffff"
@@ -929,7 +933,7 @@ class StateSyncTest(_StoreCase):
 
     def test_export_emits_expiry_record_immediately_after_parent(self):
         mid = self.add_state("api.example.com", cls="endpoint",
-                             inject_until="2027-01-01T00:00:00Z",
+                             inject_until=FUTURE_EXPIRY,
                              mid=ENDPOINT_ID)
         self.conn.commit()
         out = self.root / "export.jsonl"
@@ -948,7 +952,7 @@ class StateSyncTest(_StoreCase):
                          "the expiry record must follow its parent memory record")
         self.assertEqual(rows[i - 1]["id"], mid)
         self.assertEqual(rows[i]["memory_id"], mid)
-        self.assertEqual(rows[i]["inject_until"], "2027-01-01T00:00:00Z")
+        self.assertEqual(rows[i]["inject_until"], FUTURE_EXPIRY)
         self.assertEqual(rows[i]["expiry_class"], "endpoint")
 
     def test_v14_export_without_expiry_emits_no_records(self):
@@ -1058,7 +1062,7 @@ class StateSyncTest(_StoreCase):
 
     def test_identical_reimport_is_idempotent(self):
         self.add_state("idempotent row", cls="endpoint",
-                       inject_until="2027-01-01T00:00:00Z", mid=ENDPOINT_ID)
+                       inject_until=FUTURE_EXPIRY, mid=ENDPOINT_ID)
         self.conn.commit()
         out = self.root / "idem.jsonl"
         self.assertEqual(sync.cmd_export_jsonl(self.conn, out=str(out)), 0)
@@ -1081,7 +1085,7 @@ class StateSyncTest(_StoreCase):
 
     def test_v14_jsonl_without_expiry_imports_with_empty_side_table(self):
         self.add_state("state row only", cls="endpoint",
-                       inject_until="2027-01-01T00:00:00Z", mid=ENDPOINT_ID)
+                       inject_until=FUTURE_EXPIRY, mid=ENDPOINT_ID)
         self.conn.commit()
         out = self.root / "full.jsonl"
         self.assertEqual(sync.cmd_export_jsonl(self.conn, out=str(out)), 0)
@@ -1138,12 +1142,12 @@ class StateSyncTest(_StoreCase):
 
     def test_conflicting_duplicate_is_refused_without_partial_commit(self):
         mid = self.add_state("conflict probe", cls="endpoint",
-                             inject_until="2027-01-01T00:00:00Z", mid=ENDPOINT_ID)
+                             inject_until=FUTURE_EXPIRY, mid=ENDPOINT_ID)
         self.conn.commit()
         # Identical record: a no-op (idempotent).
         sync._apply_expiry_record(
             self.conn,
-            {"memory_id": mid, "inject_until": "2027-01-01T00:00:00Z",
+            {"memory_id": mid, "inject_until": FUTURE_EXPIRY,
              "expiry_class": "endpoint"})
         self.assertEqual(self.conn.execute(
             "SELECT COUNT(*) FROM memory_expiry").fetchone()[0], 1)
@@ -1155,7 +1159,7 @@ class StateSyncTest(_StoreCase):
                 {"memory_id": mid, "inject_until": "2027-02-01T00:00:00Z",
                  "expiry_class": "endpoint"})
         row = self.side_row(mid)
-        self.assertEqual(row["inject_until"], "2027-01-01T00:00:00Z")
+        self.assertEqual(row["inject_until"], FUTURE_EXPIRY)
 
 
 class ReviewFixTest(_StoreCase):
@@ -1331,7 +1335,7 @@ class ReviewFixTest(_StoreCase):
 
         def _exp(mid):
             return {"kind": "memory_expiry", "memory_id": mid,
-                    "inject_until": "2027-01-01T00:00:00Z",
+                    "inject_until": FUTURE_EXPIRY,
                     "expiry_class": "endpoint"}
 
         cases = [
@@ -1391,7 +1395,7 @@ class ReviewFixTest(_StoreCase):
                 row = other.execute(
                     "SELECT inject_until FROM memory_expiry WHERE memory_id=?",
                     (ENDPOINT_ID,)).fetchone()
-                self.assertEqual(row["inject_until"], "2027-01-01T00:00:00Z",
+                self.assertEqual(row["inject_until"], FUTURE_EXPIRY,
                                  "the original record must survive the refusal")
             finally:
                 other.close()
@@ -1411,7 +1415,7 @@ class ReviewFixTest(_StoreCase):
              NOW, NOW, "filter row b"))
         self.conn.execute(
             "INSERT INTO memory_expiry (memory_id, inject_until, expiry_class) "
-            "VALUES (?,?,?)", (ENDPOINT_ID, "2027-01-01T00:00:00Z", "metric"))
+            "VALUES (?,?,?)", (ENDPOINT_ID, FUTURE_EXPIRY, "metric"))
         self.conn.execute("UPDATE memory SET namespace=? WHERE id=?",
                           (ns_a, a))
         self.conn.commit()

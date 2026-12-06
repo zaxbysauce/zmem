@@ -42,6 +42,7 @@ Also: python -m unittest tests.test_live_expiry_gate_hardening
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import json
@@ -64,7 +65,7 @@ STORE_PY = SCRIPTS_DIR / "store.py"
 # insensitive to second-level jitter in the pinned instant.
 NOW = "2026-10-23T12:00:00Z"
 LONG_DEAD = "2026-01-02T00:00:00Z"    # long elapsed at NOW
-FAR_LIVE = "2027-01-01T00:00:00Z"     # far future at NOW
+FAR_LIVE = future_timestamp(relative_to=NOW, days=30)  # far future at NOW
 TWIN_LIVE = "2027-06-01T00:00:00Z"    # far future at NOW
 
 INGEST_BASE = "2026-01-01T00:00:00Z"

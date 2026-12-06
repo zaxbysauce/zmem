@@ -130,6 +130,7 @@ def _row_values():
         "last_retrieved": None,
         "surfaced_count": 0,
         "last_surfaced": None,
+        "state_rev": 0,
     }
 
 

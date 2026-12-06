@@ -47,6 +47,9 @@ Run: python tests/test_q01_purge.py   (no pytest)
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import glob
@@ -348,7 +351,7 @@ class PurgeSideTablesTest(_PurgeBase):
             # v15 (#173): injection-expiry side row naming the target, plus a
             # survivor's expiry row as the negative control that must stay.
             ("INSERT INTO memory_expiry (memory_id, inject_until, "
-             "expiry_class) VALUES (?, '2027-01-01T00:00:00Z', 'endpoint')",
+             f"expiry_class) VALUES (?, '{FUTURE_EXPIRY}', 'endpoint')",
              (target,)),
             ("INSERT INTO memory_expiry (memory_id, inject_until, "
              "expiry_class) VALUES (?, '2027-02-01T00:00:00Z', 'setting')",

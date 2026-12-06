@@ -47,7 +47,7 @@ _SNAPSHOT_COLUMNS = (
     "valid_from, valid_until, update_of, taint, ingestion_ts, superseded_at, "
     "supersede_reason, merged_from, trust_score, applied_count, "
     "violated_count, embedding, embedding_model, retrieval_count, "
-    "last_retrieved, surfaced_count, last_surfaced"
+    "last_retrieved, surfaced_count, last_surfaced, state_rev"
 )
 
 
@@ -179,11 +179,9 @@ def build_snapshot(*, source_store: str | None = None,
     src_conn.execute("PRAGMA query_only=1")
     try:
         where, params = _scope_clause(scope_ns, src_conn, now)
-        live = src_conn.execute(
-            f"SELECT {_SNAPSHOT_COLUMNS} FROM memory "
-            f"WHERE {where} AND superseded_at IS NULL", params).fetchall()
-        colnames = [d[0] for d in src_conn.execute(
-            f"SELECT {_SNAPSHOT_COLUMNS} FROM memory LIMIT 0").description]
+        live_count = src_conn.execute(
+            f"SELECT COUNT(*) FROM memory "
+            f"WHERE {where} AND superseded_at IS NULL", params).fetchone()[0]
         revoked = src_conn.execute(
             f"SELECT id FROM memory WHERE {where} "
             f"AND superseded_at IS NOT NULL", params).fetchall()
@@ -327,12 +325,12 @@ def build_snapshot(*, source_store: str | None = None,
         raise
     os.chmod(snap, 0o600)
 
-    rev = int(revision) if revision is not None else (len(live) + len(revoked))
+    rev = int(revision) if revision is not None else (live_count + len(revoked))
     meta = {
         "snapshot_revision": rev,
         "issued_at": now,
         "expires_at": now + DEFAULT_TTL_S,
-        "row_count": len(live),
+        "row_count": live_count,
         "revoked_count": len(revoked),
         "principal": principal,
         "revocations": [r[0] if isinstance(r, tuple) else r
@@ -453,7 +451,76 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
     vector-absent snapshot serves through the lexical lanes.
     """
     import base64
-    from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
+    from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX, STATE_REV_MAX
+    from storelib.sync import _INGEST_ID_RE  # noqa: PLC0415 - lazy
+
+    ncols = len(_SNAPSHOT_COLUMNS.split(","))
+    legacy_ncols = ncols - 1
+    embedding_idx = 19  # position of `embedding` in _SNAPSHOT_COLUMNS
+    model_idx = 20
+
+    def _decode(row):
+        row = list(row)
+        if len(row) == legacy_ncols:
+            # Older hubs omit the trailing revision field.
+            row.append(0)
+        elif type(row[-1]) is not int or not 0 <= row[-1] <= STATE_REV_MAX:
+            raise ValueError("fleet snapshot payload state_rev is not a non-negative SQLite integer")
+        marker = row[model_idx]
+        if isinstance(marker, str) and marker.startswith(MANAGED_EMBEDDING_MARKER_PREFIX):
+            row[embedding_idx] = row[model_idx] = None
+        elif isinstance(row[embedding_idx], str):
+            row[embedding_idx] = base64.b64decode(row[embedding_idx])
+        return tuple(row)
+
+    # Issue #429: the closed-id-set contract (#353) at the LAST
+    # un-gated writer. The payload is hub-served (untrusted-peer
+    # surface), so EVERY malformed shape refuses with ValueError —
+    # _refresh's designed degrade (keep the previous pair) — and never
+    # with TypeError/IndexError/OverflowError, which would escape that
+    # degrade and crash the broker moment.
+    rows = payload.get("rows", [])
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError(
+            "fleet snapshot payload rows is not a list: "
+            f"{type(rows).__name__}")
+    # Implementation-review round 1: the SCALAR control fields are
+    # consumed downstream as int() (payload_bytes in _refresh,
+    # snapshot_revision in build_snapshot — the latter AFTER the served
+    # sqlite has been os.replace'd), so a non-int-like value would
+    # raise TypeError outside the ValueError degrade and leave a
+    # half-updated pair. Refuse them here, before any write.
+    for _field, _accept_none in (("payload_bytes", False),
+                                 ("snapshot_revision", True)):
+        _value = payload.get(_field)
+        if _value is None and _accept_none:
+            continue
+        try:
+            int(_value)
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: JSON 1e400 decodes to float inf, and
+            # int(inf) overflows (review round 2) — refuse, never
+            # escape the degrade.
+            raise ValueError(
+                f"fleet snapshot payload {_field} is not an integer: "
+                f"{_value!r}") from None
+    prepared = []
+    for i, row in enumerate(rows):
+        if (not isinstance(row, (list, tuple))
+                or len(row) not in (legacy_ncols, ncols)):
+            raise ValueError(
+                f"fleet snapshot payload row {i} is not a "
+                f"{legacy_ncols}- or {ncols}-column sequence: {row!r}")
+        mid = row[0]
+        if not isinstance(mid, str):
+            raise ValueError(
+                f"fleet snapshot payload row {i} id is not a string: "
+                f"{mid!r}")
+        if not _INGEST_ID_RE.fullmatch(mid):
+            raise ValueError(
+                f"fleet snapshot payload row {i} id is not "
+                f"UUID-shaped: {mid!r}")
+        prepared.append(_decode(row))
 
     tmp_dir = _broker_dir(env) / "payload-src"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -462,25 +529,9 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
         src.unlink()
     out = sqlite3.connect(str(src))
     os.chmod(src, 0o600)  # owner-only (review D: the scratch holds the decoded payload)
-    ncols = len(_SNAPSHOT_COLUMNS.split(","))
-    embedding_idx = 19  # position of `embedding` in _SNAPSHOT_COLUMNS
-    model_idx = 20
-
-    def _decode(row):
-        row = list(row)
-        if len(row) == ncols:
-            marker = row[model_idx]
-            if isinstance(marker, str) and marker.startswith(MANAGED_EMBEDDING_MARKER_PREFIX):
-                row[embedding_idx] = row[model_idx] = None
-            elif isinstance(row[embedding_idx], str):
-                # The hub tool encodes legacy embedding blobs for JSON transport.
-                row[embedding_idx] = base64.b64decode(row[embedding_idx])
-        return tuple(row)
-
     try:
         from storelib.schema import (  # noqa: PLC0415 - lazy
             STATE_EXPIRY_CLASSES, _clear_content_norm_dirty, _normalize_content, init_db, migrate)
-        from storelib.sync import _INGEST_ID_RE  # noqa: PLC0415 - lazy
         # init_db creates the base tables; migrate() brings the LATER
         # columns the selector reads (supersede_reason, embedding, …) —
         # the same pair connect()/_prepare_store runs on a real store.
@@ -488,54 +539,6 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
         # single-writer scratch, never a shared store.
         init_db(out)
         migrate(out)
-        # Issue #429: the closed-id-set contract (#353) at the LAST
-        # un-gated writer. The payload is hub-served (untrusted-peer
-        # surface), so EVERY malformed shape refuses with ValueError —
-        # _refresh's designed degrade (keep the previous pair) — and never
-        # with TypeError/IndexError/OverflowError, which would escape that
-        # degrade and crash the broker moment.
-        rows = payload.get("rows", [])
-        if not isinstance(rows, (list, tuple)):
-            raise ValueError(
-                "fleet snapshot payload rows is not a list: "
-                f"{type(rows).__name__}")
-        # Implementation-review round 1: the SCALAR control fields are
-        # consumed downstream as int() (payload_bytes in _refresh,
-        # snapshot_revision in build_snapshot — the latter AFTER the served
-        # sqlite has been os.replace'd), so a non-int-like value would
-        # raise TypeError outside the ValueError degrade and leave a
-        # half-updated pair. Refuse them here, before any write.
-        for _field, _accept_none in (("payload_bytes", False),
-                                     ("snapshot_revision", True)):
-            _value = payload.get(_field)
-            if _value is None and _accept_none:
-                continue
-            try:
-                int(_value)
-            except (TypeError, ValueError, OverflowError):
-                # OverflowError: JSON 1e400 decodes to float inf, and
-                # int(inf) overflows (review round 2) — refuse, never
-                # escape the degrade.
-                raise ValueError(
-                    f"fleet snapshot payload {_field} is not an integer: "
-                    f"{_value!r}") from None
-        prepared = []
-        for i, row in enumerate(rows):
-            if (not isinstance(row, (list, tuple))
-                    or len(row) != ncols):
-                raise ValueError(
-                    f"fleet snapshot payload row {i} is not a "
-                    f"{ncols}-column sequence: {row!r}")
-            mid = row[0]
-            if not isinstance(mid, str):
-                raise ValueError(
-                    f"fleet snapshot payload row {i} id is not a string: "
-                    f"{mid!r}")
-            if not _INGEST_ID_RE.fullmatch(mid):
-                raise ValueError(
-                    f"fleet snapshot payload row {i} id is not "
-                    f"UUID-shaped: {mid!r}")
-            prepared.append(_decode(row))
         try:
             out.executemany(
                 "INSERT INTO memory (" + _SNAPSHOT_COLUMNS + ") VALUES (" +

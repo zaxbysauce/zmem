@@ -26,6 +26,9 @@ Runs standalone: python tests/test_live_expiry.py
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import json
@@ -327,7 +330,7 @@ class LiveExpiryTest(unittest.TestCase):
         ns = "project:expiry-live-c2b"
         self.cli_add_state(d, ns, "alpha beta combination", "endpoint", T_ZERO)
         self.cli_add_state(d, ns, "alpha filler zebra note",
-                           "endpoint", "2027-01-01T00:00:00Z")
+                           "endpoint", FUTURE_EXPIRY)
 
         env = self.envelope(self.run_cli(
             d, "recall", "--query", "alpha beta", "--namespace", ns,
@@ -434,7 +437,7 @@ class LiveExpiryTest(unittest.TestCase):
                     conn, mid=mid, namespace=ns2,
                     content=f"overfetch-dead-{i}",
                     valid_from="2026-09-01T00:00:00Z",
-                    ingestion_ts="2027-01-01T00:00:00Z")
+                    ingestion_ts=FUTURE_EXPIRY)
                 self.insert_expiry_row(conn, mid, T_MINUS_1, "endpoint")
             for i in (1, 2, 3, 4, 5):
                 mid = f"00000000-0000-4000-8000-0000000000b{i}"

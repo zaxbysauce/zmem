@@ -12,6 +12,9 @@ RED at base (flags absent), GREEN after issue #282.
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 
 import hashlib
 import json
@@ -76,7 +79,7 @@ class PeerKindsTest(T._TwoStoreCase):
         rec = {
             "kind": "memory_expiry",
             "memory_id": rid_foreign,
-            "inject_until": "2027-01-01T00:00:00Z",
+            "inject_until": FUTURE_EXPIRY,
             "expiry_class": "setting",
         }
         r = self._ingest([rec])

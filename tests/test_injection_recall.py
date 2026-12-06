@@ -11,6 +11,9 @@ Three contracts:
 """
 
 from __future__ import annotations
+from _future_expiry import future_timestamp
+
+FUTURE_EXPIRY = future_timestamp()
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import inspect
@@ -440,10 +443,10 @@ class InjectionFilterSourceTests(unittest.TestCase):
         d.mkdir()
         a_id = self._cli_add_state(
             d, ns, "alpha link-seed endpoint host", "endpoint",
-            "2027-01-01T00:00:00Z")
+            FUTURE_EXPIRY)
         b_id = self._cli_add_state(
             d, ns, "bravo companion note zebra quixotic", "setting",
-            "2027-01-01T00:00:00Z")
+            FUTURE_EXPIRY)
         # One directed edge A->B, relation 'related' (walked one hop by
         # expand_recall_links; created through the links.py helper so the
         # row shape matches production — same namespace, no self-link).
@@ -479,7 +482,7 @@ class InjectionFilterSourceTests(unittest.TestCase):
         self.assertEqual(
             env.get("expired", None), 0,
             f"nothing expires at {self.T_ZERO} (both inject_untils are "
-            f"2027-01-01); expected expired==0, got "
+            f"{FUTURE_EXPIRY[:10]}); expected expired==0, got "
             f"{env.get('expired', None)!r}")
 
 
