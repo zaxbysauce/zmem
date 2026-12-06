@@ -132,6 +132,39 @@ diagnostics before store mutations. Remote mode routes store operations to the
 configured backend; it does not make local maintenance commands available
 remotely.
 
+## Operator actions
+
+`store.py update` accepts exactly one of `--content TEXT`, `--content -`
+for stdin, and `--content-file FILE`. Use `--source-ref-file FILE` instead
+of `--source-ref TEXT` when passing a reference that contains shell syntax.
+File inputs must be UTF-8. File carriage preserves the supplied text and
+line endings. Content files are limited to 65,536 characters and source
+reference files to 1,048,576 characters. Stdin normalizes CRLF to LF. An
+invalid input is refused before the store is changed.
+
+`store.py purge --scrub-backups` uses the same default backup directory as
+`backup` and `restore` when `--out-dir` is omitted. The resolved directory
+is printed before scrubbing. An explicit directory must be an existing local
+directory.
+
+Hygiene reports label commands for the shell that can run them. These
+commands read the target row's own content and proof reference from UTF-8
+sidecar files. The files contain plaintext. Keep them private and remove them
+after the proposed action is used or discarded.
+
+## Ingest and derived lanes
+
+`ingest-jsonl` accepts exported `state_rev` values. A newer authoritative
+revision can update an existing row with matching identity. Equal or older
+revisions preserve the local state. A peer-supplied revision does not
+establish authority. See [cloud sync and peer trust](../../../docs/CLOUD.md)
+for the merge and refusal rules.
+
+Expired and `untrusted_web` rows are excluded before selection for
+`export-pack`, page refresh, training capture, and skill promotion. An
+explicit `promote --id` still enforces those exclusions. Backups and
+round-trip exports retain expired rows and their expiry records.
+
 The examples in this file are checked against the literal long options on the
 owning `argparse` subparser. When parser options change, update this reference
 and `tests/test_memory_skill_contract.py` in the same change. The historical

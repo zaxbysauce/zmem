@@ -3370,6 +3370,26 @@ def _annotate_expiry(conn: sqlite3.Connection, rows: list) -> None:
         r.setdefault("inject_until", found.get(r["id"]))
 
 
+def derived_lane_ineligible(
+    row: dict, *, now_epoch: float | None = None,
+) -> str | None:
+    """Return the shared derived-lane exclusion reason for one annotated row (#505).
+
+    Callers attach the ordinary or virtual expiry side-table value before
+    invoking this pure predicate; confidence and signal remain lane-specific.
+    """
+    if row.get("_expiry_unread"):
+        return "expired"
+    inject_until = row.get("inject_until")
+    if inject_until:
+        effective_now = _now_epoch() if now_epoch is None else now_epoch
+        if _parse_iso_to_epoch(inject_until) <= effective_now:
+            return "expired"
+    if row.get("taint") == "untrusted_web":
+        return "taint"
+    return None
+
+
 def _expiry_filter(rows: list[dict], *, now_iso: str) -> tuple[list[dict], int]:
     """Live-expiry gate (issue #174): drop rows whose inject_until elapsed.
 

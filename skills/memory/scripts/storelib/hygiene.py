@@ -20,13 +20,14 @@ import argparse
 import hashlib
 import json
 import os
-import shlex
 import sqlite3
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 from urllib.request import pathname2url
 
-from storelib.opcmds import command_prefix
+from storelib.opcmds import STORE_PY, render_command
 
 # The six known junk namespaces from the 2026-09-10 audit (issue #97 scope).
 # Always reported as exactly this list, in sorted order.
@@ -39,21 +40,130 @@ GROUNDED_SIGNALS = ("test", "compile", "lint", "reviewer")
 # in either direction between the none row and the grounded row.
 TRIAGE_RELATIONS = ("supports", "updates", "extends", "derives")
 
-# Interpreter rendered from the running process (sys.executable, quoted) so
-# the suggested command cannot resolve a PATH python stub — same surfacing
-# rule as the hook-injected commands (issue #259). Built per call (not a
-# format template) so every interpolated value is shell-quoted: the rendered
-# action is copy-paste runnable as-is, and no format-brace in an unusual
-# interpreter path can raise out of report building.
+# #517: argument values travel through ASCII-path sidecars, never shell text.
+class SidecarError(ValueError):
+    """A named refusal while preparing the #517 argument sidecars."""
+
+
+def _sidecar_directory(report_path: Path | None) -> Path:
+    candidates = ((report_path.parent,) if report_path is not None else ()) + (
+        Path(os.environ["ZMEM_DATA"]) if os.environ.get("ZMEM_DATA") else
+        Path(tempfile.gettempdir()), Path(tempfile.gettempdir()))
+    seen = set()
+    for candidate in candidates:
+        text = str(candidate)
+        if text in seen:
+            continue
+        seen.add(text)
+        if (text.isascii() and not any(char in text for char in "%!^\"")):
+            return candidate
+    raise SidecarError("no safe ASCII sidecar directory for hygiene update")
+
+
+def _validate_sidecar_owner(path: Path) -> None:
+    """Refuse existing sidecars unless their marker proves target ownership."""
+    owner_path = path.with_suffix(path.suffix + ".owner")
+    if not path.exists() and not owner_path.exists():
+        return
+    refusal = ("refusing pre-existing unrelated sidecar %s" % path if path.exists()
+               else "refusing pre-existing unrelated sidecar owner marker %s" % owner_path)
+    try:
+        metadata = json.loads(owner_path.read_text(encoding="ascii"))
+    except (OSError, ValueError, UnicodeError):
+        raise SidecarError(refusal)
+    if metadata != {"path": str(path), "issue": 517}:
+        raise SidecarError(refusal)
+
+
+def _write_sidecar(path: Path, value: str) -> None:
+    """Atomically replace a target-owned sidecar, refusing unrelated files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _validate_sidecar_owner(path)
+    fd, temp_name = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    owner = path.with_suffix(path.suffix + ".owner")
+    new_owner = not owner.exists()
+    owner_installed = False
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(stream.fileno())
+        owner_fd, owner_temp = tempfile.mkstemp(prefix=owner.name + ".",
+                                                dir=str(owner.parent))
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(owner_fd, 0o600)
+            with os.fdopen(owner_fd, "w", encoding="ascii", newline="") as stream:
+                json.dump({"path": str(path), "issue": 517}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(owner_temp, owner)
+            owner_installed = True
+            os.replace(temp_path, path)
+        except BaseException:
+            try:
+                os.close(owner_fd)
+            except OSError:
+                pass
+            if os.path.exists(owner_temp):
+                os.unlink(owner_temp)
+            raise
+    except BaseException:
+        if new_owner and owner_installed:
+            owner.unlink(missing_ok=True)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if temp_path.exists():
+            temp_path.unlink()
+        raise
+
+
 def _upgrade_command(none_id: str, content: str, signal: str,
-                     proof_ref: str) -> str:
-    return (command_prefix()
-            + " update"
-            + " --id " + shlex.quote(none_id)
-            + " --content " + shlex.quote(content)
-            + " --signal " + shlex.quote(signal)
-            + " --source-ref " + shlex.quote(proof_ref)
-            + " --json")
+                     proof_ref: str, *, report_path: Path | None) -> dict[str, str]:
+    directory = _sidecar_directory(report_path)
+    # Keep conventional UUID names stable, and never interpret arbitrary IDs as paths.
+    try:
+        name_id = str(uuid.UUID(none_id))
+        if name_id != none_id:
+            raise ValueError("noncanonical UUID")
+    except ValueError:
+        name_id = "sha256-" + hashlib.sha256(none_id.encode("utf-8")).hexdigest()
+    content_file = directory / (".zmem-hygiene-" + name_id + "-content.txt")
+    source_ref_file = directory / (".zmem-hygiene-" + name_id + "-source-ref.txt")
+    report_key = os.path.normcase(str(report_path.resolve())) if report_path is not None else None
+    for path in (content_file, source_ref_file):
+        if report_key is not None:
+            sidecar_paths = (path, path.with_suffix(path.suffix + ".owner"))
+            if any(report_key == os.path.normcase(str(item.resolve()))
+                   for item in sidecar_paths):
+                raise SidecarError("report path aliases a hygiene sidecar")
+        _validate_sidecar_owner(path)
+    _write_sidecar(content_file, content)
+    _write_sidecar(source_ref_file, proof_ref)
+    tokens = [sys.executable, STORE_PY,
+              "update", "--id", none_id, "--content-file", str(content_file),
+              "--signal", signal, "--source-ref-file", str(source_ref_file),
+              "--json"]
+    rendered = render_command(tokens, shell="cmd")
+    rendered.update({"content_file": str(content_file),
+                     "source_ref_file": str(source_ref_file)})
+    if rendered["action_cmd"] and os.name == "nt":
+        rendered["commands"] = [
+            {"shell": "cmd", "command": rendered["action_cmd"]},
+            {"shell": "PowerShell", "command": rendered["action_powershell"]},
+        ]
+    elif rendered["shell"] == "posix":
+        # The POSIX form is also the control command for this host.
+        rendered["commands"] = [{"shell": "posix", "command": rendered["action"]}]
+    else:
+        rendered["commands"] = [{"shell": "PowerShell",
+                                 "command": rendered["action_powershell"]}]
+    return rendered
 
 
 def _invalid() -> int:
@@ -110,7 +220,8 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     ).fetchone() is not None
 
 
-def build_report(conn: sqlite3.Connection, *, origin_map: dict, evidence_map: list) -> dict:
+def build_report(conn: sqlite3.Connection, *, origin_map: dict, evidence_map: list,
+                 report_path: Path | None = None) -> dict:
     """Build the hygiene report dict from a read-only snapshot connection.
 
     ``evidence_map`` is a LIST of {none_id, grounded_id, proof_ref,
@@ -202,11 +313,13 @@ def build_report(conn: sqlite3.Connection, *, origin_map: dict, evidence_map: li
             "none_id": none_id,
             "namespace": none_row["namespace"],
             "signal": grounded["signal"],
-            "action": _upgrade_command(
+            # #517: pair the target id with that same row's own content.
+            **_upgrade_command(
                 none_id=none_id,
-                content=grounded["content"],
+                content=none_row["content"],
                 signal=grounded["signal"],
                 proof_ref=proof_ref,
+                report_path=report_path,
             ),
             "reason": f"{justification} (proof: {proof_ref})",
         })
@@ -250,11 +363,12 @@ def _render_text(report: dict) -> str:
     ]
     for action in report["none_upgrade_plan"]:
         lines.append(f"  {action['none_id']} [{action['namespace']}] -> {action['signal']}")
-        lines.append(f"    {action['action']}")
+        for offered in action["commands"]:
+            lines.append("    %s: %s" % (offered["shell"], offered["command"]))
         lines.append(f"    reason: {action['reason']}")
     lines.append(
-        "note: action lines are review artifacts (verbatim, unquoted);"
-        " mutations belong to issue #168"
+        "note: action lines are review artifacts; argument values travel "
+        "through UTF-8 sidecars; mutations belong to issue #168"
     )
     return "\n".join(lines) + "\n"
 
@@ -278,6 +392,17 @@ def main(argv: list[str] | None = None) -> int:
 
     snapshot = Path(args.store)
     out_path = Path(args.out)
+    if not out_path.parent.is_dir():
+        return _invalid()
+
+    # Validate output aliases before report generation writes any sidecars.
+    try:
+        out_resolved = os.path.normcase(str(out_path.resolve()))
+        for input_path in (snapshot, Path(args.origin_map), Path(args.evidence_map)):
+            if out_resolved == os.path.normcase(str(input_path.resolve())):
+                return _invalid()
+    except OSError:
+        return _invalid()
 
     try:
         origin_map = _load_json_no_dup_keys(Path(args.origin_map))
@@ -308,26 +433,19 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if not _table_exists(conn, "memory"):
                 raise sqlite3.DatabaseError("missing memory table")
-            report = build_report(conn, origin_map=origin_map, evidence_map=evidence_map)
+            report = build_report(conn, origin_map=origin_map, evidence_map=evidence_map,
+                                  report_path=out_path)
         finally:
             conn.close()
     except sqlite3.Error:
         return _invalid()
-    except ValueError:
+    except SidecarError as exc:
+        print("[zmem] hygiene: %s" % exc, file=sys.stderr)
+        return 2
+    except (ValueError, OSError):
         return _invalid()
 
     report["snapshot_sha256"] = digest.hexdigest()
-
-    # Read-only safety (PR #199 review V3): the report must never destroy one
-    # of its own inputs. Refuse an --out that resolves onto the snapshot or
-    # either input map BEFORE anything is written.
-    try:
-        out_resolved = os.path.normcase(str(out_path.resolve()))
-        for input_path in (snapshot, Path(args.origin_map), Path(args.evidence_map)):
-            if out_resolved == os.path.normcase(str(input_path.resolve())):
-                return _invalid()
-    except OSError:
-        return _invalid()
 
     if args.format == "json":
         rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"

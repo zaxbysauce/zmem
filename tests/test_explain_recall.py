@@ -649,10 +649,10 @@ class ExplainSafetyTests(ExplainFixtureBase):
         # again without an explicit, disclosed bump here.
         # v16 (#175): SUPPORTED advanced 15 -> 16 (entity kinds v2); the
         # forward ceiling deliberately stayed 15 for the constrained rebuild.
-        # v17 (#178): the additive `event`/`memory_occurrence` release — the
-        # same disclosed-bump rule; the additive window reopens at parity.
-        self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 19)
-        self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 19)
+        # v18 adds the additive event occurrence schema; v20 adds per-row
+        # state revisions and is upgrade-required for clients.
+        self.assertEqual(schema_meta.SUPPORTED_SCHEMA_VERSION, 20)
+        self.assertEqual(schema_meta.FORWARD_COMPAT_SCHEMA_VERSION, 20)
 
 
 class ExplainTemporalArmTest(unittest.TestCase):

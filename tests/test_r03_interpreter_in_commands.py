@@ -312,6 +312,11 @@ class InterpreterBindingCensusTest(unittest.TestCase):
                     self.assertIn("invoke `%s %s <subcommand>`", text,
                                   "%s must render the interpreter ahead of "
                                   "the script path" % rel)
+                elif rel.endswith("storelib/opcmds.py"):
+                    # #517 changed this site's POSIX-only renderer.
+                    self.assertIn("sys.executable", text,
+                                  "%s must bind the interpreter from sys.executable"
+                                  % rel)
                 else:
                     self.assertRegex(
                         text, r"shlex\.quote\(sys\.executable\)",

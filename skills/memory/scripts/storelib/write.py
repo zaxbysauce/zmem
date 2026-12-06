@@ -927,8 +927,12 @@ def _quarantine_target(data_dir: str | Path, stamp: str) -> tuple[Path, Path]:
 
 
 def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
-                           now: str | None = None) -> Path:
+                           now: str | None = None,
+                           peer_import: bool = False) -> Path | None:
     """Append one refused import row to the deterministic quarantine JSONL.
+
+    Peer refusals are sanitized field by field before writing; unredactable
+    payloads are dropped and return None. Raw peer payloads are never recorded.
 
     Issue #180: importers that catch a quarantineable ``CapturePolicyRefusal``
     (``QUARANTINE_REASONS``) record the ORIGINAL row here instead of silently
@@ -953,6 +957,29 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
     the buffered text-mode ``open("a")`` this whole design replaced was
     worse still.
     """
+    if peer_import:
+        if reason == REASON_UNREDACTABLE_SECRET:
+            return None
+        def sanitize(value):
+            if isinstance(value, str):
+                cleaned, _, _, _ = apply_capture_policy(
+                    content=value, source_ref="", tags="", capture_mode="auto")
+                return cleaned
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    safe_key = sanitize(key)
+                    if safe_key in result:
+                        raise AutoCaptureRuntimeError("sanitized quarantine keys collide")
+                    result[safe_key] = sanitize(item)
+                return result
+            if isinstance(value, list):
+                return [sanitize(item) for item in value]
+            return value
+        try:
+            row = sanitize(row)
+        except (CapturePolicyRefusal, AutoCaptureRuntimeError, RecursionError):
+            return None
     stamp = now if now is not None else now_iso()
     quarantine_dir, target = _quarantine_target(data_dir, stamp)
     _append_locked(target, _quarantine_line(row, reason, stamp))
@@ -1826,6 +1853,8 @@ def add_memory(
     capture_mode: str = "manual",
     taint: str | None = None,
     link_attr_propagate: bool = True,
+    _dedup_marker_tags: str = "",
+    _dedup_marker_ids: set[str] | None = None,
     evidence_ids: list[str] | tuple[str, ...] | None = None,
     expiry_class: str | None = None,
     inject_until: str | None = None,
@@ -2139,14 +2168,18 @@ def add_memory(
                     f"{existing['id']} instead"
                 )
             # Merge: upgrade confidence/signal if the new add is stronger.
-            _merge_on_dedup(conn, existing["id"], confidence, signal, tags, now=tx_now)
-            # v11 (issue #61, 6.2): a polarity-AGREEING re-observation of the
-            # same memory is corroboration — +0.05 trust, clamped [0,1].
-            # Applied HERE (not inside _merge_on_dedup) because that helper is
-            # shared with consolidate's absorb path, and a consolidate merge
-            # is not a corroborating ADD; the ingest dedup path deliberately
-            # skips the delta too (it must stay idempotent under re-ingest).
-            adjust_trust(conn, existing["id"], TRUST_DELTA_SUPPORTS)
+            # v20: fold the support delta into the same watched-column UPDATE
+            # as the dedup metadata so this logical write advances state_rev once.
+            marker_tags = (
+                _dedup_marker_tags
+                if _dedup_marker_tags and _dedup_marker_ids
+                and existing["id"] in _dedup_marker_ids else ""
+            )
+            _merge_on_dedup(
+                conn, existing["id"], confidence, signal, tags, now=tx_now,
+                trust_delta=TRUST_DELTA_SUPPORTS,
+                marker_tags=marker_tags,
+            )
             # PR-review PRR-A (issue #59 review round): the dedup target also
             # absorbs the incoming taint — worst-of its own and the add's —
             # exactly like update_memory's dedup fold (S1). Without this, a
@@ -2550,7 +2583,7 @@ def _find_semantic_duplicate(
 
 def _merge_on_dedup(
     conn: sqlite3.Connection, mid: str, new_confidence: float, new_signal: str, new_tags: str,
-    *, now: str,
+    *, now: str, trust_delta: float = 0.0, marker_tags: str = "",
 ) -> None:
     """Merge a re-observed memory: upgrade confidence/signal/tags if stronger.
 
@@ -2570,8 +2603,9 @@ def _merge_on_dedup(
     fold) pass their own ``tx_now``.
     """
     row = conn.execute(
-        "SELECT confidence, signal, tags FROM memory WHERE id=?", (mid,)
+        "SELECT confidence, signal, tags, trust_score FROM memory WHERE id=?", (mid,)
     ).fetchone()
+
     if not row:
         return
 
@@ -2585,11 +2619,26 @@ def _merge_on_dedup(
 
     # Union the tags.
     merged_tags = _merge_tag_strings(row["tags"], new_tags)
+    if marker_tags:
+        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
+    merged_trust = row["trust_score"]
+    if trust_delta:
+        merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
 
+    assignments = ["signal=?", "last_retrieved=?",
+                   "retrieval_count=retrieval_count+1"]
+    params = [merged_signal, now]
+    for column, value, prior in (
+        ("confidence", merged_conf, row["confidence"]),
+        ("tags", merged_tags, row["tags"] or ""),
+        ("trust_score", merged_trust, row["trust_score"]),
+    ):
+        if value != prior:
+            assignments.append(f"{column}=?")
+            params.append(value)
     conn.execute(
-        "UPDATE memory SET confidence=?, signal=?, tags=?, "
-        "last_retrieved=?, retrieval_count=retrieval_count+1 WHERE id=?",
-        (merged_conf, merged_signal, merged_tags, now, mid),
+        "UPDATE memory SET " + ", ".join(assignments) + " WHERE id=?",
+        (*params, mid),
     )
 
 def supersede_memory(
@@ -3366,10 +3415,12 @@ def update_memory(
                     "folding into the exact live row "
                     f"{dup_id} instead"
                 )
-            _merge_on_dedup(conn, dup_id, conf_eff, sig_eff, tags_eff, now=tx_now)
-            # v11 (issue #61, 6.2): polarity-agreeing dedup fold on update is
-            # a corroborating re-observation — same +0.05 as add.
-            adjust_trust(conn, dup_id, TRUST_DELTA_SUPPORTS)
+            # v20: fold the support delta into the same watched-column UPDATE
+            # as the dedup metadata so this logical write advances state_rev once.
+            _merge_on_dedup(
+                conn, dup_id, conf_eff, sig_eff, tags_eff, now=tx_now,
+                trust_delta=TRUST_DELTA_SUPPORTS,
+            )
             # The dedup target absorbs the update's lineage: worst-of its own
             # taint and the incoming lineage (S1 — do NOT rely on the shared
             # taint-neutral _merge_on_dedup).
@@ -3879,13 +3930,15 @@ _FEEDBACK_COLUMNS = {"applied": "applied_count", "violated": "violated_count"}
 
 
 def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
-                    verdict: str) -> dict:
+                    verdict: str, merged_state: dict | None = None) -> dict:
     """Record explicit usage feedback on one memory row (issue #64, 9.4).
 
-    The ONLY writer of memory.applied_count / violated_count anywhere in the
-    codebase — hooks, --no-bump recall, PreCompact, Hermes prefetch, and
-    ingest never advance them (retrieval_count/surfaced_count remain the
-    passive telemetry; source-scan ratcheted by tests/test_feedback_promote.py).
+    This is the only SQL writer of memory.applied_count and violated_count.
+    An authoritative ingest-jsonl forward merge of an existing row reaches
+    these columns only through ``merged_state`` here; it sets merged values,
+    does not increment them, and never applies the violation trust drop. Hooks,
+    --no-bump recall, PreCompact and Hermes prefetch use only the separate
+    retrieval_count/surfaced_count telemetry.
 
     Semantics:
     - The target must be a LIVE row (superseded_at IS NULL); tombstoned or
@@ -3921,11 +3974,23 @@ def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
             conn.execute("BEGIN IMMEDIATE")
             started_tx = True
         _store_generation.bump_mutation_generation(conn)  # issue #474: mutation invalidates recall reuse
-        cur = conn.execute(
-            f"UPDATE memory SET {column} = {column} + 1 "
-            "WHERE id = ? AND superseded_at IS NULL",
-            (memory_id,),
-        )
+        if merged_state is None:
+            cur = conn.execute(
+                f"UPDATE memory SET {column} = {column} + 1, "
+                "trust_score=CASE WHEN ? AND violated_count + 1 = 2 "
+                "THEN ROUND(MAX(0.0, trust_score - ?), 10) ELSE trust_score END "
+                "WHERE id = ? AND superseded_at IS NULL",
+                (verdict == "violated", TRUST_VIOLATION_FLOOR_DROP, memory_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE memory SET applied_count=?, violated_count=?, "
+                "trust_score=?, confidence=?, tags=?, state_rev=? "
+                "WHERE id=? AND superseded_at IS NULL",
+                (merged_state["applied_count"], merged_state["violated_count"],
+                 merged_state["trust_score"], merged_state["confidence"],
+                 merged_state["tags"], merged_state["state_rev"], memory_id),
+            )
         if cur.rowcount == 0:
             if started_tx and conn.in_transaction:
                 conn.rollback()
@@ -3933,19 +3998,14 @@ def feedback_memory(conn: sqlite3.Connection, *, memory_id: str,
                 f"no live memory with id {memory_id}"
             )
         row = conn.execute(
-            "SELECT applied_count, violated_count, trust_score "
+            "SELECT applied_count, violated_count, trust_score, confidence, tags "
             "FROM memory WHERE id = ?",
             (memory_id,),
         ).fetchone()
-        trust_dropped = False
-        if (verdict == "violated" and row["violated_count"] == 2
-                and TRUST_VIOLATION_FLOOR_DROP):
-            conn.execute(
-                "UPDATE memory SET trust_score = "
-                "ROUND(MAX(0.0, trust_score - ?), 10) WHERE id = ?",
-                (TRUST_VIOLATION_FLOOR_DROP, memory_id),
-            )
-            trust_dropped = True
+        trust_dropped = bool(
+            merged_state is None and verdict == "violated"
+            and row["violated_count"] == 2 and TRUST_VIOLATION_FLOOR_DROP
+        )
         if started_tx:
             _commit(conn)
     except Exception:
