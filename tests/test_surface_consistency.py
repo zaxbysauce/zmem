@@ -892,7 +892,10 @@ class AgentWriteSurfaceParityTest(unittest.TestCase):
         hermes = self._src("hermes-plugin/__init__.py")
         self.assertIn('_write_response(r, ok_result="stored"', mcp)
         self.assertIn('_write_response(r, ok_result="updated"', mcp)
-        self.assertIn('_structured_write_response(r, ok_result="stored")', hermes)
+        self.assertIn(
+            '_structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id)',
+            hermes,
+        )
         self.assertIn('_structured_write_response(r, ok_result="updated")', hermes)
 
     def test_update_namespace_override_on_both_surfaces(self):
