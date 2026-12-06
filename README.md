@@ -106,6 +106,20 @@ storage is documented below.
   The next session shows a pending count, and the closeout skill reviews the
   queue and writes only what clears the bar as `--signal user` rows.
 
+Correction capture classifies the user's own words outside closed, single-line
+double quotes (straight or curly) and before the first paste marker. Single
+quotes, backticks, and unmatched quotes remain ordinary text. Live and history
+capture can keep the original message for context. Auto-retain keeps only the
+text preceding the paste marker. A self-quoted restatement and a correction
+after pasted material are refused. Positive feedback alone cannot authorize a
+quoted or pasted correction.
+
+A line-anchored correction opener after a quote must start directly after the
+closing quote or on a new line. On the same line, a bare `No ...` such as
+`no matter ...` is treated as commentary. Use `No, ...` or start a new line for
+a genuine correction. An unanchored signal such as `remember:` can also match
+elsewhere in the user's own text.
+
 Signal tiers set how trustworthy a memory is: `test/compile/lint` (high, grounded
 in deterministic verification) > `reviewer/user` (medium) > `none` (low, below the
 retrieval floor by default). This follows the finding that intrinsic self-correction

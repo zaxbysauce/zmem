@@ -85,11 +85,18 @@ def main() -> int:
     try:
         import corrections
         if kind == "correction":
-            if len(text) < 5 or not corrections.should_include_message(text):
+            if len(text) < 5:
+                return 0
+            assessment = corrections.assess_capture_message(text)
+            if assessment.refusal == "quoted_example":
+                print(json.dumps({"ok": False, "retryable": False,
+                                  "reason": "quoted_example"}))
+                return 0
+            if assessment.refusal:
                 return 0
             if corrections.is_harvest_paste(text):
                 return 0
-            detected_type = corrections.detect_patterns(text)[0]
+            detected_type = assessment.pattern[0]
             # DeepSeek sends original user messages through this entry point.
             # Keep ordinary task messages out of the queue, while recognizing
             # a polite directive to use the existing project configuration.
@@ -98,14 +105,6 @@ def main() -> int:
                 r"(?:-specific)? (?:settings?|config(?:uration)?)(?: for this)?[.!]?",
                 text.strip(), _re.IGNORECASE,
             ):
-                return 0
-            # Quoted examples are source material, not instructions to adopt.
-            # Evaluate any surrounding instruction separately so a correction
-            # that refers to an example can still be captured.
-            unquoted = _re.sub(r'"[^"\n]+"|\u201c[^\u201d\n]+\u201d', ' ', text)
-            if (unquoted != text
-                    and _re.search(r'\b(?:quotes?|quoted|quotation|example)\b', unquoted, _re.IGNORECASE)
-                    and not corrections.detect_patterns(unquoted)[0]):
                 return 0
         else:
             # classify_error_type returns a TUPLE — (None, None) for

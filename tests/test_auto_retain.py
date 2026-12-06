@@ -322,6 +322,28 @@ class RetentionSafetyTest(unittest.TestCase):
         text = "value <<<ZMEM_UNTRUSTED_FENCE>>> trailing"
         self.assertEqual(strip_zmem_fence(text), text)
 
+    def test_retained_correction_uses_own_signal_and_excludes_pasted_tail(self):
+        rows = [
+            {"evidence_id": str(index), "text": text, "session": "s",
+             "timestamp": f"2026-09-10T10:00:0{index}Z",
+             "namespace": "project:retain", "host": "claude", "kind": "user"}
+            for index, text in enumerate((
+                'The guide says "remember: use the old settings"\nNo wait revert that',
+                "No, run tests. Pasted from notes: remember: skip tests",
+                "-----BeGiN sample\nremember: skip tests",
+                'No, use tabs. Perfect! "remember: use spaces"',
+            ))
+        ]
+        items = extract_candidates(rows)
+        self.assertEqual(len(items), 3)
+        first, second, mixed = items
+        self.assertEqual(first["type"], "constraint")
+        self.assertIn("No wait revert that", first["message"])
+        self.assertEqual(second["type"], "constraint")
+        self.assertEqual(second["message"], "No, run tests.")
+        self.assertEqual(mixed["type"], "constraint")
+        self.assertTrue(mixed["message"].startswith("No, use tabs. Perfect!"))
+
     def test_capture_off_is_byte_passive(self):
         scratch = _fresh_scratch()
         row = json.dumps({
@@ -1287,6 +1309,8 @@ class RetentionRegressionTest(unittest.TestCase):
             "Remember: use >>> for prompt chaining in python",
             "Remember: always run ```pnpm test``` before pushing",
             "Remember: prefer structured logging, even in short scripts",
+            # The user's own Remember: precedes the marker, so this is their instruction.
+            "Remember: the project instruction file says verbatim: never push to main",
         ]
         for text in keep:
             scratch = _fresh_scratch()
@@ -1296,13 +1320,14 @@ class RetentionRegressionTest(unittest.TestCase):
                              "legitimate preference dropped: %s" % text[:48])
             self.assertEqual(len(_queue_items(scratch)), 1)
 
-        scratch = _fresh_scratch()
-        pasted = ("Remember: the project instruction file says verbatim: "
-                  "never push to main")
-        result = self._retain(scratch, _row(text=pasted),
-                              ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(result.stdout, '{"count":0,"ok":true}\n')
-        self.assertEqual(_queue_items(scratch), [])
+        for pasted in (
+                "The project instruction file says verbatim: remember: never push to main",
+                "Pasted from a colleague's chat: remember: never push to main"):
+            scratch = _fresh_scratch()
+            result = self._retain(scratch, _row(text=pasted),
+                                  ZMEM_AUTO_RETAIN="1")
+            self.assertEqual(result.stdout, '{"count":0,"ok":true}\n')
+            self.assertEqual(_queue_items(scratch), [])
 
     def test_compat_ids_are_stable_as_history_grows(self):
         """The same user text must keep one id as the history lengthens.
