@@ -14,6 +14,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Give identified local automatic captures durable SQLite custody when vector
   preparation is temporarily unavailable. Replay uses the current model and
   commits an idempotency receipt with the memory effect (#477).
+- Detached local session maintenance replays one due capture when inference is
+  idle. Native Hermes add and session-end tools can use verified host call
+  identities for durable local custody (#477).
 - Prepare content embeddings before SQLite write transactions, revalidate staged
   vectors before applying writes, and limit local write inference to one
   process per OS user. Re-embedding applies a validated snapshot atomically

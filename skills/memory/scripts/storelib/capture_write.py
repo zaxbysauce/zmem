@@ -172,17 +172,22 @@ def _receipt(conn, key, fingerprint):
     return write.WriteResult(memory_id, deduped=deduped)
 
 
-def apply(conn, op_id: str, payload: dict, target, *, direct=False):
+def apply(conn, op_id: str, payload: dict, target, *, direct=False, inference_lease=None):
     """Prepare using the current model, then write the effect and receipt together."""
     try:
-        return _apply(conn, op_id, payload, target, direct=direct)
+        return _apply(conn, op_id, payload, target, direct=direct,
+                      inference_lease=inference_lease)
     except write.CapturePolicyRefusal as exc:
         if direct:
             raise
         raise capture_backlog.TerminalError("capture refused by current policy") from exc
+    finally:
+        if inference_lease is not None:
+            # Receipt hits and validation failures can return before preparation.
+            inference_lease.close()
 
 
-def _apply(conn, op_id, payload, target, *, direct):
+def _apply(conn, op_id, payload, target, *, direct, inference_lease):
     if not isinstance(payload, dict) or payload.keys() != _PAYLOAD_FIELDS:
         raise capture_backlog.TerminalError("unsupported capture payload")
     if conn.in_transaction:
@@ -195,10 +200,15 @@ def _apply(conn, op_id, payload, target, *, direct):
     if existing is not None:
         return existing
 
-    staged = write.prepare_add_embedding(
-        conn, content=payload["content"], source_ref=payload["source_ref"],
-        tags=payload["tags"], capture_mode="auto",
-    )
+    options = {} if inference_lease is None else {"inference_lease": inference_lease}
+    try:
+        staged = write.prepare_add_embedding(
+            conn, content=payload["content"], source_ref=payload["source_ref"],
+            tags=payload["tags"], capture_mode="auto", **options,
+        )
+    finally:
+        if inference_lease is not None:
+            inference_lease.close()
     # Managed-provider exhaustion is represented as an unembedded intent on
     # main after #577. Keyed automatic captures can retain custody and retry;
     # ordinary writes and intentional model-absent lexical behavior stay on
