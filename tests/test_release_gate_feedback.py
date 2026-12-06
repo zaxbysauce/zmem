@@ -73,10 +73,12 @@ def _freshness(repo, base, env_extra=None):
     env = dict(os.environ)
     env.pop("GITHUB_ACTIONS", None)
     env.update(env_extra or {})
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [PYTHON, str(GATE_PY), "--check-manifest-freshness", "--base", base,
          "--repo-root", str(repo)],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120, env=env)
+        cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+        timeout=120, env=env)
 
 
 def _captured(fn, *args, **kwargs):
@@ -127,12 +129,20 @@ class IndeterminateInputsTest(unittest.TestCase):
         # reads fail here. Mock the manifest inventory, the per-ref version
         # reads (distinct -> bumped -> claims_target), the blob comparison,
         # and the tag universe; nothing touches git.
-        with mock.patch.object(gate, "discover_manifests",
-                               return_value=["plugin.json"]),              mock.patch.object(gate, "_version_at",
-                               side_effect=lambda r, ref, rel,
-                                            _h="0.114.0", _b="0.113.0":
-                                            _h if ref == "HEAD" else _b),              mock.patch.object(gate, "_tag_versions", return_value=[]),              mock.patch.object(gate, "_manifest_blob",
-                               side_effect=lambda r, ref: "a" if ref == "HEAD" else "b"),              mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "1"}):
+        ci_os = mock.Mock(wraps=gate.os)
+        ci_os.environ = {**gate.os.environ, "GITHUB_ACTIONS": "1"}
+        with (mock.patch.object(gate, "discover_manifests",
+                                return_value=["plugin.json"]),
+              mock.patch.object(
+                  gate, "_version_at",
+                  side_effect=lambda r, ref, rel,
+                  _h="0.114.0", _b="0.113.0":
+                  _h if ref == "HEAD" else _b),
+              mock.patch.object(gate, "_tag_versions", return_value=[]),
+              mock.patch.object(
+                  gate, "_manifest_blob",
+                  side_effect=lambda r, ref: "a" if ref == "HEAD" else "b"),
+              mock.patch.object(gate, "os", ci_os)):
             rc, out = _captured(gate.check_manifest_freshness,
                                 gate.REPO_ROOT, "origin/main")
         self.assertEqual(rc, 1, "empty tag universe in CI must fail closed")
