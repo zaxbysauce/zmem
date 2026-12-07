@@ -321,9 +321,9 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
     def test_deeply_nested_manifest_lands_in_corrupt_diagnostic(self):
         tmp, repo, _git = _scratch_repo()
         try:
-            nested = '{"files":' + "[" * 2000 + "]" * 2000 + "}"
-            with self.assertRaises(RecursionError):
-                json.loads(nested)
+            # Keep a real malformed nested manifest in the CLI fixture, but
+            # do not depend on a particular Python build's recursion limit.
+            nested = '{"files":' + "[" * 200 + "]" * 200 + "}"
             manifest_path = repo / "release-manifest.json"
             manifest_path.write_text(nested, encoding="utf-8")
             r = _run_gate(repo, "--verify-manifest")
@@ -335,6 +335,37 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
                 combined,
             )
             self.assertNotIn("Traceback", combined)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_manifest_recursion_error_lands_in_corrupt_diagnostic(self):
+        tmp, repo, _git = _scratch_repo()
+        try:
+            manifest_path = repo / "release-manifest.json"
+            manifest_text = '{"files":{}}'
+            manifest_path.write_text(manifest_text, encoding="utf-8")
+            original_loads = gate.drift.json.loads
+            parsed_manifest_texts = []
+
+            def loads_with_manifest_recursion_error(text, *args, **kwargs):
+                if text == manifest_text:
+                    parsed_manifest_texts.append(text)
+                    raise RecursionError("simulated nested manifest parser overflow")
+                return original_loads(text, *args, **kwargs)
+
+            with mock.patch.object(
+                gate.drift.json, "loads", side_effect=loads_with_manifest_recursion_error
+            ):
+                rc, output = _captured(gate.verify_manifest, repo)
+
+            self.assertEqual(parsed_manifest_texts, [manifest_text])
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "::error::release-manifest.json is present but fails its "
+                "algorithm/digest integrity gate",
+                output,
+            )
+            self.assertNotIn("Traceback", output)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
