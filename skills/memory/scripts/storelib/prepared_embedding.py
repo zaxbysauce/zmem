@@ -133,6 +133,9 @@ class _LocalInferenceLease:
             self.runtime.__exit__(*args)
             self.runtime = None
 
+    def close(self):
+        self.__exit__(None, None, None)
+
 
 _DEFAULT_EMBEDDER = object()
 
@@ -172,13 +175,16 @@ def prepare_nested_embedding(content: str, *, embeddings_module) -> PreparedEmbe
 
 
 def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER,
-                      allow_worker: bool = True, allow_legacy_blank: bool = False) -> PreparedEmbedding:
+                      allow_worker: bool = True, allow_legacy_blank: bool = False,
+                      inference_lease: _LocalInferenceLease | None = None) -> PreparedEmbedding:
     """Prepare a vector outside SQL; absent or checksum-rejected installs may degrade.
 
     The worker is separately opted in for writes. Its authenticated request
     validates model identity, shape, and finite values. When it fails, try the
     leased local embedder; never accept an unembedded row after worker failure.
     """
+    if inference_lease is not None and inference_lease.runtime is None:
+        raise RuntimeError("embedding preparation requires the reserved inference lease")
     if getattr(conn, "in_transaction", False):
         raise RuntimeError("embedding preparation requires no active transaction")
     if not isinstance(content, str) or (not content.strip() and not allow_legacy_blank):
@@ -200,7 +206,7 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
                 # the same per-user lease for the entire provider request.
                 local = (provider.backend.device != "remote" or
                          (provider.fallback is not None and provider.fallback.device != "remote"))
-                with _LocalInferenceLease() if local else nullcontext():
+                with _LocalInferenceLease() if local and inference_lease is None else nullcontext():
                     vector = pack_vector(run(provider, "document", [content])[0])
             except VectorPreparationUnavailable:
                 status = {"available": False, "reason": "local_inference_lease_unavailable"}
@@ -233,8 +239,9 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
             raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
     elif vector is None and status is None:
         # The fake profile uses a deterministic hash and never loads a model.
-        lease = (nullcontext() if profile == "fake" and not worker_failed
-                 and getattr(embeddings_module, "__name__", None) == "embeddings"
+        fake_local = (profile == "fake" and not worker_failed
+                      and getattr(embeddings_module, "__name__", None) == "embeddings")
+        lease = (nullcontext() if inference_lease is not None or fake_local
                  else _LocalInferenceLease())
         with lease:
             # Keep the historical one-positional-argument seam used by fake
