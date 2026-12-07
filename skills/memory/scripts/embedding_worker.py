@@ -155,15 +155,35 @@ class Worker:
                     raise
 
 
+def _wait_for_owner(pipe_fd):
+    if os.name != "nt":
+        while os.read(pipe_fd, 4096):
+            pass
+        return
+
+    # A pending synchronous read on stdin can stall native backend
+    # initialization on Windows. Check pipe state without consuming it.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(pipe_fd)
+    while peek(handle, None, 0, None, None, None):
+        time.sleep(0.1)
+
+
 def serve(idle_seconds=None, generation=None, owned_stdin=False):
     stop = threading.Event()
     admission = threading.Lock()
     finished = threading.Event()
 
-    def watch_stdin():
+    def watch_stdin(lifeline):
         try:
-            while os.read(sys.stdin.fileno(), 4096):
-                pass
+            _wait_for_owner(lifeline)
         finally:
             # The supervisor may already be gone. Let active native work
             # drain when possible, then release this process's OS locks
@@ -179,7 +199,9 @@ def serve(idle_seconds=None, generation=None, owned_stdin=False):
                 os._exit(0)
 
     if owned_stdin:
-        threading.Thread(target=watch_stdin, daemon=True).start()
+        threading.Thread(
+            target=watch_stdin, args=(sys.stdin.fileno(),), daemon=True,
+        ).start()
     try:
         with RuntimeDirectory(client.runtime_path(), create=True) as runtime:
             manifest, infer = load_backend()
