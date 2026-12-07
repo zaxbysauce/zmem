@@ -23,6 +23,7 @@ from embedding_runtime_dir import RuntimeDirectory
 
 MAX_CONNECTIONS = 5
 MAX_CONNECTION_SECONDS = 2.0
+OWNER_EOF_DRAIN_SECONDS = 4.0
 
 
 def _encode_vector(infer, text: str, manifest: dict) -> str:
@@ -157,36 +158,50 @@ class Worker:
 def serve(idle_seconds=None, generation=None, owned_stdin=False):
     stop = threading.Event()
     admission = threading.Lock()
-    # The watcher must be running while a slow backend is loading.
+    finished = threading.Event()
+
     def watch_stdin():
         try:
             while os.read(sys.stdin.fileno(), 4096):
                 pass
         finally:
-            with admission:
+            # The supervisor may already be gone. Let active native work
+            # drain when possible, then release this process's OS locks
+            # even if its main thread cannot return from the backend.
+            deadline = time.monotonic() + OWNER_EOF_DRAIN_SECONDS
+            if not admission.acquire(timeout=OWNER_EOF_DRAIN_SECONDS):
+                os._exit(0)
+            try:
                 stop.set()
+            finally:
+                admission.release()
+            if not finished.wait(max(0.0, deadline - time.monotonic())):
+                os._exit(0)
 
     if owned_stdin:
         threading.Thread(target=watch_stdin, daemon=True).start()
-    with RuntimeDirectory(client.runtime_path(), create=True) as runtime:
-        manifest, infer = load_backend()
-        embedding_identity.validate_manifest(manifest, manifest["profile"])
-        key = secrets.token_bytes(32)
-        worker = Worker(manifest, infer, key, generation, idle_seconds, stop, admission)
-        if stop.is_set():
-            return
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(MAX_CONNECTIONS)
-            # Serialize publication against EOF so an observed EOF cannot publish.
-            with worker.admission:
-                if stop.is_set():
-                    return
-                runtime.publish({"port": listener.getsockname()[1], "secret": key.hex()})
-            try:
-                worker.run(listener)
-            finally:
-                runtime.remove()
+    try:
+        with RuntimeDirectory(client.runtime_path(), create=True) as runtime:
+            manifest, infer = load_backend()
+            embedding_identity.validate_manifest(manifest, manifest["profile"])
+            key = secrets.token_bytes(32)
+            worker = Worker(manifest, infer, key, generation, idle_seconds, stop, admission)
+            if stop.is_set():
+                return
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(MAX_CONNECTIONS)
+                # Serialize publication against EOF so an observed EOF cannot publish.
+                with worker.admission:
+                    if stop.is_set():
+                        return
+                    runtime.publish({"port": listener.getsockname()[1], "secret": key.hex()})
+                try:
+                    worker.run(listener)
+                finally:
+                    runtime.remove()
+    finally:
+        finished.set()
 
 
 def main(argv=None) -> int:

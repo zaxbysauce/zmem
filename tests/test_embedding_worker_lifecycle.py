@@ -167,6 +167,48 @@ class LifecycleAcceptanceTests(LifecycleTestCase):
         self.assertGreaterEqual(elapsed, 0.2, "restarts need a backoff")
         self.assertLess(elapsed, 10)
 
+    def test_owner_death_releases_worker_while_backend_is_blocked(self):
+        import socket
+
+        scripts = self.isolated_scripts(
+            "import os, socket, time\n"
+            "def load_backend():\n"
+            "    port = int(os.environ['ZMEM_TEST_BACKEND_PORT'])\n"
+            "    with socket.create_connection(('127.0.0.1', port), timeout=3) as peer:\n"
+            "        peer.sendall(b'1')\n"
+            "        time.sleep(25)\n"
+            "    raise RuntimeError('fixture backend finished unexpectedly')\n")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            probe.listen(1)
+            probe.settimeout(8)
+            env = dict(self.env, ZMEM_TEST_BACKEND_PORT=str(probe.getsockname()[1]))
+            supervisor = subprocess.Popen(
+                [sys.executable, str(scripts / "embedding_service.py"), "supervise",
+                 "--idle-seconds", "30", "--ready-seconds", "20", "--restart-limit", "0"],
+                env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                peer, _ = probe.accept()
+                with peer:
+                    peer.settimeout(7)
+                    self.assertEqual(peer.recv(1), b"1")
+                    supervisor.terminate()
+                    supervisor.wait(timeout=5)
+                    try:
+                        closed = peer.recv(1)
+                    except ConnectionResetError:
+                        # Windows can reset a socket closed by process teardown.
+                        closed = b""
+                    self.assertEqual(closed, b"", "owned worker outlived EOF grace")
+                runtime = Path(self.env["ZMEM_EMBEDDING_WORKER_DIR"])
+                self.assertFalse((runtime / "endpoint.json").exists())
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.terminate()
+                    supervisor.wait(timeout=5)
+
     def test_idle_ignores_status_and_unauthenticated_traffic(self):
         import socket
         worker = self.start_manual(SCRIPTS, "--idle-seconds", "1")

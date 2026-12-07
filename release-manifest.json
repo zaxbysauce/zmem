@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "dde34bbbcbb0d86a12a6f63f9b641f9fc89c426929e2a5de25c11bcea437b33c",
+  "digest": "dfced749b947a6a6563eec92914d40021f4f6834acb7aebe66917d3f2dea3c5d",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -116,7 +116,7 @@
     "skills/memory/scripts/embedding_runtime.py": "46704db13abd0fbfe75ac27952516d18797cbcf6ff21a62741443ee2f3d66ab3",
     "skills/memory/scripts/embedding_runtime_dir.py": "a2c8263ba3bfca6398dd5ff91187d167eeff3a33f95a5497e62d4ee2b6de2fe2",
     "skills/memory/scripts/embedding_service.py": "18700f1c11a21f47fb4e6fc9a18abc1dc95203d6a16b3fa55290990b538b5939",
-    "skills/memory/scripts/embedding_worker.py": "e661a838d172f9a0e52335e0ab37ad1ca46a3fd3c68f9fd81295da2e2555d8b7",
+    "skills/memory/scripts/embedding_worker.py": "95d5dd64e1c1145e5592023a134bc8a712196d7c7e8ecd7a9d3e7c220176a6b7",
     "skills/memory/scripts/embeddings.py": "4774bb3e94e4a79e2b582ee23d6ab09a97cf0fb43a5108f95f3584b94f59039b",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
     "skills/memory/scripts/fleet/broker.py": "e5728b1257138fd48e3c5e941b01b37f2c7dc6f81a89ee5e0264e4e291087bfd",
