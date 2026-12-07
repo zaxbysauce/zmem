@@ -64,7 +64,7 @@ _PIN_KEYS = (
     "ZMEM_HERMES_MODE", "ZMEM_HERMES_DEADLINE_S",
 )
 
-_STARTUP_TIMEOUT_S = 30.0
+_STARTUP_TIMEOUT_S = 90.0
 
 
 def _pin_env(store: str, namespace: str) -> None:
