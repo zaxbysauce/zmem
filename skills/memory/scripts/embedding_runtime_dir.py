@@ -85,6 +85,29 @@ class RuntimeDirectory:
     def remove(self):
         self._impl.remove()
 
+    def discard_stale(self, record):
+        """Remove a reaped owned generation while holding the existing lock.
+
+        POSIX relies on cooperating owners respecting that lock, as does remove():
+        a same-user process ignoring it can replace the entry between stat and unlink.
+        """
+        if self._impl is None or not self.lock_existing or self.create or self._impl.lock is None:
+            raise RuntimeError("existing owner lock required")
+        if (not isinstance(record, dict) or set(record) != {"port", "secret"}
+                or type(record["port"]) is not int or not isinstance(record["secret"], str)):
+            raise ValueError("invalid endpoint record")
+        return self._impl.discard_stale(record)
+
+
+def _matches_record(data, record):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return (isinstance(value, dict) and set(value) == {"port", "secret"}
+            and type(value["port"]) is int and isinstance(value["secret"], str)
+            and value == record)
+
 
 class _PosixDirectory:
     def __init__(self, path, create, lock_existing):
@@ -199,6 +222,29 @@ class _PosixDirectory:
         finally:
             if fd is not None:
                 os.close(fd)
+
+    def discard_stale(self, record):
+        directory = self.dirs[-1]
+        try:
+            fd = os.open(_ENDPOINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return False
+        try:
+            self._check(fd, 0o600)
+            info = os.fstat(fd)
+            data = os.read(fd, _MAX_RECORD + 1)
+            if len(data) > _MAX_RECORD or not _matches_record(data, record):
+                return False
+            try:
+                current = os.stat(_ENDPOINT, dir_fd=directory, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    return False
+                os.unlink(_ENDPOINT, dir_fd=directory)
+            except FileNotFoundError:
+                return False
+            return True
+        finally:
+            os.close(fd)
 
     def remove(self):
         if self.lock is None or not self.published:
@@ -457,6 +503,28 @@ class _WindowsDirectory:
             if count.value > _MAX_RECORD:
                 raise ValueError("record too large")
             return buf.raw[:count.value]
+        finally:
+            self.k.CloseHandle(handle)
+
+    def discard_stale(self, record):
+        c = self.c
+        try:
+            # Deny delete sharing so the checked name cannot be replaced while held.
+            handle = self._open(self.path / _ENDPOINT, _GENERIC_READ | _READ_CONTROL | _DELETE,
+                                secure=True, share=_SHARE_READ_WRITE)
+        except FileNotFoundError:
+            return False
+        try:
+            buf = c.create_string_buffer(_MAX_RECORD + 1)
+            count = self.w.DWORD()
+            if not self.k.ReadFile(handle, buf, len(buf), c.byref(count), None):
+                self._error()
+            if count.value > _MAX_RECORD or not _matches_record(buf.raw[:count.value], record):
+                return False
+            delete = c.c_ubyte(1)
+            if not self.k.SetFileInformationByHandle(handle, 4, c.byref(delete), c.sizeof(delete)):
+                self._error()
+            return True
         finally:
             self.k.CloseHandle(handle)
 
