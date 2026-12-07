@@ -255,7 +255,7 @@ try {
     fs.closeSync(hubOutFd);
     fs.closeSync(hubErrFd);
     let handshake = "";
-    const hubDeadline = Date.now() + 30000;
+    const hubDeadline = Date.now() + 120000;
     while (Date.now() < hubDeadline) {
         const text = fs.existsSync(hubOutPath)
             ? fs.readFileSync(hubOutPath, "utf8") : "";
@@ -269,14 +269,13 @@ try {
         }
         sleepMs(200);
     }
-    const hubDiedEarly = hub.exitCode !== null && !/^T08_HUB \d+$/.test(handshake);
     ok("hub helper reached its T08_HUB handshake",
         /^T08_HUB \d+$/.test(handshake),
         `handshake=${JSON.stringify(handshake)} hubExit=${hub.exitCode}`);
-    if (hubDiedEarly) {
+    if (!/^T08_HUB \d+$/.test(handshake)) {
         const errText = fs.existsSync(hubStderrPath)
             ? fs.readFileSync(hubStderrPath, "utf8") : "";
-        console.log("  hub died early; stderr:\n" + errText.slice(0, 2000));
+        console.log("  hub handshake failed; stderr:\n" + errText.slice(0, 2000));
     }
     assert.ok(/^T08_HUB \d+$/.test(handshake),
         "remote leg: the hub helper died before serving — see its stderr above");

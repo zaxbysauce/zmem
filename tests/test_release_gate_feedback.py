@@ -67,16 +67,22 @@ def _bump_and_commit(repo, git, *, version=None, edit_hook=True):
     git("commit", "-qm", "claim")
 
 
-def _freshness(repo, base, env_extra=None):
-    """Run the gate as a subprocess (real behavior, incl. GITHUB_ACTIONS)."""
+def _run_gate(repo, *args, env_extra=None):
+    """Capture fixture gate diagnostics with a pinned UTF-8 pipe encoding."""
     import os
     env = dict(os.environ)
     env.pop("GITHUB_ACTIONS", None)
     env.update(env_extra or {})
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
-        [PYTHON, str(GATE_PY), "--check-manifest-freshness", "--base", base,
-         "--repo-root", str(repo)],
-        cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120, env=env)
+        [PYTHON, str(GATE_PY), *args, "--repo-root", str(repo)],
+        cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
+        timeout=120, env=env)
+
+
+def _freshness(repo, base, env_extra=None):
+    return _run_gate(repo, "--check-manifest-freshness", "--base", base,
+                     env_extra=env_extra)
 
 
 def _captured(fn, *args, **kwargs):
@@ -127,12 +133,20 @@ class IndeterminateInputsTest(unittest.TestCase):
         # reads fail here. Mock the manifest inventory, the per-ref version
         # reads (distinct -> bumped -> claims_target), the blob comparison,
         # and the tag universe; nothing touches git.
-        with mock.patch.object(gate, "discover_manifests",
-                               return_value=["plugin.json"]),              mock.patch.object(gate, "_version_at",
-                               side_effect=lambda r, ref, rel,
-                                            _h="0.114.0", _b="0.113.0":
-                                            _h if ref == "HEAD" else _b),              mock.patch.object(gate, "_tag_versions", return_value=[]),              mock.patch.object(gate, "_manifest_blob",
-                               side_effect=lambda r, ref: "a" if ref == "HEAD" else "b"),              mock.patch.dict("os.environ", {"GITHUB_ACTIONS": "1"}):
+        ci_os = mock.Mock(wraps=gate.os)
+        ci_os.environ = {**gate.os.environ, "GITHUB_ACTIONS": "1"}
+        with (mock.patch.object(gate, "discover_manifests",
+                                return_value=["plugin.json"]),
+              mock.patch.object(
+                  gate, "_version_at",
+                  side_effect=lambda r, ref, rel,
+                  _h="0.114.0", _b="0.113.0":
+                  _h if ref == "HEAD" else _b),
+              mock.patch.object(gate, "_tag_versions", return_value=[]),
+              mock.patch.object(
+                  gate, "_manifest_blob",
+                  side_effect=lambda r, ref: "a" if ref == "HEAD" else "b"),
+              mock.patch.object(gate, "os", ci_os)):
             rc, out = _captured(gate.check_manifest_freshness,
                                 gate.REPO_ROOT, "origin/main")
         self.assertEqual(rc, 1, "empty tag universe in CI must fail closed")
@@ -223,9 +237,7 @@ class CollisionMatchingTest(unittest.TestCase):
             # re-emit reserves nothing and passes when fresh; the collision
             # remedy names the retarget only for a real version bump.
             (repo / "hooks" / "a.txt").write_text("s2\n", encoding="utf-8")
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--emit-manifest", "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120)
+            r = _run_gate(repo, "--emit-manifest")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             git("add", "-A")
             git("commit", "-qm", "reemit")
@@ -307,23 +319,53 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_deeply_nested_manifest_lands_in_corrupt_diagnostic(self):
-        import drift as _  # noqa: F401  (probe below goes through subprocess)
-        tmp, repo, git = _scratch_repo()
+        tmp, repo, _git = _scratch_repo()
         try:
-            nested = json.dumps({"files": json.loads("[" * 200 + "]" * 200)})
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--verify-manifest",
-                 "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True,
-                timeout=120)
-            # Sanity: our nesting is deep enough to overflow a naive parser
-            # only if CPython recurses; the gate must answer with its
-            # diagnostic either way, never a traceback.
+            # Keep a real malformed nested manifest in the CLI fixture, but
+            # do not depend on a particular Python build's recursion limit.
+            nested = '{"files":' + "[" * 200 + "]" * 200 + "}"
+            manifest_path = repo / "release-manifest.json"
+            manifest_path.write_text(nested, encoding="utf-8")
+            r = _run_gate(repo, "--verify-manifest")
             combined = r.stdout + r.stderr
             self.assertNotEqual(r.returncode, 0)
-            self.assertIn("::error::", combined)
+            self.assertIn(
+                "::error::release-manifest.json is present but fails its "
+                "algorithm/digest integrity gate",
+                combined,
+            )
             self.assertNotIn("Traceback", combined)
-            del nested
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_manifest_recursion_error_lands_in_corrupt_diagnostic(self):
+        tmp, repo, _git = _scratch_repo()
+        try:
+            manifest_path = repo / "release-manifest.json"
+            manifest_text = '{"files":{}}'
+            manifest_path.write_text(manifest_text, encoding="utf-8")
+            original_loads = gate.drift.json.loads
+            parsed_manifest_texts = []
+
+            def loads_with_manifest_recursion_error(text, *args, **kwargs):
+                if text == manifest_text:
+                    parsed_manifest_texts.append(text)
+                    raise RecursionError("simulated nested manifest parser overflow")
+                return original_loads(text, *args, **kwargs)
+
+            with mock.patch.object(
+                gate.drift.json, "loads", side_effect=loads_with_manifest_recursion_error
+            ):
+                rc, output = _captured(gate.verify_manifest, repo)
+
+            self.assertEqual(parsed_manifest_texts, [manifest_text])
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "::error::release-manifest.json is present but fails its "
+                "algorithm/digest integrity gate",
+                output,
+            )
+            self.assertNotIn("Traceback", output)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -334,9 +376,7 @@ class RoundTwoHardeningPinsTest(unittest.TestCase):
             # version AND edit a runtime file WITHOUT re-emitting: the claim
             # collides AND the manifest is stale — both diagnostics must print
             # (the collision return must not hide the staleness).
-            r = subprocess.run(
-                [PYTHON, str(GATE_PY), "--emit-manifest", "--repo-root", str(repo)],
-                cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=120)
+            r = _run_gate(repo, "--emit-manifest")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             git("add", "-A")
             git("commit", "-qm", "base manifest")
