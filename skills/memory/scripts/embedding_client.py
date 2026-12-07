@@ -27,6 +27,10 @@ class WorkerError(RuntimeError):
         super().__init__(code)
 
 
+class WorkerManifestError(WorkerError):
+    """An authenticated legacy status result advertised an incompatible identity."""
+
+
 def runtime_path() -> Path:
     override = os.environ.get("ZMEM_EMBEDDING_WORKER_DIR")
     if override:
@@ -120,7 +124,10 @@ def request(op: str, text: str | None = None, *, endpoint: tuple[int, bytes] | N
             wire.remaining(deadline)
             return blob
         if op == "status":
-            value = embedding_identity.validate_manifest(value, profile)
+            try:
+                value = embedding_identity.validate_manifest(value, profile)
+            except wire.ProtocolError as exc:
+                raise WorkerManifestError("protocol-error") from exc
         if op == "lifecycle-status":
             if (set(value) != {"manifest", "generation", "worker_pid", "uptime_s", "active"}
                     or not isinstance(value["generation"], str)

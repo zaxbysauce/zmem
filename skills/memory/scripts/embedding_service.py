@@ -41,7 +41,10 @@ def _worker_status(endpoint):
         if exc.code != "invalid-request":
             raise
     # An older authenticated peer may only implement manual status.
-    manifest = client.request("status", endpoint=endpoint)
+    try:
+        manifest = client.request("status", endpoint=endpoint)
+    except client.WorkerManifestError as exc:
+        raise client.WorkerError("incompatible") from exc
     return {"status": "manual", "manifest": manifest}
 
 

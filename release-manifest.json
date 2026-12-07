@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3e312721b441920903b2badaf6710059f4c81f404b6194768fedec790e03678f",
+  "digest": "a14953def9007df33f3fba991f5c7905399b1490bb4e0c2e30a337b1d1f19352",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -110,12 +110,12 @@
     "skills/memory/scripts/doctor.py": "fb309e2f5e5d7a92d543442874c4143a78ead43b57509207001850e21178d09e",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "502946b4b10640cb1631cd7f2b7a216004e5ccb75e347ff9ccd8afb6b04942ee",
-    "skills/memory/scripts/embedding_client.py": "91866de9428cdfa202c814d263c170be91dad59fa404c82bc2f23550806d584a",
+    "skills/memory/scripts/embedding_client.py": "63929ca534bbd0b3b6ff425d1b1a366bcc93d95532174ef5befb76e8153b4950",
     "skills/memory/scripts/embedding_identity.py": "cb7ceb5ae81508e28f43f4317ae58762fe5eeefc92ef18caa10ef7ab98ed8710",
     "skills/memory/scripts/embedding_protocol.py": "b3caed5835fe4d40a5c59b4395c0c9bc3e841c25bd4bfe053abb994a4aa2ee51",
     "skills/memory/scripts/embedding_runtime.py": "46704db13abd0fbfe75ac27952516d18797cbcf6ff21a62741443ee2f3d66ab3",
     "skills/memory/scripts/embedding_runtime_dir.py": "a2c8263ba3bfca6398dd5ff91187d167eeff3a33f95a5497e62d4ee2b6de2fe2",
-    "skills/memory/scripts/embedding_service.py": "18700f1c11a21f47fb4e6fc9a18abc1dc95203d6a16b3fa55290990b538b5939",
+    "skills/memory/scripts/embedding_service.py": "02c3b01039296963e0fef77ea7480a02d23d150a8f097f440d1f7188afe92886",
     "skills/memory/scripts/embedding_worker.py": "1e02e178c735c891d7fdf11c272a76f6e792ae6459c1bf0bec752110e794f92b",
     "skills/memory/scripts/embeddings.py": "4774bb3e94e4a79e2b582ee23d6ab09a97cf0fb43a5108f95f3584b94f59039b",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
