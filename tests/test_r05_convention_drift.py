@@ -186,5 +186,50 @@ class ConventionDriftTest(_DriftBase):
         self.assertEqual(Path(self.store_path).read_bytes(), before)
 
 
+    def test_cli_uses_existing_readonly_store_without_sqlite_vec(self):
+        conv_id, _lesson_id = self._seed_rows()
+        self._seed_queue(CONTRADICTING_MESSAGE)
+        before = Path(self.store_path).read_bytes()
+        probe = """
+import sqlite3
+import sys
+from pathlib import Path
+
+store_py = Path(sys.argv.pop(1))
+sys.path.insert(0, str(store_py.parent))
+from storelib import cli, schema
+
+def forbidden(*args, **kwargs):
+    raise SystemExit("convention-drift entered ordinary store initialization")
+
+schema._load_vec = forbidden
+cli._prepare_store = forbidden
+connect = sqlite3.connect
+
+def readonly_connect(database, *args, **kwargs):
+    if not kwargs.get("uri") or "mode=ro" not in str(database):
+        raise SystemExit("convention-drift opened a write-capable connection")
+    return connect(database, *args, **kwargs)
+
+sqlite3.connect = readonly_connect
+cli.main()
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", probe, str(STORE_PY),
+             "convention-drift", "--namespace", self.ns, "--json"],
+            cwd=self._tmp, stdin=subprocess.DEVNULL, env=self._env(),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"candidates": [{"id": conv_id}]})
+        self.assertEqual(Path(self.store_path).read_bytes(), before)
+
+    def test_missing_store_is_not_created(self):
+        self._seed_queue(CONTRADICTING_MESSAGE)
+        result = self._run("convention-drift", "--namespace", self.ns, "--json")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("store not found", result.stderr)
+        self.assertFalse(Path(self.store_path).exists())
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

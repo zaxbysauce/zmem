@@ -2081,7 +2081,7 @@ def _recorded_page_adapter(path: Path):
     return adapter
 
 
-def _connect_page_store_readonly() -> sqlite3.Connection:
+def _connect_existing_store_readonly() -> sqlite3.Connection:
     """Open the resolved existing store with no init, migration, or writes."""
     if not STORE_PATH.is_file():
         raise FileNotFoundError(STORE_PATH)
@@ -2139,7 +2139,7 @@ def _dispatch_page(ap: argparse.ArgumentParser, args: argparse.Namespace) -> Non
 
     conn = None
     try:
-        conn = _connect_page_store_readonly()
+        conn = _connect_existing_store_readonly()
         result = page_refresh(
             conn,
             data_dir=_page_data_dir(),
@@ -5232,8 +5232,7 @@ def main():
                                   "on stderr)")
 
     # convention-drift (issue #261): the read-side companion of the queue
-    # family. Unlike queue-list/queue-clear/queue-add it reads the STORE too
-    # (live convention rows), so it dispatches AFTER connect() like `list`.
+    # family. It opens an existing store through the read-only dispatcher.
     p_convention_drift = _add_parser(
         "convention-drift",
         help="list live convention rows the namespace's queued corrections "
@@ -6011,6 +6010,29 @@ def main():
     # before every normal connect/migration/lease/rekey path.
     if args.cmd == "page":
         _dispatch_page(ap, args)
+
+    if args.cmd == "convention-drift":
+        drift_conn = None
+        try:
+            drift_conn = _connect_existing_store_readonly()
+            drift_conn.execute("PRAGMA cache_size=-4096")
+            drift_conn.execute("PRAGMA temp_store=FILE")
+            deadline = time.monotonic() + 10.0
+            drift_conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            assert_store_schema_compatible(drift_conn, STORE_PATH)
+            sys.exit(cmd_convention_drift(drift_conn, namespace=args.namespace,
+                                          as_json=args.json))
+        except FileNotFoundError:
+            print(f"[zmem] convention-drift: store not found: {STORE_PATH}", file=sys.stderr)
+            sys.exit(2)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                exc = "scan exceeded its 10-second query budget"
+            print(f"[zmem] convention-drift: {exc}", file=sys.stderr)
+            sys.exit(2)
+        finally:
+            if drift_conn is not None:
+                drift_conn.close()
 
     # Issue #99's raw tool input crosses only this private, child-marked
     # channel.  Keep the public CLI grammar unchanged and refuse to consume
@@ -6956,7 +6978,7 @@ def main():
         explain
         or getattr(args, "dry_run", False)
         or (args.cmd == "entity-merge" and not args.confirm)
-        or args.cmd in {"export-dataset", "export-training", "convention-drift", "tune-weights"}
+        or args.cmd in {"export-dataset", "export-training", "tune-weights"}
     )
 
     def close_open_connection():
@@ -8064,11 +8086,6 @@ def main():
             list_memory(conn, namespace=args.namespace, limit=args.limit,
                         include_superseded=args.include_superseded,
                         as_json=bool(getattr(args, "json", False)))
-        elif args.cmd == "convention-drift":
-            # Post-connect like `list` (needs the store AND the queue sidecar);
-            # read-only and auto-rekey-exempt (see the exemption tuple above).
-            sys.exit(cmd_convention_drift(conn, namespace=args.namespace,
-                                          as_json=args.json))
         elif args.cmd == "stats":
             stats(conn)
         elif args.cmd == "rebuild-fts":
