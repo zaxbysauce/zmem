@@ -2,7 +2,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import tempfile
@@ -50,7 +49,6 @@ class LifecycleTestCase(unittest.TestCase):
         self.env.update(ZMEM_EMBED_PROFILE="fake", ZMEM_MODEL_AUTODOWNLOAD="0",
                         ZMEM_EMBEDDING_WORKER_DIR=str(Path(self.temp.name) / "runtime"))
         self.supervisor = None
-        self.worker_pid = None
         self.addCleanup(self.cleanup_processes)
 
     def run_cli(self, script, *args, env=None):
@@ -74,7 +72,6 @@ class LifecycleTestCase(unittest.TestCase):
             try:
                 status = self.status()
                 if status.get("status") == "ready":
-                    self.worker_pid = status["worker_pid"]
                     return status
             except (ValueError, KeyError):
                 pass
@@ -89,15 +86,13 @@ class LifecycleTestCase(unittest.TestCase):
                 self.run_cli(WORKER, "stop")
                 self.supervisor.wait(timeout=8)
             except (subprocess.TimeoutExpired, OSError):
-                if self.worker_pid:
-                    try:
-                        if parent_pid(self.worker_pid) == self.supervisor.pid:
-                            os.kill(self.worker_pid, signal.SIGTERM)
-                    except (OSError, unittest.SkipTest):
-                        pass
                 if self.supervisor.poll() is None:
                     self.supervisor.terminate()
-                self.supervisor.wait(timeout=5)
+                    try:
+                        self.supervisor.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.supervisor.kill()
+                        self.supervisor.wait(timeout=5)
 
 
 class OwnershipTests(LifecycleTestCase):

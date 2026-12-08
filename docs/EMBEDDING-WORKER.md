@@ -16,6 +16,11 @@ outside the coding host's hook process tree, from your installed zmem directory.
 
 ```text
 python skills/memory/scripts/embedding_service.py supervise
+```
+
+In a separate terminal, check the managed worker:
+
+```text
 python skills/memory/scripts/embedding_service.py status
 ```
 
@@ -25,9 +30,12 @@ Multiple compatible clients under the same OS account can share one worker
 across installed caches. An incompatible client reports that status and leaves
 the running worker in place.
 
-The supervisor waits for readiness on each launch and retries failed starts or
-crashes with bounded backoff. The defaults are a 10-second startup wait, up to
-two retries, and a five-minute idle timeout. Use `--ready-seconds`,
+The supervisor publishes lifecycle metadata for managed status and stop. Manual
+workers remain compatible with the legacy authenticated status manifest; they
+do not publish supervisor lifecycle metadata. The supervisor waits for readiness
+on each launch and retries failed starts or crashes with bounded backoff. The
+defaults are a 10-second startup wait, up to two retries, and a five-minute idle
+timeout. Use `--ready-seconds`,
 `--restart-limit`, or `--idle-seconds` to tune these limits. Diagnostic checks
 and unauthenticated traffic do not extend the idle timeout. A clean idle exit
 ends the foreground supervisor. To launch from an existing service facility,

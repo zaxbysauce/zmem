@@ -28,7 +28,10 @@ class WorkerError(RuntimeError):
 
 
 class WorkerManifestError(WorkerError):
-    """An authenticated legacy status result advertised an incompatible identity."""
+    """An authenticated legacy manifest failed validation or had incompatible identity.
+
+    ``protocol-error`` is retained as the public reason for validation failures.
+    """
 
 
 def runtime_path() -> Path:
@@ -84,8 +87,10 @@ def _load_endpoint(deadline: float, directory: Path | None = None) -> tuple[int,
     return record
 
 
-def request(op: str, text: str | None = None, *, endpoint: tuple[int, bytes] | None = None):
-    deadline = time.monotonic() + REQUEST_TIMEOUT
+def request(op: str, text: str | None = None, *, endpoint: tuple[int, bytes] | None = None,
+            deadline: float | None = None):
+    request_deadline = time.monotonic() + REQUEST_TIMEOUT
+    deadline = request_deadline if deadline is None else min(request_deadline, deadline)
     request_id = secrets.token_hex(16)
     body = {"id": request_id, "op": op}
     try:

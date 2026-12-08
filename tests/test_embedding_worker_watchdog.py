@@ -88,8 +88,11 @@ class WatchdogIsolationTests(LifecycleTestCase):
             else:
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
-                    stat = Path("/proc") / str(child_pid) / "stat"
-                    if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    try:
+                        stat = (Path("/proc") / str(child_pid) / "stat").read_text()
+                    except FileNotFoundError:
+                        break
+                    if stat.rsplit(")", 1)[1].split()[0] == "Z":
                         break
                     time.sleep(0.02)
                 else:

@@ -30,27 +30,35 @@ def control_path() -> Path:
     return runtime.with_name(runtime.name + ".supervisor")
 
 
-def _endpoint(directory=None):
-    return client._load_endpoint(time.monotonic() + client.REQUEST_TIMEOUT, directory)
+def _endpoint(directory=None, *, deadline=None):
+    request_deadline = time.monotonic() + client.REQUEST_TIMEOUT
+    if deadline is not None:
+        request_deadline = min(request_deadline, deadline)
+    return client._load_endpoint(request_deadline, directory)
 
 
-def _worker_status(endpoint):
+def _worker_status(endpoint, *, deadline=None):
+    options = {} if deadline is None else {"deadline": deadline}
     try:
-        return {"status": "ready", **client.request("lifecycle-status", endpoint=endpoint)}
+        return {"status": "ready", **client.request("lifecycle-status", endpoint=endpoint, **options)}
     except client.WorkerError as exc:
         if exc.code != "invalid-request":
             raise
     # An older authenticated peer may only implement manual status.
     try:
-        manifest = client.request("status", endpoint=endpoint)
+        manifest = client.request("status", endpoint=endpoint, **options)
     except client.WorkerManifestError as exc:
         raise client.WorkerError("incompatible") from exc
     return {"status": "manual", "manifest": manifest}
 
 
-def status():
+def status(*, deadline=None):
     try:
-        return _worker_status(_endpoint())
+        if deadline is None:
+            return _worker_status(_endpoint())
+        return _worker_status(_endpoint(deadline=deadline), deadline=deadline)
+    except TimeoutError:
+        return {"status": "unavailable"}
     except client.WorkerError as exc:
         if exc.code == "incompatible":
             return {"status": "incompatible"}
@@ -187,14 +195,47 @@ def _report_existing(state=None):
     return 1
 
 
+def _lock_is_held(exc):
+    return exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) or getattr(exc, "winerror", None) == 33
+
+
+def _supervisor_is_active():
+    try:
+        # Probe the existing lock only. Never publish or take over here.
+        with RuntimeDirectory(control_path(), lock_existing=True):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if _lock_is_held(exc):
+            return True
+        raise
+
+
+def _wait_for_existing(ready):
+    deadline = time.monotonic() + ready
+    state = {"status": "unavailable"}
+    while time.monotonic() < deadline:
+        state = status(deadline=deadline)
+        if state["status"] != "unavailable" or "reason" in state:
+            break
+        if not _supervisor_is_active():
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_SECONDS, remaining))
+    return _report_existing(state)
+
+
 def supervise(idle, ready, restart_limit):
     with ExitStack() as stack:
         try:
             runtime = stack.enter_context(RuntimeDirectory(control_path(), create=True))
         except OSError as exc:
-            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) and getattr(exc, "winerror", None) != 33:
+            if not _lock_is_held(exc):
                 raise
-            return _report_existing()
+            return _wait_for_existing(ready)
         # Recheck after taking the supervisor lock. Worker locking is still
         # necessary because old/manual launchers do not take the supervisor lock.
         state = status()
