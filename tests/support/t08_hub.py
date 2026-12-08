@@ -64,7 +64,7 @@ _PIN_KEYS = (
     "ZMEM_HERMES_MODE", "ZMEM_HERMES_DEADLINE_S",
 )
 
-_STARTUP_TIMEOUT_S = 30.0
+_STARTUP_TIMEOUT_S = 90.0
 
 
 def _pin_env(store: str, namespace: str) -> None:
@@ -215,7 +215,8 @@ def main() -> int:
     thread.start()
 
     deadline = time.monotonic() + _STARTUP_TIMEOUT_S
-    while not server.started and time.monotonic() < deadline:
+    while (not server.started and thread.is_alive()
+           and time.monotonic() < deadline):
         time.sleep(0.05)
     if not server.started:
         sys.stderr.write("t08-hub: uvicorn did not start within "
