@@ -11,7 +11,39 @@ carries plaintext, so keep the listener local to the host.
 ## Start and connect
 
 Use the Python interpreter and pinned model artifacts that already work for
-local embeddings on this host. Start the worker from your installed zmem directory.
+local embeddings on this host. Start the supervisor in a foreground terminal
+outside the coding host's hook process tree, from your installed zmem directory.
+
+```text
+python skills/memory/scripts/embedding_service.py supervise
+```
+
+In a separate terminal, check the managed worker:
+
+```text
+python skills/memory/scripts/embedding_service.py status
+```
+
+Run status in a separate terminal. It checks the authenticated worker and
+reports its generation, process ID, uptime, active requests, and model identity.
+Multiple compatible clients under the same OS account can share one worker
+across installed caches. An incompatible client reports that status and leaves
+the running worker in place.
+
+The supervisor publishes lifecycle metadata for managed status and stop. Manual
+workers remain compatible with the legacy authenticated status manifest; they
+do not publish supervisor lifecycle metadata. The supervisor waits for readiness
+on each launch and retries failed starts or crashes with bounded backoff. The
+defaults are a 10-second startup wait, up to two retries, and a five-minute idle
+timeout. Use `--ready-seconds`,
+`--restart-limit`, or `--idle-seconds` to tune these limits. Diagnostic checks
+and unauthenticated traffic do not extend the idle timeout. A clean idle exit
+ends the foreground supervisor. To launch from an existing service facility,
+point it at this same foreground command. ZMem hooks do not spawn or wait for
+a persistent worker.
+
+If your host only offers transient hooks and you do not use an independent
+launcher, the manual foreground mode remains available:
 
 ```text
 python skills/memory/scripts/embedding_worker.py serve
@@ -45,11 +77,15 @@ The worker caps pending connections and runs one inference at a time. Recall
 can fall back during local contention. If `protocol-error` persists after an
 upgrade, restart the worker from the same installation as the recall client.
 
-Use `python skills/memory/scripts/embedding_worker.py stop` from the same account
-to stop the foreground service. The owning account can request both status
-and shutdown. Ctrl+C in the foreground shell also stops it.
-The client stops waiting at its deadline. Shutdown waits for any inference
-already running in the native runtime to return.
+Use `python skills/memory/scripts/embedding_service.py stop` to stop the
+managed supervisor, including while it is starting or waiting to retry.
+It allows up to four seconds for accepted inference to drain, then terminates
+only its own child if needed. `uninstall` is idempotent and stops the same
+managed instance. The database, models, profiles, and other workers stay in
+place. The private lock files remain so concurrent invocations lock the same
+objects. For manual mode, use `embedding_worker.py stop` or Ctrl+C in its
+foreground terminal. Manual shutdown waits for inference already running in
+the native runtime to return.
 
 ### Local capture backlog
 
@@ -79,7 +115,10 @@ The default is `~/.zmem-embedding-worker`. To use a different local runtime
 directory, set `ZMEM_EMBEDDING_WORKER_DIR` to the same absolute path on server and
 client. The worker prepares a private directory and publishes a per-start secret
 and loopback port there. Keep that directory private to the owning OS account.
-A second start in the same directory fails while the owner holds its lock.
+The supervisor stores its separate control endpoint in the private sibling
+with the `.supervisor` suffix. Set the same runtime override in every cache and
+terminal that uses the workers. A second manual start cannot take over a live
+worker's lock.
 On POSIX, use the real path to the runtime directory. Every component must be
 a directory rather than a symbolic link.
 On Windows, a brief `unsafe-runtime-directory` during a restart can mean that

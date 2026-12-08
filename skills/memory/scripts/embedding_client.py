@@ -27,6 +27,13 @@ class WorkerError(RuntimeError):
         super().__init__(code)
 
 
+class WorkerManifestError(WorkerError):
+    """An authenticated legacy manifest failed validation or had incompatible identity.
+
+    ``protocol-error`` is retained as the public reason for validation failures.
+    """
+
+
 def runtime_path() -> Path:
     override = os.environ.get("ZMEM_EMBEDDING_WORKER_DIR")
     if override:
@@ -37,14 +44,14 @@ def runtime_path() -> Path:
     return Path.home() / ".zmem-embedding-worker"
 
 
-def _load_endpoint(deadline: float) -> tuple[int, bytes]:
+def _load_endpoint(deadline: float, directory: Path | None = None) -> tuple[int, bytes]:
     if not _discovery_slot.acquire(blocking=False):
         raise WorkerError("discovery-busy")
     result = queue.Queue(maxsize=1)
 
     def discover() -> None:
         try:
-            with RuntimeDirectory(runtime_path()) as runtime:
+            with RuntimeDirectory(directory if directory is not None else runtime_path()) as runtime:
                 record = runtime.read()
             if not isinstance(record, dict) or set(record) != {"port", "secret"}:
                 raise WorkerError("invalid-discovery")
@@ -80,12 +87,14 @@ def _load_endpoint(deadline: float) -> tuple[int, bytes]:
     return record
 
 
-def request(op: str, text: str | None = None):
-    deadline = time.monotonic() + REQUEST_TIMEOUT
+def request(op: str, text: str | None = None, *, endpoint: tuple[int, bytes] | None = None,
+            deadline: float | None = None):
+    request_deadline = time.monotonic() + REQUEST_TIMEOUT
+    deadline = request_deadline if deadline is None else min(request_deadline, deadline)
     request_id = secrets.token_hex(16)
     body = {"id": request_id, "op": op}
     try:
-        if op in ("embed", "status"):
+        if op in ("embed", "status", "lifecycle-status"):
             profile = embed_profiles.resolve_active_profile()
             body["profile"] = profile
         if op == "embed":
@@ -94,7 +103,7 @@ def request(op: str, text: str | None = None):
             if len(text.encode("utf-8")) > MAX_QUERY_BYTES:
                 raise WorkerError("query-too-large")
             body["text"] = text
-        port, key = _load_endpoint(deadline)
+        port, key = endpoint if endpoint is not None else _load_endpoint(deadline)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(wire.remaining(deadline))
             sock.connect(("127.0.0.1", port))
@@ -120,7 +129,24 @@ def request(op: str, text: str | None = None):
             wire.remaining(deadline)
             return blob
         if op == "status":
-            value = embedding_identity.validate_manifest(value, profile)
+            try:
+                value = embedding_identity.validate_manifest(value, profile)
+            except wire.ProtocolError as exc:
+                raise WorkerManifestError("protocol-error") from exc
+        if op == "lifecycle-status":
+            if (set(value) != {"manifest", "generation", "worker_pid", "uptime_s", "active"}
+                    or not isinstance(value["generation"], str)
+                    or len(value["generation"]) != 32
+                    or any(ch not in "0123456789abcdef" for ch in value["generation"])
+                    or type(value["worker_pid"]) is not int or value["worker_pid"] <= 0
+                    or type(value["uptime_s"]) not in (int, float)
+                    or not 0 <= value["uptime_s"] < float("inf")
+                    or type(value["active"]) is not int or value["active"] < 0):
+                raise WorkerError("invalid-response")
+            try:
+                embedding_identity.validate_manifest(value["manifest"], profile)
+            except wire.ProtocolError as exc:
+                raise WorkerError("incompatible") from exc
         wire.remaining(deadline)
         return value
     except TimeoutError as exc:

@@ -8,6 +8,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+- Add an opt-in foreground embedding worker supervisor with compatible-client
+  sharing, bounded restarts and idle shutdown, and authenticated lifecycle
+  control (#478).
 - Opt-in managed vector providers bind hub embeddings and reranking to pinned
   model spaces. Operators can enroll local CPU, GPU, or authenticated remote
   backends and rebuild or roll back the live vector index (#558).

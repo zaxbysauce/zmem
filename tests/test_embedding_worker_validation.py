@@ -20,12 +20,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/memory/scri
 import embedding_client as client
 import embedding_identity as identity
 import embedding_protocol as wire
+import embedding_service as service
 from embedding_runtime_dir import RuntimeDirectory
 from embedding_worker import Worker
 
 
 class WorkerValidationTests(unittest.TestCase):
-    def _signed_result(self, reply):
+    def _signed_result(self, reply, *, call=None, requests=1, profile="fake"):
         with tempfile.TemporaryDirectory(prefix="zmem-worker-response-") as temp:
             directory = Path(temp) / "runtime"
             key = b"v" * 32
@@ -37,20 +38,23 @@ class WorkerValidationTests(unittest.TestCase):
 
                 def respond():
                     try:
-                        conn, _ = listener.accept()
-                        with conn:
-                            body, context, end = wire.receive_request(conn, key, time.monotonic() + 2)
-                            wire.send_response(conn, context, reply(body), end)
+                        for _ in range(requests):
+                            conn, _ = listener.accept()
+                            with conn:
+                                body, context, end = wire.receive_request(conn, key, time.monotonic() + 2)
+                                wire.send_response(conn, context, reply(body), end)
                     except Exception as exc:
                         server_errors.append(exc)
 
                 listener.settimeout(2)
                 thread = threading.Thread(target=respond)
                 thread.start()
-                env = {"ZMEM_EMBED_PROFILE": "fake", "ZMEM_EMBEDDING_WORKER_DIR": str(directory)}
+                env = {"ZMEM_EMBED_PROFILE": profile, "ZMEM_EMBEDDING_WORKER_DIR": str(directory)}
                 try:
                     with patch.dict(os.environ, env):
-                        return client.request("embed", "synthetic query")
+                        if call is None:
+                            return client.request("embed", "synthetic query")
+                        return call()
                 finally:
                     thread.join(timeout=3)
                     runtime.remove()
@@ -65,6 +69,20 @@ class WorkerValidationTests(unittest.TestCase):
             "vector": base64.b64encode(blob if blob is not None else struct.pack("<16f", *([1.0] * 16))).decode(),
         }
         return {"id": body["id"], "result": result}
+
+    def test_legacy_worker_identity_status(self):
+        for runtime, expected in (("1.26.0", "incompatible"), ("1.27.0", "manual")):
+            with self.subTest(runtime=runtime):
+                def reply(body):
+                    if body["op"] == "lifecycle-status":
+                        return {"id": body["id"], "error": "invalid-request"}
+                    self.assertEqual(body["op"], "status")
+                    manifest = {**identity.expected_manifest("minilm"), "runtime": runtime}
+                    return {"id": body["id"], "result": manifest}
+
+                with patch.object(identity.metadata, "version", return_value="1.27.0"):
+                    result = self._signed_result(reply, call=service.status, requests=2, profile="minilm")
+                self.assertEqual(result["status"], expected)
 
     def test_signed_wrong_request_id_refused(self):
         def wrong_id(body):
