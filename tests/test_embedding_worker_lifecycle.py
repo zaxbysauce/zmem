@@ -1,7 +1,9 @@
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,25 @@ class LifecycleTestCase(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         self.supervisor.kill()
                         self.supervisor.wait(timeout=5)
+        self.wait_for_worker_runtime_release()
+
+    def wait_for_worker_runtime_release(self):
+        # Terminating the supervisor closes the worker's lifeline. Give the
+        # worker time to drain before TemporaryDirectory removes its lock.
+        runtime_dir = runpy.run_path(str(SCRIPTS / "embedding_runtime_dir.py"))["RuntimeDirectory"]
+        path = Path(self.env["ZMEM_EMBEDDING_WORKER_DIR"])
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            try:
+                with runtime_dir(path, lock_existing=True):
+                    return
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) and getattr(exc, "winerror", None) != 33:
+                    raise
+            time.sleep(0.05)
+        self.fail("worker retained its runtime lock after supervisor exit")
 
 
 class OwnershipTests(LifecycleTestCase):
@@ -207,7 +228,6 @@ class LifecycleAcceptanceTests(LifecycleTestCase):
     def test_idle_ignores_status_and_unauthenticated_traffic(self):
         import socket
         worker = self.start_manual(SCRIPTS, "--idle-seconds", "1")
-        import runpy
         runtime_dir = runpy.run_path(str(SCRIPTS / "embedding_runtime_dir.py"))["RuntimeDirectory"]
         with runtime_dir(Path(self.env["ZMEM_EMBEDDING_WORKER_DIR"])) as runtime:
             port = runtime.read()["port"]
