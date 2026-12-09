@@ -630,12 +630,19 @@ def test_run_local_forwards_precision_to_loader(monkeypatch):
 
     seen = []
 
+    class _StubArray:
+        size = 0
+
+    class _FakeNumpy:
+        @staticmethod
+        def asarray(output):
+            return _StubArray()
+
     class _StubSession:
         def run(self, _output_names, _feed):
-            import numpy as np
+            return [object()]
 
-            return [np.zeros((2, 2), dtype=np.float32)]
-
+    monkeypatch.setitem(sys.modules, "numpy", _FakeNumpy)
     monkeypatch.setattr(local, "_load", lambda *args, **kwargs: (
         seen.append((args, kwargs)) or (_StubSession(), object())
     ))
