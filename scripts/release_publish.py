@@ -120,10 +120,12 @@ class GitHubClient:
         self.repo = repo
         self.token = token
         self.target = None
+        self._created_draft = None
         self.opener = build_opener(_NoRedirect())
 
     def bind_target(self, target):
         self.target = target
+        self._created_draft = None
 
     def request(self, relative_path, method="GET", payload=None, *, missing_ok=False, upload=False, content_type=None):
         if not isinstance(relative_path, str) or not relative_path.startswith("/") or relative_path.startswith("//"):
@@ -269,6 +271,29 @@ class GitHubClient:
                 raise
 
     def get_release(self, tag):
+        if self._created_draft is not None and self._created_draft["tag_name"] == tag:
+            created = self._created_draft
+            release_id = created["id"]
+            # A new draft may lag in repository-wide listings. Its creation
+            # response supplies the numeric identity for upload and promotion.
+            endpoint = f"/repos/{self.repo}/releases/{release_id}"
+            for attempt in range(3):
+                release = self.request(endpoint, missing_ok=True)
+                if release is not None:
+                    break
+                if attempt < 2:
+                    time.sleep(1)
+            if (not isinstance(release, dict)
+                    or type(release.get("id")) is not int
+                    or release["id"] != release_id
+                    or release.get("tag_name") != tag
+                    or type(release.get("draft")) is not bool):
+                raise ReleaseError("Created release identity changed during publication")
+            if release["draft"] and any(
+                release.get(key) != created[key] for key in ("name", "body", "target_commitish")
+            ):
+                raise ReleaseError("Created release draft metadata changed during publication")
+            return self._with_assets(release)
         published = self.get_published_release(tag)
         if published is not None:
             return published
@@ -337,17 +362,21 @@ class GitHubClient:
             notes = _bytes(notes_path, MAX_RESPONSE).decode("utf-8")
         except UnicodeError as exc:
             raise ReleaseError("Release notes are not UTF-8") from exc
-        self.request(
-            f"/repos/{self.repo}/releases",
-            "POST",
-            {
-                "tag_name": tag,
-                "target_commitish": self.target,
-                "name": title,
-                "body": notes,
-                "draft": True,
-            },
-        )
+        intended = {
+            "tag_name": tag,
+            "target_commitish": self.target,
+            "name": title,
+            "body": notes,
+            "draft": True,
+        }
+        release = self.request(f"/repos/{self.repo}/releases", "POST", intended)
+        if (not isinstance(release, dict)
+                or type(release.get("id")) is not int
+                or release["id"] < 1
+                or release.get("draft") is not True
+                or any(release.get(key) != value for key, value in intended.items())):
+            raise ReleaseError("GitHub did not confirm the intended release draft")
+        self._created_draft = {"id": release["id"], **intended}
 
     def upload_asset(self, tag, asset_path):
         self._check_target(tag)
