@@ -257,6 +257,7 @@ def _comparison_report(
             # executed — set by the worker from the env it pinned, so the
             # report can never name a provider the arm did not run.
             "embedding_profile": result.get("embedding_profile"),
+            "space_marker": result.get("space_marker"),
             "peak_rss_mb": result.get("peak_rss_mb"),
             "ingest_bytes": result.get("ingest_bytes"),
             "setup_bytes": result.get("setup_bytes"),

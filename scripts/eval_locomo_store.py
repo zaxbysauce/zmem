@@ -223,13 +223,13 @@ def retrieve(
                             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     # Strict import preserves source IDs and avoids add-time link generation.
                     if comparison_arm == "hybrid":
-                        if profile == "fake":
+                        if profile in ("fake", "managed"):
                             # Issue #558 R1: the fake arm's rows must carry
-                            # REAL fake-profile embeddings at write time, so
-                            # the reported identity is the executed identity
-                            # end to end (write-time embedding, not a
-                            # lexical ingest mislabeled afterwards).
-                            os.environ["ZMEM_EMBED_PROFILE"] = "fake"
+                            # REAL fake-profile embeddings at write time; the
+                            # managed arm embeds through its provider config
+                            # the same way — the reported identity is the
+                            # executed identity end to end (R5 delta).
+                            os.environ["ZMEM_EMBED_PROFILE"] = profile
                             os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
                         else:
                             os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
@@ -245,25 +245,30 @@ def retrieve(
                     if stored != expected:
                         raise RuntimeError("LoCoMo strict import did not preserve all turn IDs and content")
 
-                    if comparison_arm == "hybrid" and profile != "fake":
+                    if comparison_arm == "hybrid" and profile not in ("fake",):
                         # Keep ingestion deterministic and lexical, then use the
-                        # store's existing re-embed batch path against the
-                        # explicitly pinned, read-only model directory. The
-                        # artifact-free fake profile skips this step: its
-                        # ingest-time embeddings ARE its lane (issue #558 C3).
+                        # store's existing re-embed batch path. Artifact-backed
+                        # profiles pin the read-only model directory; the
+                        # managed profile resolves through its provider
+                        # configuration instead (issue #558 C3/R5). The fake
+                        # profile skips this step: its ingest-time embeddings
+                        # ARE its lane.
                         from embeddings import availability_status
 
                         os.environ["ZMEM_EMBED_PROFILE"] = profile
-                        os.environ["ZMEM_MODELS_DIR"] = str(
-                            Path(model_dir).expanduser().resolve()
-                        )
+                        if profile == "managed":
+                            os.environ.pop("ZMEM_MODELS_DIR", None)
+                        else:
+                            os.environ["ZMEM_MODELS_DIR"] = str(
+                                Path(model_dir).expanduser().resolve()
+                            )
                         model_status = availability_status()
                         if model_status.get("available") is not True:
                             reason = str(model_status.get("reason") or "unavailable")
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    f"configured minilm model unavailable: {reason}; "
+                                    f"configured embedding model unavailable: {reason}; "
                                     "automatic downloads are disabled"
                                 ),
                                 "observations": [],
@@ -276,7 +281,7 @@ def retrieve(
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    "configured minilm vectors could not be prepared "
+                                    "configured embedding vectors could not be prepared "
                                     f"({type(exc).__name__})"
                                 ),
                                 "observations": [],
