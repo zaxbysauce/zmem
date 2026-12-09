@@ -2,6 +2,10 @@ name: Release Please proposal
 
 on:
   workflow_call:
+    inputs:
+      verified_sha:
+        required: true
+        type: string
     secrets:
       RELEASE_APP_PRIVATE_KEY:
         required: false
@@ -33,6 +37,13 @@ jobs:
             exit 1
           fi
 
+      - name: Checkout the publisher-verified revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.verified_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Create repository-scoped release App token
         id: app-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -41,6 +52,13 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+
+      - name: Reconcile labels on verified published releases
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          VERIFIED_SHA: ${{ inputs.verified_sha }}
+        run: python -m scripts.release_candidates --reconcile-labels "$VERIFIED_SHA"
 
       - name: Open or update the manifest release PR only
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1

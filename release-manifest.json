@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c9f8cf1557c24c716f135c2ae6edb08d96d5d2118dee6d3ee82a2987348373f4",
+  "digest": "849c9dbdf0975f7a82666dbc0a2e76a0cbbe4b21f6aba324483f6034cb645066",
   "files": {
     ".agents/plugins/marketplace.json": "ce79d4588f7fb58f2f97f08867935a5cbf612284d236aa743404a78b59aa8436",
     ".claude-plugin/marketplace.json": "43742ad4936e8987664d16bea7eeaa85e0e28d42ecfdef6d2b2acebc32a126f2",
@@ -94,9 +94,9 @@
     "scripts/refresh-report-schema.json": "a2105db8ca57a6e860c35bf25a6e8f943b70c0f3abaf65fcf2803d9d99b01bea",
     "scripts/refresh_hosts.py": "217b07990b3b40481bc598647bbd4edcee557c5467f5c36a07999d77a777fc1c",
     "scripts/register_closeout_hooks.py": "3b5bead6371e470565b5c5de8870b20cb227dffd994eb066a204023c99015c95",
-    "scripts/release_candidates.py": "0095b0b0c5d7fe7d3f1477e1691c6e2cccbb7decf36cb72c8401713687eb4de6",
+    "scripts/release_candidates.py": "8d790edb7b9bd2ba142d6304c270b28b402f9f119e80ae3988d8fd75041e8e7c",
     "scripts/release_gate.py": "bdf6880ba6de1e5e549fe951f0c39ddc51fbc3609744e339fc1cc79de886b257",
-    "scripts/release_publish.py": "2e97e4d1ca1d1a74d15ace6aa6991cfc28ae0b51dd65ae000903a34dc2062161",
+    "scripts/release_publish.py": "6406ab13c31a7caa970b4192286d589a0df115235cd702143496e0039dc36d77",
     "scripts/update_launcher_pins.py": "30d187036e71b7b1d8adb6422652d4d68f771b7616f313876a8a16335ea9554f",
     "skills/closeout-remote/SKILL.md": "448390f2a139e3e2b0f1ff8041915f74e9236e73f3c41f61bf5fd8fb634a974c",
     "skills/closeout/SKILL.md": "7f2f251a0dc33a0a054ea36705b5395b4c3f7daff18a8d0878442f07526eedda",

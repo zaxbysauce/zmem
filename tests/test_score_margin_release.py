@@ -30,33 +30,28 @@ RELEASE_SECTION_RE = re.compile(
 )
 RELEASE_GATE = REPO_ROOT / "scripts" / "release_gate.py"
 
-CHANGELOG_RELEASE_RE = re.compile(
-    r"^## \[(?P<version>\d+\.\d+\.\d+)\]"
-    r"(?:\([^\n]+\)[ \t]+\((?P<linked_date>\d{4}-\d{2}-\d{2})\)"
-    r"|[ \t]*[-—][ \t]*(?P<legacy_date>\d{4}-\d{2}-\d{2}))[ \t]*$",
-    re.MULTILINE,
-)
-
-
-def _latest_dated_changelog_version() -> str:
-    """Derive the current release independently from release-manifest.json."""
-    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    releases = list(CHANGELOG_RELEASE_RE.finditer(changelog))
-    if not releases:
-        raise AssertionError("CHANGELOG.md has no dated release heading")
-    latest = max(
-        releases,
-        key=lambda match: (
-            match.group("linked_date") or match.group("legacy_date"),
-            tuple(int(part) for part in match.group("version").split(".")),
-        ),
-    )
-    return latest.group("version")
-
 _SPEC = importlib.util.spec_from_file_location("zmem_release_gate", RELEASE_GATE)
 assert _SPEC and _SPEC.loader
 gate = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(gate)
+
+
+def _latest_dated_changelog_version() -> str:
+    """Derive the current dated release through the production heading parser."""
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    releases = []
+    for match in gate.SECTION_RE.finditer(changelog):
+        heading = changelog[match.start():match.end()]
+        date_match = re.search(r"(?P<date>\d{4}-\d{2}-\d{2})\)?\s*$", heading)
+        if date_match:
+            releases.append((
+                date_match.group("date"),
+                tuple(int(part) for part in match.group(1).split(".")),
+                match.group(1),
+            ))
+    if not releases:
+        raise AssertionError("CHANGELOG.md has no dated release heading")
+    return max(releases)[2]
 
 
 class ScoreMarginReleaseAcceptanceTest(unittest.TestCase):
