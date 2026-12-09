@@ -129,6 +129,7 @@ class Backend:
     ca_file: str | None = None
     allow_private_http: bool = False
     timeout_ms: int = 2000
+    precision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,8 +166,17 @@ def _backend(value):
         raise ProviderError("invalid provider backend")
     device = value.get("device")
     if device in ("cpu", "gpu"):
-        _shape(value, ("device", "model_file", "tokenizer_file"))
-        return Backend(device, str(_path(value["model_file"])), str(_path(value["tokenizer_file"])))
+        precision = value.get("precision")
+        expected_fields = ("device", "model_file", "tokenizer_file")
+        if precision is not None:
+            if device != "gpu" or precision != "f32":
+                raise ProviderError("precision override requires GPU f32")
+            expected_fields += ("precision",)
+        _shape(value, expected_fields)
+        return Backend(
+            device, str(_path(value["model_file"])), str(_path(value["tokenizer_file"])),
+            precision=precision,
+        )
     if device != "remote":
         raise ProviderError("unknown provider device")
     _shape(value, ("device", "url", "token_env", "ca_file", "allow_private_http", "timeout_ms"))
@@ -188,8 +198,13 @@ def _provider(family, value):
     fallback = _backend(value["fallback"]) if value["fallback"] is not None else None
     if fallback is not None and fallback.device != "cpu":
         raise ProviderError("managed fallback must be local CPU")
+    backend = _backend(value["backend"])
+    if backend.precision is not None and family != "reranking":
+        raise ProviderError("precision override is only supported for reranking")
+    if fallback is not None and fallback.precision is not None:
+        raise ProviderError("managed fallback cannot override precision")
     return Provider(
-        _space(family, value["space"]), _backend(value["backend"]), fallback,
+        _space(family, value["space"]), backend, fallback,
         _path(value["fixture_path"]), _digest(value["fixture_sha256"]),
     )
 
@@ -304,6 +319,7 @@ def _execute(space, backend, kind, items):
                 model_sha256=space.model_sha256, tokenizer_sha256=space.tokenizer_sha256,
                 device=backend.device, max_tokens=space.max_tokens, pooling=space.pooling,
                 dimensions=space.dimensions, kind=kind, inputs=inputs,
+                precision=backend.precision,
             )
         except LocalProviderError:
             raise ProviderError("local provider request failed") from None
