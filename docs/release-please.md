@@ -60,7 +60,9 @@ release, set the repository Actions variable `ZMEM_RELEASE_PREP_PAUSED` to
 `true` and let any in-flight proposal run finish. Leave it paused through
 merge. Publication continues during preparation. After publication succeeds,
 remove the variable and dispatch the `Release` workflow on `main` to resume
-proposal updates.
+proposal updates. Before proposing the next release, the App clears the
+pending label on a managed release PR only after verifying the published tag
+and manifest asset against its exact merge commit.
 
 1. Preserve the changelog preamble. Move curated notes for this cut into the
    generated release section and retain the remaining notes under
