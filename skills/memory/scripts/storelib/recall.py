@@ -6913,10 +6913,13 @@ def stats(conn):
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name='memory_vec'").fetchone() is not None
         rev_rows = conn.execute(
-            "SELECT COALESCE(embedding_model, '') AS revision, count(*) AS c, "
+            "SELECT COALESCE(embedding_model, '') AS revision, "
+            "SUM(CASE WHEN superseded_at IS NULL THEN 1 ELSE 0 END) AS c, "
+            "SUM(CASE WHEN superseded_at IS NOT NULL THEN 1 ELSE 0 END) AS sup, "
             "COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
-            " AND length(embedding) > 0 THEN 1 ELSE 0 END), 0) AS blobs "
-            "FROM memory WHERE superseded_at IS NULL "
+            " AND length(embedding) > 0 AND superseded_at IS NULL "
+            " THEN 1 ELSE 0 END), 0) AS blobs "
+            "FROM memory "
             "GROUP BY COALESCE(embedding_model, '') ORDER BY revision").fetchall()
         if rev_rows:
             print("embedding revisions (live):")
@@ -6936,11 +6939,13 @@ def stats(conn):
                         " WHERE mv.memory_id=m.id)",
                         (r["revision"],)).fetchone()["c"]
                     missing = r["blobs"] - native
-                    print(f"  revision {label}: {r['c']} live rows, "
+                    print(f"  revision {label}: {r['c']} live rows "
+                          f"({r['sup']} superseded), "
                           f"{r['blobs']} with blob, {missing} missing "
                           f"native index entry")
                 else:
-                    print(f"  revision {label}: {r['c']} live rows, "
+                    print(f"  revision {label}: {r['c']} live rows "
+                          f"({r['sup']} superseded), "
                           f"{r['blobs']} with blob, native index absent "
                           f"({r['blobs']} missing native index entry)")
     except sqlite3.Error:

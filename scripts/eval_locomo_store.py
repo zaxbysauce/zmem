@@ -35,7 +35,8 @@ def _peak_rss_mb() -> float:
     """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
 
     POSIX: ru_maxrss (KB); Windows: GetProcessMemoryInfo PeakWorkingSetSize.
-    0.0 when the platform probe is unavailable, so the cost stays numeric."""
+    None when the platform probe is unavailable (honest absence, never a
+    fake zero)."""
     try:
         import resource
 
@@ -61,15 +62,29 @@ def _peak_rss_mb() -> float:
                 ("PeakPagefileUsage", ctypes.c_size_t),
             ]
 
+        # Issue #558 FC-3: 64-bit call needs explicit restype/argtypes and a
+        # real process handle; a failed probe returns None (never a fake 0).
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(_PMC)
         handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(
+        if handle and handle != -1 and psapi.GetProcessMemoryInfo(
                 handle, ctypes.byref(pmc), pmc.cb):
             return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
+        handle_real = ctypes.windll.kernel32.OpenProcess(0x0400, False, os.getpid())
+        if handle_real:
+            try:
+                if psapi.GetProcessMemoryInfo(
+                        handle_real, ctypes.byref(pmc), pmc.cb):
+                    return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle_real)
     except Exception:  # noqa: BLE001
         pass
-    return 0.0
+    return None
 
 
 def retrieve(
@@ -91,7 +106,7 @@ def retrieve(
     if comparison_arm is not None and (type(token_budget) is not int or token_budget <= 0):
         raise ValueError("comparison token_budget must be a positive integer")
     if (comparison_arm == "hybrid" and model_dir is None
-            and embedding_profile not in (None, "fake")):
+            and embedding_profile not in (None, "fake", "managed")):
         # The fake profile needs no model artifacts; every real profile does
         # (issue #558 C3).
         return {
@@ -109,6 +124,11 @@ def retrieve(
         scratch = Path(directory)
         store = scratch / "store.sqlite"
         original_env = {key: value for key, value in os.environ.items() if key.startswith("ZMEM_")}
+        # Issue #558 FC-1: the managed profile only registers when
+        # ZMEM_PROVIDER_CONFIG is set; preserve it so --embedding-profile
+        # managed is selectable end to end.
+        provider_config_env = {key: value for key, value in os.environ.items()
+                               if key == "ZMEM_PROVIDER_CONFIG"}
         for key in original_env:
             del os.environ[key]
         profile = "locomo-lexical-only"
@@ -122,6 +142,7 @@ def retrieve(
             # before probing native model dependencies.
             ZMEM_EMBED_PROFILE=profile,
             ZMEM_TRANSPORT_MODE="local",
+            **provider_config_env,
         )
         if comparison_arm is not None:
             env_updates["ZMEM_INJECT_TOKEN_BUDGET"] = str(token_budget)
@@ -137,7 +158,7 @@ def retrieve(
                 # records, so a report label can never name a provider the
                 # arm did not run. Registered profiles only, fail-closed.
                 if embedding_profile is not None:
-                    if embedding_profile != "fake" and model_dir is None:
+                    if embedding_profile not in ("fake", "managed") and model_dir is None:
                         return {
                             "status": "unavailable",
                             "unavailable_reason": (
@@ -418,6 +439,14 @@ def retrieve(
                         observations.append(observation)
                     if comparison_arm is None:
                         return observations
+                    executed_marker = None
+                    if profile == "managed":
+                        try:
+                            from managed_provider import selected_embedding as _sel
+
+                            executed_marker = _sel().space.marker
+                        except Exception:  # noqa: BLE001
+                            executed_marker = None
                     return {
                         "status": "available",
                         "observations": observations,
@@ -427,7 +456,8 @@ def retrieve(
                         # (executed identity); transfer/setup bytes and
                         # peak RSS are the arm's own cost facts.
                         "embedding_profile": profile,
-                        "transfer_bytes": source.stat().st_size,
+                        "space_marker": executed_marker,
+                        "ingest_bytes": source.stat().st_size,
                         "setup_bytes": (
                             (Path(models_dir) / "minilm.onnx").stat().st_size
                             if profile == "minilm"
@@ -460,7 +490,7 @@ def retrieve_comparison_arm(
     if arm not in _COMPARISON_ARMS:
         raise ValueError(f"unknown comparison arm: {arm}")
     if (arm == "hybrid" and model_dir is None
-            and embedding_profile not in (None, "fake")):
+            and embedding_profile not in (None, "fake", "managed")):
         return {
             "status": "unavailable",
             "unavailable_reason": (

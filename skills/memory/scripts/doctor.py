@@ -7142,7 +7142,11 @@ def _verify_managed_backend() -> dict:
                 "detail": "enrollment canary passed"}
     except Exception as exc:  # noqa: BLE001
         detail = str(exc) or type(exc).__name__
-        status = "unreachable" if "timed out" in detail.lower() else "failed"
+        lowered = detail.lower()
+        if "timed out" in lowered or "refused" in lowered or "unreachable" in lowered:
+            status = "unreachable"
+        else:
+            status = "failed"
         return {"status": status, "detail": detail[:200]}
     finally:
         sys.path[:] = saved

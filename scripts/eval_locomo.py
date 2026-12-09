@@ -258,7 +258,7 @@ def _comparison_report(
             # report can never name a provider the arm did not run.
             "embedding_profile": result.get("embedding_profile"),
             "peak_rss_mb": result.get("peak_rss_mb"),
-            "transfer_bytes": result.get("transfer_bytes"),
+            "ingest_bytes": result.get("ingest_bytes"),
             "setup_bytes": result.get("setup_bytes"),
             "counts": top_k_report["counts"],
             "categories": top_k_report["categories"],
@@ -349,7 +349,8 @@ def main() -> int:
     parser.add_argument(
         "--embedding-profile", dest="embedding_profile",
         help="embedding profile for the hybrid comparison arm "
-             "(default: minilm; issue #558 provider-parameterized comparison)",
+             "(default: minilm with --model-dir, otherwise the artifact-free "
+             "fake profile; issue #558 provider-parameterized comparison)",
     )
     args = parser.parse_args()
     if not 1 <= args.top_k <= 50:

@@ -1969,7 +1969,12 @@ def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
             last_index = None
 
         backend_verify = None
-        if verify and st.get("profile") == "managed":
+        if verify and st.get("profile") != "managed":
+            # FC-4: an explicit --verify on a non-managed profile is
+            # acknowledged, never silently ignored.
+            backend_verify = {"status": "not-managed",
+                              "detail": "the embedding profile is not managed"}
+        elif verify and st.get("profile") == "managed":
             # Issue #558 (C2): on-demand re-verification of the ENROLLED
             # backend. Runs the real enrollment canary against the
             # configured backend (a remote stub sees the request), so the
@@ -1984,7 +1989,11 @@ def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
                 backend_verify = {"status": "verified", "detail": "enrollment canary passed"}
             except Exception as exc:  # noqa: BLE001
                 detail = str(exc) or type(exc).__name__
-                status = "unreachable" if "timed out" in detail.lower() else "failed"
+                lowered = detail.lower()
+                if "timed out" in lowered or "refused" in lowered or "unreachable" in lowered:
+                    status = "unreachable"
+                else:
+                    status = "failed"
                 backend_verify = {"status": status, "detail": detail[:200]}
         result = {
             "reason": reason,
@@ -2018,6 +2027,16 @@ def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
             try:
                 sys.stderr.write(
                     f"vector lane: degraded ({reason})\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        if backend_verify is not None:
+            # FC-4: the verdict appears on every output format that runs
+            # the canary (human line to stderr, JSON key in the payload).
+            try:
+                sys.stderr.write(
+                    f"backend verify: {backend_verify['status']} "
+                    f"({backend_verify['detail']})\n")
                 sys.stderr.flush()
             except Exception:
                 pass
