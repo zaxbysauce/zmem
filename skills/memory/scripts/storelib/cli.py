@@ -6030,7 +6030,7 @@ def main():
         except FileNotFoundError:
             print(f"[zmem] convention-drift: store not found: {STORE_PATH}", file=sys.stderr)
             sys.exit(2)
-        except (OSError, RuntimeError, sqlite3.Error) as exc:
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
                 exc = "scan reached its 10-second deadline while querying SQLite"
             print(f"[zmem] convention-drift: {exc}", file=sys.stderr)

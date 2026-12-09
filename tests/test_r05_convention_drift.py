@@ -253,6 +253,22 @@ cli.main()
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("store not found", result.stderr)
         self.assertFalse(Path(self.store_path).exists())
+    def test_filesystem_refusal_exits_cleanly(self):
+        env = self._env()
+        env["OneDrive"] = self._tmp
+        result = subprocess.run(
+            [sys.executable, str(STORE_PY), "convention-drift",
+             "--namespace", self.ns, "--json"],
+            cwd=self._tmp, stdin=subprocess.DEVNULL, env=env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("[zmem] convention-drift:", result.stderr)
+        self.assertIn("OneDrive", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertFalse(Path(self.store_path).exists())
+
     def test_newer_schema_is_refused_without_writes(self):
         self._seed_rows()
         self._seed_queue(CONTRADICTING_MESSAGE)
