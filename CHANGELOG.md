@@ -5,47 +5,9 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.166.0](https://github.com/zaxbysauce/zmem/compare/v0.165.0...v0.166.0) (2026-12-09)
-
-
-### Features
-
-* **capture:** durably queue interrupted local writes ([#578](https://github.com/zaxbysauce/zmem/issues/578)) ([9288a48](https://github.com/zaxbysauce/zmem/commit/9288a480466e0445507433c2de522c80a239f40a))
-* **capture:** replay local backlog during maintenance ([#580](https://github.com/zaxbysauce/zmem/issues/580)) ([2072a89](https://github.com/zaxbysauce/zmem/commit/2072a8925fede0abb262401afd6c540ce12055ee))
-* **embeddings:** add versioned managed inference providers ([#577](https://github.com/zaxbysauce/zmem/issues/577)) ([8000e97](https://github.com/zaxbysauce/zmem/commit/8000e97ee72ee5ddd8da3fbfa5167a9375277be8))
-* **embeddings:** supervise the local worker lifecycle ([#582](https://github.com/zaxbysauce/zmem/issues/582)) ([603420e](https://github.com/zaxbysauce/zmem/commit/603420eb93801ec7b8a980504f63af6020e0cc16))
-* **eval:** score official LoCoMo evidence separately from answers ([#516](https://github.com/zaxbysauce/zmem/issues/516)) ([#562](https://github.com/zaxbysauce/zmem/issues/562)) ([f7eb32a](https://github.com/zaxbysauce/zmem/commit/f7eb32a99dae799aa3130d0a28c97800f5305254))
-* **procedures:** gate skill installation on attributed evidence ([#568](https://github.com/zaxbysauce/zmem/issues/568)) ([7a56775](https://github.com/zaxbysauce/zmem/commit/7a56775ad79f8871fa2126a5001d08d86d287266))
-* **recall:** add an opt-in local embedding worker ([#475](https://github.com/zaxbysauce/zmem/issues/475)) ([#573](https://github.com/zaxbysauce/zmem/issues/573)) ([e9936e9](https://github.com/zaxbysauce/zmem/commit/e9936e969bc8957b74afa0552ce6a093ecbb1846))
-* **recall:** evaluate opt-in multi-hop evidence selection ([#575](https://github.com/zaxbysauce/zmem/issues/575)) ([fb816c3](https://github.com/zaxbysauce/zmem/commit/fb816c3d98d7e604b485d5e92eacfa1b248daf6f))
-* **recall:** gate passive recall and record scoped delivery evidence ([#563](https://github.com/zaxbysauce/zmem/issues/563)) ([d9cfc96](https://github.com/zaxbysauce/zmem/commit/d9cfc96731debc35530c892e28436c34d435832e))
-
-
-### Bug Fixes
-
-* **closeout:** bind requests and readback to the session and namespace ([#550](https://github.com/zaxbysauce/zmem/issues/550)) ([63684d7](https://github.com/zaxbysauce/zmem/commit/63684d723da536290d873b935c362137f3921fcb))
-* **memory,store:** collated [#530](https://github.com/zaxbysauce/zmem/issues/530) + [#538](https://github.com/zaxbysauce/zmem/issues/538) — prompt-assertion partition + content_norm heal lane ([#540](https://github.com/zaxbysauce/zmem/issues/540)) ([0ada1b8](https://github.com/zaxbysauce/zmem/commit/0ada1b83a59e1c233c8cbad280b8c1c81b7b4910))
-* **memory:** bound convention drift reads ([#583](https://github.com/zaxbysauce/zmem/issues/583)) ([a786fe6](https://github.com/zaxbysauce/zmem/commit/a786fe63887c835474503984fce14fe8a016a359))
-* **memory:** build the pre-tool recall query from the operation, not the raw command ([#536](https://github.com/zaxbysauce/zmem/issues/536)) ([d8d8c42](https://github.com/zaxbysauce/zmem/commit/d8d8c42511c0db1a213a56e39cdd7f66ce330b59))
-* **memory:** exclude quoted and pasted correction examples on every capture lane ([#574](https://github.com/zaxbysauce/zmem/issues/574)) ([874ba90](https://github.com/zaxbysauce/zmem/commit/874ba901f7c13565a7465c2586a66fd759d0711f))
-* **memory:** isolate capture tags and add scoped lexical consolidation ([2c905d6](https://github.com/zaxbysauce/zmem/commit/2c905d668190aa36f76f7bc2c2ee497df3dc40f3))
-* **memory:** preserve distinct capture identities ([#519](https://github.com/zaxbysauce/zmem/issues/519)) ([9745931](https://github.com/zaxbysauce/zmem/commit/97459317721d62c50c936848000400273d5cea87))
-* **memory:** preserve distinct capture identities through consolidation ([5f37ce4](https://github.com/zaxbysauce/zmem/commit/5f37ce48109f3d0ee619980aeaf46417cd5aadae))
-* **memory:** Workstream Y slots 1-3 — type admission + pool resilience, per-render fence identity, complete-row delivery ack + cross-prompt yield (issues [#510](https://github.com/zaxbysauce/zmem/issues/510) [#511](https://github.com/zaxbysauce/zmem/issues/511) [#501](https://github.com/zaxbysauce/zmem/issues/501)) ([5a5560b](https://github.com/zaxbysauce/zmem/commit/5a5560ba44dae468abf36b37caa0c6deb40f8bf5))
-* **opencode:** route memory through the fleet hub ([#555](https://github.com/zaxbysauce/zmem/issues/555)) ([#560](https://github.com/zaxbysauce/zmem/issues/560)) ([152c3e6](https://github.com/zaxbysauce/zmem/commit/152c3e6ebd3e75271c6f60e8a06e093b1d14b278))
-* **readonly:** bound memory during snapshot verification ([49eba6c](https://github.com/zaxbysauce/zmem/commit/49eba6c8ef4fd1b422156562c3a47214dc18bd7d))
-* **readonly:** bound memory during snapshot verification ([da28d6e](https://github.com/zaxbysauce/zmem/commit/da28d6ecee4a67cd51f01ee2d5b4bb34411a7795))
-* **redaction,import-store,schema:** non-ASCII redaction boundaries, WAL import, post-stamp NULL heal (issues [#523](https://github.com/zaxbysauce/zmem/issues/523) [#524](https://github.com/zaxbysauce/zmem/issues/524) [#527](https://github.com/zaxbysauce/zmem/issues/527)) ([#532](https://github.com/zaxbysauce/zmem/issues/532)) ([2c00f1a](https://github.com/zaxbysauce/zmem/commit/2c00f1a774f3fb690d1c4261dc6c79c6443351c7))
-* **redaction,source:** decode-colon Basic detection, identifier calibration, evidence-backed repair with trusted-source resolvers, scope-aware revisions ([#544](https://github.com/zaxbysauce/zmem/issues/544)) ([ccdc426](https://github.com/zaxbysauce/zmem/commit/ccdc4264a9a9bc12b449d8b0d28c4dd11fde3404))
-* **store,redaction:** heal stale post-stamp content_norm rows; linearize URL credential redaction (issues [#533](https://github.com/zaxbysauce/zmem/issues/533) [#535](https://github.com/zaxbysauce/zmem/issues/535)) ([#537](https://github.com/zaxbysauce/zmem/issues/537)) ([46e4866](https://github.com/zaxbysauce/zmem/commit/46e48662567cb79e79ad24710a264a78a26af575))
-* **store:** bound store-open repair and schema lock waits ([#549](https://github.com/zaxbysauce/zmem/issues/549)) ([32b30f7](https://github.com/zaxbysauce/zmem/commit/32b30f7a2473e1fab6e61007e2eb4fb5af4d9eae))
-* **store:** converge authoritative ingest, lane eligibility, and operator argument carriage ([#503](https://github.com/zaxbysauce/zmem/issues/503) [#505](https://github.com/zaxbysauce/zmem/issues/505) [#517](https://github.com/zaxbysauce/zmem/issues/517)) ([#571](https://github.com/zaxbysauce/zmem/issues/571)) ([086fb9b](https://github.com/zaxbysauce/zmem/commit/086fb9bf996a7d14f9cd8bc56764bd4a017900f9))
-* **store:** harden import and restore recovery ([#554](https://github.com/zaxbysauce/zmem/issues/554)) ([091772c](https://github.com/zaxbysauce/zmem/commit/091772cbd39d59f75db4dc8255fb11ce73c5b046))
-* **store:** reject blank writes and refine contradiction notices ([#553](https://github.com/zaxbysauce/zmem/issues/553)) ([894f7c8](https://github.com/zaxbysauce/zmem/commit/894f7c80ba7f0b7c35d1c4beecdc91d3e195d4c2))
-* **store:** restartable first open, validated rolling-back restore, write-lock revalidation ([#506](https://github.com/zaxbysauce/zmem/issues/506) [#504](https://github.com/zaxbysauce/zmem/issues/504) [#507](https://github.com/zaxbysauce/zmem/issues/507)) ([#541](https://github.com/zaxbysauce/zmem/issues/541)) ([1bd01d1](https://github.com/zaxbysauce/zmem/commit/1bd01d13e34b638bd13f8612a0e82176e2c09335))
-* **store:** retire stale procedures and preserve offline revisions ([#572](https://github.com/zaxbysauce/zmem/issues/572)) ([#579](https://github.com/zaxbysauce/zmem/issues/579)) ([9830a1e](https://github.com/zaxbysauce/zmem/commit/9830a1eba6e9e03abbc96e163fa32967e6da0e3e))
-
 ## [Unreleased]
+
+## [0.166.0](https://github.com/zaxbysauce/zmem/compare/v0.165.0...v0.166.0) (2026-12-09)
 
 ### Added
 - Add an opt-in foreground embedding worker supervisor with compatible-client
