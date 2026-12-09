@@ -270,7 +270,7 @@ def main() -> int:
                 raise ReleaseError("expected the verified publisher checkout SHA")
             raw_id = os.environ.get("RELEASE_APP_BOT_ID", "")
             if not re.fullmatch(r"[1-9][0-9]{0,19}", raw_id):
-                raise ReleaseError("set ZMEM_RELEASE_APP_BOT_ID to the release App user ID")
+                raise ReleaseError("set RELEASE_APP_BOT_ID to the release App user ID (from ZMEM_RELEASE_APP_BOT_ID in GitHub Actions)")
             repo = os.environ["GITHUB_REPOSITORY"]
             client = GitHubClient(repo, os.environ["GH_TOKEN"])
             count = reconcile_published_labels(client, repo, int(raw_id))
@@ -297,7 +297,7 @@ def main() -> int:
             return 0
         raw_id = os.environ.get("RELEASE_APP_BOT_ID", "")
         if not re.fullmatch(r"[1-9][0-9]{0,19}", raw_id):
-            raise ReleaseError("set ZMEM_RELEASE_APP_BOT_ID to the release App user ID")
+            raise ReleaseError("set RELEASE_APP_BOT_ID to the release App user ID (from ZMEM_RELEASE_APP_BOT_ID in GitHub Actions)")
         repo = os.environ["GITHUB_REPOSITORY"]
         client = GitHubClient(repo, os.environ["GH_TOKEN"])
         releases = pending_candidates(client, releases)

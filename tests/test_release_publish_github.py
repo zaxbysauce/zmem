@@ -100,11 +100,15 @@ class ReleasePublishGitHubTests(unittest.TestCase):
         self.request.assert_called_with(f"{REPO}/git/tags/{ANNOTATED}")
 
     def test_new_draft_publishes_by_create_response_id_when_listing_lags(self):
+        created_id = 9071
+        release_by_id = f"{REPO}/releases/{created_id}"
+        assets_by_id = f"{release_by_id}/assets?per_page=100"
+        upload_by_id = f"{release_by_id}/assets?name={self.asset.name}"
         created = {
-            "id": 12,
+            "id": created_id,
             "tag_name": TAG,
             "draft": True,
-            "target_commitish": TARGET,
+            "target_commitish": "main",
             "name": "Release",
             "body": "Release notes",
         }
@@ -122,20 +126,20 @@ class ReleasePublishGitHubTests(unittest.TestCase):
                 return []
             if path == f"{REPO}/releases" and method == "POST":
                 return created.copy()
-            if path == RELEASE_BY_ID and method == "GET":
+            if path == release_by_id and method == "GET":
                 by_id_calls += 1
                 self.assertTrue(kwargs["missing_ok"])
                 return None if by_id_calls == 1 else created.copy()
-            if path == ASSETS and method == "GET":
+            if path == assets_by_id and method == "GET":
                 return assets.copy()
-            if path == UPLOAD_ASSET and method == "POST":
+            if path == upload_by_id and method == "POST":
                 self.assertEqual(payload, self.asset.read_bytes())
                 self.assertTrue(kwargs["upload"])
                 assets.append(self.uploaded)
                 return self.uploaded
-            if path == RELEASE_BY_ID and method == "PATCH":
+            if path == release_by_id and method == "PATCH":
                 self.assertEqual(payload, {"draft": False, "target_commitish": TARGET})
-                return self.published
+                return {**self.published, "id": created_id}
             self.fail(f"Unexpected GitHub request: {method} {path}")
 
         self.request.side_effect = github
@@ -147,10 +151,10 @@ class ReleasePublishGitHubTests(unittest.TestCase):
         paths = [request.args[0] for request in self.request.call_args_list]
         self.assertEqual(paths.count(DRAFTS), 1)
         self.assertEqual(paths.count(PUBLISHED), 1)
-        self.assertEqual(paths.count(ASSETS), 2)
-        self.assertEqual(paths.count(UPLOAD_ASSET), 1)
+        self.assertEqual(paths.count(assets_by_id), 2)
+        self.assertEqual(paths.count(upload_by_id), 1)
         self.request.assert_any_call(
-            RELEASE_BY_ID, "PATCH", {"draft": False, "target_commitish": TARGET},
+            release_by_id, "PATCH", {"draft": False, "target_commitish": TARGET},
         )
 
     def test_invalid_create_response_refuses_before_upload(self):
@@ -159,7 +163,7 @@ class ReleasePublishGitHubTests(unittest.TestCase):
             "target_commitish": TARGET, "name": "Release", "body": "Release notes",
         }
         for changes in ({"id": True}, {"id": 0}, {"tag_name": "v9.9.9"},
-                        {"draft": False}, {"target_commitish": "b" * 40},
+                        {"draft": False},
                         {"body": "Other notes"}):
             with self.subTest(changes=changes):
                 self.client.bind_target(TARGET)
@@ -168,6 +172,37 @@ class ReleasePublishGitHubTests(unittest.TestCase):
                     self.client.create_release(TAG, "Release", self.notes, self.asset)
                 self.assertEqual(self.request.call_count, 2)
                 self.request.reset_mock()
+
+    def test_new_draft_missing_after_all_id_reads_reports_unavailability(self):
+        draft = {
+            "id": 12, "tag_name": TAG, "draft": True,
+            "target_commitish": TARGET, "name": "Release", "body": "Release notes",
+        }
+        self.client.bind_target(TARGET)
+        self.request.side_effect = [self.ref, draft, self.ref, None, None, None]
+
+        self.client.create_release(TAG, "Release", self.notes, self.asset)
+        with patch("scripts.release_publish.time.sleep") as sleep:
+            with self.assertRaisesRegex(ReleaseError, "Could not verify created release by ID"):
+                self.client.upload_asset(TAG, self.asset)
+
+        self.assertEqual(sleep.call_args_list, [call(1), call(1)])
+        self.assertEqual(self.request.call_args_list[-3:], [call(RELEASE_BY_ID, missing_ok=True)] * 3)
+        self.assertEqual(self.request.call_count, 6)
+
+    def test_new_draft_promoted_externally_refuses_before_asset_upload(self):
+        draft = {
+            "id": 12, "tag_name": TAG, "draft": True,
+            "target_commitish": TARGET, "name": "Release", "body": "Release notes",
+        }
+        self.client.bind_target(TARGET)
+        self.request.side_effect = [self.ref, draft, self.ref, {**draft, "draft": False}]
+
+        self.client.create_release(TAG, "Release", self.notes, self.asset)
+        with self.assertRaisesRegex(ReleaseError, "Created release is no longer a draft"):
+            self.client.upload_asset(TAG, self.asset)
+
+        self.assertEqual(self.request.call_count, 4)
 
     def test_422_on_tag_creation_requires_exact_fresh_target(self):
         self.request.side_effect = [GitHubAPIError("already exists", 422), self.ref]

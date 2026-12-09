@@ -283,15 +283,17 @@ class GitHubClient:
                     break
                 if attempt < 2:
                     time.sleep(1)
+            if release is None:
+                raise ReleaseError("Could not verify created release by ID")
             if (not isinstance(release, dict)
                     or type(release.get("id")) is not int
                     or release["id"] != release_id
                     or release.get("tag_name") != tag
                     or type(release.get("draft")) is not bool):
                 raise ReleaseError("Created release identity changed during publication")
-            if release["draft"] and any(
-                release.get(key) != created[key] for key in ("name", "body", "target_commitish")
-            ):
+            if not release["draft"]:
+                raise ReleaseError("Created release is no longer a draft")
+            if any(release.get(key) != created[key] for key in ("name", "body")):
                 raise ReleaseError("Created release draft metadata changed during publication")
             return self._with_assets(release)
         published = self.get_published_release(tag)
@@ -370,11 +372,13 @@ class GitHubClient:
             "draft": True,
         }
         release = self.request(f"/repos/{self.repo}/releases", "POST", intended)
+        # GitHub can return the default branch as target_commitish for an
+        # existing tag. _check_target verifies the actual tag reference.
         if (not isinstance(release, dict)
                 or type(release.get("id")) is not int
                 or release["id"] < 1
                 or release.get("draft") is not True
-                or any(release.get(key) != value for key, value in intended.items())):
+                or any(release.get(key) != intended[key] for key in ("tag_name", "name", "body"))):
             raise ReleaseError("GitHub did not confirm the intended release draft")
         self._created_draft = {"id": release["id"], **intended}
 

@@ -1,7 +1,10 @@
 """Release proposal label reconciliation requires exact published evidence."""
 
+import io
+import os
 import sys
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -74,6 +77,18 @@ class ReleaseLabelReconciliationTests(unittest.TestCase):
 
     def run_reconcile(self):
         return candidates.reconcile_published_labels(self.client, REPO, 77)
+
+    def test_invalid_bot_id_names_runtime_and_actions_variables(self):
+        for args in (["release_candidates"], ["release_candidates", "--reconcile-labels", COMMIT]):
+            stderr = io.StringIO()
+            with self.subTest(args=args), patch.object(sys, "argv", args), \
+                 patch.dict(os.environ, {"RELEASE_APP_BOT_ID": "invalid"}), \
+                 patch.object(candidates, "git", return_value=COMMIT), \
+                 patch.object(candidates, "GitHubClient") as client, redirect_stderr(stderr):
+                self.assertEqual(candidates.main(), 1)
+                client.assert_not_called()
+            self.assertIn("set RELEASE_APP_BOT_ID", stderr.getvalue())
+            self.assertIn("ZMEM_RELEASE_APP_BOT_ID in GitHub Actions", stderr.getvalue())
 
     def test_verified_published_candidate_is_cleared_once(self):
         self.assertEqual(self.run_reconcile(), 1)
