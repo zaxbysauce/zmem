@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.166.0](https://github.com/zaxbysauce/zmem/compare/v0.165.0...v0.166.0) (2026-12-09)
+
 ### Added
 - Add an opt-in foreground embedding worker supervisor with compatible-client
   sharing, bounded restarts and idle shutdown, and authenticated lifecycle
