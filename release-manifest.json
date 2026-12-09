@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "c0e821ab2526e834949a6ea43fd00e448443d7f4cceacbdb5704334b912a3d07",
+  "digest": "c9f8cf1557c24c716f135c2ae6edb08d96d5d2118dee6d3ee82a2987348373f4",
   "files": {
     ".agents/plugins/marketplace.json": "ce79d4588f7fb58f2f97f08867935a5cbf612284d236aa743404a78b59aa8436",
     ".claude-plugin/marketplace.json": "43742ad4936e8987664d16bea7eeaa85e0e28d42ecfdef6d2b2acebc32a126f2",
@@ -187,7 +187,7 @@
     "skills/memory/scripts/storelib/promote.py": "0a5706cd30a1593d84d954e0e4c874680eb7809fe9cfbb95be8f51788961878a",
     "skills/memory/scripts/storelib/purge.py": "e298a8520873c7b3b26104f614cc1fc7f7634875dd47102f356579568041dd08",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
-    "skills/memory/scripts/storelib/readonly.py": "dc0c14ae1de6b482793a9f1e7ffa78ec0097e303ef585321f173c6b4220949b8",
+    "skills/memory/scripts/storelib/readonly.py": "51a1ed64bc0334ca0b7de1656f2ca5a5f4be1e4a3c43e6d74f0f2721f3f10f02",
     "skills/memory/scripts/storelib/recall.py": "2bce25ddbac4a1872e6ea8801fc396a79c78042cb2e9f7467fe5e9f9889a6ba3",
     "skills/memory/scripts/storelib/recall_reuse.py": "f954188f15b9e0e055afef674fbaecefaac096a4541b7a486cc8ac61fdcce011",
     "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
