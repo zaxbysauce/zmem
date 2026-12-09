@@ -1,12 +1,9 @@
 """Acceptance checks for issue #182's release surfaces (AC7).
 
-These checks intentionally pin the seven host-facing manifests and the
-generated release manifest to the current dated release from the latest
-CHANGELOG heading.  The score-margin
-release note remains pinned to its historical 0.34.0 section after the host
-attribution release advances the current release identity to 0.38.0.  The release
-manifest is trusted only when the existing release gate verifies it
-successfully; this test never regenerates it as a side effect.
+These checks compare the eight host-facing manifests and generated release
+manifest with the latest dated changelog release. The score-margin release note
+is checked against its historical 0.34.0 section. The existing release gate
+verifies the generated manifest without regenerating it.
 """
 
 from __future__ import annotations
@@ -30,9 +27,11 @@ RELEASE_SECTION_RE = re.compile(
 )
 RELEASE_GATE = REPO_ROOT / "scripts" / "release_gate.py"
 
+_RELEASE_DATE = r"\d{4}-\d{2}-\d{2}"
 CHANGELOG_RELEASE_RE = re.compile(
-    r"^## \[(?P<version>\d+\.\d+\.\d+)\]\s*-\s*"
-    r"(?P<date>\d{4}-\d{2}-\d{2})\s*$",
+    rf"^## \[(?P<version>\d+\.\d+\.\d+)\]"
+    rf"(?:[ \t]*[-—][ \t]*(?P<legacy_date>{_RELEASE_DATE})"
+    rf"|\([^\s)]+\)[ \t]+\((?P<linked_date>{_RELEASE_DATE})\))[ \t]*\r?$",
     re.MULTILINE,
 )
 
@@ -46,7 +45,7 @@ def _latest_dated_changelog_version() -> str:
     latest = max(
         releases,
         key=lambda match: (
-            match.group("date"),
+            match.group("legacy_date") or match.group("linked_date"),
             tuple(int(part) for part in match.group("version").split(".")),
         ),
     )

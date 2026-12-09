@@ -357,8 +357,16 @@ class Issue183QueryAcceptance(unittest.TestCase):
         self.assertTrue(isinstance(expected_version, str) and expected_version)
         self.assertEqual(values, [expected_version] * len(manifests))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertRegex(changelog, rf"(?m)^## \[{re.escape(expected_version)}\](?:\s|$)")
-        gate = subprocess.run([sys.executable, str(ROOT / "scripts" / "release_gate.py")], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertRegex(
+            changelog,
+            rf"(?m)^## \[{re.escape(expected_version)}\](?:\([^\s)]+\))?(?:[ \t]|\r?$)",
+        )
+        # Pass the Python environment snapshot so Windows keeps empty Git
+        # config values restored by the earlier mock.patch.dict fixtures.
+        gate = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "release_gate.py")],
+            cwd=ROOT, env=os.environ.copy(), capture_output=True, encoding="utf-8", timeout=30,
+        )
         self.assertEqual(gate.returncode, 0, gate.stderr + gate.stdout)
 
 
