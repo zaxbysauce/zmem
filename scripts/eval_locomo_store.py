@@ -179,7 +179,13 @@ def retrieve(
                     # hermetic comparison still executes a distinct second
                     # identity (issue #558 C3).
                     profile = "fake"
-                if profile != "fake":
+                if profile == "managed":
+                    # Issue #558 R5: the managed profile resolves through its
+                    # provider configuration (ZMEM_PROVIDER_CONFIG), never a
+                    # local model directory; it keeps the scratch placeholder
+                    # the env dict already pinned.
+                    pass
+                elif profile != "fake":
                     models_dir = str(Path(model_dir).expanduser().resolve())
                     env_updates["ZMEM_MODELS_DIR"] = models_dir
                 env_updates["ZMEM_EMBED_PROFILE"] = profile
@@ -276,7 +282,18 @@ def retrieve(
                                 "latency_samples_ms": [],
                             }
                         try:
-                            reembed_rc = recall.reembed_embeddings(conn, batch=64)
+                            if profile == "managed":
+                                # Issue #558 R5: managed ingest defers vectors
+                                # (managed_ingest), so rebuild them here through
+                                # the provider backend — the --all --confirm form
+                                # the store itself prescribes. The scratch store
+                                # is this harness's own throwaway, so confirm
+                                # needs no operator.
+                                reembed_rc = recall.reembed_embeddings(
+                                    conn, rebuild_all=True, profile="managed",
+                                    confirm=True)
+                            else:
+                                reembed_rc = recall.reembed_embeddings(conn, batch=64)
                         except (OSError, RuntimeError, sqlite3.Error) as exc:
                             return {
                                 "status": "unavailable",
