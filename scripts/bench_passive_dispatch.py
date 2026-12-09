@@ -142,6 +142,37 @@ def clone_store(source_path: Path, target_path: Path) -> None:
             source.backup(target)
 
 
+def refresh_cached_storelib(expected_path: Path | None = None) -> Path:
+    module = sys.modules.get("storelib")
+    if module is None:
+        raise RuntimeError("cached storelib module is not loaded")
+    module._refresh_env_state()
+    actual = Path(module.STORE_PATH).resolve()
+    if expected_path is not None and actual != expected_path.resolve():
+        raise RuntimeError(f"cached storelib path {actual} does not match expected clone {expected_path}")
+    return actual
+
+
+def surfaced_counts(store_path: Path, expected_ids: list[str]) -> dict[str, int]:
+    uri = store_path.resolve().as_uri() + "?mode=ro"
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=3)) as conn:
+        rows = conn.execute(
+            f"SELECT id, surfaced_count FROM memory WHERE id IN ({','.join('?' for _ in expected_ids)})",
+            expected_ids,
+        ).fetchall()
+    counts = {str(memory_id): int(count) for memory_id, count in rows}
+    if set(counts) != set(expected_ids):
+        raise RuntimeError(f"state witness could not find exact expected IDs in {store_path}")
+    return counts
+
+
+def verify_dispatch_witness(before: dict[str, int], after: dict[str, int],
+                            expected_ids: list[str], path: Path) -> None:
+    expected = {memory_id: before[memory_id] + 1 for memory_id in expected_ids}
+    if after != expected:
+        raise RuntimeError(f"dispatch state witness failed for {path}: before={before}, after={after}, expected={expected}")
+
+
 def load_main():
     sys.path.insert(0, str(SCRIPTS))
     module = importlib.import_module("store")
@@ -227,24 +258,30 @@ def main() -> int:
         warmup_store = root / "warmup" / "store.sqlite3"
         clone_store(pristine_store, warmup_store)
         warmup_env = env_for(warmup_store)
-        before = os.environ.copy()
+        before_env = os.environ.copy()
         old_tempdir = tempfile.tempdir
         try:
             os.environ.clear()
             os.environ.update(warmup_env)
             tempfile.tempdir = str(root)
             main_cli = load_main()
+            refresh_cached_storelib(warmup_store)
             in_process_call(main_cli, call_args(str(uuid.uuid4())), warmup_env)
         finally:
             tempfile.tempdir = old_tempdir
+            if "storelib" in sys.modules:
+                os.environ.clear()
+                os.environ.update(warmup_env)
+                refresh_cached_storelib(warmup_store)
             os.environ.clear()
-            os.environ.update(before)
+            os.environ.update(before_env)
+        warmup_counts = surfaced_counts(warmup_store, expected_ids)
 
         subprocess_ms, warm_ms = [], []
         paired_equal = True
         for index in range(args.runs):
             # Every timed pair starts from the same pristine database state.
-            # Cloning occurs before timing and each lane gets its own directory.
+            # Cloning and state witnesses are outside the measured intervals.
             pair_root = root / "pairs" / f"pair-{index:03d}"
             subprocess_store = pair_root / "subprocess" / "store.sqlite3"
             warm_store = pair_root / "warm" / "store.sqlite3"
@@ -252,27 +289,40 @@ def main() -> int:
             clone_store(pristine_store, warm_store)
             subprocess_env = env_for(subprocess_store)
             warm_env = env_for(warm_store)
+            sub_before = surfaced_counts(subprocess_store, expected_ids)
+            warm_before = surfaced_counts(warm_store, expected_ids)
             session_id = str(uuid.uuid4())
             order = ("subprocess", "warm") if index % 2 == 0 else ("warm", "subprocess")
             pair = {}
             for lane in order:
-                start = time.perf_counter()
                 if lane == "subprocess":
+                    start = time.perf_counter()
                     result = cli_call(call_args(session_id), subprocess_env)
                     subprocess_ms.append((time.perf_counter() - start) * 1000)
+                    sub_after = surfaced_counts(subprocess_store, expected_ids)
+                    verify_dispatch_witness(sub_before, sub_after, expected_ids, subprocess_store)
                 else:
-                    before = os.environ.copy()
+                    before_env = os.environ.copy()
                     old_tempdir = tempfile.tempdir
                     try:
                         os.environ.clear()
                         os.environ.update(warm_env)
                         tempfile.tempdir = str(root)
+                        refresh_cached_storelib(warm_store)
+                        start = time.perf_counter()
                         result = in_process_call(main_cli, call_args(session_id), warm_env)
+                        warm_ms.append((time.perf_counter() - start) * 1000)
                     finally:
                         tempfile.tempdir = old_tempdir
                         os.environ.clear()
-                        os.environ.update(before)
-                    warm_ms.append((time.perf_counter() - start) * 1000)
+                        os.environ.update(warmup_env)
+                        refresh_cached_storelib(warmup_store)
+                        os.environ.clear()
+                        os.environ.update(before_env)
+                    warm_after = surfaced_counts(warm_store, expected_ids)
+                    verify_dispatch_witness(warm_before, warm_after, expected_ids, warm_store)
+                    if surfaced_counts(warmup_store, expected_ids) != warmup_counts:
+                        raise RuntimeError("warm-up clone changed during a paired sample")
                 verify(result, expected_ids)
                 pair[lane] = comparable(result)
             paired_equal = paired_equal and pair["subprocess"] == pair["warm"]
@@ -288,12 +338,17 @@ def main() -> int:
             "compared_fields": ["ordered result_ids", "rendered", "count", "namespace",
                                 "moment", "lane", "reason"],
             "expected_result_ids": expected_ids,
+            "state_witness": "read-only surfaced_count increases by one for every expected ID in each timed clone; warm-up clone is checked unchanged",
+            "measurement_boundary": {"subprocess": "process startup, CLI parsing, and dispatch",
+                                    "warm_in_process": "cached CLI parser and dispatch call",
+                                    "excluded": ["database cloning", "read-only state witnesses", "authentication", "transport"]},
             "subprocess_ms": {"p50": percentile(subprocess_ms, .50),
                               "p95": percentile(subprocess_ms, .95), "p99": percentile(subprocess_ms, .99)},
             "warm_in_process_ms": {"p50": percentile(warm_ms, .50),
                                    "p95": percentile(warm_ms, .95), "p99": percentile(warm_ms, .99)},
             "scope": ["pristine seed cloned into independent fresh stores per pair",
-                      "cloning occurs outside measured intervals",
+                      "read-only counter witness binds each dispatch to its intended clone",
+                      "cloning and state witnesses occur outside measured intervals",
                       "CLI parser and dispatch only",
                       "no auth", "no transport", "no native writers",
                       "no acceptance counters", "no model downloads",
