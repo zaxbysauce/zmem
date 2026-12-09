@@ -202,8 +202,17 @@ def retrieve(
                             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     # Strict import preserves source IDs and avoids add-time link generation.
                     if comparison_arm == "hybrid":
-                        os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
-                        os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
+                        if profile == "fake":
+                            # Issue #558 R1: the fake arm's rows must carry
+                            # REAL fake-profile embeddings at write time, so
+                            # the reported identity is the executed identity
+                            # end to end (write-time embedding, not a
+                            # lexical ingest mislabeled afterwards).
+                            os.environ["ZMEM_EMBED_PROFILE"] = "fake"
+                            os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
+                        else:
+                            os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
+                            os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
                     rc = sync.cmd_ingest_jsonl_strict(
                         conn, in_path=str(source), source_ref=None, capture_mode="manual",
                     )

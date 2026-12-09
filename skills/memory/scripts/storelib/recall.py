@@ -6923,10 +6923,15 @@ def stats(conn):
             for r in rev_rows:
                 label = r["revision"] or "(none)"
                 if has_vec:
+                    # Issue #558 R3: "missing" counts BLOB-bearing rows whose
+                    # native entry is absent; native rows without a blob are
+                    # a different anomaly and never subtract from coverage.
                     native = conn.execute(
                         "SELECT count(*) AS c FROM memory m "
                         "WHERE m.superseded_at IS NULL "
                         "AND COALESCE(m.embedding_model,'')=? "
+                        "AND m.embedding IS NOT NULL "
+                        "AND length(m.embedding) > 0 "
                         "AND EXISTS(SELECT 1 FROM memory_vec mv "
                         " WHERE mv.memory_id=m.id)",
                         (r["revision"],)).fetchone()["c"]

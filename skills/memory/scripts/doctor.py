@@ -7338,8 +7338,12 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "verify_embeddings", False):
         verdict = _verify_managed_backend()
         report["managed_backend_verification"] = verdict
-        print("managed backend verification: %s (%s)"
-              % (verdict["status"], verdict["detail"]))
+        # Issue #558 R2: the human line must not precede --format json
+        # stdout (the JSON contract is one document); the verdict still
+        # rides the report object on every format.
+        if args.format in ("human", "both"):
+            print("managed backend verification: %s (%s)"
+                  % (verdict["status"], verdict["detail"]))
 
     human = _render_human(report)
     payload = json.dumps(report, indent=2, sort_keys=True)
