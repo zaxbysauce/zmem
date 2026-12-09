@@ -33,6 +33,7 @@ try:
         detect_patterns as _detect_patterns,
         is_harvest_paste as _is_harvest_paste,
         assess_capture_message as _assess_capture_message,
+        retain_paste_cut as _retain_paste_cut,
     )
     from correction_queue import _append_queue_locked
     from correction_queue import make_item as _make_item
@@ -46,6 +47,7 @@ except ImportError:  # pragma: no cover - direct-module loads in tests
         detect_patterns as _detect_patterns,
         is_harvest_paste as _is_harvest_paste,
         assess_capture_message as _assess_capture_message,
+        retain_paste_cut as _retain_paste_cut,
     )
     from correction_queue import _append_queue_locked  # type: ignore
     from correction_queue import make_item as _make_item  # type: ignore
@@ -232,8 +234,6 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         legacy: tuple[str, str, float, str, int] | None = None
         evidence_ids = [evidence_id]
 
-        detected_type = assessment.pattern[0]
-
         if (isinstance(row.get("runner_error"), str) and row["runner_error"]
                 and (kind == "runner" or kind is None or kind == "user"
                      or kind == "tool")):
@@ -257,11 +257,24 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
                 })
             continue
 
+        decision_text = text
+        cut = _retain_paste_cut(source, assessment.text)
+        if cut is not None:
+            completed, sentence, own_text = cut
+            if not completed or kind == "explicit" or assessment.pattern[0] == "explicit":
+                continue
+            assessment = _assess_capture_message(sentence)
+            if assessment.refusal or assessment.pattern[0] == "explicit":
+                continue
+            text = _normalize_text(completed)
+            decision_text = _normalize_text(own_text)
+
+        detected_type = assessment.pattern[0]
         if detected_type == "explicit" or (kind == "explicit" and assessment.pattern_text == source):
             # Keep the explicit tag of a hand-fed row when no source text was excluded.
             cls = "explicit"
             legacy = ("lesson", "remember:", 0.90, "correction", 120)
-        elif kind == "decision" and _has_decision_marker(text):
+        elif kind == "decision" and _has_decision_marker(decision_text):
             cls = "decision"
             legacy = ("decision", "decision", 0.70, "correction", 90)
         else:
