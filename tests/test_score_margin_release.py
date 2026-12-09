@@ -31,8 +31,9 @@ RELEASE_SECTION_RE = re.compile(
 RELEASE_GATE = REPO_ROOT / "scripts" / "release_gate.py"
 
 CHANGELOG_RELEASE_RE = re.compile(
-    r"^## \[(?P<version>\d+\.\d+\.\d+)\]\s*-\s*"
-    r"(?P<date>\d{4}-\d{2}-\d{2})\s*$",
+    r"^## \[(?P<version>\d+\.\d+\.\d+)\]"
+    r"(?:\([^\n]+\)[ \t]+\((?P<linked_date>\d{4}-\d{2}-\d{2})\)"
+    r"|[ \t]*[-—][ \t]*(?P<legacy_date>\d{4}-\d{2}-\d{2}))[ \t]*$",
     re.MULTILINE,
 )
 
@@ -46,7 +47,7 @@ def _latest_dated_changelog_version() -> str:
     latest = max(
         releases,
         key=lambda match: (
-            match.group("date"),
+            match.group("linked_date") or match.group("legacy_date"),
             tuple(int(part) for part in match.group("version").split(".")),
         ),
     )

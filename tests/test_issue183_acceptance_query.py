@@ -357,7 +357,11 @@ class Issue183QueryAcceptance(unittest.TestCase):
         self.assertTrue(isinstance(expected_version, str) and expected_version)
         self.assertEqual(values, [expected_version] * len(manifests))
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertRegex(changelog, rf"(?m)^## \[{re.escape(expected_version)}\](?:\s|$)")
+        self.assertRegex(
+            changelog,
+            rf"(?m)^## \[{re.escape(expected_version)}\]"
+            r"(?:\s|$|\([^\n]+\)[ \t]+\(\d{4}-\d{2}-\d{2}\)[ \t]*$)",
+        )
         gate = subprocess.run([sys.executable, str(ROOT / "scripts" / "release_gate.py")], cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(gate.returncode, 0, gate.stderr + gate.stdout)
 
