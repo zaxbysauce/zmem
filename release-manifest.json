@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "89fcf12ab134dcc18ffff955a010cce9551a9ce6e567a81fbf3195f53a4fd28e",
+  "digest": "f90271500aae08bc89cb5f2b54887970dcae020ce75969a4ae4d1ba898dcecd5",
   "files": {
     ".agents/plugins/marketplace.json": "3b8a27a27b953093ca67aa306e1a667a391d0304590be60ceb67def98a21652f",
     ".claude-plugin/marketplace.json": "188c7a5c20679ea9a71a08ece417b9a61bd3ecf602804c4da19109806bd7bf3a",
@@ -64,6 +64,7 @@
     "opencode-plugin/package-lock.json": "2584068e6d1fb8f3c34f9af55f329e40c6fe90413397ec9e54b97b2596e2f7bb",
     "opencode-plugin/package.json": "f0448773d64a0bd3711ff5ef9ca6127c30537a5a670ff542dca207af884709b7",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
+    "scripts/bench_passive_dispatch.py": "ca655ea0529d767b0d2b85f16a220c0a39af188071eb00423dfc83e1ede8eea1",
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
     "scripts/check_release_please_pr.py": "673ad5b10056471e223fa3a715141cec3328ba2fe1c72e50c6b1d49183b05f13",
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
@@ -89,6 +90,7 @@
     "scripts/ingest_harvest.py": "830666cf0aa033ac6bbb03fdb5ba53831b70079c7677251f823ab5239e8121d3",
     "scripts/insert_closeout_launcher_fixtures.py": "28716dfdd7b97e91d485a2b26433deecc510b69e0f50ef75cb96f09b0b3eb6d4",
     "scripts/pattern_harness.py": "428b33978ee59b7c7bbc67f0849adfd750c9277e2e05b216721611741024652b",
+    "scripts/probe_reserved_ack.py": "57ffb2b092a9eaa2a8c74db8c635a39d9889451891fbd83fd4e0279da2cc9332",
     "scripts/refresh-report-schema.json": "a2105db8ca57a6e860c35bf25a6e8f943b70c0f3abaf65fcf2803d9d99b01bea",
     "scripts/refresh_hosts.py": "217b07990b3b40481bc598647bbd4edcee557c5467f5c36a07999d77a777fc1c",
     "scripts/register_closeout_hooks.py": "3b5bead6371e470565b5c5de8870b20cb227dffd994eb066a204023c99015c95",
