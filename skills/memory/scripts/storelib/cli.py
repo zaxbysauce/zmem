@@ -2081,7 +2081,7 @@ def _recorded_page_adapter(path: Path):
     return adapter
 
 
-def _connect_existing_store_readonly() -> sqlite3.Connection:
+def _connect_page_store_readonly() -> sqlite3.Connection:
     """Open the resolved existing store with no init, migration, or writes."""
     if not STORE_PATH.is_file():
         raise FileNotFoundError(STORE_PATH)
@@ -2139,7 +2139,7 @@ def _dispatch_page(ap: argparse.ArgumentParser, args: argparse.Namespace) -> Non
 
     conn = None
     try:
-        conn = _connect_existing_store_readonly()
+        conn = _connect_page_store_readonly()
         result = page_refresh(
             conn,
             data_dir=_page_data_dir(),
@@ -6012,14 +6012,19 @@ def main():
         _dispatch_page(ap, args)
 
     if args.cmd == "convention-drift":
-        drift_conn = None
+        drift_handle = None
         try:
-            drift_conn = _connect_existing_store_readonly()
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.parent)
+            drift_handle = _connect_existing_store_readonly()
+            drift_conn = drift_handle.conn
             drift_conn.execute("PRAGMA cache_size=-4096")
             drift_conn.execute("PRAGMA temp_store=FILE")
+            assert_store_schema_compatible(drift_conn, STORE_PATH)
+            # Start a wall-clock deadline after opening the store. SQLite
+            # checks it during the scan, including time spent reading the queue.
             deadline = time.monotonic() + 10.0
             drift_conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-            assert_store_schema_compatible(drift_conn, STORE_PATH)
             sys.exit(cmd_convention_drift(drift_conn, namespace=args.namespace,
                                           as_json=args.json))
         except FileNotFoundError:
@@ -6027,12 +6032,12 @@ def main():
             sys.exit(2)
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                exc = "scan exceeded its 10-second query budget"
+                exc = "scan reached its 10-second deadline while querying SQLite"
             print(f"[zmem] convention-drift: {exc}", file=sys.stderr)
             sys.exit(2)
         finally:
-            if drift_conn is not None:
-                drift_conn.close()
+            if drift_handle is not None:
+                drift_handle.close()
 
     # Issue #99's raw tool input crosses only this private, child-marked
     # channel.  Keep the public CLI grammar unchanged and refuse to consume

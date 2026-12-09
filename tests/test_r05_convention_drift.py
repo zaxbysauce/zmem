@@ -32,10 +32,12 @@ import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -189,13 +191,19 @@ class ConventionDriftTest(_DriftBase):
     def test_cli_uses_existing_readonly_store_without_sqlite_vec(self):
         conv_id, _lesson_id = self._seed_rows()
         self._seed_queue(CONTRADICTING_MESSAGE)
-        before = Path(self.store_path).read_bytes()
+        with closing(sqlite3.connect(self.store_path)) as writer:
+            self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        store = Path(self.store_path)
+        self.assertFalse(store.with_name(store.name + "-wal").exists())
+        self.assertFalse(store.with_name(store.name + "-shm").exists())
+        before = store.read_bytes()
         probe = """
 import sqlite3
 import sys
 from pathlib import Path
 
 store_py = Path(sys.argv.pop(1))
+interrupt = sys.argv.pop(1) == "interrupt"
 sys.path.insert(0, str(store_py.parent))
 from storelib import cli, schema
 
@@ -206,23 +214,38 @@ schema._load_vec = forbidden
 cli._prepare_store = forbidden
 connect = sqlite3.connect
 
+class InterruptingConnection(sqlite3.Connection):
+    def set_progress_handler(self, handler, interval):
+        return super().set_progress_handler(lambda: 1, 1)
+
 def readonly_connect(database, *args, **kwargs):
     if not kwargs.get("uri") or "mode=ro" not in str(database):
         raise SystemExit("convention-drift opened a write-capable connection")
+    if interrupt:
+        kwargs["factory"] = InterruptingConnection
     return connect(database, *args, **kwargs)
 
 sqlite3.connect = readonly_connect
 cli.main()
 """
-        result = subprocess.run(
-            [sys.executable, "-c", probe, str(STORE_PY),
-             "convention-drift", "--namespace", self.ns, "--json"],
-            cwd=self._tmp, stdin=subprocess.DEVNULL, env=self._env(),
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"candidates": [{"id": conv_id}]})
-        self.assertEqual(Path(self.store_path).read_bytes(), before)
+        for mode in ("normal", "interrupt"):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, "-c", probe, str(STORE_PY), mode,
+                     "convention-drift", "--namespace", self.ns, "--json"],
+                    cwd=self._tmp, stdin=subprocess.DEVNULL, env=self._env(),
+                    capture_output=True, text=True, timeout=30,
+                )
+                if mode == "normal":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {"candidates": [{"id": conv_id}]})
+                else:
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("10-second deadline while querying SQLite", result.stderr)
+                    self.assertEqual(result.stdout, "")
+        self.assertEqual(store.read_bytes(), before)
+        self.assertFalse(store.with_name(store.name + "-wal").exists())
+        self.assertFalse(store.with_name(store.name + "-shm").exists())
 
     def test_missing_store_is_not_created(self):
         self._seed_queue(CONTRADICTING_MESSAGE)
@@ -230,6 +253,26 @@ cli.main()
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("store not found", result.stderr)
         self.assertFalse(Path(self.store_path).exists())
+    def test_newer_schema_is_refused_without_writes(self):
+        self._seed_rows()
+        self._seed_queue(CONTRADICTING_MESSAGE)
+        with closing(sqlite3.connect(self.store_path)) as writer, writer:
+            writer.execute("UPDATE meta SET value='99999' WHERE key='schema_version'")
+        store = Path(self.store_path)
+        before = store.read_bytes()
+        env = self._env()
+        env.pop("ZMEM_ALLOW_NEWER_SCHEMA", None)
+        result = subprocess.run(
+            [sys.executable, str(STORE_PY), "convention-drift",
+             "--namespace", self.ns, "--json"],
+            cwd=self._tmp, stdin=subprocess.DEVNULL, env=env,
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("99999", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(store.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

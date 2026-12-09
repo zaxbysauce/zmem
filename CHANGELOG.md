@@ -58,7 +58,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - Run convention-drift through a bounded read-only SQLite connection without
-  loading the vector extension or creating a missing store.
+  loading the vector extension, creating a missing store, or leaving SQLite
+  sidecars in the source directory (#583).
 - Retire stale installed procedures after a committed apply-ops write folds
   into their source. Offline snapshots accept per-row revisions and continue
   to read payloads from older hubs (#572).
