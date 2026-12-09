@@ -475,5 +475,219 @@ def test_transport_trickling_response_obeys_total_deadline(loopback_server, monk
     assert time.monotonic() - started < 2.0
 
 
+def _reranker_config(tmp_path, monkeypatch, backend, *, fallback=None, embedding=None):
+    reranking = {
+        "space": {
+            **_space_config(), "dimensions": 1, "pooling": "logit", "normalization": "none",
+        },
+        "backend": backend,
+        "fallback": fallback,
+        "fixture_path": str((tmp_path / "reranker-fixture.json").resolve()),
+        "fixture_sha256": hashlib.sha256(b"{}").hexdigest(),
+    }
+    config_path = tmp_path / "reranker-provider.json"
+    config_path.write_text(json.dumps({
+        "version": 1, "embedding": embedding, "reranking": reranking,
+    }), encoding="utf-8")
+    provider._load_config.cache_clear()
+    monkeypatch.setenv(provider.CONFIG_ENV, str(config_path))
+    return provider.configured("reranking")
+
+
+def _gpu_backend(model_file, tokenizer_file, **extra):
+    return {
+        "device": "gpu", "model_file": str(model_file.resolve()),
+        "tokenizer_file": str(tokenizer_file.resolve()), **extra,
+    }
+
+
+def test_precision_is_only_allowed_for_primary_gpu_reranker(tmp_path, monkeypatch):
+    model, tokenizer = tmp_path / "model.bin", tmp_path / "tokenizer.bin"
+    backend = _gpu_backend(model, tokenizer, precision="f32")
+    embedding_config, _ = _provider_config(tmp_path)
+    configured = _reranker_config(
+        tmp_path, monkeypatch, backend, embedding=embedding_config["embedding"],
+    )
+    assert configured.backend.precision == "f32"
+    embedding_provider = provider.configured("embedding")
+    assert embedding_provider.backend.device == "cpu"
+    assert embedding_provider.backend.precision is None
+    assert embedding_provider.space.identity == provider._space("embedding", _space_config()).identity
+
+    invalid_backends = [
+        {**backend, "precision": "f16"},
+        {**_cpu_backend(str(model), str(tokenizer)), "precision": "f32"},
+        {**_remote_backend(), "precision": "f32"},
+    ]
+    for invalid in invalid_backends:
+        with pytest.raises(provider.ProviderError):
+            _reranker_config(tmp_path, monkeypatch, invalid)
+
+    fallback = _cpu_backend(str(model), str(tokenizer)) | {"precision": "f32"}
+    with pytest.raises(provider.ProviderError):
+        _reranker_config(tmp_path, monkeypatch, backend, fallback=fallback)
+
+    embedding = {
+        "version": 1,
+        "embedding": {
+            "space": _space_config(), "backend": backend, "fallback": None,
+            "fixture_path": str((tmp_path / "embedding-fixture.json").resolve()),
+            "fixture_sha256": hashlib.sha256(b"{}").hexdigest(),
+        },
+        "reranking": None,
+    }
+    config_path = tmp_path / "embedding-provider.json"
+    config_path.write_text(json.dumps(embedding), encoding="utf-8")
+    provider._load_config.cache_clear()
+    with pytest.raises(provider.ProviderError):
+        provider._load_config(str(config_path))
+
+
+def test_f32_precision_routes_only_through_local_reranker(tmp_path, monkeypatch):
+    configured = _reranker_config(
+        tmp_path, monkeypatch,
+        _gpu_backend(tmp_path / "model.bin", tmp_path / "tokenizer.bin", precision="f32"),
+    )
+    seen = []
+
+    def run_local(**kwargs):
+        seen.append(kwargs)
+        return [0.5]
+
+    monkeypatch.setitem(sys.modules, "managed_provider_local", SimpleNamespace(
+        LocalProviderError=RuntimeError, run_local=run_local,
+    ))
+    assert provider._execute(configured.space, configured.backend, "rerank", [["q", "d"]]) == [0.5]
+    assert seen[0]["precision"] == "f32"
+
+
+def _install_fake_openvino(monkeypatch, *, full_device_name="Intel(R) Arc(TM) Pro B50 Graphics",
+                           compiled_precision_hint=None):
+    import managed_provider_local as local
+
+    compiled_calls = []
+
+    class PrecisionType:
+        def __repr__(self):
+            return "<Type: 'float32'>"
+
+    precision_f32 = PrecisionType()
+
+    class Compiled:
+        def __init__(self, properties):
+            self.properties = properties or {}
+            self.inputs = []
+            self.outputs = []
+
+        def get_property(self, name):
+            if name == "EXECUTION_DEVICES":
+                return ["GPU.0"]
+            if name == "INFERENCE_PRECISION_HINT":
+                if compiled_precision_hint is not None:
+                    return compiled_precision_hint
+                return self.properties.get("INFERENCE_PRECISION_HINT", "f16")
+            raise AssertionError(f"unexpected compiled property {name}")
+
+    class Core:
+        def read_model(self, *, model):
+            return model
+
+        def compile_model(self, model, device, properties=None):
+            compiled_calls.append((model, device, properties))
+            return Compiled(properties)
+
+        def get_property(self, device, name):
+            assert device in ("GPU", "GPU.0") and name == "FULL_DEVICE_NAME"
+            return full_device_name
+
+    ov = SimpleNamespace(Core=Core, Type=SimpleNamespace(f32=precision_f32))
+    monkeypatch.setitem(sys.modules, "openvino", ov)
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(
+        Tokenizer=SimpleNamespace(from_buffer=lambda _data: object()),
+    ))
+    local._CACHE.clear()
+    return local, ov, compiled_calls
+
+
+def _write_pinned_artifacts(tmp_path):
+    model_path, tokenizer_path = tmp_path / "model.onnx", tmp_path / "tokenizer.json"
+    model_path.write_bytes(b"pinned model")
+    tokenizer_path.write_bytes(b"pinned tokenizer")
+    return (str(model_path), str(tokenizer_path),
+            hashlib.sha256(model_path.read_bytes()).hexdigest(),
+            hashlib.sha256(tokenizer_path.read_bytes()).hexdigest())
+
+
+def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tmp_path, monkeypatch):
+    local, ov, compiled_calls = _install_fake_openvino(monkeypatch)
+    model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
+    default_session, _ = local._load(
+        model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu",
+    )
+    precise_session, _ = local._load(
+        model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
+    )
+    assert default_session is not precise_session
+    assert len(local._CACHE) == 2
+    assert compiled_calls[0][2] is None
+    assert compiled_calls[1][2] == {"INFERENCE_PRECISION_HINT": ov.Type.f32}
+    assert precise_session._compiled.get_property("INFERENCE_PRECISION_HINT") == ov.Type.f32
+    assert repr(precise_session._compiled.get_property("INFERENCE_PRECISION_HINT")) == "<Type: 'float32'>"
+
+
+def test_run_local_forwards_precision_to_loader(monkeypatch):
+    import managed_provider_local as local
+
+    seen = []
+
+    class _StubArray:
+        size = 0
+
+    class _FakeNumpy:
+        @staticmethod
+        def asarray(output):
+            return _StubArray()
+
+    class _StubSession:
+        def run(self, _output_names, _feed):
+            return [object()]
+
+    monkeypatch.setitem(sys.modules, "numpy", _FakeNumpy)
+    monkeypatch.setattr(local, "_load", lambda *args, **kwargs: (
+        seen.append((args, kwargs)) or (_StubSession(), object())
+    ))
+    monkeypatch.setattr(local, "_build_feed", lambda *_args, **_kwargs: ({}, object()))
+    with pytest.raises(local.LocalProviderError, match="score output"):
+        local.run_local(
+            model_file="model.bin", tokenizer_file="tokenizer.bin",
+            model_sha256="a" * 64, tokenizer_sha256="b" * 64,
+            device="gpu", max_tokens=8, pooling="logit", dimensions=1,
+            kind="rerank", inputs=[["q", "d"]], precision="f32",
+        )
+    assert seen[0][1]["precision"] == "f32"
+
+
+def test_f32_precision_refuses_non_b50_gpu(tmp_path, monkeypatch):
+    local, _ov, _compiled_calls = _install_fake_openvino(
+        monkeypatch, full_device_name="Intel(R) Arc(TM) Pro A50 Graphics",
+    )
+    model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
+    with pytest.raises(local.LocalProviderError, match="Arc B50"):
+        local._load(
+            model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
+        )
+
+
+def test_f32_load_refuses_mismatched_compiled_precision(tmp_path, monkeypatch):
+    local, _ov, _compiled_calls = _install_fake_openvino(
+        monkeypatch, compiled_precision_hint="f16",
+    )
+    model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
+    with pytest.raises(local.LocalProviderError, match="not confirmed"):
+        local._load(
+            model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
+        )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

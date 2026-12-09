@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- Allow a managed GPU reranking backend to pin `precision: "f32"` so reranker
+  enrollments stay reproducible against the CPU reference. The field is primary
+  reranker-only, verified against the compiled session, and restricted to the
+  validated Arc Pro B50 device; older strict parsers reject configurations
+  carrying the field, so share such configs only with consumers that include
+  this change.
+
 ## [0.166.0](https://github.com/zaxbysauce/zmem/compare/v0.165.0...v0.166.0) (2026-12-09)
 
 ### Added
