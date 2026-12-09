@@ -28,7 +28,7 @@ _CACHE_MAX_ENTRIES = 2
 _HEX256 = re.compile(r"^[0-9a-f]{64}$")
 _PAST_INPUT = re.compile(r"past_key_values\.(0|[1-9][0-9]?)\.(key|value)")
 _CACHE_LOCK = threading.RLock()
-_CACHE: dict[tuple[str, str, str, str, str], tuple[Any, Any, tuple[tuple[int, ...], tuple[int, ...]]]] = {}
+_CACHE: dict[tuple[str, str, str, str, str, str | None], tuple[Any, Any, tuple[tuple[int, ...], tuple[int, ...]]]] = {}
 
 
 def _source_metadata(path: Path) -> tuple[int, ...]:
@@ -124,7 +124,7 @@ def _decoder_inputs(names: dict[str, Any], feed: dict[str, Any], batch: int) -> 
 
 def _load(
     model_file: str, tokenizer_file: str, model_sha256: str,
-    tokenizer_sha256: str, device: str,
+    tokenizer_sha256: str, device: str, *, precision: str | None = None,
 ) -> tuple[Any, Any]:
     if not isinstance(model_file, str) or not model_file or not isinstance(tokenizer_file, str) or not tokenizer_file:
         raise LocalProviderError("invalid artifact")
@@ -132,12 +132,14 @@ def _load(
         raise LocalProviderError("invalid artifact pin")
     if not isinstance(tokenizer_sha256, str) or not _HEX256.fullmatch(tokenizer_sha256):
         raise LocalProviderError("invalid artifact pin")
+    if precision is not None and (device != "gpu" or precision != "f32"):
+        raise LocalProviderError("unsupported precision override")
     try:
         model_path = Path(model_file).resolve(strict=True)
         tokenizer_path = Path(tokenizer_file).resolve(strict=True)
     except Exception as exc:
         raise LocalProviderError("artifact unavailable") from exc
-    key = (str(model_path), model_sha256, str(tokenizer_path), tokenizer_sha256, device)
+    key = (str(model_path), model_sha256, str(tokenizer_path), tokenizer_sha256, device, precision)
     with _CACHE_LOCK:
         current_meta = (_source_metadata(model_path), _source_metadata(tokenizer_path))
         cached = _CACHE.get(key)
@@ -173,12 +175,21 @@ def _load(
 
                 core = ov.Core()
                 model = core.read_model(model=model_data)
-                compiled = core.compile_model(model, "GPU")
+                properties = {"INFERENCE_PRECISION_HINT": ov.Type.f32} if precision == "f32" else None
+                compiled = core.compile_model(model, "GPU", properties) if properties else core.compile_model(model, "GPU")
                 actual = compiled.get_property("EXECUTION_DEVICES")
                 raw_devices = actual.split(",") if isinstance(actual, str) else actual
                 devices = [str(part).strip().upper() for part in raw_devices if str(part).strip()]
                 if not devices or any(part != "GPU" and not part.startswith("GPU.") for part in devices):
                     raise LocalProviderError("GPU execution not confirmed")
+                if precision == "f32":
+                    for device_name in devices:
+                        full_name = str(core.get_property(device_name, "FULL_DEVICE_NAME"))
+                        if "INTEL(R) ARC(TM) PRO B50 GRAPHICS" not in full_name.upper():
+                            raise LocalProviderError("f32 precision override requires Intel Arc B50")
+                    actual_precision = compiled.get_property("INFERENCE_PRECISION_HINT")
+                    if actual_precision != ov.Type.f32:
+                        raise LocalProviderError("f32 inference precision not confirmed")
                 session = _OpenVINOSession(compiled)
             else:
                 raise LocalProviderError("unsupported device")
@@ -294,7 +305,7 @@ def _build_feed(
 def run_local(
     *, model_file: str, tokenizer_file: str, model_sha256: str, tokenizer_sha256: str,
     device: str, max_tokens: int, pooling: str, dimensions: int, kind: str,
-    inputs: list,
+    inputs: list, precision: str | None = None,
 ) -> list:
     """Run pinned local inference and return normalized vectors or scalar logits."""
     if (type(max_tokens) is not int or not 1 <= max_tokens <= _MAX_TOKENS
@@ -302,6 +313,10 @@ def run_local(
         raise LocalProviderError("invalid model bounds")
     if device not in ("cpu", "gpu"):
         raise LocalProviderError("unsupported device")
+    if precision is not None and (device != "gpu" or precision != "f32"):
+        raise LocalProviderError("unsupported precision override")
+    if precision is not None and kind != "rerank":
+        raise LocalProviderError("precision override is only supported for reranking")
     if kind in ("query", "document") and pooling not in ("mean", "last"):
         raise LocalProviderError("unsupported pooling")
     if kind == "rerank" and (pooling != "logit" or dimensions != 1):
@@ -309,7 +324,9 @@ def run_local(
     checked_inputs = _validate_inputs(kind, inputs, max_tokens)
     if not checked_inputs:
         return []
-    session, tokenizer = _load(model_file, tokenizer_file, model_sha256, tokenizer_sha256, device)
+    session, tokenizer = _load(
+        model_file, tokenizer_file, model_sha256, tokenizer_sha256, device, precision=precision,
+    )
     texts = ["" for _ in checked_inputs] if kind == "rerank" else checked_inputs
     try:
         feed, mask = _build_feed(

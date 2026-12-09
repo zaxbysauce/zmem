@@ -140,6 +140,9 @@ class StoreCLI:
             "ZMEM_QUERY_CONTEXT": "0",
             "PYTHONIOENCODING": "utf-8",
             "PYTHONUTF8": "1",
+            # The public CLI and the read-only snapshot helper run from this
+            # checkout; keep their imports from creating checkout __pycache__.
+            "PYTHONDONTWRITEBYTECODE": "1",
         })
 
     def run(self, *args: str) -> tuple[int, str, str]:

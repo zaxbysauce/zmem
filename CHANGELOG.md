@@ -7,6 +7,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.167.0](https://github.com/zaxbysauce/zmem/compare/v0.166.0...v0.167.0) (2026-12-09)
+
+### Added
+- Allow a managed GPU reranking backend to pin `precision: "f32"` so reranker
+  enrollments stay reproducible against the CPU reference. The field is primary
+  reranker-only, verified against the compiled session, and restricted to the
+  validated Arc Pro B50 device; older strict parsers reject configurations
+  carrying the field, so share such configs only with consumers that include
+  this change.
+- Knowledge publication can use the existing managed embedding provider
+  alongside the configured f32 GPU reranker
+  ([#585](https://github.com/zaxbysauce/zmem/pull/585)).
+
+## [0.166.0](https://github.com/zaxbysauce/zmem/compare/v0.165.0...v0.166.0) (2026-12-09)
+
 ### Added
 - Add an opt-in foreground embedding worker supervisor with compatible-client
   sharing, bounded restarts and idle shutdown, and authenticated lifecycle
@@ -57,6 +72,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   usage counters are larger; re-export it from an updated client (#503).
 
 ### Fixed
+- Run convention-drift through a bounded read-only SQLite connection without
+  loading the vector extension, creating a missing store, or leaving SQLite
+  sidecars in the source directory (#583).
 - Retire stale installed procedures after a committed apply-ops write folds
   into their source. Offline snapshots accept per-row revisions and continue
   to read payloads from older hubs (#572).

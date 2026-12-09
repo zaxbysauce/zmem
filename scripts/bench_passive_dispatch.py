@@ -51,6 +51,7 @@ def env_for(store_path: Path) -> dict[str, str]:
            if key in os.environ}
     env["TEMP"] = str(scratch_root)
     env["TMP"] = str(scratch_root)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.update({
         "ZMEM_STORE": str(store_path),
         "ZMEM_DATA": str(store_path.parent),
@@ -340,7 +341,7 @@ def main() -> int:
             "expected_result_ids": expected_ids,
             "state_witness": "read-only surfaced_count increases by one for every expected ID in each timed clone; warm-up clone is checked unchanged",
             "measurement_boundary": {"subprocess": "process startup, CLI parsing, and dispatch",
-                                    "warm_in_process": "cached CLI parser and dispatch call",
+                                    "warm_in_process": "warm dispatcher call, including CLI parser construction and dispatch",
                                     "excluded": ["database cloning", "read-only state witnesses", "authentication", "transport"]},
             "subprocess_ms": {"p50": percentile(subprocess_ms, .50),
                               "p95": percentile(subprocess_ms, .95), "p99": percentile(subprocess_ms, .99)},
@@ -349,7 +350,7 @@ def main() -> int:
             "scope": ["pristine seed cloned into independent fresh stores per pair",
                       "read-only counter witness binds each dispatch to its intended clone",
                       "cloning and state witnesses occur outside measured intervals",
-                      "CLI parser and dispatch only",
+                      "CLI parser construction and dispatch only",
                       "no auth", "no transport", "no native writers",
                       "no acceptance counters", "no model downloads",
                       "not an end-to-end latency measurement"],
@@ -359,4 +360,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # The warm store import must leave the checkout untouched.
+    sys.dont_write_bytecode = True
     raise SystemExit(main())

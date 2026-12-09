@@ -53,6 +53,18 @@ The hub checks model and tokenizer bytes against the space's pins.
 The CPU adapter also accepts ONNX embedding exports with position IDs and
 paired empty decoder-cache inputs. Enroll each concrete export before use.
 
+A `gpu` reranking backend may additionally set `precision` to `"f32"`. The
+field is admitted only on the primary reranking backend — never on `cpu` or
+`remote` backends, never on the `fallback` arm, and never in the embedding
+stanza — and it participates in the compiled-session cache identity. At
+compile time the hint is verified against the compiled property and the
+reported execution devices must resolve to the validated Arc Pro B50, so an
+`f32` configuration refuses to start on any other adapter. Pinning `f32`
+keeps reranker enrollments reproducible against the CPU reference; omitting
+the field keeps the provider's default compile. Consumers on trees without
+this change reject the whole configuration (strict field parsing), so share
+`precision`-carrying configs only with consumers that include it.
+
 For remote inference, set `device` to `remote` and provide `url`,
 `token_env`, `ca_file`, `allow_private_http`, and `timeout_ms`. Use HTTPS
 with the system trust roots or an absolute custom `ca_file`. Keep

@@ -2089,32 +2089,10 @@ def cmd_convention_drift(conn, *, namespace: str, as_json: bool) -> int:
     """Surface live `convention` rows a queued correction contradicts
     (issue #261, Workstream R PR 5).
 
-    Read-only by contract: it loads the namespace's queued correction items
-    (the same sidecar `queue-list` reads, fail-open to [] — a missing or
-    corrupt queue file is indistinguishable from an empty one by the
-    loader's documented fail-open design) and the namespace's live rows
-    through the list-shaped read (list_memory's WHERE clauses plus its
-    ORDER BY; no LIMIT — a window here would silently MISS convention rows,
-    and the issue names false negatives as the primary risk), then filters
-    `type == "convention"` in Python (`list` has no --type flag). A row
-    becomes a candidate when some queued item's message DISAGREES with it by
-    polarity (`_polarity_signature` differs — the same SIGNAL the write-time
-    dedupe guard `dedup_polarity_conflict` applies, though that guard tests
-    the polarity flip alone) while sharing at least one `_predicate_tokens`
-    content stem, so a token-disjoint note never flags. Every queued item is
-    scanned regardless of its `stale` flag (the FP-leaning, false-negative-
-    minimizing direction the issue sanctions; queue-list renders stale items
-    and `queue-clear --drop-stale` prunes the low-confidence ones). False
-    positives are acceptable by the issue's constraint; it only SURFACES ids
-    for a reviewer's deliberate `update`/`invalidate` — on an EXISTING store
-    nothing is written (no bump, no telemetry, no supersede; the store file
-    stays byte-identical, pinned by tests/test_r05_convention_drift.py; a
-    missing store is created by the ordinary open path, exactly like `list`).
-
-    Dispatches AFTER connect() (unlike queue-list/queue-clear/queue-add) —
-    it needs the store as well as the queue — and is exempt from
-    `_auto_near_miss_rekey` (a pure-read surface must not trigger the
-    rekey's writes; export-dataset precedent).
+    Match every queued correction (including stale items) against live
+    conventions in its namespace. A polarity disagreement must share at
+    least one content stem. Return candidates for review without altering
+    memories or queue entries. The caller sets the read connection budget.
     """
     try:
         import correction_queue as _cq
@@ -2131,32 +2109,29 @@ def cmd_convention_drift(conn, *, namespace: str, as_json: bool) -> int:
     # module, so a module-level import would cycle.
     from storelib.consolidate import _polarity_signature, _predicate_tokens
     pairs = [(_polarity_signature(m), _predicate_tokens(m)) for m in messages]
-    rows = conn.execute(
-        "SELECT id, type, content FROM memory "
-        "WHERE namespace=? AND superseded_at IS NULL "
-        "ORDER BY ingestion_ts DESC",
-        (namespace,),
-    ).fetchall()
     candidates = []
-    for row in rows:
-        if row["type"] != "convention":
-            continue
-        content = row["content"] or ""
-        row_polarity = _polarity_signature(content)
-        row_tokens = _predicate_tokens(content)
-        hit = any(pol != row_polarity and bool(tokens & row_tokens)
-                  for pol, tokens in pairs)
-        if hit:
-            candidates.append(row)
+    if pairs:
+        rows = conn.execute(
+            "SELECT id, content FROM memory "
+            "WHERE namespace=? AND type='convention' AND superseded_at IS NULL "
+            "ORDER BY ingestion_ts DESC",
+            (namespace,),
+        )
+        for row in rows:
+            content = row["content"] or ""
+            row_polarity = _polarity_signature(content)
+            row_tokens = _predicate_tokens(content)
+            if any(pol != row_polarity and tokens & row_tokens for pol, tokens in pairs):
+                preview = "" if as_json else " ".join(content.split())[:80]
+                candidates.append((row["id"], preview))
     if as_json:
-        print(json.dumps({"candidates": [{"id": r["id"]} for r in candidates]}))
+        print(json.dumps({"candidates": [{"id": row_id} for row_id, _ in candidates]}))
         return 0
     if not candidates:
         print("(no convention-drift candidates)")
         return 0
-    for r in candidates:
-        preview = " ".join((r["content"] or "").split())[:80]
-        print("- %s :: %s" % (r["id"], preview))
+    for row_id, preview in candidates:
+        print("- %s :: %s" % (row_id, preview))
     return 0
 
 
