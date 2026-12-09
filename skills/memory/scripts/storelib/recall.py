@@ -6902,6 +6902,44 @@ def stats(conn):
     n_live_noemb = n_live - n_live_emb
     print("embedding coverage (live):")
     print(f"  with_embedding={n_live_emb} without_embedding={n_live_noemb}")
+    # Issue #558 (C5): per-model-revision membership census. The frozen
+    # audit found live rows carrying blobs in a revision the native index
+    # no longer attributed — observable only by grouping the visibility
+    # breakdown per revision. The census answers even when the native
+    # vector table is absent (the audit's own state): blobs are reported
+    # with every native entry missing instead of hiding the anomaly.
+    try:
+        has_vec = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='memory_vec'").fetchone() is not None
+        rev_rows = conn.execute(
+            "SELECT COALESCE(embedding_model, '') AS revision, count(*) AS c, "
+            "COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
+            " AND length(embedding) > 0 THEN 1 ELSE 0 END), 0) AS blobs "
+            "FROM memory WHERE superseded_at IS NULL "
+            "GROUP BY COALESCE(embedding_model, '') ORDER BY revision").fetchall()
+        if rev_rows:
+            print("embedding revisions (live):")
+            for r in rev_rows:
+                label = r["revision"] or "(none)"
+                if has_vec:
+                    native = conn.execute(
+                        "SELECT count(*) AS c FROM memory m "
+                        "WHERE m.superseded_at IS NULL "
+                        "AND COALESCE(m.embedding_model,'')=? "
+                        "AND EXISTS(SELECT 1 FROM memory_vec mv "
+                        " WHERE mv.memory_id=m.id)",
+                        (r["revision"],)).fetchone()["c"]
+                    missing = r["blobs"] - native
+                    print(f"  revision {label}: {r['c']} live rows, "
+                          f"{r['blobs']} with blob, {missing} missing "
+                          f"native index entry")
+                else:
+                    print(f"  revision {label}: {r['c']} live rows, "
+                          f"{r['blobs']} with blob, native index absent "
+                          f"({r['blobs']} missing native index entry)")
+    except sqlite3.Error:
+        print("  embedding revisions: unavailable")
     if _embeddings:
         try:
             st = (_embeddings.availability_status(purpose="write")

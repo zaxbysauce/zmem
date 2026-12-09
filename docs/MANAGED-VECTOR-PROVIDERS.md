@@ -113,3 +113,36 @@ keep it within the latency allowed for that recall surface. Query and document
 embedding use the configured per-request `timeout_ms`.
 Local inference checks the budget before and after execution. A local ONNX
 call already in progress runs to completion, and late scores are discarded.
+
+## Discovery, verification and comparison surfaces
+
+The hub handshake (`hello`) and `snapshot` payloads carry a `provider_space`
+object whenever the embedding provider is managed: marker, revision,
+dimensions, pooling, normalization, max tokens, and whether query/document
+instructions are configured. Artifact pins, endpoints, and credentials are
+never serialized. Consumers can thereby honor the authoritative space without
+inheriting the operator's environment; legacy clients ignore the additive
+keys.
+
+`doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
+(contacts the configured endpoint) and reports `verified` / `unreachable` /
+`failed` — an availability verdict that reflects reachability right now
+rather than the first-use enrollment event. The flag is informational; the
+doctor exit contract is unchanged. `store.py embedding-health --verify` offers
+the same on-demand re-verification from the store CLI.
+
+`store.py stats` reports a per-model-revision membership census for live rows
+(count, blob count, missing native index entries per revision), and
+`store.py reembed --check` answers with a blob census marked
+`native_index_absent` (exit 0) when the native vector table is absent — the
+frozen audit's own observation state — instead of refusing. Native-present
+output is unchanged.
+
+`eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
+comparison arm: each comparison arm in the report carries
+`embedding_profile` (the profile the worker actually pinned), `peak_rss_mb`,
+and `transfer_bytes`/`setup_bytes` costs alongside the existing p95 latency,
+on identical tasks with identical token budgets. Without `--model-dir`, the
+hybrid arm defaults to the registered artifact-free `fake` profile so a
+hermetic comparison still exercises a distinct second identity; a real
+profile without `--model-dir` is refused.

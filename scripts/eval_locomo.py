@@ -186,7 +186,7 @@ def _percentile(samples: list[float], percentile: float) -> float | None:
 def _comparison_report(
     history: list[dict], questions: list[dict], answers: list[dict], queries: list[dict], *,
     top_k: int, token_budget: int, responses: dict[str, dict],
-    model_dir: Path | None,
+    model_dir: Path | None, embedding_profile: str | None = None,
 ) -> tuple[dict, dict, dict]:
     """Run isolated arms and score candidate, top-k, and rendered evidence."""
     reports: dict[str, dict] = {}
@@ -200,6 +200,7 @@ def _comparison_report(
             token_budget,
             arm=name,
             model_dir=str(model_dir) if model_dir is not None else None,
+            embedding_profile=embedding_profile,
         )
         status = result.get("status", "available")
         if status not in {"available", "unavailable"}:
@@ -252,6 +253,13 @@ def _comparison_report(
         arm = {
             "top_k": top_k,
             "token_budget": token_budget,
+            # Issue #558 (C3/PC-2): the identity and cost facts the child
+            # executed — set by the worker from the env it pinned, so the
+            # report can never name a provider the arm did not run.
+            "embedding_profile": result.get("embedding_profile"),
+            "peak_rss_mb": result.get("peak_rss_mb"),
+            "transfer_bytes": result.get("transfer_bytes"),
+            "setup_bytes": result.get("setup_bytes"),
             "counts": top_k_report["counts"],
             "categories": top_k_report["categories"],
             "candidate_counts": candidate_report["counts"],
@@ -338,6 +346,11 @@ def main() -> int:
         "--model-dir", type=Path,
         help="read-only directory with a preinstalled minilm model for the hybrid arm",
     )
+    parser.add_argument(
+        "--embedding-profile", dest="embedding_profile",
+        help="embedding profile for the hybrid comparison arm "
+             "(default: minilm; issue #558 provider-parameterized comparison)",
+    )
     args = parser.parse_args()
     if not 1 <= args.top_k <= 50:
         parser.error("--top-k must be between 1 and 50")
@@ -390,6 +403,7 @@ def main() -> int:
                 converted["history"], questions, converted["answers"], queries,
                 top_k=args.top_k, token_budget=args.token_budget,
                 responses=responses, model_dir=args.model_dir,
+                embedding_profile=args.embedding_profile,
             )
             report.update(
                 arms=arms,

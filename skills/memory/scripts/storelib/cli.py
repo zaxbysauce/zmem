@@ -1849,7 +1849,7 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
             handle.close()
 
 
-def cmd_embedding_health(as_json: bool = False) -> int:
+def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
     """Store-side embedding lane health (issue #131).
 
     Read-only against the live store (`_connect_existing_store_readonly` —
@@ -1968,11 +1968,34 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         except sqlite3.Error:
             last_index = None
 
+        backend_verify = None
+        if verify and st.get("profile") == "managed":
+            # Issue #558 (C2): on-demand re-verification of the ENROLLED
+            # backend. Runs the real enrollment canary against the
+            # configured backend (a remote stub sees the request), so the
+            # verdict reflects reachability right now rather than the
+            # first-use, process-local enrollment event. Error categories
+            # only — never the credential or its env name.
+            try:
+                import managed_provider as _managed_provider
+                provider = _managed_provider.selected_embedding()
+                _managed_provider._enroll.cache_clear()
+                _managed_provider._enroll(provider, provider.backend)
+                backend_verify = {"status": "verified", "detail": "enrollment canary passed"}
+            except Exception as exc:  # noqa: BLE001
+                detail = str(exc) or type(exc).__name__
+                status = "unreachable" if "timed out" in detail.lower() else "failed"
+                backend_verify = {"status": status, "detail": detail[:200]}
         result = {
             "reason": reason,
             "vector_status": vector_status,
             "notice_created": notice_created,
             "notice_present": notice_present,
+            **(
+                {"backend_verify": backend_verify}
+                if backend_verify is not None
+                else {}
+            ),
             "models_dir": st.get("models_dir"),
             "profile": st.get("profile"),
             **(
@@ -5614,6 +5637,10 @@ def main():
     p_eh.add_argument("--json", dest="as_json", action="store_true",
                       default=False,
                       help="print embedding lane health as JSON")
+    p_eh.add_argument("--verify", dest="verify", action="store_true",
+                      default=False,
+                      help="re-verify the enrolled managed backend on demand "
+                           "(runs the enrollment canary; issue #558)")
 
     # Source's public error contract intentionally predates its argparse
     # metadata. Validate the source-only required values and context before
@@ -5978,7 +6005,31 @@ def main():
             load_vec_extension(check_conn)
             declared_dim = _declared_vec0_dim(check_conn)
             if declared_dim is None:
-                raise RuntimeError("memory_vec table/runtime is unavailable")
+                # Issue #558 (C5/plan surface 5): the native index being
+                # absent is the frozen audit's own state — a census must
+                # answer there instead of refusing. Report the blob census
+                # per model revision with an explicit marker and exit 0;
+                # runtime errors keep their distinct nonzero classes and
+                # native-index-present output is unchanged.
+                try:
+                    rev_rows = check_conn.execute(
+                        "SELECT COALESCE(embedding_model,'') AS revision, "
+                        "count(*) AS c, COALESCE(SUM(CASE WHEN embedding "
+                        "IS NOT NULL AND length(embedding) > 0 THEN 1 "
+                        "ELSE 0 END), 0) AS blobs FROM memory "
+                        "WHERE superseded_at IS NULL "
+                        "GROUP BY COALESCE(embedding_model,'') "
+                        "ORDER BY revision").fetchall()
+                except sqlite3.Error as exc:
+                    raise RuntimeError(
+                        f"blob census failed on a store without a native "
+                        f"vector index: {exc}") from exc
+                print("reembed check: native_index_absent (blob census)")
+                for r in rev_rows:
+                    print(f"  revision {r['revision'] or '(none)'}: "
+                          f"{r['c']} live rows, {r['blobs']} with blob, "
+                          f"{r['blobs']} missing native index entry")
+                sys.exit(0)
             missing, orphan, dimension = embedding_census(check_conn, declared_dim)
             total = missing + orphan + dimension
             if total:
@@ -6412,7 +6463,7 @@ def main():
     # load/checksum seam so a tampered model is reported truthfully, and
     # creates the once-per-data-dir degraded sentinel when degraded.
     if args.cmd == "embedding-health":
-        sys.exit(cmd_embedding_health(as_json=args.as_json))
+        sys.exit(cmd_embedding_health(as_json=args.as_json, verify=args.verify))
 
     # Query rewriting is intentionally an early, read-only command.  Keeping
     # this branch before every connect/_prepare/migration path is what makes a

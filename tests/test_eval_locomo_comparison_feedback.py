@@ -76,8 +76,13 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
             report = json.loads(report_path.read_text(encoding="utf-8"))
             arms = report["arms"]
             self.assertEqual(set(arms), {"lexical", "hybrid", "matched", "multihop"})
-            self.assertEqual(arms["hybrid"]["status"], "unavailable")
-            self.assertTrue(arms["hybrid"]["unavailable_reason"])
+            # Issue #558: without --model-dir the hybrid arm defaults to the
+            # registered artifact-free fake profile, so the hermetic run now
+            # executes all four arms instead of degrading hybrid to
+            # unavailable (executed identity reported per arm).
+            self.assertEqual(arms["hybrid"]["status"], "available")
+            self.assertEqual(arms["hybrid"]["embedding_profile"], "fake")
+            self.assertIsNone(arms["hybrid"].get("unavailable_reason"))
             self.assertEqual(arms["multihop"]["status"], "available")
             # The one gold row requires both distinct dialogue turns, so a true
             # strict evidence score demonstrates that both parts were retrieved.

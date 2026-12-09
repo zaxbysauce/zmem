@@ -31,10 +31,51 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
+def _peak_rss_mb() -> float:
+    """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
+
+    POSIX: ru_maxrss (KB); Windows: GetProcessMemoryInfo PeakWorkingSetSize.
+    0.0 when the platform probe is unavailable, so the cost stays numeric."""
+    try:
+        import resource
+
+        return round(
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
+    except ImportError:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        if ctypes.windll.psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(pmc), pmc.cb):
+            return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
 def retrieve(
     history: list[dict], queries: list[dict], top_k: int, *,
     comparison_arm: str | None = None, token_budget: int | None = None,
-    model_dir: str | None = None,
+    model_dir: str | None = None, embedding_profile: str | None = None,
 ) -> list[dict] | dict:
     """Index dialogue turns and return ranked stable IDs for scoped questions.
 
@@ -49,7 +90,10 @@ def retrieve(
         raise ValueError(f"unknown comparison arm: {comparison_arm}")
     if comparison_arm is not None and (type(token_budget) is not int or token_budget <= 0):
         raise ValueError("comparison token_budget must be a positive integer")
-    if comparison_arm == "hybrid" and model_dir is None:
+    if (comparison_arm == "hybrid" and model_dir is None
+            and embedding_profile not in (None, "fake")):
+        # The fake profile needs no model artifacts; every real profile does
+        # (issue #558 C3).
         return {
             "status": "unavailable",
             "unavailable_reason": (
@@ -87,13 +131,48 @@ def retrieve(
                 env_updates["ZMEM_MULTI_HOP_EVIDENCE"] = (
                     "matched" if comparison_arm == "matched" else "1"
                 )
-            if comparison_arm == "hybrid" and model_dir is not None:
-                profile = "minilm"
-                models_dir = str(Path(model_dir).expanduser().resolve())
+            if comparison_arm == "hybrid":
+                # Issue #558 (C3/PC-2): the executed profile IS the reported
+                # identity — the env this child pins is what the result
+                # records, so a report label can never name a provider the
+                # arm did not run. Registered profiles only, fail-closed.
+                if embedding_profile is not None:
+                    if embedding_profile != "fake" and model_dir is None:
+                        return {
+                            "status": "unavailable",
+                            "unavailable_reason": (
+                                f"profile {embedding_profile!r} requires "
+                                "--model-dir with a preinstalled model; "
+                                "automatic downloads are disabled"
+                            ),
+                            "observations": [],
+                            "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                            "latency_samples_ms": [],
+                        }
+                    profile = embedding_profile
+                elif model_dir is not None:
+                    # A model dir selects the real MiniLM artifacts.
+                    profile = "minilm"
+                else:
+                    # Default: the artifact-free registered fake profile so a
+                    # hermetic comparison still executes a distinct second
+                    # identity (issue #558 C3).
+                    profile = "fake"
+                if profile != "fake":
+                    models_dir = str(Path(model_dir).expanduser().resolve())
+                    env_updates["ZMEM_MODELS_DIR"] = models_dir
                 env_updates["ZMEM_EMBED_PROFILE"] = profile
-                env_updates["ZMEM_MODELS_DIR"] = models_dir
         os.environ.update(env_updates)
         sys.path.insert(0, str(_STORE_SCRIPTS))
+        if (comparison_arm == "hybrid" and embedding_profile is not None
+                and embedding_profile != "fake"):
+            # Fail-closed profile admission (issue #558 C3); embed_profiles
+            # needs the scripts dir on sys.path first.
+            from embed_profiles import profile_names
+
+            if embedding_profile not in profile_names():
+                raise ValueError(
+                    f"unknown embedding profile: {embedding_profile}")
         try:
             # Imports below must see the effective scratch configuration.
             from storelib import recall, schema, sync
@@ -136,13 +215,15 @@ def retrieve(
                     if stored != expected:
                         raise RuntimeError("LoCoMo strict import did not preserve all turn IDs and content")
 
-                    if comparison_arm == "hybrid":
+                    if comparison_arm == "hybrid" and profile != "fake":
                         # Keep ingestion deterministic and lexical, then use the
                         # store's existing re-embed batch path against the
-                        # explicitly pinned, read-only model directory.
+                        # explicitly pinned, read-only model directory. The
+                        # artifact-free fake profile skips this step: its
+                        # ingest-time embeddings ARE its lane (issue #558 C3).
                         from embeddings import availability_status
 
-                        os.environ["ZMEM_EMBED_PROFILE"] = "minilm"
+                        os.environ["ZMEM_EMBED_PROFILE"] = profile
                         os.environ["ZMEM_MODELS_DIR"] = str(
                             Path(model_dir).expanduser().resolve()
                         )
@@ -332,6 +413,19 @@ def retrieve(
                         "status": "available",
                         "observations": observations,
                         "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                        # Issue #558 (C3): identity + per-arm costs. The
+                        # profile here is the env this arm actually pinned
+                        # (executed identity); transfer/setup bytes and
+                        # peak RSS are the arm's own cost facts.
+                        "embedding_profile": profile,
+                        "transfer_bytes": source.stat().st_size,
+                        "setup_bytes": (
+                            (Path(models_dir) / "minilm.onnx").stat().st_size
+                            if profile == "minilm"
+                            and (Path(models_dir) / "minilm.onnx").is_file()
+                            else 0
+                        ),
+                        "peak_rss_mb": _peak_rss_mb(),
                         "resources": {
                             "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                             "lexical_executions": lexical_executions,
@@ -351,11 +445,13 @@ def retrieve(
 def retrieve_comparison_arm(
     history: list[dict], queries: list[dict], top_k: int, token_budget: int, *,
     arm: str, model_dir: str | None = None,
+    embedding_profile: str | None = None,
 ) -> dict:
     """Run one comparator arm in a clean interpreter and throwaway store."""
     if arm not in _COMPARISON_ARMS:
         raise ValueError(f"unknown comparison arm: {arm}")
-    if arm == "hybrid" and model_dir is None:
+    if (arm == "hybrid" and model_dir is None
+            and embedding_profile not in (None, "fake")):
         return {
             "status": "unavailable",
             "unavailable_reason": (
@@ -371,6 +467,7 @@ def retrieve_comparison_arm(
         "token_budget": token_budget,
         "arm": arm,
         "model_dir": model_dir,
+        "embedding_profile": embedding_profile,
     }
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory(prefix="zmem-locomo-arm-") as directory:
@@ -419,6 +516,7 @@ def _comparison_worker(input_path: Path) -> int:
             payload["history"], payload["queries"], payload["top_k"],
             comparison_arm=payload["arm"], token_budget=payload["token_budget"],
             model_dir=payload.get("model_dir"),
+            embedding_profile=payload.get("embedding_profile"),
         )
         if not isinstance(result, dict):
             raise RuntimeError("comparison worker produced no metrics")
