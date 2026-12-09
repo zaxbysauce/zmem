@@ -14,6 +14,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Opt-in managed vector providers bind hub embeddings and reranking to pinned
   model spaces. Operators can enroll local CPU, GPU, or authenticated remote
   backends and rebuild or roll back the live vector index (#558).
+- Allow a managed GPU reranking backend to pin `precision: "f32"` so reranker
+  enrollments stay reproducible against the CPU reference. The field is primary
+  reranker-only, verified against the compiled session, and restricted to the
+  validated Arc Pro B50 device; older strict parsers reject configurations
+  carrying the field, so share such configs only with consumers that include
+  this change.
 - Give identified local automatic captures durable SQLite custody when vector
   preparation is temporarily unavailable. Replay uses the current model and
   commits an idempotency receipt with the memory effect (#477).

@@ -554,7 +554,8 @@ def test_f32_precision_routes_only_through_local_reranker(tmp_path, monkeypatch)
     assert seen[0]["precision"] == "f32"
 
 
-def _install_fake_openvino(monkeypatch, *, full_device_name="Intel(R) Arc(TM) Pro B50 Graphics"):
+def _install_fake_openvino(monkeypatch, *, full_device_name="Intel(R) Arc(TM) Pro B50 Graphics",
+                           compiled_precision_hint=None):
     import managed_provider_local as local
 
     compiled_calls = []
@@ -575,6 +576,8 @@ def _install_fake_openvino(monkeypatch, *, full_device_name="Intel(R) Arc(TM) Pr
             if name == "EXECUTION_DEVICES":
                 return ["GPU.0"]
             if name == "INFERENCE_PRECISION_HINT":
+                if compiled_precision_hint is not None:
+                    return compiled_precision_hint
                 return self.properties.get("INFERENCE_PRECISION_HINT", "f16")
             raise AssertionError(f"unexpected compiled property {name}")
 
@@ -663,6 +666,17 @@ def test_f32_precision_refuses_non_b50_gpu(tmp_path, monkeypatch):
     )
     model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
     with pytest.raises(local.LocalProviderError, match="Arc B50"):
+        local._load(
+            model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
+        )
+
+
+def test_f32_load_refuses_mismatched_compiled_precision(tmp_path, monkeypatch):
+    local, _ov, _compiled_calls = _install_fake_openvino(
+        monkeypatch, compiled_precision_hint="f16",
+    )
+    model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
+    with pytest.raises(local.LocalProviderError, match="not confirmed"):
         local._load(
             model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
         )
