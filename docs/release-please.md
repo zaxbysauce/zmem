@@ -26,10 +26,13 @@ releases so the publisher can verify past merges while reconciling `main`.
 
 ### Verify App authentication
 
-After setup or a key change, dispatch **Release** on `main` outside any release
-preparation pause. The **Create repository-scoped release App token** step in
-**Propose the next release PR** must succeed. The publisher can succeed
-independently, so check this step in the new run.
+After setup or a key change, check whether any merged release candidate still
+awaits publication. **Release** runs the publisher before the proposal job and
+can publish pending candidates. Dispatch it on `main` outside any preparation
+pause when any resulting publication is intended. Then confirm that the
+**Create repository-scoped release App token** step in **Propose the next
+release PR** succeeded. A successful publisher job alone does not verify the
+App key.
 
 ```sh
 gh workflow run release.yml --repo zaxbysauce/zmem --ref main
