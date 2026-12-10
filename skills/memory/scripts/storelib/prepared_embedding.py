@@ -141,6 +141,8 @@ _DEFAULT_EMBEDDER = object()
 
 
 def _local_absence(embeddings_module):
+    if embeddings_module is None:
+        return {"available": False, "reason": "imports_missing"}
     probe = getattr(embeddings_module, "local_backend_absence_status", None)
     if callable(probe):
         return probe()
@@ -164,9 +166,7 @@ def prepare_nested_embedding(content: str, *, embeddings_module) -> PreparedEmbe
     if not content.strip():
         return PreparedEmbedding(content, normalized, profile, None)
     if os.environ.get("ZMEM_WRITE_EMBEDDING_WORKER") != "1":
-        if embeddings_module is None:
-            return PreparedEmbedding(content, normalized, profile, None)
-        if profile == "fake":
+        if profile == "fake" and embeddings_module is not None:
             return PreparedEmbedding(content, normalized, profile, embed_profiles.fake_embed(content))
         status = _local_absence(embeddings_module)
         if status is not None:
@@ -200,7 +200,9 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
             require_space(conn, marker)
         vector = None
         status = None
-        if content.strip() and embeddings_module is not None:
+        if content.strip() and embeddings_module is None:
+            status = _local_absence(None)
+        elif content.strip():
             try:
                 # Enrollment and fallback can both invoke a local model. Hold
                 # the same per-user lease for the entire provider request.
@@ -234,10 +236,7 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
         status = _local_absence(embeddings_module)
         if status is not None and worker_failed:
             raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
-    if vector is None and embeddings_module is None:
-        if worker_failed:
-            raise VectorPreparationUnavailable("write embedding worker and local embedder unavailable")
-    elif vector is None and status is None:
+    if vector is None and status is None:
         # The fake profile uses a deterministic hash and never loads a model.
         fake_local = (profile == "fake" and not worker_failed
                       and getattr(embeddings_module, "__name__", None) == "embeddings")

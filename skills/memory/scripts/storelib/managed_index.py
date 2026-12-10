@@ -10,10 +10,12 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import struct
 import tempfile
 
 from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
+from sidecar_lock import LockError, try_lock_nb, unlock
 
 
 class ManagedIndexError(RuntimeError):
@@ -69,19 +71,99 @@ def _source_stats(conn: sqlite3.Connection, vector_bytes: int):
         "SELECT count(*), coalesce(sum(coalesce(length(CAST(id AS BLOB)), 0) + "
         "coalesce(length(CAST(content AS BLOB)), 0)), 0) FROM memory WHERE " + _RETIRED_DIRTY
     ).fetchone()
-    if utf16:
-        ids, content, retired_bytes = ids * 2, content * 2, retired_bytes * 2
     publication = (4 * (ids + content + count * vector_bytes + old_bytes + retired_bytes)
                    + (count + retired_count) * 1024 + 1024 * 1024)
     # Include database pages, indexes and rollback journal for the private stage.
-    staging = 4 * (ids + count * (32 + vector_bytes + 128)) + 1024 * 1024
+    # UTF-16 database bytes may expand when converted to UTF-8 in the spool.
+    spool_ids = ids * (2 if utf16 else 1)
+    staging = 4 * (spool_ids + count * (32 + vector_bytes + 128)) + 1024 * 1024
     return count, publication, staging
 
 
 def _require_disk(path: str, working_bytes: int) -> None:
     headroom = max(64 * 1024 * 1024, (working_bytes + 9) // 10)
-    if shutil.disk_usage(path).free < working_bytes + headroom:
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError as exc:
+        raise ManagedIndexError("could not check disk space for managed rebuild") from exc
+    if free < working_bytes + headroom:
         raise ManagedIndexError("insufficient disk space for managed rebuild")
+
+
+def _ordinary(path, *, directory=False):
+    info = os.lstat(path)
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return not reparse and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+
+
+_STAGE_FILES = frozenset(("owner", "stage.sqlite", "stage.sqlite-journal", "stage.sqlite-wal", "stage.sqlite-shm"))
+
+
+def _remove_stage(directory):
+    if not _ordinary(directory, directory=True):
+        raise ManagedIndexError("unsafe managed rebuild stage")
+    names = set()
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name not in _STAGE_FILES:
+                raise ManagedIndexError("unowned managed rebuild stage")
+            names.add(entry.name)
+    if names and "owner" not in names:
+        raise ManagedIndexError("unowned managed rebuild stage")
+    for name in names:
+        if not _ordinary(os.path.join(directory, name)):
+            raise ManagedIndexError("unsafe managed rebuild stage entry")
+    for name in names - {"owner"}:
+        os.unlink(os.path.join(directory, name))
+    if "owner" in names:
+        os.unlink(os.path.join(directory, "owner"))
+    os.rmdir(directory)
+
+
+@contextlib.contextmanager
+def _store_lock(stage_parent, db_path):
+    """Own and recover one persistent store's stage before disk admission."""
+    key = hashlib.sha256(os.fsencode(os.path.normcase(db_path))).hexdigest()
+    prefix = os.path.join(stage_parent, "zmem-rebuild-" + key)
+    lock_path, directory = prefix + ".lock", prefix + ".stage"
+    fd = None
+    locked = False
+    try:
+        if os.path.lexists(lock_path) and not _ordinary(lock_path):
+            raise ManagedIndexError("unsafe managed rebuild lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or not _ordinary(lock_path):
+            raise ManagedIndexError("unsafe managed rebuild lock")
+        if not try_lock_nb(fd):
+            raise ManagedIndexError("managed rebuild already in progress")
+        locked = True
+        if os.path.lexists(directory):
+            _remove_stage(directory)
+        yield directory
+    except (OSError, LockError) as exc:
+        raise ManagedIndexError("managed rebuild stage filesystem operation failed") from exc
+    finally:
+        if fd is not None:
+            if locked:
+                unlock(fd)
+            # The rebuild may already have committed; closing a lock descriptor
+            # must not turn success into a false preservation report.
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+@contextlib.contextmanager
+def _create_store_stage(directory):
+    try:
+        os.mkdir(directory, 0o700)
+        with open(os.path.join(directory, "owner"), "xb"):
+            pass
+        try:
+            yield directory
+        finally:
+            _remove_stage(directory)
+    except OSError as exc:
+        raise ManagedIndexError("managed rebuild stage filesystem operation failed") from exc
 
 
 def _digest(content: str) -> bytes:
@@ -122,7 +204,8 @@ def _install_guards(conn: sqlite3.Connection) -> None:
                      "BEGIN SELECT RAISE(ABORT, 'managed embedding space mismatch'); END")
 
 
-def _baseline(conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, cleanup_stack):
+def _baseline(conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, cleanup_stack,
+              stage_directory):
     """Capture all source digests in one read snapshot, before inference."""
     stage = None
     conn.execute("BEGIN")
@@ -130,36 +213,41 @@ def _baseline(conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, c
         original_marker = space_marker(conn)
         count, publication_bytes, staging_bytes = _source_stats(conn, vector_bytes)
         _require_disk(stage_parent, staging_bytes + (publication_bytes if db_path else 0))
-        utf16 = conn.execute("PRAGMA encoding").fetchone()[0].upper().startswith("UTF-16")
         if not dry_run:
-            directory = cleanup_stack.enter_context(
-                tempfile.TemporaryDirectory(prefix="zmem-rebuild-", dir=stage_parent))
+            if db_path:
+                directory = cleanup_stack.enter_context(_create_store_stage(stage_directory))
+            else:
+                directory = cleanup_stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="zmem-rebuild-", dir=stage_parent))
             stage = cleanup_stack.enter_context(
                 contextlib.closing(sqlite3.connect(os.path.join(directory, "stage.sqlite"))))
             stage.execute("PRAGMA cache_size=-1024")
             stage.execute("CREATE TABLE staged (id TEXT PRIMARY KEY COLLATE BINARY, "
                           "digest BLOB NOT NULL, vector BLOB)")
-        # UTF-16 rows need an exact UTF-8 check even in dry-run mode. The SQL
-        # precheck bounded the transfer before this scan starts.
-        if stage is not None or utf16:
-            staged_rows = staged_bytes = 0
-            for ident, content in conn.execute(
-                "SELECT id, content FROM memory WHERE superseded_at IS NULL ORDER BY id COLLATE BINARY"
-            ):
-                used = len(ident.encode("utf-8")) + len(content.encode("utf-8")) + vector_bytes
-                if used > MAX_STAGE_BYTES:
-                    raise ManagedIndexError("managed rebuild exceeds the staging quota")
-                if stage is not None:
-                    if staged_rows and (staged_rows >= batch_limit or staged_bytes + used > MAX_STAGE_BYTES):
-                        stage.commit()
-                        staged_rows = staged_bytes = 0
-                    stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, _digest(content)))
-                    staged_rows += 1
-                    staged_bytes += used
+        # The SQL precheck bounds each row before decoding, including dry runs.
+        staged_rows = staged_bytes = 0
+        for ident, content in conn.execute(
+            "SELECT id, content FROM memory WHERE superseded_at IS NULL ORDER BY id COLLATE BINARY"
+        ):
+            used = len(ident.encode("utf-8")) + len(content.encode("utf-8")) + vector_bytes
+            if used > MAX_STAGE_BYTES:
+                raise ManagedIndexError("managed rebuild exceeds the staging quota")
+            if stage is not None:
+                if staged_rows and (staged_rows >= batch_limit or staged_bytes + used > MAX_STAGE_BYTES):
+                    stage.commit()
+                    staged_rows = staged_bytes = 0
+                stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, _digest(content)))
+                staged_rows += 1
+                staged_bytes += used
         if stage is not None:
             stage.commit()
         conn.commit()
         return original_marker, count, stage
+    except (UnicodeError, sqlite3.OperationalError) as exc:
+        conn.rollback()
+        if isinstance(exc, UnicodeError) or "decode" in str(exc).lower():
+            raise ManagedIndexError("managed rebuild found invalid source text") from exc
+        raise
     except BaseException:
         conn.rollback()
         raise
@@ -306,6 +394,8 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
     if batch_limit < 1:
         raise ManagedIndexError("managed rebuild exceeds the staging quota")
     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    if db_path:
+        db_path = os.path.realpath(db_path)
     stage_parent = os.path.dirname(os.path.abspath(db_path)) if db_path else tempfile.gettempdir()
     cleanup_stack = contextlib.ExitStack()
     def cleanup_stage():
@@ -314,18 +404,27 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
         except Exception as exc:
             raise ManagedIndexError("could not clean up managed rebuild stage") from exc
 
-    try:
-        original_marker, count, stage = _baseline(
-            conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, cleanup_stack)
-        if dry_run:
-            return count
-        _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch)
-        _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
-                 target_dim, marker, managed, profile, vec_create_sql, bump_generation, cleanup_stage)
-        return count
-    except BaseException as operation_error:
+    lock = _store_lock(stage_parent, db_path) if db_path and not dry_run else contextlib.nullcontext(None)
+    with lock as stage_directory:
         try:
-            cleanup_stage()
-        except ManagedIndexError as cleanup_error:
-            raise operation_error from cleanup_error
-        raise
+            original_marker, count, stage = _baseline(
+                conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, cleanup_stack,
+                stage_directory)
+            if dry_run:
+                return count
+            _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch)
+            _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
+                     target_dim, marker, managed, profile, vec_create_sql, bump_generation, cleanup_stage)
+            return count
+        except BaseException as operation_error:
+            try:
+                cleanup_stage()
+            except ManagedIndexError as cleanup_error:
+                if isinstance(operation_error, Exception):
+                    raise ManagedIndexError("managed rebuild operation and stage cleanup both failed") from (
+                        ExceptionGroup("Managed rebuild failures", [operation_error, cleanup_error])
+                    )
+                operation_error.add_note("managed rebuild stage cleanup also failed")
+            if isinstance(operation_error, OSError):
+                raise ManagedIndexError("managed rebuild filesystem operation failed") from operation_error
+            raise

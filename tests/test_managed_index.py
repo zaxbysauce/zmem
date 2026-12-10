@@ -113,7 +113,7 @@ def test_rebuild_spans_staging_limits(db, monkeypatch, row_limit, byte_limit):
         seen.extend(items)
         return [vectors[item] for item in items]
 
-    assert _rebuild(db, embed, batch_size=2) == len(sources)
+    assert _rebuild(db, embed, batch_size=32) == len(sources)
     assert seen == [content for _, content in sources]
     assert db.execute(
         "SELECT id, embedding, embedding_model FROM memory WHERE superseded_at IS NULL ORDER BY id"
@@ -154,6 +154,23 @@ def test_source_edit_during_inference_refuses_swap(db):
         _rebuild(db, embed)
     assert space_marker(db) is None
     assert db.execute("SELECT embedding_model FROM memory WHERE id='a'").fetchone()[0] == OLD
+
+
+def test_source_retirement_after_staging_refuses_swap(db):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+
+    def embed(items):
+        assert items == ["live alpha", "live beta"]
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("UPDATE memory SET superseded_at='concurrent' WHERE id='b'")
+        return [VECTOR for _ in items]
+
+    with pytest.raises(ManagedIndexError, match="source changed"):
+        _rebuild(db, embed, batch_size=2)
+    assert space_marker(db) is None
+    assert db.execute("SELECT id, embedding_model, superseded_at FROM memory ORDER BY id").fetchall() == [
+        ("a", OLD, None), ("b", OLD, "concurrent"), ("r", OLD, "retired"),
+    ]
 
 
 def test_native_mirror_contains_only_exact_live_rows(db):
