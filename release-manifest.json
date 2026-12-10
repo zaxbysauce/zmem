@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "ab78401c666982b186d6ff07867f2c275ac54870d99d21beb2c0851ff69b1f04",
+  "digest": "c443aaba8a9c39b5377173211aa218cfb5f973b4f24d89a1f577154c0167a64b",
   "files": {
     ".agents/plugins/marketplace.json": "accec7cb591a600f6c55259fbc24cc872a4dadee89b89c0869c13615e6c60430",
     ".claude-plugin/marketplace.json": "04ffe21fe54c41470caa04c963cb883634787322764219f9e91a4042bd555d15",
@@ -50,7 +50,7 @@
     "hooks/zmem-closeout-gate.sh": "2752c7ea67a6664d2f50a91c3325f2002942379cd13e298bbd456a9c4d8d0846",
     "hooks/zmem-closeout-request.sh": "229e7c4bdfe4297c81990d007db47dadf62ce61427b45bf0503e650e68e95cb4",
     "hooks/zmem-convention-capture.sh": "397f6c354331eac035bec62798eba5af4987ec89f25fffecf9893f47d14dbce5",
-    "hooks/zmem-launch.js": "2a7d9d96270acae264e50951c2772c1878a687970ead49f84fffef5bb6b3170c",
+    "hooks/zmem-launch.js": "aa5dbe5964127171c10496b7ccea52b2126b1fab3d11960e50f967a2b9cb5d88",
     "hooks/zmem-postcompact.sh": "7425f2937508fe3b526395abcb5610b7ac18c33a610a53455b58d984d8647542",
     "hooks/zmem-posttoolbatch-recall.sh": "14fecdeb5e66f4c869af322b68049b1c1b8e162cfc9d8699ff07c88a4884099c",
     "hooks/zmem-precompact.sh": "0b935644aa4c291d67ddfb2e16b69a5578dee113d4512ccaca5677de6a5a6673",

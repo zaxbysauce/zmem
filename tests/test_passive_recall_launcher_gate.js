@@ -78,7 +78,9 @@ try {
         "",
     ].join("\n"), "utf8");
 
-    for (const [context, confirmation] of [["résumé for recall", "1"], ["é".repeat(5000), "0"]]) {
+    for (const [context, confirmation] of [
+        ["résumé for recall", "1"], ["é".repeat(5000), "0"], ["\u2028".repeat(2000), "0"],
+    ]) {
         fs.unlinkSync(marker);
         const reply = spawnSync(process.execPath, [launcher, "pretool-recall"], {
             input: JSON.stringify({
@@ -91,7 +93,7 @@ try {
             encoding: "utf8", timeout: 15000,
         });
         assert.strictEqual(reply.status, 0, reply.stderr);
-        const output = JSON.parse(reply.stdout).hookSpecificOutput.additionalContext;
+        const output = JSON.parse(reply.stdout).hookSpecificOutput?.additionalContext;
         assert.strictEqual(output === context, confirmation === "1");
         assert.strictEqual(fs.readFileSync(marker, "utf8"), confirmation, "launcher delivery confirmation");
     }

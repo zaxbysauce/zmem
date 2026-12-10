@@ -2358,7 +2358,7 @@ async function main() {
             const payload = extractPayload(raw);
             if (!payload) return;
             const envelope = translate(raw, host, hookName, budget);
-            const output = safeJsonStringify(envelope);
+            const output = safeJsonStringify(envelope, budget);
             const complete = Boolean(output) && preservesBrokerContext(payload, envelope);
             fireState.outputStarted = true;
             outputFlushed = new Promise((resolve) => {
