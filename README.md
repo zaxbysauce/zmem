@@ -1737,6 +1737,12 @@ Notes:
   `auto` redacts secret-like text in correction messages, error_pattern
   messages, and repeated-error samples; `manual`/`reviewed` keeps wording
   verbatim and flags those candidates with `secret_warning` for the reviewer.
+- When `quoted from`, `pasted from` or `verbatim:` cuts an instruction on the
+  same line, auto-retain skips an unfinished explicit instruction. It keeps a
+  correction or decision through the last complete sentence only if that
+  sentence independently qualifies. A same-line lead-in with no final
+  punctuation is treated as unfinished. A period after an abbreviation counts
+  as a sentence ending.
 - **Retention caveat:** Claude Code deletes transcripts after
   `cleanupPeriodDays` (default 30), so mining sees only what still exists. The
   `session-retention` doctor check reports this window (see *Preflight*).

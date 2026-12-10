@@ -372,6 +372,55 @@ def _capture_prefix(text: str) -> tuple[str, str, list[tuple[int, int]]]:
     return text[:end], blanked[:end], spans
 
 
+_WORD_PASTE_MARKER_RE = re.compile(
+    "|".join(re.escape(marker) for marker in _PASTE_MARKERS if marker[0].isalpha()),
+    re.IGNORECASE,
+)
+_SENTENCE_MARKS = ".!?;"
+_SENTENCE_BRACKETS = {"(": ")", "[": "]", "{": "}"}
+_SENTENCE_CLOSERS = "\"'”’)]}」』"
+_SENTENCE_END_RE = re.compile(
+    rf"[{re.escape(_SENTENCE_MARKS)}][{re.escape(_SENTENCE_CLOSERS)}]*(?=\s|\Z)"
+)
+
+
+def retain_paste_cut(source: str, prefix: str) -> tuple[str, str, str] | None:
+    """Return the completed prefix, qualifying sentence, and own-text evidence.
+
+    None means retain can use its original assessment. An empty completed prefix
+    means the word-type marker cut the first sentence.
+    """
+    if not _WORD_PASTE_MARKER_RE.match(source, len(prefix)):
+        return None
+    content = prefix.rstrip()
+    if (_LINE_BREAK_RE.search(prefix, len(content))
+            or content.rstrip(_SENTENCE_CLOSERS).endswith(tuple(_SENTENCE_MARKS))):
+        return None
+
+    quotes = iter(_QUOTED_SPAN_RE.finditer(content))
+    quote = next(quotes, None)
+    start = end = scanned = 0
+    brackets: list[str] = []
+    for boundary in _SENTENCE_END_RE.finditer(content):
+        while scanned < boundary.end():
+            if quote is not None and scanned == quote.start():
+                scanned = quote.end()
+                quote = next(quotes, None)
+                continue
+            char = content[scanned]
+            if char in _SENTENCE_BRACKETS:
+                brackets.append(_SENTENCE_BRACKETS[char])
+            elif brackets and char == brackets[-1]:
+                brackets.pop()
+            scanned += 1
+        # A retained prefix must not split a paired quote or bracketed aside.
+        if scanned == boundary.end() and not brackets:
+            start, end = end, boundary.end()
+
+    sentence = content[start:end].strip()
+    return content[:end], sentence, _QUOTED_SPAN_RE.sub(" ", sentence)
+
+
 def _is_correction(pattern: _Pattern) -> bool:
     return pattern[0] in ("explicit", "guardrail", "auto")
 

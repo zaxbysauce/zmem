@@ -3121,7 +3121,12 @@ ignores closed, single-line double quotes (straight or curly) and text after
 the first paste marker. Single quotes, backticks, and unmatched quotes remain
 ordinary text. Auto-retain removes the paste marker and everything after it
 before storing the candidate. Positive feedback alone cannot authorize a quoted
-or pasted correction.
+or pasted correction. When a word-type marker (`quoted from`, `pasted from` or
+`verbatim:`) cuts a line mid-sentence, retain drops an explicit instruction
+and keeps a correction or decision only through an independently qualifying
+final complete sentence. A same-line lead-in with no final punctuation is
+treated as unfinished. A period after an abbreviation counts as a sentence
+ending. A line break before the marker preserves the completed lead-in.
 
 Line breaks matter during classification. A line-anchored opener must start
 directly after a quote or on a new line. A bare `No ...` immediately after a
