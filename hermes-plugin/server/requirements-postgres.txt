@@ -1,0 +1,3 @@
+# Install this set on a hub configured for the PostgreSQL passive authority.
+-r requirements.txt
+psycopg[binary,pool]>=3.3.2,<4.0.0

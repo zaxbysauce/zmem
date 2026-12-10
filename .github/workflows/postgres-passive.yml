@@ -1,0 +1,53 @@
+name: PostgreSQL passive authority
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/postgres-passive.yml'
+      - 'skills/memory/scripts/storelib/postgres_passive*.sql'
+      - 'hermes-plugin/server/postgres_passive.py'
+      - 'hermes-plugin/server/mcp_server.py'
+      - 'tests/frozen/run_557_pg_*.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: PostgreSQL ${{ matrix.contract }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        contract: [transactions, projection, writers]
+    services:
+      postgres:
+        image: postgres:18.4-trixie
+        env:
+          POSTGRES_USER: zmem_ci
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: zmem-ci-local-service
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports:
+          - 5432/tcp
+        options: >-
+          --memory=1024m --cpus=2
+          --health-cmd "pg_isready -h 127.0.0.1 -U zmem_ci -d postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install the fixture driver
+        run: python -m pip install 'psycopg[binary]==3.3.2'
+      - name: Run the authenticated PostgreSQL contract
+        env:
+          ZMEM557_CASE: ${{ matrix.contract }}
+          ZMEM557_PG_CI_PORT: ${{ job.services.postgres.ports[5432] }}
+          ZMEM557_PG_CI_PASSWORD: zmem-ci-local-service
+        run: python -B -X utf8 tests/frozen/run_557_pg_ci.py "$ZMEM557_CASE"

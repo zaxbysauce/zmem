@@ -1697,6 +1697,19 @@ def _connect_existing_store() -> sqlite3.Connection:
     return conn
 
 
+def _connect_delivery_receipts() -> sqlite3.Connection:
+    """Open the existing local SQLite authority for the delivery transaction."""
+    if _schema_host is not None:
+        _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+    conn = _connect_existing_store()
+    try:
+        assert_store_schema_compatible(conn, STORE_PATH)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _require_supported_schema_stamp() -> None:
     """Refuse an unmigrated store before a write surface touches it (issue
     #367 apply-path D, the rescan-secrets parity helper).
@@ -6173,8 +6186,12 @@ def main():
         from storelib import delivery_ledger
         try:
             data_dir = _injection_data_dir(None)
-            result = delivery_ledger.commit_reservation(
-                data_dir, args.reservation)
+            conn = _connect_delivery_receipts()
+            try:
+                result = delivery_ledger.commit_reservation(
+                    data_dir, args.reservation, conn=conn)
+            finally:
+                conn.close()
         except ValueError as exc:
             print(f"[zmem] {exc}", file=sys.stderr)
             sys.exit(2)
@@ -6219,9 +6236,13 @@ def main():
 
     if args.cmd in ("ledger-clear", "delivery-clear"):
         from storelib import delivery_ledger
+        receipt_conn = None
         try:
             data_dir = _injection_data_dir(None)
             scope = {"principal": args.principal, "harness": args.harness}
+            if STORE_PATH.is_file():
+                receipt_conn = _connect_delivery_receipts()
+                scope["conn"] = receipt_conn
             receipt = None
             if args.cmd == "delivery-clear":
                 receipt = _end_delivery_with_optional_receipt(args, data_dir, scope)
@@ -6230,6 +6251,9 @@ def main():
         except Exception:
             print(f"[zmem] {args.cmd} failed", file=sys.stderr)
             sys.exit(1)
+        finally:
+            if receipt_conn is not None:
+                receipt_conn.close()
         result = {"ok": True, "session_id": args.session_id, "cleared": True}
         if receipt is not None:
             result["receipt"] = receipt

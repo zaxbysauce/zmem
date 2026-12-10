@@ -1,0 +1,313 @@
+"""Bounded PostgreSQL dispatch for the opted-in passive authority."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+from uuid import UUID
+
+
+class AuthorityUnavailable(RuntimeError):
+    """The configured authority could not complete this operation."""
+
+
+class AuthorityBusy(AuthorityUnavailable):
+    """The authority's bounded request queue is full."""
+
+
+class AuthorityDeadline(AuthorityUnavailable):
+    """The remaining request budget expired."""
+
+
+class PostgresPassiveAuthority:
+    """A fixed-size worker and connection pool owned by one hub lifespan."""
+
+    _WORKERS = 4
+    _QUEUED = 8
+    _MAX_OPERATION_SECONDS = 1.0
+
+    def __init__(self, conninfo: str, *, writer: bool = False) -> None:
+        from psycopg import Error
+        from psycopg.errors import QueryCanceled
+        from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
+
+        if not conninfo.strip():
+            raise ValueError("PostgreSQL passive authority connection is required")
+        self._role = "zmem_passive_writer" if writer else "zmem_passive_runtime"
+        self._routines = (
+            ["zmem_passive.create_memory_v1(text,uuid,text,text,jsonb,timestamptz,uuid)"] if writer else [
+                "zmem_passive.snapshot_page_v1(text,text,uuid)",
+                "zmem_passive.session_snapshot_v1(text,text,text,text)",
+                "zmem_passive.bind_session_v1(text,text,text,text,uuid,bigint,uuid[])",
+                "zmem_passive.revalidate_v1(text,text,uuid,bigint,uuid,bigint,jsonb)",
+                "zmem_passive.reserve_v1(text,text,text,text,jsonb,integer)",
+                "zmem_passive.ack_v1(text,uuid,boolean)",
+                "zmem_passive.clear_session_v1(text,text,text,text,boolean)",
+            ]
+        )
+        self._bound_instance = None
+        self._database_errors = (Error, PoolTimeout, TooManyRequests)
+        self._timeouts = (QueryCanceled, PoolTimeout)
+        self._slots = BoundedSemaphore(self._WORKERS + self._QUEUED)
+        self._pool = ConnectionPool(
+            conninfo,
+            kwargs={
+                "user": self._role,
+                "sslmode": "verify-full",
+                "gssencmode": "disable",
+                "connect_timeout": 2,
+                "options": "-c statement_timeout=1000 -c idle_in_transaction_session_timeout=2000",
+            },
+            min_size=1,
+            max_size=self._WORKERS,
+            max_waiting=self._WORKERS,
+            timeout=self._MAX_OPERATION_SECONDS,
+            num_workers=1,
+            name="zmem-passive",
+            open=False,
+        )
+        self._executor = ThreadPoolExecutor(max_workers=self._WORKERS, thread_name_prefix="zmem-passive")
+        self._pool.open()
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._pool.close()
+
+    async def bind_authority(self) -> UUID:
+        probe = await self._request(
+            lambda conn, expiry: self._fetch_json(conn, expiry, """
+                SELECT jsonb_build_object(
+                    'authority', zmem_passive.authority_identity_v1(),
+                    'bound_role', session_user = current_user AND session_user = %s
+                                  AND system_user IS NOT NULL,
+                    'allowed', (SELECT bool_and(coalesce(
+                        has_function_privilege(to_regprocedure(name), 'EXECUTE'), false
+                    )) FROM unnest(%s::text[]) AS routine(name))
+                )
+                """, (self._role, self._routines)),
+            None,
+        )
+        authority = probe.get("authority")
+        if (not probe.get("bound_role") or not probe.get("allowed")
+                or not isinstance(authority, dict) or authority.get("abi") != 1):
+            raise AuthorityUnavailable("PostgreSQL authority ABI is incompatible")
+        try:
+            self._bound_instance = UUID(authority["instance"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise AuthorityUnavailable("PostgreSQL authority identity is invalid") from None
+        return self._bound_instance
+
+    async def create_memory(
+        self, principal: str, operation: UUID, namespace: str, content: str,
+        projection: dict, expires_at, *, budget_s: float | None,
+    ) -> dict:
+        if self._bound_instance is None:
+            raise AuthorityUnavailable("PostgreSQL writer has no bound authority")
+        return await self._request(
+            lambda conn, expiry: self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.create_memory_v1(%s, %s, %s, %s, %s::jsonb, %s, %s)",
+                (principal, operation, namespace, content, json.dumps(projection), expires_at,
+                 self._bound_instance),
+            ),
+            budget_s,
+        )
+
+    @staticmethod
+    def _remaining(expires_at: float) -> float:
+        remaining = expires_at - time.perf_counter()
+        if remaining < 0.001:
+            raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded")
+        return remaining
+
+    def _fetch_json(self, conn, expires_at: float, statement: str, params: tuple) -> dict:
+        timeout_ms = int(self._remaining(expires_at) * 1000)
+        conn.execute("SELECT set_config('statement_timeout', %s, true)", (str(timeout_ms),))
+        row = conn.execute(statement, params).fetchone()
+        if row is None or not isinstance(row[0], dict):
+            raise AuthorityUnavailable("PostgreSQL passive authority returned an invalid result")
+        return row[0]
+
+    def _execute(self, operation, expires_at: float):
+        try:
+            with self._pool.connection(timeout=self._remaining(expires_at)) as conn:
+                return operation(conn, expires_at)
+        except self._timeouts:
+            raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded") from None
+        except self._database_errors:
+            raise AuthorityUnavailable("PostgreSQL passive authority operation failed") from None
+
+    async def _request(self, operation, budget_s: float | None):
+        budget = self._MAX_OPERATION_SECONDS
+        if budget_s is not None:
+            budget = min(budget, budget_s)
+        expires_at = time.perf_counter() + budget
+        self._remaining(expires_at)
+        if not self._slots.acquire(blocking=False):
+            raise AuthorityBusy("PostgreSQL passive authority queue is full")
+        try:
+            future = self._executor.submit(self._execute, operation, expires_at)
+        except RuntimeError:
+            self._slots.release()
+            raise AuthorityUnavailable("PostgreSQL passive authority is closed") from None
+        # Keep the admission slot until the database operation actually stops,
+        # even if the request task is cancelled or reaches its deadline first.
+        future.add_done_callback(lambda _: self._slots.release())
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(future), timeout=max(
+                0.0, expires_at - time.perf_counter()
+            ))
+        except TimeoutError:
+            raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded") from None
+
+    async def ack(self, principal: str, reservation: str, *, budget_s: float | None) -> dict:
+        try:
+            reservation_id = UUID(reservation)
+        except (TypeError, ValueError, AttributeError):
+            return {"status": "refused"}
+        return await self._request(
+            lambda conn, expiry: self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.ack_v1(%s, %s, true)", (principal, reservation_id),
+            ),
+            budget_s,
+        )
+
+    @staticmethod
+    def _projection_identity(page: dict) -> tuple[UUID, int, UUID, int]:
+        return (
+            UUID(page["instance"]), int(page["generation"]),
+            UUID(page["grant_id"]), int(page["grant_epoch"]),
+        )
+
+    def _snapshot(
+        self, conn, expires_at: float, principal: str, namespace: str, consume_page,
+    ) -> tuple[UUID, int, UUID, int]:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        binding = None
+        after = None
+        for _ in range(2048):
+            page = self._fetch_json(
+                conn, expires_at,
+                "SELECT zmem_passive.snapshot_page_v1(%s, %s, %s)",
+                (principal, namespace, after),
+            )
+            if page.get("status") != "ready":
+                raise AuthorityUnavailable("PostgreSQL passive snapshot was refused")
+            try:
+                identity = self._projection_identity(page)
+                rows = page["rows"]
+                following = UUID(page["next"]) if page["next"] is not None else None
+                if not isinstance(rows, list) or len(rows) > 32:
+                    raise ValueError
+                if (binding is not None and binding != identity
+                    or following is not None and after is not None and following <= after):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise AuthorityUnavailable("PostgreSQL passive snapshot was invalid") from None
+            if self._bound_instance is not None and identity[0] != self._bound_instance:
+                raise AuthorityUnavailable("PostgreSQL passive authority changed")
+            binding = identity
+            consume_page(rows)
+            if following is None:
+                self._remaining(expires_at)
+                return binding
+            after = following
+        raise AuthorityUnavailable("PostgreSQL passive snapshot exceeded its row limit")
+
+    async def snapshot(
+        self, principal: str, namespace: str, consume_page, *, budget_s: float | None,
+    ) -> tuple[UUID, int, UUID, int]:
+        return await self._request(
+            lambda conn, expiry: self._snapshot(conn, expiry, principal, namespace, consume_page),
+            budget_s,
+        )
+
+
+    async def project_selection(
+        self, principal: str, harness: str, namespace: str, qualified_namespaces: frozenset[str],
+        *, budget_s: float | None, **selection,
+    ):
+        """Stage and rank on one worker which owns the projection's lifetime."""
+        from tempfile import TemporaryDirectory
+
+        from storelib.passive_projection import PassiveProjection, ProjectionUnavailable
+
+        def project(conn, expiry):
+            try:
+                with TemporaryDirectory(prefix="zmem-passive-projection-") as sidecar_dir:
+                    projection = PassiveProjection(sidecar_dir, qualified_namespaces)
+                    try:
+                        identity = self._snapshot(conn, expiry, principal, namespace, projection.stage)
+                        state = self._fetch_json(
+                            conn, expiry, "SELECT zmem_passive.session_snapshot_v1(%s, %s, %s, %s)",
+                            (principal, harness, selection["session_id"], namespace),
+                        )
+                        if state.get("status") != "ready":
+                            raise AuthorityUnavailable("PostgreSQL passive session is unavailable")
+                        selected = projection.select(
+                            namespace=namespace, harness=harness,
+                            delivery_snapshot=(state["delivered"], state["clipped"]), **selection,
+                        )
+                        self._remaining(expiry)
+                        return identity, state["epoch"], selected
+                    finally:
+                        projection.close()
+            except ProjectionUnavailable:
+                raise AuthorityUnavailable("PostgreSQL passive selection was unavailable") from None
+
+        return await self._request(project, budget_s)
+
+    async def admit_selection(
+        self, principal: str, harness: str, session: str, namespace: str,
+        identity: tuple[UUID, int, UUID, int], session_epoch: int, selected_rows: list[dict],
+        delivery_rows: list[dict], clipped: list[str], *, ttl_ms: int, budget_s: float | None,
+    ) -> dict:
+        selected = {(item["id"], item["revision"]) for item in selected_rows}
+        if any((item["id"], item["revision"]) not in selected for item in delivery_rows):
+            raise ValueError("delivery rows must be part of the verified selection")
+        if not set(clipped) <= {memory_id for memory_id, _ in selected}:
+            raise ValueError("clipped rows must be part of the verified selection")
+
+        def admit(conn, expiry):
+            bind = "SELECT zmem_passive.bind_session_v1(%s, %s, %s, %s, %s, %s, %s::uuid[])"
+            scope = (principal, harness, session, namespace, identity[0], session_epoch)
+            bound = self._fetch_json(conn, expiry, bind, (*scope, []))
+            if bound.get("status") != "bound":
+                return bound
+            verified = self._fetch_json(
+                conn, expiry,
+                "SELECT zmem_passive.revalidate_v1(%s, %s, %s, %s, %s, %s, %s::jsonb)",
+                (principal, namespace, *identity, json.dumps(selected_rows)),
+            )
+            if verified.get("status") != "verified":
+                return verified
+            result = verified
+            if delivery_rows:
+                result = self._fetch_json(
+                    conn, expiry,
+                    "SELECT zmem_passive.reserve_v1(%s, %s, %s, %s, %s::jsonb, %s)",
+                    (principal, harness, session, namespace, json.dumps(delivery_rows), ttl_ms),
+                )
+                if "reservation" not in result:
+                    return result
+            if clipped:
+                marked = self._fetch_json(conn, expiry, bind, (*scope, [UUID(mid) for mid in clipped]))
+                if marked.get("status") != "bound":
+                    raise AuthorityUnavailable("PostgreSQL passive session changed during admission")
+            return result
+
+        return await self._request(admit, budget_s)
+
+    async def clear_session(
+        self, principal: str, harness: str, session: str, namespace: str,
+        *, terminal: bool, budget_s: float | None,
+    ) -> dict:
+        return await self._request(
+            lambda conn, expiry: self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.clear_session_v1(%s, %s, %s, %s, %s)",
+                (principal, harness, session, namespace, terminal),
+            ),
+            budget_s,
+        )

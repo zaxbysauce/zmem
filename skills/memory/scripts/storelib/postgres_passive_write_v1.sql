@@ -1,0 +1,87 @@
+BEGIN;
+
+CREATE TABLE zmem_passive.write_receipt (
+    principal_id text NOT NULL,
+    operation_id uuid NOT NULL,
+    authority_instance uuid NOT NULL,
+    payload_hash bytea NOT NULL CHECK (octet_length(payload_hash) = 32),
+    memory_id uuid NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (principal_id, operation_id, authority_instance)
+);
+
+-- The writer is a trusted hub role and supplies the capture policy's
+-- prepared record. Callers never supply the resolved principal.
+CREATE FUNCTION zmem_passive.create_memory_v1(
+    p_principal text, p_operation uuid, p_namespace text, p_content text,
+    p_projection jsonb, p_expires_at timestamptz, p_expected_instance uuid DEFAULT NULL
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    refused constant jsonb := '{"status":"refused"}';
+    current_authority authority%ROWTYPE;
+    current_grant principal_grant%ROWTYPE;
+    receipt write_receipt%ROWTYPE;
+    fingerprint bytea;
+    new_id uuid := gen_random_uuid();
+BEGIN
+    IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
+        OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
+        OR p_operation IS NULL OR p_content IS NULL OR char_length(p_content) NOT BETWEEN 1 AND 65536
+        OR jsonb_typeof(p_projection) IS DISTINCT FROM 'object' OR pg_column_size(p_projection) > 65536
+        OR NOT (p_projection ?& ARRAY['type', 'tags', 'confidence', 'signal', 'valid_from',
+                                      'ingestion_ts', 'taint'])
+    THEN
+        RETURN refused;
+    END IF;
+
+    SELECT * INTO current_authority FROM authority WHERE singleton FOR SHARE;
+    IF NOT FOUND OR (p_expected_instance IS NOT NULL AND current_authority.instance_id <> p_expected_instance) THEN
+        RETURN refused;
+    END IF;
+    SELECT * INTO current_grant FROM principal_grant
+        WHERE principal_id = p_principal FOR SHARE;
+    IF NOT FOUND OR current_grant.revoked OR (p_namespace = ANY(current_grant.namespaces)) IS NOT TRUE THEN
+        RETURN refused;
+    END IF;
+
+    fingerprint := sha256(convert_to(jsonb_build_array(p_namespace, p_content, p_projection,
+                                    extract(epoch FROM p_expires_at))::text, 'UTF8'));
+    INSERT INTO write_receipt (principal_id, operation_id, authority_instance, payload_hash, memory_id)
+        VALUES (p_principal, p_operation, current_authority.instance_id, fingerprint, new_id)
+        ON CONFLICT DO NOTHING;
+    IF NOT FOUND THEN
+        SELECT * INTO receipt FROM write_receipt
+            WHERE principal_id = p_principal AND operation_id = p_operation
+                AND authority_instance = current_authority.instance_id;
+        IF NOT FOUND OR receipt.payload_hash <> fingerprint THEN
+            RETURN refused;
+        END IF;
+        RETURN jsonb_build_object('status', 'committed', 'id', receipt.memory_id);
+    END IF;
+
+    INSERT INTO memory (id, namespace, content, projection, expires_at)
+        VALUES (new_id, p_namespace, p_content, p_projection, p_expires_at);
+    RETURN jsonb_build_object('status', 'committed', 'id', new_id);
+END;
+$function$;
+
+REVOKE ALL ON TABLE zmem_passive.write_receipt FROM PUBLIC;
+GRANT USAGE ON SCHEMA zmem_passive TO zmem_passive_writer;
+GRANT EXECUTE ON FUNCTION zmem_passive.create_memory_v1(text, uuid, text, text, jsonb, timestamptz, uuid)
+    TO zmem_passive_writer;
+
+CREATE FUNCTION zmem_passive.authority_identity_v1() RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+    SELECT jsonb_build_object('instance', instance_id, 'generation', generation, 'abi', abi)
+    FROM authority WHERE singleton;
+$function$;
+
+GRANT EXECUTE ON FUNCTION zmem_passive.authority_identity_v1()
+    TO zmem_passive_runtime, zmem_passive_writer;
+
+COMMIT;

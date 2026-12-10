@@ -1,0 +1,156 @@
+BEGIN;
+
+ALTER TABLE zmem_passive.memory
+    ADD COLUMN projection jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(projection) = 'object');
+CREATE INDEX memory_projection_namespace ON zmem_passive.memory(namespace, id) WHERE NOT superseded;
+
+CREATE FUNCTION zmem_passive.advance_projection_revision_v1() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+BEGIN
+    IF (NEW.namespace, NEW.content, NEW.expires_at, NEW.superseded, NEW.projection)
+        IS DISTINCT FROM
+        (OLD.namespace, OLD.content, OLD.expires_at, OLD.superseded, OLD.projection)
+    THEN
+        NEW.revision := greatest(NEW.revision, OLD.revision + 1);
+    ELSIF NEW.revision < OLD.revision THEN
+        RAISE EXCEPTION 'passive memory revision cannot move backwards' USING ERRCODE = '22023';
+    END IF;
+    RETURN NEW;
+END;
+$function$;
+
+CREATE TRIGGER advance_projection_revision BEFORE UPDATE ON zmem_passive.memory
+FOR EACH ROW EXECUTE FUNCTION zmem_passive.advance_projection_revision_v1();
+
+-- Capturing rows in separate pages is safe only while the caller holds
+-- one repeatable-read transaction. Current eligibility is checked again
+-- in a new transaction before releasing rendered text.
+CREATE FUNCTION zmem_passive.snapshot_page_v1(
+    p_principal text, p_namespace text, p_after uuid
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    refused constant jsonb := '{"status":"refused"}';
+    current_grant principal_grant%ROWTYPE;
+    current_authority authority%ROWTYPE;
+    page jsonb;
+    next_id uuid;
+BEGIN
+    IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
+        OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
+        OR current_setting('transaction_isolation') <> 'repeatable read'
+    THEN
+        RETURN refused;
+    END IF;
+    SELECT * INTO current_authority FROM authority WHERE singleton;
+    IF NOT FOUND THEN
+        RETURN refused;
+    END IF;
+    SELECT * INTO current_grant FROM principal_grant WHERE principal_id = p_principal;
+    IF NOT FOUND OR current_grant.revoked OR (p_namespace = ANY(current_grant.namespaces)) IS NOT TRUE THEN
+        RETURN refused;
+    END IF;
+
+    WITH page_rows AS MATERIALIZED (
+        SELECT m.id, m.namespace, m.content, m.revision, m.expires_at, m.projection,
+               m.surfaced_count, m.last_surfaced
+        FROM memory AS m
+        WHERE m.namespace = ANY(current_grant.namespaces)
+            AND (p_after IS NULL OR m.id > p_after)
+            AND NOT m.superseded
+            AND (m.expires_at IS NULL OR m.expires_at > transaction_timestamp())
+        ORDER BY m.id
+        LIMIT 32
+    )
+    SELECT coalesce(jsonb_agg(to_jsonb(page_rows) ORDER BY id), '[]'::jsonb),
+           CASE WHEN count(*) = 32 THEN (array_agg(id ORDER BY id DESC))[1] END
+    INTO page, next_id
+    FROM page_rows;
+    IF pg_column_size(page) > 8388608 THEN
+        RETURN refused;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'status', 'ready', 'instance', current_authority.instance_id,
+        'generation', current_authority.generation, 'grant_id', current_grant.grant_id,
+        'grant_epoch', current_grant.epoch, 'rows', page, 'next', next_id
+    );
+END;
+$function$;
+
+GRANT EXECUTE ON FUNCTION zmem_passive.snapshot_page_v1(text, text, uuid) TO zmem_passive_runtime;
+
+
+CREATE FUNCTION zmem_passive.revalidate_v1(
+    p_principal text, p_namespace text, p_instance uuid, p_generation bigint,
+    p_grant_id uuid, p_grant_epoch bigint, p_rows jsonb
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    refused constant jsonb := '{"status":"refused"}';
+    current_grant principal_grant%ROWTYPE;
+    current_authority authority%ROWTYPE;
+    current_time_at_lock timestamptz;
+BEGIN
+    IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
+        OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
+        OR jsonb_typeof(p_rows) IS DISTINCT FROM 'array'
+        OR pg_column_size(p_rows) > 8192
+    THEN
+        RETURN refused;
+    END IF;
+    IF jsonb_array_length(p_rows) > 32 OR EXISTS (
+        SELECT FROM jsonb_array_elements(p_rows) AS rows(item)
+        WHERE jsonb_typeof(item) IS DISTINCT FROM 'object'
+            OR jsonb_typeof(item->'id') IS DISTINCT FROM 'string'
+            OR NOT pg_input_is_valid(item->>'id', 'uuid')
+            OR jsonb_typeof(item->'revision') IS DISTINCT FROM 'number'
+            OR NOT pg_input_is_valid(item->>'revision', 'bigint')
+            OR jsonb_typeof(item->'namespace') IS DISTINCT FROM 'string'
+            OR octet_length(item->>'namespace') NOT BETWEEN 1 AND 256
+    ) THEN
+        RETURN refused;
+    END IF;
+
+    SELECT * INTO current_authority FROM authority WHERE singleton FOR SHARE;
+    IF NOT FOUND OR current_authority.instance_id IS DISTINCT FROM p_instance
+        OR current_authority.generation IS DISTINCT FROM p_generation
+    THEN
+        RETURN refused;
+    END IF;
+    SELECT * INTO current_grant FROM principal_grant
+        WHERE principal_id = p_principal FOR NO KEY UPDATE;
+    IF NOT FOUND OR current_grant.revoked OR current_grant.grant_id IS DISTINCT FROM p_grant_id
+        OR current_grant.epoch IS DISTINCT FROM p_grant_epoch
+        OR (p_namespace = ANY(current_grant.namespaces)) IS NOT TRUE
+    THEN
+        RETURN refused;
+    END IF;
+    PERFORM m.id FROM memory AS m
+        JOIN jsonb_array_elements(p_rows) AS rows(item) ON m.id = (rows.item->>'id')::uuid
+        ORDER BY m.id FOR SHARE OF m;
+    current_time_at_lock := clock_timestamp();
+    IF EXISTS (
+        SELECT FROM jsonb_array_elements(p_rows) AS rows(item)
+        LEFT JOIN memory AS m ON m.id = (rows.item->>'id')::uuid
+        WHERE m.id IS NULL OR m.namespace <> rows.item->>'namespace'
+            OR (m.namespace = ANY(current_grant.namespaces)) IS NOT TRUE
+            OR m.superseded OR m.revision <> (rows.item->>'revision')::bigint
+            OR m.expires_at <= current_time_at_lock
+    ) THEN
+        RETURN refused;
+    END IF;
+    RETURN '{"status":"verified"}';
+END;
+$function$;
+
+GRANT EXECUTE ON FUNCTION zmem_passive.revalidate_v1(text, text, uuid, bigint, uuid, bigint, jsonb)
+    TO zmem_passive_runtime;
+
+COMMIT;
