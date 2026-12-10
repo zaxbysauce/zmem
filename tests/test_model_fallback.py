@@ -888,6 +888,32 @@ class DegradedAddWarningTests(unittest.TestCase):
         # The add still succeeded (degraded is a supported state).
         self.assertIn("[zmem] added memory", r.stdout)
 
+    def test_missing_runtime_add_warns_and_health_counts_row(self):
+        env = {**self.env, "ZMEM_DATA": self.tmp}
+        # Exercise the real local absence probe even on hosts with ONNX installed.
+        driver = (
+            "import sys\n"
+            "sys.modules['onnxruntime'] = None\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import store\n"
+            "store.main()\n"
+        )
+        result = subprocess.run(
+            [PYTHON, "-c", driver, "add", "--namespace", "project:degradedwarn",
+             "--type", "fact", "--content", "an assetless warning regression",
+             "--signal", "test", "--json"],
+            env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = json.loads(result.stdout)
+        self.assertIn(
+            ("embedding_unavailable", "imports_missing"),
+            [(warning.get("type"), warning.get("reason")) for warning in added["warnings"]],
+        )
+        health = _run(["embedding-health", "--json"], env)
+        self.assertEqual(health.returncode, 0, health.stderr)
+        self.assertEqual(json.loads(health.stdout)["unembedded_backlog"], 1)
+
     def test_warning_fires_once_per_process(self):
         """Two adds in ONE store.py invocation must warn exactly once. The CLI
         services one add per process, so we run a small in-process driver that
@@ -1055,6 +1081,11 @@ class DegradedAddWarningTests(unittest.TestCase):
                     "fact", "--content", content, "--signal", "test", "--json"]
         r1 = _run(add_argv, env)
         self.assertEqual(r1.returncode, 0, r1.stderr)
+        add_obj = json.loads(r1.stdout)
+        self.assertIn(
+            ("embedding_unavailable", "model_checksum_mismatch"),
+            [(warning.get("type"), warning.get("reason")) for warning in add_obj["warnings"]],
+        )
         self.assertTrue(notice.is_file(),
                         "the first live add under a tampered model must "
                         "create the sentinel")

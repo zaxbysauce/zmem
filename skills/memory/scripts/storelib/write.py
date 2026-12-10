@@ -1183,6 +1183,7 @@ def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False
         file=sys.stderr,
     )
 
+
 def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
@@ -2361,6 +2362,21 @@ def add_memory(
             pass
         if started_tx:
             _commit(conn)
+        if emb is None and content.strip():
+            reason = (_prepared_embedding.availability or {}).get("reason")
+            if reason in (
+                "managed_provider_unavailable",
+                "local_inference_lease_unavailable",
+                "imports_missing",
+                "model_file_missing",
+                "tokenizer_missing",
+                "model_checksum_mismatch",
+            ):
+                warns.append({
+                    "type": "embedding_unavailable",
+                    "reason": reason,
+                    "message": "Embedding unavailable; check the provider or local installation, then run reembed to backfill.",
+                })
         print(f"[zmem] added memory {mid} (ns={namespace}, type={type_}, signal={signal}, conf={confidence}"
               f"{', embedded' if emb is not None else ''})")
         return WriteResult(mid, warnings=warns)
