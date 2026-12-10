@@ -1,6 +1,7 @@
 """Isolated helpers shared by the #584 retain cut acceptance checks."""
 
 from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import os
 import sys

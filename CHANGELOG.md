@@ -14,6 +14,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   same-line lead-in is treated as unfinished, and a period after an
   abbreviation counts as a sentence end (#584).
 
+## [0.167.1](https://github.com/zaxbysauce/zmem/compare/v0.167.0...v0.167.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** reconcile draft publication and pending labels ([#590](https://github.com/zaxbysauce/zmem/issues/590)) ([3adb7fa](https://github.com/zaxbysauce/zmem/commit/3adb7fae1c2f14b82ebbeffda41670454588cdff))
+
 ## [0.167.0](https://github.com/zaxbysauce/zmem/compare/v0.166.0...v0.167.0) (2026-12-09)
 
 ### Added
