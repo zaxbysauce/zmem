@@ -74,6 +74,18 @@ def _snapshot(conn):
     )
 
 
+def test_missing_rebuild_lock_support_fails_before_staging(db, monkeypatch, tmp_path):
+    before = _snapshot(db)
+    monkeypatch.setattr("storelib._sidecar_lock", None)
+
+    with pytest.raises(managed_index.ManagedIndexError, match="lock support"):
+        _rebuild(db, bump_generation=lambda _conn: None)
+
+    assert _snapshot(db) == before
+    assert not db.in_transaction
+    assert list(tmp_path.glob("zmem-rebuild-*")) == []
+
+
 def test_restored_scripts_path_can_rebuild_persistent_database(db, tmp_path):
     scripts_dir = str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts")
     db_path = db.execute("PRAGMA database_list").fetchone()[2]
