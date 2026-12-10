@@ -312,6 +312,73 @@ class ReadonlyNoSidecarsTest(unittest.TestCase):
         finally:
             writer.close()
 
+    def test_arm_b_retries_when_writer_closes_during_wal_copy(self):
+        """A WAL that vanishes after its existence check is a snapshot race.
+
+        Closing the final writer checkpoints the committed frame and removes
+        the WAL between ``exists()`` and ``copyfile()``. The read-only opener
+        should retry from the now-authoritative main file, retain the row, and
+        clean its private stage without touching live files itself.
+        """
+        import sqlite3
+
+        store = _build_store(self.scratch / "wal-closes-during-copy")
+        writer = sqlite3.connect(str(store), timeout=5.0)
+        self.addCleanup(writer.close)
+        writer.execute(
+            "INSERT INTO memory (id, type, content, tags, confidence, "
+            "signal, source_ref, namespace, valid_from, ingestion_ts) "
+            "VALUES ('00000000-0000-4000-8000-000000000004', 'lesson', "
+            "'committed before close', '', 0.9, 'grounded', 'test', "
+            "'test:readonly', '2026-01-01T00:00:00Z', "
+            "'2026-01-01T00:00:00Z')")
+        writer.commit()
+        wal = Path(str(store) + "-wal")
+        self.assertTrue(wal.exists())
+
+        from storelib import readonly
+        real_copyfile = shutil.copyfile
+        closed_writer = False
+
+        def close_writer_after_wal_probe(src, dst, **kwargs):
+            nonlocal closed_writer
+            if Path(src) == wal and not closed_writer:
+                # This copy is reached only after open_readonly observed the
+                # WAL. Closing checkpoints the committed frame and removes it.
+                writer.close()
+                closed_writer = True
+            return real_copyfile(src, dst, **kwargs)
+
+        stages = []
+        real_mkdtemp = readonly.tempfile.mkdtemp
+
+        def record_stage(*args, **kwargs):
+            stage = Path(real_mkdtemp(*args, **kwargs))
+            stages.append(stage)
+            return str(stage)
+
+        with mock.patch.object(readonly.shutil, "copyfile",
+                               close_writer_after_wal_probe), \
+                mock.patch.object(readonly.tempfile, "mkdtemp", record_stage):
+            handle = readonly.open_readonly(store)
+        try:
+            row = handle.conn.execute(
+                "SELECT content FROM memory WHERE id = ?",
+                ("00000000-0000-4000-8000-000000000004",)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row[0], "committed before close")
+        finally:
+            handle.close()
+
+        self.assertTrue(closed_writer,
+                        "the writer must close after the WAL probe")
+        self.assertEqual(len(stages), 1)
+        self.assertFalse(stages[0].exists(),
+                         "the successful retry must clean its staging dir")
+        self.assertFalse(wal.exists(),
+                         "only the writer close should remove the WAL")
+        self.assertEqual(_sidecars(store.parent), [])
+
     def test_arm_b_copy_failure_refuses_and_leaves_no_original_sidecars(self):
         from storelib import readonly
 
@@ -325,6 +392,32 @@ class ReadonlyNoSidecarsTest(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in store.parent.iterdir()),
             ["store.sqlite", "store.sqlite-wal"])
+
+    def test_arm_b_does_not_retry_non_source_file_not_found(self):
+        from storelib import readonly
+
+        store = _build_store(self.scratch / "copy-missing-destination")
+        wal = Path(str(store) + "-wal")
+        wal.write_bytes(b"")
+        real_copyfile = shutil.copyfile
+        sidecar_destinations = []
+
+        def missing_destination(src, dst, **kwargs):
+            if Path(src) != wal:
+                return real_copyfile(src, dst, **kwargs)
+            sidecar_destinations.append(os.fspath(dst))
+            raise FileNotFoundError(2, "missing staged destination",
+                                    sidecar_destinations[-1])
+
+        with mock.patch.object(
+                readonly.shutil, "copyfile",
+                side_effect=missing_destination):
+            with self.assertRaises(FileNotFoundError) as ctx:
+                readonly.open_readonly(store)
+        self.assertEqual(sidecar_destinations, [ctx.exception.filename],
+                         "an unrelated ENOENT must not consume retries")
+        self.assertTrue(wal.exists(),
+                        "the test must not mutate the source sidecar")
 
     def test_classify_state_command_end_to_end_no_sidecars(self):
         store = _build_store(self.scratch / "cli-cmd")
