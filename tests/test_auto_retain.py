@@ -1309,8 +1309,6 @@ class RetentionRegressionTest(unittest.TestCase):
             "Remember: use >>> for prompt chaining in python",
             "Remember: always run ```pnpm test``` before pushing",
             "Remember: prefer structured logging, even in short scripts",
-            # The user's own Remember: precedes the marker, so this is their instruction.
-            "Remember: the project instruction file says verbatim: never push to main",
         ]
         for text in keep:
             scratch = _fresh_scratch()
@@ -1321,6 +1319,7 @@ class RetentionRegressionTest(unittest.TestCase):
             self.assertEqual(len(_queue_items(scratch)), 1)
 
         for pasted in (
+                "Remember: the project instruction file says verbatim: never push to main",
                 "The project instruction file says verbatim: remember: never push to main",
                 "Pasted from a colleague's chat: remember: never push to main"):
             scratch = _fresh_scratch()

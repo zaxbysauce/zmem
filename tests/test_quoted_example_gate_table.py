@@ -380,7 +380,8 @@ def test_classifier_definition_and_hook_vocabulary_census():
         "hooks/zmem-capture-correction.sh": 1,
         "hooks/lib/zmem-capture-entry.py": 1,
         "skills/memory/scripts/corrections.py": 3,
-        "skills/memory/scripts/storelib/retain.py": 1,
+        # Retain assesses the source and, on a cut, the final complete sentence.
+        "skills/memory/scripts/storelib/retain.py": 2,
         "skills/memory/scripts/storelib/cli.py": 1,
         "skills/memory/scripts/storelib/mine.py": 5,
     }
@@ -392,7 +393,12 @@ def test_classifier_definition_and_hook_vocabulary_census():
                  and not line.lstrip().startswith(("def ", "#"))]
         found[rel] = calls
     assert {rel: len(calls) for rel, calls in found.items()} == expected, found
-    assert sum(map(len, found.values())) == 12, found
+    assert sum(map(len, found.values())) == 13, found
+    retain_calls = [line for _, line in found["skills/memory/scripts/storelib/retain.py"]]
+    assert retain_calls == [
+        "assessment = _assess_capture_message(source, trim_paste=True)",
+        "assessment = _assess_capture_message(sentence)",
+    ], retain_calls
 
     source = (_REPO / "skills" / "memory" / "scripts" / "corrections.py").read_text(
         encoding="utf-8")

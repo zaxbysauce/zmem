@@ -361,7 +361,12 @@ class Issue183QueryAcceptance(unittest.TestCase):
         latest = release_gate.latest_changelog_section(changelog)
         self.assertIsNotNone(latest, "CHANGELOG.md must contain a released section")
         self.assertEqual(latest[0], expected_version)
-        gate = subprocess.run([sys.executable, str(ROOT / "scripts" / "release_gate.py")], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        # Preserve empty Git configuration values restored by earlier fixtures
+        # and use the same UTF-8 encoding in the child and its output reader.
+        gate = subprocess.run(
+            [sys.executable, "-X", "utf8", str(ROOT / "scripts" / "release_gate.py")],
+            cwd=ROOT, env=os.environ.copy(), capture_output=True, encoding="utf-8", timeout=30,
+        )
         self.assertEqual(gate.returncode, 0, gate.stderr + gate.stdout)
 
 
