@@ -4616,7 +4616,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # remote path never runs the local runner, and the ladder below
         # reads the flag on every silent outcome).
         store_error = False
-        if self._remote_active():
+        remote_start = self._remote_active()
+        if remote_start:
             t0 = time.monotonic()
             envelope = self._transport.session_start(
                 ns, session_id, lane="hermes-provider", limit=limit)
@@ -4768,7 +4769,7 @@ class ZmemMemoryProvider(MemoryProvider):
             moment="session_start", lane="hermes-provider", t_ms=elapsed,
         )
 
-        return json.dumps({
+        response = json.dumps({
             "result": "session_started",
             "namespace": ns,
             # Candidate rows are intentionally opaque to this adapter.  The
@@ -4789,6 +4790,12 @@ class ZmemMemoryProvider(MemoryProvider):
             "tokens_used": payload.get("tokens_used"),
             "tokens_budget": payload.get("tokens_budget"),
         })
+        reservation = payload.get("reservation")
+        if remote_start and has_rendered and isinstance(reservation, str) and reservation:
+            remaining_ms = 1000 - int((time.monotonic() - t0) * 1000)
+            if remaining_ms > 0:
+                self._transport.prefetch_ack(reservation, deadline_ms=remaining_ms)
+        return response
 
     def _tool_session_end(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         """End-of-session pairing (issue #65, 10.5 — MCP session_end twin).
@@ -4955,6 +4962,8 @@ class ZmemMemoryProvider(MemoryProvider):
             # refuses them under ZMEM_REMOTE_URL); skipping here keeps the
             # plugin from spawning a refused subprocess.
             if self._remote_active():
+                if previous_session:
+                    self._transport.session_end(previous_namespace, previous_session, deadline_ms=1000)
                 logger.info(
                     "zmem on_session_end: skipping local organize/backup "
                     "(remote mode; they run on the hub)")

@@ -11,7 +11,8 @@ CREATE TABLE zmem_passive.authority (
     abi smallint NOT NULL DEFAULT 1 CHECK (abi = 1),
     generation bigint NOT NULL DEFAULT 1 CHECK (generation > 0),
     delivery_window_s integer NOT NULL DEFAULT 21600 CHECK (delivery_window_s BETWEEN 1 AND 86400),
-    delivery_cap integer NOT NULL DEFAULT 256 CHECK (delivery_cap BETWEEN 1 AND 4096)
+    delivery_cap integer NOT NULL DEFAULT 256 CHECK (delivery_cap BETWEEN 1 AND 4096),
+    max_active_sessions integer NOT NULL DEFAULT 128 CHECK (max_active_sessions BETWEEN 1 AND 4096)
 );
 INSERT INTO zmem_passive.authority DEFAULT VALUES;
 
@@ -45,6 +46,28 @@ CREATE TABLE zmem_passive.session_scope (
     last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (principal_id, harness, session_id, authority_instance)
 );
+
+CREATE INDEX active_session_principal
+    ON zmem_passive.session_scope(principal_id, authority_instance, last_seen_at)
+    WHERE ended_at IS NULL;
+
+CREATE FUNCTION zmem_passive.session_admission_open_v1(
+    p_principal text, p_harness text, p_session text, p_instance uuid,
+    p_active_since timestamptz, p_max_sessions integer
+) RETURNS boolean
+LANGUAGE sql
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+    SELECT EXISTS (
+        SELECT FROM session_scope
+        WHERE principal_id = p_principal AND harness = p_harness AND session_id = p_session
+            AND authority_instance = p_instance AND ended_at IS NULL AND last_seen_at >= p_active_since
+    ) OR (
+        SELECT count(*) FROM session_scope
+        WHERE principal_id = p_principal AND authority_instance = p_instance
+            AND ended_at IS NULL AND last_seen_at >= p_active_since
+    ) < p_max_sessions;
+$function$;
 
 CREATE TABLE zmem_passive.reservation (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -184,6 +207,13 @@ BEGIN
         RETURN refused;
     END IF;
 
+    IF NOT session_admission_open_v1(
+        p_principal, p_harness, p_session, active_authority.instance_id,
+        clock_timestamp() - active_authority.delivery_window_s * interval '1 second',
+        active_authority.max_active_sessions
+    ) THEN
+        RETURN refused;
+    END IF;
     INSERT INTO session_scope AS s (principal_id, harness, session_id, authority_instance)
         VALUES (p_principal, p_harness, p_session, active_authority.instance_id)
         ON CONFLICT (principal_id, harness, session_id, authority_instance)
@@ -232,7 +262,8 @@ END;
 $function$;
 
 CREATE FUNCTION zmem_passive.ack_v1(
-    p_principal text, p_reservation uuid, p_wire_replay boolean DEFAULT false
+    p_principal text, p_reservation uuid, p_wire_replay boolean DEFAULT false,
+    p_client_namespaces text[] DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, zmem_passive, pg_temp
@@ -249,7 +280,7 @@ DECLARE
     result jsonb;
 BEGIN
     IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
-        OR p_reservation IS NULL
+        OR p_reservation IS NULL OR cardinality(p_client_namespaces) > 128
     THEN
         RETURN refused;
     END IF;
@@ -284,6 +315,12 @@ BEGIN
         OR pending.generation <> active_authority.generation
         OR pending.grant_id <> active_grant.grant_id OR pending.grant_epoch <> active_grant.epoch
         OR (pending.namespace = ANY(active_grant.namespaces)) IS NOT TRUE
+        OR (p_client_namespaces IS NOT NULL AND
+            ((pending.namespace = ANY(p_client_namespaces)) IS NOT TRUE OR EXISTS (
+                SELECT FROM reservation_row AS reserved
+                WHERE reserved.reservation_id = pending.id
+                  AND (reserved.namespace = ANY(p_client_namespaces)) IS NOT TRUE
+            )))
     THEN
         RETURN refused;
     END IF;
@@ -365,7 +402,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA zmem_passive FROM PUBLIC;
 GRANT USAGE ON SCHEMA zmem_passive TO zmem_passive_runtime, zmem_passive_grant_admin;
 GRANT EXECUTE ON FUNCTION zmem_passive.reserve_v1(text, text, text, text, jsonb, integer)
     TO zmem_passive_runtime;
-GRANT EXECUTE ON FUNCTION zmem_passive.ack_v1(text, uuid, boolean) TO zmem_passive_runtime;
+GRANT EXECUTE ON FUNCTION zmem_passive.ack_v1(text, uuid, boolean, text[]) TO zmem_passive_runtime;
 GRANT EXECUTE ON FUNCTION zmem_passive.set_grant_v1(text, text[], boolean)
     TO zmem_passive_grant_admin;
 

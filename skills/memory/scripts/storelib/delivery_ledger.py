@@ -1576,6 +1576,10 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
         "ttl": ttl,
         "rows": fuel,
     }
+    if conn is not None:
+        from storelib.generation import read_store_incarnation
+
+        payload["incarnation"] = read_store_incarnation(conn)
     path = _reservation_sidecar_path(data_dir, reservation_id)
     if not path:
         return None
@@ -1604,6 +1608,7 @@ def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
                               now: float) -> Dict[str, Any]:
     """Commit a receipt and its telemetry under the delivery-state lock."""
     from storelib import reservation_receipt
+    from storelib.generation import read_store_incarnation
 
     with _delivery_state_lock(data_dir):
         receipt = reservation_receipt.find(conn, reservation_id)
@@ -1615,6 +1620,9 @@ def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
             return {"committed": [], "duplicate": True, "expired": False}
         if data is None:
             raise ValueError(f"unknown reservation: {reservation_id}")
+        expected_incarnation = data.get("incarnation")
+        if expected_incarnation is not None and expected_incarnation != read_store_incarnation(conn):
+            raise ValueError("reservation belongs to a replaced store")
         if data.get("committed"):
             return {"committed": [], "duplicate": True, "expired": False}
         try:
@@ -1663,7 +1671,9 @@ def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
                 continue
             entries.append(entry)
         entries, _cleared, duplicate = reservation_receipt.commit(
-            conn, reservation_id, key, entries, now)
+            conn, reservation_id, key, entries, now,
+            expected_incarnation=expected_incarnation,
+        )
         _refresh_receipt_ledger_locked(data_dir, key, entries, now)
         _confirm_publication_locked(data_dir, key, entries, now)
         path = _reservation_sidecar_path(data_dir, reservation_id)

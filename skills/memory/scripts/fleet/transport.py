@@ -699,6 +699,18 @@ class McpHttp:
         return payload if isinstance(payload, dict) else {
             "ok": False, "reason": REASON_EMPTY_POOL}
 
+    def session_end(self, namespace: str, session_id: str,
+                    client_protocol: int = CLIENT_PROTOCOL_MAJOR,
+                    deadline_ms: int | None = None) -> dict[str, Any]:
+        try:
+            result = self._run_tool("session_end", {
+                "namespace": namespace, "session_id": session_id,
+                "client_protocol": client_protocol, "deadline_ms": deadline_ms,
+            })
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - best-effort closeout
+            return {"ok": False, "reason": _failure_reason(exc)}
+        return result if isinstance(result, dict) else {"ok": False, "reason": REASON_EMPTY_POOL}
+
     def stop_evidence(self, namespace: str, session_id: str | None = None,
                       agent_id: str | None = None, count: int = 0,
                       details: list | None = None,

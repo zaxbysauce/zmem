@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from uuid import UUID
 
@@ -36,18 +37,28 @@ class PostgresPassiveAuthority:
 
         if not conninfo.strip():
             raise ValueError("PostgreSQL passive authority connection is required")
+        self._projection_type = None
+        self._projection_error = AuthorityUnavailable
+        self._projection_schema = None
+        if not writer:
+            from storelib.passive_projection import PassiveProjection, ProjectionUnavailable, prepare_projection_schema
+
+            self._projection_type = PassiveProjection
+            self._projection_error = ProjectionUnavailable
+            self._projection_schema = prepare_projection_schema()
         self._role = "zmem_passive_writer" if writer else "zmem_passive_runtime"
         self._routines = (
             ["zmem_passive.create_memory_v1(text,uuid,text,text,jsonb,timestamptz,uuid)"] if writer else [
-                "zmem_passive.snapshot_page_v1(text,text,uuid)",
+                "zmem_passive.snapshot_page_v1(text,text,uuid,integer)",
                 "zmem_passive.session_snapshot_v1(text,text,text,text)",
                 "zmem_passive.bind_session_v1(text,text,text,text,uuid,bigint,uuid[])",
                 "zmem_passive.revalidate_v1(text,text,uuid,bigint,uuid,bigint,jsonb)",
                 "zmem_passive.reserve_v1(text,text,text,text,jsonb,integer)",
-                "zmem_passive.ack_v1(text,uuid,boolean)",
-                "zmem_passive.clear_session_v1(text,text,text,text,boolean)",
+                "zmem_passive.ack_v1(text,uuid,boolean,text[])",
+                "zmem_passive.clear_session_v1(text,text,text,text,boolean,uuid)",
             ]
         )
+        self._routines.append("zmem_passive.authority_identity_v1()")
         self._bound_instance = None
         self._database_errors = (Error, PoolTimeout, TooManyRequests)
         self._timeouts = (QueryCanceled, PoolTimeout)
@@ -85,13 +96,30 @@ class PostgresPassiveAuthority:
                                   AND system_user IS NOT NULL,
                     'allowed', (SELECT bool_and(coalesce(
                         has_function_privilege(to_regprocedure(name), 'EXECUTE'), false
-                    )) FROM unnest(%s::text[]) AS routine(name))
+                    )) FROM unnest(%s::text[]) AS routine(name)),
+                    'restricted', EXISTS (
+                        SELECT FROM pg_roles WHERE rolname = current_user
+                            AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+                    ) AND NOT has_schema_privilege('zmem_passive', 'CREATE'),
+                    'extra_routine', EXISTS (
+                        SELECT FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                        WHERE n.nspname = 'zmem_passive' AND has_function_privilege(p.oid, 'EXECUTE')
+                            AND p.oid NOT IN (
+                                SELECT to_regprocedure(name)::oid FROM unnest(%s::text[]) AS routine(name)
+                            )
+                    ),
+                    'direct_table_access', EXISTS (
+                        SELECT FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'zmem_passive' AND c.relkind IN ('r', 'p', 'v', 'm')
+                            AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+                    )
                 )
-                """, (self._role, self._routines)),
+                """, (self._role, self._routines, self._routines)),
             None,
         )
         authority = probe.get("authority")
-        if (not probe.get("bound_role") or not probe.get("allowed")
+        if (not probe.get("bound_role") or not probe.get("allowed") or not probe.get("restricted")
+                or probe.get("extra_routine") or probe.get("direct_table_access")
                 or not isinstance(authority, dict) or authority.get("abi") != 1):
             raise AuthorityUnavailable("PostgreSQL authority ABI is incompatible")
         try:
@@ -133,7 +161,11 @@ class PostgresPassiveAuthority:
     def _execute(self, operation, expires_at: float):
         try:
             with self._pool.connection(timeout=self._remaining(expires_at)) as conn:
-                return operation(conn, expires_at)
+                result = operation(conn, expires_at)
+                self._remaining(expires_at)
+                if isinstance(result, dict) and result.get("status") == "refused":
+                    conn.rollback()
+                return result
         except self._timeouts:
             raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded") from None
         except self._database_errors:
@@ -162,14 +194,17 @@ class PostgresPassiveAuthority:
         except TimeoutError:
             raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded") from None
 
-    async def ack(self, principal: str, reservation: str, *, budget_s: float | None) -> dict:
+    async def ack(
+        self, principal: str, reservation: str, namespaces: frozenset[str], *, budget_s: float | None,
+    ) -> dict:
         try:
             reservation_id = UUID(reservation)
         except (TypeError, ValueError, AttributeError):
             return {"status": "refused"}
         return await self._request(
             lambda conn, expiry: self._fetch_json(
-                conn, expiry, "SELECT zmem_passive.ack_v1(%s, %s, true)", (principal, reservation_id),
+                conn, expiry, "SELECT zmem_passive.ack_v1(%s, %s, true, %s)",
+                (principal, reservation_id, sorted(namespaces)),
             ),
             budget_s,
         )
@@ -187,10 +222,10 @@ class PostgresPassiveAuthority:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         binding = None
         after = None
-        for _ in range(2048):
+        for _ in range(512):
             page = self._fetch_json(
                 conn, expires_at,
-                "SELECT zmem_passive.snapshot_page_v1(%s, %s, %s)",
+                "SELECT zmem_passive.snapshot_page_v1(%s, %s, %s, 128)",
                 (principal, namespace, after),
             )
             if page.get("status") != "ready":
@@ -199,7 +234,7 @@ class PostgresPassiveAuthority:
                 identity = self._projection_identity(page)
                 rows = page["rows"]
                 following = UUID(page["next"]) if page["next"] is not None else None
-                if not isinstance(rows, list) or len(rows) > 32:
+                if not isinstance(rows, list) or len(rows) > 128:
                     raise ValueError
                 if (binding is not None and binding != identity
                     or following is not None and after is not None and following <= after):
@@ -230,31 +265,34 @@ class PostgresPassiveAuthority:
         *, budget_s: float | None, **selection,
     ):
         """Stage and rank on one worker which owns the projection's lifetime."""
-        from tempfile import TemporaryDirectory
-
-        from storelib.passive_projection import PassiveProjection, ProjectionUnavailable
+        if self._projection_type is None:
+            raise AuthorityUnavailable("the PostgreSQL writer cannot serve a projection")
 
         def project(conn, expiry):
             try:
                 with TemporaryDirectory(prefix="zmem-passive-projection-") as sidecar_dir:
-                    projection = PassiveProjection(sidecar_dir, qualified_namespaces)
+                    projection = self._projection_type(
+                        sidecar_dir, qualified_namespaces, schema_template=self._projection_schema,
+                    )
                     try:
                         identity = self._snapshot(conn, expiry, principal, namespace, projection.stage)
                         state = self._fetch_json(
                             conn, expiry, "SELECT zmem_passive.session_snapshot_v1(%s, %s, %s, %s)",
                             (principal, harness, selection["session_id"], namespace),
                         )
-                        if state.get("status") != "ready":
+                        if (state.get("status") != "ready" or type(state.get("epoch")) is not int
+                                or not isinstance(state.get("delivered"), list)
+                                or not isinstance(state.get("clipped"), list)):
                             raise AuthorityUnavailable("PostgreSQL passive session is unavailable")
                         selected = projection.select(
-                            namespace=namespace, harness=harness,
+                            namespace=namespace, principal=principal, harness=harness,
                             delivery_snapshot=(state["delivered"], state["clipped"]), **selection,
                         )
                         self._remaining(expiry)
                         return identity, state["epoch"], selected
                     finally:
                         projection.close()
-            except ProjectionUnavailable:
+            except self._projection_error:
                 raise AuthorityUnavailable("PostgreSQL passive selection was unavailable") from None
 
         return await self._request(project, budget_s)
@@ -306,8 +344,8 @@ class PostgresPassiveAuthority:
     ) -> dict:
         return await self._request(
             lambda conn, expiry: self._fetch_json(
-                conn, expiry, "SELECT zmem_passive.clear_session_v1(%s, %s, %s, %s, %s)",
-                (principal, harness, session, namespace, terminal),
+                conn, expiry, "SELECT zmem_passive.clear_session_v1(%s, %s, %s, %s, %s, %s)",
+                (principal, harness, session, namespace, terminal, self._bound_instance),
             ),
             budget_s,
         )

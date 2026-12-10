@@ -221,6 +221,9 @@ def main() -> int:
                       default=[],
                       help="Operation token from the pretool ring "
                            "(repeatable)")
+    call.add_argument("--reserve", action="store_true", help="reserve prefetch delivery for a later ACK")
+    call.add_argument("--reservation", default="", help="reservation ID for prefetch_ack")
+    call.add_argument("--deadline-ms", type=int, help="remaining MCP request time in milliseconds")
     args = parser.parse_args()
 
     token = _resolve_token(args)
@@ -246,10 +249,22 @@ def main() -> int:
                 "lane": args.lane,
                 "ops_tokens": list(args.ops_tokens),
             }
-        elif args.namespace:
-            arguments["namespace"] = args.namespace
-            if args.tool == "session_start" and args.lane:
-                arguments["lane"] = args.lane
+            if args.reserve:
+                arguments["reserve"] = True
+        elif args.tool == "prefetch_ack":
+            if not args.reservation:
+                parser.error("prefetch_ack requires --reservation")
+            arguments["reservation"] = args.reservation
+        else:
+            if args.namespace:
+                arguments["namespace"] = args.namespace
+            if args.tool == "session_start":
+                if args.lane:
+                    arguments["lane"] = args.lane
+                if args.session_id:
+                    arguments["session_id"] = args.session_id
+        if args.deadline_ms is not None:
+            arguments["deadline_ms"] = args.deadline_ms
         try:
             envelope = asyncio.run(_call(args.url, token, args.tool,
                                          arguments))

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from uuid import UUID
 
 from storelib.inject import select_and_budget_for_injection
-from storelib.schema import init_db, migrate
+from storelib.schema import _load_vec, init_db, migrate
 
 
 class ProjectionUnavailable(RuntimeError):
@@ -23,6 +24,24 @@ class ProjectedSelection:
     clipped: list[str]
 
 
+def _initialize_schema(conn: sqlite3.Connection) -> None:
+    init_db(conn, track_content_norm=False)
+    migrate(conn, track_content_norm=False)
+
+
+def prepare_projection_schema() -> bytes | None:
+    """Prepare an empty selector schema once, before accepting user requests."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        if not hasattr(conn, "serialize") or not hasattr(conn, "deserialize"):
+            return None
+        _initialize_schema(conn)
+        pages = conn.execute("PRAGMA page_count").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if pages * page_size > 4 * 1024 * 1024:
+            return None
+        return conn.serialize()
+
+
 class PassiveProjection:
     """An isolated projection owned by the thread which builds and reads it."""
 
@@ -31,16 +50,26 @@ class PassiveProjection:
     _MAX_PAGES = 32768
     _MAX_BYTES = 64 * 1024 * 1024
 
-    def __init__(self, data_dir: str, authorized_namespaces: frozenset[str]) -> None:
+    def __init__(
+        self, data_dir: str, authorized_namespaces: frozenset[str],
+        *, schema_template: bytes | None = None,
+    ) -> None:
         self._conn = sqlite3.connect(":memory:")
         self._conn.row_factory = sqlite3.Row
         self._data_dir = data_dir
         self._authorized_namespaces = authorized_namespaces
         self._refs: dict[str, tuple[str, int]] = {}
         try:
+            if schema_template is None:
+                _initialize_schema(self._conn)
+            else:
+                self._conn.deserialize(schema_template)
+                try:
+                    _load_vec(self._conn)
+                except Exception:
+                    # Optional, matching the canonical schema initialization.
+                    pass
             self._conn.execute(f"PRAGMA max_page_count={self._MAX_PAGES}")
-            init_db(self._conn, track_content_norm=False)
-            migrate(self._conn, track_content_norm=False)
             self._columns = {
                 row["name"] for row in self._conn.execute("PRAGMA table_info(memory)")
             } - self._AUTHORITY_FIELDS

@@ -8,6 +8,7 @@ publication to a filesystem segment.
 
 import json
 
+from storelib.generation import read_store_incarnation
 from storelib.schema import now_iso
 
 
@@ -15,22 +16,26 @@ def ensure_table(conn):
     """Install the additive, versioned receipt table in the caller's transaction."""
     conn.execute("""
         CREATE TABLE IF NOT EXISTS reservation_receipt_v1 (
-            reservation_id TEXT PRIMARY KEY,
+            reservation_id TEXT NOT NULL,
+            incarnation TEXT NOT NULL,
             session_key TEXT NOT NULL,
             entries_json TEXT NOT NULL,
             ingested_at REAL NOT NULL,
-            cleared INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1))
+            cleared INTEGER NOT NULL DEFAULT 0 CHECK (cleared IN (0, 1)),
+            PRIMARY KEY (reservation_id, incarnation)
         )
     """)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS reservation_receipt_v1_active
-        ON reservation_receipt_v1(session_key, cleared, ingested_at)
+        ON reservation_receipt_v1(incarnation, session_key, cleared, ingested_at)
     """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS reservation_scope_fence_v1 (
-            session_key TEXT PRIMARY KEY,
+            session_key TEXT NOT NULL,
+            incarnation TEXT NOT NULL,
             cleared_at REAL NOT NULL,
-            ended_at REAL
+            ended_at REAL,
+            PRIMARY KEY (session_key, incarnation)
         )
     """)
 
@@ -41,14 +46,15 @@ def find(conn, reservation_id):
         return None
     row = conn.execute(
         "SELECT session_key, entries_json, cleared FROM reservation_receipt_v1 "
-        "WHERE reservation_id=?", (reservation_id,)
+        "WHERE reservation_id=? AND incarnation=?",
+        (reservation_id, read_store_incarnation(conn)),
     ).fetchone()
     if row is None:
         return None
     return row[0], json.loads(row[1]), bool(row[2])
 
 
-def commit(conn, reservation_id, session_key, entries, ingested_at):
+def commit(conn, reservation_id, session_key, entries, ingested_at, *, expected_incarnation):
     """Atomically save the admitted entries and credit each eligible ID once.
 
     A duplicate returns the original entries and does not credit again. The
@@ -62,10 +68,13 @@ def commit(conn, reservation_id, session_key, entries, ingested_at):
         # recovery source for a delivered event, so use FULL for this writer.
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
+        incarnation = read_store_incarnation(conn)
+        if expected_incarnation is not None and expected_incarnation != incarnation:
+            raise ValueError("reservation belongs to a replaced store")
         ensure_table(conn)
         existing = conn.execute(
             "SELECT session_key, entries_json, cleared FROM reservation_receipt_v1 "
-            "WHERE reservation_id=?", (reservation_id,)
+            "WHERE reservation_id=? AND incarnation=?", (reservation_id, incarnation),
         ).fetchone()
         if existing is not None:
             if existing[0] != session_key:
@@ -75,8 +84,9 @@ def commit(conn, reservation_id, session_key, entries, ingested_at):
             payload = json.dumps(entries, separators=(",", ":"))
             conn.execute(
                 "INSERT INTO reservation_receipt_v1 "
-                "(reservation_id, session_key, entries_json, ingested_at) VALUES (?, ?, ?, ?)",
-                (reservation_id, session_key, payload, ingested_at),
+                "(reservation_id, incarnation, session_key, entries_json, ingested_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (reservation_id, incarnation, session_key, payload, ingested_at),
             )
             ids = sorted({entry["id"] for entry in entries
                           if entry.get("bump_eligible", True)})
@@ -108,8 +118,8 @@ def active_entries(conn, session_key, now, window_s):
         return []
     return [json.loads(row[0]) for row in conn.execute(
         "SELECT entries_json FROM reservation_receipt_v1 "
-        "WHERE session_key=? AND cleared=0 AND ingested_at>=? ORDER BY rowid",
-        (session_key, now - window_s),
+        "WHERE session_key=? AND incarnation=? AND cleared=0 AND ingested_at>=? ORDER BY rowid",
+        (session_key, read_store_incarnation(conn), now - window_s),
     )]
 
 
@@ -121,8 +131,10 @@ def scope_fence(conn, session_key):
     ).fetchone()
     if not exists:
         return None, None
-    row = conn.execute("SELECT cleared_at, ended_at FROM reservation_scope_fence_v1 "
-                       "WHERE session_key=?", (session_key,)).fetchone()
+    row = conn.execute(
+        "SELECT cleared_at, ended_at FROM reservation_scope_fence_v1 "
+        "WHERE session_key=? AND incarnation=?", (session_key, read_store_incarnation(conn)),
+    ).fetchone()
     return tuple(row) if row is not None else (None, None)
 
 
@@ -133,15 +145,19 @@ def clear_scope(conn, session_key, cleared_at, *, terminal=False):
     try:
         conn.execute("PRAGMA synchronous=FULL")
         conn.execute("BEGIN IMMEDIATE")
+        incarnation = read_store_incarnation(conn)
         ensure_table(conn)
-        conn.execute("UPDATE reservation_receipt_v1 SET cleared=1, entries_json='[]' "
-                     "WHERE session_key=? AND cleared=0", (session_key,))
         conn.execute(
-            "INSERT INTO reservation_scope_fence_v1(session_key, cleared_at, ended_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(session_key) DO UPDATE SET cleared_at=max(cleared_at, excluded.cleared_at), "
+            "UPDATE reservation_receipt_v1 SET cleared=1, entries_json='[]' "
+            "WHERE session_key=? AND incarnation=? AND cleared=0", (session_key, incarnation),
+        )
+        conn.execute(
+            "INSERT INTO reservation_scope_fence_v1(session_key, incarnation, cleared_at, ended_at) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(session_key, incarnation) DO UPDATE SET "
+            "cleared_at=max(cleared_at, excluded.cleared_at), "
             "ended_at=CASE WHEN excluded.ended_at IS NULL THEN ended_at "
             "ELSE max(coalesce(ended_at, excluded.ended_at), excluded.ended_at) END",
-            (session_key, cleared_at, cleared_at if terminal else None),
+            (session_key, incarnation, cleared_at, cleared_at if terminal else None),
         )
         conn.commit()
     except BaseException:

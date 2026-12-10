@@ -28,7 +28,7 @@ FOR EACH ROW EXECUTE FUNCTION zmem_passive.advance_projection_revision_v1();
 -- one repeatable-read transaction. Current eligibility is checked again
 -- in a new transaction before releasing rendered text.
 CREATE FUNCTION zmem_passive.snapshot_page_v1(
-    p_principal text, p_namespace text, p_after uuid
+    p_principal text, p_namespace text, p_after uuid, p_page_limit integer DEFAULT 32
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, zmem_passive, pg_temp
@@ -39,10 +39,12 @@ DECLARE
     current_authority authority%ROWTYPE;
     page jsonb;
     next_id uuid;
+    candidate_count integer;
 BEGIN
     IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
         OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
         OR current_setting('transaction_isolation') <> 'repeatable read'
+        OR p_page_limit IS NULL OR p_page_limit NOT BETWEEN 1 AND 128
     THEN
         RETURN refused;
     END IF;
@@ -55,7 +57,7 @@ BEGIN
         RETURN refused;
     END IF;
 
-    WITH page_rows AS MATERIALIZED (
+    WITH candidates AS MATERIALIZED (
         SELECT m.id, m.namespace, m.content, m.revision, m.expires_at, m.projection,
                m.surfaced_count, m.last_surfaced
         FROM memory AS m
@@ -63,14 +65,20 @@ BEGIN
             AND (p_after IS NULL OR m.id > p_after)
             AND NOT m.superseded
             AND (m.expires_at IS NULL OR m.expires_at > transaction_timestamp())
-        ORDER BY m.id
-        LIMIT 32
+        ORDER BY m.id LIMIT p_page_limit
+    ), encoded AS MATERIALIZED (
+        SELECT id, to_jsonb(candidates) AS payload FROM candidates
+    ), sized AS (
+        SELECT id, payload, sum(octet_length(payload::text) + 2) OVER (ORDER BY id) AS used_bytes
+        FROM encoded
     )
-    SELECT coalesce(jsonb_agg(to_jsonb(page_rows) ORDER BY id), '[]'::jsonb),
-           CASE WHEN count(*) = 32 THEN (array_agg(id ORDER BY id DESC))[1] END
-    INTO page, next_id
-    FROM page_rows;
-    IF pg_column_size(page) > 8388608 THEN
+    SELECT coalesce(jsonb_agg(payload ORDER BY id), '[]'::jsonb),
+           CASE WHEN count(*) = p_page_limit OR count(*) < (SELECT count(*) FROM candidates)
+                THEN (array_agg(id ORDER BY id DESC))[1] END,
+           (SELECT count(*) FROM candidates)
+    INTO page, next_id, candidate_count
+    FROM sized WHERE used_bytes <= 8388608;
+    IF pg_column_size(page) > 8388608 OR (candidate_count > 0 AND page = '[]'::jsonb) THEN
         RETURN refused;
     END IF;
 
@@ -82,7 +90,8 @@ BEGIN
 END;
 $function$;
 
-GRANT EXECUTE ON FUNCTION zmem_passive.snapshot_page_v1(text, text, uuid) TO zmem_passive_runtime;
+GRANT EXECUTE ON FUNCTION zmem_passive.snapshot_page_v1(text, text, uuid, integer)
+    TO zmem_passive_runtime;
 
 
 CREATE FUNCTION zmem_passive.revalidate_v1(
@@ -101,7 +110,7 @@ BEGIN
     IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
         OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
         OR jsonb_typeof(p_rows) IS DISTINCT FROM 'array'
-        OR pg_column_size(p_rows) > 8192
+        OR pg_column_size(p_rows) > 16384
     THEN
         RETURN refused;
     END IF;

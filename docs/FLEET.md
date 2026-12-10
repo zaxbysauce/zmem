@@ -811,8 +811,8 @@ see `docs/CLOUD.md` for the off-tailnet runner tiers.
 
 ## PostgreSQL passive hub
 
-The PostgreSQL settings opt the MCP hub into scoped `prefetch` and
-`prefetch_ack` on a shared authority. Supply `reserve=true` for prefetch and
+The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
+and `session_start` on a shared authority. Supply `reserve=true` for prefetch and
 acknowledge the reservation after rendering the returned context. The
 authenticated principal map must give each caller a harness and an explicit
 namespace allowlist. Provision matching database grants through
@@ -832,8 +832,9 @@ against the same database and in this order.
 Set `ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO` and
 `ZMEM_MCP_POSTGRES_WRITER_CONNINFO` to the corresponding libpq service
 settings. The hub verifies both roles, their database functions, TLS host
-identity, and a shared authority instance at startup. Keep credentials in a
-protected libpq password or service configuration.
+identity, and a shared authority instance at startup. Configure TLS for any
+MCP listener on a non-loopback address. Keep database credentials in a protected
+libpq password or service configuration.
 
 The writer function accepts prepared records from the restricted writer role.
 The PostgreSQL hub advertises its supported MCP tools in `hello`. Standalone

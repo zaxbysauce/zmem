@@ -1988,8 +1988,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
     #   exactly one startup principal; behaviorally identical to the
     #   single-static-token model this server shipped before.
     verifier, principal_map, startup_principal = resolve_token_auth()
-    if postgres is not None and principal_map is None:
-        raise RuntimeError("PostgreSQL passive authority requires the principal map")
+    if postgres is not None:
+        if principal_map is None:
+            raise RuntimeError("PostgreSQL passive authority requires the principal map")
+        if not use_tls and host not in {"127.0.0.1", "::1", "localhost"}:
+            raise RuntimeError("PostgreSQL passive authority requires TLS for a non-loopback hub")
     resource_url = _build_resource_url(host, port, use_tls=use_tls)
     if principal_map is not None and hasattr(signal, "SIGHUP"):
 
@@ -2059,7 +2062,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         try:
             identity, epoch, selected = await postgres.project_selection(
                 caller.principal_id, caller.harness, namespace, caller.namespaces,
-                budget_s=remaining(), session_id=session_id, principal=caller.principal_id,
+                budget_s=remaining(), session_id=session_id,
                 limit=limit, global_limit=global_limit, budget_tokens=budget, **selection,
             )
             if current_principal() != caller:
@@ -2076,15 +2079,18 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
                 return _postgres_abstention("authority-unavailable", budget)
             if reservation:
                 try:
-                    selected.envelope["reservation_id"] = UUID(reservation).hex
+                    selected.envelope["reservation"] = UUID(reservation).hex
                 except (AttributeError, TypeError, ValueError):
                     return _postgres_abstention("authority-unavailable", budget)
             elif admitted.get("status") != "verified":
                 return _postgres_abstention("authority-unavailable", budget)
+            selected.envelope["context"] = selected.envelope.get("rendered", "")
             return selected.envelope
         except AuthorityDeadline:
+            logger.info("prefetch: status=silent reason=postgres-deadline-exceeded")
             return _postgres_abstention("deadline-exceeded", budget)
-        except AuthorityUnavailable:
+        except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+            logger.info("prefetch: status=silent reason=postgres-authority-unavailable")
             return _postgres_abstention("authority-unavailable", budget)
 
     # Typed entity forms mint host/agent entities through the extractor
@@ -2378,7 +2384,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         token_verifier=verifier,
     )
 
-    postgres_tools = {"hello", "prefetch", "prefetch_ack"}
+    postgres_tools = {"hello", "prefetch", "prefetch_ack", "session_start", "session_end"}
 
     def _register_tool(function):
         if postgres is None or function.__name__ in postgres_tools:
@@ -3746,12 +3752,15 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         if postgres is not None:
             if consume_tasktext:
                 return _postgres_abstention("postgres-task-text-unavailable")
+            if len(ops_tokens) > 32 or any(len(token) > 256 for token in ops_tokens):
+                return _postgres_abstention("postgres-operation-context-too-large")
             return await _postgres_prefetch(
                 caller, namespace, session_id, deadline, reserve=reserve,
                 limit=5 if safe_limit is None else safe_limit,
                 global_limit=3 if safe_global_limit is None else safe_global_limit,
                 budget=1500 if safe_budget is None else safe_budget,
                 query=safe_query, moment=moment, lane=lane, prompt_timestamp=prompt_ts,
+                ops_tokens=list(ops_tokens),
             )
         if prompt_ts:
             args += ["--prompt-timestamp", prompt_ts]
@@ -3876,11 +3885,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             from postgres_passive import AuthorityDeadline, AuthorityUnavailable
 
             caller = current_principal()
-            if caller.revoked or not caller.principal_id or not caller.harness:
+            if caller.revoked or not caller.principal_id or not caller.harness or caller.namespaces is None:
                 return _error("unknown reservation")
             try:
                 result = await postgres.ack(
-                    caller.principal_id, rid, budget_s=deadline.remaining_s() if deadline else None,
+                    caller.principal_id, rid, caller.namespaces,
+                    budget_s=deadline.remaining_s() if deadline else None,
                 )
             except AuthorityDeadline:
                 return _error("deadline_exceeded")
@@ -4438,6 +4448,17 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         if denied:
             return denied
         n = max(1, min(int(limit or 3), _HARD_LIMIT_MAX))
+        if postgres is not None:
+            result = _postgres_abstention("empty-pool")
+            if session_id.strip():
+                result = await _postgres_prefetch(
+                    _session_caller, resolved_ns, session_id, deadline, reserve=True,
+                    limit=n, global_limit=2, budget=1500, query="", moment="session_start", lane=lane,
+                )
+            return {
+                **result, "result": "session_started", "namespace": resolved_ns,
+                "ids": [row["id"] for row in result["results"]],
+            }
         args = [
             "recent",
             "--namespace", resolved_ns,
@@ -4461,11 +4482,6 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
                 or getattr(_session_caller, "harness", None)):
             args += ["--principal=" + (_session_caller.principal_id or ""),
                      "--harness=" + (_session_caller.harness or "")]
-        timing: dict[str, int] = {}
-        r = await _run_store_async(args, timing=timing, deadline=deadline, pool="read")
-        # _run_store records only the actual subprocess attempt.  Semaphore
-        # queue time and pre-attempt failures intentionally remain zero.
-        elapsed = timing.get("t_ms", 0)
         if session_id.strip():
             # Selector path (issue #159): the ledger-keyed envelope with the
             # rendered fence. store.py's argparse refuses --moment without a
@@ -4474,7 +4490,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             args += ["--session-id", session_id, "--moment", "session_start"]
             if lane is not None:
                 args += ["--lane", lane]
-        r = await _run_store_async(args, deadline=deadline, pool="read")
+        timing: dict[str, int] = {}
+        r = await _run_store_async(args, timing=timing, deadline=deadline, pool="read")
+        elapsed = timing.get("t_ms", 0)
         if not r["ok"]:
             if r.get("error") == _ERROR_DEADLINE_EXCEEDED or r.get("deadline_exceeded"):
                 await _append_session_decision_async(
@@ -4678,6 +4696,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         namespace: Optional[str] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
+        session_id: str = "",
     ) -> dict[str, Any]:
         """End-of-session pairing tool (issue #65, 10.5).
 
@@ -4701,6 +4720,32 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             return _bad_deadline
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
+        if postgres is not None:
+            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+
+            if note and note.strip():
+                return _error("session-note-capture-unavailable")
+            if not session_id.strip():
+                return {"result": "session_ended", "written": False}
+            caller = current_principal()
+            resolved_ns = (namespace or "").strip() or "user:global"
+            denied = _guard_namespace(resolved_ns, caller=caller)
+            if denied:
+                return denied
+            if not caller.harness or not caller.principal_id or caller.revoked:
+                return _error("invalid-session-scope")
+            try:
+                cleared = await postgres.clear_session(
+                    caller.principal_id, caller.harness, session_id, resolved_ns,
+                    terminal=True, budget_s=deadline.remaining_s() if deadline else None,
+                )
+            except AuthorityDeadline:
+                return _error("deadline_exceeded")
+            except AuthorityUnavailable:
+                return _error("passive authority unavailable")
+            if cleared.get("status") != "cleared" or current_principal() != caller:
+                return _error("invalid-session-scope")
+            return {"result": "session_ended", "written": False}
         if not note or not note.strip():
             return {"result": "session_ended", "written": False}
         body = note.strip()

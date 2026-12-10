@@ -44,19 +44,30 @@ def main(argv: list[str]) -> int:
     except Exception as exc:  # noqa: BLE001 - malformed stdin fails open
         print(f"broker_cli: unreadable payload: {exc}", file=sys.stderr)
         payload = {}
+
+    output_attempted = False
+
+    def write_envelope(envelope: dict[str, str]) -> None:
+        nonlocal output_attempted
+        output_attempted = True
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):  # noqa: BLE001 - best effort
+            pass
+        body = json.dumps(envelope, ensure_ascii=False)
+        # The sentinel wrap the launcher's extractPayload requires; the broker
+        # already neutralized fence markers inside the payload text.
+        sys.stdout.write("<<<ZMEM_JSON>>>" + body + "<<<END>>>\n")
+        sys.stdout.flush()
+
     try:
-        envelope = broker.handle_event(event, payload)
+        envelope = broker.handle_event(
+            event, payload, output_callback=write_envelope)
     except Exception as exc:  # noqa: BLE001 - the hook contract is fail-open
         print(f"broker_cli: broker failure: {exc}", file=sys.stderr)
         envelope = {"additionalContext": ""}
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, ValueError):  # noqa: BLE001 - best effort
-        pass
-    body = json.dumps(envelope, ensure_ascii=False)
-    # The sentinel wrap the launcher's extractPayload requires; the broker
-    # already neutralized fence markers inside the payload text.
-    sys.stdout.write("<<<ZMEM_JSON>>>" + body + "<<<END>>>\n")
+    if not output_attempted:
+        write_envelope(envelope)
     return 0
 
 

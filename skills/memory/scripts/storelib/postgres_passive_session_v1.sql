@@ -92,6 +92,13 @@ BEGIN
         RETURN refused;
     END IF;
 
+    IF NOT session_admission_open_v1(
+        p_principal, p_harness, p_session, p_instance,
+        clock_timestamp() - current_authority.delivery_window_s * interval '1 second',
+        current_authority.max_active_sessions
+    ) THEN
+        RETURN refused;
+    END IF;
     IF p_expected_epoch = 0 THEN
         INSERT INTO session_scope (principal_id, harness, session_id, authority_instance)
             VALUES (p_principal, p_harness, p_session, p_instance)
@@ -114,7 +121,8 @@ END;
 $function$;
 
 CREATE FUNCTION zmem_passive.clear_session_v1(
-    p_principal text, p_harness text, p_session text, p_namespace text, p_terminal boolean
+    p_principal text, p_harness text, p_session text, p_namespace text, p_terminal boolean,
+    p_expected_instance uuid DEFAULT NULL
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, zmem_passive, pg_temp
@@ -133,7 +141,7 @@ BEGIN
         RETURN refused;
     END IF;
     SELECT * INTO current_authority FROM authority WHERE singleton FOR SHARE;
-    IF NOT FOUND THEN
+    IF NOT FOUND OR (p_expected_instance IS NOT NULL AND current_authority.instance_id <> p_expected_instance) THEN
         RETURN refused;
     END IF;
     SELECT * INTO current_grant FROM principal_grant
@@ -159,6 +167,7 @@ $function$;
 GRANT EXECUTE ON FUNCTION zmem_passive.session_snapshot_v1(text, text, text, text) TO zmem_passive_runtime;
 GRANT EXECUTE ON FUNCTION zmem_passive.bind_session_v1(text, text, text, text, uuid, bigint, uuid[])
     TO zmem_passive_runtime;
-GRANT EXECUTE ON FUNCTION zmem_passive.clear_session_v1(text, text, text, text, boolean) TO zmem_passive_runtime;
+GRANT EXECUTE ON FUNCTION zmem_passive.clear_session_v1(text, text, text, text, boolean, uuid)
+    TO zmem_passive_runtime;
 
 COMMIT;
