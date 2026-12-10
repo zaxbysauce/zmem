@@ -46,11 +46,11 @@ def _bump(conn):
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('test_generation', 'advanced')")
 
 
-def _rebuild(conn, embed_batch, *, managed=True, dry_run=False):
+def _rebuild(conn, embed_batch, *, managed=True, dry_run=False, batch_size=1):
     return rebuild(
         conn, target_dim=2, marker=SPACE if managed else OLD, managed=managed,
         embed_batch=embed_batch, bump_generation=_bump, vec_create_sql=_vec0_create_sql,
-        batch_size=1, dry_run=dry_run, profile="managed" if managed else "minilm",
+        batch_size=batch_size, dry_run=dry_run, profile="managed" if managed else "minilm",
     )
 
 
@@ -78,18 +78,65 @@ def test_same_dimension_foreign_write_refused_and_rollback_is_explicit(db):
     db.execute("UPDATE memory SET embedding_model=? WHERE id='a'", (FOREIGN,))
 
 
-def test_failed_second_batch_preserves_previous_space(db):
+@pytest.mark.parametrize(("row_limit", "byte_limit"), [(2, 1024), (32, 32)])
+def test_rebuild_spans_staging_limits(db, monkeypatch, row_limit, byte_limit):
+    from storelib import managed_index
+
+    # Each row fits. Together they exceed the active row or byte limit.
+    db.executemany(
+        "INSERT INTO memory(id, content) VALUES (?, ?)",
+        [("c", "雪" * 6), ("d", "δ" * 8), ("e", "last")],
+    )
+    db.commit()
+    sources = db.execute(
+        "SELECT id, content FROM memory WHERE superseded_at IS NULL ORDER BY id"
+    ).fetchall()
+    source_bytes = {
+        content: len(ident.encode()) + len(content.encode()) + len(VECTOR)
+        for ident, content in sources
+    }
+    monkeypatch.setattr(managed_index, "MAX_ROWS", row_limit)
+    monkeypatch.setattr(managed_index, "MAX_STAGE_BYTES", byte_limit)
+    before = db.execute("SELECT * FROM memory ORDER BY id").fetchall()
+    assert _rebuild(db, lambda _: pytest.fail("dry run requested inference"),
+                    batch_size=2, dry_run=True) == len(sources)
+    assert db.execute("SELECT * FROM memory ORDER BY id").fetchall() == before
+    assert db.execute("SELECT * FROM meta").fetchall() == []
+
+    seen = []
+    vectors = {content: struct.pack("<2f", i, 1.0) for i, (_, content) in enumerate(sources)}
+
+    def embed(items):
+        assert not db.in_transaction
+        assert 0 < len(items) <= row_limit
+        assert sum(source_bytes[item] for item in items) <= byte_limit
+        seen.extend(items)
+        return [vectors[item] for item in items]
+
+    assert _rebuild(db, embed, batch_size=32) == len(sources)
+    assert seen == [content for _, content in sources]
+    assert db.execute(
+        "SELECT id, embedding, embedding_model FROM memory WHERE superseded_at IS NULL ORDER BY id"
+    ).fetchall() == [(ident, vectors[content], SPACE) for ident, content in sources]
+    assert space_marker(db) == SPACE
+
+
+def test_failed_second_batch_preserves_previous_space(db, monkeypatch):
+    from storelib import managed_index
+
+    monkeypatch.setattr(managed_index, "MAX_ROWS", 1)
     before = db.execute("SELECT * FROM memory ORDER BY id").fetchall()
     calls = []
 
     def embed(items):
         assert not db.in_transaction
         calls.extend(items)
-        return [VECTOR] if len(calls) == 1 else []
+        return [struct.pack("<2f", 0.0, 1.0)] if len(calls) == 1 else []
 
     with pytest.raises(ManagedIndexError, match="incomplete batch"):
         _rebuild(db, embed)
     assert calls == ["live alpha", "live beta"]
+    assert db.execute("SELECT * FROM meta").fetchall() == []
     assert space_marker(db) is None
     assert db.execute("SELECT * FROM memory ORDER BY id").fetchall() == before
 
@@ -107,6 +154,23 @@ def test_source_edit_during_inference_refuses_swap(db):
         _rebuild(db, embed)
     assert space_marker(db) is None
     assert db.execute("SELECT embedding_model FROM memory WHERE id='a'").fetchone()[0] == OLD
+
+
+def test_source_retirement_after_staging_refuses_swap(db):
+    path = db.execute("PRAGMA database_list").fetchone()[2]
+
+    def embed(items):
+        assert items == ["live alpha", "live beta"]
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("UPDATE memory SET superseded_at='concurrent' WHERE id='b'")
+        return [VECTOR for _ in items]
+
+    with pytest.raises(ManagedIndexError, match="source changed"):
+        _rebuild(db, embed, batch_size=2)
+    assert space_marker(db) is None
+    assert db.execute("SELECT id, embedding_model, superseded_at FROM memory ORDER BY id").fetchall() == [
+        ("a", OLD, None), ("b", OLD, "concurrent"), ("r", OLD, "retired"),
+    ]
 
 
 def test_native_mirror_contains_only_exact_live_rows(db):
