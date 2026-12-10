@@ -32,6 +32,10 @@ class ReleaseCandidatesTests(unittest.TestCase):
         repo_patch = patch.object(release_candidates, "git", self.git)
         self.addCleanup(repo_patch.stop)
         repo_patch.start()
+        # Synthetic histories do not contain retired production commits.
+        retired_patch = patch.object(release_candidates, "RETIRED_CANDIDATES", ())
+        self.addCleanup(retired_patch.stop)
+        retired_patch.start()
 
     def git(self, *args):
         return subprocess.check_output(
