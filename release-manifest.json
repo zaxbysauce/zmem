@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "e6e6a54a6f28b5ab849725a71fac02a7495ec9c1953067e3af620d9c9e472855",
+  "digest": "9c1974f2390faed177de264a4359f72c0f546d9385298e69f61d7d39e3307fbb",
   "files": {
     ".agents/plugins/marketplace.json": "d2081b6e7d0b962f488ee395571703f591b845105c8d39004d08689fad094047",
     ".claude-plugin/marketplace.json": "45f3d4b49fe9d03b315af52eed9446120ba57947534d544d88a73303e7addc6f",
@@ -172,7 +172,7 @@
     "skills/memory/scripts/storelib/knowledge.py": "a8f8914bc65376299078af35450e36cb54e7f2a8e85ac3ba5905fd0177ef5f5f",
     "skills/memory/scripts/storelib/links.py": "6eb9a5aaab486c178c8d30c1c1bf49cd87afe2ef15eb17d7e493b51059bacb3d",
     "skills/memory/scripts/storelib/log_rotate.py": "829c83b48f02018efe0780a3fda47bb1d578735818cafe481eb9b07920d65055",
-    "skills/memory/scripts/storelib/managed_index.py": "20c9a446d42eb915338453f85b9f80f81cdfd4b7dfa8ca3a8a1ba77bda174960",
+    "skills/memory/scripts/storelib/managed_index.py": "d9aa2a5c1d0146437d8fd7eee15e869bc78ab0966987c2559d987a1f7ae9b54c",
     "skills/memory/scripts/storelib/mine.py": "57ff6f328839bdf7b8d0467ba5e470c42fa4efb634f2ea0749745ef75964a52a",
     "skills/memory/scripts/storelib/miss_rate.py": "091e22449cea887b2c6af2a3cf55122bc0924b859e6d904e92a910129bc1c847",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",

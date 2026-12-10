@@ -15,7 +15,6 @@ import struct
 import tempfile
 
 from schema_meta import MANAGED_EMBEDDING_MARKER_PREFIX
-from sidecar_lock import LockError, try_lock_nb, unlock
 
 
 class ManagedIndexError(RuntimeError):
@@ -123,6 +122,10 @@ def _remove_stage(directory):
 @contextlib.contextmanager
 def _store_lock(stage_parent, db_path):
     """Own and recover one persistent store's stage before disk admission."""
+    # Read-only callers may import this module after restoring their temporary
+    # scripts import path; the write-only lock dependency belongs to rebuild ownership.
+    from sidecar_lock import LockError, try_lock_nb, unlock
+
     key = hashlib.sha256(os.fsencode(os.path.normcase(db_path))).hexdigest()
     prefix = os.path.join(stage_parent, "zmem-rebuild-" + key)
     lock_path, directory = prefix + ".lock", prefix + ".stage"
