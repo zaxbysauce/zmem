@@ -122,9 +122,10 @@ def _remove_stage(directory):
 @contextlib.contextmanager
 def _store_lock(stage_parent, db_path):
     """Own and recover one persistent store's stage before disk admission."""
-    # Read-only callers may import this module after restoring their temporary
-    # scripts import path; the write-only lock dependency belongs to rebuild ownership.
-    from sidecar_lock import LockError, try_lock_nb, unlock
+    from storelib import _sidecar_lock
+
+    if _sidecar_lock is None:
+        raise ManagedIndexError("managed rebuild lock support is unavailable")
 
     key = hashlib.sha256(os.fsencode(os.path.normcase(db_path))).hexdigest()
     prefix = os.path.join(stage_parent, "zmem-rebuild-" + key)
@@ -137,18 +138,18 @@ def _store_lock(stage_parent, db_path):
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         if not stat.S_ISREG(os.fstat(fd).st_mode) or not _ordinary(lock_path):
             raise ManagedIndexError("unsafe managed rebuild lock")
-        if not try_lock_nb(fd):
+        if not _sidecar_lock.try_lock_nb(fd):
             raise ManagedIndexError("managed rebuild already in progress")
         locked = True
         if os.path.lexists(directory):
             _remove_stage(directory)
         yield directory
-    except (OSError, LockError) as exc:
+    except (OSError, _sidecar_lock.LockError) as exc:
         raise ManagedIndexError("managed rebuild stage filesystem operation failed") from exc
     finally:
         if fd is not None:
             if locked:
-                unlock(fd)
+                _sidecar_lock.unlock(fd)
             # The rebuild may already have committed; closing a lock descriptor
             # must not turn success into a false preservation report.
             with contextlib.suppress(OSError):

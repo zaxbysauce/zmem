@@ -5,6 +5,7 @@ import struct
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -71,6 +72,58 @@ def _snapshot(conn):
         conn.execute("SELECT * FROM memory ORDER BY id").fetchall(),
         conn.execute("SELECT * FROM meta ORDER BY key").fetchall(),
     )
+
+
+def test_restored_scripts_path_can_rebuild_persistent_database(db, tmp_path):
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts")
+    db_path = db.execute("PRAGMA database_list").fetchone()[2]
+    child_script = r"""
+import os
+import sqlite3
+import struct
+import sys
+
+db_path, scripts_dir = sys.argv[1:]
+scripts_dir = os.path.normcase(os.path.realpath(scripts_dir))
+sys.path[:] = [
+    entry for entry in sys.path
+    if os.path.normcase(os.path.realpath(entry or os.curdir)) != scripts_dir
+]
+restored_path = list(sys.path)
+sys.path.insert(0, scripts_dir)
+from storelib import managed_index
+from storelib.schema import _vec0_create_sql
+sys.path[:] = restored_path
+
+conn = sqlite3.connect(db_path)
+try:
+    managed_index.rebuild(
+        conn,
+        target_dim=2,
+        marker="zmem-space-v1:" + "b" * 64,
+        managed=True,
+        embed_batch=lambda items: [struct.pack("<2f", 0.0, 1.0) for _ in items],
+        bump_generation=lambda _conn: None,
+        vec_create_sql=_vec0_create_sql,
+        batch_size=16,
+        profile="new-profile",
+    )
+    assert sys.path == restored_path
+finally:
+    conn.close()
+"""
+
+    subprocess.run(
+        [sys.executable, "-B", "-c", child_script, db_path, scripts_dir],
+        timeout=20,
+        check=True,
+    )
+
+    metadata = dict(db.execute("SELECT key, value FROM meta"))
+    row = db.execute("SELECT embedding, embedding_model FROM memory WHERE id='row-1'").fetchone()
+    assert metadata["managed_embedding_space"] == NEW_MARKER
+    assert row == (NEW_VECTOR, NEW_MARKER)
+    assert list(tmp_path.glob("zmem-rebuild-*.stage")) == []
 
 
 def test_low_disk_space_refuses_before_stage_or_inference(db, monkeypatch, tmp_path):

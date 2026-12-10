@@ -1,5 +1,16 @@
 from __future__ import annotations
 
+# Some callers restore their temporary scripts import path after bootstrapping
+# this package. Keep the stateless lock helper available to later rebuilds.
+try:
+    import sidecar_lock as _sidecar_lock
+except ModuleNotFoundError as exc:
+    if exc.name != "sidecar_lock":
+        raise
+    # A partial installation can still read the store. Persistent rebuilds
+    # check this binding before creating any stage.
+    _sidecar_lock = None
+
 # PRR-032 note: the from-import lines below re-import several names from
 # DIFFERENT submodules (ALLOWED_SIGNALS, STORE_PATH, stdlib modules, ...).
 # Python binds the LAST occurrence, so when adding a new submodule line,
