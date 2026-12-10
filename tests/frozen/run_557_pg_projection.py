@@ -33,7 +33,8 @@ def run(owner, connect):
     ))
     owner.execute("SET ROLE zmem_passive_owner")
     try:
-        for name in ("postgres_passive_v1.sql", "postgres_passive_projection_v1.sql"):
+        for name in ("postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
+                     "postgres_passive_recent_v1.sql"):
             owner.execute((SQL / name).read_text(encoding="utf-8"))
     except Exception:
         owner.execute("ROLLBACK")
@@ -128,4 +129,33 @@ def run(owner, connect):
             runtime.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             assert manifest(runtime, [PROJECT, GLOBAL]) == REFUSED
             assert manifest(runtime, [PROJECT])["grant_epoch"] != metadata["grant_epoch"]
+            fresh = page(runtime, PROJECT)
+
+        visible, withheld = fresh["rows"][:2]
+        visible_id, withheld_id = UUID(visible["id"]), UUID(withheld["id"])
+        owner.execute("INSERT INTO zmem_passive.memory_evidence VALUES (%s, 'visible-b'), "
+                      "(%s, 'visible-a'), (%s, 'withheld')", (visible_id, visible_id, withheld_id))
+        selected = [{key: row[key] for key in ("id", "namespace", "revision")}
+                    for row in (visible, withheld)]
+
+        def recent(snapshot, rows):
+            return runtime.execute("SELECT zmem_passive.recent_v1(%s, %s, %s, %s, %s, %s, %s, "
+                                   "%s::jsonb, %s::uuid[])", (
+                PRINCIPAL, PROJECT, [PROJECT], UUID(snapshot["instance"]), snapshot["generation"],
+                UUID(snapshot["grant_id"]), snapshot["grant_epoch"], json.dumps(rows), [visible_id],
+            )).fetchone()[0]
+
+        def retrievals():
+            return owner.execute("SELECT id, projection->>'retrieval_count' FROM zmem_passive.memory "
+                                 "WHERE id = ANY(%s) ORDER BY id", ([visible_id, withheld_id],)).fetchall()
+
+        assert recent(first, selected) == REFUSED
+        stale = {"status": "refused", "reason": "stale_selection"}
+        assert recent(fresh, [selected[0], dict(selected[1], revision=0)]) == stale
+        assert retrievals() == [(visible_id, None), (withheld_id, None)]
+        assert recent(fresh, selected) == {
+            "status": "verified", "evidence": {str(visible_id): ["visible-a", "visible-b"]},
+        }
+        assert recent(fresh, selected) == stale
+        assert retrievals() == [(visible_id, "1"), (withheld_id, "1")]
     print("PASS_POSTGRES_PASSIVE_PROJECTION_REVALIDATION", flush=True)
