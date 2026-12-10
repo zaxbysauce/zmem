@@ -1995,7 +1995,8 @@ _SESSION_START_SCHEMA: Dict[str, Any] = {
         "retrieval_count (--no-bump), omits injection-risk and untrusted_web "
         "rows, and honors ZMEM_INJECT_TOKEN_BUDGET (decision/constraint rows "
         "are never dropped). Call once at session start; pair with "
-        "zmem_session_end."
+        "zmem_session_end. If the response includes a reservation, acknowledge "
+        "it with zmem_prefetch_ack after receiving the context."
     ),
     "parameters": {
         "type": "object",
@@ -2012,6 +2013,16 @@ _SESSION_START_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": [],
+    },
+}
+
+_PREFETCH_ACK_SCHEMA: Dict[str, Any] = {
+    "name": "zmem_prefetch_ack",
+    "description": "Acknowledge a remote session context reservation after receiving its context.",
+    "parameters": {
+        "type": "object",
+        "properties": {"reservation": {"type": "string"}},
+        "required": ["reservation"],
     },
 }
 
@@ -4137,7 +4148,10 @@ class ZmemMemoryProvider(MemoryProvider):
     # -- tools --------------------------------------------------------------
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        return list(_TOOL_SCHEMAS)
+        schemas = list(_TOOL_SCHEMAS)
+        if self._remote_active():
+            schemas.append(_PREFETCH_ACK_SCHEMA)
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "zmem_search":
@@ -4162,6 +4176,11 @@ class ZmemMemoryProvider(MemoryProvider):
             return self._tool_invalidate(args)
         if tool_name == "zmem_session_start":
             return self._tool_session_start(args)
+        if tool_name == "zmem_prefetch_ack" and self._remote_active():
+            reservation = args.get("reservation")
+            if not isinstance(reservation, str) or not re.fullmatch(r"[0-9a-f]{32}", reservation):
+                return _tool_error("Invalid prefetch reservation")
+            return json.dumps(self._transport.prefetch_ack(reservation, deadline_ms=1000))
         return _tool_error(f"Unknown tool: {tool_name}")
 
     def _tool_search(self, args: Dict[str, Any]) -> str:
@@ -4769,7 +4788,7 @@ class ZmemMemoryProvider(MemoryProvider):
             moment="session_start", lane="hermes-provider", t_ms=elapsed,
         )
 
-        response = json.dumps({
+        response = {
             "result": "session_started",
             "namespace": ns,
             # Candidate rows are intentionally opaque to this adapter.  The
@@ -4789,13 +4808,11 @@ class ZmemMemoryProvider(MemoryProvider):
             "rendered": rendered,
             "tokens_used": payload.get("tokens_used"),
             "tokens_budget": payload.get("tokens_budget"),
-        })
+        }
         reservation = payload.get("reservation")
         if remote_start and has_rendered and isinstance(reservation, str) and reservation:
-            remaining_ms = 1000 - int((time.monotonic() - t0) * 1000)
-            if remaining_ms > 0:
-                self._transport.prefetch_ack(reservation, deadline_ms=remaining_ms)
-        return response
+            response["reservation"] = reservation
+        return json.dumps(response)
 
     def _tool_session_end(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         """End-of-session pairing (issue #65, 10.5 — MCP session_end twin).

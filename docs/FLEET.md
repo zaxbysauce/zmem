@@ -812,8 +812,10 @@ see `docs/CLOUD.md` for the off-tailnet runner tiers.
 ## PostgreSQL passive hub
 
 The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
-and `session_start` on a shared authority. Supply `reserve=true` for prefetch and
-acknowledge the reservation after rendering the returned context. The
+`session_start`, and `session_end` on a shared authority. Supply `reserve=true`
+for prefetch. Acknowledge a reservation after receiving the returned context.
+Hermes provider tool callers use `zmem_prefetch_ack` with the reservation ID
+returned by `zmem_session_start`. The
 authenticated principal map must give each caller a harness and an explicit
 namespace allowlist. Provision matching database grants through
 `zmem_passive.set_grant_v1`.

@@ -8,6 +8,10 @@ envelope machinery parses it unchanged (the neutralization already
 happened inside the broker).  Exit code is ALWAYS 0 — the fail-open
 contract belongs to the broker; diagnostics go to stderr only.
 
+With ``--await-delivery``, stdin carries the payload's byte length, a newline,
+the payload, and one launcher confirmation byte after stdout is flushed.
+The broker can credit a reservation only on a positive confirmation.
+
 Both stdio streams are pinned to UTF-8 at the single process entry (the
 storelib/cli.py pattern): the launcher writes the payload as UTF-8 bytes
 and a bare ``sys.stdin.read()`` would decode them with the process locale
@@ -28,6 +32,7 @@ import sys
 from pathlib import Path
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+_MAX_HOOK_INPUT_BYTES = 256 * 1024  # Same input cap as hooks/zmem-launch.js.
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
@@ -36,8 +41,19 @@ from fleet import broker  # noqa: E402  (after the sys.path bootstrap)
 
 def main(argv: list[str]) -> int:
     event = argv[1] if len(argv) > 1 else ""
+    await_delivery = argv[2:] == ["--await-delivery"]
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        if await_delivery:
+            header = sys.stdin.buffer.readline(9)
+            size = header.removesuffix(b"\n")
+            if not header.endswith(b"\n") or not size.isdigit() or int(size) > _MAX_HOOK_INPUT_BYTES:
+                raise ValueError("invalid launcher payload length")
+            raw_bytes = sys.stdin.buffer.read(int(size))
+            if len(raw_bytes) != int(size):
+                raise ValueError("incomplete launcher payload")
+        else:
+            raw_bytes = sys.stdin.buffer.read()
+        raw = raw_bytes.decode("utf-8", errors="replace")
         payload = json.loads(raw) if raw.strip() else {}
         if not isinstance(payload, dict):
             payload = {}
@@ -47,7 +63,7 @@ def main(argv: list[str]) -> int:
 
     output_attempted = False
 
-    def write_envelope(envelope: dict[str, str]) -> None:
+    def write_envelope(envelope: dict[str, str]) -> bool:
         nonlocal output_attempted
         output_attempted = True
         try:
@@ -59,6 +75,7 @@ def main(argv: list[str]) -> int:
         # already neutralized fence markers inside the payload text.
         sys.stdout.write("<<<ZMEM_JSON>>>" + body + "<<<END>>>\n")
         sys.stdout.flush()
+        return await_delivery and sys.stdin.buffer.read(1) == b"1"
 
     try:
         envelope = broker.handle_event(

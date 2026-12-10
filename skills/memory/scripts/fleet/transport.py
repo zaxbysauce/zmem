@@ -294,12 +294,9 @@ class _LocalOperation:
 class DeadlineExecutor:
     """Run one operation under a wall-clock deadline in a daemon worker.
 
-    On timeout the operation's ``cancel()`` hook (when present) is invoked —
-    the local child is killed, the MCP coroutine cancelled — and the worker
-    is joined with a short grace so a cancelled operation cannot append a
-    side effect after ``run`` returns ``None``.  Workers are daemon threads:
-    a pathological operation that outlives the grace join can never block
-    the provider's return or the host process.
+    On timeout the operation's ``cancel()`` hook (when present) is invoked.
+    Legacy operations get a short grace join. An MCP operation carrying a
+    caller's remaining budget requests cancellation and returns immediately.
     """
 
     def run(self, fn: Callable[[], T], deadline_s: float) -> Optional[T]:
@@ -321,7 +318,7 @@ class DeadlineExecutor:
                     cancel()
                 except Exception:  # noqa: BLE001 - best-effort kill
                     pass
-            worker.join(_POST_CANCEL_GRACE_S)
+            worker.join(getattr(fn, "cancel_grace_s", _POST_CANCEL_GRACE_S))
             return None
         if "error" in outcome:
             raise outcome["error"]
@@ -395,30 +392,42 @@ class _McpToolOperation:
                  call_fn: Callable[
                      [str, str, str, dict[str, Any]],
                      Awaitable[dict[str, Any]]] | None,
-                 tool: str, arguments: dict[str, Any]):
+                 tool: str, arguments: dict[str, Any], cancel_grace_s: float = _POST_CANCEL_GRACE_S):
         self._url = url
+        self.cancel_grace_s = cancel_grace_s
         self._explicit_token = explicit_token
         self._call_fn = call_fn
         self._tool = tool
         self._arguments = arguments
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
+        self._cancelled = threading.Event()
 
     def __call__(self) -> dict[str, Any]:
         token = _resolve_token(self._explicit_token, os.environ)
         call = self._call_fn
         if call is None:
             call = _load_mcp_call()
+        if self._cancelled.is_set():
+            raise asyncio.CancelledError
+
+        async def invoke():
+            # Cancellation can arrive after task creation but before its
+            # first step, ahead of the queued task.cancel callback.
+            if self._cancelled.is_set():
+                raise asyncio.CancelledError
+            return await call(self._url, token, self._tool, self._arguments)
+
         self._loop = asyncio.new_event_loop()
         try:
-            self._task = self._loop.create_task(
-                call(self._url, token, self._tool, self._arguments))
+            self._task = self._loop.create_task(invoke())
             return self._loop.run_until_complete(self._task)
         finally:
             self._loop.close()
             self._loop = None
 
     def cancel(self) -> None:
+        self._cancelled.set()
         task, loop = self._task, self._loop
         if task is not None and not task.done() and loop is not None:
             loop.call_soon_threadsafe(task.cancel)
@@ -540,19 +549,26 @@ class McpHttp:
     def _run_tool(self, tool: str, arguments: dict[str, Any]) -> Any:
         """One tool call under the deadline; raises on failure (callers
         classify), returns the parsed payload otherwise. A caller-supplied
-        ``deadline_ms`` is honored verbatim (T-07 spans multi-leg callers);
-        otherwise the remaining budget is derived from the constructor
-        deadline."""
+        ``deadline_ms`` also bounds the client wait, including connection and
+        protocol setup. Legacy calls keep the constructor budget and grace."""
         started = time.monotonic()
         arguments = dict(arguments)
         arguments.setdefault("client_protocol", CLIENT_PROTOCOL_MAJOR)
-        if arguments.get("deadline_ms") is None:
+        supplied = arguments.get("deadline_ms")
+        deadline = self._deadline_s
+        cancel_grace = _POST_CANCEL_GRACE_S
+        if type(supplied) is int and supplied >= 0:
+            if supplied == 0:
+                return None
+            deadline = min(supplied, deadline * 1000) / 1000
+            cancel_grace = 0.0
+        if supplied is None:
             arguments["deadline_ms"] = _remaining_deadline_ms(
                 self._deadline_s, started)
         operation = _McpToolOperation(
             url=self._url, explicit_token=self._token, call_fn=self._call_fn,
-            tool=tool, arguments=arguments)
-        return self._executor.run(operation, self._deadline_s)
+            tool=tool, arguments=arguments, cancel_grace_s=cancel_grace)
+        return self._executor.run(operation, deadline)
 
     def _envelope_call(self, tool: str, arguments: dict[str, Any], *,
                        custom_bounds: bool = False) -> dict[str, Any]:

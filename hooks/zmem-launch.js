@@ -1725,6 +1725,11 @@ function makeEnvelope(host, hookName, content, systemMessage) {
     return envelope;
 }
 
+function preservesBrokerContext(payload, envelope) {
+    const context = envelope.hookSpecificOutput?.additionalContext ?? envelope.additionalContext;
+    return typeof context === "string" && context.length > 0 && context === payload.additionalContext;
+}
+
 // Encoded size of an envelope in UTF-8 BYTES. `String.prototype.length` counts
 // UTF-16 code units, which UNDER-counts every non-ASCII character (an emoji is
 // 2 UTF-16 units but 4 UTF-8 bytes, CJK is 1 unit but 3 bytes). The budget is
@@ -2027,7 +2032,7 @@ async function main() {
     const translated = TRANSLATED_HOOKS.has(hookName);
     const outChunks = [];
     const fireState = { child: null, host: "", budget: 0, env: null,
-        meta: null, trainingCaptureDeadline: null };
+        meta: null, trainingCaptureDeadline: null, outputStarted: false };
     let watchdog = null;
     if (translated) {
         const watchdogMs = readPositiveIntMs(process.env, "ZMEM_LAUNCHER_WATCHDOG_MS",
@@ -2044,7 +2049,9 @@ async function main() {
             } catch {
                 envelope = {};
             }
-            process.stdout.write((safeJsonStringify(envelope) || "{}") + "\n");
+            if (!fireState.outputStarted) {
+                process.stdout.write((safeJsonStringify(envelope) || "{}") + "\n");
+            }
             try {
                 snapshotTrainingDelivery(
                     fireState.host || detectHost(), hookName,
@@ -2268,13 +2275,14 @@ async function main() {
     // the F-001 restructure and the launcher crashed (exit 1, zero
     // stdout) on this path.
     let child;
+    const brokerDelivery = Boolean(brokerEvent && translated);
     try {
         if (brokerEvent) {
             // Issue #287: the broker child replaces the bash hook. Same
             // stdio contract (stdin payload, piped stdout for the sentinel
             // extraction), same env, same watchdog binding below.
             child = spawn(brokerChild.py,
-                [brokerChild.brokerCli, brokerEvent], {
+                [brokerChild.brokerCli, brokerEvent, ...(brokerDelivery ? ["--await-delivery"] : [])], {
                     stdio: ["pipe", translated ? "pipe" : "inherit",
                         translated ? "pipe" : "inherit"],
                     env: buildChildEnv(env, bashPath),
@@ -2314,7 +2322,7 @@ async function main() {
     // dormant in CI. Exactly ONE handler lives here.
     child.on("error", () => {
         if (watchdog) watchdog.clear();
-        process.stdout.write("{}\n");
+        if (!fireState.outputStarted) process.stdout.write("{}\n");
         process.exit(0);
     });
     if (translated && child.stderr) {
@@ -2330,18 +2338,40 @@ async function main() {
     fireState.budget = budget;
     fireState.env = env;
 
-    // Replay the exact original stdin bytes to the child, then close its stdin.
+    // The translated broker uses a length prefix so its stdin can also receive
+    // delivery confirmation. All other children receive the original EOF framing.
     // Guard EPIPE/ECONNRESET: session-start never reads stdin, so end() can hit
     // an already-closed pipe — swallow it rather than crash the launcher.
     if (child.stdin) {
         child.stdin.on("error", () => {});
+        if (brokerDelivery) child.stdin.write(String(prepared.input.length) + "\n");
         child.stdin.write(prepared.input);
-        child.stdin.end();
+        if (!brokerDelivery) child.stdin.end();
     }
 
     if (translated && child.stdout) {
-        child.stdout.on("data", (c) => outChunks.push(c));
-        child.on("close", (code) => {
+        let outputFlushed = null;
+        child.stdout.on("data", (c) => {
+            outChunks.push(c);
+            if (!brokerDelivery || outputFlushed || watchdog?.fired()) return;
+            const raw = Buffer.concat(outChunks).toString("utf8");
+            const payload = extractPayload(raw);
+            if (!payload) return;
+            const envelope = translate(raw, host, hookName, budget);
+            const output = safeJsonStringify(envelope);
+            const complete = Boolean(output) && preservesBrokerContext(payload, envelope);
+            fireState.outputStarted = true;
+            outputFlushed = new Promise((resolve) => {
+                process.stdout.write((output || "{}") + "\n", (error) => {
+                    if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+                        child.stdin.end(!error && complete && !watchdog?.fired() ? "1" : "0");
+                    }
+                    resolve();
+                });
+            });
+        });
+        child.on("close", async () => {
+            if (outputFlushed) await outputFlushed;
             if (watchdog) watchdog.clear(); // normal close: disarm the watchdog
             if (watchdog && watchdog.fired()) {
                 // The watchdog already emitted the retained envelope
@@ -2356,7 +2386,9 @@ async function main() {
             } catch {
                 envelope = {};
             }
-            process.stdout.write((safeJsonStringify(envelope) || "{}") + "\n");
+            if (!fireState.outputStarted) {
+                process.stdout.write((safeJsonStringify(envelope) || "{}") + "\n");
+            }
             try {
                 if (captureAction && captureAction !== "start") {
                     runTrainingCapture(host, hookName, prepared.meta, env, captureAction);
@@ -2427,6 +2459,7 @@ module.exports = {
     encodedSize,
     fitEnvelope,
     translate,
+    preservesBrokerContext,
     resolveBudget,
     CODEX_ENVELOPE_CAP_BYTES,
     CODEX_ENVELOPE_CAP_CHARS,

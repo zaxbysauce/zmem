@@ -100,6 +100,16 @@ function envelopeContent(env) {
 
 const BUDGET = 8000; // codex cap (launch.CODEX_ENVELOPE_CAP_BYTES)
 
+for (const host of ["codex", "claude", "zcode"]) {
+    const payload = { additionalContext: "é".repeat(600) };
+    const raw = sentinelPayload(payload);
+    const complete = launch.translate(raw, host, "recall", BUDGET);
+    const clipped = launch.translate(raw, host, "recall", 400);
+    ok(`${host} launcher can confirm the complete context`, launch.preservesBrokerContext(payload, complete));
+    ok(`${host} launcher withholds confirmation for clipped context`, !launch.preservesBrokerContext(payload, clipped));
+    ok(`${host} launcher withholds confirmation for dropped context`, !launch.preservesBrokerContext(payload, {}));
+}
+
 // Every leg records its translate() result here; the invariant leg (d)
 // re-checks encodedEnvelopeSize(result) <= budget over all of them.
 const branchResults = [];

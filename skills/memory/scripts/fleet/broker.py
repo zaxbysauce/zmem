@@ -515,13 +515,9 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
         result = {"additionalContext": _neutralize(
             (base_text + "\n" + overlay) if base_text else overlay)}
     reservation = envelope.get("reservation")
-    if (has_rendered_memory and result.get("additionalContext")
+    if (pending_acks is not None and has_rendered_memory and result.get("additionalContext")
             and isinstance(reservation, str) and reservation):
-        acknowledge = lambda: _ack_reservation(http, env, envelope, started)
-        if pending_acks is None:
-            acknowledge()
-        else:
-            pending_acks.append(acknowledge)
+        pending_acks.append(lambda: _ack_reservation(http, env, envelope, started))
     return result
 
 
@@ -726,14 +722,15 @@ def handled_events() -> frozenset[str]:
 
 def handle_event(event: str, payload: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, *,
-                 output_callback: Callable[[dict[str, str]], None] | None = None
+                 output_callback: Callable[[dict[str, str]], bool] | None = None
                  ) -> dict[str, str]:
     """Serve one hook moment in remote mode; ALWAYS returns the fail-open
     hook envelope ``{"additionalContext": str}``.
 
     ``env`` is read at CALL time (``os.environ`` when omitted).  Unknown
     events return the empty envelope unchanged (the launcher only routes
-    broker-covered verbs here).
+    broker-covered verbs here). Reserved memory is credited only when the
+    output callback confirms complete delivery.
     """
     started = time.monotonic()
     source = _source(env)
@@ -767,12 +764,11 @@ def handle_event(event: str, payload: Mapping[str, Any],
 
 
 def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
-                 output_callback: Callable[[dict[str, str]], None] | None
+                 output_callback: Callable[[dict[str, str]], bool] | None
                  ) -> dict[str, str]:
     """Emit the final rendered response before acknowledging its reservation."""
-    if pending_acks and result.get("additionalContext"):
-        if output_callback is not None:
-            output_callback(result)
+    if (pending_acks and result.get("additionalContext") and output_callback is not None
+            and output_callback(result)):
         for acknowledge in pending_acks:
             acknowledge()
     return result
@@ -780,7 +776,7 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
 
 def _handle_event_inner(event: str, payload: Mapping[str, Any],
                         source: dict[str, str], started: float,
-                        output_callback: Callable[[dict[str, str]], None] | None = None
+                        output_callback: Callable[[dict[str, str]], bool] | None = None
                         ) -> dict[str, str]:
     http = _http(source)
     pending_acks: list[Callable[[], None]] = []

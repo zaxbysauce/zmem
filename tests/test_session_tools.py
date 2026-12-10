@@ -190,20 +190,14 @@ class SessionStartLaneTest(unittest.TestCase):
             return {"ok": True, "stdout": json.dumps(body),
                     "stderr": "", "returncode": 0}
 
-        # session_start awaits _run_store_async TWICE per invocation: the
-        # timing-instrumented probe (result discarded, only t_ms survives)
-        # and then the envelope read whose stdout is parsed. Duplicate the
-        # envelope per invocation so the parsed result is identical
-        # whichever call the code path keeps.
         with mock.patch.object(
                 self.mcp_server, "_run_store_async", new_callable=mock.AsyncMock,
-                side_effect=[envelope(), envelope(),
-                             envelope(budget_dropped=1),
-                             envelope(budget_dropped=1)]):
+                side_effect=[envelope(), envelope(budget_dropped=1)]) as reader:
             first = self._call("session_start", namespace="project:compat-reason",
                                lane="hermes-compat")
             second = self._call("session_start", namespace="project:compat-reason",
                                 lane="hermes-compat")
+        self.assertEqual(reader.await_count, 2)
         self.assertEqual(first.get("reason"), "already-delivered", first)
         self.assertEqual(second.get("reason"), "budget-drop", second)
 
@@ -561,6 +555,27 @@ class HermesSessionToolsTest(unittest.TestCase):
         names = [s["name"] for s in self.provider.get_tool_schemas()]
         self.assertIn("zmem_session_start", names)
         self.assertIn("zmem_session_end", names)
+
+    def test_remote_session_start_waits_for_a_separate_ack(self):
+        reservation = "a" * 32
+        transport = mock.Mock()
+        transport.session_start.return_value = {
+            "result": "session_started", "rendered": "delivered context", "ids": ["one"],
+            "reservation": reservation,
+        }
+        transport.prefetch_ack.return_value = {"committed": ["one"]}
+        with mock.patch.object(self.provider, "_remote_active", return_value=True), \
+                mock.patch.object(self.provider, "_transport", transport):
+            self.assertIn("zmem_prefetch_ack", [s["name"] for s in self.provider.get_tool_schemas()])
+            prepared = json.loads(self.provider.handle_tool_call("zmem_session_start", {}))
+            self.assertEqual(prepared["context"], "delivered context")
+            self.assertEqual(prepared["reservation"], reservation)
+            transport.prefetch_ack.assert_not_called()
+            result = json.loads(self.provider.handle_tool_call("zmem_prefetch_ack", {
+                "reservation": reservation,
+            }))
+        self.assertEqual(result, {"committed": ["one"]})
+        transport.prefetch_ack.assert_called_once_with(reservation, deadline_ms=1000)
 
     def test_session_start_no_bump_and_fenced(self):
         self.provider.handle_tool_call(

@@ -10,6 +10,8 @@ import re
 import secrets
 import socket
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +19,7 @@ from time import perf_counter
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
-from psycopg import sql
+from psycopg import connect as connect_postgres, sql
 from psycopg.conninfo import make_conninfo
 
 
@@ -25,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NAMESPACE = "project:gateway-fixture"
 PRINCIPAL = "gateway-reader"
 OTHER = "gateway-other"
+WRITER_COUNT = 64
 
 
 @asynccontextmanager
@@ -60,6 +63,62 @@ def report_latency(samples):
     print(json.dumps({"scope": "scratch-loopback-http", "latency_ms": {
         label: summarize(values) for label, values in samples.items()
     }}), flush=True)
+
+
+async def sample_concurrent_writers(connection, instance, metadata, collect_sample):
+    """Keep 64 authenticated connections writing while the gateway samples run."""
+    ready = threading.Barrier(WRITER_COUNT + 1, timeout=25)
+    stop = threading.Event()
+    payload = json.dumps(metadata)
+    statement = "SELECT zmem_passive.create_memory_v1(%s, %s, %s, %s, %s::jsonb, NULL, %s)"
+
+    def write(index):
+        completed = []
+        with connect_postgres(connection, autocommit=True, connect_timeout=8,
+                              sslmode="verify-full", options="-c statement_timeout=5000") as db:
+            assert db.execute("SELECT system_user").fetchone() == ("scram-sha-256:zmem_passive_writer",)
+            ready.wait()
+            for sequence in range(32):
+                if sequence and stop.is_set():
+                    break
+                operation = UUID(int=1000 + index * 32 + sequence)
+                started = perf_counter()
+                result = db.execute(statement, (
+                    PRINCIPAL, operation, NAMESPACE, f"parallel fixture memo {index} {sequence}", payload, instance,
+                )).fetchone()[0]
+                finished = perf_counter()
+                assert result.get("status") == "committed", result
+                completed.append((result["id"], started, finished))
+                # Pace each client so successive MCP requests still see write load.
+                if stop.wait(0.08):
+                    break
+        return completed
+
+    loop = asyncio.get_running_loop()
+    with ThreadPoolExecutor(max_workers=WRITER_COUNT) as workers:
+        pending = [loop.run_in_executor(workers, write, index) for index in range(WRITER_COUNT)]
+        intervals = []
+        try:
+            await asyncio.to_thread(ready.wait)
+            for index in range(8):
+                started = perf_counter()
+                await collect_sample(index)
+                intervals.append((started, perf_counter()))
+        finally:
+            stop.set()
+            results = await asyncio.gather(*pending, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        assert all(results)
+
+    receipts = [item for result in results for item in result]
+    overlapping = sum(any(write_start < finish and start < write_end
+                          for _, write_start, write_end in receipts) for start, finish in intervals)
+    assert overlapping > 0, "no passive request overlapped an active writer statement"
+    print(json.dumps({"passive_samples_overlapping_writes": overlapping, "writers": len(results),
+                      "committed_writes": len(receipts)}), flush=True)
+    return receipts
 
 
 def run(owner, fixture):
@@ -136,7 +195,8 @@ def run(owner, fixture):
         assert written.get("status") == "committed", written
         memory_id = written["id"]
 
-        samples = {key: [] for key in ("connect", "reconnect", "cold_prefetch", "warm_prefetch", "ack", "prefetch_and_ack")}
+        samples = {key: [] for key in ("connect", "reconnect", "cold_prefetch", "warm_prefetch", "ack",
+                                       "prefetch_and_ack", "active_writer_prefetch_and_ack")}
 
         async def connect(stack, url, principal, label):
             start = perf_counter()
@@ -220,6 +280,31 @@ def run(owner, fixture):
                     samples["ack"].append(finished - selected)
                     samples["prefetch_and_ack"].append(finished - started)
             assert owner.execute("SELECT surfaced_count FROM zmem_passive.memory").fetchone() == (26,)
+
+            async def collect_sample(index):
+                started = perf_counter()
+                offered = await call(primary, "prefetch", query="stash pop recovery",
+                                     namespace=NAMESPACE, moment="user_prompt",
+                                     session_id=f"under-load-{index}", reserve=True)
+                assert memory_id in [row["id"] for row in offered.get("results", [])], offered
+                receipt = await call(primary, "prefetch_ack", reservation=offered["reservation"])
+                samples["active_writer_prefetch_and_ack"].append(perf_counter() - started)
+                assert memory_id in receipt.get("committed", []), receipt
+
+            connection = make_conninfo(conninfo(roles[1]), user=roles[1])
+            remaining_slots = owner.execute("""
+                SELECT current_setting('max_connections')::int
+                    - current_setting('superuser_reserved_connections')::int
+                    - current_setting('reserved_connections')::int
+                    - (SELECT numbackends FROM pg_stat_database WHERE datname=current_database())
+            """).fetchone()[0]
+            assert remaining_slots >= WRITER_COUNT, f"writer fixture has only {remaining_slots} connection slots"
+            receipts = await sample_concurrent_writers(connection, left, metadata, collect_sample)
+            counts = {str(mid): count for mid, count in owner.execute(
+                "SELECT id, surfaced_count FROM zmem_passive.memory",
+            )}
+            assert counts == {mid: 0 for mid, _, _ in receipts} | {memory_id: 34}, counts
+            assert owner.execute("SELECT count(*) FROM zmem_passive.write_receipt").fetchone() == (len(receipts) + 1,)
         assert not store.exists()
         report_latency(samples)
 

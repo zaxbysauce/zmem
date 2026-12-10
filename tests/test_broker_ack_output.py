@@ -52,12 +52,15 @@ def test_reserved_read_emits_final_context_before_ack_and_skips_empty(monkeypatc
     _patch_read(monkeypatch, events, "memory text")
     env = {broker.REMOTE_URL_ENV: "http://hub"}
 
+    def confirm(envelope):
+        events.append(("write", envelope["additionalContext"]))
+        return True
+
     result = broker.handle_event(
         "SessionStart",
         {"session_id": "session-1"},
         env,
-        output_callback=lambda envelope: events.append(
-            ("write", envelope["additionalContext"])),
+        output_callback=confirm,
     )
 
     final_context = "Tier 0\n\nmemory text"
@@ -65,13 +68,16 @@ def test_reserved_read_emits_final_context_before_ack_and_skips_empty(monkeypatc
     assert events == [("write", final_context), ("ack", "reservation-1")]
 
     events.clear()
+    assert broker.handle_event("SessionStart", {"session_id": "session-2"}, env) == result
+    assert events == []
+
+    events.clear()
     _patch_read(monkeypatch, events, "", overlay="local overlay")
     result = broker.handle_event(
         "SessionStart",
         {"session_id": "session-1"},
         env,
-        output_callback=lambda envelope: events.append(
-            ("write", envelope["additionalContext"])),
+        output_callback=confirm,
     )
     assert result == {"additionalContext": "Tier 0\n\nlocal overlay"}
     assert events == []
@@ -92,3 +98,26 @@ def test_broker_cli_does_not_write_callback_output_twice(monkeypatch):
     assert broker_cli.main(["broker_cli", "UserPromptSubmit"]) == 0
     assert stdout.getvalue().count("<<<ZMEM_JSON>>>") == 1
     assert '"additionalContext": "rendered"' in stdout.getvalue()
+
+
+@pytest.mark.parametrize("answer", [b"1", b"0", b""])
+def test_framed_launcher_confirmation_controls_ack(monkeypatch, answer):
+    events: list[tuple[str, object]] = []
+    _patch_read(monkeypatch, events, "memory text")
+    monkeypatch.setenv(broker.REMOTE_URL_ENV, "http://hub")
+    payload = b'{"session_id":"session-1", "prompt":"\xc3\xa9"}'
+
+    class LauncherPipe(io.BytesIO):
+        def read(self, size=-1):
+            if size == 1:
+                assert "memory text" in stdout.getvalue()
+                assert events == []
+            return super().read(size)
+
+    stdout = io.StringIO()
+    monkeypatch.setattr(broker_cli.sys, "stdin", SimpleNamespace(
+        buffer=LauncherPipe(str(len(payload)).encode() + b"\n" + payload + answer)))
+    monkeypatch.setattr(broker_cli.sys, "stdout", stdout)
+    assert broker_cli.main(["broker_cli", "UserPromptSubmit", "--await-delivery"]) == 0
+    assert stdout.getvalue().count("<<<ZMEM_JSON>>>") == 1
+    assert events == ([("ack", "reservation-1")] if answer == b"1" else [])

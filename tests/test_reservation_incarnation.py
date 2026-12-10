@@ -3,12 +3,15 @@
 import _store_guard  # noqa: F401
 
 from contextlib import closing
+from pathlib import Path
 import sqlite3
+import sys
 
 import pytest
 
-from storelib import delivery_ledger, reservation_receipt
-from storelib.generation import rotate_incarnation_on_staging
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"))
+from storelib import delivery_ledger, reservation_receipt  # noqa: E402
+from storelib.generation import rotate_incarnation_on_staging  # noqa: E402
 
 
 def test_rotated_store_rejects_old_reservation_and_ignores_copied_receipt(tmp_path):
