@@ -9,10 +9,11 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -28,6 +29,7 @@ NAMESPACE = "project:gateway-fixture"
 PRINCIPAL = "gateway-reader"
 OTHER = "gateway-other"
 WRITER_COUNT = 64
+PROFILE_REFERENCE_TIME = "2026-01-02T03:04:05Z"
 
 
 @asynccontextmanager
@@ -54,15 +56,157 @@ async def serve_gateway(build):
             await asyncio.wait_for(serving, timeout=10)
 
 
-def report_latency(samples):
+def report_latency(samples, *, scope="scratch-loopback-http"):
     def summarize(values):
         ordered = sorted(values)
         return {f"p{p}": round(ordered[math.ceil(len(ordered) * p / 100) - 1] * 1000, 2)
                 for p in (50, 95, 99)} | {"n": len(ordered)}
 
-    print(json.dumps({"scope": "scratch-loopback-http", "latency_ms": {
+    print(json.dumps({"scope": scope, "latency_ms": {
         label: summarize(values) for label, values in samples.items()
     }}), flush=True)
+
+
+async def exercise_writer_contract(call):
+    """Exercise the public MCP write and readback contract for one authority."""
+    args = dict(namespace=NAMESPACE, type="fact", signal="test", taint="trusted_internal")
+    rejected = await call("add", content="This input has unsafe provenance.",
+                          source_ref="file:///tmp/fixture/unsafe.txt", **args)
+    assert rejected == {"result": "quarantined", "id": None, "warnings": [
+        {"type": "quarantined", "reason": "source_ref_unsafe_path"},
+    ]}, rejected
+
+    duplicate = dict(content="An exact duplicate keeps the original record.", **args)
+    first = await call("add", tags="python", **duplicate)
+    second = await call("add", tags="rust", **duplicate)
+    assert first.get("id") and second.get("id") == first["id"], (first, second)
+    assert (first.get("result"), second.get("result")) == ("stored", "deduped")
+
+    racing = dict(content="Concurrent submissions converge on a single keeper.", tags="git", **args)
+    left, right = await asyncio.gather(call("add", **racing), call("add", **racing))
+    assert left.get("id") and right.get("id") == left["id"] != first["id"], (left, right)
+    race_outcomes = sorted(result.get("result", "") for result in (left, right))
+    assert race_outcomes == ["deduped", "stored"], (left, right)
+
+    recent = await call("recent", namespace=NAMESPACE, limit=10)
+    assert recent.get("count") == 2 and [row["id"] for row in recent["results"]] == [
+        left["id"], first["id"],
+    ], recent
+    outcomes = {
+        "capture_outcome": rejected["result"],
+        "quarantine_reason": rejected["warnings"][0]["reason"],
+        "serial_results": [first.get("result"), second.get("result")],
+        "concurrent_results": race_outcomes,
+        "recent_fields": sorted(recent),
+        "recent_order": ["serial" if row["id"] == first["id"] else "concurrent" for row in recent["results"]],
+    }
+    return first["id"], outcomes
+
+
+async def profile_projection(owner, reader, connection, scratch):
+    """Compare an immutable projection with a new snapshot of the same corpus."""
+    from storelib.passive_projection import PassiveProjection, prepare_projection_schema
+
+    project = "project:projection-profile"
+    global_scope = "user:global"
+    empty = "project:projection-empty"
+    rows_per_namespace = 2048
+    reference_time = PROFILE_REFERENCE_TIME
+    metadata = json.dumps({
+        "type": "fact", "confidence": 0.9, "signal": "test", "tags": "",
+        "valid_from": reference_time, "ingestion_ts": reference_time, "taint": "trusted_internal",
+    })
+    for offset, namespace in enumerate((project, global_scope), start=1):
+        owner.execute("""
+            INSERT INTO zmem_passive.memory(id, namespace, content, projection)
+            SELECT lpad(to_hex(%s::bigint * 1000000 + i), 32, '0')::uuid, %s,
+                   CASE WHEN i %% 53 = 0 THEN 'stash pop recovery technique ' ELSE 'synthetic corpus detail ' END || i,
+                   %s::jsonb
+            FROM generate_series(1, %s) AS i
+        """, (offset, namespace, metadata, rows_per_namespace))
+
+    template = prepare_projection_schema()
+
+    def signature(selected):
+        envelope = selected.envelope
+        return envelope.get("results"), envelope.get("candidate_ids"), envelope.get("candidate_lanes")
+
+    cases = (
+        ("expanded", PRINCIPAL, project, frozenset({project, global_scope}), 2 * rows_per_namespace),
+        ("restricted", OTHER, project, frozenset({project}), rows_per_namespace),
+        ("empty", "profile-empty", empty, frozenset({empty}), 0),
+    )
+    with connect_postgres(connection, sslmode="verify-full", connect_timeout=8) as db:
+        for label, principal, namespace, grants, expected_rows in cases:
+            owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (principal, sorted(grants)))
+            samples = {key: [] for key in ("snapshot_transfer", "sqlite_stage", "fresh_selection_and_stage_commit",
+                                           "fresh_total", "reused_selection")}
+            selection = dict(query="stash pop recovery", namespace=namespace, session_id="profile",
+                             moment="user_prompt", delivery_snapshot=([], []), prompt_timestamp=reference_time)
+
+            def populate(projection):
+                stage_elapsed = 0.0
+                staged_rows = 0
+
+                def stage(rows):
+                    nonlocal stage_elapsed, staged_rows
+                    started = perf_counter()
+                    projection.stage(rows)
+                    stage_elapsed += perf_counter() - started
+                    staged_rows += len(rows)
+
+                started = perf_counter()
+                with db.transaction():
+                    binding = reader._snapshot(db, started + 8.0, principal, namespace, stage)
+                assert staged_rows == expected_rows
+                return perf_counter() - started - stage_elapsed, stage_elapsed, binding
+
+            reused = PassiveProjection(scratch, grants, schema_template=template)
+            try:
+                _, _, binding = populate(reused)
+                reference = reused.select(**selection)
+                baseline = signature(reference)
+                assert bool(baseline[0]) == bool(expected_rows)
+                assert all(row["namespace"] in grants for row in baseline[0])
+                for _ in range(12):
+                    fresh_started = perf_counter()
+                    fresh = PassiveProjection(scratch, grants, schema_template=template)
+                    try:
+                        construction = perf_counter() - fresh_started
+                        transfer, stage, _ = populate(fresh)
+                        started = perf_counter()
+                        selected = fresh.select(**selection)
+                        finished = perf_counter()
+                        samples["fresh_selection_and_stage_commit"].append(finished - started)
+                        samples["fresh_total"].append(finished - fresh_started)
+                        samples["snapshot_transfer"].append(transfer)
+                        samples["sqlite_stage"].append(construction + stage)
+                        assert signature(selected) == baseline
+                    finally:
+                        fresh.close()
+                    started = perf_counter()
+                    selected = reused.select(**selection)
+                    samples["reused_selection"].append(perf_counter() - started)
+                    assert signature(selected) == baseline
+            finally:
+                reused.close()
+
+            if reference.delivery:
+                samples["ack"] = []
+                for index in range(12):
+                    offered = await reader.admit_selection(
+                        principal, "codex", f"profile-{index}", namespace, binding, 0,
+                        reference.selected, reference.delivery, reference.clipped,
+                        ttl_ms=5000, budget_s=1.0,
+                    )
+                    started = perf_counter()
+                    receipt = await reader.ack(principal, offered["reservation"], grants, budget_s=1.0)
+                    samples["ack"].append(perf_counter() - started)
+                    assert set(receipt["committed"]) == {row["id"] for row in reference.delivery}, receipt
+
+            print(json.dumps({"profile": label, "scoped_rows": expected_rows,
+                              "rank_and_scores_equal": True}), flush=True)
+            report_latency(samples, scope=f"immutable-projection-{label}")
 
 
 async def sample_concurrent_writers(connection, instance, metadata, collect_sample):
@@ -198,10 +342,10 @@ def run(owner, fixture):
         samples = {key: [] for key in ("connect", "reconnect", "cold_prefetch", "warm_prefetch", "ack",
                                        "prefetch_and_ack", "active_writer_prefetch_and_ack")}
 
-        async def connect(stack, url, principal, label):
+        async def connect(stack, url, principal, label, *, http_timeout=5):
             start = perf_counter()
             client = await stack.enter_async_context(AsyncClient(
-                headers={"Authorization": f"Bearer {tokens[principal]}"}, timeout=5, trust_env=False,
+                headers={"Authorization": f"Bearer {tokens[principal]}"}, timeout=http_timeout, trust_env=False,
             ))
             read, write, _ = await stack.enter_async_context(streamable_http_client(url, http_client=client))
             session = await stack.enter_async_context(ClientSession(read, write))
@@ -209,8 +353,8 @@ def run(owner, fixture):
             samples[label].append(perf_counter() - start)
             return session
 
-        async def call(session, name, **arguments):
-            result = await asyncio.wait_for(session.call_tool(name, arguments), timeout=5)
+        async def call(session, name, *, timeout_s=5, **arguments):
+            result = await asyncio.wait_for(session.call_tool(name, arguments), timeout=timeout_s)
             assert not result.isError and isinstance(result.structuredContent, dict), result
             return result.structuredContent
 
@@ -225,6 +369,7 @@ def run(owner, fixture):
                 assert (await unauthenticated.post(url)).status_code == 401
             primary = await connect(stack, url, PRINCIPAL, "connect")
             other = await connect(stack, url, OTHER, "connect")
+            postgres_tools = {tool.name for tool in (await primary.list_tools()).tools}
             started = perf_counter()
             envelope = await call(primary, "prefetch", query="stash pop recovery",
                                   namespace=NAMESPACE, moment="user_prompt",
@@ -307,6 +452,37 @@ def run(owner, fixture):
             assert owner.execute("SELECT count(*) FROM zmem_passive.write_receipt").fetchone() == (len(receipts) + 1,)
         assert not store.exists()
         report_latency(samples)
+        with patch.dict(os.environ, {"ZMEM_TEST_NOW": PROFILE_REFERENCE_TIME}):
+            await profile_projection(owner, reader, make_conninfo(conninfo(roles[0]), user=roles[0]), str(scratch))
+
+        local_store = scratch / "sqlite-writer-contract.sqlite"
+        with patch.dict(os.environ, {"ZMEM_STORE": str(local_store)}):
+            async with serve_gateway(lambda port: mcp_server.build_server(
+                host="127.0.0.1", port=port, use_tls=False,
+            )) as url, AsyncExitStack() as stack:
+                sql_client = await connect(stack, url, PRINCIPAL, "connect", http_timeout=30)
+
+                async def sqlite_call(name, **arguments):
+                    return await call(sql_client, name, timeout_s=30, **arguments)
+
+                keeper, outcome = await exercise_writer_contract(sqlite_call)
+            records = []
+            for ledger in (local_store.parent / "quarantine").glob("*.jsonl"):
+                assert ledger.stat().st_size < 16384
+                records.extend(json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines())
+            assert len(records) == 1 and records[0]["reason"] == outcome["quarantine_reason"]
+            assert records[0]["row"]["namespace"] == NAMESPACE
+            with closing(sqlite3.connect(local_store.as_uri() + "?mode=ro", uri=True)) as control:
+                assert control.execute("SELECT count(*) FROM memory WHERE namespace=?", (NAMESPACE,)).fetchone() == (2,)
+                tags = control.execute("SELECT tags FROM memory WHERE id=?", (keeper,)).fetchone()[0]
+                assert {"python", "rust"} <= set(tags.split(",")), tags
+                links = control.execute("""
+                    SELECT e.canonical_name FROM memory_entity AS me
+                    JOIN entity AS e ON e.id = me.entity_id WHERE me.memory_id = ?
+                """, (keeper,)).fetchall()
+                assert {"python", "rust"} <= {name for name, in links}
+        print(json.dumps({"sqlite_writer_contract": outcome,
+                          "postgres_tools_missing": sorted({"add", "recent"} - postgres_tools)}), flush=True)
 
     reader = PostgresPassiveAuthority(conninfo(roles[0]))
     try:
