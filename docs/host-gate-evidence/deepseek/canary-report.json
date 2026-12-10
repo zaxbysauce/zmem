@@ -121,7 +121,7 @@
    "reservationId": "a2422567e2dd49b4be66fa91309cdb5a",
    "acked": true,
    "backendMode": "local",
-   "storePathUsed": "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\zmem-ds-canary-izbK8M\\store.sqlite",
+   "storePathUsed": "<HOME>\\AppData\\Local\\Temp\\zmem-ds-canary-izbK8M\\store.sqlite",
    "envelopeKeys": [
     "arms",
     "budget_admission",
@@ -165,7 +165,7 @@
    "reflectHookRan": true
   }
  },
- "git_sha": "f35535a755cb",
+ "git_sha": "f35535a755cbef759c74e15c655666b2b54ac51d",
  "environment": {
   "host": "local-run",
   "tmp": null
