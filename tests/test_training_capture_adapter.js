@@ -481,7 +481,7 @@ test("detached observations start only after the translated hook has produced it
         ...process.env,
         PLUGIN_ROOT: root,
         ZMEM_ROOT: root,
-        ZMEM_PYTHON: process.platform === "win32" ? "python" : "python3",
+        ZMEM_PYTHON: launch.resolveDetachedPython(process.env),
         ZMEM_CAPTURE_TEST_ROOT: root,
         ZMEM_CAPTURE_TEST_FINISHED: finished,
         ZMEM_CAPTURE: "1",
@@ -540,18 +540,45 @@ test("detached observations start only after the translated hook has produced it
 test("detached capture fixture distinguishes stdin and action errors per child", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmem-capture-observer-"));
     const capture = path.join(__dirname, "fixtures", "training-capture-observer.py");
-    const python = process.platform === "win32" ? "python" : "python3";
-    const invoke = (action, input) => spawnSync(python, [capture, "--action", action], {
-        input,
-        env: { ...process.env, ZMEM_CAPTURE_TEST_ROOT: root, PYTHONINTMAXSTRDIGITS: "4300" },
-        encoding: "utf8",
-        timeout: 3000,
-    });
+    const python = launch.resolveDetachedPython(process.env);
+    // Exercise the fixture's error handling without relying on a CPython stack limit.
+    const faultProbe = [
+        "import runpy, sys",
+        "from unittest.mock import patch",
+        "fixture, fault = sys.argv[1:3]",
+        "sys.argv = [fixture, *sys.argv[3:]]",
+        "observer = runpy.run_path(fixture)",
+        "if fault == 'recursion':",
+        "    with patch('json.loads', side_effect=RecursionError):",
+        "        sys.exit(observer['main']())",
+        "elif fault == 'read':",
+        "    with patch('sys.stdin') as stdin:",
+        "        stdin.buffer.read.side_effect = OSError",
+        "        sys.exit(observer['main']())",
+        "else:",
+        "    raise AssertionError(fault)",
+    ].join("\n");
+    const invoke = (action, input, fault) => {
+        const args = fault ? ["-c", faultProbe, capture, fault] : [capture];
+        return spawnSync(python, [...args, "--action", action], {
+            input,
+            env: { ...process.env, ZMEM_CAPTURE_TEST_ROOT: root, PYTHONINTMAXSTRDIGITS: "4300" },
+            encoding: "utf8",
+            timeout: 3000,
+        });
+    };
     const read = (action) => JSON.parse(fs.readFileSync(path.join(root, action + ".result.json"), "utf8"));
+    const expectRefusal = (action, input, expected, fault) => {
+        const refused = invoke(action, input, fault);
+        assert.strictEqual(refused.status, 2, refused.error?.message ?? refused.stderr);
+        assert.strictEqual(refused.stdout, "");
+        assert.strictEqual(refused.stderr, "");
+        assert.deepStrictEqual(read(action), { action, hookFinished: true, ...expected });
+    };
     try {
         const observeInput = JSON.stringify({ action: "observe" });
         const early = invoke("observe", observeInput);
-        assert.strictEqual(early.status, 0, early.stderr);
+        assert.strictEqual(early.status, 0, early.error?.message ?? early.stderr);
         assert.deepStrictEqual(read("observe"), {
             action: "observe", hookFinished: false, stage: "complete",
             bytesRead: Buffer.byteLength(observeInput), decoded: true,
@@ -560,36 +587,39 @@ test("detached capture fixture distinguishes stdin and action errors per child",
         fs.writeFileSync(path.join(root, "hook-finished"), "");
         const snapshotInput = JSON.stringify({ action: "snapshot" });
         const parsed = invoke("snapshot", snapshotInput);
-        assert.strictEqual(parsed.status, 0, parsed.stderr);
+        assert.strictEqual(parsed.status, 0, parsed.error?.message ?? parsed.stderr);
         const snapshot = {
             action: "snapshot", hookFinished: true, stage: "complete",
             bytesRead: Buffer.byteLength(snapshotInput), decoded: true,
         };
         assert.deepStrictEqual(read("snapshot"), snapshot);
 
-        const nested = "[".repeat(5000) + "0" + "]".repeat(5000);
         const oversizedInteger = "9".repeat(5000);
-        for (const [input, expected] of [
+        for (const [input, expected, fault] of [
             ["", { stage: "stdin-json", bytesRead: 0, decoded: true, jsonOffset: 0 }],
             ["{", { stage: "stdin-json", bytesRead: 1, decoded: true, jsonOffset: 1 }],
             [Buffer.from([0xff]), { stage: "stdin-encoding", bytesRead: 1, decoded: false }],
             [snapshotInput, { stage: "action-mismatch", bytesRead: Buffer.byteLength(snapshotInput), decoded: true }],
-            [nested, {
-                stage: "stdin-json", bytesRead: nested.length, decoded: true, error: "RecursionError",
-            }],
+            [observeInput, {
+                stage: "stdin-json", bytesRead: Buffer.byteLength(observeInput), decoded: true,
+                error: "RecursionError",
+            }, "recursion"],
+            ["", { stage: "stdin-read", error: "OSError" }, "read"],
             [oversizedInteger, {
                 stage: "stdin-json", bytesRead: oversizedInteger.length, decoded: true, error: "ValueError",
             }],
         ]) {
-            const refused = invoke("observe", input);
-            assert.strictEqual(refused.status, 2, refused.error?.message ?? refused.stderr);
-            assert.strictEqual(refused.stdout, "");
-            assert.strictEqual(refused.stderr, "");
-            assert.deepStrictEqual(read("observe"), {
-                action: "observe", hookFinished: true, ...expected,
-            });
+            expectRefusal("observe", input, expected, fault);
             assert.deepStrictEqual(read("snapshot"), snapshot);
         }
+
+        const observer = read("observe");
+        // This is the diagnostic fixture's input limit, independent of the launcher.
+        const oversizedInput = Buffer.alloc(256 * 1024 + 1, 0x20);
+        expectRefusal("snapshot", oversizedInput, {
+            stage: "stdin-limit", bytesRead: oversizedInput.length, decoded: false,
+        });
+        assert.deepStrictEqual(read("observe"), observer);
     } finally {
         _rmSyncRetry(root);
     }
