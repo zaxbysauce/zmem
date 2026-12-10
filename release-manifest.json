@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "70e0c981e2d86be4d5f93e508e1677a7ecf89b36ece487b0ee07572bb5351768",
+  "digest": "c063de5968fe0ff1e4884a796a933d0b5bcb19d65b6dad6c6c72202b26b6e22f",
   "files": {
     ".agents/plugins/marketplace.json": "ce79d4588f7fb58f2f97f08867935a5cbf612284d236aa743404a78b59aa8436",
     ".claude-plugin/marketplace.json": "43742ad4936e8987664d16bea7eeaa85e0e28d42ecfdef6d2b2acebc32a126f2",
@@ -64,6 +64,7 @@
     "opencode-plugin/package-lock.json": "49eebb5cb3b7aa9c5ec6094eaf41565e2cd147dd1d49df3a7215ac3a5fe8a73e",
     "opencode-plugin/package.json": "dde8f676129077e976b1abfcfd2c6b0fec9c7097aa2653cedadbcc6622b15c26",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
+    "scripts/bench_passive_dispatch.py": "3793dd5afa12a6b36c3eed60875ce6a949b1f17c01be5c3c106db77bea55128d",
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
     "scripts/check_release_please_pr.py": "673ad5b10056471e223fa3a715141cec3328ba2fe1c72e50c6b1d49183b05f13",
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
@@ -89,6 +90,7 @@
     "scripts/ingest_harvest.py": "830666cf0aa033ac6bbb03fdb5ba53831b70079c7677251f823ab5239e8121d3",
     "scripts/insert_closeout_launcher_fixtures.py": "28716dfdd7b97e91d485a2b26433deecc510b69e0f50ef75cb96f09b0b3eb6d4",
     "scripts/pattern_harness.py": "428b33978ee59b7c7bbc67f0849adfd750c9277e2e05b216721611741024652b",
+    "scripts/probe_reserved_ack.py": "abf200fcf5e55deabebd9e42829f03f73a10e63ff3b0819b8f5dd7dfe6e4a117",
     "scripts/refresh-report-schema.json": "a2105db8ca57a6e860c35bf25a6e8f943b70c0f3abaf65fcf2803d9d99b01bea",
     "scripts/refresh_hosts.py": "217b07990b3b40481bc598647bbd4edcee557c5467f5c36a07999d77a777fc1c",
     "scripts/register_closeout_hooks.py": "3b5bead6371e470565b5c5de8870b20cb227dffd994eb066a204023c99015c95",
@@ -185,7 +187,7 @@
     "skills/memory/scripts/storelib/promote.py": "0a5706cd30a1593d84d954e0e4c874680eb7809fe9cfbb95be8f51788961878a",
     "skills/memory/scripts/storelib/purge.py": "e298a8520873c7b3b26104f614cc1fc7f7634875dd47102f356579568041dd08",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
-    "skills/memory/scripts/storelib/readonly.py": "dc0c14ae1de6b482793a9f1e7ffa78ec0097e303ef585321f173c6b4220949b8",
+    "skills/memory/scripts/storelib/readonly.py": "51a1ed64bc0334ca0b7de1656f2ca5a5f4be1e4a3c43e6d74f0f2721f3f10f02",
     "skills/memory/scripts/storelib/recall.py": "2bce25ddbac4a1872e6ea8801fc396a79c78042cb2e9f7467fe5e9f9889a6ba3",
     "skills/memory/scripts/storelib/recall_reuse.py": "f954188f15b9e0e055afef674fbaecefaac096a4541b7a486cc8ac61fdcce011",
     "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
