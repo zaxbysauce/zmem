@@ -1,7 +1,7 @@
 {
  "schema": "zmem-deepseek-canary-v1",
  "generated_at": "2026-12-10T02:42:03.732Z",
- "zmem_version": "0.167.1",
+ "zmem_version": "0.167.2",
  "runtime": {
   "packages": {
    "@deepseek-ai/cordis": "4.0.5",
