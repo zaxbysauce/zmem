@@ -5,6 +5,13 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.167.2](https://github.com/zaxbysauce/zmem/compare/v0.167.1...v0.167.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **memory:** keep complete retain text before paste markers ([#591](https://github.com/zaxbysauce/zmem/issues/591)) ([87b4ba0](https://github.com/zaxbysauce/zmem/commit/87b4ba0dfb9c678acb437d018ecc8ec8634be4c6))
+
 ## [Unreleased]
 
 ### Fixed
