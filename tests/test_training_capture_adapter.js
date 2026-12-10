@@ -467,39 +467,23 @@ test("session-end uses the same canonical namespace as capture start", () => {
 test("detached observations start only after the translated hook has produced its payload", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmem-capture-order-"));
     const hooks = path.join(root, "hooks");
-    const log = path.join(root, "capture-order.log");
+    const finished = path.join(root, "hook-finished");
     const capture = path.join(hooks, "lib", "zmem-training-capture.py");
     fs.mkdirSync(path.dirname(capture), { recursive: true });
     fs.writeFileSync(path.join(hooks, "zmem-convention-capture.sh"),
         "#!/usr/bin/env bash\n" +
-        "printf 'child-start\\n' >> \"$ZMEM_CAPTURE_TEST_LOG\"\n" +
         "sleep 0.05\n" +
-        "printf 'child-finished\\n' >> \"$ZMEM_CAPTURE_TEST_LOG\"\n" +
+        ": > \"$ZMEM_CAPTURE_TEST_FINISHED\"\n" +
         "printf '<<<ZMEM_JSON>>>{\\\"additionalContext\\\":\\\"hook context\\\"}<<<END>>>\\n'\n",
         "utf8");
-    fs.writeFileSync(capture,
-        "import json, os, sys\n" +
-        "def log_observation(kind, action):\n" +
-        "    with open(os.environ['ZMEM_CAPTURE_TEST_LOG'], 'a', encoding='utf-8') as out:\n" +
-        "        out.write(kind + ':' + action + '\\n')\n" +
-        "# Issue #432 recurrence probe: interpreter entry is the FIRST act, BEFORE\n" +
-        "# stdin is read — the next CI recurrence of 'missing detached observation'\n" +
-        "# separates 'no interpreter entry observed by the deadline' (startup\n" +
-        "# absence) from an entry that started but lost the input/read, because\n" +
-        "# this line appears in the observation log exactly when the interpreter\n" +
-        "# has started executing this script (the action rides argv, not stdin).\n" +
-        'log_observation("interpreter-entry", sys.argv[sys.argv.index(\'--action\') + 1] if \'--action\' in sys.argv else \'unknown\')\n' +
-        "payload = json.load(sys.stdin)\n" +
-        "with open(os.environ['ZMEM_CAPTURE_TEST_LOG'], 'a', encoding='utf-8') as out:\n" +
-        "    out.write('capture:' + payload['action'] + '\\n')\n" +
-        "print('{}')\n",
-        "utf8");
+    fs.copyFileSync(path.join(__dirname, "fixtures", "training-capture-observer.py"), capture);
     const env = {
         ...process.env,
         PLUGIN_ROOT: root,
         ZMEM_ROOT: root,
         ZMEM_PYTHON: process.platform === "win32" ? "python" : "python3",
-        ZMEM_CAPTURE_TEST_LOG: log,
+        ZMEM_CAPTURE_TEST_ROOT: root,
+        ZMEM_CAPTURE_TEST_FINISHED: finished,
         ZMEM_CAPTURE: "1",
         ZMEM_SESSION: "capture-order-session",
         ZMEM_NAMESPACE: "project:capture-order",
@@ -521,25 +505,83 @@ test("detached observations start only after the translated hook has produced it
         assert.strictEqual(result.status, 0, result.stderr);
         const envelope = JSON.parse(result.stdout.trim());
         assert.strictEqual(envelope.hookSpecificOutput.hookEventName, "PostToolUse");
-        // Issue #432 AC2: 1500 ms was the whole budget for the detached
-        // observation under load (the second cited CI failure shape —
-        // "missing detached observation" on run 41555774743). Keep the
-        // early exit; give the writer the full 5 s.
+
+        // Both detached children own their records. Entry by itself never
+        // counts as capture, and the result is published only after parsing.
+        const actions = ["observe", "snapshot"];
+        const records = actions.map((action) => path.join(root, action + ".result.json"));
         const deadline = Date.now() + 5000;
-        while ((!fs.existsSync(log) || !fs.readFileSync(log, "utf8").includes("capture:observe"))
-               && Date.now() < deadline) {
+        while (!records.every((record) => fs.existsSync(record)) && Date.now() < deadline) {
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
         }
-        const order = fs.readFileSync(log, "utf8").trim().split(/\r?\n/);
-        // Issue #432 probe diagnostics: the interpreter-entry marker is the
-        // FIRST act of the fake capture script. On a recurrence, an order
-        // list WITHOUT an interpreter-entry line means no interpreter entry
-        // was observed by the deadline (startup absence); one WITH the
-        // marker but without capture:observe means the entry started but
-        // lost the input/read — the two hypotheses the probe separates.
-        assert(order.includes("capture:observe"), `missing detached observation (no interpreter entry observed by the deadline if interpreter-entry is absent from the order, an input/read failure if it is present): ${order}`);
-        assert(order.indexOf("child-finished") < order.indexOf("capture:observe"),
-            `observation ran before child completion: ${order}`);
+        const observations = records.map((record, index) => {
+            if (fs.existsSync(record)) return JSON.parse(fs.readFileSync(record, "utf8"));
+            const action = actions[index];
+            const read = path.join(root, action + ".read.json");
+            if (fs.existsSync(read)) {
+                return { ...JSON.parse(fs.readFileSync(read, "utf8")), stage: "read-without-result" };
+            }
+            const entered = fs.existsSync(path.join(root, action + ".entry.json"));
+            return { action, stage: entered ? "entered-without-read-marker" : "no-entry-marker" };
+        });
+        const diagnostic = "detached capture fixture status: " + JSON.stringify(observations);
+        for (const [index, observation] of observations.entries()) {
+            assert.strictEqual(observation.action, actions[index], diagnostic);
+            assert.strictEqual(observation.stage, "complete", diagnostic);
+            assert.strictEqual(observation.hookFinished, true, diagnostic);
+            assert.strictEqual(observation.decoded, true, diagnostic);
+            assert(Number.isSafeInteger(observation.bytesRead) && observation.bytesRead > 0, diagnostic);
+        }
+    } finally {
+        _rmSyncRetry(root);
+    }
+});
+
+test("detached capture fixture distinguishes stdin and action errors per child", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "zmem-capture-observer-"));
+    const capture = path.join(__dirname, "fixtures", "training-capture-observer.py");
+    const python = process.platform === "win32" ? "python" : "python3";
+    const invoke = (action, input) => spawnSync(python, [capture, "--action", action], {
+        input,
+        env: { ...process.env, ZMEM_CAPTURE_TEST_ROOT: root },
+        encoding: "utf8",
+        timeout: 3000,
+    });
+    const read = (action) => JSON.parse(fs.readFileSync(path.join(root, action + ".result.json"), "utf8"));
+    try {
+        const observeInput = JSON.stringify({ action: "observe" });
+        const early = invoke("observe", observeInput);
+        assert.strictEqual(early.status, 0, early.stderr);
+        assert.deepStrictEqual(read("observe"), {
+            action: "observe", hookFinished: false, stage: "complete",
+            bytesRead: Buffer.byteLength(observeInput), decoded: true,
+        });
+
+        fs.writeFileSync(path.join(root, "hook-finished"), "");
+        const snapshotInput = JSON.stringify({ action: "snapshot" });
+        const parsed = invoke("snapshot", snapshotInput);
+        assert.strictEqual(parsed.status, 0, parsed.stderr);
+        const snapshot = {
+            action: "snapshot", hookFinished: true, stage: "complete",
+            bytesRead: Buffer.byteLength(snapshotInput), decoded: true,
+        };
+        assert.deepStrictEqual(read("snapshot"), snapshot);
+
+        for (const [input, expected] of [
+            ["", { stage: "stdin-json", bytesRead: 0, decoded: true, jsonOffset: 0 }],
+            ["{", { stage: "stdin-json", bytesRead: 1, decoded: true, jsonOffset: 1 }],
+            [Buffer.from([0xff]), { stage: "stdin-encoding", bytesRead: 1, decoded: false }],
+            [snapshotInput, { stage: "action-mismatch", bytesRead: Buffer.byteLength(snapshotInput), decoded: true }],
+        ]) {
+            const refused = invoke("observe", input);
+            assert.strictEqual(refused.status, 2, refused.error?.message ?? refused.stderr);
+            assert.strictEqual(refused.stdout, "");
+            assert.strictEqual(refused.stderr, "");
+            assert.deepStrictEqual(read("observe"), {
+                action: "observe", hookFinished: true, ...expected,
+            });
+            assert.deepStrictEqual(read("snapshot"), snapshot);
+        }
     } finally {
         _rmSyncRetry(root);
     }
