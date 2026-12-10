@@ -26,6 +26,7 @@ from psycopg.conninfo import make_conninfo
 
 ROOT = Path(__file__).resolve().parents[2]
 NAMESPACE = "project:gateway-fixture"
+RECENT_NAMESPACE = "project:gateway-recent"
 PRINCIPAL = "gateway-reader"
 OTHER = "gateway-other"
 WRITER_COUNT = 64
@@ -140,11 +141,11 @@ async def profile_projection(owner, reader, connection, scratch):
         for label, principal, namespace, grants, expected_rows in cases:
             owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (principal, sorted(grants)))
             samples = {key: [] for key in ("snapshot_transfer", "sqlite_stage", "fresh_selection_and_stage_commit",
-                                           "fresh_total", "reused_selection")}
+                                           "fresh_total", "reused_selection", "scoped_manifest")}
             selection = dict(query="stash pop recovery", namespace=namespace, session_id="profile",
                              moment="user_prompt", delivery_snapshot=([], []), prompt_timestamp=reference_time)
 
-            def populate(projection):
+            def populate(projection, *, collect_manifest=None):
                 stage_elapsed = 0.0
                 staged_rows = 0
 
@@ -157,13 +158,18 @@ async def profile_projection(owner, reader, connection, scratch):
 
                 started = perf_counter()
                 with db.transaction():
-                    binding = reader._snapshot(db, started + 8.0, principal, namespace, stage)
+                    options = ({} if collect_manifest is None else {
+                        "manifest_scope": grants, "consume_manifest": collect_manifest,
+                    })
+                    binding = reader._snapshot(db, started + 8.0, principal, namespace, stage, **options)
                 assert staged_rows == expected_rows
                 return perf_counter() - started - stage_elapsed, stage_elapsed, binding
 
             reused = PassiveProjection(scratch, grants, schema_template=template)
             try:
-                _, _, binding = populate(reused)
+                snapshot_manifest = []
+                _, _, binding = populate(reused, collect_manifest=snapshot_manifest.extend)
+                assert len(snapshot_manifest) == expected_rows
                 reference = reused.select(**selection)
                 baseline = signature(reference)
                 assert bool(baseline[0]) == bool(expected_rows)
@@ -188,6 +194,11 @@ async def profile_projection(owner, reader, connection, scratch):
                     selected = reused.select(**selection)
                     samples["reused_selection"].append(perf_counter() - started)
                     assert signature(selected) == baseline
+                    manifest = []
+                    started = perf_counter()
+                    current = await reader.manifest(principal, namespace, grants, manifest.extend, budget_s=1.0)
+                    samples["scoped_manifest"].append(perf_counter() - started)
+                    assert current == binding and manifest == snapshot_manifest
             finally:
                 reused.close()
 
@@ -284,7 +295,7 @@ def run(owner, fixture):
     try:
         for name in (
             "postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
-            "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql",
+            "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql", "postgres_passive_recent_v1.sql",
         ):
             owner.execute((scripts / "storelib" / name).read_text(encoding="utf-8"))
     except Exception:
@@ -301,7 +312,7 @@ def run(owner, fixture):
     tokens = {principal: secrets.token_urlsafe(32) for principal in (PRINCIPAL, OTHER)}
     map_file.write_text(json.dumps({
         token: {"principal": principal, "host": "gateway-fixture", "harness": "codex",
-                "namespaces": [NAMESPACE]}
+                "namespaces": [NAMESPACE, RECENT_NAMESPACE]}
         for principal, token in tokens.items()
     }), encoding="utf-8")
     map_file.chmod(0o600)
@@ -483,6 +494,107 @@ def run(owner, fixture):
                 assert {"python", "rust"} <= {name for name, in links}
         print(json.dumps({"sqlite_writer_contract": outcome,
                           "postgres_tools_missing": sorted({"add", "recent"} - postgres_tools)}), flush=True)
+
+        rejected_payload = records[0]["row"]
+        reason = outcome["quarantine_reason"]
+        from storelib.write import CapturePolicyRefusal, prepare_add_content
+
+        try:
+            prepare_add_content(content=rejected_payload["content"], source_ref=rejected_payload["source_ref"],
+                                tags=rejected_payload["tags"], capture_mode="auto")
+        except CapturePolicyRefusal as error:
+            assert error.reason == reason
+        else:
+            raise AssertionError("canonical capture preparation no longer refuses the fixture")
+        operation = UUID(int=100000)
+        refused = {"status": "refused"}
+        # The profiling fixture replaced the original grants. A stale token
+        # alone cannot admit a quarantine to the previous namespace.
+        assert await writer.quarantine_memory(
+            PRINCIPAL, operation, NAMESPACE, reason, rejected_payload, budget_s=1.0,
+        ) == refused
+        owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (PRINCIPAL, [NAMESPACE]))
+        expected = {"status": "quarantined", "reason": reason}
+        assert await writer.quarantine_memory(
+            PRINCIPAL, operation, NAMESPACE, reason, rejected_payload, budget_s=1.0,
+        ) == expected
+        assert await writer.quarantine_memory(
+            PRINCIPAL, operation, NAMESPACE, reason, rejected_payload, budget_s=1.0,
+        ) == expected
+        assert await writer.quarantine_memory(
+            PRINCIPAL, operation, NAMESPACE, reason, dict(rejected_payload, tags="changed"), budget_s=1.0,
+        ) == refused
+        assert await writer.create_memory(
+            PRINCIPAL, operation, NAMESPACE, "different outcome", metadata, None, budget_s=1.0,
+        ) == refused
+        assert await writer.quarantine_memory(
+            PRINCIPAL, UUID(int=1), NAMESPACE, reason, rejected_payload, budget_s=1.0,
+        ) == refused
+        assert owner.execute("""
+            SELECT q.reason, q.payload, w.outcome, w.memory_id
+            FROM zmem_passive.write_quarantine AS q JOIN zmem_passive.write_receipt AS w
+            USING (principal_id, operation_id, authority_instance)
+        """).fetchall() == [(reason, rejected_payload, "quarantined", None)]
+        assert owner.execute("SELECT count(*) FROM zmem_passive.memory WHERE content=%s",
+                             (rejected_payload["content"],)).fetchone() == (0,)
+
+        writer_connection = make_conninfo(conninfo(roles[1]), user=roles[1])
+        rollback_operation = UUID(int=100001)
+        with connect_postgres(writer_connection, sslmode="verify-full", connect_timeout=8) as restricted:
+            with restricted.transaction(force_rollback=True):
+                result = restricted.execute(
+                    "SELECT zmem_passive.quarantine_memory_v1(%s, %s, %s, %s, %s::jsonb, %s)",
+                    (PRINCIPAL, rollback_operation, NAMESPACE, reason, json.dumps(rejected_payload), left),
+                ).fetchone()[0]
+                assert result == expected
+        assert owner.execute("SELECT count(*) FROM zmem_passive.write_receipt WHERE operation_id=%s",
+                             (rollback_operation,)).fetchone() == (0,)
+        assert owner.execute("SELECT count(*) FROM zmem_passive.write_quarantine").fetchone() == (1,)
+        print("PASS_POSTGRES_ATOMIC_QUARANTINE_RECEIPT", flush=True)
+
+        owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (PRINCIPAL, [NAMESPACE, RECENT_NAMESPACE]))
+        recent_seed = await writer.create_memory(
+            PRINCIPAL, UUID(int=100002), RECENT_NAMESPACE, "MCP recent readback fixture", metadata,
+            datetime(2026, 1, 2, tzinfo=timezone.utc),
+            budget_s=1.0,
+        )
+        assert recent_seed["status"] == "committed"
+        recent_id = recent_seed["id"]
+        owner.execute("INSERT INTO zmem_passive.memory_evidence VALUES (%s, 'b'), (%s, 'a')", (recent_id, recent_id))
+
+        def retrievals():
+            return owner.execute("SELECT coalesce((projection->>'retrieval_count')::int, 0) "
+                                 "FROM zmem_passive.memory WHERE id=%s", (recent_id,)).fetchone()[0]
+
+        admit = reader.admit_recent
+        attempts = []
+
+        async def change_revision_once(*args, **kwargs):
+            if not attempts:
+                owner.execute("UPDATE zmem_passive.memory SET projection = projection || "
+                              "'{\"retrieval_count\":0}'::jsonb WHERE id=%s", (recent_id,))
+            result = await admit(*args, **kwargs)
+            attempts.append(result.get("reason"))
+            if result.get("reason") == "stale_selection":
+                assert retrievals() == 0
+            return result
+
+        async with serve_gateway(build) as url, AsyncExitStack() as stack:
+            stack.enter_context(patch.object(mcp_server, "_run_store_async", AsyncMock(
+                side_effect=AssertionError("PostgreSQL recent used the SQLite subprocess")
+            )))
+            stack.enter_context(patch.object(reader, "admit_recent", change_revision_once))
+            current = await connect(stack, url, PRINCIPAL, "connect")
+            foreign = await connect(stack, url, OTHER, "connect")
+            denied = await call(foreign, "recent", namespace=RECENT_NAMESPACE, limit=1)
+            assert "error" in denied and retrievals() == 0, denied
+            latest = await call(current, "recent", namespace=RECENT_NAMESPACE, limit=1)
+            assert latest.get("count") == 1, latest
+            visible, = latest["results"]
+            assert visible["id"] == recent_id and visible["evidence_ids"] == ["a", "b"], visible
+            assert visible["evidence_ids_truncated"] is False and retrievals() == 1, visible
+            assert attempts == ["stale_selection", None], attempts
+        print("PASS_POSTGRES_RECENT_EVIDENCE_AND_CREDIT", flush=True)
 
     reader = PostgresPassiveAuthority(conninfo(roles[0]))
     try:

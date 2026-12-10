@@ -1810,12 +1810,25 @@ def _emit_capture_policy_warnings(
         print(f"[zmem] {prefix}: {warning['message']}", file=sys.stderr)
 
 
-def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
-                          allow_worker=True, inference_lease=None):
-    content, _, _, _ = apply_capture_policy(
+def prepare_add_content(*, content: str, source_ref: str = "", tags: str = "",
+                        capture_mode: str = "manual") -> tuple[str, str, str, list[dict]]:
+    """Apply canonical capture policy and validate the admitted content.
+
+    The owning write path handles authorization, operation-specific validation,
+    warning delivery, and durable custody of refused automatic captures.
+    """
+    prepared = apply_capture_policy(
         content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
     )
-    validate_write_content(content)
+    validate_write_content(prepared[0])
+    return prepared
+
+
+def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
+                          allow_worker=True, inference_lease=None):
+    content, _, _, _ = prepare_add_content(
+        content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
+    )
     options = {} if inference_lease is None else {"inference_lease": inference_lease}
     return prepare_embedding(conn, content, embeddings_module=_embeddings,
                              allow_worker=allow_worker, **options)
@@ -1946,13 +1959,12 @@ def add_memory(
     # caller quarantines it instead of losing it to a ContentTooLarge error
     # (review round: a harvest row at exactly MAX was durably lost this way).
     pre_policy_len = len(content)
-    content, source_ref, tags, warns = apply_capture_policy(
+    content, source_ref, tags, warns = prepare_add_content(
         content=content,
         source_ref=source_ref,
         tags=tags,
         capture_mode=capture_mode,
     )
-    validate_write_content(content)
     # Validate the namespace: reject empty and obvious near-miss variants of
     # the global namespace so they cannot be created silently. A row stored
     # under e.g. `global` (instead of `user:global`) is unreachable from every
@@ -2582,6 +2594,35 @@ def _find_semantic_duplicate(
         return ranked
     return None, 0.0
 
+def dedup_metadata_changes(
+    keeper, new_confidence: float, new_signal: str, new_tags: str,
+    *, trust_delta: float = 0.0, marker_tags: str = "",
+) -> dict:
+    """Compute the keeper's canonical metadata changes without writing to a store."""
+    merged_confidence = max(keeper["confidence"], new_confidence)
+    old_rank = _SIGNAL_RANK.get(keeper["signal"], 1)
+    new_rank = _SIGNAL_RANK.get(new_signal, 1)
+    merged_signal = new_signal if new_rank > old_rank else keeper["signal"]
+    merged_tags = _merge_tag_strings(keeper["tags"], new_tags)
+    if marker_tags:
+        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
+    merged_trust = keeper["trust_score"]
+    if trust_delta:
+        merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
+
+    # SQLite has triggers watching confidence, tags, and trust_score. Omit
+    # unchanged values so a re-observation preserves their update behavior.
+    changes = {"signal": merged_signal}
+    for column, value, prior in (
+        ("confidence", merged_confidence, keeper["confidence"]),
+        ("tags", merged_tags, keeper["tags"] or ""),
+        ("trust_score", merged_trust, keeper["trust_score"]),
+    ):
+        if value != prior:
+            changes[column] = value
+    return changes
+
+
 def _merge_on_dedup(
     conn: sqlite3.Connection, mid: str, new_confidence: float, new_signal: str, new_tags: str,
     *, now: str, trust_delta: float = 0.0, marker_tags: str = "",
@@ -2610,33 +2651,16 @@ def _merge_on_dedup(
     if not row:
         return
 
-    # Take the higher confidence.
-    merged_conf = max(row["confidence"], new_confidence)
-
-    # Upgrade signal if the new one is stronger.
-    old_rank = _SIGNAL_RANK.get(row["signal"], 1)
-    new_rank = _SIGNAL_RANK.get(new_signal, 1)
-    merged_signal = new_signal if new_rank > old_rank else row["signal"]
-
-    # Union the tags.
-    merged_tags = _merge_tag_strings(row["tags"], new_tags)
-    if marker_tags:
-        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
-    merged_trust = row["trust_score"]
-    if trust_delta:
-        merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
-
+    changes = dedup_metadata_changes(
+        row, new_confidence, new_signal, new_tags,
+        trust_delta=trust_delta, marker_tags=marker_tags,
+    )
     assignments = ["signal=?", "last_retrieved=?",
                    "retrieval_count=retrieval_count+1"]
-    params = [merged_signal, now]
-    for column, value, prior in (
-        ("confidence", merged_conf, row["confidence"]),
-        ("tags", merged_tags, row["tags"] or ""),
-        ("trust_score", merged_trust, row["trust_score"]),
-    ):
-        if value != prior:
-            assignments.append(f"{column}=?")
-            params.append(value)
+    params = [changes.pop("signal"), now]
+    for column, value in changes.items():
+        assignments.append(f"{column}=?")
+        params.append(value)
     conn.execute(
         "UPDATE memory SET " + ", ".join(assignments) + " WHERE id=?",
         (*params, mid),

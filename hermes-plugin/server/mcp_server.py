@@ -2384,7 +2384,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
         token_verifier=verifier,
     )
 
-    postgres_tools = {"hello", "prefetch", "prefetch_ack", "session_start", "session_end"}
+    postgres_tools = {"hello", "prefetch", "prefetch_ack", "recent", "session_start", "session_end"}
 
     def _register_tool(function):
         if postgres is None or function.__name__ in postgres_tools:
@@ -3431,12 +3431,50 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             return _bad_deadline
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
-        denied = _guard_namespace(namespace)
+        caller = current_principal()
+        denied = _guard_namespace(namespace, caller=caller)
         if denied:
             return denied
         n = _clamp_limit(limit)
+        if postgres is not None:
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+            scope = caller.namespaces
+            target = (namespace or "").strip()
+            if caller.revoked or not caller.principal_id or scope is None or target not in scope:
+                return _error(NAMESPACE_NOT_ALLOWED)
+            end = time.perf_counter() + _STORE_TIMEOUT_S
+
+            def remaining():
+                local = end - time.perf_counter()
+                return min(local, deadline.remaining_s()) if deadline is not None else local
+
+            try:
+                for _ in range(2):
+                    if current_principal() != caller:
+                        return _error(NAMESPACE_NOT_ALLOWED)
+                    identity, envelope, selected = await postgres.select_recent(
+                        caller.principal_id, target, scope, limit=n, budget_s=remaining(),
+                    )
+                    if current_principal() != caller:
+                        return _error(NAMESPACE_NOT_ALLOWED)
+                    admitted = await postgres.admit_recent(
+                        caller.principal_id, target, scope, identity, envelope, selected, budget_s=remaining(),
+                    )
+                    # PostgreSQL confirmed rollback before returning stale_selection.
+                    if admitted.get("reason") != "stale_selection":
+                        break
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL recent commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
+            except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+                return _error("PostgreSQL recent unavailable")
+            if admitted.get("status") == "refused":
+                return _error("PostgreSQL recent selection changed")
+            return admitted["envelope"]
         args = ["recent", "--limit", str(n), "--json"]
-        if _include_global_allowed():
+        if _include_global_allowed(caller=caller):
             args.append("--include-global")
             args.append("--global-limit")
             args.append("3")

@@ -149,3 +149,27 @@ class PassiveProjection:
             return ProjectedSelection(envelope, selected, delivery, admission["clipped"])
         except (KeyError, TypeError, ValueError, AttributeError):
             raise ProjectionUnavailable("passive authority selected an unverifiable row") from None
+
+    def select_recent(self, *, namespace: str, limit: int, include_global: bool):
+        """Run the ordinary recent selector against this authority snapshot."""
+        from storelib.inject import inject_recent_floor
+        from storelib.recall import recent_memory
+
+        if namespace not in self._authorized_namespaces:
+            raise ProjectionUnavailable("passive authority scope is unavailable")
+        self._conn.commit()
+        self._conn.execute("PRAGMA query_only=ON")
+        capture = {}
+        recent_memory(
+            self._conn, namespace=namespace, limit=limit, as_json=True,
+            no_bump=False, no_telemetry=True, include_global=include_global,
+            global_limit=3, min_confidence=inject_recent_floor(), _recent_capture=capture,
+        )
+        try:
+            selected = []
+            for memory_id in capture["selected_ids"]:
+                row_namespace, revision = self._refs[memory_id]
+                selected.append({"id": memory_id, "namespace": row_namespace, "revision": revision})
+            return capture["envelope"], selected
+        except (KeyError, TypeError, ValueError):
+            raise ProjectionUnavailable("recent selection cannot be verified") from None

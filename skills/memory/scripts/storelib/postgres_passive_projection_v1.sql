@@ -28,7 +28,8 @@ FOR EACH ROW EXECUTE FUNCTION zmem_passive.advance_projection_revision_v1();
 -- one repeatable-read transaction. Current eligibility is checked again
 -- in a new transaction before releasing rendered text.
 CREATE FUNCTION zmem_passive.snapshot_page_v1(
-    p_principal text, p_namespace text, p_after uuid, p_page_limit integer DEFAULT 32
+    p_principal text, p_namespace text, p_after uuid, p_page_limit integer DEFAULT 32,
+    p_include_expired boolean DEFAULT false
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, zmem_passive, pg_temp
@@ -64,7 +65,7 @@ BEGIN
         WHERE m.namespace = ANY(current_grant.namespaces)
             AND (p_after IS NULL OR m.id > p_after)
             AND NOT m.superseded
-            AND (m.expires_at IS NULL OR m.expires_at > transaction_timestamp())
+            AND (p_include_expired OR m.expires_at IS NULL OR m.expires_at > transaction_timestamp())
         ORDER BY m.id LIMIT p_page_limit
     ), encoded AS MATERIALIZED (
         SELECT id, to_jsonb(candidates) AS payload FROM candidates
@@ -90,7 +91,66 @@ BEGIN
 END;
 $function$;
 
-GRANT EXECUTE ON FUNCTION zmem_passive.snapshot_page_v1(text, text, uuid, integer)
+GRANT EXECUTE ON FUNCTION zmem_passive.snapshot_page_v1(text, text, uuid, integer, boolean)
+    TO zmem_passive_runtime;
+
+-- Metadata only. The caller supplies its configured scope; the database grant
+-- remains authoritative and is checked in the same repeatable-read snapshot.
+CREATE FUNCTION zmem_passive.manifest_page_v1(
+    p_principal text, p_namespace text, p_scope text[], p_after uuid, p_page_limit integer DEFAULT 128
+) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    refused constant jsonb := '{"status":"refused"}';
+    current_grant principal_grant%ROWTYPE;
+    current_authority authority%ROWTYPE;
+    page jsonb;
+    next_id uuid;
+    canonical_scope text[];
+BEGIN
+    IF p_principal IS NULL OR octet_length(p_principal) NOT BETWEEN 1 AND 256
+        OR p_namespace IS NULL OR octet_length(p_namespace) NOT BETWEEN 1 AND 256
+        OR current_setting('transaction_isolation') <> 'repeatable read'
+        OR p_page_limit IS NULL OR p_page_limit NOT BETWEEN 1 AND 1024
+        OR p_scope IS NULL OR cardinality(p_scope) NOT BETWEEN 1 AND 128
+        OR array_ndims(p_scope) <> 1
+        OR EXISTS (SELECT 1 FROM unnest(p_scope) AS s WHERE s IS NULL OR octet_length(s) NOT BETWEEN 1 AND 256)
+        OR (p_namespace = ANY(p_scope)) IS NOT TRUE
+    THEN
+        RETURN refused;
+    END IF;
+    SELECT array_agg(DISTINCT s COLLATE "C" ORDER BY s COLLATE "C") INTO canonical_scope
+        FROM unnest(p_scope) AS s;
+    IF cardinality(canonical_scope) <> cardinality(p_scope) THEN RETURN refused; END IF;
+    SELECT * INTO current_authority FROM authority WHERE singleton;
+    IF NOT FOUND THEN RETURN refused; END IF;
+    SELECT * INTO current_grant FROM principal_grant WHERE principal_id = p_principal;
+    IF NOT FOUND OR current_grant.revoked OR (canonical_scope <@ current_grant.namespaces) IS NOT TRUE THEN
+        RETURN refused;
+    END IF;
+    WITH candidates AS MATERIALIZED (
+        SELECT m.id, m.namespace, m.revision, m.expires_at, m.surfaced_count, m.last_surfaced
+        FROM memory AS m
+        WHERE m.namespace = ANY(canonical_scope) AND (p_after IS NULL OR m.id > p_after)
+            AND NOT m.superseded
+            AND (m.expires_at IS NULL OR m.expires_at > transaction_timestamp())
+        ORDER BY m.id LIMIT p_page_limit
+    )
+    SELECT coalesce(jsonb_agg(to_jsonb(candidates) ORDER BY id), '[]'::jsonb),
+           CASE WHEN count(*) = p_page_limit THEN (array_agg(id ORDER BY id DESC))[1] END
+    INTO page, next_id FROM candidates;
+    RETURN jsonb_build_object(
+        'status', 'ready', 'principal', p_principal, 'namespace', p_namespace, 'scope', canonical_scope,
+        'instance', current_authority.instance_id, 'generation', current_authority.generation,
+        'grant_id', current_grant.grant_id, 'grant_epoch', current_grant.epoch,
+        'rows', page, 'next', next_id
+    );
+END;
+$function$;
+
+GRANT EXECUTE ON FUNCTION zmem_passive.manifest_page_v1(text, text, text[], uuid, integer)
     TO zmem_passive_runtime;
 
 

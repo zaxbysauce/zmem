@@ -55,6 +55,10 @@ def run(owner, connect):
         return runtime.execute("SELECT zmem_passive.snapshot_page_v1(%s, %s, %s)",
                                (PRINCIPAL, scope, after)).fetchone()[0]
 
+    def manifest(runtime, scope, after=None, limit=2):
+        return runtime.execute("SELECT zmem_passive.manifest_page_v1(%s, %s, %s, %s, %s)",
+                               (PRINCIPAL, PROJECT, scope, after, limit)).fetchone()[0]
+
     def revalidate(snapshot, *rows):
         selected = [{key: row[key] for key in ("id", "namespace", "revision")} for row in rows]
         params = (PRINCIPAL, PROJECT, snapshot["instance"], snapshot["generation"],
@@ -69,16 +73,35 @@ def run(owner, connect):
             RUNTIME, f"scram-sha-256:{RUNTIME}",
         )
         assert page(runtime, PROJECT) == REFUSED
+        assert manifest(runtime, [PROJECT]) == REFUSED
         with runtime.transaction():
             runtime.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             assert page(runtime, HIDDEN) == REFUSED
             first = page(runtime, PROJECT)
+            assert manifest(runtime, [PROJECT, HIDDEN]) == REFUSED
+            assert manifest(runtime, [GLOBAL]) == REFUSED
+            assert manifest(runtime, [PROJECT, PROJECT]) == REFUSED
+            assert manifest(runtime, [PROJECT], limit=1025) == REFUSED
+            metadata = manifest(runtime, [PROJECT])
+            assert metadata["scope"] == [PROJECT]
+            assert metadata["principal"] == PRINCIPAL and metadata["namespace"] == PROJECT
+            assert all(set(row) == {"id", "namespace", "revision", "expires_at",
+                                    "surfaced_count", "last_surfaced"} for row in metadata["rows"])
+            assert [row["id"] for row in metadata["rows"]] == [str(identifiers[0]), str(identifiers[2])]
+            overlapping = manifest(runtime, [PROJECT, GLOBAL])
+            assert overlapping["scope"] != metadata["scope"]
+            assert [row["id"] for row in overlapping["rows"]] == [str(identifiers[0]), str(identifiers[1])]
             assert first["status"] == "ready"
             assert len(first["rows"]) == 32 and first["next"] == str(identifiers[31])
             stale_row, global_row = first["rows"][:2]
             assert global_row["namespace"] == GLOBAL
             owner.execute("UPDATE zmem_passive.memory SET content = 'different now' WHERE id = %s",
                           (identifiers[0],))
+            owner.execute("UPDATE zmem_passive.memory SET surfaced_count = surfaced_count + 1 WHERE id = %s",
+                          (identifiers[2],))
+            assert manifest(runtime, [PROJECT]) == metadata
+            next_metadata = manifest(runtime, [PROJECT], UUID(metadata["next"]))
+            assert next_metadata["rows"][0]["id"] == str(identifiers[3])
             assert page(runtime, PROJECT)["rows"][0] == stale_row
             last = page(runtime, PROJECT, UUID(first["next"]))
             assert last["next"] is None and [row["id"] for row in last["rows"]] == [
@@ -90,7 +113,19 @@ def run(owner, connect):
     owner.execute("UPDATE zmem_passive.memory SET expires_at = clock_timestamp() WHERE id = %s",
                   (identifiers[1],))
     assert revalidate(first, global_row) == REFUSED
+    with connect(RUNTIME, token) as runtime:
+        with runtime.transaction():
+            runtime.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            changed = manifest(runtime, [PROJECT, GLOBAL])
+            assert changed["rows"][0]["revision"] > overlapping["rows"][0]["revision"]
+            assert all(row["id"] != str(identifiers[1]) for row in changed["rows"])
+            assert changed["rows"][1]["surfaced_count"] == metadata["rows"][1]["surfaced_count"] + 1
     assert owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)",
                          (PRINCIPAL, [PROJECT])).fetchone() == (2,)
     assert revalidate(first) == REFUSED
+    with connect(RUNTIME, token) as runtime:
+        with runtime.transaction():
+            runtime.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            assert manifest(runtime, [PROJECT, GLOBAL]) == REFUSED
+            assert manifest(runtime, [PROJECT])["grant_epoch"] != metadata["grant_epoch"]
     print("PASS_POSTGRES_PASSIVE_PROJECTION_REVALIDATION", flush=True)

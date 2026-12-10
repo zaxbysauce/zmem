@@ -6017,6 +6017,7 @@ def _recent_memory_impl(
     for_injection: bool = False,
     exclude_ids: list[str] | None = None,
     _capture: dict | None = None,
+    _recent_capture: dict | None = None,
     _injection_budget_tokens: int | None = None,
     include_cross_project: bool = False,
     _cross_moment: str | None = None,
@@ -6218,6 +6219,8 @@ def _recent_memory_impl(
                             disabled=no_telemetry)
     elif results:
         ids = [r["id"] for r in results]
+        if _recent_capture is not None:
+            _recent_capture["selected_ids"] = ids
         # The no_telemetry seam applies to BOTH branches (review round:
         # symmetry promised in the docstring must hold on the plain path
         # too, or a future zero-write caller would silently mutate).
@@ -6250,6 +6253,9 @@ def _recent_memory_impl(
         if for_injection and _capture is not None:
             _capture.clear()
             _capture.update(envelope)
+        elif _recent_capture is not None:
+            _recent_capture.setdefault("selected_ids", [])
+            _recent_capture["envelope"] = envelope
         else:
             print(json.dumps(envelope, indent=2))
     else:
@@ -6652,6 +6658,7 @@ def recent_memory(
     for_injection: bool = False,
     exclude_ids: list[str] | None = None,
     _capture: dict | None = None,
+    _recent_capture: dict | None = None,
     _injection_budget_tokens: int | None = None,
     include_cross_project: bool = False,
     _cross_moment: str | None = None,
@@ -6673,6 +6680,10 @@ def recent_memory(
     # query-less lane reaches the same admission, so without this a
     # recorded clipped row never yields on a prompt that arrives without a
     # query.
+    if _recent_capture is not None:
+        if for_injection or not as_json or not no_telemetry:
+            raise ValueError("recent capture requires an ordinary read-only JSON selection")
+        _recent_capture.clear()
     if not for_injection:
         return _recent_memory_impl(
             conn,
@@ -6688,6 +6699,7 @@ def recent_memory(
         prompt_timestamp=prompt_timestamp,
             no_telemetry=no_telemetry,
             exclude_ids=exclude_ids,
+            _recent_capture=_recent_capture,
             include_cross_project=include_cross_project,
             _cross_moment=_cross_moment,
             _cross_ops_tokens=_cross_ops_tokens,

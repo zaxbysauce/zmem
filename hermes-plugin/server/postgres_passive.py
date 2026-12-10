@@ -23,12 +23,19 @@ class AuthorityDeadline(AuthorityUnavailable):
     """The remaining request budget expired."""
 
 
+class AuthorityOutcomeUnknown(AuthorityUnavailable):
+    """A connection failed during a durable operation's commit."""
+
+
 class PostgresPassiveAuthority:
     """A fixed-size worker and connection pool owned by one hub lifespan."""
 
     _WORKERS = 4
     _QUEUED = 8
     _MAX_OPERATION_SECONDS = 1.0
+    _MAX_RECENT_SECONDS = 30.0
+    _MANIFEST_PAGE_ROWS = 1024
+    _MANIFEST_MAX_PAGES = 64
 
     def __init__(self, conninfo: str, *, writer: bool = False) -> None:
         from psycopg import Error
@@ -48,14 +55,17 @@ class PostgresPassiveAuthority:
             self._projection_schema = prepare_projection_schema()
         self._role = "zmem_passive_writer" if writer else "zmem_passive_runtime"
         self._routines = (
-            ["zmem_passive.create_memory_v1(text,uuid,text,text,jsonb,timestamptz,uuid)"] if writer else [
-                "zmem_passive.snapshot_page_v1(text,text,uuid,integer)",
+            ["zmem_passive.create_memory_v1(text,uuid,text,text,jsonb,timestamptz,uuid)",
+             "zmem_passive.quarantine_memory_v1(text,uuid,text,text,jsonb,uuid)"] if writer else [
+                "zmem_passive.snapshot_page_v1(text,text,uuid,integer,boolean)",
+                "zmem_passive.manifest_page_v1(text,text,text[],uuid,integer)",
                 "zmem_passive.session_snapshot_v1(text,text,text,text)",
                 "zmem_passive.bind_session_v1(text,text,text,text,uuid,bigint,uuid[])",
                 "zmem_passive.revalidate_v1(text,text,uuid,bigint,uuid,bigint,jsonb)",
                 "zmem_passive.reserve_v1(text,text,text,text,jsonb,integer)",
                 "zmem_passive.ack_v1(text,uuid,boolean,text[])",
                 "zmem_passive.clear_session_v1(text,text,text,text,boolean,uuid)",
+                "zmem_passive.recent_v1(text,text,text[],uuid,bigint,uuid,bigint,jsonb,uuid[])",
             ]
         )
         self._routines.append("zmem_passive.authority_identity_v1()")
@@ -143,6 +153,20 @@ class PostgresPassiveAuthority:
             budget_s,
         )
 
+    async def quarantine_memory(
+        self, principal: str, operation: UUID, namespace: str, reason: str,
+        payload: dict, *, budget_s: float | None,
+    ) -> dict:
+        if self._bound_instance is None:
+            raise AuthorityUnavailable("PostgreSQL writer has no bound authority")
+        return await self._request(
+            lambda conn, expiry: self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.quarantine_memory_v1(%s, %s, %s, %s, %s::jsonb, %s)",
+                (principal, operation, namespace, reason, json.dumps(payload), self._bound_instance),
+            ),
+            budget_s,
+        )
+
     @staticmethod
     def _remaining(expires_at: float) -> float:
         remaining = expires_at - time.perf_counter()
@@ -158,21 +182,29 @@ class PostgresPassiveAuthority:
             raise AuthorityUnavailable("PostgreSQL passive authority returned an invalid result")
         return row[0]
 
-    def _execute(self, operation, expires_at: float):
+    def _execute(self, operation, expires_at: float, *, settle_commit: bool = False):
+        committing = False
         try:
             with self._pool.connection(timeout=self._remaining(expires_at)) as conn:
                 result = operation(conn, expires_at)
                 self._remaining(expires_at)
                 if isinstance(result, dict) and result.get("status") == "refused":
                     conn.rollback()
+                else:
+                    committing = settle_commit
                 return result
         except self._timeouts:
+            if committing:
+                raise AuthorityOutcomeUnknown("PostgreSQL commit outcome is unknown") from None
             raise AuthorityDeadline("PostgreSQL passive authority deadline exceeded") from None
         except self._database_errors:
+            if committing:
+                raise AuthorityOutcomeUnknown("PostgreSQL commit outcome is unknown") from None
             raise AuthorityUnavailable("PostgreSQL passive authority operation failed") from None
 
-    async def _request(self, operation, budget_s: float | None):
-        budget = self._MAX_OPERATION_SECONDS
+    async def _request(self, operation, budget_s: float | None, *, settle_commit: bool = False,
+                       max_seconds: float | None = None):
+        budget = self._MAX_OPERATION_SECONDS if max_seconds is None else max_seconds
         if budget_s is not None:
             budget = min(budget, budget_s)
         expires_at = time.perf_counter() + budget
@@ -180,13 +212,18 @@ class PostgresPassiveAuthority:
         if not self._slots.acquire(blocking=False):
             raise AuthorityBusy("PostgreSQL passive authority queue is full")
         try:
-            future = self._executor.submit(self._execute, operation, expires_at)
+            future = self._executor.submit(self._execute, operation, expires_at, settle_commit=settle_commit)
         except RuntimeError:
             self._slots.release()
             raise AuthorityUnavailable("PostgreSQL passive authority is closed") from None
         # Keep the admission slot until the database operation actually stops,
         # even if the request task is cancelled or reaches its deadline first.
         future.add_done_callback(lambda _: self._slots.release())
+        if settle_commit:
+            # The worker enforces the budget before commit. Once commit is in
+            # flight, wait for a definite result instead of returning a refusal
+            # while the worker can still make the credit durable.
+            return await asyncio.shield(asyncio.wrap_future(future))
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout=max(
                 0.0, expires_at - time.perf_counter()
@@ -218,6 +255,7 @@ class PostgresPassiveAuthority:
 
     def _snapshot(
         self, conn, expires_at: float, principal: str, namespace: str, consume_page,
+        *, manifest_scope=None, consume_manifest=None, include_expired: bool = False,
     ) -> tuple[UUID, int, UUID, int]:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         binding = None
@@ -225,8 +263,8 @@ class PostgresPassiveAuthority:
         for _ in range(512):
             page = self._fetch_json(
                 conn, expires_at,
-                "SELECT zmem_passive.snapshot_page_v1(%s, %s, %s, 128)",
-                (principal, namespace, after),
+                "SELECT zmem_passive.snapshot_page_v1(%s, %s, %s, 128, %s)",
+                (principal, namespace, after, include_expired),
             )
             if page.get("status") != "ready":
                 raise AuthorityUnavailable("PostgreSQL passive snapshot was refused")
@@ -246,16 +284,88 @@ class PostgresPassiveAuthority:
             binding = identity
             consume_page(rows)
             if following is None:
+                if manifest_scope is not None or consume_manifest is not None:
+                    if manifest_scope is None or consume_manifest is None:
+                        raise AuthorityUnavailable("PostgreSQL passive manifest scope is invalid")
+                    self._manifest(conn, expires_at, principal, namespace, manifest_scope,
+                                   binding, consume_manifest)
                 self._remaining(expires_at)
                 return binding
             after = following
         raise AuthorityUnavailable("PostgreSQL passive snapshot exceeded its row limit")
 
+    def _manifest(self, conn, expires_at, principal, namespace, scope, binding, consume_page):
+        """Capture scoped metadata in the caller's repeatable-read transaction."""
+        if (not isinstance(scope, (set, frozenset)) or not 1 <= len(scope) <= 128
+                or namespace not in scope or any(not isinstance(s, str) for s in scope)):
+            raise AuthorityUnavailable("PostgreSQL passive manifest scope is invalid")
+        after = None
+        # Metadata pages carry no content or vectors. Use larger pages while
+        # retaining the same total row ceiling to reduce database round trips.
+        for _ in range(self._MANIFEST_MAX_PAGES):
+            page = self._fetch_json(
+                conn, expires_at,
+                "SELECT zmem_passive.manifest_page_v1(%s, %s, %s, %s, %s)",
+                (principal, namespace, sorted(scope), after, self._MANIFEST_PAGE_ROWS),
+            )
+            try:
+                if (page.get("status") != "ready"
+                        or page["principal"] != principal or page["namespace"] != namespace
+                        or not isinstance(page["scope"], list) or set(page["scope"]) != scope
+                        or len(page["scope"]) != len(scope)):
+                    raise ValueError
+                identity = self._projection_identity(page)
+                if ((binding is not None and identity != binding)
+                        or (self._bound_instance is not None and identity[0] != self._bound_instance)):
+                    raise ValueError
+                rows = page["rows"]
+                if not isinstance(rows, list) or len(rows) > self._MANIFEST_PAGE_ROWS:
+                    raise ValueError
+                previous = after
+                for row in rows:
+                    if (not isinstance(row, dict) or set(row) != {
+                        "id", "namespace", "revision", "expires_at", "surfaced_count", "last_surfaced"
+                    } or row["namespace"] not in scope or type(row["revision"]) is not int
+                            or type(row["surfaced_count"]) is not int):
+                        raise ValueError
+                    current = UUID(row["id"])
+                    if previous is not None and current <= previous:
+                        raise ValueError
+                    previous = current
+                following = UUID(page["next"]) if page["next"] is not None else None
+                if following is not None and (not rows or following != previous):
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise AuthorityUnavailable("PostgreSQL passive manifest was invalid") from None
+            binding = identity
+            consume_page(rows)
+            if following is None:
+                return binding
+            after = following
+        raise AuthorityUnavailable("PostgreSQL passive manifest exceeded its row limit")
+
+    async def manifest(
+        self, principal: str, namespace: str, scope: frozenset[str], consume_page,
+        *, budget_s: float | None,
+    ) -> tuple[UUID, int, UUID, int]:
+        """Read the scoped version manifest without transferring memory text."""
+        if self._projection_type is None:
+            raise AuthorityUnavailable("the PostgreSQL writer cannot serve a manifest")
+
+        def get_manifest(conn, expiry):
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return self._manifest(conn, expiry, principal, namespace, scope, None, consume_page)
+
+        return await self._request(get_manifest, budget_s)
+
     async def snapshot(
         self, principal: str, namespace: str, consume_page, *, budget_s: float | None,
+        manifest_scope=None, consume_manifest=None,
     ) -> tuple[UUID, int, UUID, int]:
         return await self._request(
-            lambda conn, expiry: self._snapshot(conn, expiry, principal, namespace, consume_page),
+            lambda conn, expiry: self._snapshot(conn, expiry, principal, namespace, consume_page,
+                                                 manifest_scope=manifest_scope,
+                                                 consume_manifest=consume_manifest),
             budget_s,
         )
 
@@ -296,6 +406,61 @@ class PostgresPassiveAuthority:
                 raise AuthorityUnavailable("PostgreSQL passive selection was unavailable") from None
 
         return await self._request(project, budget_s)
+
+    async def select_recent(
+        self, principal: str, namespace: str, scope: frozenset[str], *, limit: int, budget_s: float | None,
+    ):
+        if self._projection_type is None:
+            raise AuthorityUnavailable("the PostgreSQL writer cannot serve recent reads")
+
+        def select(conn, expiry):
+            try:
+                with TemporaryDirectory(prefix="zmem-recent-projection-") as sidecar_dir:
+                    projection = self._projection_type(sidecar_dir, scope, schema_template=self._projection_schema)
+                    try:
+                        identity = self._snapshot(conn, expiry, principal, namespace, projection.stage,
+                                                  include_expired=True)
+                        envelope, selected = projection.select_recent(
+                            namespace=namespace, limit=limit, include_global="user:global" in scope,
+                        )
+                        return identity, envelope, selected
+                    finally:
+                        projection.close()
+            except self._projection_error:
+                raise AuthorityUnavailable("PostgreSQL recent selection was unavailable") from None
+
+        return await self._request(select, budget_s, max_seconds=self._MAX_RECENT_SECONDS)
+
+    async def admit_recent(
+        self, principal: str, namespace: str, scope: frozenset[str], identity,
+        envelope: dict, selected: list[dict], *, budget_s: float | None,
+    ) -> dict:
+        from storelib.evidence import EVIDENCE_ASSOCIATION_PAGE_MAX
+
+        visible = [UUID(row["id"]) for row in envelope["results"]]
+
+        def admit(conn, expiry):
+            result = self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.recent_v1(%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::uuid[])",
+                (principal, namespace, sorted(scope), *identity, json.dumps(selected), visible),
+            )
+            if result.get("status") != "verified":
+                return {"status": "refused", "reason": result.get("reason")}
+            evidence = result.get("evidence")
+            if not isinstance(evidence, dict) or evidence.keys() != {str(mid) for mid in visible}:
+                raise AuthorityUnavailable("PostgreSQL recent evidence was invalid")
+            rows = []
+            for row in envelope["results"]:
+                ids = evidence[row["id"]]
+                if not isinstance(ids, list) or len(ids) > EVIDENCE_ASSOCIATION_PAGE_MAX + 1 or any(
+                    not isinstance(evidence_id, str) for evidence_id in ids
+                ):
+                    raise AuthorityUnavailable("PostgreSQL recent evidence was invalid")
+                rows.append(dict(row, evidence_ids=ids[:EVIDENCE_ASSOCIATION_PAGE_MAX],
+                                 evidence_ids_truncated=len(ids) > EVIDENCE_ASSOCIATION_PAGE_MAX))
+            return {"status": "verified", "envelope": dict(envelope, results=rows)}
+
+        return await self._request(admit, budget_s, settle_commit=True, max_seconds=self._MAX_RECENT_SECONDS)
 
     async def admit_selection(
         self, principal: str, harness: str, session: str, namespace: str,

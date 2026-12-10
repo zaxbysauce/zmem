@@ -812,7 +812,7 @@ see `docs/CLOUD.md` for the off-tailnet runner tiers.
 ## PostgreSQL passive hub
 
 The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
-`session_start`, and `session_end` on a shared authority. Supply `reserve=true`
+`recent`, `session_start`, and `session_end` on a shared authority. Supply `reserve=true`
 for prefetch. Acknowledge a reservation after receiving the returned context.
 Hermes provider tool callers use `zmem_prefetch_ack` with the reservation ID
 returned by `zmem_session_start`. The
@@ -830,6 +830,7 @@ against the same database and in this order.
 2. `skills/memory/scripts/storelib/postgres_passive_projection_v1.sql`
 3. `skills/memory/scripts/storelib/postgres_passive_session_v1.sql`
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
+5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 
 Set `ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO` and
 `ZMEM_MCP_POSTGRES_WRITER_CONNINFO` to the corresponding libpq service
@@ -839,5 +840,8 @@ MCP listener on a non-loopback address. Keep database credentials in a protected
 libpq password or service configuration.
 
 The writer function accepts prepared records from the restricted writer role.
+The `recent` tool prepares its response and records retrieval credit in a database
+transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
+retry can credit the same read again.
 The PostgreSQL hub advertises its supported MCP tools in `hello`. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
