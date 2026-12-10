@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+- Auto-retain skips explicit instructions cut mid-sentence by a same-line
+  paste marker. A correction or decision survives through its last complete
+  sentence when that sentence qualifies on its own. An unpunctuated
+  same-line lead-in is treated as unfinished, and a period after an
+  abbreviation counts as a sentence end (#584).
+
 ## [0.167.1](https://github.com/zaxbysauce/zmem/compare/v0.167.0...v0.167.1) (2026-12-10)
 
 
