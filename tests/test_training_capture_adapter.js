@@ -543,7 +543,7 @@ test("detached capture fixture distinguishes stdin and action errors per child",
     const python = process.platform === "win32" ? "python" : "python3";
     const invoke = (action, input) => spawnSync(python, [capture, "--action", action], {
         input,
-        env: { ...process.env, ZMEM_CAPTURE_TEST_ROOT: root },
+        env: { ...process.env, ZMEM_CAPTURE_TEST_ROOT: root, PYTHONINTMAXSTRDIGITS: "4300" },
         encoding: "utf8",
         timeout: 3000,
     });
@@ -567,11 +567,19 @@ test("detached capture fixture distinguishes stdin and action errors per child",
         };
         assert.deepStrictEqual(read("snapshot"), snapshot);
 
+        const nested = "[".repeat(5000) + "0" + "]".repeat(5000);
+        const oversizedInteger = "9".repeat(5000);
         for (const [input, expected] of [
             ["", { stage: "stdin-json", bytesRead: 0, decoded: true, jsonOffset: 0 }],
             ["{", { stage: "stdin-json", bytesRead: 1, decoded: true, jsonOffset: 1 }],
             [Buffer.from([0xff]), { stage: "stdin-encoding", bytesRead: 1, decoded: false }],
             [snapshotInput, { stage: "action-mismatch", bytesRead: Buffer.byteLength(snapshotInput), decoded: true }],
+            [nested, {
+                stage: "stdin-json", bytesRead: nested.length, decoded: true, error: "RecursionError",
+            }],
+            [oversizedInteger, {
+                stage: "stdin-json", bytesRead: oversizedInteger.length, decoded: true, error: "ValueError",
+            }],
         ]) {
             const refused = invoke("observe", input);
             assert.strictEqual(refused.status, 2, refused.error?.message ?? refused.stderr);

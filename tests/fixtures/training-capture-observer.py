@@ -28,6 +28,8 @@ def inspect_input(raw, action):
         payload = json.loads(text)
     except json.JSONDecodeError as error:
         return {"stage": "stdin-json", "decoded": True, "jsonOffset": error.pos}
+    except (RecursionError, ValueError) as error:
+        return {"stage": "stdin-json", "decoded": True, "error": type(error).__name__}
     if not isinstance(payload, dict) or payload.get("action") != action:
         return {"stage": "action-mismatch", "decoded": True}
     return {"stage": "complete", "decoded": True}
