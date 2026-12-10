@@ -29,9 +29,9 @@ class LockError(RuntimeError):
 
 # The errno values that mean CONTENTION per platform branch: the lock is
 # held by another writer and a bounded retry is the correct response.
-# Windows ``msvcrt.locking`` reports a held-lock violation as EACCES
-# (winerror 33, ERROR_LOCK_VIOLATION) or EDEADLK; POSIX ``flock`` with
-# LOCK_NB raises BlockingIOError carrying EAGAIN/EWOULDBLOCK/EACCES.
+# Windows ``msvcrt.locking`` reports a held-lock violation as EACCES.
+# Nonblocking ``flock`` reports EWOULDBLOCK (often an alias for EAGAIN).
+# Retain EDEADLK from the Windows locking error set for compatibility.
 # EINTR is retryable the same way (the attempt was interrupted before it
 # could say anything about the lock).
 _CONTENTION_ERRNOS = frozenset((

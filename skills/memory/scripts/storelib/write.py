@@ -1096,7 +1096,17 @@ def _source_hash(source_ref: str) -> str:
               f"(staleness detection disabled for this memory)", file=sys.stderr)
         return ""
 
+def _managed_embedding_recovery(reason: str) -> str:
+    if reason == "imports_missing":
+        cause = ("Managed inference was skipped because the embeddings module could not be imported. "
+                 "Reinstall the plugin or fix the Python import path.")
+    else:
+        cause = "Check the configured managed provider or local runtime."
+    return f"{cause} Back up the store, then run reembed --all --profile managed --confirm."
+
+
 def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False,
+                                   managed: bool = False,
                                   diagnostic: dict | None = None) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
@@ -1124,10 +1134,11 @@ def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False
               "after backing up to rebuild the live vectors.", file=sys.stderr)
         return
     reason = (diagnostic or {}).get("reason")
-    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"}:
+    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"} or (
+        managed and reason == "imports_missing"
+    ):
         print(f"[zmem] WARNING: memory stored without a vector ({reason}). "
-              "Check the configured provider, back up the store, then run "
-              "reembed --all --profile managed --confirm.", file=sys.stderr)
+              f"{_managed_embedding_recovery(reason)}", file=sys.stderr)
         return
     if _embeddings:
         st = diagnostic
@@ -1195,8 +1206,7 @@ def _append_embedding_unavailable(warnings: list[dict], prepared: PreparedEmbedd
         return
     message = "Embedding unavailable; check the provider or local installation, then run reembed to backfill."
     if prepared.profile == "managed":
-        message = ("Embedding unavailable; restore the managed provider or local runtime, back up the store, "
-                   "then run reembed --all --profile managed --confirm.")
+        message = _managed_embedding_recovery(reason)
     warnings.append({"type": "embedding_unavailable", "reason": reason, "message": message})
 
 
@@ -2294,7 +2304,8 @@ def add_memory(
         # would consume the one-time flag on a no-op duplicate add). See
         # _warn_degraded_embeddings_once.
         if emb is None:
-            _warn_degraded_embeddings_once(content, diagnostic=_prepared_embedding.availability)
+            _warn_degraded_embeddings_once(content, managed=_prepared_embedding.profile == "managed",
+                                           diagnostic=_prepared_embedding.availability)
 
         conn.execute(
             """INSERT INTO memory
@@ -3550,7 +3561,8 @@ def update_memory(
             _prepared_embedding.profile
         ) if emb is not None else ""
         if emb is None:
-            _warn_degraded_embeddings_once(content_eff, diagnostic=_prepared_embedding.availability)
+            _warn_degraded_embeddings_once(content_eff, managed=_prepared_embedding.profile == "managed",
+                                           diagnostic=_prepared_embedding.availability)
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,

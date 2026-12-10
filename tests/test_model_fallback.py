@@ -889,7 +889,11 @@ class DegradedAddWarningTests(unittest.TestCase):
         self.assertIn("[zmem] added memory", r.stdout)
 
     def test_missing_runtime_add_warns_and_health_counts_row(self):
-        env = {**self.env, "ZMEM_DATA": self.tmp}
+        env = {
+            **self.env,
+            "ZMEM_DATA": self.tmp,
+            "ZMEM_WRITE_EMBEDDING_WORKER": "0",
+        }
         # Exercise the real local absence probe even on hosts with ONNX installed.
         driver = (
             "import sys\n"
@@ -964,6 +968,11 @@ class DegradedAddWarningTests(unittest.TestCase):
                     command = ("reembed --all --profile managed --confirm" if profile == "managed"
                                else "reembed to backfill")
                     self.assertIn(command, warnings[0]["message"])
+                    if profile == "managed" and reason == "imports_missing":
+                        self.assertIn(
+                            "Managed inference was skipped because the embeddings module could not be imported.",
+                            warnings[0]["message"],
+                        )
 
         warnings = []
         deferred = PreparedEmbedding("test note", "test note", "managed", None,

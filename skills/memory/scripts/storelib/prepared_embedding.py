@@ -201,6 +201,7 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
         vector = None
         status = None
         if content.strip() and embeddings_module is None:
+            # This path did not call the managed provider.
             status = _local_absence(None)
         elif content.strip():
             try:
