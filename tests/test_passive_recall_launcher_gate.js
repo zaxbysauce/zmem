@@ -61,6 +61,40 @@ try {
         assert.strictEqual(event.status, 0, event.stderr);
         assert.strictEqual(fs.existsSync(marker), true, `${tool} event bypassed the hook child`);
     }
+
+    const fixtureBroker = path.join(root, "skills", "memory", "scripts", "fleet", "broker_cli.py");
+    fs.mkdirSync(path.dirname(fixtureBroker), { recursive: true });
+    fs.writeFileSync(fixtureBroker, [
+        "import json, os, sys",
+        "from pathlib import Path",
+        "assert sys.argv[1:] == ['PreToolUse', '--await-delivery']",
+        "length = int(sys.stdin.buffer.readline())",
+        "payload = json.loads(sys.stdin.buffer.read(length))",
+        "assert payload['session_id'] == 'fixture session'",
+        "payload = {'additionalContext': os.environ['ZMEM_TEST_CONTEXT']}",
+        "print('<<<ZMEM_JSON>>>' + json.dumps(payload) + '<<<END>>>', flush=True)",
+        "answer = sys.stdin.buffer.read(1)",
+        "Path(os.environ['ZMEM_514_MARKER']).write_bytes(answer)",
+        "",
+    ].join("\n"), "utf8");
+
+    for (const [context, confirmation] of [["résumé for recall", "1"], ["é".repeat(5000), "0"]]) {
+        fs.unlinkSync(marker);
+        const reply = spawnSync(process.execPath, [launcher, "pretool-recall"], {
+            input: JSON.stringify({
+                session_id: "fixture session", tool_name: "Bash", tool_input: { command: "git stash pop" },
+            }),
+            env: { ...process.env, PLUGIN_ROOT: root, ZMEM_514_MARKER: marker,
+                ZMEM_TEST_CONTEXT: context, ZMEM_HOST: "codex", ZMEM_INJECT: "1", ZMEM_QUERY_CONTEXT: "1",
+                ZMEM_DATA: tmp, ZMEM_PYTHON: process.platform === "win32" ? "python" : "python3",
+                ZMEM_REMOTE_URL: "http://127.0.0.1:1/mcp" },
+            encoding: "utf8", timeout: 15000,
+        });
+        assert.strictEqual(reply.status, 0, reply.stderr);
+        const output = JSON.parse(reply.stdout).hookSpecificOutput.additionalContext;
+        assert.strictEqual(output === context, confirmation === "1");
+        assert.strictEqual(fs.readFileSync(marker, "utf8"), confirmation, "launcher delivery confirmation");
+    }
 } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
 }
