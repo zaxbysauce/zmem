@@ -222,7 +222,7 @@ def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
 
 
 def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
-             target_dim, marker, managed, profile, vec_create_sql, bump_generation, cleanup_stage):
+             target_dim, marker, managed, profile, vec_create_sql, bump_generation, finish_stage):
     """Check the baseline and publish every active representation in one transaction."""
     if conn.in_transaction:
         raise ManagedIndexError("managed rebuild lost its clean connection")
@@ -283,7 +283,7 @@ def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db
             if verified_count != count:
                 raise ManagedIndexError("managed native vector index membership mismatch")
         bump_generation(conn)
-        cleanup_stage()
+        finish_stage()
         conn.commit()
     except BaseException:
         conn.rollback()

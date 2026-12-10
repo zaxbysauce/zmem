@@ -324,7 +324,14 @@ class OlderClientOnNewerStoreTest(unittest.TestCase):
         self.assertIsInstance(res, WriteResult)
         self.assertEqual(len(res), 36)
         self.assertFalse(res.deduped)
-        self.assertEqual(res.warnings, [])
+        # A vectorless add may now report embedding_unavailable; that is
+        # independent of the forward-schema compatibility warning contract.
+        self.assertEqual(
+            [warning for warning in res.warnings
+             if warning.get("type") != "embedding_unavailable"],
+            [],
+        )
+        self.assertLessEqual(len(res.warnings), 1)
         row = conn.execute(
             "SELECT content FROM memory WHERE id=?", (str(res),)).fetchone()
         self.assertIn("simulated v12-lineage", row["content"])
