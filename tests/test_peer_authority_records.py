@@ -1,6 +1,7 @@
 """Public CLI preserving checks for peer claims and local obligations (#561)."""
 from __future__ import annotations
 
+from contextlib import closing
 import atexit
 import json
 import os
@@ -94,7 +95,7 @@ class PeerAuthorityRecordsTest(unittest.TestCase):
                    "--expires-at", "2099-01-01T00:00:00Z")
 
     def _query(self, path, sql, params=()):
-        with sqlite3.connect(path / "store.sqlite") as conn:
+        with closing(sqlite3.connect(path / "store.sqlite")) as conn:
             return conn.execute(sql, params).fetchall()
 
     def _ingest(self, path, source, peer):
