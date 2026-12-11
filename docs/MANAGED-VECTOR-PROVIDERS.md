@@ -138,20 +138,34 @@ keys.
 
 When a managed reranker is configured, `provider_space.reranker` carries its
 identity the same way (marker, revision, max tokens; `null` when no reranker
-is configured). The comparison harness scores the rendered final set through
-the configured reranker in shadow mode with `--rerank`; the arm record then
-carries `rerank_enabled`, the executed `reranker` identity, and
-`rerank_scored` (the rows actually scored). Shadow mode never reorders
-results — the original ranking is returned byte-for-byte and only the
-rank-delta record is written, so the comparison stays a measurement, not a
-behavior change.
+is configured). With `eval_locomo --rerank`, the comparison harness scores
+the hybrid arm's rendered final set through the configured managed reranker
+DIRECTLY in the measurement context and captures the returned ordering as a
+distinct scored outcome; production lanes keep their recorded-not-promoted
+shadow boundary untouched. The arm record separates requested
+(`rerank_requested`), armed (`rerank_enabled`), and executed
+(`rerank_status`: `executed` requires complete per-query coverage, `partial`
+reports `rerank_query_reasons` plus covered/total counts, `unavailable`
+carries the scorer's terminal `rerank_reason`, `not-run` covers lanes that
+did not arm — including runs with no managed reranker configured, which the
+lane refuses rather than falling back to the local scorer) and names the
+executed `reranker` identity only when scoring applied;
+`reranker_configured` stays a separate config fact. The reranked ordering is
+scored as its own `reranked` report beside the rendered one (null unless
+coverage was complete), `paired_reranked_vs_rendered` records the flips, and
+the latency samples include the scorer's wall time (the report's
+`latency_definition` declares the inclusion whenever reranker samples were
+measured).
 
 `doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
-(contacts the configured endpoint) and reports `verified` / `unreachable` /
-`failed` — an availability verdict that reflects reachability right now
-rather than the first-use enrollment event. The flag is informational; the
-doctor exit contract is unchanged. `store.py embedding-health --verify` offers
-the same on-demand re-verification from the store CLI.
+(contacts the configured endpoint) and reports `verified` / `failed` — an
+availability verdict that reflects the enrollment canary right now rather
+than the first-use, process-local enrollment event (`not-managed` on
+non-managed profiles; transport errors surface as `failed` unless the error
+detail itself carries refused/unreachable/timed-out wording, which reports
+`unreachable`). The flag is informational; the doctor exit contract is
+unchanged. `store.py embedding-health --verify` offers the same on-demand
+re-verification from the store CLI.
 
 `store.py stats` reports a per-model-revision membership census for live rows
 (count, blob count, missing native index entries per revision), and
@@ -163,7 +177,7 @@ output is unchanged.
 `eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
 comparison arm: each comparison arm in the report carries
 `embedding_profile` (the profile the worker actually pinned), `peak_rss_mb`,
-and `transfer_bytes`/`setup_bytes` costs alongside the existing p95 latency,
+and `ingest_bytes`/`setup_bytes` costs alongside the existing p95 latency,
 on identical tasks with identical token budgets. Without `--model-dir`, the
 hybrid arm defaults to the registered artifact-free `fake` profile so a
 hermetic comparison still exercises a distinct second identity; a real

@@ -21,6 +21,13 @@ sys.path.insert(0, str(SCRIPTS))
 
 class _Base(unittest.TestCase):
     def setUp(self):
+        # FC-14 (final critic round 2): the audit fixture DROPS memory_vec,
+        # which requires the sqlite-vec extension to have created it. Without
+        # the extension the seed crashes instead of degrading — skip visibly.
+        try:
+            import sqlite_vec  # noqa: F401
+        except ImportError:
+            self.skipTest("requires the sqlite-vec extension (fixture drops memory_vec)")
         self._tmp = tempfile.TemporaryDirectory(prefix="zmem-558-fc5-")
         scratch = Path(self._tmp.name)
         self.scratch = scratch

@@ -7,6 +7,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- Serve the configured managed model space to consumers: the hub handshake and
+  snapshot payloads carry a `provider_space` descriptor (plus the configured
+  reranker's identity under `provider_space.reranker`, null when unconfigured),
+  doctor and `embedding-health --verify` re-verify the enrolled backend on
+  demand, stats and `reembed --check` report index membership per model revision
+  (answering even when the native index is absent), and `eval_locomo
+  --embedding-profile` compares providers on identical tasks with per-arm
+  latency, memory, and ingest/setup costs (#558).
+- Let `eval_locomo --rerank` score the hybrid arm's rendered set through the
+  configured managed reranker as a distinct scored outcome; the arm record
+  separates requested/enabled/executed/partial reranker state and names the
+  executed identity only when scoring applied (#558).
+
 ### Fixed
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line
   paste marker. A correction or decision survives through its last complete
@@ -64,17 +78,6 @@ This candidate was retired before publication (#597).
 - Opt-in managed vector providers bind hub embeddings and reranking to pinned
   model spaces. Operators can enroll local CPU, GPU, or authenticated remote
   backends and rebuild or roll back the live vector index (#558).
-- Serve the configured managed model space to consumers: the hub handshake and
-  snapshot payloads carry a `provider_space` descriptor, doctor and
-  embedding-health re-verify the enrolled backend on demand, stats and
-  `reembed --check` report index membership per model revision (answering even
-  when the native index is absent), and `eval_locomo --embedding-profile`
-  compares providers on identical tasks with per-arm latency, memory, and
-  transfer/setup costs (#558).
-- Carry the managed reranker's identity in `provider_space.reranker` and let
-  `eval_locomo --rerank` score the hybrid arm's rendered set through the
-  configured reranker in shadow mode; the arm record names the executed
-  reranker and the rows actually scored (#558).
 - Give identified local automatic captures durable SQLite custody when vector
   preparation is temporarily unavailable. Replay uses the current model and
   commits an idempotency receipt with the memory effect (#477).

@@ -374,8 +374,23 @@ def retrieve(
                     lexical_executions = 0
                     rendered_peak_tokens = 0
                     rerank_scored = 0
-                    rerank_active = bool(rerank) and comparison_arm == "hybrid"
-                    rerank_reason = None
+                    rerank_blocked_reason = None
+                    if rerank and comparison_arm == "hybrid":
+                        # FC-13 (final critic round 2): the rerank lane is a
+                        # MANAGED-provider comparison feature. Without a
+                        # configured managed reranker the local-scorer
+                        # fallback could execute and report "executed" with
+                        # no identity — refuse instead of mislabeling.
+                        try:
+                            from managed_provider import configured as _mpc
+
+                            if _mpc("reranking") is None:
+                                rerank_blocked_reason = "no-managed-reranker"
+                        except Exception:  # noqa: BLE001
+                            rerank_blocked_reason = "no-managed-reranker"
+                    rerank_active = (bool(rerank) and comparison_arm == "hybrid"
+                                     and rerank_blocked_reason is None)
+                    rerank_reason = rerank_blocked_reason
                     rerank_query_reasons = {}
                     rerank_latency_samples_ms = []
                     reranked_by_query = {}

@@ -405,6 +405,40 @@ class RerankComparisonArmTest(_Base):
         finally:
             stub.stop()
 
+    def test_rerank_refused_without_managed_reranker(self):
+        # FC-13 (final critic round 2): with reranking:null the local-scorer
+        # fallback must NOT execute under the comparison lane — the arm
+        # reports not-run with the blocking reason instead of an executed
+        # rerank with no identity.
+        stub = _Stub()
+        try:
+            _, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import managed_provider as mp
+
+            config_path.write_text(json.dumps(
+                {**json.loads(config_path.read_text(encoding="utf-8")),
+                 "reranking": None}), encoding="utf-8")
+            mp._load_config.cache_clear()
+            import eval_locomo_store as els
+
+            history, queries, _ = _corpus_and_queries()
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="hybrid", model_dir=None, embedding_profile="fake",
+                rerank=True)
+            self.assertEqual(result.get("status"), "available")
+            self.assertIs(result.get("rerank_requested"), True)
+            self.assertIs(result.get("rerank_enabled"), False)
+            self.assertEqual(result.get("rerank_status"), "not-run")
+            self.assertEqual(result.get("rerank_reason"), "no-managed-reranker")
+            self.assertIsNone(result.get("reranker"))
+            self.assertIsNone(result.get("reranker_configured"))
+            self.assertEqual(stub.hits.get("rerank", 0), 0)
+        finally:
+            stub.stop()
+
     def test_non_hybrid_arm_reports_not_run(self):
         stub = _Stub()
         try:
