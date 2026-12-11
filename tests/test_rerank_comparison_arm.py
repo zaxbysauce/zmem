@@ -1,15 +1,18 @@
 """Issue #558 AC3 rerank comparison arm (owner in-scope ruling 2026-12-10).
 
-Exercises the shipped #125 cross-encoder seam through the comparison
-harness's --rerank lane against a REAL enrolled loopback reranker backend
-(kind-aware stub serving scalar logits), plus the managed reranker
-descriptor. Generic-CI safe: the embedding lane is the artifact-free fake
-profile, the reranker backend is a stdlib HTTP stub, no numpy/tokenizers.
+Exercises the restored rerank lane end to end against a REAL enrolled
+loopback reranker backend whose scores REVERSE the rendered order (so the
+reranked outcome is measurably different from the production rendered
+ordering), plus truthful execution-state labels (R8): requested vs enabled
+vs executed vs unavailable vs not-run. Generic-CI safe: the embedding lane
+is the artifact-free fake profile, the reranker backend is a stdlib HTTP
+stub, no numpy/tokenizers.
 """
 import _store_guard  # noqa: F401  (import runs the guard)
 import hashlib
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -18,10 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPTS = REPO / "skills" / "memory" / "scripts"
-STORE_SCRIPTS = REPO / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(REPO / "scripts"))
-sys.path.insert(0, str(STORE_SCRIPTS))
+sys.path.insert(0, str(REPO / "skills" / "memory" / "scripts"))
 
 TOKEN_ENV = "ZMEM558_RR_TOKEN"
 
@@ -40,31 +41,14 @@ def _space(family, revision):
     }
 
 
-def _identity(space):
-    import managed_provider as mp
-
-    return mp.ModelSpace(
-        space["revision"], space["revision"], space["model_sha256"],
-        space["tokenizer_sha256"], space["dimensions"], space["max_tokens"],
-        space["pooling"], space["normalization"], space["query_instruction"],
-        space["document_instruction"],
-    ).family and json.dumps(
-        dict(vars(mp.ModelSpace(
-            "reranking", space["revision"], space["model_sha256"],
-            space["tokenizer_sha256"], space["dimensions"], space["max_tokens"],
-            space["pooling"], space["normalization"], space["query_instruction"],
-            space["document_instruction"])), contract=1),
-        sort_keys=True, ensure_ascii=True, separators=(",", ":"))
-
-
 class _Stub:
-    """Kind-aware enrolled loopback backend: vectors for embedding kinds,
-    scalar logits for the rerank kind (sliced to the request count)."""
+    """Kind-aware enrolled loopback backend: fixed vectors for embedding
+    kinds; rerank scores derived from the document text so the beta note
+    outranks the alpha notes (the reversal the assertions need)."""
 
-    def __init__(self, rerank_logits):
-        self.rerank_logits = rerank_logits
+    def __init__(self, dead=False):
         self.hits = {"rerank": 0}
-        server = self
+        stub = self
 
         class _Handler(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -77,8 +61,13 @@ class _Stub:
                 kind = payload.get("kind", "query")
                 inputs = payload.get("inputs") or []
                 if kind == "rerank":
-                    server.hits["rerank"] = server.hits.get("rerank", 0) + 1
-                    outputs = server.rerank_logits[:max(1, len(inputs))]
+                    stub.hits["rerank"] = stub.hits.get("rerank", 0) + 1
+                    # Query-independent discriminator: note two/four score
+                    # high regardless of the query, so the reranked order
+                    # provably differs from the rendered order whenever the
+                    # rendered set holds two differently-scored rows.
+                    outputs = [1.0 if ("two" in pair[1] or "four" in pair[1])
+                               else 0.0 for pair in inputs]
                 else:
                     outputs = [[0.5] * 4 for _ in range(max(1, len(inputs)))]
                 body = json.dumps({
@@ -98,131 +87,87 @@ class _Stub:
             def log_message(self, *args):
                 pass
 
+        if dead:
+            # A bound-then-closed port: config parses, every request refuses.
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            self.url = f"http://127.0.0.1:{probe.getsockname()[1]}/backend"
+            probe.close()
+            self.httpd = None
+            return
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.daemon_threads = True
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self.thread.start()
-
-    @property
-    def url(self):
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         host, port = self.httpd.server_address
-        return f"http://{host}:{port}/backend"
+        self.url = f"http://{host}:{port}/backend"
 
     def stop(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        if self.httpd is not None:
+            self.httpd.shutdown()
+            self.httpd.server_close()
 
 
-class _Base(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory(prefix="zmem-558-rr-")
-        self.scratch = Path(self._tmp.name)
-        self._saved = {k: os.environ.get(k) for k in
-                       ("ZMEM_PROVIDER_CONFIG", TOKEN_ENV)}
-        # Rerank space: one scalar logit per (query, document) pair.
-        self.rerank_space = _space("reranking", "rr-stub-logit-v1")
-        self.logits = [0.9, 0.1, 0.5]
-        self.stub = _Stub(self.logits)
-        import managed_provider as mp
+def _write_config(scratch, stub_url):
+    import managed_provider as mp
 
-        mp._load_config.cache_clear()
-        rr_space_obj = mp.ModelSpace(
-            "reranking", self.rerank_space["revision"],
-            self.rerank_space["model_sha256"], self.rerank_space["tokenizer_sha256"],
-            self.rerank_space["dimensions"], self.rerank_space["max_tokens"],
-            self.rerank_space["pooling"], self.rerank_space["normalization"],
-            self.rerank_space["query_instruction"],
-            self.rerank_space["document_instruction"])
-        self.rerank_marker = rr_space_obj.marker
-        rr_fixture = {
-            "space": rr_space_obj.identity,
-            "reference": "issue-558 rerank-arm known-answer fixture",
-            "rerank": {"inputs": [["q", "d1"], ["q", "d2"]],
-                       "outputs": self.logits[:2]},
-        }
-        emb_space = _space("embedding", "rr-stub-emb-v1")
-        emb_space_obj = mp.ModelSpace(
-            "embedding", emb_space["revision"], emb_space["model_sha256"],
-            emb_space["tokenizer_sha256"], emb_space["dimensions"],
-            emb_space["max_tokens"], emb_space["pooling"],
-            emb_space["normalization"], emb_space["query_instruction"],
-            emb_space["document_instruction"])
-        emb_fixture = {
-            "space": emb_space_obj.identity,
-            "reference": "issue-558 rerank-arm embedding stanza",
-            "query": {"inputs": ["q one", "q two"], "outputs": [[0.5] * 4] * 2},
-            "document": {"inputs": ["d one", "d two"], "outputs": [[0.5] * 4] * 2},
-        }
-        rr_path = self.scratch / "rr-enrollment.json"
-        rr_bytes = json.dumps(rr_fixture).encode("utf-8")
-        rr_path.write_bytes(rr_bytes)
-        emb_path = self.scratch / "emb-enrollment.json"
-        emb_bytes = json.dumps(emb_fixture).encode("utf-8")
-        emb_path.write_bytes(emb_bytes)
-        config = {
-            "version": 1,
-            "embedding": {
-                "space": emb_space,
-                "backend": {
-                    "device": "remote", "url": self.stub.url,
-                    "token_env": TOKEN_ENV, "ca_file": None,
-                    "allow_private_http": True, "timeout_ms": 5000,
-                },
-                "fallback": None,
-                "fixture_path": str(emb_path),
-                "fixture_sha256": hashlib.sha256(emb_bytes).hexdigest(),
+    mp._load_config.cache_clear()
+    rr = _space("reranking", "rr-stub-logit-v1")
+    emb = _space("embedding", "rr-stub-emb-v1")
+    rr_obj = mp.ModelSpace(
+        "reranking", rr["revision"], rr["model_sha256"], rr["tokenizer_sha256"],
+        rr["dimensions"], rr["max_tokens"], rr["pooling"], rr["normalization"],
+        rr["query_instruction"], rr["document_instruction"])
+    emb_obj = mp.ModelSpace(
+        "embedding", emb["revision"], emb["model_sha256"], emb["tokenizer_sha256"],
+        emb["dimensions"], emb["max_tokens"], emb["pooling"], emb["normalization"],
+        emb["query_instruction"], emb["document_instruction"])
+    rr_fixture = {
+        "space": rr_obj.identity,
+        "reference": "issue-558 rerank-arm known-answer fixture",
+        # Matches the stub's live scoring rule (two/four -> 1.0, else 0.0).
+        "rerank": {"inputs": [["q", "note two"], ["q", "note one"]],
+                   "outputs": [1.0, 0.0]},
+    }
+    emb_fixture = {
+        "space": emb_obj.identity,
+        "reference": "issue-558 rerank-arm embedding stanza",
+        "query": {"inputs": ["q one", "q two"], "outputs": [[0.5] * 4] * 2},
+        "document": {"inputs": ["d one", "d two"], "outputs": [[0.5] * 4] * 2},
+    }
+    rr_path = scratch / "rr-enrollment.json"
+    rr_bytes = json.dumps(rr_fixture).encode("utf-8")
+    rr_path.write_bytes(rr_bytes)
+    emb_path = scratch / "emb-enrollment.json"
+    emb_bytes = json.dumps(emb_fixture).encode("utf-8")
+    emb_path.write_bytes(emb_bytes)
+    config = {
+        "version": 1,
+        "embedding": {
+            "space": emb,
+            "backend": {
+                "device": "remote", "url": stub_url,
+                "token_env": TOKEN_ENV, "ca_file": None,
+                "allow_private_http": True, "timeout_ms": 10000,
             },
-            "reranking": {
-                "space": self.rerank_space,
-                "backend": {
-                    "device": "remote", "url": self.stub.url,
-                    "token_env": TOKEN_ENV, "ca_file": None,
-                    "allow_private_http": True, "timeout_ms": 10000,
-                },
-                "fallback": None,
-                "fixture_path": str(rr_path),
-                "fixture_sha256": hashlib.sha256(rr_bytes).hexdigest(),
+            "fallback": None,
+            "fixture_path": str(emb_path),
+            "fixture_sha256": hashlib.sha256(emb_bytes).hexdigest(),
+        },
+        "reranking": {
+            "space": rr,
+            "backend": {
+                "device": "remote", "url": stub_url,
+                "token_env": TOKEN_ENV, "ca_file": None,
+                "allow_private_http": True, "timeout_ms": 10000,
             },
-        }
-        config_path = self.scratch / "provider.json"
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-        os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
-        os.environ[TOKEN_ENV] = "rr-stub-secret"
-
-    def tearDown(self):
-        self.stub.stop()
-        import managed_provider as mp
-
-        mp._load_config.cache_clear()
-        for key, value in self._saved.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        self._tmp.cleanup()
-
-
-class RerankerDescriptorTest(_Base):
-    def test_descriptor_returns_identity_fields(self):
-        import managed_provider as mp
-
-        desc = mp.reranker_descriptor()
-        self.assertIsNotNone(desc)
-        self.assertEqual(desc["marker"], self.rerank_marker)
-        self.assertEqual(desc["revision"], "rr-stub-logit-v1")
-        self.assertEqual(desc["max_tokens"], 128)
-        self.assertNotIn("url", desc)
-        self.assertNotIn("token_env", desc)
-
-    def test_descriptor_none_when_unconfigured(self):
-        import managed_provider as mp
-
-        config_path = Path(os.environ["ZMEM_PROVIDER_CONFIG"])
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        config["reranking"] = None
-        config_path.write_text(json.dumps(config), encoding="utf-8")
-        mp._load_config.cache_clear()
-        self.assertIsNone(mp.reranker_descriptor())
+            "fallback": None,
+            "fixture_path": str(rr_path),
+            "fixture_sha256": hashlib.sha256(rr_bytes).hexdigest(),
+        },
+    }
+    config_path = scratch / "provider.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    return rr_obj, config_path
 
 
 def _corpus_and_queries():
@@ -242,41 +187,165 @@ def _corpus_and_queries():
         {"id": "aaaa2222-2222-4222-8222-222222222222", "question": "beta review",
          "namespace": "project:rr"},
     ]
-    return history, queries
+    content_by_id = {t["id"]: t["text"] for t in history}
+    return history, queries, content_by_id
+
+
+class _Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="zmem-558-rr-")
+        self.scratch = Path(self._tmp.name)
+        self._saved = {k: os.environ.get(k) for k in
+                       ("ZMEM_PROVIDER_CONFIG", TOKEN_ENV,
+                        "ZMEM_STORE", "ZMEM_DATA", "ZMEM_EMBED_PROFILE")}
+
+    def tearDown(self):
+        import managed_provider as mp
+
+        mp._load_config.cache_clear()
+        for key, value in self._saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._tmp.cleanup()
+
+
+class RerankerDescriptorTest(_Base):
+    def test_descriptor_configured_and_none(self):
+        stub = _Stub()
+        try:
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(
+                _write_config(self.scratch, stub.url)[1])
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import managed_provider as mp
+
+            desc = mp.reranker_descriptor()
+            self.assertIsNotNone(desc)
+            self.assertEqual(desc["revision"], "rr-stub-logit-v1")
+            self.assertEqual(set(desc), {"marker", "revision", "max_tokens"})
+            config_path = Path(os.environ["ZMEM_PROVIDER_CONFIG"])
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config["reranking"] = None
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            mp._load_config.cache_clear()
+            self.assertIsNone(mp.reranker_descriptor())
+        finally:
+            stub.stop()
 
 
 class RerankComparisonArmTest(_Base):
-    def test_rerank_arm_scores_through_managed_stub(self):
-        import eval_locomo_store as els
+    def test_rerank_arm_scores_and_compares(self):
+        stub = _Stub()
+        try:
+            marker, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import eval_locomo_store as els
 
-        history, queries = _corpus_and_queries()
-        result = els.retrieve_comparison_arm(
-            history, queries, top_k=3, token_budget=400,
-            arm="hybrid", model_dir=None, embedding_profile="fake",
-            rerank=True)
-        self.assertEqual(result.get("status"), "available",
-                         result.get("unavailable_reason"))
-        self.assertIs(result.get("rerank_enabled"), True)
-        self.assertEqual(result.get("reranker"), {
-            "marker": self.rerank_marker,
-            "revision": "rr-stub-logit-v1",
-            "max_tokens": 128,
-        })
-        self.assertGreater(result.get("rerank_scored") or 0, 0)
-        self.assertGreater(self.stub.hits.get("rerank", 0), 0)
+            history, queries, content_by_id = _corpus_and_queries()
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="hybrid", model_dir=None, embedding_profile="fake",
+                rerank=True)
+            self.assertEqual(result.get("status"), "available",
+                             result.get("unavailable_reason"))
+            self.assertIs(result.get("rerank_requested"), True)
+            self.assertIs(result.get("rerank_enabled"), True)
+            self.assertEqual(result.get("rerank_status"), "executed")
+            self.assertEqual(result.get("rerank_reason"), "applied")
+            executed = result.get("reranker")
+            self.assertIsNotNone(executed)
+            self.assertEqual(executed["marker"], marker.marker)
+            self.assertEqual(result.get("reranker_configured"), executed)
+            self.assertGreater(result.get("rerank_scored") or 0, 0)
+            samples = result.get("rerank_latency_samples_ms") or []
+            self.assertTrue(samples and all(s > 0 for s in samples))
+            # R7: the reranked ordering differs from the rendered ordering
+            # and leads with the stub's high-scored note (two/four).
+            reranked_by_query = {o["id"]: o.get("reranked_ids")
+                                 for o in result.get("observations", [])}
+            flipped = 0
+            for obs in result.get("observations", []):
+                reranked = obs.get("reranked_ids") or []
+                rendered = obs.get("rendered_ids") or []
+                if not reranked:
+                    continue
+                if reranked != rendered:
+                    flipped += 1
+                self.assertIn(("two" in content_by_id[reranked[0]])
+                              or ("four" in content_by_id[reranked[0]]), (True,))
+            self.assertGreater(flipped, 0)
+            self.assertGreater(stub.hits.get("rerank", 0), 0)
+        finally:
+            stub.stop()
 
     def test_control_arm_without_rerank(self):
-        import eval_locomo_store as els
+        stub = _Stub()
+        try:
+            _, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import eval_locomo_store as els
 
-        history, queries = _corpus_and_queries()
-        result = els.retrieve_comparison_arm(
-            history, queries, top_k=3, token_budget=400,
-            arm="hybrid", model_dir=None, embedding_profile="fake")
-        self.assertEqual(result.get("status"), "available",
-                         result.get("unavailable_reason"))
-        self.assertIs(result.get("rerank_enabled"), False)
-        self.assertIsNone(result.get("reranker"))
-        self.assertEqual(result.get("rerank_scored"), 0)
+            history, queries, _ = _corpus_and_queries()
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="hybrid", model_dir=None, embedding_profile="fake")
+            self.assertEqual(result.get("status"), "available")
+            self.assertIs(result.get("rerank_requested"), False)
+            self.assertIs(result.get("rerank_enabled"), False)
+            self.assertIsNone(result.get("rerank_status"))
+            self.assertIsNone(result.get("reranker"))
+            self.assertIsNone(result.get("reranker_configured"))
+            self.assertEqual(result.get("rerank_scored"), 0)
+        finally:
+            stub.stop()
+
+    def test_dead_reranker_reports_unavailable(self):
+        stub = _Stub(dead=True)
+        try:
+            _, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import eval_locomo_store as els
+
+            history, queries, _ = _corpus_and_queries()
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="hybrid", model_dir=None, embedding_profile="fake",
+                rerank=True)
+            self.assertEqual(result.get("status"), "available",
+                             result.get("unavailable_reason"))
+            self.assertEqual(result.get("rerank_status"), "unavailable")
+            self.assertEqual(result.get("rerank_reason"), "load-error")
+            self.assertIsNone(result.get("reranker"))
+            self.assertIsNotNone(result.get("reranker_configured"))
+            self.assertEqual(result.get("rerank_scored"), 0)
+            self.assertTrue(result.get("rerank_latency_samples_ms"))
+        finally:
+            stub.stop()
+
+    def test_non_hybrid_arm_reports_not_run(self):
+        stub = _Stub()
+        try:
+            _, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            import eval_locomo_store as els
+
+            history, queries, _ = _corpus_and_queries()
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="lexical", model_dir=None, embedding_profile="fake",
+                rerank=True)
+            self.assertEqual(result.get("status"), "available")
+            self.assertIs(result.get("rerank_requested"), True)
+            self.assertIs(result.get("rerank_enabled"), False)
+            self.assertEqual(result.get("rerank_status"), "not-run")
+            self.assertIsNone(result.get("reranker"))
+        finally:
+            stub.stop()
 
 
 if __name__ == "__main__":

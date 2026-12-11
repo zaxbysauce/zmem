@@ -247,6 +247,28 @@ def _comparison_report(
         candidate_report = score_run(questions, answers, candidate_observations)
         top_k_report = score_run(questions, answers, top_k_observations)
         rendered_report = score_run(questions, answers, rendered_observations)
+        # Issue #558 AC3 (owner in-scope ruling): the reranked ordering is a
+        # distinct comparison outcome — scored by the same scorer over the
+        # same tasks/budget whenever the rerank lane actually executed;
+        # explicitly null otherwise (never a silent copy of the rendered
+        # report).
+        rerank_executed = (status == "available"
+                           and result.get("rerank_status") == "executed")
+        reranked_observations = []
+        for query in queries:
+            row = rows_by_id.get(query["id"], {})
+            reranked_obs = {
+                "id": query["id"],
+                "retrieved_ids": (row.get("reranked_ids", [])
+                                  if rerank_executed else []),
+                "injection_filtered": row.get("injection_filtered", 0),
+            }
+            answer = responses.get(query["id"])
+            if answer is not None:
+                reranked_obs["answer"] = answer["answer"]
+            reranked_observations.append(reranked_obs)
+        reranked_report = (score_run(questions, answers, reranked_observations)
+                           if rerank_executed else None)
         reports[name] = {
             "candidate": candidate_report,
             "top_k": top_k_report,
@@ -260,9 +282,14 @@ def _comparison_report(
             # report can never name a provider the arm did not run.
             "embedding_profile": result.get("embedding_profile"),
             "space_marker": result.get("space_marker"),
+            "rerank_requested": result.get("rerank_requested"),
             "rerank_enabled": result.get("rerank_enabled"),
+            "rerank_status": result.get("rerank_status"),
+            "rerank_reason": result.get("rerank_reason"),
             "reranker": result.get("reranker"),
+            "reranker_configured": result.get("reranker_configured"),
             "rerank_scored": result.get("rerank_scored"),
+            "rerank_latency_samples_ms": result.get("rerank_latency_samples_ms"),
             "peak_rss_mb": result.get("peak_rss_mb"),
             "ingest_bytes": result.get("ingest_bytes"),
             "setup_bytes": result.get("setup_bytes"),
@@ -271,13 +298,16 @@ def _comparison_report(
             "candidate_counts": candidate_report["counts"],
             "top_k_counts": top_k_report["counts"],
             "rendered_counts": rendered_report["counts"],
+            "reranked_counts": (reranked_report or {}).get("counts"),
             "candidate_complete": candidate_report["counts"]["evidence_all"],
             "top_k_complete": top_k_report["counts"]["evidence_all"],
             "rendered_complete": rendered_report["counts"]["evidence_all"],
+            "reranked": reranked_report,
             "latency_ms": {"p50": None, "p95": None},
             "latency_definition": (
                 "passive for-injection recall plus production gate and budget admission; "
                 "excludes indexing and the active candidate/top-k pass"
+                + ("; includes the reranker scoring call" if rerank_executed else "")
             ),
             "status": status,
         }
@@ -312,6 +342,14 @@ def _comparison_report(
             arm_outputs[name]["paired_rendered_vs_lexical"] = paired_flips(
                 reports["lexical"]["rendered"]["items"], reports[name]["rendered"]["items"],
             )
+            if (arm_outputs[name].get("rerank_status") == "executed"
+                    and arm_outputs[name].get("reranked") is not None):
+                # Issue #558 AC3: the reranked ordering compared pair-wise
+                # against the production rendered ordering.
+                arm_outputs[name]["paired_reranked_vs_rendered"] = paired_flips(
+                    reports[name]["rendered"]["items"],
+                    arm_outputs[name]["reranked"]["items"],
+                )
 
     paired_by_category = {}
     categories = sorted({row["category"] for row in lexical_items})

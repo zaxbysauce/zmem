@@ -31,15 +31,6 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
-def _shadow_line_count(path) -> int:
-    """Lines in the cross-encoder shadow log; 0 when absent (issue #558)."""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return sum(1 for _ in fh)
-    except OSError:
-        return 0
-
-
 def _peak_rss_mb() -> float:
     """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
 
@@ -383,6 +374,10 @@ def retrieve(
                     lexical_executions = 0
                     rendered_peak_tokens = 0
                     rerank_scored = 0
+                    rerank_active = bool(rerank) and comparison_arm == "hybrid"
+                    rerank_reason = None
+                    rerank_latency_samples_ms = []
+                    reranked_by_query = {}
                     for query in queries:
                         namespace = query["namespace"]
                         envelope_output = StringIO()
@@ -455,24 +450,37 @@ def retrieve(
                                         f"LoCoMo rendered rows escaped sample scope for {query['id']}"
                                     )
                                 rendered_ids.append(row["id"])
-                            if rerank:
+                            if rerank_active:
                                 # Issue #558 AC3 (owner in-scope ruling): score
                                 # the rendered final set through the shipped
-                                # #125 seam (shadow mode — the original order is
-                                # returned byte-for-byte); the rank-delta lines
-                                # land in ${ZMEM_DATA}/cross-encoder-shadow.jsonl
-                                # and the count is the arm's scored-row fact.
+                                # cross-encoder scorer DIRECTLY — the harness is
+                                # a measurement context, so the re-ranked order
+                                # is captured as a distinct comparison outcome
+                                # (production lanes keep the recorded-not-
+                                # promoted shadow boundary). The call's wall
+                                # time joins this query's latency sample so p95
+                                # is reranker-inclusive; the terminal reason and
+                                # scored-row count state the execution truth
+                                # (maybe_rerank degrades unconditionally and
+                                # never raises).
                                 rerank_rows = [
                                     {"id": row["id"], "content": stored[row["id"]][1]}
                                     for row in rendered_rows
                                 ]
-                                shadow_path = (Path(os.environ["ZMEM_DATA"])
-                                               / "cross-encoder-shadow.jsonl")
-                                shadow_before = _shadow_line_count(shadow_path)
-                                recall.rerank_final_injection_set(
-                                    query["question"], rerank_rows)
-                                rerank_scored += max(
-                                    0, _shadow_line_count(shadow_path) - shadow_before)
+                                rerank_elapsed_ms = 0.0
+                                with recall._ce_capture_reason() as rerank_sink:
+                                    rerank_started = time.perf_counter()
+                                    scored_rows = recall._cross_maybe_rerank(
+                                        query["question"], rerank_rows)
+                                    rerank_elapsed_ms = (
+                                        (time.perf_counter() - rerank_started) * 1000.0)
+                                rerank_reason = (rerank_sink[-1]
+                                                 if rerank_sink else None)
+                                rerank_latency_samples_ms.append(rerank_elapsed_ms)
+                                rerank_scored += (len(scored_rows)
+                                                  if rerank_reason == "applied" else 0)
+                                reranked_by_query[query["id"]] = [
+                                    row["id"] for row in scored_rows]
                             arm_stats = envelope.get("arms", {})
                             fts_stats = arm_stats.get("fts", {}) if isinstance(arm_stats, dict) else {}
                             executions = fts_stats.get("executions", 1)
@@ -485,8 +493,16 @@ def retrieve(
                                 rendered_tokens=rendered_tokens,
                                 lexical_executions=executions,
                             )
-                            observation["latency_ms"] = elapsed_ms
-                            latency_samples_ms.append(elapsed_ms)
+                            if rerank_active and rerank_reason == "applied":
+                                observation["reranked_ids"] = reranked_by_query.get(
+                                    query["id"], [])
+                            # R7: the per-query latency sample is
+                            # reranker-inclusive — the scoring call's wall time
+                            # joins the sample whenever the rerank lane ran.
+                            query_latency_ms = elapsed_ms + (
+                                rerank_elapsed_ms if rerank_active else 0.0)
+                            observation["latency_ms"] = query_latency_ms
+                            latency_samples_ms.append(query_latency_ms)
                             candidate_peak = max(candidate_peak, score_state["count"])
                             lexical_executions = max(lexical_executions, executions)
                             rendered_peak_tokens = max(rendered_peak_tokens, rendered_tokens)
@@ -499,7 +515,6 @@ def retrieve(
                     if comparison_arm is None:
                         return observations
                     executed_marker = None
-                    executed_reranker = None
                     if profile == "managed":
                         try:
                             from managed_provider import selected_embedding as _sel
@@ -507,13 +522,28 @@ def retrieve(
                             executed_marker = _sel().space.marker
                         except Exception:  # noqa: BLE001
                             executed_marker = None
+                    configured_reranker = None
                     if rerank:
+                        # R8: the configured identity is a CONFIG fact, kept
+                        # separate from the executed reranker below.
                         try:
                             from managed_provider import reranker_descriptor as _rrd
 
-                            executed_reranker = _rrd()
+                            configured_reranker = _rrd()
                         except Exception:  # noqa: BLE001
-                            executed_reranker = None
+                            configured_reranker = None
+                    if rerank and not rerank_active:
+                        rerank_status = "not-run"
+                    elif rerank_active:
+                        rerank_status = ("executed"
+                                         if rerank_reason == "applied"
+                                         and rerank_scored > 0
+                                         else "unavailable")
+                    else:
+                        rerank_status = None
+                    executed_reranker = (configured_reranker
+                                         if rerank_status == "executed"
+                                         else None)
                     return {
                         "status": "available",
                         "observations": observations,
@@ -524,9 +554,14 @@ def retrieve(
                         # peak RSS are the arm's own cost facts.
                         "embedding_profile": profile,
                         "space_marker": executed_marker,
-                        "rerank_enabled": rerank,
+                        "rerank_requested": rerank,
+                        "rerank_enabled": rerank_active,
+                        "rerank_status": rerank_status,
+                        "rerank_reason": rerank_reason,
                         "reranker": executed_reranker,
+                        "reranker_configured": configured_reranker,
                         "rerank_scored": rerank_scored,
+                        "rerank_latency_samples_ms": rerank_latency_samples_ms,
                         "ingest_bytes": source.stat().st_size,
                         "setup_bytes": (
                             (Path(models_dir) / "minilm.onnx").stat().st_size
