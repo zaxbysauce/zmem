@@ -5,14 +5,17 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.169.0](https://github.com/zaxbysauce/zmem/compare/v0.168.0...v0.169.0) (2026-12-11)
-
-
-### Features
-
-* **fleet:** add PostgreSQL passive authority and scoped MCP capture ([#599](https://github.com/zaxbysauce/zmem/issues/599)) ([882859c](https://github.com/zaxbysauce/zmem/commit/882859c30d4d6bc50f06658daa1aa4aa1b51f301)), closes [#557](https://github.com/zaxbysauce/zmem/issues/557)
-
 ## [Unreleased]
+
+### Fixed
+
+- Auto-retain skips explicit instructions cut mid-sentence by a same-line
+  paste marker. A correction or decision survives through its last complete
+  sentence when that sentence qualifies on its own. An unpunctuated
+  same-line lead-in is treated as unfinished, and a period after an
+  abbreviation counts as a sentence end (#584).
+
+## [0.169.0](https://github.com/zaxbysauce/zmem/compare/v0.168.0...v0.169.0) (2026-12-11)
 
 ### Added
 
@@ -27,11 +30,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   cleared by PreCompact (#557).
 - Keep idle SessionEnd read-only. Include rendered delivery receipts when
   purging memory from SQLite stores and backups (#557).
-- Auto-retain skips explicit instructions cut mid-sentence by a same-line
-  paste marker. A correction or decision survives through its last complete
-  sentence when that sentence qualifies on its own. An unpunctuated
-  same-line lead-in is treated as unfinished, and a period after an
-  abbreviation counts as a sentence end (#584).
+- Reject PostgreSQL association updates for unchanged memories and enforce the
+  per-session cap on concurrent SQLite delivery reservations (#599).
 
 ## [0.168.0](https://github.com/zaxbysauce/zmem/compare/v0.167.1...v0.168.0) (2026-12-11)
 
