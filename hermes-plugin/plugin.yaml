@@ -1,5 +1,5 @@
 name: zmem
-version: 0.168.0
+version: 0.169.0
 description: >-
   ZMem — shared cross-session memory for the whole fleet via one canonical
   store. MemoryProvider with passive no-bump prefetch + explicit memory tools,
