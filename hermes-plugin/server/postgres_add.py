@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 from storelib import subject, write
 from storelib.scoped_add import neighbor_tags, plan_add
 
+_GRAPH_PAYLOAD_BYTES = 8 * 1024 * 1024
+
 
 def _entity_set(memory_id, content, tags, namespace):
     from storelib.entity import extract_entities
@@ -133,6 +135,7 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         if expiry_class is not None:
             projection["expiry_class"] = expiry_class
         sets = [_entity_set(mid, content, tags, namespace)]
+        graph_bytes = len(json.dumps(sets[0]).encode())
         propagated = subject.without_derived_capture_tags(tags).strip()
         for neighbor in plan["neighbors"]:
             other = neighbor["id"]
@@ -146,8 +149,13 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                 base = {"tags": fields.get("tags") or "", "type": fields.get("type", "fact")}
                 merged = neighbor_tags(tags, type_, base)
                 if merged != base["tags"]:
-                    changes.append({"id": other, "tags": merged})
-                    sets.append(_entity_set(other, candidate["content"], merged, namespace))
+                    changed = {"id": other, "tags": merged}
+                    entities = _entity_set(other, candidate["content"], merged, namespace)
+                    graph_bytes += len(json.dumps(changed).encode()) + len(json.dumps(entities).encode())
+                    if graph_bytes > _GRAPH_PAYLOAD_BYTES:
+                        raise ValueError("PostgreSQL add graph payload is too large")
+                    changes.append(changed)
+                    sets.append(entities)
         write._conditional_opposition_notice(content, warnings, lambda: reversed(notices))
         write._phrasing_advisory(type_, content, warnings)
         outcome = "stored"

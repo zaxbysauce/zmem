@@ -6,8 +6,10 @@ import sqlite3
 import struct
 import sys
 from contextlib import closing
+from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skills" / "memory" / "scripts"))
+from storelib.passive_projection import PassiveProjection
 from storelib.scoped_add import plan_add, sqlite_candidates
 
 
@@ -59,6 +61,25 @@ def main():
              for index in range(1, 4201))
     assert plan(large)["keeper_id"] is None
     print("PASS_SCOPED_ADD_UNIQUE_EXACT_TIE_ISOLATION_AND_STREAMING", flush=True)
+
+    metadata = {"type": "fact", "tags": "", "confidence": 0.9, "signal": "test",
+                "valid_from": "2026-01-01T00:00:00Z", "ingestion_ts": "2026-01-01T00:00:00Z",
+                "taint": "trusted_internal"}
+    namespace = "project:recent-order"
+    older = "00000000-0000-0000-0000-000000000099"
+    newer = "00000000-0000-0000-0000-000000000001"
+    with TemporaryDirectory(prefix="zmem557-ordinary-recent-") as scratch:
+        with closing(PassiveProjection(scratch, frozenset({namespace}))) as projection:
+            projection.stage([
+                {"id": memory_id, "add_order": ordinal, "namespace": namespace, "content": content,
+                 "revision": 1, "surfaced_count": 0, "last_surfaced": None, "projection": metadata}
+                for memory_id, ordinal, content in (
+                    (newer, 2, "Newly ingested record"), (older, 1, "Previously ingested record"))
+            ])
+            recent, selected = projection.select_recent(namespace=namespace, limit=2, include_global=False)
+            assert [row["id"] for row in recent["results"]] == [newer, older], recent
+            assert [row["id"] for row in selected] == [newer, older], selected
+    print("PASS_ORDINARY_RECENT_USES_AUTHORITY_INGESTION_ORDER", flush=True)
 
 
 if __name__ == "__main__":

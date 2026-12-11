@@ -5851,7 +5851,7 @@ def _recent_one_tier(
     elif stable_ties:
         order_clause = "ingestion_ts DESC, id"
     else:
-        order_clause = "ingestion_ts DESC"
+        order_clause = "ingestion_ts DESC, rowid DESC"
     rows = conn.execute(
         f"""SELECT rowid, id, namespace, type, content, tags, source_ref, source_hash,
                   confidence, signal, valid_from, ingestion_ts, last_retrieved,
@@ -6794,7 +6794,7 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
     rows = [dict(r) for r in conn.execute(
         f"SELECT id, namespace, type, content, source_ref, tags, confidence, "
         f"signal, superseded_at FROM memory {where} "
-        f"ORDER BY ingestion_ts DESC, rowid DESC LIMIT ?",
+        f"ORDER BY ingestion_ts DESC LIMIT ?",
         params,
     ).fetchall()]
     # Issue #459: read-time identity guard over every entity_card row
