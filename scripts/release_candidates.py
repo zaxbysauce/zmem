@@ -18,7 +18,11 @@ MANAGED_MANIFEST = ".release-please-manifest.json"
 BOOTSTRAP_VERSION = "0.165.0"
 # A reviewed recovery PR may record an abandoned version and its exact
 # first-parent commit here. The version remains consumed in managed history.
-RETIRED_CANDIDATES: tuple[tuple[str, str], ...] = ()
+RETIRED_CANDIDATES: tuple[tuple[str, str], ...] = (
+    # PR #596 shipped mismatched DeepSeek evidence. The publisher verifies
+    # that exact commit, and v0.167.2 was never tagged or released.
+    ("f35535a755cbef759c74e15c655666b2b54ac51d", "0.167.2"),
+)
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 MAX_METADATA_BYTES = 1024 * 1024

@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID
 
 from psycopg import sql
-from psycopg.errors import InsufficientPrivilege
+from psycopg.errors import InsufficientPrivilege, InvalidParameterValue
 
 
 SQL = Path(__file__).resolve().parents[2] / "skills/memory/scripts/storelib"
@@ -38,7 +38,8 @@ def run(owner, connect):
     owner.execute("SET ROLE zmem_passive_owner")
     try:
         for name in ("postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
-                     "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql"):
+                     "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql",
+                     "postgres_passive_add_v1.sql"):
             owner.execute((SQL / name).read_text(encoding="utf-8"))
     except Exception:
         owner.execute("ROLLBACK")
@@ -141,4 +142,39 @@ def run(owner, connect):
     elapsed = sorted(seconds for _, seconds in results)
     print(json.dumps({"writers": COUNT, "durable_rows": len(ids), "credited_rows": sum(expected.values()),
                       "write_statement_p95_ms": round(elapsed[60] * 1000, 2)}), flush=True)
+    # Exercise the installed ordinary-add routines from the restricted writer
+    # role. The first graph error occurs after the receipt/memory inserts.
+    with connect(WRITER, passwords[WRITER]) as client:
+        instance = UUID(client.execute(
+            "SELECT zmem_passive.authority_identity_v1()",
+        ).fetchone()[0]["instance"])
+        operation, memory_id = UUID(int=10010), UUID(int=10011)
+        fingerprint = b"r" * 32
+        params = (PRINCIPAL, SCOPE, instance, operation, fingerprint)
+        response = {"result": "stored", "id": str(memory_id)}
+        finish = (
+            "SELECT zmem_passive.finish_add_v1(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,"
+            "%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb)"
+        )
+        def arguments(sets):
+            return (*params, memory_id, "ordinary add fixture", metadata, None, None, None,
+                    "[]", json.dumps(sets), "[]", json.dumps(response))
+
+        try:
+            client.execute(finish, arguments([]))
+        except InvalidParameterValue:
+            pass
+        else:
+            raise AssertionError("invalid graph unexpectedly committed ordinary add")
+        assert owner.execute("SELECT 1 FROM zmem_passive.memory WHERE id=%s", (memory_id,)).fetchone() is None
+        assert owner.execute("SELECT 1 FROM zmem_passive.write_receipt WHERE operation_id=%s",
+                             (operation,)).fetchone() is None
+        expected = {"status": "committed", "response": response}
+        valid = arguments([{"memory_id": str(memory_id), "entities": []}])
+        assert client.execute(finish, valid).fetchone()[0] == expected
+        assert client.execute(finish, valid).fetchone()[0] == expected
+        wrong_scope = (PRINCIPAL, GLOBAL, instance, operation, fingerprint)
+        assert client.execute("SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)",
+                              wrong_scope).fetchone()[0] == REFUSED
+
     print("PASS_POSTGRES_PASSIVE_SHARED_WRITERS", flush=True)

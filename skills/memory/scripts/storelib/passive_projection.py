@@ -6,6 +6,7 @@ import base64
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from uuid import UUID
 
 from storelib.inject import select_and_budget_for_injection
@@ -114,8 +115,8 @@ class PassiveProjection:
                     metadata["embedding"] = base64.b64decode(metadata["embedding"], validate=True)
                 values = {name: row[name] for name in self._AUTHORITY_FIELDS}
                 values.update(metadata)
-                if "add_order" in row:
-                    ordinal = row["add_order"]
+                ordinal = row.get("add_order")
+                if ordinal is not None:
                     if type(ordinal) is not int or ordinal < 1:
                         raise ValueError
                     values["rowid"] = ordinal
@@ -124,8 +125,12 @@ class PassiveProjection:
                 self._conn.execute(f"INSERT INTO memory ({columns}) VALUES ({placeholders})",
                                    tuple(values.values()))
                 if expiry_class is not None:
+                    expires = datetime.fromisoformat(row["expires_at"])
+                    if expires.tzinfo is None:
+                        raise ValueError
+                    until = expires.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
                     self._conn.execute("INSERT INTO memory_expiry (memory_id, inject_until, expiry_class) "
-                                       "VALUES (?, ?, ?)", (raw_id, row["expires_at"], expiry_class))
+                                       "VALUES (?, ?, ?)", (raw_id, until, expiry_class))
                 if metadata.get("embedding"):
                     self._conn.execute("INSERT INTO memory_vec (embedding, memory_id) VALUES (?, ?)",
                                        (metadata["embedding"], raw_id))

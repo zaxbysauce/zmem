@@ -1096,7 +1096,17 @@ def _source_hash(source_ref: str) -> str:
               f"(staleness detection disabled for this memory)", file=sys.stderr)
         return ""
 
+def _managed_embedding_recovery(reason: str) -> str:
+    if reason == "imports_missing":
+        cause = ("Managed inference was skipped because the embeddings module could not be imported. "
+                 "Reinstall the plugin or fix the Python import path.")
+    else:
+        cause = "Check the configured managed provider or local runtime."
+    return f"{cause} Back up the store, then run reembed --all --profile managed --confirm."
+
+
 def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False,
+                                   managed: bool = False,
                                   diagnostic: dict | None = None) -> None:
     """Emit a one-time-per-process warning when a LIVE row will be stored
     without an embedding, naming the reason and the remedy.
@@ -1124,10 +1134,11 @@ def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False
               "after backing up to rebuild the live vectors.", file=sys.stderr)
         return
     reason = (diagnostic or {}).get("reason")
-    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"}:
+    if reason in {"managed_provider_unavailable", "local_inference_lease_unavailable"} or (
+        managed and reason == "imports_missing"
+    ):
         print(f"[zmem] WARNING: memory stored without a vector ({reason}). "
-              "Check the configured provider and run a managed full rebuild "
-              "after backing up to fill missing vectors.", file=sys.stderr)
+              f"{_managed_embedding_recovery(reason)}", file=sys.stderr)
         return
     if _embeddings:
         st = diagnostic
@@ -1182,6 +1193,22 @@ def _warn_degraded_embeddings_once(content: str, *, managed_ingest: bool = False
         "remains supported.",
         file=sys.stderr,
     )
+
+
+def _append_embedding_unavailable(warnings: list[dict], prepared: PreparedEmbedding) -> None:
+    if not prepared.content.strip():
+        return
+    reason = (prepared.availability or {}).get("reason")
+    if reason not in {
+        "managed_provider_unavailable", "local_inference_lease_unavailable", "imports_missing",
+        "model_file_missing", "tokenizer_missing", "model_checksum_mismatch",
+    }:
+        return
+    message = "Embedding unavailable; check the provider or local installation, then run reembed to backfill."
+    if prepared.profile == "managed":
+        message = _managed_embedding_recovery(reason)
+    warnings.append({"type": "embedding_unavailable", "reason": reason, "message": message})
+
 
 def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
@@ -2274,7 +2301,8 @@ def add_memory(
         # would consume the one-time flag on a no-op duplicate add). See
         # _warn_degraded_embeddings_once.
         if emb is None:
-            _warn_degraded_embeddings_once(content, diagnostic=_prepared_embedding.availability)
+            _warn_degraded_embeddings_once(content, managed=_prepared_embedding.profile == "managed",
+                                           diagnostic=_prepared_embedding.availability)
 
         conn.execute(
             """INSERT INTO memory
@@ -2360,6 +2388,8 @@ def add_memory(
             pass
         if started_tx:
             _commit(conn)
+        if emb is None:
+            _append_embedding_unavailable(warns, _prepared_embedding)
         print(f"[zmem] added memory {mid} (ns={namespace}, type={type_}, signal={signal}, conf={confidence}"
               f"{', embedded' if emb is not None else ''})")
         return WriteResult(mid, warnings=warns)
@@ -3542,7 +3572,8 @@ def update_memory(
             _prepared_embedding.profile
         ) if emb is not None else ""
         if emb is None:
-            _warn_degraded_embeddings_once(content_eff, diagnostic=_prepared_embedding.availability)
+            _warn_degraded_embeddings_once(content_eff, managed=_prepared_embedding.profile == "managed",
+                                           diagnostic=_prepared_embedding.availability)
         conn.execute(
             """INSERT INTO memory
                (id, namespace, type, content, tags, source_ref, source_hash,
@@ -3608,6 +3639,8 @@ def update_memory(
             attach_memory_evidence(conn, memory_id=new_id, evidence_ids=normalized_evidence_ids)
         if started_tx:
             _commit(conn)
+        if emb is None:
+            _append_embedding_unavailable(warns, _prepared_embedding)
         print(f"[zmem] updated memory {mid} -> {new_id} (ns={ns}, type={type_eff}, "
               f"signal={sig_eff}, conf={conf_eff}, taint={incoming_taint})")
         return WriteResult(new_id, warnings=warns), True

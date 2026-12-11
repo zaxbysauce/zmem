@@ -377,7 +377,8 @@ BEGIN
 
     WITH candidates AS MATERIALIZED (
         SELECT m.id, m.namespace, m.content, m.revision, m.expires_at, m.projection,
-               m.surfaced_count, m.last_surfaced, m.add_order
+               m.surfaced_count, m.last_surfaced,
+               CASE WHEN p_include_expired THEN m.add_order END AS add_order
         FROM memory AS m
         WHERE m.namespace = ANY(current_grant.namespaces)
             AND (p_after IS NULL OR m.id > p_after)
@@ -443,7 +444,9 @@ BEGIN
         RETURN refused;
     END IF;
 
-    PERFORM pg_advisory_xact_lock(hashtextextended(p_namespace, 557));
+    -- Prepared writes may run together. An ordinary writer takes the
+    -- corresponding exclusive lock before reading its candidate set.
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended(p_namespace, 557));
     fingerprint := sha256(convert_to(jsonb_build_array(p_namespace, p_content, p_projection,
                                     extract(epoch FROM p_expires_at))::text, 'UTF8'));
     INSERT INTO write_receipt (principal_id, operation_id, authority_instance, payload_hash, memory_id, outcome)
