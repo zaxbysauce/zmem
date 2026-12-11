@@ -17,11 +17,13 @@ test("scrubs configured Windows homes across case and separator variants", () =>
 });
 
 test("scrubs configured POSIX homes with case-sensitive matching", () => {
-  const home = ["/", "Users", "MiXeD"].join("/");
+  const home = ["", "Users", "MiXeD"].join("/");
   const homePath = home + "/cache/report.json";
   const sibling = home + "2/cache/report.json";
+  const caseVariant = home.toLowerCase() + "/cache/report.json";
 
   assert.equal(scrubHome(homePath, home), "<HOME>/cache/report.json");
+  assert.equal(scrubHome(caseVariant, home), caseVariant);
   assert.equal(scrubHome(sibling, home), sibling);
 });
 
