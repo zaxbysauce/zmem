@@ -322,12 +322,25 @@ def open_readonly(store_path: Path | str,
                     os.remove(str(staged_residue))
             shutil.copyfile(store, staged_store)
             first_digest = _snapshot_digest(staged_store)
+            residue_disappeared = False
             for residue in (wal, journal):
                 if residue.exists():
-                    shutil.copyfile(
-                        residue,
-                        Path(str(staged_store)
-                             + residue.name[len(store.name):]))
+                    try:
+                        shutil.copyfile(
+                            residue,
+                            Path(str(staged_store)
+                                 + residue.name[len(store.name):]))
+                    except FileNotFoundError as exc:
+                        # A final writer can checkpoint and remove a WAL or
+                        # journal after exists() but before copyfile opens
+                        # the source. Retry the bounded snapshot from fresh
+                        # inputs; preserve errors for any other missing path.
+                        if exc.filename != os.fspath(residue):
+                            raise
+                        residue_disappeared = True
+                        break
+            if residue_disappeared:
+                continue
             if not _residue_exists():
                 # Residue vanished mid-copy: the committed frames landed in
                 # the main file (checkpoint) or were discarded (rollback).

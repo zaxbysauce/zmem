@@ -20,11 +20,14 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      verified_head: ${{ steps.checkout.outputs.commit }}
     permissions:
       contents: write
       pull-requests: read
     steps:
       - name: Checkout main with complete history and tags
+        id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
@@ -135,5 +138,7 @@ jobs:
     needs: release
     if: github.ref == 'refs/heads/main' && needs.release.result == 'success'
     uses: ./.github/workflows/release-please.yml
+    with:
+      verified_sha: ${{ needs.release.outputs.verified_head }}
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.ZMEM_RELEASE_APP_PRIVATE_KEY }}

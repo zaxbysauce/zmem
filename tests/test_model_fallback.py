@@ -888,6 +888,98 @@ class DegradedAddWarningTests(unittest.TestCase):
         # The add still succeeded (degraded is a supported state).
         self.assertIn("[zmem] added memory", r.stdout)
 
+    def test_missing_runtime_add_warns_and_health_counts_row(self):
+        env = {
+            **self.env,
+            "ZMEM_DATA": self.tmp,
+            "ZMEM_WRITE_EMBEDDING_WORKER": "0",
+        }
+        # Exercise the real local absence probe even on hosts with ONNX installed.
+        driver = (
+            "import sys\n"
+            "sys.modules['onnxruntime'] = None\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import store\n"
+            "store.main()\n"
+        )
+        result = subprocess.run(
+            [PYTHON, "-c", driver, "add", "--namespace", "project:degradedwarn",
+             "--type", "fact", "--content", "an assetless warning regression",
+             "--signal", "test", "--json"],
+            env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        added = json.loads(result.stdout)
+        self.assertIn(
+            ("embedding_unavailable", "imports_missing"),
+            [(warning.get("type"), warning.get("reason")) for warning in added["warnings"]],
+        )
+        health = _run(["embedding-health", "--json"], env)
+        self.assertEqual(health.returncode, 0, health.stderr)
+        self.assertEqual(json.loads(health.stdout)["unembedded_backlog"], 1)
+
+    def test_missing_embeddings_module_warns_on_add_and_update(self):
+        env = {**self.env, "ZMEM_DATA": self.tmp, "ZMEM_WRITE_EMBEDDING_WORKER": "0"}
+        driver = (
+            "import sys\n"
+            "sys.modules['embeddings'] = None\n"
+            f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+            "import store\n"
+            "store.main()\n"
+        )
+
+        def run(*args):
+            result = subprocess.run(
+                [PYTHON, "-c", driver, *args, "--json"], env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        add_args = ("add", "--namespace", "project:degradedwarn", "--type", "fact",
+                    "--content", "a local note without the embedding module", "--signal", "test")
+        added = run(*add_args)
+        duplicate = run(*add_args)
+        updated = run("update", "--id", added["id"], "--content", "a revised note", "--no-dedup")
+        self.assertEqual(duplicate["id"], added["id"])
+        self.assertTrue(updated["created_new"])
+        self.assertNotEqual(updated["id"], added["id"])
+        for result, reasons in [(added, ["imports_missing"]), (duplicate, []), (updated, ["imports_missing"])]:
+            self.assertEqual([w["reason"] for w in result["warnings"] if w["type"] == "embedding_unavailable"],
+                             reasons)
+
+    def test_embedding_warning_reason_and_recovery_contract(self):
+        from storelib.prepared_embedding import PreparedEmbedding
+        from storelib.write import _append_embedding_unavailable
+
+        cases = {
+            "minilm": ("imports_missing", "model_file_missing", "tokenizer_missing", "model_checksum_mismatch"),
+            "managed": ("managed_provider_unavailable", "local_inference_lease_unavailable", "imports_missing"),
+        }
+        for profile, reasons in cases.items():
+            for reason in reasons:
+                with self.subTest(profile=profile, reason=reason):
+                    prepared = PreparedEmbedding("test note", "test note", profile, None,
+                                                 {"available": False, "reason": reason})
+                    warnings = []
+                    _append_embedding_unavailable(warnings, prepared)
+                    self.assertEqual([(w["type"], w["reason"]) for w in warnings],
+                                     [("embedding_unavailable", reason)])
+                    command = ("reembed --all --profile managed --confirm" if profile == "managed"
+                               else "reembed to backfill")
+                    self.assertIn(command, warnings[0]["message"])
+                    if profile == "managed" and reason == "imports_missing":
+                        self.assertIn(
+                            "Managed inference was skipped because the embeddings module could not be imported.",
+                            warnings[0]["message"],
+                        )
+
+        warnings = []
+        deferred = PreparedEmbedding("test note", "test note", "managed", None,
+                                     {"available": False, "reason": "managed_ingest"})
+        _append_embedding_unavailable(warnings, deferred)
+        self.assertEqual(warnings, [])
+
     def test_warning_fires_once_per_process(self):
         """Two adds in ONE store.py invocation must warn exactly once. The CLI
         services one add per process, so we run a small in-process driver that
@@ -1055,6 +1147,11 @@ class DegradedAddWarningTests(unittest.TestCase):
                     "fact", "--content", content, "--signal", "test", "--json"]
         r1 = _run(add_argv, env)
         self.assertEqual(r1.returncode, 0, r1.stderr)
+        add_obj = json.loads(r1.stdout)
+        self.assertIn(
+            ("embedding_unavailable", "model_checksum_mismatch"),
+            [(warning.get("type"), warning.get("reason")) for warning in add_obj["warnings"]],
+        )
         self.assertTrue(notice.is_file(),
                         "the first live add under a tampered model must "
                         "create the sentinel")

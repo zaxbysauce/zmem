@@ -7,6 +7,41 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+- Auto-retain skips explicit instructions cut mid-sentence by a same-line
+  paste marker. A correction or decision survives through its last complete
+  sentence when that sentence qualifies on its own. An unpunctuated
+  same-line lead-in is treated as unfinished, and a period after an
+  abbreviation counts as a sentence end (#584).
+
+## [0.168.0](https://github.com/zaxbysauce/zmem/compare/v0.167.1...v0.168.0) (2026-12-11)
+
+### Fixed
+
+- Rebuild managed embedding indexes in bounded batches, with per-store locking and recovery after interrupted writes (#594).
+- Preserve complete retain instructions before same-line paste markers (#591).
+- Retire the unpublished 0.167.2 candidate so the release publisher can continue (#597).
+
+### Tests
+
+- Isolate detached capture observer diagnostics (#595).
+
+## [0.167.2] (2026-12-10)
+
+This candidate was retired before publication (#597).
+
+
+### Bug Fixes
+
+* **memory:** keep complete retain text before paste markers ([#591](https://github.com/zaxbysauce/zmem/issues/591)) ([87b4ba0](https://github.com/zaxbysauce/zmem/commit/87b4ba0dfb9c678acb437d018ecc8ec8634be4c6))
+
+## [0.167.1](https://github.com/zaxbysauce/zmem/compare/v0.167.0...v0.167.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **release:** reconcile draft publication and pending labels ([#590](https://github.com/zaxbysauce/zmem/issues/590)) ([3adb7fa](https://github.com/zaxbysauce/zmem/commit/3adb7fae1c2f14b82ebbeffda41670454588cdff))
+
 ## [0.167.0](https://github.com/zaxbysauce/zmem/compare/v0.166.0...v0.167.0) (2026-12-09)
 
 ### Added
