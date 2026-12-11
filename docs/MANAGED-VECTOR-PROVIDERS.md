@@ -180,5 +180,6 @@ comparison arm: each comparison arm in the report carries
 and `ingest_bytes`/`setup_bytes` costs alongside the existing p95 latency,
 on identical tasks with identical token budgets. Without `--model-dir`, the
 hybrid arm defaults to the registered artifact-free `fake` profile so a
-hermetic comparison still exercises a distinct second identity; a real
-profile without `--model-dir` is refused.
+hermetic comparison still exercises a distinct second identity. Local
+artifact-backed profiles require `--model-dir`; the `managed` profile
+selects through provider configuration and needs no local directory.
