@@ -66,7 +66,9 @@ class PeerAuthorityRecordsTest(unittest.TestCase):
 
     def _run(self, path, *args):
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith("ZMEM_") and k not in ("CLAUDE_SESSION_ID", "ZCODE_SESSION_ID")}
+               if not k.startswith("ZMEM_") and k not in (
+                   "CLAUDE_SESSION_ID", "ZCODE_SESSION_ID",
+                   "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA")}
         env.update(ZMEM_STORE=str(path / "store.sqlite"), ZMEM_DATA=str(path),
                    ZMEM_BACKUP_DIR=str(path / "backups"), ZMEM_MODELS_DIR=str(path / "no-models"),
                    ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_REKEY="0", ZMEM_EMBED_PROFILE="fake",
@@ -136,18 +138,39 @@ class PeerAuthorityRecordsTest(unittest.TestCase):
         source = self._store("source")
         mid = self._add(source, "Recover the local stash before changing branches.")
         self._put(source, mid)
-        self.assertEqual([row["memory_id"] for row in self._pending(source)], [mid])
-        self.assertEqual(len(list((source / "ops").glob("*.obligations"))), 1)
+        pending_before_export = self._pending(source)
+        self.assertEqual([row["memory_id"] for row in pending_before_export], [mid])
+        source_sidecars = sorted((source / "ops").glob("*.obligations"))
+        sidecars_before_export = [(item.name, item.read_bytes()) for item in source_sidecars]
+        self.assertEqual(len(sidecars_before_export), 1)
         exported = self.root / "export.jsonl"
         self._run(source, "export-jsonl", "--namespace", NS, "--out", str(exported))
+        self.assertEqual(self._pending(source), pending_before_export)
+        self.assertEqual([(item.name, item.read_bytes())
+                          for item in sorted((source / "ops").glob("*.obligations"))],
+                         sidecars_before_export)
         for name, peer in (("peer-receiver", True), ("authoritative-receiver", False)):
             with self.subTest(receiver=name):
                 receiver = self._store(name)
+                if peer:
+                    self._run(receiver, "init")
+                else:
+                    unrelated_id = self._add(receiver, "Keep the unrelated local reminder.")
+                    self._put(receiver, unrelated_id)
+                pending_before_import = self._pending(receiver)
+                receiver_sidecars = sorted((receiver / "ops").glob("*.obligations"))
+                receiver_sidecars_before = [(item.name, item.read_bytes())
+                                            for item in receiver_sidecars]
+                expected_ids = [] if peer else [unrelated_id]
+                self.assertEqual([row["memory_id"] for row in pending_before_import], expected_ids)
+                self.assertEqual(len(receiver_sidecars_before), 0 if peer else 1)
                 self._ingest(receiver, exported, peer=peer)
                 rows = self._query(receiver, "SELECT id, content FROM memory WHERE id=?", (mid,))
                 self.assertEqual(rows, [(mid, "Recover the local stash before changing branches.")])
-                self.assertEqual(self._pending(receiver), [])
-                self.assertEqual(list((receiver / "ops").glob("*.obligations")), [])
+                self.assertEqual(self._pending(receiver), pending_before_import)
+                self.assertEqual([(item.name, item.read_bytes())
+                                  for item in sorted((receiver / "ops").glob("*.obligations"))],
+                                 receiver_sidecars_before)
 
     def test_peer_id_collision_preserves_marker_until_local_retirement(self):
         path = self._store("collision")
@@ -181,6 +204,10 @@ class PeerAuthorityRecordsTest(unittest.TestCase):
                   "--out", str(tombstones))
         exported = [json.loads(line) for line in tombstones.read_text(encoding="utf-8").splitlines()]
         self.assertTrue(any(row.get("id") == mid and row.get("superseded_at") for row in exported))
+        self._run(path, "ingest-jsonl", "--in", str(tombstones))
+        self.assertIsNone(self._query(path, "SELECT superseded_at FROM memory WHERE id=?", (mid,))[0][0])
+        self.assertEqual([row["memory_id"] for row in self._pending(path)], [mid])
+        self.assertEqual(sidecars[0].read_bytes(), marker)
         self._run(path, "ingest-jsonl", "--in", str(tombstones), "--allow-tombstones")
         self.assertEqual(self._pending(path), [])
         self.assertEqual(sidecars[0].read_bytes(), marker)
