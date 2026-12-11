@@ -1292,7 +1292,11 @@ def _run_store(
     # variable (self-referential or stale operator env), wedging the whole
     # hub.  The hub IS the store owner: its children always run local.
     hub_child_env = {k: v for k, v in os.environ.items()
-                     if k != "ZMEM_REMOTE_URL"}
+                     if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD",
+                                  "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
+                                  "ZMEM_MCP_POSTGRES_WRITER_CONNINFO"}}
+    if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
+        hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()
@@ -1972,7 +1976,7 @@ def _build_snapshot_payload(
     }
 
 
-def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # type: ignore[name-defined]
+def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, postgres_writer=None) -> "FastMCP":  # type: ignore[name-defined]
     from mcp.server.auth.settings import AuthSettings
     from mcp.server.fastmcp import FastMCP
 
@@ -1988,6 +1992,11 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
     #   exactly one startup principal; behaviorally identical to the
     #   single-static-token model this server shipped before.
     verifier, principal_map, startup_principal = resolve_token_auth()
+    if postgres is not None:
+        if principal_map is None:
+            raise RuntimeError("PostgreSQL passive authority requires the principal map")
+        if not use_tls and host not in {"127.0.0.1", "::1", "localhost"}:
+            raise RuntimeError("PostgreSQL passive authority requires TLS for a non-loopback hub")
     resource_url = _build_resource_url(host, port, use_tls=use_tls)
     if principal_map is not None and hasattr(signal, "SIGHUP"):
 
@@ -2025,6 +2034,71 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             getattr(access_token, "client_id", None)
         )
         return resolved if resolved is not None else deny_all_principal()
+
+    def _postgres_abstention(reason: str, budget: int = 1500) -> dict[str, Any]:
+        return {
+            "results": [], "count": 0, "omitted": 0, "reason": reason,
+            "excluded": [], "candidate_ids": [], "tokens_used": 0, "tokens_budget": budget,
+            "budget_dropped": 0, "budget_admission": 0, "budget_truncated": 0,
+            "budget_dropped_protected": 0, "arms": [], "rendered": "", "context": "",
+        }
+
+    async def _postgres_prefetch(
+        caller: Principal, namespace: str, session_id: str, deadline: _Deadline | None,
+        *, reserve: bool, limit: int, global_limit: int, budget: int, **selection,
+    ) -> dict[str, Any]:
+        from uuid import UUID
+
+        from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+        if (caller.revoked or not caller.principal_id or not caller.harness
+                or caller.namespaces is None or namespace not in caller.namespaces):
+            return _postgres_abstention("scope-filtered", budget)
+        if not reserve:
+            return _postgres_abstention("postgres-reservation-required", budget)
+
+        end = time.perf_counter() + 1.0
+
+        def remaining():
+            local = end - time.perf_counter()
+            return min(local, deadline.remaining_s()) if deadline is not None else local
+
+        try:
+            identity, epoch, selected = await postgres.project_selection(
+                caller.principal_id, caller.harness, namespace, caller.namespaces,
+                budget_s=remaining(), session_id=session_id,
+                limit=limit, global_limit=global_limit, budget_tokens=budget, **selection,
+            )
+            if current_principal() != caller:
+                return _postgres_abstention("scope-filtered", budget)
+            admitted = await postgres.admit_selection(
+                caller.principal_id, caller.harness, session_id, namespace, identity,
+                epoch, selected.selected, selected.delivery, selected.clipped,
+                ttl_ms=120000, budget_s=remaining(),
+            )
+            if admitted.get("status") == "refused" or current_principal() != caller:
+                return _postgres_abstention("projection-stale", budget)
+            reservation = admitted.get("reservation")
+            if selected.delivery and not isinstance(reservation, str):
+                return _postgres_abstention("authority-unavailable", budget)
+            if reservation:
+                try:
+                    selected.envelope["reservation"] = UUID(reservation).hex
+                except (AttributeError, TypeError, ValueError):
+                    return _postgres_abstention("authority-unavailable", budget)
+            elif admitted.get("status") != "verified":
+                return _postgres_abstention("authority-unavailable", budget)
+            selected.envelope["context"] = selected.envelope.get("rendered", "")
+            return selected.envelope
+        except AuthorityOutcomeUnknown:
+            logger.info("prefetch: status=silent reason=postgres-commit-outcome-unknown")
+            return _postgres_abstention("commit-outcome-unknown", budget)
+        except AuthorityDeadline:
+            logger.info("prefetch: status=silent reason=postgres-deadline-exceeded")
+            return _postgres_abstention("deadline-exceeded", budget)
+        except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+            logger.info("prefetch: status=silent reason=postgres-authority-unavailable")
+            return _postgres_abstention("authority-unavailable", budget)
 
     # Typed entity forms mint host/agent entities through the extractor
     # exactly like the bare prefixes (issue #395 feedback round: probe
@@ -2317,6 +2391,15 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         token_verifier=verifier,
     )
 
+    postgres_tools = {"hello", "prefetch", "prefetch_ack", "recent", "session_start", "session_end"}
+    if postgres is not None and postgres_writer is not None:
+        postgres_tools.add("add")
+
+    def _register_tool(function):
+        if postgres is None or function.__name__ in postgres_tools:
+            return mcp.tool()(function)
+        return function
+
     # Minimal unauthenticated liveness + readiness route (#39 E2). FastMCP's
     # custom_route decorator registers a Starlette route that does NOT require
     # authorization — the documented pattern for public health checks. Wrapped
@@ -2327,11 +2410,13 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         @mcp.custom_route("/health", methods=["GET"])
         async def _health(request):  # type: ignore[no-untyped-def]  # noqa: ANN001
             from starlette.responses import JSONResponse
+            if postgres is not None:
+                return JSONResponse({"ok": True, "store_resolved": True, "embeddings_available": None})
             return JSONResponse(_compute_health())
     except (AttributeError, TypeError):
         logger.info("zmem: /health route not registered (mcp version lacks custom_route)")
 
-    @mcp.tool()
+    @_register_tool
     async def hello() -> dict[str, Any]:
         """Compatibility handshake (issue #285, Workstream T PR 6).
 
@@ -2380,6 +2465,12 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             # protocol bump; the capability is additive).
             "knowledge_link_v1",
         ]
+        if postgres is not None:
+            capabilities = [cap for cap in capabilities if cap not in {
+                "evidence-paging", "stop-evidence", "tier0", "apply-ops", "snapshot",
+                "knowledge_link_v1",
+            }]
+            capabilities.append("authority:postgresql")
         return {
             "protocol": _PROTOCOL_MAJOR,
             "event_schema": _EVENT_SCHEMA_VERSION,
@@ -2399,7 +2490,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             "capabilities": sorted(capabilities),
         }
 
-    @mcp.tool()
+    @_register_tool
     async def snapshot(
         client_protocol: object = None,
         deadline_ms: object = None,
@@ -2460,7 +2551,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 pass
         return payload
 
-    @mcp.tool()
+    @_register_tool
     async def recall(
         query: str,
         namespace: Optional[str] = None,
@@ -2540,7 +2631,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             args += ["--prompt-timestamp", prompt_ts]
         return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
 
-    @mcp.tool()
+    @_register_tool
     async def evidence_for(
         memory_id: str, limit: int = _EVIDENCE_PAGE_DEFAULT,
         after_id: Optional[str] = None,
@@ -2627,7 +2718,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return denied
         return _mark_untrusted_evidence_response(payload)
 
-    @mcp.tool()
+    @_register_tool
     async def evidence_show(
         id: str, namespace: Optional[str] = None,
         limit: int = _EVIDENCE_PAGE_DEFAULT,
@@ -2729,7 +2820,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _error("invalid evidence response")
         return _mark_untrusted_evidence_response(payload)
 
-    @mcp.tool()
+    @_register_tool
     async def add(
         type: str,
         content: str,
@@ -2847,6 +2938,38 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _error(
                 "taint must be one of: " + ", ".join(_ALLOWED_TAINTS)
             )
+        effective_tags = _apply_add_attribution(tags, caller)
+        if postgres is not None:
+            from uuid import uuid4
+            from postgres_add import CaptureValidationError
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+            from storelib.write import CapturePolicyRefusal
+
+            if (postgres_writer is None or caller.revoked or not caller.principal_id
+                    or caller.namespaces is None or ns not in caller.namespaces
+                    or current_principal() != caller):
+                return _error(NAMESPACE_NOT_ALLOWED)
+            request = {"type": mtype, "content": body, "tags": effective_tags or "", "signal": sig,
+                       "source_ref": str(source_ref or ""), "taint": t,
+                       "expiry_class": expiry or None, "inject_until": until or None}
+            try:
+                result = await postgres_writer.add_memory(
+                    caller.principal_id, uuid4(), ns, request,
+                    budget_s=deadline.remaining_s() if deadline is not None else _STORE_TIMEOUT_S,
+                )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL add commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
+            except CapturePolicyRefusal as error:
+                return {"error": "capture refused", "reason": error.reason}
+            except CaptureValidationError as error:
+                return _error(str(error))
+            except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+                return _error("PostgreSQL add unavailable")
+            if result.get("status") == "committed":
+                return result["response"]
+            return _error("PostgreSQL add refused")
         args = [
             "add",
             "--namespace", ns,
@@ -2867,7 +2990,6 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             # structured objects.
             "--json",
         ]
-        effective_tags = _apply_add_attribution(tags, caller)
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:
@@ -2889,7 +3011,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         r = await _run_store_async(args, input_text=input_text, deadline=deadline, pool="write")
         return _write_response(r, ok_result="stored")
 
-    @mcp.tool()
+    @_register_tool
     async def search(
         query: str,
         namespace: Optional[str] = None,
@@ -2956,7 +3078,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             args += ["--prompt-timestamp", prompt_ts]
         return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
 
-    @mcp.tool()
+    @_register_tool
     async def supersede(
         id: str, reason: Optional[str] = None,
         client_protocol: object = None,
@@ -3028,7 +3150,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _error(sanitized or f"memory id {mid} not found")
         return {"result": "superseded", "id": mid}
 
-    @mcp.tool()
+    @_register_tool
     async def update(
         id: str,
         content: str,
@@ -3255,7 +3377,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 return guard_denial
         return _write_response(r, ok_result="updated")
 
-    @mcp.tool()
+    @_register_tool
     async def invalidate(
         id: str, reason: str,
         client_protocol: object = None,
@@ -3328,7 +3450,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _error(sanitized or f"memory id {mid} not found")
         return {"result": "invalidated", "id": mid}
 
-    @mcp.tool()
+    @_register_tool
     async def recent(
         namespace: Optional[str] = None,
         limit: int = _DEFAULT_LIMIT,
@@ -3349,12 +3471,50 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _bad_deadline
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
-        denied = _guard_namespace(namespace)
+        caller = current_principal()
+        denied = _guard_namespace(namespace, caller=caller)
         if denied:
             return denied
         n = _clamp_limit(limit)
+        if postgres is not None:
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+            scope = caller.namespaces
+            target = (namespace or "").strip()
+            if caller.revoked or not caller.principal_id or scope is None or target not in scope:
+                return _error(NAMESPACE_NOT_ALLOWED)
+            end = time.perf_counter() + _STORE_TIMEOUT_S
+
+            def remaining():
+                local = end - time.perf_counter()
+                return min(local, deadline.remaining_s()) if deadline is not None else local
+
+            try:
+                for _ in range(2):
+                    if current_principal() != caller:
+                        return _error(NAMESPACE_NOT_ALLOWED)
+                    identity, envelope, selected = await postgres.select_recent(
+                        caller.principal_id, target, scope, limit=n, budget_s=remaining(),
+                    )
+                    if current_principal() != caller:
+                        return _error(NAMESPACE_NOT_ALLOWED)
+                    admitted = await postgres.admit_recent(
+                        caller.principal_id, target, scope, identity, envelope, selected, budget_s=remaining(),
+                    )
+                    # PostgreSQL confirmed rollback before returning stale_selection.
+                    if admitted.get("reason") != "stale_selection":
+                        break
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL recent commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
+            except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+                return _error("PostgreSQL recent unavailable")
+            if admitted.get("status") == "refused":
+                return _error("PostgreSQL recent selection changed")
+            return admitted["envelope"]
         args = ["recent", "--limit", str(n), "--json"]
-        if _include_global_allowed():
+        if _include_global_allowed(caller=caller):
             args.append("--include-global")
             args.append("--global-limit")
             args.append("3")
@@ -3362,7 +3522,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         args += _legacy_unscoped_flag(namespace)
         return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
 
-    @mcp.tool()
+    @_register_tool
     async def list_memories(
         namespace: Optional[str] = None,
         limit: int = _DEFAULT_LIMIT,
@@ -3405,7 +3565,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected list payload shape")
 
-    @mcp.tool()
+    @_register_tool
     async def get_memory(
         id: str,
         client_protocol: object = None,
@@ -3455,7 +3615,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected get payload shape")
 
-    @mcp.tool()
+    @_register_tool
     async def knowledge_pointer(
         target: str,
         key: str,
@@ -3515,7 +3675,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 }
         return _error("pointer row missing from knowledge status")
 
-    @mcp.tool()
+    @_register_tool
     async def prefetch(
         query: str,
         namespace: str,
@@ -3667,6 +3827,19 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("prefetch: dropping invalid prompt_timestamp")
+        if postgres is not None:
+            if consume_tasktext:
+                return _postgres_abstention("postgres-task-text-unavailable")
+            if len(ops_tokens) > 32 or any(len(token) > 256 for token in ops_tokens):
+                return _postgres_abstention("postgres-operation-context-too-large")
+            return await _postgres_prefetch(
+                caller, namespace, session_id, deadline, reserve=reserve,
+                limit=5 if safe_limit is None else safe_limit,
+                global_limit=3 if safe_global_limit is None else safe_global_limit,
+                budget=1500 if safe_budget is None else safe_budget,
+                query=safe_query, moment=moment, lane=lane, prompt_timestamp=prompt_ts,
+                ops_tokens=list(ops_tokens),
+            )
         if prompt_ts:
             args += ["--prompt-timestamp", prompt_ts]
         if caller.scoped:
@@ -3755,7 +3928,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         out["context"] = parsed.get("rendered", "")
         return out
 
-    @mcp.tool()
+    @_register_tool
     async def prefetch_ack(
         reservation: str,
         client_protocol: object = None,
@@ -3786,6 +3959,33 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         rid = (reservation or "").strip()
         if not rid:
             return _error("prefetch_ack requires reservation")
+        if postgres is not None:
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+            caller = current_principal()
+            if caller.revoked or not caller.principal_id or not caller.harness or caller.namespaces is None:
+                return _error("unknown reservation")
+            try:
+                result = await postgres.ack(
+                    caller.principal_id, rid, caller.namespaces,
+                    budget_s=deadline.remaining_s() if deadline else None,
+                )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL prefetch ACK commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _error("deadline_exceeded")
+            except AuthorityUnavailable:
+                return _error("passive authority unavailable")
+            status = result.get("status")
+            if status not in {"committed", "duplicate", "expired"} or current_principal() != caller:
+                return _error("unknown reservation")
+            replayed = result.get("replayed", False)
+            return {
+                "reservation": rid,
+                "committed": [] if replayed else result["committed"],
+                "duplicate": status == "duplicate" or (status == "committed" and replayed),
+                "expired": status == "expired",
+            }
         r = await _run_store_async(["prefetch-ack", "--reservation", rid], deadline=deadline, pool="write")
         if not r["ok"]:
             return _store_failure(r)
@@ -3798,7 +3998,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _error("incomplete prefetch-ack result from store.py")
         return parsed
 
-    @mcp.tool()
+    @_register_tool
     async def apply_ops(
         ops: list,
         principal: str = "",
@@ -4028,7 +4228,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                     "detail": stderr_line or "no receipts in store output"}
         return {"ok": True, "receipts": receipts}
 
-    @mcp.tool()
+    @_register_tool
     async def stop_evidence(
         namespace: str,
         session_id: str = "",
@@ -4155,7 +4355,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 return {"ok": False, "error": "store-write-failed"}
         return {"ok": True, "recorded": True, "dedup": dedup}
 
-    @mcp.tool()
+    @_register_tool
     async def tier0_get(
         client_protocol: object = None,
         deadline_ms: object = None,
@@ -4206,7 +4406,7 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             content.encode("utf-8", errors="replace")).hexdigest()[:16]
         return {"ok": True, "revision": revision, "content": content}
 
-    @mcp.tool()
+    @_register_tool
     async def session_start(
         namespace: Optional[str] = None,
         limit: int = 3,
@@ -4328,6 +4528,17 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
         if denied:
             return denied
         n = max(1, min(int(limit or 3), _HARD_LIMIT_MAX))
+        if postgres is not None:
+            result = _postgres_abstention("empty-pool")
+            if session_id.strip():
+                result = await _postgres_prefetch(
+                    _session_caller, resolved_ns, session_id, deadline, reserve=True,
+                    limit=n, global_limit=2, budget=1500, query="", moment="session_start", lane=lane,
+                )
+            return {
+                **result, "result": "session_started", "namespace": resolved_ns,
+                "ids": [row["id"] for row in result["results"]],
+            }
         args = [
             "recent",
             "--namespace", resolved_ns,
@@ -4351,11 +4562,6 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
                 or getattr(_session_caller, "harness", None)):
             args += ["--principal=" + (_session_caller.principal_id or ""),
                      "--harness=" + (_session_caller.harness or "")]
-        timing: dict[str, int] = {}
-        r = await _run_store_async(args, timing=timing, deadline=deadline, pool="read")
-        # _run_store records only the actual subprocess attempt.  Semaphore
-        # queue time and pre-attempt failures intentionally remain zero.
-        elapsed = timing.get("t_ms", 0)
         if session_id.strip():
             # Selector path (issue #159): the ledger-keyed envelope with the
             # rendered fence. store.py's argparse refuses --moment without a
@@ -4364,7 +4570,9 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             args += ["--session-id", session_id, "--moment", "session_start"]
             if lane is not None:
                 args += ["--lane", lane]
-        r = await _run_store_async(args, deadline=deadline, pool="read")
+        timing: dict[str, int] = {}
+        r = await _run_store_async(args, timing=timing, deadline=deadline, pool="read")
+        elapsed = timing.get("t_ms", 0)
         if not r["ok"]:
             if r.get("error") == _ERROR_DEADLINE_EXCEEDED or r.get("deadline_exceeded"):
                 await _append_session_decision_async(
@@ -4562,12 +4770,13 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             "tokens_budget": tokens_budget,
         }
 
-    @mcp.tool()
+    @_register_tool
     async def session_end(
         note: Optional[str] = None,
         namespace: Optional[str] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
+        session_id: str = "",
     ) -> dict[str, Any]:
         """End-of-session pairing tool (issue #65, 10.5).
 
@@ -4591,6 +4800,34 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             return _bad_deadline
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
+        if postgres is not None:
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+            if note and note.strip():
+                return _error("session-note-capture-unavailable")
+            if not session_id.strip():
+                return {"result": "session_ended", "written": False}
+            caller = current_principal()
+            resolved_ns = (namespace or "").strip() or "user:global"
+            denied = _guard_namespace(resolved_ns, caller=caller)
+            if denied:
+                return denied
+            if not caller.harness or not caller.principal_id or caller.revoked:
+                return _error("invalid-session-scope")
+            try:
+                cleared = await postgres.clear_session(
+                    caller.principal_id, caller.harness, session_id, resolved_ns,
+                    terminal=True, budget_s=deadline.remaining_s() if deadline else None,
+                )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL session end commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _error("deadline_exceeded")
+            except AuthorityUnavailable:
+                return _error("passive authority unavailable")
+            if cleared.get("status") != "cleared" or current_principal() != caller:
+                return _error("invalid-session-scope")
+            return {"result": "session_ended", "written": False}
         if not note or not note.strip():
             return {"result": "session_ended", "written": False}
         body = note.strip()
@@ -4686,12 +4923,46 @@ def main() -> int:
     tls_kwargs = resolve_tls_kwargs(args.tls_keyfile, args.tls_certfile)
     use_tls = bool(tls_kwargs)
 
-    mcp = build_server(host=host, port=args.port, use_tls=use_tls)
+    passive_conninfo = os.environ.get("ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO", "").strip()
+    writer_conninfo = os.environ.get("ZMEM_MCP_POSTGRES_WRITER_CONNINFO", "").strip()
+    if bool(passive_conninfo) != bool(writer_conninfo):
+        parser.error("PostgreSQL mode requires both the passive and writer connection settings")
+    if not passive_conninfo:
+        mcp = build_server(host=host, port=args.port, use_tls=use_tls)
+        _log_embedding_availability()
+        return _serve_mcp(mcp, host, args.port, tls_kwargs)
 
-    # Surface embedding availability at startup so a degraded server is loud
-    # immediately, not 700 unembedded rows later (issue #22). Fail-open.
-    _log_embedding_availability()
+    from contextlib import ExitStack
 
+    from postgres_passive import AuthorityUnavailable, PostgresPassiveAuthority
+
+    scripts_dir = _resolve_zmem_home() / "skills" / "memory" / "scripts"
+    if not (scripts_dir / "storelib" / "passive_projection.py").is_file():
+        parser.error("the configured zmem checkout has no PostgreSQL passive selector")
+    sys.path.insert(0, str(scripts_dir))
+    with ExitStack() as cleanup:
+        passive = PostgresPassiveAuthority(passive_conninfo)
+        cleanup.callback(passive.close)
+        writer = PostgresPassiveAuthority(writer_conninfo, writer=True)
+        cleanup.callback(writer.close)
+
+        async def bind_authorities():
+            return await asyncio.gather(passive.bind_authority(), writer.bind_authority())
+
+        try:
+            read_identity, write_identity = asyncio.run(bind_authorities())
+        except AuthorityUnavailable:
+            logger.error("configured PostgreSQL authority did not become ready")
+            return 1
+        if read_identity != write_identity:
+            logger.error("PostgreSQL reader and writer point to different store incarnations")
+            return 1
+        mcp = build_server(host=host, port=args.port, use_tls=use_tls,
+                           postgres=passive, postgres_writer=writer)
+        return _serve_mcp(mcp, host, args.port, tls_kwargs)
+
+
+def _serve_mcp(mcp, host: str, port: int, tls_kwargs: dict) -> int:
     if tls_kwargs:
         # uvicorn honors ssl_keyfile/ssl_certfile via Config kwargs. We use the
         # SDK's streamable_http_app() and run uvicorn directly so we can pass
@@ -4700,13 +4971,13 @@ def main() -> int:
 
         app = mcp.streamable_http_app()
         config = uvicorn.Config(
-            app, host=host, port=args.port, log_level="info", **tls_kwargs
+            app, host=host, port=port, log_level="info", **tls_kwargs
         )
         server = uvicorn.Server(config)
-        logger.info("zmem MCP server starting on https://%s:%s/mcp", host, args.port)
+        logger.info("zmem MCP server starting on https://%s:%s/mcp", host, port)
         server.run()
     else:
-        logger.info("zmem MCP server starting on http://%s:%s/mcp", host, args.port)
+        logger.info("zmem MCP server starting on http://%s:%s/mcp", host, port)
         if host == "127.0.0.1":
             logger.warning(
                 "bound to loopback — remote LAN clients cannot reach this server; "

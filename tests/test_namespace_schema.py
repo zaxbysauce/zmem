@@ -450,13 +450,13 @@ class V9ToolSchemaPresenceTest(unittest.TestCase):
         self.mcp_src = MCP_SERVER.read_text(encoding="utf-8")
 
     def _def_body(self, src: str, name: str) -> str:
-        start = src.index(f"def {name}(")
-        # The next hermetic unit at the same nesting after this def.
-        for marker in ("    @mcp.tool()", "    def _tool_", "def _tool_"):
-            nxt = src.find(marker, start + 1)
-            if nxt != -1:
-                return src[start:nxt]
-        return src[start:start + 3000]
+        import ast
+        nodes = [
+            node for node in ast.walk(ast.parse(src))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        ]
+        self.assertEqual(len(nodes), 1, f"expected one source definition of {name}")
+        return ast.get_source_segment(src, nodes[0])
 
     def test_hermes_exposes_update_and_invalidate_tool_schemas(self):
         self.assertIn("_UPDATE_SCHEMA", self.hermes_src)
