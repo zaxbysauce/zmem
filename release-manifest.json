@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3c1ddbf0b70385e36dc88b7e5c15e450d14097b53ab5c896a8f2c9973f1e658f",
+  "digest": "1d217a1703c247aea49d9de595c7b6bbbd2d5957d0ab88e31cadb3c201c19140",
   "files": {
     ".agents/plugins/marketplace.json": "7c8bfcae0af7c4767b7c45d41df758734e54a2294df2a2d641416cb56d2fbf71",
     ".claude-plugin/marketplace.json": "dcadf1ee04a77754ceeae1dc6bbac70112bf30f90174b790fa3d26a49d59ac7c",
@@ -72,7 +72,7 @@
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "8323141ca4044e90e51277e6b12e5763c7a0ac6b09d9790a27c75dc7db5181db",
     "scripts/eval_locomo.py": "ce6ca2ef4bf0dd46d2dbb54c20ad8f929ebf451fa43baf2c174ce3d0782ac33f",
-    "scripts/eval_locomo_store.py": "68cff8479da20a5bbb046775bf4ced5f9ff4b0f4778bd1838e443491de527e2d",
+    "scripts/eval_locomo_store.py": "f10b6fa5b8e8fe40d86ea3b909cf7f5c46adfa5c3375ee2b709de8c201f274b0",
     "scripts/eval_replay.py": "9ae986efa10c6d991f0084cabe99656647e5aa2abb5526fcad8e4c12d27d208f",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",

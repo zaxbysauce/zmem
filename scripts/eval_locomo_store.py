@@ -387,7 +387,9 @@ def retrieve(
                             if _mpc("reranking") is None:
                                 rerank_blocked_reason = "no-managed-reranker"
                         except Exception:  # noqa: BLE001
-                            rerank_blocked_reason = "no-managed-reranker"
+                            # FC-17: a config parse/validation failure is a
+                            # different fact from an absent reranker stanza.
+                            rerank_blocked_reason = "managed-reranker-config-error"
                     rerank_active = (bool(rerank) and comparison_arm == "hybrid"
                                      and rerank_blocked_reason is None)
                     rerank_reason = rerank_blocked_reason
