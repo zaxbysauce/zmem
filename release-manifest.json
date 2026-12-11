@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "91ebdbc2f11abe5e8b6e32728a159bdc306e7837f4c55ec11a74ed25d701fa46",
+  "digest": "80aff7267c99953f72fadcf952f490419bbaca8c20f52c7630c5a661b0e6f4a9",
   "files": {
     ".agents/plugins/marketplace.json": "b85f714e4328c538ef74cc7f35ad0c73a47379dabb3c6ca35ebf79de5713f17d",
     ".claude-plugin/marketplace.json": "fb7ce7cfe26027169dfdde86b72c657804336f768308b61a7e75095ab2c9fecf",
@@ -17,7 +17,7 @@
     "deepseek-plugin/package-lock.json": "54d23f7ac3ed7c7de92f198513bd9738b4d5a62bb819ff7b8bfd5de3c5478131",
     "deepseek-plugin/package.json": "4e512df6acd13d682d4343fab08a91182341b76a17999f799657cdce685d83d6",
     "deepseek-plugin/plugin.json": "098d34fa0df14a4fe90e482d0937697772351fc1f629708ef6c81faf441be330",
-    "deepseek-plugin/report-scrub.mjs": "998d2c421cfd1a01c3b0ac3d8c31dfaeaea36f47a9391d9e783c5191bac3e0e4",
+    "deepseek-plugin/report-scrub.mjs": "82613b3346895b23fed67a1d73e9dc7a7c70b21a3faaf83533d1a23c74d44090",
     "deepseek-plugin/state.mjs": "4b67cad80eace4b873846c2c7c6161be130aa31be9a59c21799cf2c0e619ea0a",
     "deepseek-plugin/tools.mjs": "c51a4e02d4473e44b110294a554c093843d6d1bad39c62f10489ccaec7d56a95",
     "hermes-plugin/__init__.py": "ef44fdbaf45845c126c7a827a4e65a51010a65f11d8fa8cc7e3ffe423f628430",
