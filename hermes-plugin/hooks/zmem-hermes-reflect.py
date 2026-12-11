@@ -51,6 +51,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # The closed selector-envelope key set (issue #122): a response missing any
@@ -112,7 +113,7 @@ def _session_id(payload: dict) -> str:
 
 
 def _emit_context(text: str) -> None:
-    print(json.dumps({"context": text}))
+    print(json.dumps({"context": text}), flush=True)
 
 
 def _emit_empty() -> None:
@@ -347,7 +348,7 @@ def _prefetch(user_message: str, namespace: str, session_id: str,
         client = hook_dir.parent / "server" / "mcp_client.py"
         if not client.is_file():
             return {}
-        base = [sys.executable, str(client), "--url", url, "call", "prefetch"]
+        base = [sys.executable, str(client), "--url", url, "call", "prefetch", "--reserve"]
     else:
         # Issue #289 (T-10): with ZMEM_REMOTE_URL set (and no MCP url) the
         # local prefetch lane is hub-side; skip rather than spawn a
@@ -393,6 +394,26 @@ def _prefetch(user_message: str, namespace: str, session_id: str,
     sys.stderr.write(
         "zmem-reflect: prefetch failed after 2 attempts; cursor unchanged\n")
     return {}
+
+
+def _ack_remote_prefetch(reservation: object, started: float) -> None:
+    url = os.environ.get("ZMEM_MCP_URL", "").strip()
+    if not url or not isinstance(reservation, str) or not reservation:
+        return
+    timeout_s = _clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", ""))
+    # A successful second selector attempt may consume two selector budgets.
+    # ACK remains separately bounded after stdout delivery.
+    remaining = timeout_s
+    client = Path(__file__).resolve().parent.parent / "server" / "mcp_client.py"
+    try:
+        subprocess.run(
+            [sys.executable, str(client), "--url", url, "call", "prefetch_ack",
+             "--reservation", reservation, "--deadline-ms", str(int(remaining * 1000))],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=remaining, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
 
 
 def _normalize_compatibility_messages(
@@ -589,6 +610,7 @@ def main() -> int:
     failure_nudge = nudge_raw if isinstance(nudge_raw, str) else ""
 
     # ONE query-aware selector call (the #159 tool; shared gate + budget).
+    prefetch_started = time.monotonic()
     envelope = _prefetch(user_message, namespace, session, operation_terms, cursor)
     rendered = envelope.get("rendered", "") if envelope else ""
 
@@ -604,6 +626,8 @@ def main() -> int:
     # delivered failure nudge; commit the cursor only after a rendered
     # response (a crash between render and commit can re-deliver, never
     # drop — the inverse of the pre-#122 ordering).
+    if rendered:
+        _ack_remote_prefetch(envelope.get("reservation"), prefetch_started)
     if failure_nudge:
         _run_hermes_context(["--action", "ack-failure",
                              "--namespace", namespace,

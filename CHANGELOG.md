@@ -8,11 +8,30 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Fixed
+
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line
   paste marker. A correction or decision survives through its last complete
   sentence when that sentence qualifies on its own. An unpunctuated
   same-line lead-in is treated as unfinished, and a period after an
   abbreviation counts as a sentence end (#584).
+
+## [0.169.0](https://github.com/zaxbysauce/zmem/compare/v0.168.0...v0.169.0) (2026-12-11)
+
+### Added
+
+- Add an opt-in PostgreSQL hub for scoped passive recall, acknowledgement,
+  session state, and ordinary MCP `add` and `recent` (#557).
+- Credit SQLite passive recall when a reserved context delivery is acknowledged.
+  Duplicate acknowledgements do not change the ranking counters (#557).
+
+### Fixed
+- Check that a remote hub supports both reservation and acknowledgement before
+  requesting passive context. Reject acknowledgements for SQLite reservations
+  cleared by PreCompact (#557).
+- Keep idle SessionEnd read-only. Include rendered delivery receipts when
+  purging memory from SQLite stores and backups (#557).
+- Reject PostgreSQL association updates for unchanged memories and enforce the
+  per-session cap on concurrent SQLite delivery reservations (#599).
 
 ## [0.168.0](https://github.com/zaxbysauce/zmem/compare/v0.167.1...v0.168.0) (2026-12-11)
 

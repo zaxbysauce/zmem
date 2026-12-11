@@ -1697,6 +1697,47 @@ def _connect_existing_store() -> sqlite3.Connection:
     return conn
 
 
+def _connect_delivery_receipts() -> sqlite3.Connection:
+    """Open the existing local SQLite authority for the delivery transaction."""
+    if _schema_host is not None:
+        _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+    conn = _connect_existing_store()
+    try:
+        assert_store_schema_compatible(conn, STORE_PATH)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _connect_terminal_receipts_if_needed(data_dir: str, session_key: str):
+    """Probe under the delivery lock, opening a writer only for live state."""
+    from storelib import delivery_ledger
+
+    pending = False
+    for path in delivery_ledger._reservation_files(data_dir):
+        reservation = delivery_ledger._load_reservation(path)
+        if reservation is None or reservation.get("session_key") == session_key:
+            pending = True
+            break
+    if _schema_host is not None:
+        _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+    uri = STORE_PATH.resolve().as_uri() + "?mode=ro"
+    probe = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        assert_store_schema_compatible(probe, STORE_PATH)
+        exists = probe.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservation_receipt_v1'"
+        ).fetchone()
+        needs_fence = exists and probe.execute(
+            "SELECT 1 FROM reservation_receipt_v1 WHERE session_key=? AND cleared=0 LIMIT 1",
+            (session_key,),
+        ).fetchone()
+    finally:
+        probe.close()
+    return _connect_delivery_receipts() if needs_fence or pending else None
+
+
 def _require_supported_schema_stamp() -> None:
     """Refuse an unmigrated store before a write surface touches it (issue
     #367 apply-path D, the rescan-secrets parity helper).
@@ -6173,8 +6214,12 @@ def main():
         from storelib import delivery_ledger
         try:
             data_dir = _injection_data_dir(None)
-            result = delivery_ledger.commit_reservation(
-                data_dir, args.reservation)
+            conn = _connect_delivery_receipts()
+            try:
+                result = delivery_ledger.commit_reservation(
+                    data_dir, args.reservation, conn=conn)
+            finally:
+                conn.close()
         except ValueError as exc:
             print(f"[zmem] {exc}", file=sys.stderr)
             sys.exit(2)
@@ -6219,17 +6264,41 @@ def main():
 
     if args.cmd in ("ledger-clear", "delivery-clear"):
         from storelib import delivery_ledger
+        receipt_conn = None
+        data_dir = None
+        scope = {"principal": args.principal, "harness": args.harness}
         try:
             data_dir = _injection_data_dir(None)
-            scope = {"principal": args.principal, "harness": args.harness}
+            if STORE_PATH.is_file():
+                if args.cmd == "delivery-clear":
+                    scope["receipt_conn_factory"] = (
+                        lambda key: _connect_terminal_receipts_if_needed(data_dir, key)
+                    )
+                else:
+                    receipt_conn = _connect_delivery_receipts()
+                    scope["conn"] = receipt_conn
             receipt = None
             if args.cmd == "delivery-clear":
                 receipt = _end_delivery_with_optional_receipt(args, data_dir, scope)
             else:
                 delivery_ledger.clear(data_dir, args.session_id, **scope)
         except Exception:
-            print(f"[zmem] {args.cmd} failed", file=sys.stderr)
+            # A failed receipt fence must be reported, but it should not
+            # prevent best-effort cleanup of the independent sidecars.
+            if data_dir is not None:
+                try:
+                    sidecar_scope = {"principal": args.principal, "harness": args.harness}
+                    if args.cmd == "delivery-clear":
+                        delivery_ledger.end_delivery_state(data_dir, args.session_id, **sidecar_scope)
+                    else:
+                        delivery_ledger.clear(data_dir, args.session_id, **sidecar_scope)
+                except Exception:
+                    pass
+            print(f"[zmem] {args.cmd} failed; receipt fence may be incomplete", file=sys.stderr)
             sys.exit(1)
+        finally:
+            if receipt_conn is not None:
+                receipt_conn.close()
         result = {"ok": True, "session_id": args.session_id, "cleared": True}
         if receipt is not None:
             result["receipt"] = receipt
@@ -7511,6 +7580,7 @@ def main():
                         occurred_end=args.occurred_end,
                         mentioned_at=args.mentioned_at,
                         skip_dedup=getattr(args, "no_dedup", False),
+                        _scoped_add=os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1",
                         **capture_options,
                     )
                 finally:
