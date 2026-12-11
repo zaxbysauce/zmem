@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from storelib import write
-from storelib.scoped_add import MAX_CANDIDATES, MAX_CANDIDATE_BYTES, candidate_bytes, plan_add
+from storelib import subject, write
+from storelib.scoped_add import neighbor_tags, plan_add
 
 
 def _entity_set(memory_id, content, tags, namespace):
@@ -82,46 +83,43 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
 
     now = now_iso()
     expiry_class, expires = write._resolve_expiry(type_, request["expiry_class"], request["inject_until"], now)
-    candidates = []
-    after = 0
-    payload_size = 0
-    for _ in range((MAX_CANDIDATES // 16) + 1):
+    notices = deque(maxlen=199)
+    need_opposition_rows = write._TRIGGER_MARKER_RE.search(content) is not None
+
+    def fetch_page(after):
         page = authority._fetch_json(conn, deadline,
             "SELECT zmem_passive.add_candidates_v1(%s,%s,%s,%s)", (principal, namespace, instance, after))
-        if page.get("status") != "ready":
-            return {"status": "refused"}
-        rows = page["rows"]
-        if not isinstance(rows, list) or len(rows) > 16:
-            return {"status": "refused"}
-        for row in rows:
-            if not isinstance(row["order"], int) or row["order"] <= after:
-                return {"status": "refused"}
-            after = row["order"]
-            if row["embedding"] is not None and space is not None and row["embedding_space"] != space:
-                # Comparisons across model identities have no semantic meaning.
-                return {"status": "refused"}
-            payload_size += candidate_bytes(row)
-            if payload_size > MAX_CANDIDATE_BYTES:
-                return {"status": "refused"}
-        candidates.extend(rows)
-        if len(candidates) > MAX_CANDIDATES:
-            return {"status": "refused"}
-        if len(rows) < 16:
-            break
-    else:
-        return {"status": "refused"}
+        if page.get("status") != "ready" or not isinstance(page.get("rows"), list) or len(page["rows"]) > 16:
+            raise ValueError("PostgreSQL add candidate page unavailable")
+        return page["rows"]
 
-    plan = plan_add(candidates, content=content, tags=tags, type_=type_, confidence=confidence,
+    def candidates():
+        after = 0
+        while True:
+            rows = fetch_page(after)
+            for row in rows:
+                order = row["order"]
+                if not isinstance(order, int) or order <= after:
+                    raise ValueError("invalid PostgreSQL add candidate order")
+                after = order
+                if row["embedding"] is not None and space is not None and row["embedding_space"] != space:
+                    raise ValueError("PostgreSQL add embedding space changed")
+                if need_opposition_rows:
+                    notices.append({"id": row["id"], "content": row["content"]})
+                yield row
+            if len(rows) < 16:
+                break
+
+    plan = plan_add(candidates(), content=content, tags=tags, type_=type_, confidence=confidence,
                     taint=taint, signal=signal, embedding=embedding)
     warnings.extend(plan["warnings"])
-    by_id = {row["id"]: row for row in candidates}
     changes, pairs = [], []
     mid = plan["keeper_id"]
     if mid is not None:
         stored = None
         projection = {**plan["keeper_changes"], "taint": plan["keeper_taint"], "last_retrieved": now}
-        row = by_id[mid]
-        sets = [_entity_set(mid, row["content"], projection.get("tags", row["projection"].get("tags", "")),
+        row = plan["keeper"]
+        sets = [_entity_set(mid, row["content"], projection.get("tags", row["tags"]),
                             namespace)]
         expires = embedding = space = None
         outcome = "deduped"
@@ -135,13 +133,22 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         if expiry_class is not None:
             projection["expiry_class"] = expiry_class
         sets = [_entity_set(mid, content, tags, namespace)]
+        propagated = subject.without_derived_capture_tags(tags).strip()
         for neighbor in plan["neighbors"]:
             other = neighbor["id"]
             pairs.append({"other_id": other, "relation": neighbor["relation"], "score": neighbor["score"]})
-            if neighbor["relink"]:
-                changes.append({"id": other, "tags": neighbor["tags"]})
-                sets.append(_entity_set(other, by_id[other]["content"], neighbor["tags"], namespace))
-        write._conditional_opposition_notice(content, warnings, lambda: reversed(candidates[-199:]))
+            if propagated:
+                page = fetch_page(neighbor["order"] - 1)
+                if not page or page[0]["id"] != other:
+                    raise ValueError("PostgreSQL add graph participant changed")
+                candidate = page[0]
+                fields = candidate["projection"]
+                base = {"tags": fields.get("tags") or "", "type": fields.get("type", "fact")}
+                merged = neighbor_tags(tags, type_, base)
+                if merged != base["tags"]:
+                    changes.append({"id": other, "tags": merged})
+                    sets.append(_entity_set(other, candidate["content"], merged, namespace))
+        write._conditional_opposition_notice(content, warnings, lambda: reversed(notices))
         write._phrasing_advisory(type_, content, warnings)
         outcome = "stored"
 

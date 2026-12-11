@@ -847,7 +847,7 @@ commit together. The hub returns an unknown outcome if it loses the commit ackno
 Both fleet backends rank only candidates in the requested namespace. A normalized
 duplicate takes precedence over a semantic match. When the best semantic score
 is tied, both backends keep the incoming memory as a separate record. The
-candidate scan is bounded to 4,096 live rows and 32 MiB per request.
+candidate scan streams bounded pages under the request deadline.
 The `recent` tool prepares its response and records retrieval credit in a database
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.

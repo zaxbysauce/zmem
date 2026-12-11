@@ -52,7 +52,13 @@ def main():
                          "'none', 'trusted_internal', 1.0, '2026-01-01', NULL)", (mid, ns, body, emb, ref))
         eligible = plan(sqlite_candidates(conn, "project:allowed"))
         assert eligible["keeper_id"] == "inside", eligible
-    print("PASS_SCOPED_ADD_UNIQUE_EXACT_TIE_AND_ISOLATION", flush=True)
+    large = (row(str(index), f"Existing stored record {index}.", index, None)
+             for index in range(1, 4201))
+    assert plan(large, "Existing stored record 4200.")["keeper_id"] == "4200"
+    large = (row(str(index), f"Existing stored record {index}.", index, None)
+             for index in range(1, 4201))
+    assert plan(large)["keeper_id"] is None
+    print("PASS_SCOPED_ADD_UNIQUE_EXACT_TIE_ISOLATION_AND_STREAMING", flush=True)
 
 
 if __name__ == "__main__":

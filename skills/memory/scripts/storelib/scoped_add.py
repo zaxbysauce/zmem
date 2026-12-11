@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import struct
 
 from schema_meta import worse_taint
 
-MAX_CANDIDATES = 4096
-MAX_CANDIDATE_BYTES = 32 * 1024 * 1024
 _VECTOR_LINK_LIMIT = 4  # The new memory occupies one slot of the five-row window.
 
 
@@ -30,36 +29,37 @@ def _cosine(a, b):
     return max(-1.0, min(1.0, math.fsum(x * y for x, y in zip(a, b)) / norm))
 
 
-def candidate_bytes(candidate):
-    embedding = candidate["embedding"]
-    return len(candidate["content"].encode()) + (
-        len(embedding) // 2 if isinstance(embedding, str) else len(embedding or b"")
-    ) + sum(len(value.encode()) for value in candidate["projection"].values() if isinstance(value, str))
+def _normalize_row(candidate, previous_order):
+    order = candidate["order"]
+    if type(order) is not int or order <= previous_order:
+        raise ValueError("invalid candidate order")
+    p = candidate["projection"]
+    return {"id": candidate["id"], "content": candidate["content"], "order": order,
+            "embedding": candidate["embedding"],
+            "protected": (p.get("source_ref") or "")[:10].lower() == "knowledge:",
+            "tags": p.get("tags") or "", "type": p.get("type", "fact"),
+            "confidence": p.get("confidence", 0.5), "signal": p.get("signal", "none"),
+            "taint": p.get("taint") or "trusted_internal", "trust_score": p.get("trust_score", 1.0),
+            "ingestion_ts": p.get("ingestion_ts") or ""}
 
 
-def _rows(candidates):
-    rows, ids = [], set()
-    previous, total = 0, 0
-    for candidate in candidates:
-        order = candidate["order"]
-        memory_id = candidate["id"]
-        if type(order) is not int or order <= previous or memory_id in ids:
-            raise ValueError("invalid candidate order")
-        previous = order
-        ids.add(memory_id)
-        p = candidate["projection"]
-        content, embedding = candidate["content"], candidate["embedding"]
-        total += candidate_bytes(candidate)
-        if len(ids) > MAX_CANDIDATES or total > MAX_CANDIDATE_BYTES:
-            raise ValueError("scoped write candidate limit exceeded")
-        if (p.get("source_ref") or "")[:10].lower() == "knowledge:":
-            continue
-        rows.append({"id": memory_id, "content": content, "order": order, "embedding": embedding,
-                     "tags": p.get("tags") or "", "type": p.get("type", "fact"),
-                     "confidence": p.get("confidence", 0.5), "signal": p.get("signal", "none"),
-                     "taint": p.get("taint") or "trusted_internal", "trust_score": p.get("trust_score", 1.0),
-                     "ingestion_ts": p.get("ingestion_ts") or ""})
-    return rows
+def _polarity(content):
+    from storelib.consolidate import _polarity_signature
+
+    return _polarity_signature(content)
+
+
+def _neighbor(row, score):
+    return {"id": row["id"], "order": row["order"], "score": score, "polarity": _polarity(row["content"])}
+
+
+def neighbor_tags(tags, type_, row):
+    from storelib import subject, write
+
+    propagated = subject.without_derived_capture_tags(tags).strip()
+    if propagated and not subject.incompatible(tags, type_, row["tags"], row["type"]):
+        return write._merge_tag_strings(row["tags"], propagated)
+    return row["tags"]
 
 
 def sqlite_candidates(conn, namespace):
@@ -76,74 +76,80 @@ def sqlite_candidates(conn, namespace):
 
 
 def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, embedding=None):
-    """Compute effects from eligible rows in one authorized namespace.
-
-    Normalized duplicates retain the earliest subject-compatible live keeper.
-    Semantic ties retain the incoming content. No UUID or backend vector-index
-    order decides which existing memory absorbs an ambiguous observation.
-    """
-    from storelib import subject, write
+    """Plan against a stream of live rows from one authorized namespace."""
+    from storelib import write
     from storelib.consolidate import (
         CONSOLIDATE_MAX_ROWS_PER_NAMESPACE, _lexical_similarity, _lexical_tokens,
         dedup_content_polarity_conflict,
     )
     from storelib.links import LINK_THRESHOLD, TRUST_DELTA_SUPPORTS
 
-    rows = _rows(candidates)
     normalized = write._normalize_content(content)
-    exact_rows = [(row, 1.0) for row in rows if write._normalize_content(row["content"]) == normalized]
-    exact_matches = write._subject_admit(
-        exact_rows[:write.SUBJECT_MAX_EXACT_CANDIDATES], tags, type_, content=content, emit=False,
-    )
-    scored = []
-    if embedding is not None and not exact_matches:
-        query = _vector(embedding)
-        scored = [(row, _cosine(query, _vector(row["embedding"])))
-                  for row in rows if row["embedding"] is not None]
-        scored.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
+    exact_count, previous_order = 0, 0
+    keeper = None
+    best = []
+    linked = []
+    lexical = []
+    vector = _vector(embedding) if embedding is not None else None
+    seed = _lexical_tokens(f"{content}\n{tags}") if vector is None else None
+    for candidate in candidates:
+        row = _normalize_row(candidate, previous_order)
+        previous_order = row["order"]
+        if row["protected"]:
+            continue
+        if keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
+            if write._normalize_content(row["content"]) == normalized:
+                exact_count += 1
+                if write._subject_admit([(row, 1.0)], tags, type_, content=content, emit=False):
+                    keeper = row
+                    if not dedup_content_polarity_conflict(row["content"], content):
+                        # The first admitted exact candidate cannot be displaced.
+                        break
+        if vector is not None and row["embedding"] is not None:
+            score = _cosine(vector, _vector(row["embedding"]))
+            if score >= LINK_THRESHOLD:
+                linked.append(_neighbor(row, score))
+                linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
+                del linked[_VECTOR_LINK_LIMIT:]
+            if score >= write.DEDUP_SIMILARITY_THRESHOLD and write._subject_admit(
+                [(row, score)], tags, type_, content=content, emit=False,
+            ):
+                best.append((row, score))
+                best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
+                del best[2:]
+        elif seed:
+            key = (row["ingestion_ts"], row["order"])
+            if len(lexical) >= CONSOLIDATE_MAX_ROWS_PER_NAMESPACE and key <= lexical[0][:2]:
+                continue
+            score = _lexical_similarity(seed, _lexical_tokens(f"{row['content']}\n{row['tags']}"))
+            entry = (*key, _neighbor(row, score) if score >= LINK_THRESHOLD else None)
+            if len(lexical) == CONSOLIDATE_MAX_ROWS_PER_NAMESPACE:
+                heapq.heapreplace(lexical, entry)
+            else:
+                heapq.heappush(lexical, entry)
 
-    tied = False
-    keeper, similarity = None, 0.0
-    if exact_matches:
-        keeper, similarity = exact_matches[0]
-    elif scored:
-        semantic = write._subject_admit(
-            [(row, score) for row, score in scored if score >= write.DEDUP_SIMILARITY_THRESHOLD],
-            tags, type_, content=content, emit=False,
-        )
-        if semantic:
-            keeper, similarity = semantic[0]
-            tied = len(semantic) > 1 and math.isclose(semantic[1][1], similarity, rel_tol=0.0, abs_tol=1e-7)
+    exact = keeper is not None
+    if exact:
+        similarity = 1.0
+        tied = False
+    elif best:
+        keeper, similarity = best[0]
+        tied = len(best) > 1 and math.isclose(best[1][1], similarity, rel_tol=0.0, abs_tol=1e-7)
+    else:
+        similarity = 0.0
+        tied = False
     if keeper is not None and not tied and not dedup_content_polarity_conflict(keeper["content"], content):
-        return {"keeper_id": keeper["id"], "similarity": similarity, "exact": bool(exact_matches),
+        return {"keeper_id": keeper["id"], "keeper": keeper, "similarity": similarity, "exact": exact,
                 "keeper_changes": write.dedup_metadata_changes(
                     keeper, confidence, signal, tags, trust_delta=TRUST_DELTA_SUPPORTS),
                 "keeper_taint": worse_taint(keeper["taint"], taint), "neighbors": [], "warnings": []}
 
-    if embedding is None:
-        seed = _lexical_tokens(f"{content}\n{tags}")
-        ordered = sorted(rows, key=lambda row: (row["ingestion_ts"], row["order"]), reverse=True)
-        candidates = [(row, _lexical_similarity(seed, _lexical_tokens(
-            f"{row['content']}\n{row['tags']}"))) for row in ordered[:CONSOLIDATE_MAX_ROWS_PER_NAMESPACE]] if seed else []
-    else:
-        if exact_matches:  # An exact keeper may have been vetoed by polarity.
-            query = _vector(embedding)
-            scored = [(row, _cosine(query, _vector(row["embedding"])))
-                      for row in rows if row["embedding"] is not None]
-            scored.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
-        candidates = scored[:_VECTOR_LINK_LIMIT]
-
-    propagated = subject.without_derived_capture_tags(tags).strip()
-    neighbors = []
-    for row, similarity in candidates:
-        if similarity < LINK_THRESHOLD:
-            continue
-        incompatible = subject.incompatible(tags, type_, row["tags"], row["type"])
-        merged = write._merge_tag_strings(row["tags"], propagated) if propagated and not incompatible else row["tags"]
-        neighbors.append({"id": row["id"], "row": row, "score": similarity,
-                          "relation": "contradicts" if dedup_content_polarity_conflict(row["content"], content) else "related",
-                          "tags": merged, "relink": merged != row["tags"]})
+    if vector is None:
+        linked = [entry[2] for entry in sorted(lexical, reverse=True) if entry[2] is not None]
+    polarity = _polarity(content)
+    for edge in linked:
+        edge["relation"] = "contradicts" if edge.pop("polarity") != polarity else "related"
     warnings = ([{"type": "semantic_tie", "message": "Multiple semantic matches tied. The incoming memory was stored separately."}]
                 if tied else [])
-    return {"keeper_id": None, "similarity": 0.0, "exact": False, "keeper_changes": {},
-            "keeper_taint": None, "neighbors": neighbors, "warnings": warnings}
+    return {"keeper_id": None, "keeper": None, "similarity": 0.0, "exact": False, "keeper_changes": {},
+            "keeper_taint": None, "neighbors": linked, "warnings": warnings}

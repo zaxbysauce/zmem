@@ -6,6 +6,10 @@ on:
       - '.github/workflows/postgres-passive.yml'
       - 'skills/memory/scripts/storelib/postgres_passive*.sql'
       - 'hermes-plugin/server/postgres_passive.py'
+      - 'hermes-plugin/server/postgres_add.py'
+      - 'hermes-plugin/server/requirements-postgres.txt'
+      - 'skills/memory/scripts/storelib/scoped_add.py'
+      - 'tests/frozen/run_557_scoped_add.py'
       - 'hermes-plugin/server/mcp_server.py'
       - 'tests/frozen/run_557_pg_*.py'
   workflow_dispatch:

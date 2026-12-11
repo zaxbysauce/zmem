@@ -494,8 +494,6 @@ def run(owner, fixture):
                     return await call(sql_client, name, timeout_s=30, **arguments)
 
                 keeper, outcome = await exercise_writer_contract(sqlite_call)
-                with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
-                    await exercise_semantic_writer_contract(sqlite_call)
                 other_scope = await sqlite_call(
                     "add", type="fact", content="An exact duplicate keeps the original record.",
                     namespace=RECENT_NAMESPACE, signal="test", tags="python", taint="trusted_internal",
@@ -512,6 +510,8 @@ def run(owner, fixture):
                 assert observed.get("result") == "deduped" and observed.get("id") == state["id"], observed
                 scoped_recent = await sqlite_call("recent", namespace=RECENT_NAMESPACE, limit=10)
                 assert {row["id"] for row in scoped_recent["results"]} == {other_scope["id"], state["id"]}
+                with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
+                    await exercise_semantic_writer_contract(sqlite_call)
             records = []
             for ledger in (local_store.parent / "quarantine").glob("*.jsonl"):
                 assert ledger.stat().st_size < 16384

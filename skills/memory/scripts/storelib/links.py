@@ -479,17 +479,18 @@ def generate_links_on_write(
 
     threshold = LINK_THRESHOLD
     if planned_neighbors is not None:
-        neighbors = planned_neighbors
-    elif emb is not None:
-        neighbors = _link_neighbors_vec(conn, mid, emb, namespace, threshold)
+        # The enclosing SQLite write transaction pins these planned rows.
+        neighbors = ((conn.execute(
+            "SELECT id, content, tags, type FROM memory WHERE id=?", (item["id"],),
+        ).fetchone(), item["score"]) for item in planned_neighbors)
+        count = len(planned_neighbors)
     else:
-        neighbors = _link_neighbors_lexical(
-            conn, mid, content, tags, namespace, threshold
-        )
+        neighbors = (_link_neighbors_vec(conn, mid, emb, namespace, threshold) if emb is not None
+                     else _link_neighbors_lexical(conn, mid, content, tags, namespace, threshold))
+        count = len(neighbors)
 
-    report = {"related": 0, "contradicts": 0, "neighbors": len(neighbors),
-              "subject_suppressed": 0}
-    if not neighbors:
+    report = {"related": 0, "contradicts": 0, "neighbors": count, "subject_suppressed": 0}
+    if not count:
         return report
 
     new_polarity = _polarity_signature(content)

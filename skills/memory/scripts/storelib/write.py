@@ -2364,8 +2364,7 @@ def add_memory(
         link_report = generate_links_on_write(
             conn, mid, content=content, namespace=namespace, tags=tags, emb=emb,
             propagate_tags=link_attr_propagate, type_=type_,
-            planned_neighbors=([(item["row"], item["score"]) for item in scope_plan["neighbors"]]
-                               if scope_plan is not None else None),
+            planned_neighbors=scope_plan["neighbors"] if scope_plan is not None else None,
         )
         if link_report["related"] or link_report["contradicts"]:
             print(f"[zmem] links: +{link_report['related']} related, "

@@ -181,9 +181,9 @@ DECLARE
 BEGIN
     IF p_memory IS NULL OR p_namespace IS NULL OR jsonb_typeof(p_sets) IS DISTINCT FROM 'array'
        OR jsonb_typeof(p_pairs) IS DISTINCT FROM 'array'
-       OR pg_column_size(p_sets) > 1048576 OR pg_column_size(p_pairs) > 1048576
-       OR jsonb_array_length(p_sets) NOT BETWEEN 1 AND 1024
-       OR jsonb_array_length(p_pairs) > 1024 THEN
+       OR pg_column_size(p_sets) > 8388608 OR pg_column_size(p_pairs) > 8388608
+       OR jsonb_array_length(p_sets) NOT BETWEEN 1 AND 5001
+       OR jsonb_array_length(p_pairs) > 5000 THEN
         RAISE EXCEPTION 'invalid graph payload' USING ERRCODE = '22023';
     END IF;
     IF NOT EXISTS (SELECT FROM memory WHERE id=p_memory AND namespace=p_namespace) THEN
@@ -275,15 +275,15 @@ BEGIN
     IF decision->>'status' IS DISTINCT FROM 'ready' THEN RETURN decision; END IF;
     IF p_memory IS NULL OR jsonb_typeof(p_projection) IS DISTINCT FROM 'object'
         OR pg_column_size(p_projection) > 65536
-        OR jsonb_typeof(p_changes) IS DISTINCT FROM 'array' OR pg_column_size(p_changes) > 1048576
-        OR jsonb_typeof(p_sets) IS DISTINCT FROM 'array' OR pg_column_size(p_sets) > 1048576
-        OR jsonb_typeof(p_pairs) IS DISTINCT FROM 'array' OR pg_column_size(p_pairs) > 1048576
+        OR jsonb_typeof(p_changes) IS DISTINCT FROM 'array' OR pg_column_size(p_changes) > 8388608
+        OR jsonb_typeof(p_sets) IS DISTINCT FROM 'array' OR pg_column_size(p_sets) > 8388608
+        OR jsonb_typeof(p_pairs) IS DISTINCT FROM 'array' OR pg_column_size(p_pairs) > 8388608
         OR jsonb_typeof(p_response) IS DISTINCT FROM 'object' OR pg_column_size(p_response) > 65536
         OR (p_response->>'id')::uuid IS DISTINCT FROM p_memory
         OR p_response->>'result' IS DISTINCT FROM (CASE WHEN is_merge THEN 'deduped' ELSE 'stored' END)
     THEN RETURN '{"status":"refused"}'; END IF;
-    IF jsonb_array_length(p_changes) > 1024 OR jsonb_array_length(p_sets) > 1024
-        OR jsonb_array_length(p_pairs) > 1024
+    IF jsonb_array_length(p_changes) > 5000 OR jsonb_array_length(p_sets) > 5001
+        OR jsonb_array_length(p_pairs) > 5000
         OR (is_merge AND (p_embedding IS NOT NULL OR p_embedding_space IS NOT NULL
             OR p_expires_at IS NOT NULL OR p_projection - ARRAY[
                 'confidence', 'signal', 'tags', 'trust_score', 'taint', 'last_retrieved'
