@@ -807,7 +807,12 @@ python skills/memory/scripts/doctor.py --store /tmp/zmem-restore-drill/store.sql
 
 Green (`ok`, `integrity_check` = `ok`) closes the drill. The restored
 store is a SCRATCH copy — the live hub keeps serving from its own disk;
-see `docs/CLOUD.md` for the off-tailnet runner tiers.
+see `docs/CLOUD.md` for the off-tailnet runner tiers. To replace a live
+hub store from the staged copy, use `store.py restore --from <snapshot> --force`
+so that the restore rotates the store incarnation and rejects pre-restore
+reservation receipts. A raw database replacement keeps the old incarnation.
+Upgrade the launcher, broker and SQLite store tools together before admitting
+reserved deliveries.
 
 ## PostgreSQL passive hub
 
@@ -815,8 +820,12 @@ The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
 `recent`, `session_start`, and `session_end` on a shared authority. Supply `reserve=true`
 for prefetch. Acknowledge a reservation after receiving the returned context.
 Hermes provider tool callers use `zmem_prefetch_ack` with the reservation ID
-returned by `zmem_session_start`. The
-authenticated principal map must give each caller a harness and an explicit
+returned by `zmem_session_start`. Automatic Hermes per-turn provider recall
+requires a delivery confirmation hook. Until the provider has one, it reports
+that it cannot use PostgreSQL passive recall. The Hermes reflect hook and
+launcher can reserve and acknowledge after delivery.
+
+The authenticated principal map must give each caller a harness and an explicit
 namespace allowlist. Provision matching database grants through
 `zmem_passive.set_grant_v1`.
 
@@ -833,6 +842,14 @@ against the same database and in this order.
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
 
+Apply each migration once, in the listed order, and record it in the database
+deployment log. The scripts run in transactions. If an installation fails,
+correct the failure before retrying the failed migration. Resume from that
+migration after verifying the previous step committed. Restore a database
+backup to roll back an already committed installation. Keep each runtime
+login separate from the owner and grant-admin roles, including indirect role
+memberships.
+
 Set `ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO` and
 `ZMEM_MCP_POSTGRES_WRITER_CONNINFO` to the corresponding libpq service
 settings. The hub verifies both roles, their database functions, TLS host
@@ -843,13 +860,36 @@ libpq password or service configuration.
 The restricted writer role accepts prepared records and ordinary MCP captures.
 Ordinary captures hold the authority scope through candidate selection and commit.
 The memory, keeper updates, entity and link associations, and operation receipt
-commit together. The hub returns an unknown outcome if it loses the commit acknowledgment.
-Both fleet backends rank only candidates in the requested namespace. A normalized
-duplicate takes precedence over a semantic match. When the best semantic score
-is tied, both backends keep the incoming memory as a separate record. The
-candidate scan streams bounded pages under the request deadline.
+commit together. If a durable request reaches its deadline before the hub
+knows the commit result, the hub reports an unknown outcome. Its worker
+continues to own the operation until the database call exits. Authority close
+stops admitting operations without waiting for an in-flight database call.
+The PostgreSQL writer considers only candidates in the requested namespace.
+A normalized duplicate takes precedence over a semantic match. When the best
+semantic score is tied, the writer keeps the incoming memory as a separate
+record. The candidate scan streams pages under the request deadline.
+SQLite hubs keep their usual add planner by default. Set
+`ZMEM_MCP_SCOPED_ADD=1` on a SQLite hub to opt in to the same scoped planner.
+An ordinary PostgreSQL capture that fails policy returns a refusal without
+storing the original request. Prepared quarantine records retain the reason
+and fingerprint for receipt replay. PostgreSQL clears buffered reservation text
+on acknowledgement and session clear.
+
+Schedule `SELECT zmem_passive.maintenance_v1(128);` and
+`SELECT zmem_passive.maintenance_quarantine_v1(128);` every five minutes as the
+schema owner through a restricted maintenance identity. Each run clears
+expired reservation text across principals and removes delivery history,
+ACK replay data, and quarantine telemetry after seven days. After cleanup removes a receipt, a late ACK is
+refused without another credit. Monitor the cleanup backlog and use another bounded
+batch or a shorter interval if needed. Retain session fences and compact write
+receipts for the authority's lifetime so delayed operations cannot reuse their
+identities. They have no raw request or reservation text. Set storage alerts for
+`zmem_passive.session_scope` and `zmem_passive.write_receipt` using relation sizes
+and the database's available capacity.
+
 The `recent` tool prepares its response and records retrieval credit in a database
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.
-The PostgreSQL hub advertises its supported MCP tools in `hello`. Standalone
+The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
+to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.

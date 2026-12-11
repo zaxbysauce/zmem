@@ -80,9 +80,15 @@ CREATE TABLE zmem_passive.reservation (
     session_epoch bigint NOT NULL,
     grant_id uuid NOT NULL,
     grant_epoch bigint NOT NULL,
-    expires_at timestamptz NOT NULL
+    expires_at timestamptz NOT NULL,
+    text_pending boolean NOT NULL DEFAULT true
 );
 CREATE INDEX reservation_principal_expiry ON zmem_passive.reservation (principal_id, expires_at);
+CREATE INDEX reservation_maintenance_expiry ON zmem_passive.reservation (expires_at, id);
+CREATE INDEX reservation_pending_text_expiry ON zmem_passive.reservation (expires_at, id)
+    WHERE text_pending;
+CREATE INDEX reservation_session ON zmem_passive.reservation
+    (principal_id, harness, session_id, authority_instance);
 
 CREATE TABLE zmem_passive.reservation_row (
     reservation_id uuid NOT NULL REFERENCES zmem_passive.reservation(id) ON DELETE CASCADE,
@@ -96,6 +102,8 @@ CREATE TABLE zmem_passive.reservation_row (
     PRIMARY KEY (reservation_id, ordinal),
     UNIQUE (reservation_id, memory_id)
 );
+CREATE INDEX reservation_row_retained ON zmem_passive.reservation_row(reservation_id)
+    WHERE entry_text <> '';
 
 CREATE TABLE zmem_passive.delivery (
     principal_id text NOT NULL,
@@ -111,6 +119,8 @@ CREATE TABLE zmem_passive.delivery (
     bump_eligible boolean NOT NULL,
     PRIMARY KEY (principal_id, harness, session_id, authority_instance, session_epoch, generation, memory_id)
 );
+
+CREATE INDEX delivery_maintenance_time ON zmem_passive.delivery (delivered_at);
 
 CREATE TABLE zmem_passive.ack_receipt (
     reservation_id uuid PRIMARY KEY REFERENCES zmem_passive.reservation(id) ON DELETE CASCADE,
@@ -393,7 +403,53 @@ BEGIN
 
     INSERT INTO ack_receipt (reservation_id, result, recorded_at)
         VALUES (pending.id, result, current_time_at_lock);
+    UPDATE reservation_row SET entry_text = ''
+        WHERE reservation_id = pending.id AND entry_text <> '';
+    UPDATE reservation SET text_pending = false WHERE id = pending.id;
     RETURN result;
+END;
+$function$;
+
+-- Run as the schema owner from an operator-managed schedule. The retention
+-- horizon preserves ACK replay for seven days after reservation expiration.
+-- Each phase locks and processes at most p_batch rows, skipping live work.
+-- Session fences and write receipts are retained to prevent identity reuse.
+CREATE FUNCTION zmem_passive.maintenance_v1(p_batch integer DEFAULT 128)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    cutoff timestamptz := clock_timestamp();
+BEGIN
+    IF p_batch IS NULL OR p_batch NOT BETWEEN 1 AND 1000 THEN
+        RAISE EXCEPTION 'invalid passive maintenance batch' USING ERRCODE = '22023';
+    END IF;
+
+    WITH expired AS MATERIALIZED (
+        SELECT r.id FROM reservation AS r
+        WHERE r.text_pending AND r.expires_at <= cutoff
+        ORDER BY r.expires_at, r.id LIMIT p_batch FOR UPDATE OF r SKIP LOCKED
+    ), scrubbed AS (
+        UPDATE reservation_row AS rr SET entry_text = ''
+        FROM expired WHERE rr.reservation_id = expired.id AND rr.entry_text <> ''
+        RETURNING rr.reservation_id
+    )
+    UPDATE reservation AS r SET text_pending = false FROM expired WHERE r.id = expired.id;
+
+    WITH old_reservations AS MATERIALIZED (
+        SELECT r.id FROM reservation AS r
+        WHERE r.expires_at <= cutoff - interval '7 days'
+        ORDER BY r.expires_at, r.id LIMIT p_batch FOR UPDATE OF r SKIP LOCKED
+    )
+    DELETE FROM reservation AS r USING old_reservations AS old WHERE r.id = old.id;
+
+    WITH old_delivery AS MATERIALIZED (
+        SELECT d.ctid FROM delivery AS d
+        WHERE d.delivered_at <= cutoff - interval '7 days'
+        ORDER BY d.delivered_at LIMIT p_batch FOR UPDATE OF d SKIP LOCKED
+    )
+    DELETE FROM delivery AS d USING old_delivery AS old WHERE d.ctid = old.ctid;
 END;
 $function$;
 

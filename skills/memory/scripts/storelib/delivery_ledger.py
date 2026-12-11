@@ -1323,8 +1323,10 @@ def record_undelivered(data_dir: str, session_id: str,
     is O_EXCL and non-reentrant; a nested acquire would burn the bounded
     wait). Compaction runs after release, exactly as record() does. On
     lock-timeout the acquire retries for up to 2 s total, then proceeds
-    lock-free with a fresh delivered() re-read immediately before
-    publishing — so the loser either admits nothing AND observes the
+    lock-free for file-only ledgers with a fresh delivered() re-read
+    immediately before publishing. Receipt-backed admission raises on
+    lock timeout rather than bypassing the durable fence. In the file-only
+    path, the loser either admits nothing AND observes the
     winner's entries, or the retry acquired; in the lock-pathology corner
     (both callers exhausting the retry behind a crashed holder) the call
     degrades to record()-level behavior, the module's documented fail-open

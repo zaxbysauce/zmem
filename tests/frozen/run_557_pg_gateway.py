@@ -71,14 +71,18 @@ def report_latency(samples, *, scope="scratch-loopback-http"):
     }}), flush=True)
 
 
-async def exercise_writer_contract(call, *, namespace=NAMESPACE):
+async def exercise_writer_contract(call, *, namespace=NAMESPACE, postgres=False):
     """Exercise the public MCP write and readback contract for one authority."""
     args = dict(namespace=namespace, type="fact", signal="test", taint="trusted_internal")
     rejected = await call("add", content="This input has unsafe provenance.",
                           source_ref="file:///tmp/fixture/unsafe.txt", **args)
-    assert rejected == {"result": "quarantined", "id": None, "warnings": [
-        {"type": "quarantined", "reason": "source_ref_unsafe_path"},
-    ]}, rejected
+    reason = "source_ref_unsafe_path"
+    if postgres:
+        assert rejected == {"error": "capture refused", "reason": reason}, rejected
+    else:
+        assert rejected == {"result": "quarantined", "id": None, "warnings": [
+            {"type": "quarantined", "reason": reason},
+        ]}, rejected
 
     duplicate = dict(content="An exact duplicate keeps the original record.", **args)
     first = await call("add", tags="python", **duplicate)
@@ -97,8 +101,7 @@ async def exercise_writer_contract(call, *, namespace=NAMESPACE):
         left["id"], first["id"],
     ], recent
     outcomes = {
-        "capture_outcome": rejected["result"],
-        "quarantine_reason": rejected["warnings"][0]["reason"],
+        "quarantine_reason": reason,
         "serial_results": [first.get("result"), second.get("result")],
         "concurrent_results": race_outcomes,
         "recent_fields": sorted(recent),
@@ -119,14 +122,13 @@ async def exercise_semantic_writer_contract(call):
     assert recent.get("count") == 1 and recent["results"][0]["id"] == left["id"], recent
 
 
-async def profile_projection(owner, reader, connection, scratch):
+async def profile_projection(owner, reader, connection, scratch, rows_per_namespace):
     """Compare an immutable projection with a new snapshot of the same corpus."""
     from storelib.passive_projection import PassiveProjection, prepare_projection_schema
 
     project = "project:projection-profile"
     global_scope = "user:global"
     empty = "project:projection-empty"
-    rows_per_namespace = 2048
     reference_time = PROFILE_REFERENCE_TIME
     metadata = json.dumps({
         "type": "fact", "confidence": 0.9, "signal": "test", "tags": "",
@@ -235,9 +237,9 @@ async def profile_projection(owner, reader, connection, scratch):
             report_latency(samples, scope=f"immutable-projection-{label}")
 
 
-async def sample_concurrent_writers(connection, instance, metadata, collect_sample):
-    """Keep 64 authenticated connections writing while the gateway samples run."""
-    ready = threading.Barrier(WRITER_COUNT + 1, timeout=25)
+async def sample_concurrent_writers(connection, instance, metadata, collect_sample, writer_count):
+    """Keep authenticated connections writing while the gateway samples run."""
+    ready = threading.Barrier(writer_count + 1, timeout=25)
     stop = threading.Event()
     payload = json.dumps(metadata)
     statement = "SELECT zmem_passive.create_memory_v1(%s, %s, %s, %s, %s::jsonb, NULL, %s)"
@@ -265,8 +267,8 @@ async def sample_concurrent_writers(connection, instance, metadata, collect_samp
         return completed
 
     loop = asyncio.get_running_loop()
-    with ThreadPoolExecutor(max_workers=WRITER_COUNT) as workers:
-        pending = [loop.run_in_executor(workers, write, index) for index in range(WRITER_COUNT)]
+    with ThreadPoolExecutor(max_workers=writer_count) as workers:
+        pending = [loop.run_in_executor(workers, write, index) for index in range(writer_count)]
         intervals = []
         try:
             await asyncio.to_thread(ready.wait)
@@ -324,6 +326,9 @@ def run(owner, fixture):
         owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (principal, [NAMESPACE]))
 
     scratch = Path(fixture["scratch"])
+    writer_count = fixture.get("writer_count", WRITER_COUNT)
+    projection_rows = fixture.get("projection_rows", 2048)
+    assert 2 <= writer_count <= WRITER_COUNT and 53 <= projection_rows <= 2048
     store = scratch / "sqlite-must-stay-absent.sqlite"
     map_file = scratch / "fixture-principals.json"
     tokens = {principal: secrets.token_urlsafe(32) for principal in (PRINCIPAL, OTHER)}
@@ -471,8 +476,8 @@ def run(owner, fixture):
                     - current_setting('reserved_connections')::int
                     - (SELECT numbackends FROM pg_stat_database WHERE datname=current_database())
             """).fetchone()[0]
-            assert remaining_slots >= WRITER_COUNT, f"writer fixture has only {remaining_slots} connection slots"
-            receipts = await sample_concurrent_writers(connection, left, metadata, collect_sample)
+            assert remaining_slots >= writer_count, f"writer fixture has only {remaining_slots} connection slots"
+            receipts = await sample_concurrent_writers(connection, left, metadata, collect_sample, writer_count)
             counts = {str(mid): count for mid, count in owner.execute(
                 "SELECT id, surfaced_count FROM zmem_passive.memory",
             )}
@@ -481,10 +486,12 @@ def run(owner, fixture):
         assert not store.exists()
         report_latency(samples)
         with patch.dict(os.environ, {"ZMEM_TEST_NOW": PROFILE_REFERENCE_TIME}):
-            await profile_projection(owner, reader, make_conninfo(conninfo(roles[0]), user=roles[0]), str(scratch))
+            await profile_projection(
+                owner, reader, make_conninfo(conninfo(roles[0]), user=roles[0]), str(scratch), projection_rows,
+            )
 
         local_store = scratch / "sqlite-writer-contract.sqlite"
-        with patch.dict(os.environ, {"ZMEM_STORE": str(local_store)}):
+        with patch.dict(os.environ, {"ZMEM_STORE": str(local_store), "ZMEM_MCP_SCOPED_ADD": "1"}):
             async with serve_gateway(lambda port: mcp_server.build_server(
                 host="127.0.0.1", port=port, use_tls=False,
             )) as url, AsyncExitStack() as stack:
@@ -567,11 +574,14 @@ def run(owner, fixture):
         assert await writer.quarantine_memory(
             PRINCIPAL, UUID(int=1), NAMESPACE, reason, rejected_payload, budget_s=1.0,
         ) == refused
-        assert owner.execute("""
-            SELECT q.reason, q.payload, w.outcome, w.memory_id
+        quarantine = owner.execute("""
+            SELECT q.reason, q.payload, w.outcome, w.memory_id, encode(w.payload_hash, 'hex')
             FROM zmem_passive.write_quarantine AS q JOIN zmem_passive.write_receipt AS w
             USING (principal_id, operation_id, authority_instance)
-        """).fetchall() == [(reason, rejected_payload, "quarantined", None)]
+        """).fetchone()
+        stored_reason, stored_payload, outcome_name, memory_id, fingerprint = quarantine
+        assert (stored_reason, outcome_name, memory_id) == (reason, "quarantined", None)
+        assert stored_payload == {"namespace": NAMESPACE, "payload_hash": fingerprint}, stored_payload
         assert owner.execute("SELECT count(*) FROM zmem_passive.memory WHERE content=%s",
                              (rejected_payload["content"],)).fetchone() == (0,)
 
@@ -609,7 +619,7 @@ def run(owner, fixture):
         async def change_revision_once(*args, **kwargs):
             if not attempts:
                 owner.execute("UPDATE zmem_passive.memory SET projection = projection || "
-                              "'{\"retrieval_count\":0}'::jsonb WHERE id=%s", (recent_id,))
+                              "'{\"tags\":\"changed\"}'::jsonb WHERE id=%s", (recent_id,))
             result = await admit(*args, **kwargs)
             attempts.append(result.get("reason"))
             if result.get("reason") == "stale_selection":
@@ -648,7 +658,10 @@ def run(owner, fixture):
             async def postgres_call(name, **arguments):
                 return await call(current, name, timeout_s=30, **arguments)
 
-            keeper, postgres_outcome = await exercise_writer_contract(postgres_call, namespace=ADD_NAMESPACE)
+            keeper, postgres_outcome = await exercise_writer_contract(
+                postgres_call, namespace=ADD_NAMESPACE, postgres=True,
+            )
+            assert owner.execute("SELECT count(*) FROM zmem_passive.write_quarantine").fetchone() == (1,)
             assert postgres_outcome == outcome, (postgres_outcome, outcome)
             denied = await call(other, "add", type="fact", content="out of scope request",
                                 namespace=ADD_NAMESPACE, signal="test")
@@ -698,6 +711,15 @@ def run(owner, fixture):
 
             with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
                 await exercise_semantic_writer_contract(postgres_call)
+                args = dict(type="fact", namespace=SEMANTIC_NAMESPACE, signal="test")
+                stored = await postgres_call("add", content="An exact fact in another model space.", **args)
+                assert stored.get("result") == "stored", stored
+                owner.execute(
+                    "UPDATE zmem_passive.memory SET add_embedding_space=%s WHERE id=%s",
+                    ("a" * 64, UUID(stored["id"])),
+                )
+                same = await postgres_call("add", content="An exact fact in another model space.", **args)
+                assert same == {"result": "deduped", "id": stored["id"]}, same
 
             past = "2026-01-02T03:04:05Z"
             state_inputs = {"type": "state", "content": "Loopback proxy listens on the test port.",

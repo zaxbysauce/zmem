@@ -1111,6 +1111,31 @@ class McpSessionToolsTest(unittest.TestCase):
         import shutil
         shutil.rmtree(cls._tmp, ignore_errors=True)
 
+    def test_postgres_reservation_requirement_is_visible_in_both_callbacks(self):
+        envelope = dict(self.raw_envelope, reason="postgres-reservation-required",
+                        rendered="", context="", count=0, results=[])
+        calls = []
+
+        async def postgres_call(url, token, tool, arguments):
+            calls.append((tool, arguments))
+            return envelope
+
+        transport = self.mod._transport
+        client = transport.McpHttp(
+            url="http://127.0.0.1:9/mcp",
+            executor=transport.DeadlineExecutor(),
+            call_fn=postgres_call)
+        with mock.patch.object(self.provider, "_transport", client), \
+             mock.patch.object(self.provider, "_resolve_namespace", return_value="user:global"):
+            direct = self.provider.prefetch("postgres direct callback", session_id="pg-direct")
+            callback = self.provider.pre_llm_call(
+                user_message="postgres pre llm callback", session_id="pg-callback")
+
+        self.assertEqual(direct, self.mod._POSTGRES_PROVIDER_UNAVAILABLE)
+        self.assertEqual(callback, {"context": self.mod._POSTGRES_PROVIDER_UNAVAILABLE})
+        self.assertEqual([tool for tool, _ in calls], ["prefetch", "prefetch"])
+        self.assertTrue(all(not args["reserve"] for _, args in calls))
+
     def test_remote_only_provider_is_available(self):
         self.assertTrue(self.provider.is_available())
         self.assertEqual(self.provider.unavailable_reason(), "mode=mcp (url)")

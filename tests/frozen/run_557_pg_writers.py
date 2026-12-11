@@ -128,9 +128,19 @@ def run(owner, connect):
             bind_sql, (*scope, binding["instance"], fresh["epoch"], [clip_id]),
         ).fetchone()[0] == {"status": "bound"}
         assert passive.execute(state_sql, scope).fetchone()[0]["clipped"] == [str(clip_id)]
+        batch[0]["text"] = "sensitive pending delivery"
         pending = passive.execute(reserve_sql, (*scope, json.dumps(batch), 120000)).fetchone()[0]
         assert "reservation" in pending
+        pending_id = UUID(pending["reservation"])
+        assert owner.execute(
+            "SELECT entry_text FROM zmem_passive.reservation_row WHERE reservation_id=%s AND ordinal=1",
+            (pending_id,),
+        ).fetchone() == ("sensitive pending delivery",)
         assert passive.execute(clear_sql, (*scope, True)).fetchone()[0] == {"status": "cleared"}
+        assert owner.execute(
+            "SELECT entry_text FROM zmem_passive.reservation_row WHERE reservation_id=%s AND ordinal=1",
+            (pending_id,),
+        ).fetchone() == ("",)
         assert passive.execute(state_sql, scope).fetchone()[0] == REFUSED
         assert passive.execute(
             "SELECT zmem_passive.ack_v1(%s, %s)", (PRINCIPAL, UUID(pending["reservation"])),
@@ -176,5 +186,38 @@ def run(owner, connect):
         wrong_scope = (PRINCIPAL, GLOBAL, instance, operation, fingerprint)
         assert client.execute("SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)",
                               wrong_scope).fetchone()[0] == REFUSED
+
+        rejected_operation = UUID(int=10012)
+        rejected = {"namespace": SCOPE, "content": "secret fixture payload",
+                    "source_ref": "secret fixture source"}
+        quarantine = "SELECT zmem_passive.quarantine_memory_v1(%s,%s,%s,%s,%s::jsonb,%s)"
+        rejected_args = (PRINCIPAL, rejected_operation, SCOPE, "source_ref_secret_like",
+                         json.dumps(rejected), instance)
+        quarantined = {"status": "quarantined", "reason": "source_ref_secret_like"}
+        assert client.execute(quarantine, rejected_args).fetchone()[0] == quarantined
+        assert client.execute(quarantine, rejected_args).fetchone()[0] == quarantined
+        changed = (*rejected_args[:4], json.dumps(dict(rejected, content="different")), instance)
+        assert client.execute(quarantine, changed).fetchone()[0] == REFUSED
+        stored_payload = owner.execute(
+            "SELECT payload FROM zmem_passive.write_quarantine WHERE operation_id=%s",
+            (rejected_operation,),
+        ).fetchone()[0]
+        assert set(stored_payload) == {"namespace", "payload_hash"}
+        assert stored_payload["namespace"] == SCOPE
+        assert "secret fixture" not in json.dumps(stored_payload)
+        assert client.execute(
+            "SELECT has_function_privilege(current_user, "
+            "'zmem_passive.maintenance_quarantine_v1(integer)', 'EXECUTE')"
+        ).fetchone() == (False,)
+        owner.execute(
+            "UPDATE zmem_passive.write_quarantine SET created_at=clock_timestamp() - interval '8 days' "
+            "WHERE operation_id=%s", (rejected_operation,),
+        )
+        owner.execute("SELECT zmem_passive.maintenance_quarantine_v1(1)")
+        assert client.execute(quarantine, rejected_args).fetchone()[0] == quarantined
+        assert client.execute(quarantine, changed).fetchone()[0] == REFUSED
+        assert not owner.execute(
+            "SELECT 1 FROM zmem_passive.write_quarantine WHERE operation_id=%s", (rejected_operation,),
+        ).fetchone()
 
     print("PASS_POSTGRES_PASSIVE_SHARED_WRITERS", flush=True)

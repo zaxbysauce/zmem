@@ -1292,8 +1292,10 @@ def _run_store(
     # variable (self-referential or stale operator env), wedging the whole
     # hub.  The hub IS the store owner: its children always run local.
     hub_child_env = {k: v for k, v in os.environ.items()
-                     if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD"}}
-    if args and args[0] == "add":
+                     if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD",
+                                  "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
+                                  "ZMEM_MCP_POSTGRES_WRITER_CONNINFO"}}
+    if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
@@ -2937,6 +2939,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if postgres is not None:
             from uuid import uuid4
             from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+            from storelib.write import CapturePolicyRefusal
 
             if (postgres_writer is None or caller.revoked or not caller.principal_id
                     or caller.namespaces is None or ns not in caller.namespaces
@@ -2954,9 +2957,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return {"error": "PostgreSQL add commit outcome unknown", "outcome": "unknown"}
             except AuthorityDeadline:
                 return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
+            except CapturePolicyRefusal as error:
+                return {"error": "capture refused", "reason": error.reason}
             except (AuthorityUnavailable, KeyError, TypeError, ValueError):
                 return _error("PostgreSQL add unavailable")
-            if result.get("status") in {"committed", "quarantined"}:
+            if result.get("status") == "committed":
                 return result["response"]
             return _error("PostgreSQL add refused")
         args = [

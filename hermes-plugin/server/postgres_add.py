@@ -39,26 +39,11 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     encoded = json.dumps([namespace, request], sort_keys=True, allow_nan=False)
     fingerprint = sha256(encoded.encode()).digest()
     key = (principal, namespace, instance, operation, fingerprint)
-    try:
-        content, source_ref, tags, warnings = write.prepare_add_content(
-            content=content, source_ref=source_ref, tags=tags, capture_mode="auto",
-        )
-        if len(content) > write.MAX_CONTENT_CHARS:
-            raise write._capture_refusal(write.REASON_UNREDACTABLE_SECRET)
-    except write.CapturePolicyRefusal as exc:
-        if exc.reason not in write.QUARANTINE_REASONS:
-            raise
-        payload = {"namespace": namespace, "confidence": None, **request}
-        reason = exc.reason
-        result = authority._fetch_json(conn, deadline,
-            "SELECT zmem_passive.quarantine_memory_v1(%s,%s,%s,%s,%s::jsonb,%s)",
-            (principal, operation, namespace, reason, json.dumps(payload), instance))
-        if result.get("status") != "quarantined":
-            return result
-        return {"status": "quarantined", "response": {
-            "result": "quarantined", "id": None,
-            "warnings": [{"type": "quarantined", "reason": reason}],
-        }}
+    content, source_ref, tags, warnings = write.prepare_add_content(
+        content=content, source_ref=source_ref, tags=tags, capture_mode="auto",
+    )
+    if len(content) > write.MAX_CONTENT_CHARS:
+        raise write._capture_refusal(write.REASON_UNREDACTABLE_SECRET)
 
     begin_statement = "SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)"
     existing = authority._fetch_json(conn, deadline, begin_statement, key)
@@ -104,8 +89,9 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                 if not isinstance(order, int) or order <= after:
                     raise ValueError("invalid PostgreSQL add candidate order")
                 after = order
-                if row["embedding"] is not None and space is not None and row["embedding_space"] != space:
-                    raise ValueError("PostgreSQL add embedding space changed")
+                if row["embedding"] is not None and row["embedding_space"] != space:
+                    # A different model space can still supply an exact keeper.
+                    row = {**row, "embedding": None}
                 if need_opposition_rows:
                     notices.append({"id": row["id"], "content": row["content"]})
                 yield row

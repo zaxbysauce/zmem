@@ -150,6 +150,18 @@ BEGIN
         RETURN refused;
     END IF;
 
+    IF NOT EXISTS (
+        SELECT FROM session_scope AS s
+        WHERE s.principal_id = p_principal AND s.harness = p_harness AND s.session_id = p_session
+            AND s.authority_instance = current_authority.instance_id
+    ) AND NOT session_admission_open_v1(
+        p_principal, p_harness, p_session, current_authority.instance_id,
+        clock_timestamp() - current_authority.delivery_window_s * interval '1 second',
+        current_authority.max_active_sessions
+    ) THEN
+        RETURN refused;
+    END IF;
+
     INSERT INTO session_scope AS s (principal_id, harness, session_id, authority_instance, epoch, ended_at)
         VALUES (p_principal, p_harness, p_session, current_authority.instance_id, 2,
                 CASE WHEN p_terminal THEN clock_timestamp() END)
@@ -157,6 +169,15 @@ BEGIN
         SET epoch = s.epoch + 1, clipped_ids = ARRAY[]::uuid[], last_seen_at = clock_timestamp(),
             ended_at = CASE WHEN p_terminal THEN clock_timestamp() END
         WHERE s.ended_at IS NULL;
+    UPDATE reservation AS r SET text_pending = false
+        WHERE r.principal_id = p_principal AND r.harness = p_harness
+            AND r.session_id = p_session AND r.authority_instance = current_authority.instance_id
+            AND r.text_pending;
+    UPDATE reservation_row AS rr SET entry_text = ''
+        FROM reservation AS r
+        WHERE rr.reservation_id = r.id AND rr.entry_text <> ''
+            AND r.principal_id = p_principal AND r.harness = p_harness
+            AND r.session_id = p_session AND r.authority_instance = current_authority.instance_id;
     DELETE FROM delivery AS d
         WHERE d.principal_id = p_principal AND d.harness = p_harness AND d.session_id = p_session
             AND d.authority_instance = current_authority.instance_id;

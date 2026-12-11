@@ -41,6 +41,10 @@ def main():
     assert accepted["keeper_id"] == "exact" and accepted["exact"], accepted
     best = plan([left, dict(right, embedding=vector(0, 1))])
     assert best["keeper_id"] == "left" and not best["exact"], best
+    for invalid in (b"short", vector(0, 0), vector(float("nan"), 0), struct.pack("<f", 1)):
+        broken = dict(left, embedding=invalid)
+        assert plan([broken])["keeper_id"] is None
+        assert plan([broken], broken["content"])["keeper_id"] == "left"
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("CREATE TABLE memory(id, namespace, content, embedding, source_ref, tags, type, "

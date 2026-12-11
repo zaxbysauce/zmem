@@ -4,7 +4,9 @@ import _store_guard  # noqa: F401
 
 from contextlib import closing
 from pathlib import Path
+import os
 import sqlite3
+import subprocess
 import sys
 
 import pytest
@@ -49,3 +51,28 @@ def test_rotated_store_rejects_old_reservation_and_ignores_copied_receipt(tmp_pa
         result = delivery_ledger.commit_reservation(data_dir, fresh, now=13, conn=conn)
         assert result["committed"] == [row["id"]]
         assert conn.execute("SELECT surfaced_count FROM memory").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("command", ["ledger-clear", "delivery-clear"])
+def test_failed_store_fence_clears_sidecar_and_reports_failure(tmp_path, command):
+    session_id = "corrupt-store-session"
+    data_dir = str(tmp_path)
+    ledger = Path(delivery_ledger.ledger_path(data_dir, session_id))
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text('{"entries": []}', encoding="utf8")
+    store = tmp_path / "corrupt.sqlite"
+    store.write_bytes(b"not a sqlite database")
+    env = os.environ.copy()
+    env.update({"ZMEM_DATA": data_dir, "ZMEM_STORE": str(store),
+                "ZMEM_MODEL_AUTODOWNLOAD": "0"})
+    env.pop("ZMEM_REMOTE_URL", None)
+    store_py = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts" / "store.py"
+    result = subprocess.run(
+        [sys.executable, str(store_py), command, "--session-id", session_id],
+        env=env, capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 1
+    assert "receipt fence may be incomplete" in result.stderr
+    assert not ledger.exists()
+    if command == "delivery-clear":
+        assert Path(delivery_ledger.delivery_ended_path(data_dir, session_id)).is_file()

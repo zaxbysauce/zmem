@@ -107,11 +107,12 @@ def test_framed_launcher_confirmation_controls_ack(monkeypatch, answer):
     monkeypatch.setenv(broker.REMOTE_URL_ENV, "http://hub")
     payload = b'{"session_id":"session-1", "prompt":"\xc3\xa9"}'
 
+    observations = []
+
     class LauncherPipe(io.BytesIO):
         def read(self, size=-1):
             if size == 1:
-                assert "memory text" in stdout.getvalue()
-                assert events == []
+                observations.append(("memory text" in stdout.getvalue(), list(events)))
             return super().read(size)
 
     stdout = io.StringIO()
@@ -120,4 +121,5 @@ def test_framed_launcher_confirmation_controls_ack(monkeypatch, answer):
     monkeypatch.setattr(broker_cli.sys, "stdout", stdout)
     assert broker_cli.main(["broker_cli", "UserPromptSubmit", "--await-delivery"]) == 0
     assert stdout.getvalue().count("<<<ZMEM_JSON>>>") == 1
+    assert observations == [(True, [])]
     assert events == ([("ack", "reservation-1")] if answer == b"1" else [])

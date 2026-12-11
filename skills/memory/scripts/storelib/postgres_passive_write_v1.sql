@@ -21,9 +21,11 @@ CREATE TABLE zmem_passive.write_quarantine (
         'source_ref_secret_like', 'source_ref_unsafe_path', 'unredactable_secret'
     )),
     payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (principal_id, operation_id, authority_instance),
     FOREIGN KEY (principal_id, operation_id, authority_instance) REFERENCES zmem_passive.write_receipt
 );
+CREATE INDEX write_quarantine_maintenance_time ON zmem_passive.write_quarantine (created_at);
 
 -- The writer is a trusted hub role and supplies the capture policy's
 -- prepared record. Callers never supply the resolved principal.
@@ -126,7 +128,8 @@ BEGIN
         ON CONFLICT DO NOTHING;
     IF FOUND THEN
         INSERT INTO write_quarantine (principal_id, operation_id, authority_instance, namespace, reason, payload)
-            VALUES (p_principal, p_operation, current_authority.instance_id, p_namespace, p_reason, p_payload);
+            VALUES (p_principal, p_operation, current_authority.instance_id, p_namespace, p_reason,
+                    jsonb_build_object('namespace', p_namespace, 'payload_hash', encode(fingerprint, 'hex')));
     ELSE
         SELECT * INTO receipt FROM write_receipt
             WHERE principal_id = p_principal AND operation_id = p_operation
@@ -139,6 +142,29 @@ BEGIN
 END;
 $function$;
 
+-- Quarantine telemetry has a retention horizon separate from the write
+-- receipt. The retained receipt must continue rejecting changed replays.
+CREATE FUNCTION zmem_passive.maintenance_quarantine_v1(p_batch integer DEFAULT 128)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, zmem_passive, pg_temp
+AS $function$
+DECLARE
+    cutoff timestamptz := clock_timestamp() - interval '7 days';
+BEGIN
+    IF p_batch IS NULL OR p_batch NOT BETWEEN 1 AND 1000 THEN
+        RAISE EXCEPTION 'invalid passive maintenance batch' USING ERRCODE = '22023';
+    END IF;
+    WITH old_entries AS MATERIALIZED (
+        SELECT q.ctid FROM write_quarantine AS q
+        WHERE q.created_at <= cutoff ORDER BY q.created_at
+        LIMIT p_batch FOR UPDATE OF q SKIP LOCKED
+    )
+    DELETE FROM write_quarantine AS q USING old_entries AS old WHERE q.ctid = old.ctid;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION zmem_passive.maintenance_quarantine_v1(integer) FROM PUBLIC;
 REVOKE ALL ON TABLE zmem_passive.write_receipt FROM PUBLIC;
 REVOKE ALL ON TABLE zmem_passive.write_quarantine FROM PUBLIC;
 GRANT USAGE ON SCHEMA zmem_passive TO zmem_passive_writer;

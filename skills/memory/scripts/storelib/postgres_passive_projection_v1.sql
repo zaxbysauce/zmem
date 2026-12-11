@@ -1,7 +1,8 @@
 BEGIN;
 
 ALTER TABLE zmem_passive.memory
-    ADD COLUMN projection jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(projection) = 'object');
+    ADD COLUMN projection jsonb NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(projection) = 'object'),
+    ADD COLUMN projection_revision bigint NOT NULL DEFAULT 1 CHECK (projection_revision > 0);
 CREATE INDEX memory_projection_namespace ON zmem_passive.memory(namespace, id) WHERE NOT superseded;
 
 CREATE FUNCTION zmem_passive.advance_projection_revision_v1() RETURNS trigger
@@ -9,9 +10,19 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, zmem_passive, pg_temp
 AS $function$
 BEGIN
-    IF (NEW.namespace, NEW.content, NEW.expires_at, NEW.superseded, NEW.projection)
+    -- Keep full-projection freshness separate from reservation eligibility.
+    IF NEW.projection IS DISTINCT FROM OLD.projection THEN
+        NEW.projection_revision := greatest(NEW.projection_revision, OLD.projection_revision + 1);
+    ELSIF NEW.projection_revision < OLD.projection_revision THEN
+        RAISE EXCEPTION 'passive projection revision cannot move backwards' USING ERRCODE = '22023';
+    END IF;
+    -- Retrieval bookkeeping changes ranking data, but does not invalidate
+    -- text already selected for a reservation.
+    IF (NEW.namespace, NEW.content, NEW.expires_at, NEW.superseded,
+        NEW.projection - ARRAY['retrieval_count', 'last_retrieved'])
         IS DISTINCT FROM
-        (OLD.namespace, OLD.content, OLD.expires_at, OLD.superseded, OLD.projection)
+        (OLD.namespace, OLD.content, OLD.expires_at, OLD.superseded,
+         OLD.projection - ARRAY['retrieval_count', 'last_retrieved'])
     THEN
         NEW.revision := greatest(NEW.revision, OLD.revision + 1);
     ELSIF NEW.revision < OLD.revision THEN
@@ -131,7 +142,8 @@ BEGIN
         RETURN refused;
     END IF;
     WITH candidates AS MATERIALIZED (
-        SELECT m.id, m.namespace, m.revision, m.expires_at, m.surfaced_count, m.last_surfaced
+        SELECT m.id, m.namespace, m.revision, m.projection_revision, m.expires_at,
+               m.surfaced_count, m.last_surfaced
         FROM memory AS m
         WHERE m.namespace = ANY(canonical_scope) AND (p_after IS NULL OR m.id > p_after)
             AND NOT m.superseded

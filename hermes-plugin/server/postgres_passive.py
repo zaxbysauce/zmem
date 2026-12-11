@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from queue import Empty, Full, Queue
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event, Lock, Thread
 from uuid import UUID
 
 
@@ -25,6 +26,75 @@ class AuthorityDeadline(AuthorityUnavailable):
 
 class AuthorityOutcomeUnknown(AuthorityUnavailable):
     """A connection failed during a durable operation's commit."""
+
+
+class _DaemonWorkQueue:
+    """A fixed-size worker queue whose in-flight calls do not pin process exit."""
+
+    def __init__(self, workers: int, capacity: int) -> None:
+        self._queue = Queue(maxsize=capacity)
+        self._lock = Lock()
+        self._closed = Event()
+        self._threads = [
+            Thread(target=self._worker, name=f"zmem-passive-{index}", daemon=True)
+            for index in range(workers)
+        ]
+        try:
+            for thread in self._threads:
+                thread.start()
+        except BaseException:
+            self._closed.set()
+            raise
+
+    def submit(self, function, *args, **kwargs):
+        with self._lock:
+            if self._closed.is_set():
+                raise RuntimeError("PostgreSQL passive authority is closed")
+            future = Future()
+            try:
+                self._queue.put_nowait((future, function, args, kwargs))
+            except Full:
+                raise RuntimeError("PostgreSQL passive authority queue is full") from None
+            return future
+
+    def _worker(self) -> None:
+        while True:
+            try:
+                future, function, args, kwargs = self._queue.get(timeout=0.1)
+            except Empty:
+                if self._closed.is_set():
+                    return
+                continue
+            try:
+                with self._lock:
+                    if self._closed.is_set():
+                        future.cancel()
+                        continue
+                    if not future.set_running_or_notify_cancel():
+                        continue
+                try:
+                    result = function(*args, **kwargs)
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+            finally:
+                self._queue.task_done()
+
+    def shutdown(self, *, wait: bool = False, cancel_futures: bool = False) -> None:
+        with self._lock:
+            self._closed.set()
+            if cancel_futures:
+                while True:
+                    try:
+                        future, _, _, _ = self._queue.get_nowait()
+                    except Empty:
+                        break
+                    future.cancel()
+                    self._queue.task_done()
+        if wait:
+            for thread in self._threads:
+                thread.join()
 
 
 class PostgresPassiveAuthority:
@@ -94,12 +164,20 @@ class PostgresPassiveAuthority:
             name="zmem-passive",
             open=False,
         )
-        self._executor = ThreadPoolExecutor(max_workers=self._WORKERS, thread_name_prefix="zmem-passive")
-        self._pool.open()
+        self._executor = _DaemonWorkQueue(self._WORKERS, self._WORKERS + self._QUEUED)
+        try:
+            self._pool.open()
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self._executor.shutdown(wait=True, cancel_futures=True)
-        self._pool.close()
+        # The pool stops admission and closes returned connections. An
+        # in-flight database call retains its worker and slot until it exits.
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        finally:
+            self._pool.close(timeout=1.0)
 
     async def bind_authority(self) -> UUID:
         probe = await self._request(
@@ -238,10 +316,17 @@ class PostgresPassiveAuthority:
         # even if the request task is cancelled or reaches its deadline first.
         future.add_done_callback(lambda _: self._slots.release())
         if settle_commit:
-            # The worker enforces the budget before commit. Once commit is in
-            # flight, wait for a definite result instead of returning a refusal
-            # while the worker can still make the credit durable.
-            return await asyncio.shield(asyncio.wrap_future(future))
+            # The worker retains its admission slot until it stops. A caller
+            # timeout cannot prove whether that worker may still commit.
+            wrapped = asyncio.wrap_future(future)
+            # A timed-out or disconnected caller may never await this task again.
+            wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            try:
+                return await asyncio.wait_for(asyncio.shield(wrapped), timeout=max(
+                    0.0, expires_at - time.perf_counter()
+                ))
+            except TimeoutError:
+                raise AuthorityOutcomeUnknown("PostgreSQL commit outcome is unknown") from None
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout=max(
                 0.0, expires_at - time.perf_counter()
@@ -342,8 +427,10 @@ class PostgresPassiveAuthority:
                 previous = after
                 for row in rows:
                     if (not isinstance(row, dict) or set(row) != {
-                        "id", "namespace", "revision", "expires_at", "surfaced_count", "last_surfaced"
+                        "id", "namespace", "revision", "projection_revision",
+                        "expires_at", "surfaced_count", "last_surfaced"
                     } or row["namespace"] not in scope or type(row["revision"]) is not int
+                            or type(row["projection_revision"]) is not int
                             or type(row["surfaced_count"]) is not int):
                         raise ValueError
                     current = UUID(row["id"])

@@ -47,6 +47,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
+_POSTGRES_PROVIDER_UNAVAILABLE = (
+    "zmem passive recall is unavailable for the PostgreSQL hub in this Hermes "
+    "provider. Use the direct MCP prefetch tool with reserve=true and call "
+    "prefetch_ack after receiving the context."
+)
+
 try:
     from agent.memory_provider import MemoryProvider
 except ModuleNotFoundError as _exc:
@@ -3488,6 +3494,11 @@ class ZmemMemoryProvider(MemoryProvider):
                 "zmem prefetch: status=silent reason=malformed-envelope")
             self._set_status_count(0)
             return ""
+        if envelope.get("reason") == "postgres-reservation-required":
+            message = _POSTGRES_PROVIDER_UNAVAILABLE
+            logger.error(message)
+            self._set_status_count(0)
+            return message
         if self._is_transport_failure(envelope):
             logger.debug(
                 "zmem prefetch: status=silent reason=transport-failure")
@@ -3997,6 +4008,11 @@ class ZmemMemoryProvider(MemoryProvider):
             # response; a server-additive alias is not a store key, and the
             # strict check below would blackout every MCP-mode recall.
             envelope = {k: v for k, v in envelope.items() if k != "context"}
+        if (isinstance(envelope, dict)
+                and envelope.get("reason") == "postgres-reservation-required"):
+            message = _POSTGRES_PROVIDER_UNAVAILABLE
+            logger.error(message)
+            return {"context": message}
         if (isinstance(envelope, dict)
                 and envelope.get("reason") == "hub-unreachable"):
             # Issue #290 (T-11): the declared offline mode on the provider

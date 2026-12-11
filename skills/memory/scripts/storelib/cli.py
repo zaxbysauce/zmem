@@ -6237,9 +6237,10 @@ def main():
     if args.cmd in ("ledger-clear", "delivery-clear"):
         from storelib import delivery_ledger
         receipt_conn = None
+        data_dir = None
+        scope = {"principal": args.principal, "harness": args.harness}
         try:
             data_dir = _injection_data_dir(None)
-            scope = {"principal": args.principal, "harness": args.harness}
             if STORE_PATH.is_file():
                 receipt_conn = _connect_delivery_receipts()
                 scope["conn"] = receipt_conn
@@ -6249,7 +6250,18 @@ def main():
             else:
                 delivery_ledger.clear(data_dir, args.session_id, **scope)
         except Exception:
-            print(f"[zmem] {args.cmd} failed", file=sys.stderr)
+            # A failed receipt fence must be reported, but it should not
+            # prevent best-effort cleanup of the independent sidecars.
+            if data_dir is not None:
+                try:
+                    sidecar_scope = {"principal": args.principal, "harness": args.harness}
+                    if args.cmd == "delivery-clear":
+                        delivery_ledger.end_delivery_state(data_dir, args.session_id, **sidecar_scope)
+                    else:
+                        delivery_ledger.clear(data_dir, args.session_id, **sidecar_scope)
+                except Exception:
+                    pass
+            print(f"[zmem] {args.cmd} failed; receipt fence may be incomplete", file=sys.stderr)
             sys.exit(1)
         finally:
             if receipt_conn is not None:

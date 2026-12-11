@@ -106,7 +106,12 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                         # The first admitted exact candidate cannot be displaced.
                         break
         if vector is not None and row["embedding"] is not None:
-            score = _cosine(vector, _vector(row["embedding"]))
+            try:
+                score = _cosine(vector, _vector(row["embedding"]))
+            except ValueError:
+                # A malformed or stale stored vector is unusable for similarity.
+                # Exact matching above still applies to that row.
+                continue
             if score >= LINK_THRESHOLD:
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))

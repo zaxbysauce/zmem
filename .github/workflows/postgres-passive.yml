@@ -1,18 +1,52 @@
 name: PostgreSQL passive authority
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/postgres-passive.yml'
+      - 'skills/memory/scripts/storelib/postgres_passive*.sql'
+      - 'hermes-plugin/server/postgres_passive.py'
+      - 'hermes-plugin/server/postgres_add.py'
+      - 'hermes-plugin/server/requirements.txt'
+      - 'hermes-plugin/server/requirements-postgres.txt'
+      - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/__init__.py'
+      - 'skills/memory/scripts/storelib/write.py'
+      - 'skills/memory/scripts/storelib/reservation_receipt.py'
+      - 'skills/memory/scripts/storelib/delivery_ledger.py'
+      - 'skills/memory/scripts/storelib/inject.py'
+      - 'skills/memory/scripts/fleet/broker.py'
+      - 'skills/memory/scripts/fleet/broker_cli.py'
+      - 'skills/memory/scripts/fleet/transport.py'
+      - 'hooks/zmem-launch.js'
+      - 'skills/memory/scripts/storelib/passive_projection.py'
+      - 'skills/memory/scripts/storelib/recall.py'
+      - 'skills/memory/scripts/storelib/scoped_add.py'
+      - 'tests/frozen/run_557_scoped_add.py'
+      - 'tests/frozen/run_557_pg_*.py'
   pull_request:
     paths:
       - '.github/workflows/postgres-passive.yml'
       - 'skills/memory/scripts/storelib/postgres_passive*.sql'
       - 'hermes-plugin/server/postgres_passive.py'
       - 'hermes-plugin/server/postgres_add.py'
+      - 'hermes-plugin/server/requirements.txt'
       - 'hermes-plugin/server/requirements-postgres.txt'
+      - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/__init__.py'
+      - 'skills/memory/scripts/storelib/write.py'
+      - 'skills/memory/scripts/storelib/reservation_receipt.py'
+      - 'skills/memory/scripts/storelib/delivery_ledger.py'
+      - 'skills/memory/scripts/storelib/inject.py'
+      - 'skills/memory/scripts/fleet/broker.py'
+      - 'skills/memory/scripts/fleet/broker_cli.py'
+      - 'skills/memory/scripts/fleet/transport.py'
+      - 'hooks/zmem-launch.js'
       - 'skills/memory/scripts/storelib/passive_projection.py'
       - 'skills/memory/scripts/storelib/recall.py'
       - 'skills/memory/scripts/storelib/scoped_add.py'
       - 'tests/frozen/run_557_scoped_add.py'
-      - 'hermes-plugin/server/mcp_server.py'
       - 'tests/frozen/run_557_pg_*.py'
   workflow_dispatch:
 
@@ -23,11 +57,11 @@ jobs:
   contract:
     name: PostgreSQL ${{ matrix.contract }}
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: ${{ matrix.contract == 'gateway' && 20 || 12 }}
     strategy:
       fail-fast: false
       matrix:
-        contract: [transactions, projection, writers]
+        contract: [transactions, projection, writers, gateway]
     services:
       postgres:
         image: postgres:18.4-trixie
@@ -49,8 +83,91 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Install the fixture driver
-        run: python -m pip install 'psycopg[binary]==3.3.2'
+      - name: Configure ephemeral PostgreSQL TLS for gateway contract
+        if: matrix.contract == 'gateway'
+        id: postgres-tls
+        shell: bash
+        env:
+          POSTGRES_CONTAINER_ID: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
+            echo "::error::PostgreSQL service container ID is unavailable"
+            exit 1
+          fi
+          image=$(docker inspect --format '{{.Config.Image}}' "$POSTGRES_CONTAINER_ID")
+          if [[ "$image" != 'postgres:18.4-trixie' ]]; then
+            echo "::error::Unexpected PostgreSQL service image"
+            exit 1
+          fi
+          tls_dir="$RUNNER_TEMP/zmem-postgres-tls"
+          mkdir -m 700 "$tls_dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -keyout "$tls_dir/server.key" -out "$tls_dir/server.crt" \
+            -subj '/CN=127.0.0.1' \
+            -addext 'subjectAltName=IP:127.0.0.1' \
+            -addext 'basicConstraints=critical,CA:TRUE'
+          docker cp "$tls_dir/server.crt" "$POSTGRES_CONTAINER_ID:/tmp/zmem-ci-server.crt"
+          docker cp "$tls_dir/server.key" "$POSTGRES_CONTAINER_ID:/tmp/zmem-ci-server.key"
+          docker exec --user root "$POSTGRES_CONTAINER_ID" chown postgres:postgres /tmp/zmem-ci-server.crt /tmp/zmem-ci-server.key
+          docker exec --user root "$POSTGRES_CONTAINER_ID" chmod 0644 /tmp/zmem-ci-server.crt
+          docker exec --user root "$POSTGRES_CONTAINER_ID" chmod 0600 /tmp/zmem-ci-server.key
+          docker exec "$POSTGRES_CONTAINER_ID" psql -X -v ON_ERROR_STOP=1 -U zmem_ci -d postgres \
+            -c "ALTER SYSTEM SET ssl = 'on'" \
+            -c "ALTER SYSTEM SET ssl_cert_file = '/tmp/zmem-ci-server.crt'" \
+            -c "ALTER SYSTEM SET ssl_key_file = '/tmp/zmem-ci-server.key'" \
+            -c "ALTER SYSTEM SET ssl_ca_file = '/tmp/zmem-ci-server.crt'" \
+            -c "SELECT pg_reload_conf()"
+          echo "ca=$tls_dir/server.crt" >> "$GITHUB_OUTPUT"
+      - name: Install PostgreSQL gateway dependencies
+        env:
+          PIP_NO_CACHE_DIR: "1"
+        run: >-
+          python -m pip install --disable-pip-version-check --no-cache-dir
+          -r hermes-plugin/server/requirements.txt
+          -r hermes-plugin/server/requirements-postgres.txt
+          "sqlite-vec>=0.1.6,<1.0"
+      - name: Verify PostgreSQL hostssl readiness
+        if: matrix.contract == 'gateway'
+        env:
+          PGPORT: ${{ job.services.postgres.ports['5432'] }}
+          PGHOST: 127.0.0.1
+          PGUSER: zmem_ci
+          PGPASSWORD: zmem-ci-local-service
+          PGDATABASE: postgres
+          ZMEM557_PG_CI_CA: ${{ steps.postgres-tls.outputs.ca }}
+        run: |
+          python - <<'PY'
+          import os
+          import time
+          import psycopg
+
+          deadline = time.monotonic() + 30
+          last_error = None
+          while time.monotonic() < deadline:
+              try:
+                  with psycopg.connect(
+                      host=os.environ["PGHOST"],
+                      port=int(os.environ["PGPORT"]),
+                      user=os.environ["PGUSER"],
+                      password=os.environ["PGPASSWORD"],
+                      dbname=os.environ["PGDATABASE"],
+                      sslmode="verify-full",
+                      sslrootcert=os.environ["ZMEM557_PG_CI_CA"],
+                      connect_timeout=3,
+                  ) as connection:
+                      encrypted = connection.execute(
+                          "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
+                      ).fetchone()
+                      if encrypted != (True,):
+                          raise RuntimeError("PostgreSQL host connection did not use TLS")
+                  break
+              except Exception as error:
+                  last_error = error
+                  time.sleep(1)
+          else:
+              raise RuntimeError("PostgreSQL hostssl TLS readiness failed") from last_error
+          PY
       - name: Check scoped add and ordinary recent parity rules
         if: matrix.contract == 'writers'
         run: python -B -X utf8 tests/frozen/run_557_scoped_add.py
@@ -59,4 +176,5 @@ jobs:
           ZMEM557_CASE: ${{ matrix.contract }}
           ZMEM557_PG_CI_PORT: ${{ job.services.postgres.ports[5432] }}
           ZMEM557_PG_CI_PASSWORD: zmem-ci-local-service
+          ZMEM557_PG_CI_CA: ${{ steps.postgres-tls.outputs.ca }}
         run: python -B -X utf8 tests/frozen/run_557_pg_ci.py "$ZMEM557_CASE"

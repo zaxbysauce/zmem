@@ -155,9 +155,20 @@ def run(owner, connect):
     assert reserve_result("bounds", [dict(candidate, revision=2)]) == refused
     assert reserve_result("bounds", [dict(candidate, id=str(UUID(int=9)))]) == refused
     assert reserve_result("bounds", [candidate], namespace="project:outside") == refused
-    reserved = reserve("basic", ((first, True), (second, False)))
+    reserved = UUID(reserve_result("basic", [
+        {"id": str(first), "revision": 1, "bump": True, "text": "delivered sensitive text"},
+        {"id": str(second), "revision": 1, "bump": False},
+    ])["reservation"])
+    assert owner.execute(
+        "SELECT entry_text FROM zmem_passive.reservation_row WHERE reservation_id=%s AND ordinal=1",
+        (reserved,),
+    ).fetchone() == ("delivered sensitive text",)
     receipt = ack(reserved)
     assert receipt == {"status": "committed", "committed": [str(first), str(second)]}
+    assert owner.execute(
+        "SELECT bool_and(entry_text = '') FROM zmem_passive.reservation_row WHERE reservation_id=%s",
+        (reserved,),
+    ).fetchone() == (True,)
     assert ack(reserved, "other-principal") == refused
     assert counts() == {first: initial[first] + 1, second: initial[second], unrelated: initial[unrelated]}
     assert ack(reserved) == receipt
@@ -256,6 +267,57 @@ def run(owner, connect):
     )
     assert ack(expired) == {"status": "expired", "committed": []}
     assert counts() == before
+
+    payload = [dict(candidate, id=str(unrelated), text="expired sensitive text")]
+    expired_text = UUID(reserve_result("expired-text", payload)["reservation"])
+    owner.execute(
+        "UPDATE zmem_passive.reservation SET expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE id = %s", (expired_text,),
+    )
+    assert "reservation" in reserve_result("expiry-sweep", [dict(candidate, id=str(unrelated))])
+    owner.execute("SELECT zmem_passive.maintenance_v1(128)")
+    assert owner.execute(
+        "SELECT entry_text FROM zmem_passive.reservation_row WHERE reservation_id=%s", (expired_text,),
+    ).fetchone() == ("",)
+    assert ack(expired_text) == {"status": "expired", "committed": []}
+    assert ack(expired_text) == {"status": "expired", "committed": []}
+
+    # Owner-only maintenance retains replay for seven days, then removes
+    # at most one old reservation and one stale delivery per batch.
+    expect_denied("SELECT zmem_passive.maintenance_v1(1)")
+    owner.execute(
+        "UPDATE zmem_passive.reservation SET expires_at=clock_timestamp()-interval '9 days' WHERE id=%s",
+        (expired_text,),
+    )
+    owner.execute(
+        "UPDATE zmem_passive.reservation SET expires_at=clock_timestamp()-interval '8 days' WHERE id=%s",
+        (expired,),
+    )
+    owner.execute(
+        "UPDATE zmem_passive.delivery SET delivered_at=clock_timestamp()-interval '8 days' "
+        "WHERE session_id='basic'"
+    )
+    old_deliveries = owner.execute(
+        "SELECT count(*) FROM zmem_passive.delivery WHERE session_id='basic'"
+    ).fetchone()[0]
+    assert old_deliveries >= 1
+    owner.execute("SELECT zmem_passive.maintenance_v1(1)")
+    assert owner.execute("SELECT count(*) FROM zmem_passive.reservation WHERE id=%s",
+                         (expired_text,)).fetchone() == (0,)
+    assert owner.execute("SELECT count(*) FROM zmem_passive.ack_receipt WHERE reservation_id=%s",
+                         (expired_text,)).fetchone() == (0,)
+    assert ack(expired_text) == refused
+    assert owner.execute("SELECT count(*) FROM zmem_passive.reservation WHERE id=%s",
+                         (expired,)).fetchone() == (1,)
+    assert owner.execute("SELECT count(*) FROM zmem_passive.delivery WHERE session_id='basic'",
+                         ).fetchone() == (old_deliveries - 1,)
+    assert owner.execute(
+        "SELECT count(*) FROM zmem_passive.session_scope WHERE principal_id=%s AND session_id='basic'",
+        (PRINCIPAL,),
+    ).fetchone() == (1,)
+    owner.execute("SELECT zmem_passive.maintenance_v1(1)")
+    assert owner.execute("SELECT count(*) FROM zmem_passive.reservation WHERE id=%s",
+                         (expired,)).fetchone() == (0,)
 
     assert generation() == initial_generation
     print("PASS_POSTGRES_PASSIVE_ACK_TRANSACTIONS", flush=True)
