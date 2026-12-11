@@ -26,7 +26,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Isolate detached capture observer diagnostics (#595).
 
-## [0.167.2](https://github.com/zaxbysauce/zmem/compare/v0.167.1...v0.167.2) (2026-12-10)
+## [0.167.2] (2026-12-10)
+
+This candidate was retired before publication (#597).
 
 
 ### Bug Fixes
