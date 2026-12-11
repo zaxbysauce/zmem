@@ -12,6 +12,10 @@ from storelib.scoped_add import neighbor_tags, plan_add
 _GRAPH_PAYLOAD_BYTES = 8 * 1024 * 1024
 
 
+class CaptureValidationError(ValueError):
+    """An ordinary add has invalid expiry arguments."""
+
+
 def _entity_set(memory_id, content, tags, namespace):
     from storelib.entity import extract_entities
 
@@ -45,6 +49,15 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     if len(content) > write.MAX_CONTENT_CHARS:
         raise write._capture_refusal(write.REASON_UNREDACTABLE_SECRET)
 
+    # Validate before provider work, matching the standalone add contract.
+    now = now_iso()
+    try:
+        expiry_class, expires = write._resolve_expiry(
+            type_, request["expiry_class"], request["inject_until"], now,
+        )
+    except ValueError as exc:
+        raise CaptureValidationError(str(exc)) from exc
+
     begin_statement = "SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)"
     existing = authority._fetch_json(conn, deadline, begin_statement, key)
     if existing.get("status") != "ready":
@@ -68,8 +81,6 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     if begun.get("status") != "ready":
         return begun
 
-    now = now_iso()
-    expiry_class, expires = write._resolve_expiry(type_, request["expiry_class"], request["inject_until"], now)
     notices = deque(maxlen=199)
     need_opposition_rows = write._TRIGGER_MARKER_RE.search(content) is not None
 
@@ -144,6 +155,8 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                     sets.append(entities)
         write._conditional_opposition_notice(content, warnings, lambda: reversed(notices))
         write._phrasing_advisory(type_, content, warnings)
+        if embedding is None:
+            write._append_embedding_unavailable(warnings, prepared)
         outcome = "stored"
 
     response = {"result": outcome, "id": mid}

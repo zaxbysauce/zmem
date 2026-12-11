@@ -153,6 +153,20 @@ class RealExecutorDeadlineTest(unittest.TestCase):
         remote.prefetch_ack("a" * 32, deadline_ms=0)
         self.assertEqual(calls, [(0.019, 0.0), (6.0, 0.0)])
 
+    def test_non_envelope_timeout_reports_hub_unreachable(self):
+        transport = _load_transport()
+
+        class TimedOutExecutor:
+            def run(self, operation, deadline_s):
+                return None
+
+        remote = transport.McpHttp(url="http://127.0.0.1:42001/mcp",
+                                   executor=TimedOutExecutor())
+        self.assertEqual(remote.stop_evidence("project:test", deadline_ms=50)["reason"],
+                         "hub-unreachable")
+        self.assertEqual(remote.prefetch_ack("a" * 32, deadline_ms=0)["reason"],
+                         "hub-unreachable")
+
     def test_mcp_cancellation_before_first_task_step_preserves_server(self):
         from unittest.mock import patch
 

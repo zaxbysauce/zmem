@@ -80,6 +80,38 @@ class PurgeScrubStrictExitTest(unittest.TestCase):
             self.assertIn(key, result.stderr)
             self.assertTrue((self.backups / key / "store.copy").is_file())
 
+    def test_purge_scrubs_receipt_payloads_in_live_store_and_backup(self):
+        import json
+        import sqlite3
+        from storelib import reservation_receipt
+
+        with closing(sqlite3.connect(self.store)) as conn:
+            reservation_receipt.ensure_table(conn)
+            payload = [
+                {"id": ROW_ID, "text": "a garden row"},
+                {"id": "retained", "text": "harmless other context"},
+                {"id": "copy", "text": "a garden row appeared in another entry"},
+            ]
+            conn.execute(
+                "INSERT INTO reservation_receipt_v1 VALUES (?, ?, ?, ?, ?, 0)",
+                ("reservation", "incarnation", "session", json.dumps(payload), 1.0),
+            )
+            conn.commit()
+            with closing(sqlite3.connect(self.backups / "store-receipt.sqlite")) as snapshot:
+                conn.backup(snapshot)
+
+        result = self._purge("--strict-scrub")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for path in (self.store, self.backups / "store-receipt.sqlite"):
+            with closing(sqlite3.connect(path)) as conn:
+                row = conn.execute(
+                    "SELECT entries_json FROM reservation_receipt_v1 WHERE reservation_id='reservation'"
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(json.loads(row[0]), [{"id": "retained", "text": "harmless other context"}])
+            self.assertNotIn(b"a garden row", path.read_bytes())
+
+
     def test_strict_without_recovery_artifacts_succeeds(self):
         result = self._purge("--strict-scrub")
         self.assertEqual(result.returncode, 0, result.stderr)

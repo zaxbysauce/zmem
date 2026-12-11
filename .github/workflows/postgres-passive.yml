@@ -11,6 +11,8 @@ on:
       - 'hermes-plugin/server/requirements.txt'
       - 'hermes-plugin/server/requirements-postgres.txt'
       - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/server/mcp_client.py'
+      - 'hermes-plugin/hooks/zmem-hermes-reflect.py'
       - 'hermes-plugin/__init__.py'
       - 'skills/memory/scripts/storelib/write.py'
       - 'skills/memory/scripts/storelib/reservation_receipt.py'
@@ -24,6 +26,10 @@ on:
       - 'skills/memory/scripts/storelib/recall.py'
       - 'skills/memory/scripts/storelib/scoped_add.py'
       - 'tests/frozen/run_557_scoped_add.py'
+      - 'tests/frozen/run_557_base_prefetch.py'
+      - 'tests/frozen/run_557_projection_selector.py'
+      - 'tests/frozen/run_557_projection_delta_order.py'
+      - 'tests/fixtures/prefetch/**'
       - 'tests/frozen/run_557_pg_*.py'
   pull_request:
     paths:
@@ -34,6 +40,8 @@ on:
       - 'hermes-plugin/server/requirements.txt'
       - 'hermes-plugin/server/requirements-postgres.txt'
       - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/server/mcp_client.py'
+      - 'hermes-plugin/hooks/zmem-hermes-reflect.py'
       - 'hermes-plugin/__init__.py'
       - 'skills/memory/scripts/storelib/write.py'
       - 'skills/memory/scripts/storelib/reservation_receipt.py'
@@ -47,6 +55,10 @@ on:
       - 'skills/memory/scripts/storelib/recall.py'
       - 'skills/memory/scripts/storelib/scoped_add.py'
       - 'tests/frozen/run_557_scoped_add.py'
+      - 'tests/frozen/run_557_base_prefetch.py'
+      - 'tests/frozen/run_557_projection_selector.py'
+      - 'tests/frozen/run_557_projection_delta_order.py'
+      - 'tests/fixtures/prefetch/**'
       - 'tests/frozen/run_557_pg_*.py'
   workflow_dispatch:
 
@@ -171,6 +183,14 @@ jobs:
       - name: Check scoped add and ordinary recent parity rules
         if: matrix.contract == 'writers'
         run: python -B -X utf8 tests/frozen/run_557_scoped_add.py
+      - name: Verify canonical prefetch and projection ordering
+        if: matrix.contract == 'projection'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -X utf8 tests/frozen/run_557_base_prefetch.py
+          python -B -X utf8 tests/frozen/run_557_projection_selector.py
+          python -B -X utf8 tests/frozen/run_557_projection_delta_order.py
       - name: Run the authenticated PostgreSQL contract
         env:
           ZMEM557_CASE: ${{ matrix.contract }}

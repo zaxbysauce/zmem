@@ -83,6 +83,21 @@ def test_reserved_read_emits_final_context_before_ack_and_skips_empty(monkeypatc
     assert events == []
 
 
+def test_callback_exception_preserves_rendered_context_without_ack(monkeypatch):
+    events: list[tuple[str, object]] = []
+    _patch_read(monkeypatch, events, "memory text")
+
+    def fail(_envelope):
+        raise OSError("host output failed")
+
+    result = broker.handle_event(
+        "SessionStart", {"session_id": "session-1"},
+        {broker.REMOTE_URL_ENV: "http://hub"}, output_callback=fail,
+    )
+    assert result == {"additionalContext": "Tier 0\n\nmemory text"}
+    assert events == []
+
+
 def test_broker_cli_does_not_write_callback_output_twice(monkeypatch):
     expected = {"additionalContext": "rendered"}
     stdout = io.StringIO()

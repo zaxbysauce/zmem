@@ -92,6 +92,18 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
     lexical = []
     vector = _vector(embedding) if embedding is not None else None
     seed = _lexical_tokens(f"{content}\n{tags}") if vector is None else None
+    veto_reported = False
+
+    def admit_candidate(row, score):
+        nonlocal veto_reported
+        ranked = [(row, score)]
+        admitted = write._subject_admit(ranked, tags, type_, content=content, emit=False)
+        if not admitted and not veto_reported:
+            # Streaming scopes can be large. Emit one privacy-safe veto.
+            write._subject_admit(ranked, tags, type_, content=content, emit=True)
+            veto_reported = True
+        return bool(admitted)
+
     for candidate in candidates:
         row = _normalize_row(candidate, previous_order)
         previous_order = row["order"]
@@ -100,7 +112,7 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
         if keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
             if write._normalize_content(row["content"]) == normalized:
                 exact_count += 1
-                if write._subject_admit([(row, 1.0)], tags, type_, content=content, emit=False):
+                if admit_candidate(row, 1.0):
                     keeper = row
                     if not dedup_content_polarity_conflict(row["content"], content):
                         # The first admitted exact candidate cannot be displaced.
@@ -116,9 +128,7 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
                 del linked[_VECTOR_LINK_LIMIT:]
-            if score >= write.DEDUP_SIMILARITY_THRESHOLD and write._subject_admit(
-                [(row, score)], tags, type_, content=content, emit=False,
-            ):
+            if score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
                 best.append((row, score))
                 best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
                 del best[2:]

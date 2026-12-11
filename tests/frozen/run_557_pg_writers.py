@@ -118,6 +118,13 @@ def run(owner, connect):
         scope = (PRINCIPAL, "codex", "writer-fixture", SCOPE)
         state = passive.execute(state_sql, scope).fetchone()[0]
         assert state["status"] == "ready" and len(state["delivered"]) == COUNT
+        new_scope = (PRINCIPAL, "codex", "epoch-zero-fixture", SCOPE)
+        first_clip, second_clip = results[0][0], results[-1][0]
+        assert passive.execute(bind_sql, (*new_scope, binding["instance"], 0, [first_clip])).fetchone()[0] == {
+            "status": "bound",
+        }
+        assert passive.execute(bind_sql, (*new_scope, binding["instance"], 0, [second_clip])).fetchone()[0] == REFUSED
+        assert passive.execute(state_sql, new_scope).fetchone()[0]["clipped"] == [str(first_clip)]
         assert passive.execute(clear_sql, (*scope, False)).fetchone()[0] == {"status": "cleared"}
         assert passive.execute("SELECT zmem_passive.ack_v1(%s, %s)", args).fetchone()[0] == REFUSED
         assert passive.execute(bind_sql, (*scope, binding["instance"], state["epoch"], [])).fetchone()[0] == REFUSED
@@ -177,6 +184,19 @@ def run(owner, connect):
         else:
             raise AssertionError("invalid graph unexpectedly committed ordinary add")
         assert owner.execute("SELECT 1 FROM zmem_passive.memory WHERE id=%s", (memory_id,)).fetchone() is None
+        assert owner.execute("SELECT 1 FROM zmem_passive.write_receipt WHERE operation_id=%s",
+                             (operation,)).fetchone() is None
+        neighbor = next(mid for mid, _ in results if owner.execute(
+            "SELECT namespace FROM zmem_passive.memory WHERE id=%s", (mid,),
+        ).fetchone()[0] == SCOPE)
+        before_tags = owner.execute(
+            "SELECT projection->>'tags' FROM zmem_passive.memory WHERE id=%s", (neighbor,),
+        ).fetchone()[0]
+        missing_set = list(arguments([{"memory_id": str(memory_id), "entities": []}]))
+        missing_set[11] = json.dumps([{"id": str(neighbor), "tags": "orphan-tag"}])
+        assert client.execute(finish, missing_set).fetchone()[0] == REFUSED
+        assert owner.execute("SELECT projection->>'tags' FROM zmem_passive.memory WHERE id=%s",
+                             (neighbor,)).fetchone()[0] == before_tags
         assert owner.execute("SELECT 1 FROM zmem_passive.write_receipt WHERE operation_id=%s",
                              (operation,)).fetchone() is None
         expected = {"status": "committed", "response": response}

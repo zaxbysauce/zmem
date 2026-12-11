@@ -348,7 +348,7 @@ def run(owner, fixture):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
     import mcp_server
-    from postgres_passive import PostgresPassiveAuthority
+    from postgres_passive import AuthorityOutcomeUnknown, PostgresPassiveAuthority
 
     def conninfo(role):
         return make_conninfo(
@@ -403,6 +403,12 @@ def run(owner, fixture):
             primary = await connect(stack, url, PRINCIPAL, "connect")
             other = await connect(stack, url, OTHER, "connect")
             postgres_tools = {tool.name for tool in (await primary.list_tools()).tools}
+            assert "recent" in postgres_tools and "add" not in postgres_tools, postgres_tools
+            with patch.object(reader, "admit_selection", AsyncMock(side_effect=AuthorityOutcomeUnknown)):
+                unknown = await call(primary, "prefetch", query="stash pop recovery",
+                                     namespace=NAMESPACE, moment="user_prompt",
+                                     session_id="unknown-reservation", reserve=True)
+            assert unknown.get("reason") == "commit-outcome-unknown" and not unknown.get("reservation"), unknown
             started = perf_counter()
             envelope = await call(primary, "prefetch", query="stash pop recovery",
                                   namespace=NAMESPACE, moment="user_prompt",
@@ -415,6 +421,9 @@ def run(owner, fixture):
             assert owner.execute("SELECT surfaced_count FROM zmem_passive.memory").fetchone() == (0,)
             foreign = await call(other, "prefetch_ack", reservation=reservation)
             assert "error" in foreign and "committed" not in foreign, foreign
+            with patch.object(reader, "ack", AsyncMock(side_effect=AuthorityOutcomeUnknown)):
+                unknown = await call(primary, "prefetch_ack", reservation=reservation)
+            assert unknown.get("outcome") == "unknown" and "committed" not in unknown, unknown
             result = await call(primary, "prefetch_ack", reservation=reservation)
             assert result == {"reservation": reservation, "committed": [memory_id],
                               "duplicate": False, "expired": False}
@@ -431,6 +440,10 @@ def run(owner, fixture):
             startup = await call(primary, "prefetch_ack", reservation=session["reservation"])
             assert startup.get("committed") == [memory_id], startup
             assert owner.execute("SELECT surfaced_count FROM zmem_passive.memory").fetchone() == (2,)
+            with patch.object(reader, "clear_session", AsyncMock(side_effect=AuthorityOutcomeUnknown)):
+                unknown = await call(primary, "session_end", namespace=NAMESPACE,
+                                     session_id="native-hermes-session-start")
+            assert unknown.get("outcome") == "unknown" and "result" not in unknown, unknown
             ended = await call(primary, "session_end", namespace=NAMESPACE,
                                session_id="native-hermes-session-start")
             assert ended == {"result": "session_ended", "written": False}
@@ -549,8 +562,7 @@ def run(owner, fixture):
 
                 await exercise_semantic_writer_contract(sqlite_semantic_call)
 
-        print(json.dumps({"sqlite_writer_contract": outcome,
-                          "postgres_tools_missing": sorted({"add", "recent"} - postgres_tools)}), flush=True)
+        print(json.dumps({"sqlite_writer_contract": outcome}), flush=True)
 
         rejected_payload = records[0]["row"]
         reason = outcome["quarantine_reason"]
@@ -679,6 +691,23 @@ def run(owner, fixture):
             denied = await call(other, "add", type="fact", content="out of scope request",
                                 namespace=ADD_NAMESPACE, signal="test")
             assert "error" in denied, denied
+            with patch("storelib.prepared_embedding.prepare_embedding",
+                       side_effect=AssertionError("invalid expiry reached embedding preparation")):
+                invalid = await postgres_call("add", type="fact", namespace=ADD_NAMESPACE,
+                                              content="Invalid expiry fixture.", expiry_class="endpoint")
+            assert invalid.get("error") == "non-state memories cannot set expiry_class or inject_until", invalid
+
+            from types import SimpleNamespace
+
+            sample_content = "This fixture proves unembedded PostgreSQL capture warning parity."
+            unavailable = SimpleNamespace(content=sample_content, availability={"reason": "model_file_missing"},
+                                          profile="default", vector_for=lambda _content: None)
+            with patch("storelib.prepared_embedding.prepare_embedding", return_value=unavailable):
+                written = await postgres_call("add", type="fact", namespace=RECENT_NAMESPACE, content=sample_content)
+            assert written["result"] == "stored" and any(
+                warning["type"] == "embedding_unavailable" and warning["reason"] == "model_file_missing"
+                for warning in written.get("warnings", [])
+            ), written
             aliases = owner.execute(
                 "SELECT entity.canonical_name FROM zmem_passive.memory_entity AS me "
                 "JOIN zmem_passive.entity AS entity ON entity.id=me.entity_id WHERE me.memory_id=%s",

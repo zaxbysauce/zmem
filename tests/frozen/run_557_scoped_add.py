@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import sqlite3
 import struct
 import sys
 from contextlib import closing
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "skills" / "memory" / "scripts"))
-from storelib.passive_projection import PassiveProjection
-from storelib.scoped_add import plan_add, sqlite_candidates
-
 
 def vector(x, y):
     return struct.pack("<2f", x, y)
@@ -22,12 +21,24 @@ def row(memory_id, content, order, embedding):
             "projection": {"tags": "", "type": "fact", "taint": "trusted_internal"}}
 
 
-def plan(rows, content="Incoming observation."):
+def plan(rows, content="Incoming observation.", *, embedding=struct.pack("<2f", 1, 0)):
+    from storelib.scoped_add import plan_add
+
     return plan_add(rows, content=content, tags="test", type_="fact",
-                    taint="trusted_internal", confidence=0.75, signal="test", embedding=vector(1, 0))
+                    taint="trusted_internal", confidence=0.75, signal="test", embedding=embedding)
 
 
 def main():
+    with patch.dict(os.environ, {"ZMEM_DEDUP_THRESHOLD": "0.85",
+                                 "ZMEM_INJECT_FLOOR_RECENT": "0.5",
+                                 "ZMEM_LINK_THRESHOLD": "0.75"}):
+        _check_contract()
+
+
+def _check_contract():
+    from storelib.passive_projection import PassiveProjection
+    from storelib.scoped_add import sqlite_candidates
+
     left = row("left", "Previously stored left observation.", 1, vector(1, 0))
     right = row("right", "Previously stored right observation.", 2, vector(1, 0))
     for forward in (True, False):
@@ -41,6 +52,9 @@ def main():
     assert accepted["keeper_id"] == "exact" and accepted["exact"], accepted
     best = plan([left, dict(right, embedding=vector(0, 1))])
     assert best["keeper_id"] == "left" and not best["exact"], best
+    with patch("storelib.write._subject_admit", return_value=[]) as veto:
+        assert plan([left, right])["keeper_id"] is None
+    assert [call.kwargs["emit"] for call in veto.call_args_list] == [False, True, False]
     for invalid in (b"short", vector(0, 0), vector(float("nan"), 0), struct.pack("<f", 1)):
         broken = dict(left, embedding=invalid)
         assert plan([broken])["keeper_id"] is None
@@ -61,9 +75,13 @@ def main():
     large = (row(str(index), f"Existing stored record {index}.", index, None)
              for index in range(1, 4201))
     assert plan(large, "Existing stored record 4200.")["keeper_id"] == "4200"
-    large = (row(str(index), f"Existing stored record {index}.", index, None)
-             for index in range(1, 4201))
-    assert plan(large)["keeper_id"] is None
+    shared = "existing local fleet storage registry detailed diagnostic records"
+    large = (row(str(index), f"{shared} {index}.", index, None)
+             for index in range(1, 5003))
+    lexical = plan(large, f"{shared} test.", embedding=None)
+    assert lexical["keeper_id"] is None
+    neighbors = {edge["id"] for edge in lexical["neighbors"]}
+    assert neighbors == {str(i) for i in range(3, 5003)}, len(neighbors)
     print("PASS_SCOPED_ADD_UNIQUE_EXACT_TIE_ISOLATION_AND_STREAMING", flush=True)
 
     metadata = {"type": "fact", "tags": "", "confidence": 0.9, "signal": "test",

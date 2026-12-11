@@ -1710,6 +1710,34 @@ def _connect_delivery_receipts() -> sqlite3.Connection:
     return conn
 
 
+def _connect_terminal_receipts_if_needed(data_dir: str, session_key: str):
+    """Probe under the delivery lock, opening a writer only for live state."""
+    from storelib import delivery_ledger
+
+    pending = False
+    for path in delivery_ledger._reservation_files(data_dir):
+        reservation = delivery_ledger._load_reservation(path)
+        if reservation is None or reservation.get("session_key") == session_key:
+            pending = True
+            break
+    if _schema_host is not None:
+        _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+    uri = STORE_PATH.resolve().as_uri() + "?mode=ro"
+    probe = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        assert_store_schema_compatible(probe, STORE_PATH)
+        exists = probe.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservation_receipt_v1'"
+        ).fetchone()
+        needs_fence = exists and probe.execute(
+            "SELECT 1 FROM reservation_receipt_v1 WHERE session_key=? AND cleared=0 LIMIT 1",
+            (session_key,),
+        ).fetchone()
+    finally:
+        probe.close()
+    return _connect_delivery_receipts() if needs_fence or pending else None
+
+
 def _require_supported_schema_stamp() -> None:
     """Refuse an unmigrated store before a write surface touches it (issue
     #367 apply-path D, the rescan-secrets parity helper).
@@ -6242,8 +6270,13 @@ def main():
         try:
             data_dir = _injection_data_dir(None)
             if STORE_PATH.is_file():
-                receipt_conn = _connect_delivery_receipts()
-                scope["conn"] = receipt_conn
+                if args.cmd == "delivery-clear":
+                    scope["receipt_conn_factory"] = (
+                        lambda key: _connect_terminal_receipts_if_needed(data_dir, key)
+                    )
+                else:
+                    receipt_conn = _connect_delivery_receipts()
+                    scope["conn"] = receipt_conn
             receipt = None
             if args.cmd == "delivery-clear":
                 receipt = _end_delivery_with_optional_receipt(args, data_dir, scope)

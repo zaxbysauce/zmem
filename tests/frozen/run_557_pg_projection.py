@@ -68,6 +68,26 @@ def check_settlement_deadline():
 
     authority._pool = Pool()
 
+    async def verify_durable_routing():
+        calls = []
+
+        async def request_spy(operation, budget_s, **kwargs):
+            calls.append(kwargs.get("settle_commit", False))
+            return {}
+
+        routed = PostgresPassiveAuthority.__new__(PostgresPassiveAuthority)
+        routed._bound_instance = UUID(int=1)
+        routed._request = request_spy
+        await routed.create_memory("p", UUID(int=2), PROJECT, "x", {}, None, budget_s=1)
+        await routed.quarantine_memory("p", UUID(int=2), PROJECT, "reason", {}, budget_s=1)
+        await routed.ack("p", str(UUID(int=3)), frozenset({PROJECT}), budget_s=1)
+        await routed.admit_selection("p", "h", "s", PROJECT, (UUID(int=1), 1, UUID(int=4), 1),
+                                     0, [], [], [], ttl_ms=1000, budget_s=1)
+        await routed.clear_session("p", "h", "s", PROJECT, terminal=False, budget_s=1)
+        assert calls == [True] * 5, calls
+
+    asyncio.run(verify_durable_routing())
+
     async def verify():
         try:
             await authority._request(None, 0.1, settle_commit=True)

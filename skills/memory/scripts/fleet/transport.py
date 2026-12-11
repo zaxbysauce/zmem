@@ -559,7 +559,7 @@ class McpHttp:
         cancel_grace = _POST_CANCEL_GRACE_S
         if type(supplied) is int and supplied >= 0:
             if supplied == 0:
-                return None
+                raise TimeoutError("MCP request deadline exceeded")
             deadline = min(supplied, deadline * 1000) / 1000
             cancel_grace = 0.0
         if supplied is None:
@@ -568,7 +568,10 @@ class McpHttp:
         operation = _McpToolOperation(
             url=self._url, explicit_token=self._token, call_fn=self._call_fn,
             tool=tool, arguments=arguments, cancel_grace_s=cancel_grace)
-        return self._executor.run(operation, deadline)
+        result = self._executor.run(operation, deadline)
+        if result is None:
+            raise TimeoutError("MCP request deadline exceeded")
+        return result
 
     def _envelope_call(self, tool: str, arguments: dict[str, Any], *,
                        custom_bounds: bool = False) -> dict[str, Any]:

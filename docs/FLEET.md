@@ -870,6 +870,10 @@ semantic score is tied, the writer keeps the incoming memory as a separate
 record. The candidate scan streams pages under the request deadline.
 SQLite hubs keep their usual add planner by default. Set
 `ZMEM_MCP_SCOPED_ADD=1` on a SQLite hub to opt in to the same scoped planner.
+SQLite acknowledgements scrub expired rendered receipt text in bounded batches
+during later delivery activity and retain compact keys for replay. Explicit
+purge also removes affected rendered receipt entries from the live database
+and from the backup copies it sanitizes.
 An ordinary PostgreSQL capture that fails policy returns a refusal without
 storing the original request. Prepared quarantine records retain the reason
 and fingerprint for receipt replay. PostgreSQL clears buffered reservation text

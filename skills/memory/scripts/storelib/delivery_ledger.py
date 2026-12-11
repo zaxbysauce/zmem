@@ -1586,8 +1586,11 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
     if not path:
         return None
     try:
-        _atomic_write_json(path, payload)
-    except OSError:
+        with _delivery_state_lock(data_dir):
+            if _delivery_state_ended(data_dir, key):
+                return None
+            _atomic_write_json(path, payload)
+    except (OSError, DeliveryStateLockError):
         return None
     return reservation_id
 
@@ -1637,8 +1640,8 @@ def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
                            data.get("principal"), data.get("harness"))
         if key != data.get("session_key"):
             raise ValueError("reservation scope mismatch")
-        _, terminal_at = reservation_receipt.scope_fence(conn, key)
-        if terminal_at is not None and float(data.get("ts", 0)) <= terminal_at:
+        cleared_at, _ = reservation_receipt.scope_fence(conn, key)
+        if cleared_at is not None and float(data.get("ts", 0)) <= cleared_at:
             return {"committed": [], "duplicate": True, "expired": False}
         if _delivery_state_ended(data_dir, key):
             return {"committed": [], "duplicate": True, "expired": False}
@@ -1674,7 +1677,7 @@ def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
             entries.append(entry)
         entries, _cleared, duplicate = reservation_receipt.commit(
             conn, reservation_id, key, entries, now,
-            expected_incarnation=expected_incarnation,
+            expected_incarnation=expected_incarnation, retention_window_s=_window_s(),
         )
         _refresh_receipt_ledger_locked(data_dir, key, entries, now)
         _confirm_publication_locked(data_dir, key, entries, now)
@@ -1814,7 +1817,8 @@ def end_delivery_state(data_dir: str, session_id: str,
                        receipt_namespace: Optional[str] = None,
                        transcript_path: Optional[str] = None,
                        receipt_budget_ms: Optional[int] = None,
-                       receipt_ids: Any = None, conn=None) -> Optional[Dict[str, Any]]:
+                       receipt_ids: Any = None, conn=None,
+                       receipt_conn_factory=None) -> Optional[Dict[str, Any]]:
     """Terminal SessionEnd clear with an idempotent per-session marker."""
     key = _session_key(session_id, principal, harness)
     if not delivery_ended_path(data_dir, key):
@@ -1823,9 +1827,17 @@ def end_delivery_state(data_dir: str, session_id: str,
     receipt = None
     acknowledgements = None
     with _delivery_state_lock(data_dir):
-        if conn is not None:
-            from storelib import reservation_receipt
-            reservation_receipt.clear_scope(conn, key, time.time(), terminal=True)
+        # Probe while holding the same lock used by ACK, so a receipt cannot
+        # appear between the no-write decision and the terminal marker.
+        receipt_conn = receipt_conn_factory(key) if receipt_conn_factory is not None else None
+        try:
+            active_conn = receipt_conn if receipt_conn is not None else conn
+            if active_conn is not None:
+                from storelib import reservation_receipt
+                reservation_receipt.clear_scope(active_conn, key, time.time(), terminal=True)
+        finally:
+            if receipt_conn is not None:
+                receipt_conn.close()
         _write_delivery_ended_locked(data_dir, key)
         _clear_delivery_sidecars_locked(data_dir, key)
         from storelib import obligations, session_receipt

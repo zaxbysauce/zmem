@@ -103,6 +103,7 @@ BEGIN
         INSERT INTO session_scope (principal_id, harness, session_id, authority_instance)
             VALUES (p_principal, p_harness, p_session, p_instance)
             ON CONFLICT DO NOTHING;
+        IF NOT FOUND THEN RETURN refused; END IF;
     END IF;
     UPDATE session_scope AS s
         SET last_seen_at = clock_timestamp(),

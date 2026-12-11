@@ -2002,6 +2002,25 @@ function readStdin(timeoutMs = 0) {
     });
 }
 
+// Allow a queued host write to finish before a watchdog exits. A stalled host
+// is still bounded, and completion after timeout cannot trigger a second exit.
+function finishAfterOutputFlush(pending, done, clock = PRODUCTION_CLOCK) {
+    let finished = false;
+    let timer = null;
+    const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clock.clearTimeout(timer);
+        done();
+    };
+    if (!pending) {
+        finish();
+        return;
+    }
+    timer = clock.setTimeout(finish, 500);
+    pending.then(finish, finish);
+}
+
 // --- Main -------------------------------------------------------------------
 async function main() {
     const hookName = process.argv[2];
@@ -2032,7 +2051,7 @@ async function main() {
     const translated = TRANSLATED_HOOKS.has(hookName);
     const outChunks = [];
     const fireState = { child: null, host: "", budget: 0, env: null,
-        meta: null, trainingCaptureDeadline: null, outputStarted: false };
+        meta: null, trainingCaptureDeadline: null, outputStarted: false, outputFlushed: null };
     let watchdog = null;
     if (translated) {
         const watchdogMs = readPositiveIntMs(process.env, "ZMEM_LAUNCHER_WATCHDOG_MS",
@@ -2062,9 +2081,14 @@ async function main() {
                 tier0_emitted: hookName === "session-start" && extractPayload(raw) !== null,
                 timeout_ms: watchdogMs,
             });
+            // Once an early broker envelope has been queued, let stdout
+            // finish its write before exit. Bound the grace for a stalled host.
+            const finish = () => finishAfterOutputFlush(
+                fireState.outputFlushed, () => process.exit(0)
+            );
             const child = fireState.child;
             if (!child) {
-                process.exit(0);
+                finish();
                 return;
             }
             // Bounded teardown grace: the detached taskkill needs a moment
@@ -2072,11 +2096,11 @@ async function main() {
             // this window only affects exit latency, never delivery.
             const grace = setTimeout(() => {
                 try { child.kill(); } catch { /* already gone */ }
-                process.exit(0);
+                finish();
             }, 500);
             child.on("close", () => {
                 clearTimeout(grace);
-                process.exit(0);
+                finish();
             });
         });
     }
@@ -2361,7 +2385,7 @@ async function main() {
             const output = safeJsonStringify(envelope, budget);
             const complete = Boolean(output) && preservesBrokerContext(payload, envelope);
             fireState.outputStarted = true;
-            outputFlushed = new Promise((resolve) => {
+            outputFlushed = fireState.outputFlushed = new Promise((resolve) => {
                 process.stdout.write((output || "{}") + "\n", (error) => {
                     if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
                         child.stdin.end(!error && complete && !watchdog?.fired() ? "1" : "0");
@@ -2426,6 +2450,7 @@ module.exports = {
     clearNamespaceCache,
     readPositiveIntMs,
     startWatchdog,
+    finishAfterOutputFlush,
     appendOuterTimeoutDecision,
     _decisionLogDir,
     _lastTerminateInfoForTests,

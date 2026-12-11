@@ -4164,10 +4164,9 @@ class ZmemMemoryProvider(MemoryProvider):
     # -- tools --------------------------------------------------------------
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        schemas = list(_TOOL_SCHEMAS)
-        if self._remote_active():
-            schemas.append(_PREFETCH_ACK_SCHEMA)
-        return schemas
+        # The host may enumerate schemas before initialize selects a remote
+        # transport from hermes_home. Execution still checks the live mode.
+        return [*_TOOL_SCHEMAS, _PREFETCH_ACK_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "zmem_search":

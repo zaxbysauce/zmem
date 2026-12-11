@@ -2049,7 +2049,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     ) -> dict[str, Any]:
         from uuid import UUID
 
-        from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+        from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
 
         if (caller.revoked or not caller.principal_id or not caller.harness
                 or caller.namespaces is None or namespace not in caller.namespaces):
@@ -2090,6 +2090,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return _postgres_abstention("authority-unavailable", budget)
             selected.envelope["context"] = selected.envelope.get("rendered", "")
             return selected.envelope
+        except AuthorityOutcomeUnknown:
+            logger.info("prefetch: status=silent reason=postgres-commit-outcome-unknown")
+            return _postgres_abstention("commit-outcome-unknown", budget)
         except AuthorityDeadline:
             logger.info("prefetch: status=silent reason=postgres-deadline-exceeded")
             return _postgres_abstention("deadline-exceeded", budget)
@@ -2938,6 +2941,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         effective_tags = _apply_add_attribution(tags, caller)
         if postgres is not None:
             from uuid import uuid4
+            from postgres_add import CaptureValidationError
             from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
             from storelib.write import CapturePolicyRefusal
 
@@ -2959,6 +2963,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
             except CapturePolicyRefusal as error:
                 return {"error": "capture refused", "reason": error.reason}
+            except CaptureValidationError as error:
+                return _error(str(error))
             except (AuthorityUnavailable, KeyError, TypeError, ValueError):
                 return _error("PostgreSQL add unavailable")
             if result.get("status") == "committed":
@@ -3954,7 +3960,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if not rid:
             return _error("prefetch_ack requires reservation")
         if postgres is not None:
-            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
 
             caller = current_principal()
             if caller.revoked or not caller.principal_id or not caller.harness or caller.namespaces is None:
@@ -3964,6 +3970,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     caller.principal_id, rid, caller.namespaces,
                     budget_s=deadline.remaining_s() if deadline else None,
                 )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL prefetch ACK commit outcome unknown", "outcome": "unknown"}
             except AuthorityDeadline:
                 return _error("deadline_exceeded")
             except AuthorityUnavailable:
@@ -4793,7 +4801,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
         if postgres is not None:
-            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
 
             if note and note.strip():
                 return _error("session-note-capture-unavailable")
@@ -4811,6 +4819,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     caller.principal_id, caller.harness, session_id, resolved_ns,
                     terminal=True, budget_s=deadline.remaining_s() if deadline else None,
                 )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL session end commit outcome unknown", "outcome": "unknown"}
             except AuthorityDeadline:
                 return _error("deadline_exceeded")
             except AuthorityUnavailable:

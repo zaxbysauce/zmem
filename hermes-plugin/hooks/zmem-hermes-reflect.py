@@ -401,9 +401,9 @@ def _ack_remote_prefetch(reservation: object, started: float) -> None:
     if not url or not isinstance(reservation, str) or not reservation:
         return
     timeout_s = _clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", ""))
-    remaining = timeout_s - (time.monotonic() - started)
-    if remaining < 0.001:
-        return
+    # A successful second selector attempt may consume two selector budgets.
+    # ACK remains separately bounded after stdout delivery.
+    remaining = timeout_s
     client = Path(__file__).resolve().parent.parent / "server" / "mcp_client.py"
     try:
         subprocess.run(

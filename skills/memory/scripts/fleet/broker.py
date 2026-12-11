@@ -767,10 +767,15 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
                  output_callback: Callable[[dict[str, str]], bool] | None
                  ) -> dict[str, str]:
     """Emit the final rendered response before acknowledging its reservation."""
-    if (pending_acks and result.get("additionalContext") and output_callback is not None
-            and output_callback(result)):
-        for acknowledge in pending_acks:
-            acknowledge()
+    if pending_acks and result.get("additionalContext") and output_callback is not None:
+        try:
+            delivered = output_callback(result)
+        except Exception:
+            # An unconfirmed delivery must remain eligible for retry.
+            delivered = False
+        if delivered:
+            for acknowledge in pending_acks:
+                acknowledge()
     return result
 
 

@@ -30,6 +30,11 @@ def ensure_table(conn):
         ON reservation_receipt_v1(incarnation, session_key, cleared, ingested_at)
     """)
     conn.execute("""
+        CREATE INDEX IF NOT EXISTS reservation_receipt_v1_retention
+        ON reservation_receipt_v1(ingested_at)
+        WHERE cleared=0
+    """)
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS reservation_scope_fence_v1 (
             session_key TEXT NOT NULL,
             incarnation TEXT NOT NULL,
@@ -54,7 +59,8 @@ def find(conn, reservation_id):
     return row[0], json.loads(row[1]), bool(row[2])
 
 
-def commit(conn, reservation_id, session_key, entries, ingested_at, *, expected_incarnation):
+def commit(conn, reservation_id, session_key, entries, ingested_at, *, expected_incarnation,
+           retention_window_s=None):
     """Atomically save the admitted entries and credit each eligible ID once.
 
     A duplicate returns the original entries and does not credit again. The
@@ -72,6 +78,15 @@ def commit(conn, reservation_id, session_key, entries, ingested_at, *, expected_
         if expected_incarnation is not None and expected_incarnation != incarnation:
             raise ValueError("reservation belongs to a replaced store")
         ensure_table(conn)
+        if retention_window_s is not None:
+            # Keep replay identities while removing no-longer-active text.
+            # Bound each write and advance oldest-first across all scopes.
+            conn.execute(
+                "UPDATE reservation_receipt_v1 SET entries_json='[]', cleared=1 "
+                "WHERE rowid IN (SELECT rowid FROM reservation_receipt_v1 "
+                "WHERE cleared=0 AND ingested_at < ? ORDER BY ingested_at LIMIT 128)",
+                (ingested_at - retention_window_s,),
+            )
         existing = conn.execute(
             "SELECT session_key, entries_json, cleared FROM reservation_receipt_v1 "
             "WHERE reservation_id=? AND incarnation=?", (reservation_id, incarnation),

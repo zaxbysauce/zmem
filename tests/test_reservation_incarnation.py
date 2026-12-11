@@ -53,6 +53,84 @@ def test_rotated_store_rejects_old_reservation_and_ignores_copied_receipt(tmp_pa
         assert conn.execute("SELECT surfaced_count FROM memory").fetchone() == (2,)
 
 
+def test_clear_fences_pending_ack_and_allows_new_reservation(tmp_path):
+    data_dir = str(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "store.sqlite")) as conn:
+        conn.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE memory (id TEXT PRIMARY KEY, surfaced_count INTEGER, last_surfaced TEXT);
+            INSERT INTO memory VALUES ('memory-a', 0, NULL);
+        """)
+        row = {"id": "memory-a", "content": "reservation fixture"}
+        stale = delivery_ledger.reserve(data_dir, "session", [row], "user_prompt", now=10, conn=conn)
+        reservation_receipt.clear_scope(conn, "session", 11)
+        assert delivery_ledger.commit_reservation(data_dir, stale, now=12, conn=conn)["committed"] == []
+        assert conn.execute("SELECT surfaced_count FROM memory").fetchone() == (0,)
+        fresh = delivery_ledger.reserve(data_dir, "session", [row], "user_prompt", now=13, conn=conn)
+        assert delivery_ledger.commit_reservation(data_dir, fresh, now=14, conn=conn)["committed"] == ["memory-a"]
+        assert conn.execute("SELECT surfaced_count FROM memory").fetchone() == (1,)
+
+
+def test_old_receipt_text_is_scrubbed_without_losing_duplicate_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZMEM_DELIVER_WINDOW_S", "5")
+    data_dir = str(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "store.sqlite")) as conn:
+        conn.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE memory (id TEXT PRIMARY KEY, surfaced_count INTEGER, last_surfaced TEXT);
+            INSERT INTO memory VALUES ('old', 0, NULL), ('new', 0, NULL);
+        """)
+        old = delivery_ledger.reserve(data_dir, "old-session", [{"id": "old", "content": "old sensitive text"}],
+                                      "user_prompt", now=10, conn=conn)
+        assert delivery_ledger.commit_reservation(data_dir, old, now=11, conn=conn)["committed"] == ["old"]
+        current = delivery_ledger.reserve(data_dir, "new-session", [{"id": "new", "content": "fresh text"}],
+                                          "user_prompt", now=20, conn=conn)
+        assert delivery_ledger.commit_reservation(data_dir, current, now=21, conn=conn)["committed"] == ["new"]
+        old_receipt = reservation_receipt.find(conn, old)
+        assert old_receipt[1:] == ([], True)
+        assert reservation_receipt.find(conn, current)[1]
+        assert delivery_ledger.commit_reservation(data_dir, old, now=22, conn=conn)["duplicate"]
+        assert conn.execute("SELECT surfaced_count FROM memory WHERE id='old'").fetchone() == (1,)
+
+
+def test_terminal_clear_scrubs_existing_receipts_and_fences_pending_ack(tmp_path):
+    import time
+
+    data_dir = str(tmp_path)
+    store = tmp_path / "store.sqlite"
+    with closing(sqlite3.connect(store)) as conn:
+        conn.executescript("""
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE memory (id TEXT PRIMARY KEY, surfaced_count INTEGER, last_surfaced TEXT);
+            INSERT INTO memory VALUES ('delivered', 0, NULL), ('pending', 0, NULL);
+        """)
+        now = time.time()
+        old = delivery_ledger.reserve(
+            data_dir, "session", [{"id": "delivered", "content": "delivered context"}],
+            "user_prompt", now=now, conn=conn,
+        )
+        assert delivery_ledger.commit_reservation(data_dir, old, now=now + 0.01, conn=conn)["committed"] == ["delivered"]
+        pending = delivery_ledger.reserve(
+            data_dir, "session", [{"id": "pending", "content": "pending context"}],
+            "user_prompt", now=now, conn=conn,
+        )
+
+    env = os.environ.copy()
+    env.update({"ZMEM_DATA": data_dir, "ZMEM_STORE": str(store), "ZMEM_MODEL_AUTODOWNLOAD": "0"})
+    env.pop("ZMEM_REMOTE_URL", None)
+    store_py = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts" / "store.py"
+    result = subprocess.run(
+        [sys.executable, str(store_py), "delivery-clear", "--session-id", "session"],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    with closing(sqlite3.connect(store)) as conn:
+        assert reservation_receipt.find(conn, old)[1:] == ([], True)
+        assert delivery_ledger.commit_reservation(data_dir, old, now=now + 1, conn=conn)["duplicate"]
+        assert delivery_ledger.commit_reservation(data_dir, pending, now=now + 1, conn=conn)["committed"] == []
+        assert conn.execute("SELECT surfaced_count FROM memory WHERE id='pending'").fetchone() == (0,)
+
+
 @pytest.mark.parametrize("command", ["ledger-clear", "delivery-clear"])
 def test_failed_store_fence_clears_sidecar_and_reports_failure(tmp_path, command):
     session_id = "corrupt-store-session"

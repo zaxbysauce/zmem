@@ -232,7 +232,7 @@ class PostgresPassiveAuthority:
                 (principal, operation, namespace, content, json.dumps(projection), expires_at,
                  self._bound_instance),
             ),
-            budget_s,
+            budget_s, settle_commit=True,
         )
 
     async def add_memory(
@@ -260,7 +260,7 @@ class PostgresPassiveAuthority:
                 conn, expiry, "SELECT zmem_passive.quarantine_memory_v1(%s, %s, %s, %s, %s::jsonb, %s)",
                 (principal, operation, namespace, reason, json.dumps(payload), self._bound_instance),
             ),
-            budget_s,
+            budget_s, settle_commit=True,
         )
 
     @staticmethod
@@ -346,7 +346,7 @@ class PostgresPassiveAuthority:
                 conn, expiry, "SELECT zmem_passive.ack_v1(%s, %s, true, %s)",
                 (principal, reservation_id, sorted(namespaces)),
             ),
-            budget_s,
+            budget_s, settle_commit=True,
         )
 
     @staticmethod
@@ -601,12 +601,13 @@ class PostgresPassiveAuthority:
                 if "reservation" not in result:
                     return result
             if clipped:
-                marked = self._fetch_json(conn, expiry, bind, (*scope, [UUID(mid) for mid in clipped]))
+                clipped_scope = (*scope[:-1], max(1, session_epoch))
+                marked = self._fetch_json(conn, expiry, bind, (*clipped_scope, [UUID(mid) for mid in clipped]))
                 if marked.get("status") != "bound":
                     raise AuthorityUnavailable("PostgreSQL passive session changed during admission")
             return result
 
-        return await self._request(admit, budget_s)
+        return await self._request(admit, budget_s, settle_commit=True)
 
     async def clear_session(
         self, principal: str, harness: str, session: str, namespace: str,
@@ -617,5 +618,5 @@ class PostgresPassiveAuthority:
                 conn, expiry, "SELECT zmem_passive.clear_session_v1(%s, %s, %s, %s, %s, %s)",
                 (principal, harness, session, namespace, terminal, self._bound_instance),
             ),
-            budget_s,
+            budget_s, settle_commit=True,
         )

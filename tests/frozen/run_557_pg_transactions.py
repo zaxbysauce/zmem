@@ -121,7 +121,7 @@ def run(owner, connect):
         return owner.execute("SELECT generation FROM zmem_passive.authority").fetchone()[0]
 
     for table in ("authority", "principal_grant", "memory", "reservation",
-                  "reservation_row", "delivery", "ack_receipt"):
+                  "reservation_row", "delivery", "ack_receipt", "session_scope"):
         for query in ("SELECT * FROM {}", "DELETE FROM {}", "TRUNCATE TABLE {}"):
             expect_denied(query.format("zmem_passive." + table))
     expect_denied("CREATE TABLE zmem_passive.escape(id int)")

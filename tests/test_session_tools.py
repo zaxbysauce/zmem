@@ -555,6 +555,8 @@ class HermesSessionToolsTest(unittest.TestCase):
         names = [s["name"] for s in self.provider.get_tool_schemas()]
         self.assertIn("zmem_session_start", names)
         self.assertIn("zmem_session_end", names)
+        # Hermes may register this list before initialize selects remote mode.
+        self.assertIn("zmem_prefetch_ack", names)
 
     def test_remote_session_start_waits_for_a_separate_ack(self):
         reservation = "a" * 32

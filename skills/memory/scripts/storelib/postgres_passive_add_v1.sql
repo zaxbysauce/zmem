@@ -294,6 +294,15 @@ BEGIN
                                         'ingestion_ts', 'taint']))
     THEN RETURN '{"status":"refused"}'; END IF;
 
+    -- Every modified neighbor needs a complete re-derived association set.
+    IF EXISTS (
+        SELECT FROM jsonb_array_elements(p_changes) AS changes(item)
+        WHERE NOT EXISTS (
+            SELECT FROM jsonb_array_elements(p_sets) AS sets(item)
+            WHERE sets.item->>'memory_id' = changes.item->>'id'
+        )
+    ) THEN RETURN '{"status":"refused"}'; END IF;
+
     -- Lock every participant in the same UUID order as ordinary recent.
     SELECT ARRAY(
         SELECT DISTINCT id FROM (

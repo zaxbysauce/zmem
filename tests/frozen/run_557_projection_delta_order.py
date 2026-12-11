@@ -1,4 +1,4 @@
-"""Diagnose whether appending a projection delta preserves tied FTS ranking."""
+"""Pin the tied FTS counterexample that requires a fresh projection."""
 
 import json
 import os
@@ -86,6 +86,11 @@ def main():
         assert not store.exists()
         assert sorted_snapshot[0] and appended_snapshot[0], "empty selection would make the check vacuous"
         assert sorted_lexical == appended_lexical and sorted_lexical[0] == inserted_row["id"]
+        # An append-only refresh is unsafe with the production selector.
+        # A fresh snapshot must remain insensitive to retrieval telemetry.
+        assert ids(sorted_snapshot) != ids(appended_snapshot)
+        assert sorted_snapshot[1:] != appended_snapshot[1:]
+        assert sorted_snapshot == counted_snapshot
         print(json.dumps({
             "tied_rows": len(previous_rows) + 1,
             "append_preserves_selected_order": ids(sorted_snapshot) == ids(appended_snapshot),

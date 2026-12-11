@@ -125,21 +125,30 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
         async with ClientSession(read, write) as session:
             await session.initialize()
             requested = {"limit", "global_limit", "budget_tokens"}.intersection(arguments)
+            wants_reservation = arguments.get("reserve") is True
+            if wants_reservation:
+                requested.add("reserve")
             supported = True
             if tool == "prefetch" and requested:
-                # Older tool schemas can silently discard extra arguments. Check
-                # this hub before a call can deliver rows or record telemetry.
+                # Some older hubs silently discard unknown fields. Require both
+                # the reserve field and the ACK tool before selecting anything.
                 cursor = None
                 seen_cursors: set[object] = set()
+                found_prefetch = False
+                found_ack = not wants_reservation
                 for _ in range(_MAX_PREFETCH_SCHEMA_PAGES):
                     page = await session.list_tools(cursor=cursor)
-                    schema = next((t.inputSchema for t in page.tools
-                                   if t.name == tool), None)
-                    if schema is not None:
-                        properties = (schema.get("properties", {})
-                                      if isinstance(schema, dict) else {})
-                        supported = (isinstance(properties, dict)
-                                     and requested.issubset(properties))
+                    for candidate in page.tools:
+                        if candidate.name == "prefetch":
+                            schema = candidate.inputSchema
+                            properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
+                            if not isinstance(properties, dict) or not requested.issubset(properties):
+                                supported = False
+                                break
+                            found_prefetch = True
+                        elif candidate.name == "prefetch_ack":
+                            found_ack = True
+                    if not supported or (found_prefetch and found_ack):
                         break
                     next_cursor = getattr(page, "nextCursor", None)
                     if (not isinstance(next_cursor, str) or not next_cursor
@@ -150,9 +159,12 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
                     cursor = next_cursor
                 else:
                     supported = False
+                supported = supported and found_prefetch and found_ack
             if supported:
                 result = await session.call_tool(tool, arguments)
     if not supported:
+        if wants_reservation:
+            raise RuntimeError("hub-reservation-unsupported")
         raise UnsupportedPrefetchBounds("hub-bounds-unsupported")
     if getattr(result, "isError", False):
         errs = " | ".join(
