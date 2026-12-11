@@ -5,6 +5,7 @@ import json
 import sqlite3
 import struct
 import sys
+from contextlib import closing
 
 
 PROFILE = "sqlite-vec vec0 tie probe; 2D float32 LE; vector=(1.0, 0.0); K=4; candidates=12"
@@ -13,22 +14,21 @@ QUERY = struct.pack("<2f", 1.0, 0.0)
 
 
 def run_order(sqlite_vec, arrival_order):
-    connection = sqlite3.connect(":memory:")
-    connection.enable_load_extension(True)
-    sqlite_vec.load(connection)
-    connection.enable_load_extension(False)
-    connection.execute(
-        "CREATE VIRTUAL TABLE candidates USING vec0(embedding float[2], id TEXT)"
-    )
-    connection.executemany(
-        "INSERT INTO candidates(id, embedding) VALUES (?, ?)",
-        ((identifier, QUERY) for identifier in arrival_order),
-    )
-    rows = connection.execute(
-        "SELECT id, distance FROM candidates WHERE embedding MATCH ? AND k = 4",
-        (QUERY,),
-    ).fetchall()
-    connection.close()
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.enable_load_extension(True)
+        sqlite_vec.load(connection)
+        connection.enable_load_extension(False)
+        connection.execute(
+            "CREATE VIRTUAL TABLE candidates USING vec0(embedding float[2], id TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO candidates(id, embedding) VALUES (?, ?)",
+            ((identifier, QUERY) for identifier in arrival_order),
+        )
+        rows = connection.execute(
+            "SELECT id, distance FROM candidates WHERE embedding MATCH ? AND k = 4",
+            (QUERY,),
+        ).fetchall()
     return [(identifier, float(distance)) for identifier, distance in rows]
 
 
@@ -43,6 +43,9 @@ def main():
 
     forward = run_order(sqlite_vec, IDS)
     reverse = run_order(sqlite_vec, tuple(reversed(IDS)))
+    for rows in (forward, reverse):
+        assert len(rows) == len({identifier for identifier, _ in rows}) == 4, rows
+        assert all(identifier in IDS and distance == 0.0 for identifier, distance in rows), rows
     print(json.dumps({
         "profile": PROFILE,
         "fixture": "struct.pack('<2f', 1.0, 0.0)",
@@ -50,7 +53,7 @@ def main():
         "reverse": reverse,
         "same_selected_ids_and_order": [item[0] for item in forward] == [item[0] for item in reverse],
         "same_scores": [item[1] for item in forward] == [item[1] for item in reverse],
-        "diagnostic": "ORDER BY distance, id is a safe deterministic post-KNN tie-break only if applied before the K cap; vec0 may already have discarded tied candidates.",
+        "diagnostic": "The tie-break must participate in choosing the K candidates. Sorting afterward only orders the retained candidates.",
     }, sort_keys=True))
     return 0
 

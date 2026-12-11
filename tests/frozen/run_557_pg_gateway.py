@@ -477,6 +477,22 @@ def run(owner, fixture):
                     return await call(sql_client, name, timeout_s=30, **arguments)
 
                 keeper, outcome = await exercise_writer_contract(sqlite_call)
+                other_scope = await sqlite_call(
+                    "add", type="fact", content="An exact duplicate keeps the original record.",
+                    namespace=RECENT_NAMESPACE, signal="test", tags="python", taint="trusted_internal",
+                )
+                assert other_scope.get("result") == "stored" and other_scope.get("id") != keeper, other_scope
+                expired_at = "2026-01-02T03:04:05Z"
+                state_args = dict(
+                    type="state", content="The test gateway currently serves requests on its loopback port.",
+                    namespace=RECENT_NAMESPACE, expiry_class="endpoint", signal="test",
+                )
+                state = await sqlite_call("add", inject_until=expired_at, **state_args)
+                assert state.get("result") == "stored" and state.get("id"), state
+                observed = await sqlite_call("add", inject_until="2027-01-02T03:04:05Z", **state_args)
+                assert observed.get("result") == "deduped" and observed.get("id") == state["id"], observed
+                scoped_recent = await sqlite_call("recent", namespace=RECENT_NAMESPACE, limit=10)
+                assert {row["id"] for row in scoped_recent["results"]} == {other_scope["id"], state["id"]}
             records = []
             for ledger in (local_store.parent / "quarantine").glob("*.jsonl"):
                 assert ledger.stat().st_size < 16384
@@ -492,6 +508,8 @@ def run(owner, fixture):
                     JOIN entity AS e ON e.id = me.entity_id WHERE me.memory_id = ?
                 """, (keeper,)).fetchall()
                 assert {"python", "rust"} <= {name for name, in links}
+                assert control.execute("SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
+                                       (state["id"],)).fetchone() == ("endpoint", expired_at)
         print(json.dumps({"sqlite_writer_contract": outcome,
                           "postgres_tools_missing": sorted({"add", "recent"} - postgres_tools)}), flush=True)
 
