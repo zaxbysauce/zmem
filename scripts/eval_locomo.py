@@ -187,6 +187,7 @@ def _comparison_report(
     history: list[dict], questions: list[dict], answers: list[dict], queries: list[dict], *,
     top_k: int, token_budget: int, responses: dict[str, dict],
     model_dir: Path | None, embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> tuple[dict, dict, dict]:
     """Run isolated arms and score candidate, top-k, and rendered evidence."""
     reports: dict[str, dict] = {}
@@ -201,6 +202,7 @@ def _comparison_report(
             arm=name,
             model_dir=str(model_dir) if model_dir is not None else None,
             embedding_profile=embedding_profile,
+            rerank=rerank,
         )
         status = result.get("status", "available")
         if status not in {"available", "unavailable"}:
@@ -258,6 +260,9 @@ def _comparison_report(
             # report can never name a provider the arm did not run.
             "embedding_profile": result.get("embedding_profile"),
             "space_marker": result.get("space_marker"),
+            "rerank_enabled": result.get("rerank_enabled"),
+            "reranker": result.get("reranker"),
+            "rerank_scored": result.get("rerank_scored"),
             "peak_rss_mb": result.get("peak_rss_mb"),
             "ingest_bytes": result.get("ingest_bytes"),
             "setup_bytes": result.get("setup_bytes"),
@@ -353,6 +358,13 @@ def main() -> int:
              "(default: minilm with --model-dir, otherwise the artifact-free "
              "fake profile; issue #558 provider-parameterized comparison)",
     )
+    parser.add_argument(
+        "--rerank", action="store_true",
+        help="score the hybrid arm's rendered final set through the "
+             "configured reranker in shadow mode (issue #558 AC3, owner "
+             "in-scope ruling); the arm record carries the executed reranker "
+             "identity and the scored-row count",
+    )
     args = parser.parse_args()
     if not 1 <= args.top_k <= 50:
         parser.error("--top-k must be between 1 and 50")
@@ -405,6 +417,7 @@ def main() -> int:
                 converted["history"], questions, converted["answers"], queries,
                 top_k=args.top_k, token_budget=args.token_budget,
                 responses=responses, model_dir=args.model_dir,
+                rerank=args.rerank,
                 embedding_profile=args.embedding_profile,
             )
             report.update(

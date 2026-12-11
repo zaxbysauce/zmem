@@ -31,6 +31,15 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
+def _shadow_line_count(path) -> int:
+    """Lines in the cross-encoder shadow log; 0 when absent (issue #558)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
 def _peak_rss_mb() -> float:
     """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
 
@@ -91,6 +100,7 @@ def retrieve(
     history: list[dict], queries: list[dict], top_k: int, *,
     comparison_arm: str | None = None, token_budget: int | None = None,
     model_dir: str | None = None, embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> list[dict] | dict:
     """Index dialogue turns and return ranked stable IDs for scoped questions.
 
@@ -189,6 +199,14 @@ def retrieve(
                     models_dir = str(Path(model_dir).expanduser().resolve())
                     env_updates["ZMEM_MODELS_DIR"] = models_dir
                 env_updates["ZMEM_EMBED_PROFILE"] = profile
+                if rerank:
+                    # Issue #558 AC3 (owner in-scope ruling 2026-12-10): the
+                    # rerank arm scores the rendered final set through the
+                    # shipped #125 seam in SHADOW mode (recorded, never
+                    # promoted) with a generous budget so an enrolled remote
+                    # reranker is not budget-killed.
+                    env_updates["ZMEM_CROSS_ENCODER_SHADOW"] = "1"
+                    env_updates["ZMEM_CROSS_ENCODER_BUDGET_MS"] = "60000"
         os.environ.update(env_updates)
         sys.path.insert(0, str(_STORE_SCRIPTS))
         if (comparison_arm == "hybrid" and embedding_profile is not None
@@ -364,6 +382,7 @@ def retrieve(
                     candidate_peak = 0
                     lexical_executions = 0
                     rendered_peak_tokens = 0
+                    rerank_scored = 0
                     for query in queries:
                         namespace = query["namespace"]
                         envelope_output = StringIO()
@@ -436,6 +455,24 @@ def retrieve(
                                         f"LoCoMo rendered rows escaped sample scope for {query['id']}"
                                     )
                                 rendered_ids.append(row["id"])
+                            if rerank:
+                                # Issue #558 AC3 (owner in-scope ruling): score
+                                # the rendered final set through the shipped
+                                # #125 seam (shadow mode — the original order is
+                                # returned byte-for-byte); the rank-delta lines
+                                # land in ${ZMEM_DATA}/cross-encoder-shadow.jsonl
+                                # and the count is the arm's scored-row fact.
+                                rerank_rows = [
+                                    {"id": row["id"], "content": stored[row["id"]][1]}
+                                    for row in rendered_rows
+                                ]
+                                shadow_path = (Path(os.environ["ZMEM_DATA"])
+                                               / "cross-encoder-shadow.jsonl")
+                                shadow_before = _shadow_line_count(shadow_path)
+                                recall.rerank_final_injection_set(
+                                    query["question"], rerank_rows)
+                                rerank_scored += max(
+                                    0, _shadow_line_count(shadow_path) - shadow_before)
                             arm_stats = envelope.get("arms", {})
                             fts_stats = arm_stats.get("fts", {}) if isinstance(arm_stats, dict) else {}
                             executions = fts_stats.get("executions", 1)
@@ -462,6 +499,7 @@ def retrieve(
                     if comparison_arm is None:
                         return observations
                     executed_marker = None
+                    executed_reranker = None
                     if profile == "managed":
                         try:
                             from managed_provider import selected_embedding as _sel
@@ -469,6 +507,13 @@ def retrieve(
                             executed_marker = _sel().space.marker
                         except Exception:  # noqa: BLE001
                             executed_marker = None
+                    if rerank:
+                        try:
+                            from managed_provider import reranker_descriptor as _rrd
+
+                            executed_reranker = _rrd()
+                        except Exception:  # noqa: BLE001
+                            executed_reranker = None
                     return {
                         "status": "available",
                         "observations": observations,
@@ -479,6 +524,9 @@ def retrieve(
                         # peak RSS are the arm's own cost facts.
                         "embedding_profile": profile,
                         "space_marker": executed_marker,
+                        "rerank_enabled": rerank,
+                        "reranker": executed_reranker,
+                        "rerank_scored": rerank_scored,
                         "ingest_bytes": source.stat().st_size,
                         "setup_bytes": (
                             (Path(models_dir) / "minilm.onnx").stat().st_size
@@ -507,6 +555,7 @@ def retrieve_comparison_arm(
     history: list[dict], queries: list[dict], top_k: int, token_budget: int, *,
     arm: str, model_dir: str | None = None,
     embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> dict:
     """Run one comparator arm in a clean interpreter and throwaway store."""
     if arm not in _COMPARISON_ARMS:
@@ -529,6 +578,7 @@ def retrieve_comparison_arm(
         "arm": arm,
         "model_dir": model_dir,
         "embedding_profile": embedding_profile,
+        "rerank": rerank,
     }
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory(prefix="zmem-locomo-arm-") as directory:
@@ -578,6 +628,7 @@ def _comparison_worker(input_path: Path) -> int:
             comparison_arm=payload["arm"], token_budget=payload["token_budget"],
             model_dir=payload.get("model_dir"),
             embedding_profile=payload.get("embedding_profile"),
+            rerank=bool(payload.get("rerank")),
         )
         if not isinstance(result, dict):
             raise RuntimeError("comparison worker produced no metrics")

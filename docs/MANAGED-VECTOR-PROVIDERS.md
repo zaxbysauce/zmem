@@ -136,6 +136,16 @@ never serialized. Consumers can thereby honor the authoritative space without
 inheriting the operator's environment; legacy clients ignore the additive
 keys.
 
+When a managed reranker is configured, `provider_space.reranker` carries its
+identity the same way (marker, revision, max tokens; `null` when no reranker
+is configured). The comparison harness scores the rendered final set through
+the configured reranker in shadow mode with `--rerank`; the arm record then
+carries `rerank_enabled`, the executed `reranker` identity, and
+`rerank_scored` (the rows actually scored). Shadow mode never reorders
+results — the original ranking is returned byte-for-byte and only the
+rank-delta record is written, so the comparison stays a measurement, not a
+behavior change.
+
 `doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
 (contacts the configured endpoint) and reports `verified` / `unreachable` /
 `failed` — an availability verdict that reflects reachability right now

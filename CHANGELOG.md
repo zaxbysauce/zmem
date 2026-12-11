@@ -36,6 +36,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   when the native index is absent), and `eval_locomo --embedding-profile`
   compares providers on identical tasks with per-arm latency, memory, and
   transfer/setup costs (#558).
+- Carry the managed reranker's identity in `provider_space.reranker` and let
+  `eval_locomo --rerank` score the hybrid arm's rendered set through the
+  configured reranker in shadow mode; the arm record names the executed
+  reranker and the rows actually scored (#558).
 - Give identified local automatic captures durable SQLite custody when vector
   preparation is temporarily unavailable. Replay uses the current model and
   commits an idempotency receipt with the memory effect (#477).

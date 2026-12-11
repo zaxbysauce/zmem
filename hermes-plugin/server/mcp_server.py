@@ -529,6 +529,12 @@ def _provider_space_descriptor() -> Optional[dict]:
         logger.debug(
             "zmem protocol: provider space resolve failed", exc_info=True)
         return None
+    try:
+        reranker = mod.reranker_descriptor()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: reranker descriptor resolve failed", exc_info=True)
+        reranker = None
     space = provider.space
     return {
         "marker": space.marker,
@@ -539,6 +545,7 @@ def _provider_space_descriptor() -> Optional[dict]:
         "max_tokens": space.max_tokens,
         "has_query_instruction": bool(space.query_instruction),
         "has_document_instruction": bool(space.document_instruction),
+        "reranker": reranker,
     }
 
 

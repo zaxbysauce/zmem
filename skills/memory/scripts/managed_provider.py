@@ -235,6 +235,24 @@ def selected_embedding():
     return provider
 
 
+def reranker_descriptor():
+    """The configured managed reranker's identity fields (issue #558 AC3,
+    owner in-scope ruling 2026-12-10).
+
+    marker/revision/max_tokens only — artifact sha256 pins, backend
+    endpoints and the bearer secret are never serialized. None when no
+    reranking provider is configured: honest absence, never a failure."""
+    provider = configured("reranking")
+    if provider is None:
+        return None
+    space = provider.space
+    return {
+        "marker": space.marker,
+        "revision": space.revision,
+        "max_tokens": space.max_tokens,
+    }
+
+
 def _inputs(space, kind, items):
     if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= MAX_BATCH:
         raise ProviderInputError("provider batch exceeds its input limit")
