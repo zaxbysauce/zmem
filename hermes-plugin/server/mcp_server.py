@@ -1292,7 +1292,9 @@ def _run_store(
     # variable (self-referential or stale operator env), wedging the whole
     # hub.  The hub IS the store owner: its children always run local.
     hub_child_env = {k: v for k, v in os.environ.items()
-                     if k != "ZMEM_REMOTE_URL"}
+                     if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD"}}
+    if args and args[0] == "add":
+        hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()
@@ -1972,7 +1974,7 @@ def _build_snapshot_payload(
     }
 
 
-def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) -> "FastMCP":  # type: ignore[name-defined]
+def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, postgres_writer=None) -> "FastMCP":  # type: ignore[name-defined]
     from mcp.server.auth.settings import AuthSettings
     from mcp.server.fastmcp import FastMCP
 
@@ -2385,6 +2387,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
     )
 
     postgres_tools = {"hello", "prefetch", "prefetch_ack", "recent", "session_start", "session_end"}
+    if postgres is not None and postgres_writer is not None:
+        postgres_tools.add("add")
 
     def _register_tool(function):
         if postgres is None or function.__name__ in postgres_tools:
@@ -2929,6 +2933,32 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             return _error(
                 "taint must be one of: " + ", ".join(_ALLOWED_TAINTS)
             )
+        effective_tags = _apply_add_attribution(tags, caller)
+        if postgres is not None:
+            from uuid import uuid4
+            from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
+
+            if (postgres_writer is None or caller.revoked or not caller.principal_id
+                    or caller.namespaces is None or ns not in caller.namespaces
+                    or current_principal() != caller):
+                return _error(NAMESPACE_NOT_ALLOWED)
+            request = {"type": mtype, "content": body, "tags": effective_tags or "", "signal": sig,
+                       "source_ref": str(source_ref or ""), "taint": t,
+                       "expiry_class": expiry or None, "inject_until": until or None}
+            try:
+                result = await postgres_writer.add_memory(
+                    caller.principal_id, uuid4(), ns, request,
+                    budget_s=deadline.remaining_s() if deadline is not None else _STORE_TIMEOUT_S,
+                )
+            except AuthorityOutcomeUnknown:
+                return {"error": "PostgreSQL add commit outcome unknown", "outcome": "unknown"}
+            except AuthorityDeadline:
+                return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
+            except (AuthorityUnavailable, KeyError, TypeError, ValueError):
+                return _error("PostgreSQL add unavailable")
+            if result.get("status") in {"committed", "quarantined"}:
+                return result["response"]
+            return _error("PostgreSQL add refused")
         args = [
             "add",
             "--namespace", ns,
@@ -2949,7 +2979,6 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None) 
             # structured objects.
             "--json",
         ]
-        effective_tags = _apply_add_attribution(tags, caller)
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:
@@ -4914,7 +4943,7 @@ def main() -> int:
             logger.error("PostgreSQL reader and writer point to different store incarnations")
             return 1
         mcp = build_server(host=host, port=args.port, use_tls=use_tls,
-                           postgres=passive)
+                           postgres=passive, postgres_writer=writer)
         return _serve_mcp(mcp, host, args.port, tls_kwargs)
 
 

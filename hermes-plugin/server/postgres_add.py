@@ -1,0 +1,155 @@
+"""Persist ordinary scoped adds on the PostgreSQL authority."""
+from __future__ import annotations
+
+import json
+from hashlib import sha256
+from uuid import UUID, uuid4
+
+from storelib import write
+from storelib.scoped_add import MAX_CANDIDATES, MAX_CANDIDATE_BYTES, candidate_bytes, plan_add
+
+
+def _entity_set(memory_id, content, tags, namespace):
+    from storelib.entity import extract_entities
+
+    return {
+        "memory_id": memory_id,
+        "entities": [
+            {"alias_norm": write._normalize_content(name), "kind": kind,
+             "name": name, "new_id": str(uuid4())}
+            for kind, name in extract_entities(content, tags, namespace)
+        ],
+    }
+
+
+def write_add(authority, conn, deadline, principal, namespace, instance, operation, request):
+    from storelib.prepared_embedding import VectorPreparationUnavailable, prepare_embedding
+    from storelib.schema import now_iso
+
+    content, type_, signal, taint = (request[key] for key in ("content", "type", "signal", "taint"))
+    tags, source_ref = request["tags"], request["source_ref"]
+    if (source_ref.startswith("card:") or write._has_knowledge_prefix(source_ref)
+            or any(tag.strip().startswith(write.ENTITY_CARD_WATERMARK_PREFIX)
+                   for tag in tags.split(","))):
+        raise ValueError("reserved source reference or tag")
+
+    encoded = json.dumps([namespace, request], sort_keys=True, allow_nan=False)
+    fingerprint = sha256(encoded.encode()).digest()
+    key = (principal, namespace, instance, operation, fingerprint)
+    try:
+        content, source_ref, tags, warnings = write.prepare_add_content(
+            content=content, source_ref=source_ref, tags=tags, capture_mode="auto",
+        )
+        if len(content) > write.MAX_CONTENT_CHARS:
+            raise write._capture_refusal(write.REASON_UNREDACTABLE_SECRET)
+    except write.CapturePolicyRefusal as exc:
+        if exc.reason not in write.QUARANTINE_REASONS:
+            raise
+        payload = {"namespace": namespace, "confidence": None, **request}
+        reason = exc.reason
+        result = authority._fetch_json(conn, deadline,
+            "SELECT zmem_passive.quarantine_memory_v1(%s,%s,%s,%s,%s::jsonb,%s)",
+            (principal, operation, namespace, reason, json.dumps(payload), instance))
+        if result.get("status") != "quarantined":
+            return result
+        return {"status": "quarantined", "response": {
+            "result": "quarantined", "id": None,
+            "warnings": [{"type": "quarantined", "reason": reason}],
+        }}
+
+    begin_statement = "SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)"
+    existing = authority._fetch_json(conn, deadline, begin_statement, key)
+    if existing.get("status") != "ready":
+        return existing
+    # Do not hold authority or scope locks while calling a model provider.
+    # Admission below reacquires the locks and checks for an intervening replay.
+    conn.rollback()
+
+    write._hostless_project_warning(warnings, namespace)
+    confidence = write.SIGNAL_CONFIDENCE[signal]
+    try:
+        prepared = prepare_embedding(None, content)
+    except VectorPreparationUnavailable as exc:
+        # The standalone write already has a distinct retry lane for transient
+        # inference failures. Preserve that refusal instead of losing dedup.
+        raise ValueError("embedding preparation unavailable") from exc
+    embedding = prepared.vector_for(content)
+    space = (sha256(repr(prepared.model_identity).encode()).hexdigest()
+             if embedding is not None else None)
+    begun = authority._fetch_json(conn, deadline, begin_statement, key)
+    if begun.get("status") != "ready":
+        return begun
+
+    now = now_iso()
+    expiry_class, expires = write._resolve_expiry(type_, request["expiry_class"], request["inject_until"], now)
+    candidates = []
+    after = 0
+    payload_size = 0
+    for _ in range((MAX_CANDIDATES // 16) + 1):
+        page = authority._fetch_json(conn, deadline,
+            "SELECT zmem_passive.add_candidates_v1(%s,%s,%s,%s)", (principal, namespace, instance, after))
+        if page.get("status") != "ready":
+            return {"status": "refused"}
+        rows = page["rows"]
+        if not isinstance(rows, list) or len(rows) > 16:
+            return {"status": "refused"}
+        for row in rows:
+            if not isinstance(row["order"], int) or row["order"] <= after:
+                return {"status": "refused"}
+            after = row["order"]
+            if row["embedding"] is not None and space is not None and row["embedding_space"] != space:
+                # Comparisons across model identities have no semantic meaning.
+                return {"status": "refused"}
+            payload_size += candidate_bytes(row)
+            if payload_size > MAX_CANDIDATE_BYTES:
+                return {"status": "refused"}
+        candidates.extend(rows)
+        if len(candidates) > MAX_CANDIDATES:
+            return {"status": "refused"}
+        if len(rows) < 16:
+            break
+    else:
+        return {"status": "refused"}
+
+    plan = plan_add(candidates, content=content, tags=tags, type_=type_, confidence=confidence,
+                    taint=taint, signal=signal, embedding=embedding)
+    warnings.extend(plan["warnings"])
+    by_id = {row["id"]: row for row in candidates}
+    changes, pairs = [], []
+    mid = plan["keeper_id"]
+    if mid is not None:
+        stored = None
+        projection = {**plan["keeper_changes"], "taint": plan["keeper_taint"], "last_retrieved": now}
+        row = by_id[mid]
+        sets = [_entity_set(mid, row["content"], projection.get("tags", row["projection"].get("tags", "")),
+                            namespace)]
+        expires = embedding = space = None
+        outcome = "deduped"
+    else:
+        mid = str(uuid4())
+        stored = content
+        projection = {"type": type_, "tags": tags, "source_ref": source_ref,
+                      "source_hash": write._source_hash(source_ref), "confidence": confidence,
+                      "signal": signal, "valid_from": now, "ingestion_ts": now,
+                      "last_retrieved": now, "retrieval_count": 0, "trust_score": 1.0, "taint": taint}
+        if expiry_class is not None:
+            projection["expiry_class"] = expiry_class
+        sets = [_entity_set(mid, content, tags, namespace)]
+        for neighbor in plan["neighbors"]:
+            other = neighbor["id"]
+            pairs.append({"other_id": other, "relation": neighbor["relation"], "score": neighbor["score"]})
+            if neighbor["relink"]:
+                changes.append({"id": other, "tags": neighbor["tags"]})
+                sets.append(_entity_set(other, by_id[other]["content"], neighbor["tags"], namespace))
+        write._conditional_opposition_notice(content, warnings, lambda: reversed(candidates[-199:]))
+        write._phrasing_advisory(type_, content, warnings)
+        outcome = "stored"
+
+    response = {"result": outcome, "id": mid}
+    if warnings:
+        response["warnings"] = warnings
+    return authority._fetch_json(conn, deadline,
+        "SELECT zmem_passive.finish_add_v1(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,"
+        "%s::jsonb,%s::jsonb,%s::jsonb,%s::jsonb)",
+        (*key, UUID(mid), stored, json.dumps(projection), expires, embedding, space,
+         json.dumps(changes), json.dumps(sets), json.dumps(pairs), json.dumps(response)))

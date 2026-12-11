@@ -7535,6 +7535,7 @@ def main():
                         occurred_end=args.occurred_end,
                         mentioned_at=args.mentioned_at,
                         skip_dedup=getattr(args, "no_dedup", False),
+                        _scoped_add=os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1",
                         **capture_options,
                     )
                 finally:

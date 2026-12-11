@@ -56,7 +56,11 @@ class PostgresPassiveAuthority:
         self._role = "zmem_passive_writer" if writer else "zmem_passive_runtime"
         self._routines = (
             ["zmem_passive.create_memory_v1(text,uuid,text,text,jsonb,timestamptz,uuid)",
-             "zmem_passive.quarantine_memory_v1(text,uuid,text,text,jsonb,uuid)"] if writer else [
+             "zmem_passive.quarantine_memory_v1(text,uuid,text,text,jsonb,uuid)",
+             "zmem_passive.begin_add_v1(text,text,uuid,uuid,bytea)",
+             "zmem_passive.add_candidates_v1(text,text,uuid,bigint)",
+             "zmem_passive.finish_add_v1(text,text,uuid,uuid,bytea,uuid,text,jsonb,timestamptz,bytea,text,jsonb,jsonb,jsonb,jsonb)"]
+             if writer else [
                 "zmem_passive.snapshot_page_v1(text,text,uuid,integer,boolean)",
                 "zmem_passive.manifest_page_v1(text,text,text[],uuid,integer)",
                 "zmem_passive.session_snapshot_v1(text,text,text,text)",
@@ -151,6 +155,20 @@ class PostgresPassiveAuthority:
                  self._bound_instance),
             ),
             budget_s,
+        )
+
+    async def add_memory(
+        self, principal: str, operation: UUID, namespace: str, request: dict, *, budget_s: float | None,
+    ) -> dict:
+        from postgres_add import write_add
+
+        instance = self._bound_instance
+        if self._role != "zmem_passive_writer" or instance is None:
+            raise AuthorityUnavailable("PostgreSQL writer has no bound authority")
+        return await self._request(
+            lambda conn, deadline: write_add(self, conn, deadline, principal, namespace,
+                                             instance, operation, request),
+            budget_s, settle_commit=True, max_seconds=self._MAX_RECENT_SECONDS,
         )
 
     async def quarantine_memory(

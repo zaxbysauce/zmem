@@ -96,6 +96,10 @@ class PassiveProjection:
                 if namespace not in self._authorized_namespaces:
                     continue
                 metadata = dict(row["projection"])
+                expiry_class = metadata.pop("expiry_class", None)
+                if expiry_class is not None and (expiry_class not in {"endpoint", "setting", "metric"}
+                        or metadata.get("type") != "state" or not isinstance(row["expires_at"], str)):
+                    raise ValueError
                 if not self._REQUIRED_FIELDS <= metadata.keys() <= self._columns:
                     raise ValueError
                 if any(value is not None and type(value) not in (str, int, float, bool)
@@ -110,10 +114,18 @@ class PassiveProjection:
                     metadata["embedding"] = base64.b64decode(metadata["embedding"], validate=True)
                 values = {name: row[name] for name in self._AUTHORITY_FIELDS}
                 values.update(metadata)
+                if "add_order" in row:
+                    ordinal = row["add_order"]
+                    if type(ordinal) is not int or ordinal < 1:
+                        raise ValueError
+                    values["rowid"] = ordinal
                 columns = ", ".join(f'"{name}"' for name in values)
                 placeholders = ", ".join("?" for _ in values)
                 self._conn.execute(f"INSERT INTO memory ({columns}) VALUES ({placeholders})",
                                    tuple(values.values()))
+                if expiry_class is not None:
+                    self._conn.execute("INSERT INTO memory_expiry (memory_id, inject_until, expiry_class) "
+                                       "VALUES (?, ?, ?)", (raw_id, row["expires_at"], expiry_class))
                 if metadata.get("embedding"):
                     self._conn.execute("INSERT INTO memory_vec (embedding, memory_id) VALUES (?, ?)",
                                        (metadata["embedding"], raw_id))

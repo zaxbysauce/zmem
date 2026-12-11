@@ -831,6 +831,7 @@ against the same database and in this order.
 3. `skills/memory/scripts/storelib/postgres_passive_session_v1.sql`
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
+6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
 
 Set `ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO` and
 `ZMEM_MCP_POSTGRES_WRITER_CONNINFO` to the corresponding libpq service
@@ -839,7 +840,14 @@ identity, and a shared authority instance at startup. Configure TLS for any
 MCP listener on a non-loopback address. Keep database credentials in a protected
 libpq password or service configuration.
 
-The writer function accepts prepared records from the restricted writer role.
+The restricted writer role accepts prepared records and ordinary MCP captures.
+Ordinary captures hold the authority scope through candidate selection and commit.
+The memory, keeper updates, entity and link associations, and operation receipt
+commit together. The hub returns an unknown outcome if it loses the commit acknowledgment.
+Both fleet backends rank only candidates in the requested namespace. A normalized
+duplicate takes precedence over a semantic match. When the best semantic score
+is tied, both backends keep the incoming memory as a separate record. The
+candidate scan is bounded to 4,096 live rows and 32 MiB per request.
 The `recent` tool prepares its response and records retrieval credit in a database
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.

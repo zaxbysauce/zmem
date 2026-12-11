@@ -1429,6 +1429,15 @@ def _hostless_project_warning(warns: list, namespace: str) -> None:
 
 def _conditional_contradiction_scan(conn, namespace: str, content: str,
                                     warns: list) -> None:
+    """Check the most recent live rows for a conditional-opposition notice."""
+    _conditional_opposition_notice(content, warns, lambda: conn.execute(
+        "SELECT id, content FROM memory "
+        "WHERE namespace=? AND superseded_at IS NULL "
+        "ORDER BY rowid DESC LIMIT 200", (namespace,),
+    ).fetchall())
+
+
+def _conditional_opposition_notice(content: str, warns: list, load_rows) -> None:
     """Issue #398 item 1: notice-only conditional-opposition detection.
 
     Fires when the NEW row opposes an existing same-namespace row under a
@@ -1450,12 +1459,7 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
     if len(new_tokens) < 2:
         return
     try:
-        rows = conn.execute(
-            "SELECT id, content FROM memory "
-            "WHERE namespace=? AND superseded_at IS NULL "
-            "ORDER BY rowid DESC LIMIT 200",
-            (namespace,),
-        ).fetchall()
+        rows = load_rows()
     except Exception:
         return  # fail-open: the notice is advisory, never load-bearing
     for row in rows:
@@ -1976,6 +1980,7 @@ def add_memory(
     _knowledge_cap: object | None = None,
     _prepared_embedding: PreparedEmbedding | None = None,
     _capture_op_id: str | None = None,
+    _scoped_add: bool = False,
 ) -> WriteResult:
     # #179 (issue #179, Workstream K PR 8): the two append-only card controls.
     # Both are appended AFTER the live keyword set (the #177/#178 signature
@@ -2148,24 +2153,31 @@ def add_memory(
         # dedup-on-write semantics to incoming rows without duplicating this logic.
         _warn_fake_active_once()
         _bypass = force_append or skip_dedup
-        existing, dedup_sim, emb, _legacy = call_detect_duplicate(
-            _detect_duplicate, conn, content, namespace, tags=tags,
-            type_=type_, emit=not _bypass, prepared=_prepared_embedding)
-        if _bypass:
-            # #179: the card refresh path appends unconditionally — dedup
-            # would fold the replacement card into the live card it is
-            # replacing (the SHA-256 no-op check already ran above it).
-            # PR #393: skip_dedup is the peer-ingest bypass — an untrusted
-            # caller-driven row must never mutate a pre-existing local
-            # keeper through the merge path.
-            existing = None
+        scope_plan = None
+        transaction = _SQLiteAddTransaction(conn, namespace)
+        if _scoped_add and not _bypass:
+            from storelib.scoped_add import plan_add, sqlite_candidates
 
-        if existing:
-            transaction = _SQLiteAddTransaction(conn, namespace)
-            existing, dedup_sim, add_fold_exact, exact_row_retargeted = resolve_add_keeper(
-                transaction, existing, dedup_sim,
-                content=content, tags=tags, type_=type_,
-            )
+            emb = _prepared_embedding.vector_for(content, conn=conn)
+            scope_plan = plan_add(sqlite_candidates(conn, namespace), content=content, tags=tags,
+                                  type_=type_, confidence=confidence, taint=taint, signal=signal, embedding=emb)
+            warns.extend(scope_plan["warnings"])
+            keeper_id = scope_plan["keeper_id"]
+            existing = {"id": keeper_id} if keeper_id is not None else None
+            dedup_sim, add_fold_exact = scope_plan["similarity"], scope_plan["exact"]
+            exact_row_retargeted = False
+        else:
+            existing, dedup_sim, emb, _legacy = call_detect_duplicate(
+                _detect_duplicate, conn, content, namespace, tags=tags,
+                type_=type_, emit=not _bypass, prepared=_prepared_embedding)
+            if _bypass:
+                # A card refresh or an untrusted peer insert must append
+                # without mutating any already-established keeper.
+                existing = None
+            if existing:
+                existing, dedup_sim, add_fold_exact, exact_row_retargeted = resolve_add_keeper(
+                    transaction, existing, dedup_sim, content=content, tags=tags, type_=type_,
+                )
 
         if existing:
             if exact_row_retargeted:
@@ -2324,6 +2336,8 @@ def add_memory(
         link_report = generate_links_on_write(
             conn, mid, content=content, namespace=namespace, tags=tags, emb=emb,
             propagate_tags=link_attr_propagate, type_=type_,
+            planned_neighbors=([(item["row"], item["score"]) for item in scope_plan["neighbors"]]
+                               if scope_plan is not None else None),
         )
         if link_report["related"] or link_report["contradicts"]:
             print(f"[zmem] links: +{link_report['related']} related, "

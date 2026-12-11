@@ -439,7 +439,7 @@ def _subject_incompatible_neighbor(tags: str, type_: str | None, row) -> bool:
 def generate_links_on_write(
     conn: sqlite3.Connection, mid: str, *, content: str, namespace: str,
     tags: str, emb: bytes | None, propagate_tags: bool = True,
-    type_: str | None = None,
+    type_: str | None = None, planned_neighbors=None,
 ) -> dict:
     """Generate + persist automatic links for a freshly-inserted row (6.2).
 
@@ -478,7 +478,9 @@ def generate_links_on_write(
     from storelib.consolidate import _polarity_signature
 
     threshold = LINK_THRESHOLD
-    if emb is not None:
+    if planned_neighbors is not None:
+        neighbors = planned_neighbors
+    elif emb is not None:
         neighbors = _link_neighbors_vec(conn, mid, emb, namespace, threshold)
     else:
         neighbors = _link_neighbors_lexical(

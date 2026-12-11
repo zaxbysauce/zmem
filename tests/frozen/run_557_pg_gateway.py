@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import runpy
 import secrets
 import socket
 import sqlite3
@@ -27,6 +28,8 @@ from psycopg.conninfo import make_conninfo
 ROOT = Path(__file__).resolve().parents[2]
 NAMESPACE = "project:gateway-fixture"
 RECENT_NAMESPACE = "project:gateway-recent"
+ADD_NAMESPACE = "project:gateway-add-contract"
+SEMANTIC_NAMESPACE = "project:gateway-semantic-add"
 PRINCIPAL = "gateway-reader"
 OTHER = "gateway-other"
 WRITER_COUNT = 64
@@ -68,9 +71,9 @@ def report_latency(samples, *, scope="scratch-loopback-http"):
     }}), flush=True)
 
 
-async def exercise_writer_contract(call):
+async def exercise_writer_contract(call, *, namespace=NAMESPACE):
     """Exercise the public MCP write and readback contract for one authority."""
-    args = dict(namespace=NAMESPACE, type="fact", signal="test", taint="trusted_internal")
+    args = dict(namespace=namespace, type="fact", signal="test", taint="trusted_internal")
     rejected = await call("add", content="This input has unsafe provenance.",
                           source_ref="file:///tmp/fixture/unsafe.txt", **args)
     assert rejected == {"result": "quarantined", "id": None, "warnings": [
@@ -89,7 +92,7 @@ async def exercise_writer_contract(call):
     race_outcomes = sorted(result.get("result", "") for result in (left, right))
     assert race_outcomes == ["deduped", "stored"], (left, right)
 
-    recent = await call("recent", namespace=NAMESPACE, limit=10)
+    recent = await call("recent", namespace=namespace, limit=10)
     assert recent.get("count") == 2 and [row["id"] for row in recent["results"]] == [
         left["id"], first["id"],
     ], recent
@@ -102,6 +105,18 @@ async def exercise_writer_contract(call):
         "recent_order": ["serial" if row["id"] == first["id"] else "concurrent" for row in recent["results"]],
     }
     return first["id"], outcomes
+
+
+async def exercise_semantic_writer_contract(call):
+    args = dict(namespace=SEMANTIC_NAMESPACE, type="fact", signal="test", taint="trusted_internal")
+    # These distinct bodies collide in zmem's deterministic fake embedding profile.
+    left, right = await asyncio.gather(
+        call("add", content="papa", **args), call("add", content="romeo", **args),
+    )
+    assert left.get("id") and left["id"] == right.get("id"), (left, right)
+    assert sorted((left.get("result"), right.get("result"))) == ["deduped", "stored"], (left, right)
+    recent = await call("recent", namespace=SEMANTIC_NAMESPACE, limit=10)
+    assert recent.get("count") == 1 and recent["results"][0]["id"] == left["id"], recent
 
 
 async def profile_projection(owner, reader, connection, scratch):
@@ -277,6 +292,7 @@ async def sample_concurrent_writers(connection, instance, metadata, collect_samp
 
 
 def run(owner, fixture):
+    runpy.run_path(str(ROOT / "tests" / "frozen" / "run_557_scoped_add.py"))["main"]()
     assert owner.execute("SELECT to_regnamespace('zmem_passive')").fetchone() == (None,)
     roles = ("zmem_passive_runtime", "zmem_passive_writer")
     passwords = {role: secrets.token_urlsafe(32) for role in roles}
@@ -296,6 +312,7 @@ def run(owner, fixture):
         for name in (
             "postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
             "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql", "postgres_passive_recent_v1.sql",
+            "postgres_passive_add_v1.sql",
         ):
             owner.execute((scripts / "storelib" / name).read_text(encoding="utf-8"))
     except Exception:
@@ -312,7 +329,7 @@ def run(owner, fixture):
     tokens = {principal: secrets.token_urlsafe(32) for principal in (PRINCIPAL, OTHER)}
     map_file.write_text(json.dumps({
         token: {"principal": principal, "host": "gateway-fixture", "harness": "codex",
-                "namespaces": [NAMESPACE, RECENT_NAMESPACE]}
+                "namespaces": [NAMESPACE, RECENT_NAMESPACE, ADD_NAMESPACE, SEMANTIC_NAMESPACE]}
         for principal, token in tokens.items()
     }), encoding="utf-8")
     map_file.chmod(0o600)
@@ -477,6 +494,8 @@ def run(owner, fixture):
                     return await call(sql_client, name, timeout_s=30, **arguments)
 
                 keeper, outcome = await exercise_writer_contract(sqlite_call)
+                with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
+                    await exercise_semantic_writer_contract(sqlite_call)
                 other_scope = await sqlite_call(
                     "add", type="fact", content="An exact duplicate keeps the original record.",
                     namespace=RECENT_NAMESPACE, signal="test", tags="python", taint="trusted_internal",
@@ -570,7 +589,7 @@ def run(owner, fixture):
         assert owner.execute("SELECT count(*) FROM zmem_passive.write_quarantine").fetchone() == (1,)
         print("PASS_POSTGRES_ATOMIC_QUARANTINE_RECEIPT", flush=True)
 
-        owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (PRINCIPAL, [NAMESPACE, RECENT_NAMESPACE]))
+        owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (PRINCIPAL, [NAMESPACE, RECENT_NAMESPACE, ADD_NAMESPACE, SEMANTIC_NAMESPACE]))
         recent_seed = await writer.create_memory(
             PRINCIPAL, UUID(int=100002), RECENT_NAMESPACE, "MCP recent readback fixture", metadata,
             datetime(2026, 1, 2, tzinfo=timezone.utc),
@@ -613,6 +632,107 @@ def run(owner, fixture):
             assert visible["evidence_ids_truncated"] is False and retrievals() == 1, visible
             assert attempts == ["stale_selection", None], attempts
         print("PASS_POSTGRES_RECENT_EVIDENCE_AND_CREDIT", flush=True)
+
+        def build_add(port):
+            return mcp_server.build_server(
+                host="127.0.0.1", port=port, use_tls=False, postgres=reader, postgres_writer=writer,
+            )
+
+        async with serve_gateway(build_add) as url, AsyncExitStack() as stack:
+            stack.enter_context(patch.object(mcp_server, "_run_store_async", AsyncMock(
+                side_effect=AssertionError("PostgreSQL add/recent used the SQLite subprocess")
+            )))
+            current = await connect(stack, url, PRINCIPAL, "connect")
+            other = await connect(stack, url, OTHER, "connect")
+
+            async def postgres_call(name, **arguments):
+                return await call(current, name, timeout_s=30, **arguments)
+
+            keeper, postgres_outcome = await exercise_writer_contract(postgres_call, namespace=ADD_NAMESPACE)
+            assert postgres_outcome == outcome, (postgres_outcome, outcome)
+            denied = await call(other, "add", type="fact", content="out of scope request",
+                                namespace=ADD_NAMESPACE, signal="test")
+            assert "error" in denied, denied
+            aliases = owner.execute(
+                "SELECT entity.canonical_name FROM zmem_passive.memory_entity AS me "
+                "JOIN zmem_passive.entity AS entity ON entity.id=me.entity_id WHERE me.memory_id=%s",
+                (UUID(keeper),),
+            ).fetchall()
+            assert {"python", "rust"} <= {name for name, in aliases}, aliases
+
+            def credits():
+                return owner.execute(
+                    "SELECT (projection->>'retrieval_count')::integer FROM zmem_passive.memory WHERE id=%s",
+                    (UUID(keeper),),
+                ).fetchone()[0]
+
+            baseline_credit = credits()
+            selected = asyncio.Event()
+            committed = asyncio.Event()
+            select_recent = reader.select_recent
+
+            async def pause_after_selection(*args, **kwargs):
+                result = await select_recent(*args, **kwargs)
+                if not selected.is_set():
+                    selected.set()
+                    await asyncio.wait_for(committed.wait(), timeout=15)
+                return result
+
+            with patch.object(reader, "select_recent", pause_after_selection):
+                async def concurrent_add():
+                    await asyncio.wait_for(selected.wait(), timeout=15)
+                    try:
+                        return await postgres_call(
+                            "add", type="fact", content="An exact duplicate keeps the original record.",
+                            namespace=ADD_NAMESPACE, tags="typescript", signal="test", taint="trusted_internal",
+                        )
+                    finally:
+                        committed.set()
+
+                recent, duplicate = await asyncio.gather(
+                    postgres_call("recent", namespace=ADD_NAMESPACE, limit=10), concurrent_add(),
+                )
+            assert duplicate.get("id") == keeper and duplicate.get("result") == "deduped", duplicate
+            assert recent.get("count") == 2 and keeper in {row["id"] for row in recent["results"]}, recent
+            assert credits() == baseline_credit + 2, (credits(), baseline_credit)
+
+            with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
+                await exercise_semantic_writer_contract(postgres_call)
+
+            past = "2026-01-02T03:04:05Z"
+            state_inputs = {"type": "state", "content": "Loopback proxy listens on the test port.",
+                            "namespace": ADD_NAMESPACE, "expiry_class": "endpoint", "signal": "test"}
+            state = await postgres_call("add", inject_until=past, **state_inputs)
+            refreshed = await postgres_call("add", inject_until="2027-01-02T03:04:05Z", **state_inputs)
+            assert state.get("result") == "stored" and refreshed == {"result": "deduped", "id": state["id"]}, state
+            stored_expiry = owner.execute(
+                "SELECT expires_at, projection->>'expiry_class' FROM zmem_passive.memory WHERE id=%s",
+                (UUID(state["id"]),),
+            ).fetchone()
+            assert stored_expiry == (datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), "endpoint")
+            recent_with_expired = await postgres_call("recent", namespace=ADD_NAMESPACE, limit=10)
+            assert state["id"] in {row["id"] for row in recent_with_expired["results"]}
+
+            operation = UUID(int=100010)
+            request = {"type": "fact", "content": "Authoritative ordinary-add receipt fixture.",
+                       "tags": "", "signal": "test", "source_ref": "", "taint": "trusted_internal",
+                       "expiry_class": None, "inject_until": None}
+            first = await writer.add_memory(PRINCIPAL, operation, ADD_NAMESPACE, request, budget_s=10)
+            replay = await writer.add_memory(PRINCIPAL, operation, ADD_NAMESPACE, request, budget_s=10)
+            assert first == replay and first.get("status") == "committed", (first, replay)
+            changed = await writer.add_memory(PRINCIPAL, operation, ADD_NAMESPACE,
+                                              dict(request, tags="changed"), budget_s=10)
+            assert changed == {"status": "refused"}, changed
+            receipt_hash = owner.execute(
+                "SELECT payload_hash FROM zmem_passive.write_receipt WHERE operation_id=%s", (operation,),
+            ).fetchone()[0]
+            with connect_postgres(writer_connection, sslmode="verify-full", connect_timeout=8) as restricted:
+                wrong_scope = restricted.execute(
+                    "SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)",
+                    (PRINCIPAL, RECENT_NAMESPACE, left, operation, receipt_hash),
+                ).fetchone()[0]
+            assert wrong_scope == {"status": "refused"}, wrong_scope
+        print("PASS_POSTGRES_WRITER_CONTRACT_AND_READ_WRITE_PARITY", flush=True)
 
     reader = PostgresPassiveAuthority(conninfo(roles[0]))
     try:
