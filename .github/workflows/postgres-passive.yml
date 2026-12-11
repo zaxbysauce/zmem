@@ -8,6 +8,8 @@ on:
       - 'hermes-plugin/server/postgres_passive.py'
       - 'hermes-plugin/server/postgres_add.py'
       - 'hermes-plugin/server/requirements-postgres.txt'
+      - 'skills/memory/scripts/storelib/passive_projection.py'
+      - 'skills/memory/scripts/storelib/recall.py'
       - 'skills/memory/scripts/storelib/scoped_add.py'
       - 'tests/frozen/run_557_scoped_add.py'
       - 'hermes-plugin/server/mcp_server.py'
@@ -49,6 +51,9 @@ jobs:
           python-version: '3.13'
       - name: Install the fixture driver
         run: python -m pip install 'psycopg[binary]==3.3.2'
+      - name: Check scoped add and ordinary recent parity rules
+        if: matrix.contract == 'writers'
+        run: python -B -X utf8 tests/frozen/run_557_scoped_add.py
       - name: Run the authenticated PostgreSQL contract
         env:
           ZMEM557_CASE: ${{ matrix.contract }}
