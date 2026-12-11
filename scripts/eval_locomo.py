@@ -186,7 +186,8 @@ def _percentile(samples: list[float], percentile: float) -> float | None:
 def _comparison_report(
     history: list[dict], questions: list[dict], answers: list[dict], queries: list[dict], *,
     top_k: int, token_budget: int, responses: dict[str, dict],
-    model_dir: Path | None,
+    model_dir: Path | None, embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> tuple[dict, dict, dict]:
     """Run isolated arms and score candidate, top-k, and rendered evidence."""
     reports: dict[str, dict] = {}
@@ -200,6 +201,8 @@ def _comparison_report(
             token_budget,
             arm=name,
             model_dir=str(model_dir) if model_dir is not None else None,
+            embedding_profile=embedding_profile,
+            rerank=rerank,
         )
         status = result.get("status", "available")
         if status not in {"available", "unavailable"}:
@@ -244,6 +247,28 @@ def _comparison_report(
         candidate_report = score_run(questions, answers, candidate_observations)
         top_k_report = score_run(questions, answers, top_k_observations)
         rendered_report = score_run(questions, answers, rendered_observations)
+        # Issue #558 AC3 (owner in-scope ruling): the reranked ordering is a
+        # distinct comparison outcome — scored by the same scorer over the
+        # same tasks/budget whenever the rerank lane actually executed;
+        # explicitly null otherwise (never a silent copy of the rendered
+        # report).
+        rerank_executed = (status == "available"
+                           and result.get("rerank_status") == "executed")
+        reranked_observations = []
+        for query in queries:
+            row = rows_by_id.get(query["id"], {})
+            reranked_obs = {
+                "id": query["id"],
+                "retrieved_ids": (row.get("reranked_ids", [])
+                                  if rerank_executed else []),
+                "injection_filtered": row.get("injection_filtered", 0),
+            }
+            answer = responses.get(query["id"])
+            if answer is not None:
+                reranked_obs["answer"] = answer["answer"]
+            reranked_observations.append(reranked_obs)
+        reranked_report = (score_run(questions, answers, reranked_observations)
+                           if rerank_executed else None)
         reports[name] = {
             "candidate": candidate_report,
             "top_k": top_k_report,
@@ -252,18 +277,44 @@ def _comparison_report(
         arm = {
             "top_k": top_k,
             "token_budget": token_budget,
+            # Issue #558 (C3/PC-2): the identity and cost facts the child
+            # executed — set by the worker from the env it pinned, so the
+            # report can never name a provider the arm did not run.
+            "embedding_profile": result.get("embedding_profile"),
+            "space_marker": result.get("space_marker"),
+            "rerank_requested": result.get("rerank_requested"),
+            "rerank_enabled": result.get("rerank_enabled"),
+            "rerank_status": result.get("rerank_status"),
+            "rerank_reason": result.get("rerank_reason"),
+            "rerank_query_reasons": result.get("rerank_query_reasons"),
+            "rerank_covered_queries": result.get("rerank_covered_queries"),
+            "rerank_total_queries": result.get("rerank_total_queries"),
+            "reranker": result.get("reranker"),
+            "reranker_configured": result.get("reranker_configured"),
+            "rerank_scored": result.get("rerank_scored"),
+            "rerank_latency_samples_ms": result.get("rerank_latency_samples_ms"),
+            "peak_rss_mb": result.get("peak_rss_mb"),
+            "ingest_bytes": result.get("ingest_bytes"),
+            "setup_bytes": result.get("setup_bytes"),
             "counts": top_k_report["counts"],
             "categories": top_k_report["categories"],
             "candidate_counts": candidate_report["counts"],
             "top_k_counts": top_k_report["counts"],
             "rendered_counts": rendered_report["counts"],
+            "reranked_counts": (reranked_report or {}).get("counts"),
             "candidate_complete": candidate_report["counts"]["evidence_all"],
             "top_k_complete": top_k_report["counts"]["evidence_all"],
             "rendered_complete": rendered_report["counts"]["evidence_all"],
+            "reranked": reranked_report,
             "latency_ms": {"p50": None, "p95": None},
+            # R9 (round 9): the definition describes the MEASURED samples —
+            # whenever the rerank lane ran (executed OR partial), its
+            # attempted scoring time is inside the samples, executed or not.
             "latency_definition": (
                 "passive for-injection recall plus production gate and budget admission; "
                 "excludes indexing and the active candidate/top-k pass"
+                + ("; includes the reranker scoring call"
+                   if result.get("rerank_latency_samples_ms") else "")
             ),
             "status": status,
         }
@@ -298,6 +349,14 @@ def _comparison_report(
             arm_outputs[name]["paired_rendered_vs_lexical"] = paired_flips(
                 reports["lexical"]["rendered"]["items"], reports[name]["rendered"]["items"],
             )
+            if (arm_outputs[name].get("rerank_status") == "executed"
+                    and arm_outputs[name].get("reranked") is not None):
+                # Issue #558 AC3: the reranked ordering compared pair-wise
+                # against the production rendered ordering.
+                arm_outputs[name]["paired_reranked_vs_rendered"] = paired_flips(
+                    reports[name]["rendered"]["items"],
+                    arm_outputs[name]["reranked"]["items"],
+                )
 
     paired_by_category = {}
     categories = sorted({row["category"] for row in lexical_items})
@@ -337,6 +396,19 @@ def main() -> int:
     parser.add_argument(
         "--model-dir", type=Path,
         help="read-only directory with a preinstalled minilm model for the hybrid arm",
+    )
+    parser.add_argument(
+        "--embedding-profile", dest="embedding_profile",
+        help="embedding profile for the hybrid comparison arm "
+             "(default: minilm with --model-dir, otherwise the artifact-free "
+             "fake profile; issue #558 provider-parameterized comparison)",
+    )
+    parser.add_argument(
+        "--rerank", action="store_true",
+        help="score the hybrid arm's rendered final set through the "
+             "configured reranker in shadow mode (issue #558 AC3, owner "
+             "in-scope ruling); the arm record carries the executed reranker "
+             "identity and the scored-row count",
     )
     args = parser.parse_args()
     if not 1 <= args.top_k <= 50:
@@ -390,6 +462,8 @@ def main() -> int:
                 converted["history"], questions, converted["answers"], queries,
                 top_k=args.top_k, token_budget=args.token_budget,
                 responses=responses, model_dir=args.model_dir,
+                rerank=args.rerank,
+                embedding_profile=args.embedding_profile,
             )
             report.update(
                 arms=arms,

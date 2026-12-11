@@ -7119,6 +7119,39 @@ def _report_lane_status(resolved_store: Path) -> dict:
     }
 
 
+def _verify_managed_backend() -> dict:
+    """On-demand enrolled-backend canary (issue #558, check C2).
+
+    Contacts the configured managed backend by re-running its enrollment
+    (the fixture known-answer probe) rather than reporting the first-use,
+    process-local enrollment event. Error categories only: the provider
+    credential and its env name never appear in the verdict. Informational
+    — the doctor exit contract is unchanged."""
+    import os
+    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip() != "managed":
+        return {"status": "not-managed",
+                "detail": "the embedding profile is not managed"}
+    saved = sys.path[:]
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import managed_provider as _managed_provider
+        provider = _managed_provider.selected_embedding()
+        _managed_provider._enroll.cache_clear()
+        _managed_provider._enroll(provider, provider.backend)
+        return {"status": "verified",
+                "detail": "enrollment canary passed"}
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc) or type(exc).__name__
+        lowered = detail.lower()
+        if "timed out" in lowered or "refused" in lowered or "unreachable" in lowered:
+            status = "unreachable"
+        else:
+            status = "failed"
+        return {"status": status, "detail": detail[:200]}
+    finally:
+        sys.path[:] = saved
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Read-only install diagnostics for zmem")
     ap.add_argument(
@@ -7136,6 +7169,14 @@ def main(argv: list[str] | None = None) -> int:
         choices=("human", "json", "both"),
         default="human",
         help="output format",
+    )
+    ap.add_argument(
+        "--verify-embeddings",
+        dest="verify_embeddings",
+        action="store_true",
+        default=False,
+        help="re-verify the enrolled managed embedding backend on demand by "
+            "running its enrollment canary (issue #558)",
     )
     ap.add_argument(
         "--store",
@@ -7298,6 +7339,16 @@ def main(argv: list[str] | None = None) -> int:
         expiring=expiring_horizon,
         fleet=args.fleet,
     )
+    if getattr(args, "verify_embeddings", False):
+        verdict = _verify_managed_backend()
+        report["managed_backend_verification"] = verdict
+        # Issue #558 R2: the human line must not precede --format json
+        # stdout (the JSON contract is one document); the verdict still
+        # rides the report object on every format.
+        if args.format in ("human", "both"):
+            print("managed backend verification: %s (%s)"
+                  % (verdict["status"], verdict["detail"]))
+
     human = _render_human(report)
     payload = json.dumps(report, indent=2, sort_keys=True)
 

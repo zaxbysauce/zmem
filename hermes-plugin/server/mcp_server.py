@@ -466,6 +466,89 @@ def _resolve_store_py() -> Path:
     return _resolve_zmem_home() / _STORE_PY_REL
 
 
+_managed_provider_module = None
+
+
+def _managed_provider_standalone():
+    """Load managed_provider.py standalone (issue #558, C1 surface).
+
+    The hub never runs inference here — this reads the CONFIGURED space
+    identity only, resolved ZMEM_HOME-first like every other identity
+    field, loaded once per process. Top-level managed_provider imports are
+    stdlib-only (the runtime import is lazy inside its execute path), so a
+    standalone exec cannot drag the model stack into the hub."""
+    global _managed_provider_module
+    if _managed_provider_module is not None:
+        return _managed_provider_module
+    scripts = _resolve_zmem_home() / "skills" / "memory" / "scripts"
+    path = scripts / "managed_provider.py"
+    if not path.is_file():
+        return None
+    saved = sys.path[:]
+    sys.path.insert(0, str(scripts))
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "zmem_managed_provider_mcp", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        # dataclass field resolution looks the module up in sys.modules
+        # during exec; an unregistered module crashes @dataclass.
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _managed_provider_module = mod
+        return mod
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: managed provider config load failed",
+            exc_info=True)
+        return None
+    finally:
+        sys.path[:] = saved
+
+
+def _provider_space_descriptor() -> Optional[dict]:
+    """Serve the configured managed space identity (issue #558, C1).
+
+    hello/snapshot carry marker, revision, dimensions, pooling,
+    normalization, max_tokens and instruction PRESENCE only — artifact
+    sha256 pins, backend endpoints and the bearer secret are never
+    serialized (the token value lives in the env var named by token_env
+    and is never read here). None when the embedding provider is not the
+    managed profile or cannot be resolved: an unconfigured hub serves no
+    descriptor rather than failing the handshake."""
+    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip() != "managed":
+        return None
+    mod = _managed_provider_standalone()
+    if mod is None:
+        return None
+    try:
+        provider = mod.selected_embedding()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: provider space resolve failed", exc_info=True)
+        return None
+    try:
+        reranker = mod.reranker_descriptor()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: reranker descriptor resolve failed", exc_info=True)
+        reranker = None
+    space = provider.space
+    return {
+        "marker": space.marker,
+        "revision": space.revision,
+        "dimensions": space.dimensions,
+        "pooling": space.pooling,
+        "normalization": space.normalization,
+        "max_tokens": space.max_tokens,
+        "has_query_instruction": bool(space.query_instruction),
+        "has_document_instruction": bool(space.document_instruction),
+        "reranker": reranker,
+    }
+
+
 _split_tag_tokens = None
 
 
@@ -1957,6 +2040,14 @@ def _build_snapshot_payload(
         len(str(v)) for trip in expiry for v in trip)
     if payload_bytes > max_bytes:
         raise ValueError("payload exceeds the cap (expiry family)")
+    # Issue #558 (C1/PC-7): the additive provider-space descriptor rides in
+    # the payload and its serialized size counts against the same cap —
+    # descriptor-inclusive accounting keeps the broker's boundary honest.
+    provider_space = _provider_space_descriptor()
+    if provider_space is not None:
+        payload_bytes += len(json.dumps(provider_space))
+        if payload_bytes > max_bytes:
+            raise ValueError("payload exceeds the cap (provider_space)")
     return {
         "ok": True,
         "principal": principal_id,
@@ -1967,6 +2058,7 @@ def _build_snapshot_payload(
         if embed_profile is not None else _embed_profile_name,
         "revocations": revoked,
         "expiry": expiry,
+        "provider_space": provider_space,
         "snapshot_revision": len(rows) + len(revoked),
         "payload_bytes": payload_bytes,
     }
@@ -2387,6 +2479,10 @@ def build_server(host: str, port: int, use_tls: bool = False) -> "FastMCP":  # t
             "store_schema": _store_schema_version,
             "embed_profile": _embed_profile_name,
             "reranker_profile": _reranker_profile_name,
+            # Issue #558 (C1): the configured managed space identity so
+            # consumers can honor the authoritative index without env
+            # inheritance. None (key present, null) when unmanaged.
+            "provider_space": _provider_space_descriptor(),
             # Deliberately non-semver "unknown" outside a checkout: a
             # caller must treat an unidentifiable hub as incompatible.
             # PRR-005: the version resolves with the SAME ZMEM_HOME-first

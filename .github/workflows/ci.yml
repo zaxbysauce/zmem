@@ -435,6 +435,14 @@ jobs:
               echo "=== $f (runs in test-real-model with pinned model bytes) ==="
               continue
             fi
+            # Issue #558: provider-level deadline/fallback control-flow tests
+            # drive the real run_local pipeline and need numpy + the runtime
+            # seam; their authoritative run is the provisioned managed-provider
+            # lane in test-embeddings (named-file list below).
+            if [ "$f" = "tests/test_managed_provider_deadline_fallback.py" ]; then
+              echo "=== $f (runs in test-embeddings managed-provider lane with embedding dependencies) ==="
+              continue
+            fi
             # (Issue #256 gate removed: #180 landed, so the full
             # test_q02_passive_secret_withhold.py file — AC6 class included —
             # runs in this loop.)
@@ -782,7 +790,7 @@ jobs:
       - name: Run managed provider and index contracts with embedding dependencies
         run: |
           python -c "import numpy, sqlite_vec, tokenizers"
-          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py
+          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py tests/test_managed_provider_deadline_fallback.py
         shell: bash
       - name: Run vec-gated suites under sqlite-vec (issue #77)
         # These suites hand-craft minilm-shaped (384-dim) vectors, so they

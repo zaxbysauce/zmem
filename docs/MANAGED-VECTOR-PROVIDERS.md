@@ -125,3 +125,61 @@ keep it within the latency allowed for that recall surface. Query and document
 embedding use the configured per-request `timeout_ms`.
 Local inference checks the budget before and after execution. A local ONNX
 call already in progress runs to completion, and late scores are discarded.
+
+## Discovery, verification and comparison surfaces
+
+The hub handshake (`hello`) and `snapshot` payloads carry a `provider_space`
+object whenever the embedding provider is managed: marker, revision,
+dimensions, pooling, normalization, max tokens, and whether query/document
+instructions are configured. Artifact pins, endpoints, and credentials are
+never serialized. Consumers can thereby honor the authoritative space without
+inheriting the operator's environment; legacy clients ignore the additive
+keys.
+
+When a managed reranker is configured, `provider_space.reranker` carries its
+identity the same way (marker, revision, max tokens; `null` when no reranker
+is configured). With `eval_locomo --rerank`, the comparison harness scores
+the hybrid arm's rendered final set through the configured managed reranker
+DIRECTLY in the measurement context and captures the returned ordering as a
+distinct scored outcome; production lanes keep their recorded-not-promoted
+shadow boundary untouched. The arm record separates requested
+(`rerank_requested`), armed (`rerank_enabled`), and executed
+(`rerank_status`: `executed` requires complete per-query coverage, `partial`
+reports `rerank_query_reasons` plus covered/total counts, `unavailable`
+carries the scorer's terminal `rerank_reason`, `not-run` covers lanes that
+did not arm — including runs with no managed reranker configured, which the
+lane refuses rather than falling back to the local scorer) and names the
+executed `reranker` identity only when scoring applied;
+`reranker_configured` stays a separate config fact. The reranked ordering is
+scored as its own `reranked` report beside the rendered one (null unless
+coverage was complete), `paired_reranked_vs_rendered` records the flips, and
+the latency samples include the scorer's wall time (the report's
+`latency_definition` declares the inclusion whenever reranker samples were
+measured).
+
+`doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
+(contacts the configured endpoint) and reports `verified` / `failed` — an
+availability verdict that reflects the enrollment canary right now rather
+than the first-use, process-local enrollment event (`not-managed` on
+non-managed profiles; transport errors surface as `failed` unless the error
+detail itself carries refused/unreachable/timed-out wording, which reports
+`unreachable`). The flag is informational; the doctor exit contract is
+unchanged. `store.py embedding-health --verify` offers the same on-demand
+re-verification from the store CLI.
+
+`store.py stats` reports a per-model-revision membership census for live rows
+(count, blob count, missing native index entries per revision), and
+`store.py reembed --check` answers with a blob census marked
+`native_index_absent` (exit 0) when the native vector table is absent — the
+frozen audit's own observation state — instead of refusing. Native-present
+output is unchanged.
+
+`eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
+comparison arm: each comparison arm in the report carries
+`embedding_profile` (the profile the worker actually pinned), `peak_rss_mb`,
+and `ingest_bytes`/`setup_bytes` costs alongside the existing p95 latency,
+on identical tasks with identical token budgets. Without `--model-dir`, the
+hybrid arm defaults to the registered artifact-free `fake` profile so a
+hermetic comparison still exercises a distinct second identity. Local
+artifact-backed profiles require `--model-dir`; the `managed` profile
+selects through provider configuration and needs no local directory.

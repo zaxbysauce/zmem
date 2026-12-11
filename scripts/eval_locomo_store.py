@@ -31,10 +31,67 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
+def _peak_rss_mb() -> float:
+    """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
+
+    POSIX: ru_maxrss (KB); Windows: GetProcessMemoryInfo PeakWorkingSetSize.
+    None when the platform probe is unavailable (honest absence, never a
+    fake zero)."""
+    try:
+        import resource
+
+        return round(
+            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
+    except ImportError:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        # Issue #558 FC-3: 64-bit call needs explicit restype/argtypes and a
+        # real process handle; a failed probe returns None (never a fake 0).
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        handle = ctypes.windll.kernel32.GetCurrentProcess()
+        if handle and handle != -1 and psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(pmc), pmc.cb):
+            return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
+        handle_real = ctypes.windll.kernel32.OpenProcess(0x0400, False, os.getpid())
+        if handle_real:
+            try:
+                if psapi.GetProcessMemoryInfo(
+                        handle_real, ctypes.byref(pmc), pmc.cb):
+                    return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle_real)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def retrieve(
     history: list[dict], queries: list[dict], top_k: int, *,
     comparison_arm: str | None = None, token_budget: int | None = None,
-    model_dir: str | None = None,
+    model_dir: str | None = None, embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> list[dict] | dict:
     """Index dialogue turns and return ranked stable IDs for scoped questions.
 
@@ -49,7 +106,10 @@ def retrieve(
         raise ValueError(f"unknown comparison arm: {comparison_arm}")
     if comparison_arm is not None and (type(token_budget) is not int or token_budget <= 0):
         raise ValueError("comparison token_budget must be a positive integer")
-    if comparison_arm == "hybrid" and model_dir is None:
+    if (comparison_arm == "hybrid" and model_dir is None
+            and embedding_profile not in (None, "fake", "managed")):
+        # The fake profile needs no model artifacts; every real profile does
+        # (issue #558 C3).
         return {
             "status": "unavailable",
             "unavailable_reason": (
@@ -65,6 +125,11 @@ def retrieve(
         scratch = Path(directory)
         store = scratch / "store.sqlite"
         original_env = {key: value for key, value in os.environ.items() if key.startswith("ZMEM_")}
+        # Issue #558 FC-1: the managed profile only registers when
+        # ZMEM_PROVIDER_CONFIG is set; preserve it so --embedding-profile
+        # managed is selectable end to end.
+        provider_config_env = {key: value for key, value in os.environ.items()
+                               if key == "ZMEM_PROVIDER_CONFIG"}
         for key in original_env:
             del os.environ[key]
         profile = "locomo-lexical-only"
@@ -78,6 +143,7 @@ def retrieve(
             # before probing native model dependencies.
             ZMEM_EMBED_PROFILE=profile,
             ZMEM_TRANSPORT_MODE="local",
+            **provider_config_env,
         )
         if comparison_arm is not None:
             env_updates["ZMEM_INJECT_TOKEN_BUDGET"] = str(token_budget)
@@ -87,13 +153,62 @@ def retrieve(
                 env_updates["ZMEM_MULTI_HOP_EVIDENCE"] = (
                     "matched" if comparison_arm == "matched" else "1"
                 )
-            if comparison_arm == "hybrid" and model_dir is not None:
-                profile = "minilm"
-                models_dir = str(Path(model_dir).expanduser().resolve())
+            if comparison_arm == "hybrid":
+                # Issue #558 (C3/PC-2): the executed profile IS the reported
+                # identity — the env this child pins is what the result
+                # records, so a report label can never name a provider the
+                # arm did not run. Registered profiles only, fail-closed.
+                if embedding_profile is not None:
+                    if embedding_profile not in ("fake", "managed") and model_dir is None:
+                        return {
+                            "status": "unavailable",
+                            "unavailable_reason": (
+                                f"profile {embedding_profile!r} requires "
+                                "--model-dir with a preinstalled model; "
+                                "automatic downloads are disabled"
+                            ),
+                            "observations": [],
+                            "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                            "latency_samples_ms": [],
+                        }
+                    profile = embedding_profile
+                elif model_dir is not None:
+                    # A model dir selects the real MiniLM artifacts.
+                    profile = "minilm"
+                else:
+                    # Default: the artifact-free registered fake profile so a
+                    # hermetic comparison still executes a distinct second
+                    # identity (issue #558 C3).
+                    profile = "fake"
+                if profile == "managed":
+                    # Issue #558 R5: the managed profile resolves through its
+                    # provider configuration (ZMEM_PROVIDER_CONFIG), never a
+                    # local model directory; it keeps the scratch placeholder
+                    # the env dict already pinned.
+                    pass
+                elif profile != "fake":
+                    models_dir = str(Path(model_dir).expanduser().resolve())
+                    env_updates["ZMEM_MODELS_DIR"] = models_dir
                 env_updates["ZMEM_EMBED_PROFILE"] = profile
-                env_updates["ZMEM_MODELS_DIR"] = models_dir
+                if rerank:
+                    # Issue #558 AC3 (owner in-scope ruling 2026-12-10): the
+                    # rerank arm scores the rendered final set through the
+                    # shipped #125 seam in SHADOW mode (recorded, never
+                    # promoted) with a generous budget so an enrolled remote
+                    # reranker is not budget-killed.
+                    env_updates["ZMEM_CROSS_ENCODER_SHADOW"] = "1"
+                    env_updates["ZMEM_CROSS_ENCODER_BUDGET_MS"] = "60000"
         os.environ.update(env_updates)
         sys.path.insert(0, str(_STORE_SCRIPTS))
+        if (comparison_arm == "hybrid" and embedding_profile is not None
+                and embedding_profile != "fake"):
+            # Fail-closed profile admission (issue #558 C3); embed_profiles
+            # needs the scripts dir on sys.path first.
+            from embed_profiles import profile_names
+
+            if embedding_profile not in profile_names():
+                raise ValueError(
+                    f"unknown embedding profile: {embedding_profile}")
         try:
             # Imports below must see the effective scratch configuration.
             from storelib import recall, schema, sync
@@ -123,8 +238,17 @@ def retrieve(
                             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     # Strict import preserves source IDs and avoids add-time link generation.
                     if comparison_arm == "hybrid":
-                        os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
-                        os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
+                        if profile in ("fake", "managed"):
+                            # Issue #558 R1: the fake arm's rows must carry
+                            # REAL fake-profile embeddings at write time; the
+                            # managed arm embeds through its provider config
+                            # the same way — the reported identity is the
+                            # executed identity end to end (R5 delta).
+                            os.environ["ZMEM_EMBED_PROFILE"] = profile
+                            os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
+                        else:
+                            os.environ["ZMEM_EMBED_PROFILE"] = "locomo-lexical-only"
+                            os.environ["ZMEM_MODELS_DIR"] = str(scratch / "no-models")
                     rc = sync.cmd_ingest_jsonl_strict(
                         conn, in_path=str(source), source_ref=None, capture_mode="manual",
                     )
@@ -136,23 +260,30 @@ def retrieve(
                     if stored != expected:
                         raise RuntimeError("LoCoMo strict import did not preserve all turn IDs and content")
 
-                    if comparison_arm == "hybrid":
+                    if comparison_arm == "hybrid" and profile not in ("fake",):
                         # Keep ingestion deterministic and lexical, then use the
-                        # store's existing re-embed batch path against the
-                        # explicitly pinned, read-only model directory.
+                        # store's existing re-embed batch path. Artifact-backed
+                        # profiles pin the read-only model directory; the
+                        # managed profile resolves through its provider
+                        # configuration instead (issue #558 C3/R5). The fake
+                        # profile skips this step: its ingest-time embeddings
+                        # ARE its lane.
                         from embeddings import availability_status
 
-                        os.environ["ZMEM_EMBED_PROFILE"] = "minilm"
-                        os.environ["ZMEM_MODELS_DIR"] = str(
-                            Path(model_dir).expanduser().resolve()
-                        )
+                        os.environ["ZMEM_EMBED_PROFILE"] = profile
+                        if profile == "managed":
+                            os.environ.pop("ZMEM_MODELS_DIR", None)
+                        else:
+                            os.environ["ZMEM_MODELS_DIR"] = str(
+                                Path(model_dir).expanduser().resolve()
+                            )
                         model_status = availability_status()
                         if model_status.get("available") is not True:
                             reason = str(model_status.get("reason") or "unavailable")
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    f"configured minilm model unavailable: {reason}; "
+                                    f"configured embedding model unavailable: {reason}; "
                                     "automatic downloads are disabled"
                                 ),
                                 "observations": [],
@@ -160,12 +291,23 @@ def retrieve(
                                 "latency_samples_ms": [],
                             }
                         try:
-                            reembed_rc = recall.reembed_embeddings(conn, batch=64)
+                            if profile == "managed":
+                                # Issue #558 R5: managed ingest defers vectors
+                                # (managed_ingest), so rebuild them here through
+                                # the provider backend — the --all --confirm form
+                                # the store itself prescribes. The scratch store
+                                # is this harness's own throwaway, so confirm
+                                # needs no operator.
+                                reembed_rc = recall.reembed_embeddings(
+                                    conn, rebuild_all=True, profile="managed",
+                                    confirm=True)
+                            else:
+                                reembed_rc = recall.reembed_embeddings(conn, batch=64)
                         except (OSError, RuntimeError, sqlite3.Error) as exc:
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    "configured minilm vectors could not be prepared "
+                                    "configured embedding vectors could not be prepared "
                                     f"({type(exc).__name__})"
                                 ),
                                 "observations": [],
@@ -231,6 +373,29 @@ def retrieve(
                     candidate_peak = 0
                     lexical_executions = 0
                     rendered_peak_tokens = 0
+                    rerank_scored = 0
+                    rerank_blocked_reason = None
+                    if rerank and comparison_arm == "hybrid":
+                        # FC-13 (final critic round 2): the rerank lane is a
+                        # MANAGED-provider comparison feature. Without a
+                        # configured managed reranker the local-scorer
+                        # fallback could execute and report "executed" with
+                        # no identity — refuse instead of mislabeling.
+                        try:
+                            from managed_provider import configured as _mpc
+
+                            if _mpc("reranking") is None:
+                                rerank_blocked_reason = "no-managed-reranker"
+                        except Exception:  # noqa: BLE001
+                            # FC-17: a config parse/validation failure is a
+                            # different fact from an absent reranker stanza.
+                            rerank_blocked_reason = "managed-reranker-config-error"
+                    rerank_active = (bool(rerank) and comparison_arm == "hybrid"
+                                     and rerank_blocked_reason is None)
+                    rerank_reason = rerank_blocked_reason
+                    rerank_query_reasons = {}
+                    rerank_latency_samples_ms = []
+                    reranked_by_query = {}
                     for query in queries:
                         namespace = query["namespace"]
                         envelope_output = StringIO()
@@ -303,6 +468,43 @@ def retrieve(
                                         f"LoCoMo rendered rows escaped sample scope for {query['id']}"
                                     )
                                 rendered_ids.append(row["id"])
+                            if rerank_active:
+                                # Issue #558 AC3 (owner in-scope ruling): score
+                                # the rendered final set through the shipped
+                                # cross-encoder scorer DIRECTLY — the harness is
+                                # a measurement context, so the re-ranked order
+                                # is captured as a distinct comparison outcome
+                                # (production lanes keep the recorded-not-
+                                # promoted shadow boundary). The call's wall
+                                # time joins this query's latency sample so p95
+                                # is reranker-inclusive; the terminal reason and
+                                # scored-row count state the execution truth
+                                # (maybe_rerank degrades unconditionally and
+                                # never raises).
+                                rerank_rows = [
+                                    {"id": row["id"], "content": stored[row["id"]][1]}
+                                    for row in rendered_rows
+                                ]
+                                rerank_elapsed_ms = 0.0
+                                with recall._ce_capture_reason() as rerank_sink:
+                                    rerank_started = time.perf_counter()
+                                    scored_rows = recall._cross_maybe_rerank(
+                                        query["question"], rerank_rows)
+                                    rerank_elapsed_ms = (
+                                        (time.perf_counter() - rerank_started) * 1000.0)
+                                rerank_reason = (rerank_sink[-1]
+                                                 if rerank_sink else None)
+                                # R8 (round 8): the outcome is tracked PER
+                                # QUERY — a last-query-only reason would let a
+                                # partial run masquerade as executed (earlier
+                                # failures scored as empty retrievals) or
+                                # discard earlier successes.
+                                rerank_query_reasons[query["id"]] = rerank_reason
+                                rerank_latency_samples_ms.append(rerank_elapsed_ms)
+                                rerank_scored += (len(scored_rows)
+                                                  if rerank_reason == "applied" else 0)
+                                reranked_by_query[query["id"]] = [
+                                    row["id"] for row in scored_rows]
                             arm_stats = envelope.get("arms", {})
                             fts_stats = arm_stats.get("fts", {}) if isinstance(arm_stats, dict) else {}
                             executions = fts_stats.get("executions", 1)
@@ -315,8 +517,16 @@ def retrieve(
                                 rendered_tokens=rendered_tokens,
                                 lexical_executions=executions,
                             )
-                            observation["latency_ms"] = elapsed_ms
-                            latency_samples_ms.append(elapsed_ms)
+                            if rerank_active and rerank_reason == "applied":
+                                observation["reranked_ids"] = reranked_by_query.get(
+                                    query["id"], [])
+                            # R7: the per-query latency sample is
+                            # reranker-inclusive — the scoring call's wall time
+                            # joins the sample whenever the rerank lane ran.
+                            query_latency_ms = elapsed_ms + (
+                                rerank_elapsed_ms if rerank_active else 0.0)
+                            observation["latency_ms"] = query_latency_ms
+                            latency_samples_ms.append(query_latency_ms)
                             candidate_peak = max(candidate_peak, score_state["count"])
                             lexical_executions = max(lexical_executions, executions)
                             rendered_peak_tokens = max(rendered_peak_tokens, rendered_tokens)
@@ -328,10 +538,85 @@ def retrieve(
                         observations.append(observation)
                     if comparison_arm is None:
                         return observations
+                    executed_marker = None
+                    if profile == "managed":
+                        try:
+                            from managed_provider import selected_embedding as _sel
+
+                            executed_marker = _sel().space.marker
+                        except Exception:  # noqa: BLE001
+                            executed_marker = None
+                    configured_reranker = None
+                    if rerank:
+                        # R8: the configured identity is a CONFIG fact, kept
+                        # separate from the executed reranker below.
+                        try:
+                            from managed_provider import reranker_descriptor as _rrd
+
+                            configured_reranker = _rrd()
+                        except Exception:  # noqa: BLE001
+                            configured_reranker = None
+                    if rerank and not rerank_active:
+                        rerank_status = "not-run"
+                        rerank_covered = 0
+                        rerank_total = 0
+                    elif rerank_active:
+                        # R8 (round 8): aggregate the PER-QUERY outcomes —
+                        # executed requires complete coverage; a mixed run is
+                        # "partial" with the per-query reasons exposed, never
+                        # judged by whichever query happened to run last.
+                        rerank_covered = sum(
+                            1 for reason in rerank_query_reasons.values()
+                            if reason == "applied")
+                        rerank_total = len(rerank_query_reasons)
+                        if rerank_total and rerank_covered == rerank_total:
+                            rerank_status = "executed"
+                            rerank_reason = "applied"
+                        elif rerank_covered == 0:
+                            rerank_status = "unavailable"
+                            rerank_reason = next(
+                                (reason for reason in rerank_query_reasons.values()
+                                 if reason is not None),
+                                rerank_reason)
+                        else:
+                            rerank_status = "partial"
+                            rerank_reason = "partial-coverage"
+                    else:
+                        rerank_status = None
+                        rerank_covered = 0
+                        rerank_total = 0
+                    executed_reranker = (configured_reranker
+                                         if rerank_status == "executed"
+                                         else None)
                     return {
                         "status": "available",
                         "observations": observations,
                         "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
+                        # Issue #558 (C3): identity + per-arm costs. The
+                        # profile here is the env this arm actually pinned
+                        # (executed identity); transfer/setup bytes and
+                        # peak RSS are the arm's own cost facts.
+                        "embedding_profile": profile,
+                        "space_marker": executed_marker,
+                        "rerank_requested": rerank,
+                        "rerank_enabled": rerank_active,
+                        "rerank_status": rerank_status,
+                        "rerank_reason": rerank_reason,
+                        "rerank_query_reasons": dict(rerank_query_reasons),
+                        "rerank_covered_queries": rerank_covered,
+                        "rerank_total_queries": rerank_total,
+                        "reranker": executed_reranker,
+                        "reranker_configured": configured_reranker,
+                        "rerank_scored": rerank_scored,
+                        "rerank_latency_samples_ms": rerank_latency_samples_ms,
+                        "ingest_bytes": source.stat().st_size,
+                        "setup_bytes": (
+                            (Path(models_dir) / "minilm.onnx").stat().st_size
+                            if profile == "minilm"
+                            and (Path(models_dir) / "minilm.onnx").is_file()
+                            else 0
+                        ),
+                        "peak_rss_mb": _peak_rss_mb(),
                         "resources": {
                             "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                             "lexical_executions": lexical_executions,
@@ -351,11 +636,14 @@ def retrieve(
 def retrieve_comparison_arm(
     history: list[dict], queries: list[dict], top_k: int, token_budget: int, *,
     arm: str, model_dir: str | None = None,
+    embedding_profile: str | None = None,
+    rerank: bool = False,
 ) -> dict:
     """Run one comparator arm in a clean interpreter and throwaway store."""
     if arm not in _COMPARISON_ARMS:
         raise ValueError(f"unknown comparison arm: {arm}")
-    if arm == "hybrid" and model_dir is None:
+    if (arm == "hybrid" and model_dir is None
+            and embedding_profile not in (None, "fake", "managed")):
         return {
             "status": "unavailable",
             "unavailable_reason": (
@@ -371,6 +659,8 @@ def retrieve_comparison_arm(
         "token_budget": token_budget,
         "arm": arm,
         "model_dir": model_dir,
+        "embedding_profile": embedding_profile,
+        "rerank": rerank,
     }
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory(prefix="zmem-locomo-arm-") as directory:
@@ -419,6 +709,8 @@ def _comparison_worker(input_path: Path) -> int:
             payload["history"], payload["queries"], payload["top_k"],
             comparison_arm=payload["arm"], token_budget=payload["token_budget"],
             model_dir=payload.get("model_dir"),
+            embedding_profile=payload.get("embedding_profile"),
+            rerank=bool(payload.get("rerank")),
         )
         if not isinstance(result, dict):
             raise RuntimeError("comparison worker produced no metrics")
