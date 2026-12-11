@@ -376,6 +376,7 @@ def retrieve(
                     rerank_scored = 0
                     rerank_active = bool(rerank) and comparison_arm == "hybrid"
                     rerank_reason = None
+                    rerank_query_reasons = {}
                     rerank_latency_samples_ms = []
                     reranked_by_query = {}
                     for query in queries:
@@ -476,6 +477,12 @@ def retrieve(
                                         (time.perf_counter() - rerank_started) * 1000.0)
                                 rerank_reason = (rerank_sink[-1]
                                                  if rerank_sink else None)
+                                # R8 (round 8): the outcome is tracked PER
+                                # QUERY — a last-query-only reason would let a
+                                # partial run masquerade as executed (earlier
+                                # failures scored as empty retrievals) or
+                                # discard earlier successes.
+                                rerank_query_reasons[query["id"]] = rerank_reason
                                 rerank_latency_samples_ms.append(rerank_elapsed_ms)
                                 rerank_scored += (len(scored_rows)
                                                   if rerank_reason == "applied" else 0)
@@ -534,13 +541,33 @@ def retrieve(
                             configured_reranker = None
                     if rerank and not rerank_active:
                         rerank_status = "not-run"
+                        rerank_covered = 0
+                        rerank_total = 0
                     elif rerank_active:
-                        rerank_status = ("executed"
-                                         if rerank_reason == "applied"
-                                         and rerank_scored > 0
-                                         else "unavailable")
+                        # R8 (round 8): aggregate the PER-QUERY outcomes —
+                        # executed requires complete coverage; a mixed run is
+                        # "partial" with the per-query reasons exposed, never
+                        # judged by whichever query happened to run last.
+                        rerank_covered = sum(
+                            1 for reason in rerank_query_reasons.values()
+                            if reason == "applied")
+                        rerank_total = len(rerank_query_reasons)
+                        if rerank_total and rerank_covered == rerank_total:
+                            rerank_status = "executed"
+                            rerank_reason = "applied"
+                        elif rerank_covered == 0:
+                            rerank_status = "unavailable"
+                            rerank_reason = next(
+                                (reason for reason in rerank_query_reasons.values()
+                                 if reason is not None),
+                                rerank_reason)
+                        else:
+                            rerank_status = "partial"
+                            rerank_reason = "partial-coverage"
                     else:
                         rerank_status = None
+                        rerank_covered = 0
+                        rerank_total = 0
                     executed_reranker = (configured_reranker
                                          if rerank_status == "executed"
                                          else None)
@@ -558,6 +585,9 @@ def retrieve(
                         "rerank_enabled": rerank_active,
                         "rerank_status": rerank_status,
                         "rerank_reason": rerank_reason,
+                        "rerank_query_reasons": dict(rerank_query_reasons),
+                        "rerank_covered_queries": rerank_covered,
+                        "rerank_total_queries": rerank_total,
                         "reranker": executed_reranker,
                         "reranker_configured": configured_reranker,
                         "rerank_scored": rerank_scored,

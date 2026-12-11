@@ -254,6 +254,10 @@ class RerankComparisonArmTest(_Base):
             self.assertIs(result.get("rerank_enabled"), True)
             self.assertEqual(result.get("rerank_status"), "executed")
             self.assertEqual(result.get("rerank_reason"), "applied")
+            self.assertEqual(result.get("rerank_covered_queries"),
+                             result.get("rerank_total_queries"))
+            self.assertEqual(set(result.get("rerank_query_reasons").values()),
+                             {"applied"})
             executed = result.get("reranker")
             self.assertIsNotNone(executed)
             self.assertEqual(executed["marker"], marker.marker)
@@ -319,10 +323,85 @@ class RerankComparisonArmTest(_Base):
                              result.get("unavailable_reason"))
             self.assertEqual(result.get("rerank_status"), "unavailable")
             self.assertEqual(result.get("rerank_reason"), "load-error")
+            self.assertEqual(result.get("rerank_covered_queries"), 0)
             self.assertIsNone(result.get("reranker"))
             self.assertIsNotNone(result.get("reranker_configured"))
             self.assertEqual(result.get("rerank_scored"), 0)
             self.assertTrue(result.get("rerank_latency_samples_ms"))
+        finally:
+            stub.stop()
+
+    def test_partial_rerank_reports_partial(self):
+        # R8 (round 8): the reranker succeeds for the alpha query and fails
+        # for the beta query (content-keyed failure); the arm must report
+        # "partial" with the per-query reasons, reranked_ids only on the
+        # applied query, and never a last-query verdict.
+        stub = _Stub()
+        try:
+            _, config_path = _write_config(self.scratch, stub.url)
+            os.environ["ZMEM_PROVIDER_CONFIG"] = str(config_path)
+            os.environ[TOKEN_ENV] = "rr-stub-secret"
+            # Make the stub fail deterministically for beta queries.
+            import eval_locomo_store as els
+
+            history, queries, _ = _corpus_and_queries()
+            original_handler = stub.httpd.RequestHandlerClass
+
+            class _BetaFailing(original_handler):  # type: ignore[misc]
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length else b"{}"
+                    try:
+                        payload = json.loads(raw)
+                    except ValueError:
+                        payload = {}
+                    if payload.get("kind") == "rerank" and any(
+                            "beta" in pair[0]
+                            for pair in (payload.get("inputs") or [])):
+                        self.send_response(500)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    inputs = payload.get("inputs") or []
+                    if payload.get("kind") == "rerank":
+                        outputs = [1.0 if ("two" in pair[1] or "four" in pair[1])
+                                   else 0.0 for pair in inputs]
+                    else:
+                        outputs = [[0.5] * 4 for _ in range(max(1, len(inputs)))]
+                    body = json.dumps({
+                        "space": payload.get("space"),
+                        "request_id": payload.get("request_id"),
+                        "outputs": outputs,
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                    except Exception:
+                        pass
+
+            stub.httpd.RequestHandlerClass = _BetaFailing
+            result = els.retrieve_comparison_arm(
+                history, queries, top_k=3, token_budget=400,
+                arm="hybrid", model_dir=None, embedding_profile="fake",
+                rerank=True)
+            self.assertEqual(result.get("status"), "available")
+            self.assertEqual(result.get("rerank_status"), "partial")
+            self.assertEqual(result.get("rerank_reason"), "partial-coverage")
+            reasons = result.get("rerank_query_reasons") or {}
+            self.assertEqual(len(reasons), 2)
+            applied = [qid for qid, reason in reasons.items() if reason == "applied"]
+            self.assertEqual(len(applied), 1)
+            self.assertEqual(result.get("rerank_covered_queries"), 1)
+            self.assertEqual(result.get("rerank_total_queries"), 2)
+            obs_by_id = {o["id"]: o for o in result.get("observations", [])}
+            self.assertTrue(obs_by_id[applied[0]].get("reranked_ids"))
+            for qid, reason in reasons.items():
+                if reason != "applied":
+                    self.assertNotIn("reranked_ids", obs_by_id[qid])
+            self.assertIsNone(result.get("reranker"))
         finally:
             stub.stop()
 
