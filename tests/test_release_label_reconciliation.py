@@ -68,6 +68,7 @@ class ReleaseLabelReconciliationTests(unittest.TestCase):
         self.client = FakeClient()
         self.patchers = [
             patch.object(candidates, "candidates", return_value=[(COMMIT, "0.166.0")]),
+            patch.object(candidates, "RETIRED_CANDIDATES", ()),
             patch.object(candidates, "git", return_value="17"),
             patch.object(candidates.subprocess, "check_output", return_value=b"committed manifest"),
         ]
