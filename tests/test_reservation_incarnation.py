@@ -2,12 +2,14 @@
 
 import _store_guard  # noqa: F401
 
-from contextlib import closing
+from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -154,3 +156,60 @@ def test_failed_store_fence_clears_sidecar_and_reports_failure(tmp_path, command
     assert not ledger.exists()
     if command == "delivery-clear":
         assert Path(delivery_ledger.delivery_ended_path(data_dir, session_id)).is_file()
+
+
+def test_concurrent_reservations_share_the_cap(tmp_path, monkeypatch):
+    data_dir = str(tmp_path)
+    first_writing = threading.Event()
+    second_lock_attempt = threading.Event()
+    original_lock = delivery_ledger._delivery_state_lock
+    original_write = delivery_ledger._atomic_write_json
+
+    @contextmanager
+    def observed_lock(directory):
+        if threading.current_thread().name == "second-reservation":
+            second_lock_attempt.set()
+        with original_lock(directory):
+            yield
+
+    def pause_first_write(path, payload, **kwargs):
+        if threading.current_thread().name == "first-reservation":
+            first_writing.set()
+            assert second_lock_attempt.wait(5), "second reservation did not reach the lock"
+        return original_write(path, payload, **kwargs)
+
+    def reserve(name):
+        threading.current_thread().name = name
+        return delivery_ledger.reserve(
+            data_dir, "same-session", [{"id": "memory", "content": "text"}],
+            "user_prompt", now=100,
+        )
+
+    monkeypatch.setattr(delivery_ledger, "_RESERVATION_CAP", 1)
+    monkeypatch.setattr(delivery_ledger, "_delivery_state_lock", observed_lock)
+    monkeypatch.setattr(delivery_ledger, "_atomic_write_json", pause_first_write)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(reserve, "first-reservation")
+        assert first_writing.wait(5), "first reservation did not reach its write"
+        second = pool.submit(reserve, "second-reservation")
+        first_id = first.result(timeout=10)
+        second_id = second.result(timeout=10)
+
+    assert first_id and second_id and first_id != second_id
+    paths = delivery_ledger._reservation_files(data_dir)
+    assert len(paths) == 1
+    assert delivery_ledger._load_reservation(paths[0])["id"] == second_id
+
+
+def test_reservation_cap_rejects_new_sidecar_when_eviction_fails(tmp_path, monkeypatch):
+    data_dir = str(tmp_path)
+    row = {"id": "memory", "content": "text"}
+    monkeypatch.setattr(delivery_ledger, "_RESERVATION_CAP", 1)
+    original_id = delivery_ledger.reserve(data_dir, "session", [row], "user_prompt", now=100)
+    assert original_id
+
+    monkeypatch.setattr(delivery_ledger, "_unlink_delivery_path", lambda path: None)
+    assert delivery_ledger.reserve(data_dir, "session", [row], "user_prompt", now=101) is None
+    paths = delivery_ledger._reservation_files(data_dir)
+    assert len(paths) == 1
+    assert delivery_ledger._load_reservation(paths[0])["id"] == original_id

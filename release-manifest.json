@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "42cd1f3a3ea774621370229f33697d645cb991f4a27e3d411822a016225705c1",
+  "digest": "7ce51a75451a7d3cfe45967f753c40b21f56dcb24c14de8ab4ea8d00c40bf410",
   "files": {
     ".agents/plugins/marketplace.json": "7c8bfcae0af7c4767b7c45d41df758734e54a2294df2a2d641416cb56d2fbf71",
     ".claude-plugin/marketplace.json": "dcadf1ee04a77754ceeae1dc6bbac70112bf30f90174b790fa3d26a49d59ac7c",
@@ -162,7 +162,7 @@
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",
     "skills/memory/scripts/storelib/dataset.py": "3f93f2167e9ee3c1aca45e6048b7b778fd1c2336d421478b357aa67bbfd9f2c4",
     "skills/memory/scripts/storelib/decision_report.py": "453107144d11e8a41f68e0cdb2db9bd9cf78a231fb001ded42d62d562af9c2e1",
-    "skills/memory/scripts/storelib/delivery_ledger.py": "2581943cb3c02fefb6063aefcd9fad6b1bb0f031a161aa650cefde14e0ab2cf6",
+    "skills/memory/scripts/storelib/delivery_ledger.py": "7593c3109b16c5dd8752928b24b78cd476adc7ccc98b4f5513366c3e256fcdc1",
     "skills/memory/scripts/storelib/entity.py": "357c117b2d7bf8714bd3811c6b0ec08ac63b2ee3e1d4696f07b695f572a15e37",
     "skills/memory/scripts/storelib/episodes.py": "804f4d573ffe836ff58bcbe80c37a69df155c0f98e1b3a7d6c221c3c3ae065ab",
     "skills/memory/scripts/storelib/eval_gold.py": "6d16cd35b544675b5216cbe41b0905885baf790699e7c49582535acef1f98816",
@@ -186,7 +186,7 @@
     "skills/memory/scripts/storelib/organize.py": "dde2356d4205d4f32294f1c50bcdada768ae1af6e2dbd4f264b6fbcfd42d35a4",
     "skills/memory/scripts/storelib/pages.py": "166030b4c5e4e8034a74d627390630cc70ab3f1f1bbb62ad8db23c7b78f6d1cd",
     "skills/memory/scripts/storelib/passive_projection.py": "641c6fa9d2667263f9aa66c7687610d90b1dddda5d56e11a12105da39aab4640",
-    "skills/memory/scripts/storelib/postgres_passive_add_v1.sql": "f2e93e751bdc921b28f2d1402b994b2be264ab2a4ba18bd6b39e590d7efcc14c",
+    "skills/memory/scripts/storelib/postgres_passive_add_v1.sql": "8a3258df39ab4f810b74ddcddc46628e214267ffd0611928446b5417f305d907",
     "skills/memory/scripts/storelib/postgres_passive_projection_v1.sql": "763b597ef888c18a53e6779b2e21a6275971fb6ecce2eed960a4ce5c73f994dd",
     "skills/memory/scripts/storelib/postgres_passive_recent_v1.sql": "3687ac06fbc7d5dd4ed3dcc09c46ae167582bac94263af4b06d4ef889ddf936a",
     "skills/memory/scripts/storelib/postgres_passive_session_v1.sql": "3eb410bc7be966127235339ca3779987932b940f246955e00d75796f9bbdfb2f",

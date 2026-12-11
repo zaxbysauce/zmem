@@ -199,10 +199,32 @@ def run(owner, connect):
                              (neighbor,)).fetchone()[0] == before_tags
         assert owner.execute("SELECT 1 FROM zmem_passive.write_receipt WHERE operation_id=%s",
                              (operation,)).fetchone() is None
+        entity_id = UUID(int=10013)
+        owner.execute(
+            "INSERT INTO zmem_passive.entity(id, kind, canonical_name, created_at, updated_at) "
+            "VALUES (%s, 'fixture', 'existing entity', now(), now())", (entity_id,),
+        )
+        owner.execute(
+            "INSERT INTO zmem_passive.memory_entity(memory_id, entity_id) VALUES (%s, %s)",
+            (neighbor, entity_id),
+        )
+        sets = [{"memory_id": str(memory_id), "entities": []},
+                {"memory_id": str(neighbor), "entities": []}]
+        assert client.execute(finish, arguments(sets)).fetchone()[0] == REFUSED
+        assert owner.execute(
+            "SELECT entity_id FROM zmem_passive.memory_entity WHERE memory_id=%s", (neighbor,),
+        ).fetchall() == [(entity_id,)]
+        assert owner.execute("SELECT 1 FROM zmem_passive.memory WHERE id=%s", (memory_id,)).fetchone() is None
+        assert owner.execute("SELECT 1 FROM zmem_passive.write_receipt WHERE operation_id=%s",
+                             (operation,)).fetchone() is None
         expected = {"status": "committed", "response": response}
-        valid = arguments([{"memory_id": str(memory_id), "entities": []}])
+        valid = list(arguments(sets))
+        valid[11] = json.dumps([{"id": str(neighbor), "tags": "allowed-tag"}])
         assert client.execute(finish, valid).fetchone()[0] == expected
         assert client.execute(finish, valid).fetchone()[0] == expected
+        assert owner.execute(
+            "SELECT entity_id FROM zmem_passive.memory_entity WHERE memory_id=%s", (neighbor,),
+        ).fetchall() == []
         wrong_scope = (PRINCIPAL, GLOBAL, instance, operation, fingerprint)
         assert client.execute("SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)",
                               wrong_scope).fetchone()[0] == REFUSED

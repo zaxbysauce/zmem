@@ -1554,18 +1554,6 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
             fuel.append(entry)
     if not fuel:
         return None
-    # Per-key cap: evict the oldest UNACKED reservation of this key.
-    same_key = []
-    for path in _reservation_files(data_dir):
-        data = _load_reservation(path)
-        if data and data.get("session_key") == key and not data.get("committed"):
-            try:
-                same_key.append((float(data.get("ts", 0)), path))
-            except (TypeError, ValueError):
-                continue
-    same_key.sort()
-    while len(same_key) >= _RESERVATION_CAP:
-        _unlink_delivery_path(same_key.pop(0)[1])
     reservation_id = uuid.uuid4().hex
     payload = {
         "id": reservation_id,
@@ -1589,6 +1577,22 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
         with _delivery_state_lock(data_dir):
             if _delivery_state_ended(data_dir, key):
                 return None
+            # Count, evict, and write under the same lock so concurrent
+            # reservations cannot each consume the same remaining slot.
+            same_key = []
+            for existing_path in _reservation_files(data_dir):
+                data = _load_reservation(existing_path)
+                if data and data.get("session_key") == key and not data.get("committed"):
+                    try:
+                        same_key.append((float(data.get("ts", 0)), existing_path))
+                    except (TypeError, ValueError):
+                        continue
+            same_key.sort()
+            while len(same_key) >= _RESERVATION_CAP:
+                evicted_path = same_key.pop(0)[1]
+                _unlink_delivery_path(evicted_path)
+                if os.path.exists(evicted_path):
+                    return None
             _atomic_write_json(path, payload)
     except (OSError, DeliveryStateLockError):
         return None

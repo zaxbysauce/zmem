@@ -87,7 +87,10 @@ def test_callback_exception_preserves_rendered_context_without_ack(monkeypatch):
     events: list[tuple[str, object]] = []
     _patch_read(monkeypatch, events, "memory text")
 
-    def fail(_envelope):
+    calls: list[dict[str, str]] = []
+
+    def fail(envelope):
+        calls.append(envelope)
         raise OSError("host output failed")
 
     result = broker.handle_event(
@@ -95,6 +98,7 @@ def test_callback_exception_preserves_rendered_context_without_ack(monkeypatch):
         {broker.REMOTE_URL_ENV: "http://hub"}, output_callback=fail,
     )
     assert result == {"additionalContext": "Tier 0\n\nmemory text"}
+    assert calls == [result]
     assert events == []
 
 

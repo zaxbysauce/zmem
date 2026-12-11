@@ -294,13 +294,20 @@ BEGIN
                                         'ingestion_ts', 'taint']))
     THEN RETURN '{"status":"refused"}'; END IF;
 
-    -- Every modified neighbor needs a complete re-derived association set.
+    -- Association sets may only replace the new memory or a modified neighbor.
     IF EXISTS (
         SELECT FROM jsonb_array_elements(p_changes) AS changes(item)
         WHERE NOT EXISTS (
             SELECT FROM jsonb_array_elements(p_sets) AS sets(item)
             WHERE sets.item->>'memory_id' = changes.item->>'id'
         )
+    ) OR EXISTS (
+        SELECT FROM jsonb_array_elements(p_sets) AS sets(item)
+        WHERE sets.item->>'memory_id' IS DISTINCT FROM p_memory::text
+          AND NOT EXISTS (
+              SELECT FROM jsonb_array_elements(p_changes) AS changes(item)
+              WHERE changes.item->>'id' = sets.item->>'memory_id'
+          )
     ) THEN RETURN '{"status":"refused"}'; END IF;
 
     -- Lock every participant in the same UUID order as ordinary recent.

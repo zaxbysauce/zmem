@@ -107,7 +107,7 @@ const assert = require('assert');
 const launcher = require('./hooks/zmem-launch.js');
 class Clock {
   constructor() { this.timers = new Map(); this.id = 0; }
-  setTimeout(fn) { const id = ++this.id; this.timers.set(id, fn); return id; }
+  setTimeout(fn, ms) { assert.strictEqual(ms, 500); const id = ++this.id; this.timers.set(id, fn); return id; }
   clearTimeout(id) { this.timers.delete(id); }
   fire() { for (const fn of [...this.timers.values()]) fn(); }
 }
