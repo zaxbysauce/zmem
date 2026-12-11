@@ -307,10 +307,14 @@ def _comparison_report(
             "rendered_complete": rendered_report["counts"]["evidence_all"],
             "reranked": reranked_report,
             "latency_ms": {"p50": None, "p95": None},
+            # R9 (round 9): the definition describes the MEASURED samples —
+            # whenever the rerank lane ran (executed OR partial), its
+            # attempted scoring time is inside the samples, executed or not.
             "latency_definition": (
                 "passive for-injection recall plus production gate and budget admission; "
                 "excludes indexing and the active candidate/top-k pass"
-                + ("; includes the reranker scoring call" if rerank_executed else "")
+                + ("; includes the reranker scoring call"
+                   if result.get("rerank_latency_samples_ms") else "")
             ),
             "status": status,
         }
