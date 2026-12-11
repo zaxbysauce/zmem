@@ -517,8 +517,6 @@ def run(owner, fixture):
                 assert observed.get("result") == "deduped" and observed.get("id") == state["id"], observed
                 scoped_recent = await sqlite_call("recent", namespace=RECENT_NAMESPACE, limit=10)
                 assert {row["id"] for row in scoped_recent["results"]} == {other_scope["id"], state["id"]}
-                with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
-                    await exercise_semantic_writer_contract(sqlite_call)
             records = []
             for ledger in (local_store.parent / "quarantine").glob("*.jsonl"):
                 assert ledger.stat().st_size < 16384
@@ -536,6 +534,21 @@ def run(owner, fixture):
                 assert {"python", "rust"} <= {name for name, in links}
                 assert control.execute("SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
                                        (state["id"],)).fetchone() == ("endpoint", expired_at)
+        # Keep the fake-vector profile on its own store. The normal fixture
+        # can initialize the store for 384-dimensional embeddings in CI.
+        semantic_store = scratch / "sqlite-semantic-contract.sqlite"
+        with patch.dict(os.environ, {"ZMEM_STORE": str(semantic_store),
+                                     "ZMEM_MCP_SCOPED_ADD": "1", "ZMEM_EMBED_PROFILE": "fake"}):
+            async with serve_gateway(lambda port: mcp_server.build_server(
+                host="127.0.0.1", port=port, use_tls=False,
+            )) as url, AsyncExitStack() as stack:
+                semantic_client = await connect(stack, url, PRINCIPAL, "connect", http_timeout=30)
+
+                async def sqlite_semantic_call(name, **arguments):
+                    return await call(semantic_client, name, timeout_s=30, **arguments)
+
+                await exercise_semantic_writer_contract(sqlite_semantic_call)
+
         print(json.dumps({"sqlite_writer_contract": outcome,
                           "postgres_tools_missing": sorted({"add", "recent"} - postgres_tools)}), flush=True)
 
