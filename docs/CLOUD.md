@@ -619,6 +619,15 @@ only when it authored both endpoints. The default lane refuses other such
 edges and counts them in `authorship_refused`. `--strict` refuses the whole
 file.
 
+Scheduled obligations are local, session-scoped references. JSONL can carry
+the referenced memory row. Neither peer nor authoritative import creates,
+acknowledges or cancels a local obligation. An authorized tombstone can make
+the referenced memory ineligible for pending delivery while the local sidecar
+remains unchanged.
+
+In the audit terminology, an event is a `type: event` memory row, a conflict
+uses a contradiction link, and a promoted procedure follows the skill lifecycle.
+
 Peer mode also decides how secrets are handled (issue #505): a peer file is
 never treated as your own writing, so it always gets the `auto` secret
 policy whatever `--capture-mode` says. A credential-shaped value is redacted
