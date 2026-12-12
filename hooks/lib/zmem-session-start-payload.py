@@ -184,6 +184,33 @@ def _rotate_log(path):
         pass
 
 
+def _write_session_registry(session_id, host, anonymous, data_dir=""):
+    """Append the resolved SessionStart identity to ops/sessions.jsonl.
+
+    Registry writes are best-effort: SessionStart payload delivery must not
+    depend on the local ops directory being writable.
+    """
+    try:
+        configured = any(os.environ.get(key, "") for key in
+                         ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
+                          "ZCODE_PLUGIN_DATA"))
+        root = (_data_dir() if configured else
+                os.path.expanduser(data_dir) if data_dir else _data_dir())
+        ops_dir = os.path.join(root, "ops")
+        os.makedirs(ops_dir, exist_ok=True)
+        record = {
+            "session_id": session_id,
+            "ts": time.time(),
+            "host": str(host or ""),
+            "anonymous": bool(anonymous),
+        }
+        with open(os.path.join(ops_dir, "sessions.jsonl"), "a",
+                  encoding="utf-8") as handle:
+            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
 def _write_decision_line(text, data_dir=""):
     """Append a SessionStart decision line, fail-open.
 
@@ -696,6 +723,8 @@ def main():
     if not session_id:
         session_id = os.environ.get("ZMEM_SESSION", "") or _anonymous_session_id()
         log_session_id = os.environ.get("ZMEM_SESSION", "")
+    _write_session_registry(
+        session_id, host, session_id.startswith("anonymous-"), data_dir)
 
     drift_message = ""
     try:
