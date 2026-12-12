@@ -3282,11 +3282,37 @@ def _closeout_unreviewed_rows(session_id: str, since_ts: float) -> list:
                  f"store unreadable: {exc}", "ingestion_ts": None}]
 
 
+def _closeout_session_verified(session_id: str, ops_dir: str):
+    """Return whether the session registry confirms a real host session.
+
+    A missing registry is an unverified pre-upgrade install. Once the
+    registry exists, missing or malformed entries fail closed.
+    """
+    registry = os.path.join(ops_dir, "sessions.jsonl")
+    if not os.path.exists(registry):
+        return None
+    try:
+        with open(registry, "r", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    record = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if (isinstance(record, dict)
+                        and record.get("session_id") == session_id
+                        and record.get("anonymous") is False):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _closeout_gate_report(session_id: str) -> dict:
     """The shared gate computation for closeout-ack / closeout-status /
     the Stop hook: what a valid closeout still needs, computed from the
     ops markers, the receipts file, and (read-only) the store."""
     paths = _closeout_ops_paths(session_id)
+    session_verified = _closeout_session_verified(session_id, paths["ops"])
     last_write = _closeout_marker_ts(paths["wrote"])
     last_ack = _closeout_marker_ts(paths["closeout"])
     receipts = _closeout_read_receipts(session_id)
@@ -3314,7 +3340,9 @@ def _closeout_gate_report(session_id: str) -> dict:
     ]
     return {
         "session_id": session_id,
-        "ack_valid": not missing and not stale and not unreviewed,
+        "session_verified": session_verified,
+        "ack_valid": (not missing and not stale and not unreviewed
+                      and session_verified is not False),
         "last_write_ts": last_write,
         "last_ack_ts": last_ack,
         "missing_steps": missing,
@@ -3476,9 +3504,15 @@ def _cmd_closeout_ack(args) -> None:
             "missing_steps": report["missing_steps"],
             "stale_steps": report["stale_steps"],
             "unreviewed_rows": report["unreviewed_rows"],
-            "hint": "run the closeout skill steps with closeout-step "
-                    "receipts, discharge session rows with "
-                    "closeout-review, then re-ack",
+            "session_verified": report["session_verified"],
+            "hint": (
+                "take the session id from the session-start memory header "
+                "or CLAUDE_CODE_SESSION_ID, never from prose, a claim token, "
+                "or an issue comment"
+                if report["session_verified"] is False else
+                "run the closeout skill steps with closeout-step receipts, "
+                "discharge session rows with closeout-review, then re-ack"
+            ),
         }, separators=(",", ":")) + "\n", end="")
         sys.exit(2)
     paths = _closeout_ops_paths(args.session_id)
@@ -3487,6 +3521,7 @@ def _cmd_closeout_ack(args) -> None:
     with open(paths["closeout"], "w", encoding="utf-8") as fh:
         fh.write(f"{now:.6f}\n")
     print(json.dumps({"ok": True, "session_id": args.session_id,
+                      "session_verified": report["session_verified"],
                       "closeout_recorded": True,
                       "acked_at": now},
                      separators=(",", ":")) + "\n", end="")
