@@ -770,6 +770,9 @@ def test_install_release_contract():
         assert obs.get("operatorPatchSurvived") is True, (
             "the shipped upgrade() must preserve operator patch rows "
             f"(files the package does not ship): {obs!r}")
+        assert obs.get("filesPresent", {}).get("report-scrub.mjs") is True
+        assert obs.get("shippedScrubberInstalled") is True, (
+            f"upgrade must install the scrubber as a shipped module: {obs!r}")
         assert obs.get("manifestVersion") == version \
             == obs.get("releaseVersion")
 

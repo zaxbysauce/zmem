@@ -62,7 +62,7 @@ export function upgrade(profileRoot, newPluginDir) {
   if (!fs.existsSync(profile)) return { ok: false, reason: "not-installed" };
   const shipped = new Set(["plugin.json", "package.json", "package-lock.json",
     "index.mjs", "launcher.mjs", "identity.mjs", "tools.mjs", "capture.mjs",
-    "install.mjs", "canary.mjs", "node_modules"]);
+    "install.mjs", "canary.mjs", "report-scrub.mjs", "node_modules"]);
   const preserved = fs.readdirSync(profile)
     .filter((f) => !shipped.has(f));
   fs.cpSync(path.resolve(newPluginDir), profile, { recursive: true,

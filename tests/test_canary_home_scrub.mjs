@@ -25,6 +25,67 @@ test("scrubs configured POSIX homes with case-sensitive matching", () => {
   assert.equal(scrubHome(homePath, home), "<HOME>/cache/report.json");
   assert.equal(scrubHome(caseVariant, home), caseVariant);
   assert.equal(scrubHome(sibling, home), sibling);
+  assert.equal(scrubHome(home + "/cache", home + "/"), "<HOME>/cache");
+});
+
+test("scrubs an explicitly configured UNC home and preserves unrelated UNC and URL paths", () => {
+  const home = ["", "", "Server", "Share", "User"].join(slash);
+  const mixedSeparatorHomePath = ["", "", "SERVER", "Share", "User", "cache"].join("/");
+  const unrelatedUnc = ["", "", "other", "Share", "User", "cache"].join(slash);
+  const remoteFileUrl = ["file:", "", "server", "Share", "User", "cache"].join("/");
+  const browserUrl = ["https:", "", "server", "Share", "User", "cache"].join("/");
+
+  assert.equal(scrubHome(mixedSeparatorHomePath, home), "<HOME>/cache");
+  assert.equal(scrubHome(unrelatedUnc, home), unrelatedUnc);
+  assert.equal(scrubHome(remoteFileUrl, home), remoteFileUrl);
+  assert.equal(scrubHome(browserUrl, home), browserUrl);
+});
+
+test("scrubs descendants of POSIX root without matching URLs or UNC paths", () => {
+  const absolutePath = ["", "Users", "alice", "cache"].join("/");
+  const browserUrl = ["https:", "", "example.test", "Users", "alice"].join("/");
+  const unc = ["", "", "server", "Users", "alice"].join("/");
+
+  const localFileUrl = "file://" + absolutePath;
+  assert.equal(scrubHome(absolutePath, "/"), "<HOME>");
+  assert.equal(scrubHome(localFileUrl, "/"), "file:///<HOME>");
+  assert.equal(scrubHome("path=[" + absolutePath + "]", "/"), "path=[<HOME>]");
+  assert.equal(scrubHome(absolutePath, "////"), absolutePath);
+  assert.equal(scrubHome(browserUrl, "/"), browserUrl);
+  assert.equal(scrubHome(unc, "/"), unc);
+  assert.equal(scrubHome("relative/path", "/"), "relative/path");
+});
+
+test("scrubs local file URLs for configured and short Windows and POSIX homes", () => {
+  const windowsHome = userRoot("C", "Mixed");
+  const windowsUrl = ["file:", "", "", "c:", "Users", "Mixed", "cache"].join("/");
+  const uppercaseWindowsUrl = ["FILE:", "", "", "C:", "Users", "MIXED", "cache"].join("/");
+  const shortUrl = ["file:", "", "", "C:", "Users", "RUNNER~1", "cache"].join("/");
+  const posixHome = ["", "Users", "MiXeD"].join("/");
+  const posixUrl = ["file:", "", "", "Users", "MiXeD", "cache"].join("/");
+
+  assert.equal(scrubHome(windowsUrl, windowsHome), "file:///<HOME>/cache");
+  assert.equal(scrubHome(uppercaseWindowsUrl, windowsHome), "FILE:///<HOME>/cache");
+  assert.equal(scrubHome(shortUrl, windowsHome), "file:///<HOME>/cache");
+  assert.equal(scrubHome(posixUrl, posixHome), "file:///<HOME>/cache");
+  const browserUrl = ["https:", "", "example.test", "Users", "MiXeD", "cache"].join("/");
+  const remoteFileUrl = ["file:", "", "server", "Users", "MiXeD", "cache"].join("/");
+  assert.equal(scrubHome(browserUrl, posixHome), browserUrl);
+  assert.equal(scrubHome(remoteFileUrl, posixHome), remoteFileUrl);
+});
+
+test("scrubs configured roots before config punctuation and escapes dollar signs", () => {
+  const home = ["", "Users", "cash$test"].join("/");
+  for (const suffix of ["=value", "|value", "&value", "#value"]) {
+    assert.equal(scrubHome(home + suffix, home), "<HOME>" + suffix);
+  }
+  assert.equal(scrubHome(home + "/cache", home), "<HOME>/cache");
+
+  const windowsHome = userRoot("C", "cash$test");
+  assert.equal(
+    scrubHome(windowsHome + slash + "cache", windowsHome),
+    "<HOME>" + slash + "cache",
+  );
 });
 
 test("scrubs path roots after brackets, braces, semicolons and angle brackets", () => {

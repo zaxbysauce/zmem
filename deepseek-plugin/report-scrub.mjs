@@ -1,10 +1,10 @@
 function escapeRegExp(value) {
-  return value.replace(/[.*+?^|(){}[\]\\]/g, "\\$&");
+  return value.replace(/[.*+?^|(){}[\]\\$]/g, "\\$&");
 }
 
 const PATH_PREFIX = String.raw`(^|[^A-Za-z0-9_./\\+-])`;
 const PATH_CLOSING_PUNCTUATION = new Set([
-  ")", "]", "}", ">", ";", ",", ":", "'", '"', "!", "?",
+  ")", "]", "}", ">", ";", ",", ":", "'", '"', "!", "?", "=", "|", "&", "#",
 ]);
 
 function hasPathSuffixBoundary(value, end) {
@@ -20,26 +20,33 @@ function hasPathSuffixBoundary(value, end) {
     || PATH_CLOSING_PUNCTUATION.has(afterPeriod);
 }
 
-function pathTokenPattern(root, flags) {
-  return new RegExp(PATH_PREFIX + "(" + root + ")", flags);
+function pathTokenPattern(root, flags, localFileUrl = "", prefix = PATH_PREFIX) {
+  return new RegExp(prefix + "(" + localFileUrl + ")?(" + root + ")", flags);
 }
 
 function replacePathToken(value, pattern) {
-  return value.replace(pattern, (match, prefix, root, offset, whole) => {
-    const rootEnd = offset + prefix.length + root.length;
+  return value.replace(pattern, (match, prefix, urlPrefix, root, offset, whole) => {
+    urlPrefix = urlPrefix || "";
+    const rootEnd = offset + prefix.length + urlPrefix.length + root.length;
     if (!hasPathSuffixBoundary(whole, rootEnd)) return match;
-    return prefix + "<HOME>";
+    const urlRootSlash = urlPrefix && root.startsWith("/") ? "/" : "";
+    return prefix + urlPrefix + urlRootSlash + "<HOME>";
   });
 }
 
 function windowsHomePattern(homeDir) {
-  const match = /^([A-Za-z]):[\\/](.*)$/.exec(homeDir);
-  if (!match) return null;
+  const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(homeDir);
+  const uncMatch = /^[\\/]{2}(.+)$/.exec(homeDir);
+  if (!driveMatch && !uncMatch) return null;
 
-  const components = match[2].split(/[\\/]+/).filter(Boolean);
+  const components = (driveMatch ? driveMatch[2] : uncMatch[1])
+    .split(/[\\/]+/).filter(Boolean);
   if (components.length === 0) return null;
   const separator = String.raw`[\\/]`;
-  return escapeRegExp(match[1] + ":") + separator + components
+  const root = driveMatch
+    ? escapeRegExp(driveMatch[1] + ":") + separator
+    : String.raw`(?:\\\\|//)`;
+  return root + components
     .map(escapeRegExp)
     .join(separator);
 }
@@ -47,19 +54,41 @@ function windowsHomePattern(homeDir) {
 function homeMatcher(homeDir) {
   if (!homeDir) return null;
   const windowsPattern = windowsHomePattern(homeDir);
-  if (windowsPattern) return pathTokenPattern(windowsPattern, "gi");
+  if (windowsPattern) {
+    const uncHome = /^[\\/]{2}/.test(homeDir);
+    return pathTokenPattern(
+      windowsPattern,
+      "gi",
+      uncHome ? "" : "[Ff][Ii][Ll][Ee]:\\/\\/\\/",
+      uncHome ? String.raw`(^|[^A-Za-z0-9_./\\:+-])` : PATH_PREFIX,
+    );
+  }
   if (!homeDir.startsWith("/") || homeDir.startsWith("//")) return null;
-  return pathTokenPattern(escapeRegExp(homeDir), "g");
+  if (homeDir === "/") return POSIX_ROOT_HOME;
+  homeDir = homeDir.replace(/\/+$/, "");
+  return pathTokenPattern(
+    escapeRegExp(homeDir),
+    "g",
+    "[Ff][Ii][Ll][Ee]:\\/\\/",
+  );
 }
+
+// A filesystem-root home has no directory name to hide. Redact the
+// entire local path token so descendants do not retain an absolute prefix.
+const POSIX_ROOT_HOME = /(^|[^\w.\/\\:+-])([Ff][Ii][Ll][Ee]:\/\/)?\/(?!\/)[^\s"'()[\]{}<>,;!?|&=#]*/g;
 
 const SHORT_PROFILE = pathTokenPattern(
   String.raw`[A-Za-z]:[\\/](?:Users|home)[\\/][A-Za-z0-9_-]+~[0-9]+`,
   "gi",
+  "[Ff][Ii][Ll][Ee]:\\/\\/\\/",
 );
 
 function scrubReport(value, configuredHome) {
   if (typeof value === "string") {
-    const scrubbed = configuredHome ? replacePathToken(value, configuredHome) : value;
+    const scrubbed = configuredHome === POSIX_ROOT_HOME
+      ? value.replace(POSIX_ROOT_HOME, (_match, prefix, url = "") =>
+        prefix + (url ? url + "/" : "") + "<HOME>")
+      : configuredHome ? replacePathToken(value, configuredHome) : value;
     return replacePathToken(scrubbed, SHORT_PROFILE);
   }
   if (Array.isArray(value)) return value.map((item) => scrubReport(item, configuredHome));
@@ -72,6 +101,7 @@ function scrubReport(value, configuredHome) {
   }
   return value;
 }
+
 export function scrubHome(value, homeDir = process.env.USERPROFILE
   || process.env.HOME || "") {
   return scrubReport(value, homeMatcher(homeDir));

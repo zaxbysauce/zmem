@@ -76,6 +76,13 @@ and manifest asset against its exact merge commit.
    difference between the base commit and the tested bytes. The recorded
    `git_sha` must be reachable from the PR's main base commit. CI checks this
    before merge to ensure the evidence survives a squash merge.
+   When an Actions run tests a separate prepared checkout, record its full
+   checkout SHA, reachable base SHA, release version, relationship, and run
+   URL in the support report's `tested_checkout_provenance`. Verify the
+   checkout SHA against the run log. The offline guard compares the declaration
+   to the canary and notes without requiring the workflow commit after squash.
+   Refresh this declaration for each new run, or remove it when the new
+   evidence uses a single checkout with no separate tested checkout.
 4. Regenerate `release-manifest.json` with
    `python scripts/release_gate.py --emit-manifest` after those changes.
    Review the final bytes and wait for required CI before merging.

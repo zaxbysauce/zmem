@@ -360,6 +360,47 @@ def current_segment_derivation_problem(support_report: dict,
     return None
 
 
+# The workflow checkout can be a commit outside the squash ancestry.
+# The run URL supports external verification of that checkout. This offline
+# check validates the declaration against the notes and canary base.
+def tested_checkout_provenance_problem(support_report: dict,
+                                       canary_report: dict, version: str):
+    segment, _ = current_segment((support_report or {}).get("notes") or "", version)
+    provenance = (support_report or {}).get("tested_checkout_provenance")
+    marker = re.search(r"tested checkout beginning ([0-9a-fA-F]{8,40})(?![0-9a-fA-F])", segment or "")
+    if provenance is None:
+        return "tested checkout provenance is undeclared" if marker else None
+    if not isinstance(provenance, dict):
+        return "tested checkout provenance must be an object"
+    required = {"base_git_sha", "checkout_git_sha", "relationship", "run_url", "zmem_version"}
+    if set(provenance) != required:
+        return "tested checkout provenance has missing or unknown fields"
+    base = provenance["base_git_sha"]
+    checkout = provenance["checkout_git_sha"]
+    run_url = provenance["run_url"]
+    if not isinstance(base, str) or not SHA40_RE.fullmatch(base):
+        return "tested checkout provenance has an invalid base SHA"
+    if not isinstance(checkout, str) or not SHA40_RE.fullmatch(checkout):
+        return "tested checkout provenance has an invalid tested checkout SHA"
+    canary_sha = (canary_report or {}).get("git_sha")
+    if not isinstance(canary_sha, str) or base.lower() != canary_sha.lower():
+        return "tested checkout provenance base does not match the canary git_sha"
+    if base.lower() == checkout.lower():
+        return "tested checkout provenance must distinguish checkout from base"
+    if provenance["relationship"] != "prepared-working-tree":
+        return "tested checkout provenance relationship is not declared"
+    if provenance["zmem_version"] != version or (canary_report or {}).get("zmem_version") != version:
+        return "tested checkout provenance version does not match the evidence"
+    if not isinstance(run_url, str) or not re.fullmatch(
+            r"https://github[.]com/zaxbysauce/zmem/actions/runs/[0-9]+", run_url):
+        return "tested checkout provenance has an invalid Actions run URL"
+    if not segment or not marker or not checkout.lower().startswith(marker.group(1).lower()):
+        return "tested checkout provenance does not match the current notes"
+    if f"({run_url})" not in segment:
+        return "tested checkout Actions run is absent from the current notes"
+    return None
+
+
 # --- AC10: stamp bounds -------------------------------------------------------
 
 
@@ -612,6 +653,71 @@ class NotesShaResolutionTest(unittest.TestCase):
             uppercase, problems[0],
             f"the failure must name the offending uppercase token verbatim; "
             f"got: {problems}")
+
+
+class TestedCheckoutProvenanceTest(unittest.TestCase):
+    def test_live_declaration_matches_canary_and_notes(self):
+        self.assertIsNone(tested_checkout_provenance_problem(
+            _load(SUPPORT_PATH), _load(CANARY_PATH), _release_version()))
+
+    def test_inconsistent_or_missing_declaration_fails_closed(self):
+        version = "9.9.9"
+        base = "b" * 40
+        checkout = "c" * 40
+        run_url = "https://github.com/zaxbysauce/zmem/actions/runs/123"
+        provenance = {
+            "base_git_sha": base,
+            "checkout_git_sha": checkout,
+            "relationship": "prepared-working-tree",
+            "run_url": run_url,
+            "zmem_version": version,
+        }
+        support = {
+            "notes": f"{version}: tested checkout beginning {checkout[:8]} ({run_url})",
+            "tested_checkout_provenance": provenance,
+        }
+        canary = {"git_sha": base, "zmem_version": version}
+        self.assertIsNone(tested_checkout_provenance_problem(support, canary, version))
+        controls = [
+            ("missing declaration", None),
+            ("wrong base", {**provenance, "base_git_sha": "f" * 40}),
+            ("wrong checkout", {**provenance, "checkout_git_sha": "a" * 40}),
+            ("short checkout", {**provenance, "checkout_git_sha": checkout[:8]}),
+            ("wrong run", {**provenance, "run_url":
+                "https://github.com/zaxbysauce/zmem/actions/runs/1"}),
+            ("undeclared relationship", {**provenance, "relationship": ""}),
+            ("wrong release", {**provenance, "zmem_version": "0.0.0"}),
+            ("unknown field", {**provenance, "other": "unexpected"}),
+        ]
+        for label, changed in controls:
+            with self.subTest(label=label):
+                candidate = dict(support)
+                if changed is None:
+                    candidate.pop("tested_checkout_provenance")
+                else:
+                    candidate["tested_checkout_provenance"] = changed
+                self.assertTrue(tested_checkout_provenance_problem(candidate, canary, version))
+        wrong_canary = {**canary, "git_sha": "d" * 40}
+        self.assertIn("base", tested_checkout_provenance_problem(
+            support, wrong_canary, version))
+        for label, replacement in (
+            ("missing run", "https://example.test/unrelated"),
+            ("run prefix collision", run_url + "4"),
+        ):
+            with self.subTest(label=label):
+                candidate = {**support, "notes": support["notes"].replace(
+                    run_url, replacement)}
+                self.assertIn("absent", tested_checkout_provenance_problem(
+                    candidate, canary, version))
+        oversized = {**support, "notes": support["notes"].replace(
+            checkout[:8], checkout + "f")}
+        self.assertIn("current notes", tested_checkout_provenance_problem(
+            oversized, canary, version))
+
+    def test_ordinary_legacy_report_needs_no_split_checkout_declaration(self):
+        self.assertIsNone(tested_checkout_provenance_problem(
+            {"notes": "0.1.0: ordinary canary run"},
+            {"git_sha": "a" * 40, "zmem_version": "0.1.0"}, "0.1.0"))
 
 
 class CurrentSegmentDerivationTest(unittest.TestCase):
