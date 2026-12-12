@@ -44,6 +44,7 @@ the NEW sidecar is `<sha256(sid)[:32]>.closeout-steps.jsonl`.
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -51,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
@@ -112,6 +114,7 @@ def _store_add(tmp: str, sid: str, content: str = "closeout gate probe row",
                namespace: str = NS) -> subprocess.CompletedProcess:
     env = _clean_env(tmp, sid)
     env.pop("ZMEM_SESSION", None)  # marker keys on the parsed source-ref
+    env["ZMEM_MODEL_AUTODOWNLOAD"] = "1"
     return subprocess.run(
         [sys.executable, "-X", "utf8", str(STORE_PY), "add",
          "--namespace", namespace, "--type", "fact",
@@ -132,6 +135,20 @@ def _all_required_receipts(tmp: str, sid: str) -> None:
 
 def _ack(tmp: str, sid: str) -> subprocess.CompletedProcess:
     return _store(["closeout-ack", "--session-id", sid], tmp, sid)
+
+
+def _session_registry(tmp: str) -> Path:
+    return Path(tmp) / "ops" / "sessions.jsonl"
+
+
+def _register_session(tmp: str, sid: str, *, anonymous: bool = False) -> None:
+    registry = _session_registry(tmp)
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    with registry.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "session_id": sid, "ts": 1.0, "host": "claude",
+            "anonymous": anonymous,
+        }) + "\n")
 
 
 def _status(tmp: str, sid: str) -> dict:
@@ -210,6 +227,65 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(_marker(self.tmp, self.sid, ".closeout").is_file())
 
+    def test_unknown_session_id_refuses_ack_when_registry_exists(self):
+        _register_session(self.tmp, "registered-session")
+        _all_required_receipts(self.tmp, self.sid)
+
+        p = _ack(self.tmp, self.sid)
+
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = json.loads(p.stdout)
+        self.assertFalse(body["ok"])
+        self.assertIs(body["session_verified"], False)
+        for remedy in ("session-start memory header",
+                       "CLAUDE_CODE_SESSION_ID", "claim token",
+                       "issue comment"):
+            self.assertIn(remedy, body["hint"])
+        self.assertFalse(_marker(self.tmp, self.sid, ".closeout").exists())
+
+    def test_registered_real_session_ack_succeeds_verified(self):
+        _register_session(self.tmp, self.sid)
+        _all_required_receipts(self.tmp, self.sid)
+
+        p = _ack(self.tmp, self.sid)
+
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = json.loads(p.stdout)
+        self.assertTrue(body["ok"])
+        self.assertIs(body["session_verified"], True)
+
+    def test_anonymous_session_id_refuses_ack(self):
+        _register_session(self.tmp, self.sid, anonymous=True)
+        _all_required_receipts(self.tmp, self.sid)
+
+        p = _ack(self.tmp, self.sid)
+
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = json.loads(p.stdout)
+        self.assertFalse(body["ok"])
+        self.assertIs(body["session_verified"], False)
+        self.assertFalse(_marker(self.tmp, self.sid, ".closeout").exists())
+
+    def test_missing_registry_allows_ack_but_reports_unverified(self):
+        self.assertFalse(_session_registry(self.tmp).exists())
+        _all_required_receipts(self.tmp, self.sid)
+
+        p = _ack(self.tmp, self.sid)
+
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        body = json.loads(p.stdout)
+        self.assertTrue(body["ok"])
+        self.assertIsNone(body["session_verified"])
+
+    def test_status_reports_session_verification_without_changing_ok(self):
+        _register_session(self.tmp, "some-other-session")
+
+        status = _status(self.tmp, self.sid)
+
+        self.assertTrue(status["ok"])
+        self.assertIs(status["session_verified"], False)
+        self.assertFalse(status["ack_valid"])
+
     def test_ack_refuses_when_a_write_postdates_the_receipts(self):
         _all_required_receipts(self.tmp, self.sid)
         # A store write AFTER the receipts: the receipts are now stale.
@@ -262,6 +338,56 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
                     "unreviewed_rows", "last_write_ts", "last_ack_ts",
                     "receipt_count"):
             self.assertIn(key, status)
+
+
+class SessionStartRegistryTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        payload_path = (REPO_ROOT / "hooks" / "lib" /
+                        "zmem-session-start-payload.py")
+        spec = importlib.util.spec_from_file_location(
+            "zmem_session_start_registry_test", payload_path)
+        self.payload = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.payload)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_session_start_registry_appends_identity_records(self):
+        # The registry helper prefers the configured env over the argv data dir
+        # (the environment is canonical in launched hooks). Clear it so the
+        # explicit-data_dir fallback is the path under test.
+        saved = {key: os.environ.pop(key, None) for key in
+                 ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
+                  "ZCODE_PLUGIN_DATA")}
+        try:
+            self.payload._write_session_registry(
+                "host-session", "claude", False, data_dir=self.tmp)
+            self.payload._write_session_registry(
+                "anonymous-123-456", "codex", True, data_dir=self.tmp)
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+        lines = _session_registry(self.tmp).read_text(
+            encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["session_id"], "host-session")
+        self.assertEqual(records[0]["host"], "claude")
+        self.assertIs(records[0]["anonymous"], False)
+        self.assertIsInstance(records[0]["ts"], float)
+        self.assertEqual(records[1]["session_id"], "anonymous-123-456")
+        self.assertEqual(records[1]["host"], "codex")
+        self.assertIs(records[1]["anonymous"], True)
+
+    def test_registry_write_failure_does_not_raise(self):
+        with mock.patch.object(self.payload.os, "makedirs",
+                               side_effect=OSError("registry unavailable")):
+            self.payload._write_session_registry(
+                "host-session", "claude", False, data_dir=self.tmp)
 
 
 class WriteMarkerContractTest(unittest.TestCase):
