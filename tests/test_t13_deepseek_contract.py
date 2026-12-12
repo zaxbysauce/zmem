@@ -733,6 +733,9 @@ def test_install_release_contract():
         version)
     assert not problems, "release-surface contract violations (issue #374): "\
         + "; ".join(problems)
+    assert (harness.PLUGIN_DIR / "report-scrub.mjs").is_file(), (
+        "the shipped report scrubber must be present even when Node is "
+        "unavailable for profile simulation")
     with harness.isolated_env("t13-install") as tmp:
         # Drift coverage: the surface walk includes the plugin dir.
         sys.path.insert(0, str(harness.SCRIPTS_DIR))

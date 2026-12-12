@@ -65,11 +65,34 @@ test("scrubs local file URLs for configured and short Windows and POSIX homes", 
   const shortUrl = ["file:", "", "", "C:", "Users", "RUNNER~1", "cache"].join("/");
   const posixHome = ["", "Users", "MiXeD"].join("/");
   const posixUrl = ["file:", "", "", "Users", "MiXeD", "cache"].join("/");
+  const encodedPosixHome = ["", "home", "Mixed? café"].join("/");
+  const lowerEscapePosixUrl = [
+    "file:", "", "", "home", "Mixed%3f%20caf%c3%A9", "cache",
+  ].join("/");
+  const literalCaseVariantPosixUrl = [
+    "file:", "", "", "home", "mixed%3f%20caf%c3%A9", "cache",
+  ].join("/");
 
   assert.equal(scrubHome(windowsUrl, windowsHome), "file:///<HOME>/cache");
   assert.equal(scrubHome(uppercaseWindowsUrl, windowsHome), "FILE:///<HOME>/cache");
   assert.equal(scrubHome(shortUrl, windowsHome), "file:///<HOME>/cache");
   assert.equal(scrubHome(posixUrl, posixHome), "file:///<HOME>/cache");
+  assert.equal(
+    scrubHome(lowerEscapePosixUrl, encodedPosixHome),
+    "file:///<HOME>/cache",
+  );
+  assert.equal(
+    scrubHome(literalCaseVariantPosixUrl, encodedPosixHome),
+    literalCaseVariantPosixUrl,
+  );
+  assert.equal(
+    scrubHome(
+      ["file:", "", "", "home", "Mixed%25ab%20caf%C3%A9", "cache"]
+        .join("/"),
+      ["", "home", "Mixed%ab café"].join("/"),
+    ),
+    "file:///<HOME>/cache",
+  );
   const browserUrl = ["https:", "", "example.test", "Users", "MiXeD", "cache"].join("/");
   const remoteFileUrl = ["file:", "", "server", "Users", "MiXeD", "cache"].join("/");
   assert.equal(scrubHome(browserUrl, posixHome), browserUrl);

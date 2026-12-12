@@ -107,7 +107,20 @@ function homeMatcher(homeDir) {
 function encodeFileUrlComponent(component) {
   // URI path punctuation such as ";" stays literal. Query and fragment
   // separators in a configured filesystem name belong in the encoded path.
-  return encodeURI(component).replaceAll("#", "%23").replaceAll("?", "%3F");
+  return encodeURI(component)
+    .replaceAll("#", "%23")
+    .replaceAll("?", "%3F");
+}
+
+function caseInsensitivePercentEscapes(value) {
+  return value.replace(/%([0-9A-F]{2})/g, (_, byte) => {
+    const insensitiveByte = [...byte].map((character) =>
+      /[A-F]/.test(character)
+        ? `[${character.toLowerCase()}${character}]`
+        : character,
+    ).join("");
+    return `%${insensitiveByte}`;
+  });
 }
 
 function encodedFileUrlHomeMatcher(homeDir) {
@@ -130,7 +143,9 @@ function encodedFileUrlHomeMatcher(homeDir) {
   const normalizedHome = homeDir.replace(/\/+$/, "");
   const components = normalizedHome.split("/").filter(Boolean);
   const root = "/" + components
-    .map((component) => escapeRegExp(encodeFileUrlComponent(component)))
+    .map((component) => caseInsensitivePercentEscapes(
+      escapeRegExp(encodeFileUrlComponent(component)),
+    ))
     .join("/");
   return requiredFileUrlPathPattern(
     root,
