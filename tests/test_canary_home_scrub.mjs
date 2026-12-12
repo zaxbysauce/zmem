@@ -146,6 +146,20 @@ test("scrubs configured Windows and POSIX paths embedded in non-URL messages", (
   assert.equal(scrubHome(unrelatedUnc, posixHome), unrelatedUnc);
 });
 
+test("scrubs a home field following a pipe-delimited URL or UNC field", () => {
+  const home = ["", "home", "runner"].join("/");
+  const url = "https://example.test/?keep=x&other=y";
+  const unc = ["", "", "server", "share"].join("/");
+  assert.equal(
+    scrubHome("url=" + url + "|home=" + home + "/cache", home),
+    "url=" + url + "|home=<HOME>/cache",
+  );
+  assert.equal(
+    scrubHome("source=" + unc + "|home=" + home + "/cache", home),
+    "source=" + unc + "|home=<HOME>/cache",
+  );
+});
+
 test("scrubs path roots after brackets, braces, semicolons and angle brackets", () => {
   const home = userRoot("C", "runneradmin");
   const pairs = [["[", "]"], ["{", "}"], [";", ";"], ["<", ">"]];

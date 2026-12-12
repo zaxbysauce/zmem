@@ -6,8 +6,8 @@ const PATH_PREFIX = String.raw`(^|[^A-Za-z0-9_./\\+-])`;
 const EMBEDDED_PATH_PREFIX = "()";
 const LOCAL_FILE_URL = "[Ff][Ii][Ll][Ee]://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?";
 const LOCAL_FILE_URL_START = new RegExp("^" + LOCAL_FILE_URL + "/");
-const NON_LOCAL_URL = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*/g;
-const PROTECTED_URL_OR_UNC = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*|(?<![:/\\])(?:\\\\|\/\/)[^\s"'<>]*/g;
+const NON_LOCAL_URL = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>|]*/g;
+const PROTECTED_URL_OR_UNC = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>|]*|(?<![:/\\])(?:\\\\|\/\/)[^\s"'<>|]*/g;
 const PATH_CLOSING_PUNCTUATION = new Set([
   ")", "]", "}", ">", ";", ",", ":", "'", '"', "!", "?", "=", "|", "&", "#",
 ]);
