@@ -3,6 +3,9 @@ function escapeRegExp(value) {
 }
 
 const PATH_PREFIX = String.raw`(^|[^A-Za-z0-9_./\\+-])`;
+const EMBEDDED_PATH_PREFIX = "()";
+const NON_LOCAL_URL = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*/g;
+const PROTECTED_URL_OR_UNC = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*|(?<![:/\\])(?:\\\\|\/\/)[^\s"'<>]*/g;
 const PATH_CLOSING_PUNCTUATION = new Set([
   ")", "]", "}", ">", ";", ",", ":", "'", '"', "!", "?", "=", "|", "&", "#",
 ]);
@@ -34,6 +37,22 @@ function replacePathToken(value, pattern) {
   });
 }
 
+function replaceLocalPaths(value, pattern) {
+  const redact = pattern === POSIX_ROOT_HOME
+    ? (text) => text.replace(POSIX_ROOT_HOME, (_match, prefix, url = "") =>
+      prefix + (url ? url + "/" : "") + "<HOME>")
+    : (text) => replacePathToken(text, pattern);
+  let result = "";
+  let cursor = 0;
+  const protectedTokens = pattern.isUncHome ? NON_LOCAL_URL : PROTECTED_URL_OR_UNC;
+  for (const match of value.matchAll(protectedTokens)) {
+    result += redact(value.slice(cursor, match.index));
+    result += match[0];
+    cursor = match.index + match[0].length;
+  }
+  return result + redact(value.slice(cursor));
+}
+
 function windowsHomePattern(homeDir) {
   const driveMatch = /^([A-Za-z]):[\\/](.*)$/.exec(homeDir);
   const uncMatch = /^[\\/]{2}(.+)$/.exec(homeDir);
@@ -56,20 +75,24 @@ function homeMatcher(homeDir) {
   const windowsPattern = windowsHomePattern(homeDir);
   if (windowsPattern) {
     const uncHome = /^[\\/]{2}/.test(homeDir);
-    return pathTokenPattern(
+    const matcher = pathTokenPattern(
       windowsPattern,
       "gi",
       uncHome ? "" : "[Ff][Ii][Ll][Ee]:\\/\\/\\/",
-      uncHome ? String.raw`(^|[^A-Za-z0-9_./\\:+-])` : PATH_PREFIX,
+      uncHome ? String.raw`(^|[^A-Za-z0-9_./\\:+-])`
+        : EMBEDDED_PATH_PREFIX,
     );
+    if (uncHome) matcher.isUncHome = true;
+    return matcher;
   }
+  if (/^\/+$/u.test(homeDir)) return POSIX_ROOT_HOME;
   if (!homeDir.startsWith("/") || homeDir.startsWith("//")) return null;
-  if (homeDir === "/") return POSIX_ROOT_HOME;
   homeDir = homeDir.replace(/\/+$/, "");
   return pathTokenPattern(
     escapeRegExp(homeDir),
     "g",
     "[Ff][Ii][Ll][Ee]:\\/\\/",
+    EMBEDDED_PATH_PREFIX,
   );
 }
 
@@ -85,11 +108,8 @@ const SHORT_PROFILE = pathTokenPattern(
 
 function scrubReport(value, configuredHome) {
   if (typeof value === "string") {
-    const scrubbed = configuredHome === POSIX_ROOT_HOME
-      ? value.replace(POSIX_ROOT_HOME, (_match, prefix, url = "") =>
-        prefix + (url ? url + "/" : "") + "<HOME>")
-      : configuredHome ? replacePathToken(value, configuredHome) : value;
-    return replacePathToken(scrubbed, SHORT_PROFILE);
+    const scrubbed = configuredHome ? replaceLocalPaths(value, configuredHome) : value;
+    return replaceLocalPaths(scrubbed, SHORT_PROFILE);
   }
   if (Array.isArray(value)) return value.map((item) => scrubReport(item, configuredHome));
   if (value && typeof value === "object") {

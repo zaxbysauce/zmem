@@ -50,8 +50,10 @@ test("scrubs descendants of POSIX root without matching URLs or UNC paths", () =
   assert.equal(scrubHome(absolutePath, "/"), "<HOME>");
   assert.equal(scrubHome(localFileUrl, "/"), "file:///<HOME>");
   assert.equal(scrubHome("path=[" + absolutePath + "]", "/"), "path=[<HOME>]");
-  assert.equal(scrubHome(absolutePath, "////"), absolutePath);
+  assert.equal(scrubHome(absolutePath, "////"), "<HOME>");
   assert.equal(scrubHome(browserUrl, "/"), browserUrl);
+  const browserWithPath = browserUrl + "?path=" + absolutePath;
+  assert.equal(scrubHome(browserWithPath, "/"), browserWithPath);
   assert.equal(scrubHome(unc, "/"), unc);
   assert.equal(scrubHome("relative/path", "/"), "relative/path");
 });
@@ -71,6 +73,8 @@ test("scrubs local file URLs for configured and short Windows and POSIX homes", 
   const browserUrl = ["https:", "", "example.test", "Users", "MiXeD", "cache"].join("/");
   const remoteFileUrl = ["file:", "", "server", "Users", "MiXeD", "cache"].join("/");
   assert.equal(scrubHome(browserUrl, posixHome), browserUrl);
+  const browserWithShortPath = browserUrl + "?from=" + userRoot("C", "RUNNER~1");
+  assert.equal(scrubHome(browserWithShortPath, windowsHome), browserWithShortPath);
   assert.equal(scrubHome(remoteFileUrl, posixHome), remoteFileUrl);
 });
 
@@ -86,6 +90,25 @@ test("scrubs configured roots before config punctuation and escapes dollar signs
     scrubHome(windowsHome + slash + "cache", windowsHome),
     "<HOME>" + slash + "cache",
   );
+});
+
+test("scrubs configured Windows and POSIX paths embedded in non-URL messages", () => {
+  const windowsHome = userRoot("C", "runneradmin");
+  const posixHome = ["", "home", "runner"].join("/");
+  const embeddedWindows = "prefix" + windowsHome + slash + "cache";
+  const embeddedPosix = "error=" + posixHome + "/cache";
+  const browserUrl = ["https:", "", "example.test", "C:", "Users", "runneradmin"].join("/");
+  const remoteFileUrl = ["file:", "", "server", "home", "runner", "cache"].join("/");
+  const unrelatedUnc = ["", "", "server", "home", "runner", "cache"].join("/");
+
+  assert.equal(
+    scrubHome(embeddedWindows, windowsHome),
+    "prefix<HOME>" + slash + "cache",
+  );
+  assert.equal(scrubHome(embeddedPosix, posixHome), "error=<HOME>/cache");
+  assert.equal(scrubHome(browserUrl, windowsHome), browserUrl);
+  assert.equal(scrubHome(remoteFileUrl, posixHome), remoteFileUrl);
+  assert.equal(scrubHome(unrelatedUnc, posixHome), unrelatedUnc);
 });
 
 test("scrubs path roots after brackets, braces, semicolons and angle brackets", () => {
@@ -137,5 +160,8 @@ test("preserves sibling paths, browser URLs, UNC paths and nested values", () =>
     nested: [null, { value: "unchanged" }],
   };
 
-  assert.deepEqual(scrubHome(report, home), report);
+  assert.deepEqual(scrubHome(report, home), {
+    ...report,
+    embedded: "prefix<HOME>" + slash + "store.sqlite",
+  });
 });

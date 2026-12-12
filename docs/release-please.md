@@ -78,9 +78,10 @@ and manifest asset against its exact merge commit.
    before merge to ensure the evidence survives a squash merge.
    When an Actions run tests a separate prepared checkout, record its full
    checkout SHA, reachable base SHA, release version, relationship, and run
-   URL in the support report's `tested_checkout_provenance`. Verify the
-   checkout SHA against the run log. The offline guard compares the declaration
-   to the canary and notes without requiring the workflow commit after squash.
+   URL in the support report's `tested_checkout_provenance` and in its
+   current notes as `tested checkout <full SHA> (<run URL>)`. Verify the
+   checkout SHA against the run log. After validating this declaration, the
+   offline guard exempts only that one marked SHA from Git-object checks.
    Refresh this declaration for each new run, or remove it when the new
    evidence uses a single checkout with no separate tested checkout.
 4. Regenerate `release-manifest.json` with
