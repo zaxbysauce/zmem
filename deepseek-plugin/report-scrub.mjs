@@ -4,6 +4,8 @@ function escapeRegExp(value) {
 
 const PATH_PREFIX = String.raw`(^|[^A-Za-z0-9_./\\+-])`;
 const EMBEDDED_PATH_PREFIX = "()";
+const LOCAL_FILE_URL = "[Ff][Ii][Ll][Ee]://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?";
+const LOCAL_FILE_URL_START = new RegExp("^" + LOCAL_FILE_URL + "/");
 const NON_LOCAL_URL = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*/g;
 const PROTECTED_URL_OR_UNC = /[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\/)[^\s"'<>]*|(?<![:/\\])(?:\\\\|\/\/)[^\s"'<>]*/g;
 const PATH_CLOSING_PUNCTUATION = new Set([
@@ -27,6 +29,10 @@ function pathTokenPattern(root, flags, localFileUrl = "", prefix = PATH_PREFIX) 
   return new RegExp(prefix + "(" + localFileUrl + ")?(" + root + ")", flags);
 }
 
+function requiredFileUrlPathPattern(root, flags, localFileUrl) {
+  return new RegExp(PATH_PREFIX + "(" + localFileUrl + ")(" + root + ")", flags);
+}
+
 function replacePathToken(value, pattern) {
   return value.replace(pattern, (match, prefix, urlPrefix, root, offset, whole) => {
     urlPrefix = urlPrefix || "";
@@ -46,6 +52,7 @@ function replaceLocalPaths(value, pattern) {
   let cursor = 0;
   const protectedTokens = pattern.isUncHome ? NON_LOCAL_URL : PROTECTED_URL_OR_UNC;
   for (const match of value.matchAll(protectedTokens)) {
+    if (LOCAL_FILE_URL_START.test(match[0])) continue;
     result += redact(value.slice(cursor, match.index));
     result += match[0];
     cursor = match.index + match[0].length;
@@ -78,7 +85,8 @@ function homeMatcher(homeDir) {
     const matcher = pathTokenPattern(
       windowsPattern,
       "gi",
-      uncHome ? "" : "[Ff][Ii][Ll][Ee]:\\/\\/\\/",
+      uncHome ? ""
+        : LOCAL_FILE_URL + "/",
       uncHome ? String.raw`(^|[^A-Za-z0-9_./\\:+-])`
         : EMBEDDED_PATH_PREFIX,
     );
@@ -91,31 +99,70 @@ function homeMatcher(homeDir) {
   return pathTokenPattern(
     escapeRegExp(homeDir),
     "g",
-    "[Ff][Ii][Ll][Ee]:\\/\\/",
+    LOCAL_FILE_URL,
     EMBEDDED_PATH_PREFIX,
+  );
+}
+
+function encodeFileUrlComponent(component) {
+  // URI path punctuation such as ";" stays literal. Query and fragment
+  // separators in a configured filesystem name belong in the encoded path.
+  return encodeURI(component).replaceAll("#", "%23").replaceAll("?", "%3F");
+}
+
+function encodedFileUrlHomeMatcher(homeDir) {
+  const windows = /^([A-Za-z]):[\\/](.*)$/.exec(homeDir);
+  if (windows) {
+    const components = windows[2].split(/[\\/]+/).filter(Boolean);
+    const root = escapeRegExp(windows[1] + ":") + "/" + components
+      .map((component) => escapeRegExp(encodeFileUrlComponent(component)))
+      .join("/");
+    return requiredFileUrlPathPattern(
+      root,
+      "gi",
+      LOCAL_FILE_URL + "/",
+    );
+  }
+
+  if (!homeDir.startsWith("/") || /^\/+$/u.test(homeDir) || homeDir.startsWith("//")) {
+    return null;
+  }
+  const normalizedHome = homeDir.replace(/\/+$/, "");
+  const components = normalizedHome.split("/").filter(Boolean);
+  const root = "/" + components
+    .map((component) => escapeRegExp(encodeFileUrlComponent(component)))
+    .join("/");
+  return requiredFileUrlPathPattern(
+    root,
+    "g",
+    LOCAL_FILE_URL,
   );
 }
 
 // A filesystem-root home has no directory name to hide. Redact the
 // entire local path token so descendants do not retain an absolute prefix.
-const POSIX_ROOT_HOME = /(^|[^\w.\/\\:+-])([Ff][Ii][Ll][Ee]:\/\/)?\/(?!\/)[^\s"'()[\]{}<>,;!?|&=#]*/g;
+const POSIX_ROOT_HOME = /(^|[^\w.\/\\:+-])([Ff][Ii][Ll][Ee]:\/\/(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt])?)?\/(?!\/)[^\s"'()[\]{}<>,;!?|&=#]*/g;
 
 const SHORT_PROFILE = pathTokenPattern(
   String.raw`[A-Za-z]:[\\/](?:Users|home)[\\/][A-Za-z0-9_-]+~[0-9]+`,
   "gi",
-  "[Ff][Ii][Ll][Ee]:\\/\\/\\/",
+  LOCAL_FILE_URL + "/",
 );
 
-function scrubReport(value, configuredHome) {
+function scrubReport(value, homeMatchers) {
   if (typeof value === "string") {
+    const { configuredHome, encodedHome } = homeMatchers;
     const scrubbed = configuredHome ? replaceLocalPaths(value, configuredHome) : value;
-    return replaceLocalPaths(scrubbed, SHORT_PROFILE);
+    const encodedScrubbed = encodedHome
+      ? replaceLocalPaths(scrubbed, encodedHome)
+      : scrubbed;
+    return replaceLocalPaths(encodedScrubbed, SHORT_PROFILE);
   }
-  if (Array.isArray(value)) return value.map((item) => scrubReport(item, configuredHome));
+  if (Array.isArray(value)) return value.map((item) => scrubReport(item, homeMatchers));
   if (value && typeof value === "object") {
     const scrubbed = {};
     for (const [key, item] of Object.entries(value)) {
-      scrubbed[key] = scrubReport(item, configuredHome);
+      scrubbed[key] = scrubReport(item, homeMatchers);
     }
     return scrubbed;
   }
@@ -124,5 +171,8 @@ function scrubReport(value, configuredHome) {
 
 export function scrubHome(value, homeDir = process.env.USERPROFILE
   || process.env.HOME || "") {
-  return scrubReport(value, homeMatcher(homeDir));
+  return scrubReport(value, {
+    configuredHome: homeMatcher(homeDir),
+    encodedHome: encodedFileUrlHomeMatcher(homeDir),
+  });
 }

@@ -78,6 +78,41 @@ test("scrubs local file URLs for configured and short Windows and POSIX homes", 
   assert.equal(scrubHome(remoteFileUrl, posixHome), remoteFileUrl);
 });
 
+test("scrubs localhost file URLs and encoded configured homes only in local file URLs", () => {
+  const windowsHome = userRoot("C", "Mixed Name#50%");
+  const windowsEncodedName = encodeURIComponent("Mixed Name#50%");
+  const windowsLocalhost = ["FiLe:", "", "LOCALHOST", "C:", "Users", windowsEncodedName, "cache"].join("/");
+  const windowsEmptyAuthority = ["file:", "", "", "C:", "Users", windowsEncodedName, "cache"].join("/");
+  const windowsEncodedSibling = ["file:", "", "", "C:", "Users", windowsEncodedName + "2", "cache"].join("/");
+  const windowsEncodedOrdinary = ["", "Users", windowsEncodedName, "cache"].join("/");
+
+  const posixHome = ["", "home", "Mixed Name#50%"].join("/");
+  const posixEncodedName = encodeURIComponent("Mixed Name#50%");
+  const posixLocalhost = ["file:", "", "localhost", "home", posixEncodedName, "cache"].join("/");
+  const posixEmptyAuthority = ["file:", "", "", "home", posixEncodedName, "cache"].join("/");
+  const posixRemote = ["file:", "", "server", "home", posixEncodedName, "cache"].join("/");
+  const webUrl = ["https:", "", "example.test", "home", posixEncodedName, "cache"].join("/");
+
+  assert.equal(scrubHome(windowsLocalhost, windowsHome), "FiLe://LOCALHOST/<HOME>/cache");
+  assert.equal(scrubHome(windowsEmptyAuthority, windowsHome), "file:///<HOME>/cache");
+  assert.equal(scrubHome(windowsEncodedSibling, windowsHome), windowsEncodedSibling);
+  assert.equal(scrubHome(windowsEncodedOrdinary, windowsHome), windowsEncodedOrdinary);
+  assert.equal(scrubHome(posixLocalhost, posixHome), "file://localhost/<HOME>/cache");
+  assert.equal(scrubHome(posixEmptyAuthority, posixHome), "file:///<HOME>/cache");
+  const shortLocalhost = ["file:", "", "localhost", "C:", "Users", "RUNNER~1", "cache"].join("/");
+  assert.equal(scrubHome(shortLocalhost, windowsHome), "file://localhost/<HOME>/cache");
+  const bareHome = ["", "home", "runner"].join("/");
+  const plainLocalhost = "file://localhost" + bareHome + "/cache";
+  assert.equal(scrubHome(plainLocalhost, bareHome), "file://localhost/<HOME>/cache");
+  const embeddedFileUrl = webUrl + "?file=" + posixEmptyAuthority;
+  assert.equal(scrubHome(embeddedFileUrl, posixHome), embeddedFileUrl);
+  const punctuationHome = ["", "home", "Build #1; 25%?"].join("/");
+  const canonicalFileUrl = ["file:", "", "", "home", "Build%20%231;%2025%25%3F", "cache"].join("/");
+  assert.equal(scrubHome(canonicalFileUrl, punctuationHome), "file:///<HOME>/cache");
+  assert.equal(scrubHome(posixRemote, posixHome), posixRemote);
+  assert.equal(scrubHome(webUrl, posixHome), webUrl);
+});
+
 test("scrubs configured roots before config punctuation and escapes dollar signs", () => {
   const home = ["", "Users", "cash$test"].join("/");
   for (const suffix of ["=value", "|value", "&value", "#value"]) {
