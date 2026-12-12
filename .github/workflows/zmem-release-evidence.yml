@@ -43,23 +43,7 @@ jobs:
           python scripts/release_gate.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $candidateHead = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $candidateHead -notmatch '^[0-9a-f]{40}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/test_decision_log.py DecisionLogAttributionTest.test_five_lane_fixture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/test_deepseek_package_version_parity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/test_deepseek_evidence_version_parity.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/test_deepseek_evidence_parity_guards.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tests/test_doc_drift.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/test_canary_home_scrub.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/test_launcher.js
-          exit $LASTEXITCODE
-) { throw 'Missing exact candidate commit' }
           python -m scripts.release_candidates --verify-evidence 0.169.1 $candidateHead
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/test_decision_log.py DecisionLogAttributionTest.test_five_lane_fixture
