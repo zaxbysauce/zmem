@@ -5,6 +5,13 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.169.1](https://github.com/zaxbysauce/zmem/compare/v0.169.0...v0.169.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deepseek:** scrub Windows short-name paths from canary evidence ([#604](https://github.com/zaxbysauce/zmem/issues/604)) ([6ccb61e](https://github.com/zaxbysauce/zmem/commit/6ccb61e841909cc1a9452c7f8a04e23b92c61a95))
+
 ## [Unreleased]
 
 ### Fixed
