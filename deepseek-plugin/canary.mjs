@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
+import { scrubHome } from "./report-scrub.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -23,26 +24,6 @@ const RUNTIME = process.env.ZMEM_DEEPSEEK_RUNTIME
 // anything else folded into the report) is scrubbed at report-build time —
 // <HOME> is the sanctioned placeholder (angle-bracket segments never match
 // the ratchet).
-const HOME_DIR = process.env.USERPROFILE || process.env.HOME || "";
-function scrubHome(value) {
-  if (!HOME_DIR) return value;
-  if (typeof value === "string") {
-    let out = value.split(HOME_DIR).join("<HOME>");
-    const fwd = HOME_DIR.replace(/\\/g, "/");
-    if (fwd !== HOME_DIR && fwd.includes("/")) {
-      out = out.split(fwd).join("<HOME>");
-    }
-    return out;
-  }
-  if (Array.isArray(value)) return value.map(scrubHome);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, val] of Object.entries(value)) out[key] = scrubHome(val);
-    return out;
-  }
-  return value;
-}
-
 function parseArgs() {
   const out = { out: null };
   for (let i = 2; i < process.argv.length; i++) {
