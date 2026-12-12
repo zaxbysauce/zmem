@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "zmem",
-      "version": "0.169.0",
+      "version": "0.169.1",
       "source": {
         "source": "local",
         "path": "./"
