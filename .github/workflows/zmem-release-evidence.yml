@@ -1,4 +1,4 @@
-name: Native DeepSeek release evidence
+name: Prepared release verification
 on:
   push:
     branches:
@@ -6,14 +6,17 @@ on:
 permissions:
   contents: read
 jobs:
-  native-dsh:
-    runs-on: windows-latest
-    timeout-minutes: 16
-    env:
-      ZMEM_CANARY_GIT_SHA: '6ccb61e841909cc1a9452c7f8a04e23b92c61a95'
+  release-preflight:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
@@ -21,23 +24,37 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.16.0'
-      - name: Run native canary against the prepared release tree
+      - name: Verify exact prepared release gates and failed launcher checks
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          git rev-parse HEAD
+          $scratch = Join-Path $env:RUNNER_TEMP 'zmem-606-isolated'
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $env:GITHUB_OUTPUT = Join-Path $scratch 'release-gate-output.txt'
+          $env:ZMEM_STORE = Join-Path $scratch 'store.sqlite'
+          $env:ZMEM_DATA = $scratch
+          $env:ZMEM_MODEL_AUTODOWNLOAD = '0'
+          $env:PYTHONDONTWRITEBYTECODE = '1'
+          git diff --check origin/main HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $taskStatus = git status --short
+          python scripts/release_gate.py --verify-manifest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($taskStatus) { throw 'Expected a clean prepared checkout' }
-          npm ci --prefix deepseek-plugin --no-audit --no-fund
+          python scripts/release_gate.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node deepseek-plugin/canary.mjs --out "$env:RUNNER_TEMP/canary-report.json"
+          python -m scripts.release_candidates --verify-evidence 0.169.1 HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zmem-native-dsh-release-evidence
-          path: ${{ runner.temp }}/canary-report.json
-          if-no-files-found: error
-          retention-days: 14
+          python tests/test_decision_log.py DecisionLogAttributionTest.test_five_lane_fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_deepseek_package_version_parity.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_deepseek_evidence_version_parity.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_deepseek_evidence_parity_guards.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_doc_drift.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/test_canary_home_scrub.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/test_launcher.js
+          exit $LASTEXITCODE
