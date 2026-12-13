@@ -22,6 +22,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from fleet import broker  # noqa: E402
+from fleet import delivery_status  # noqa: E402
 from fleet import snapshot  # noqa: E402
 import doctor  # noqa: E402
 
@@ -146,6 +147,8 @@ def test_explain() -> None:
             first_receipt = _doctor_receipt()
             replay = _event(transport, lambda envelope: True)
             receipt = _doctor_receipt()
+            with mock.patch.object(delivery_status.json, "loads", side_effect=RecursionError):
+                assert delivery_status.read("claude")["stage"] == "unobserved"
             path = Path(scratch) / "delivery-claude.json"
             corrupted = {**receipt, "ack_outcome": "expired"}
             path.write_text(json.dumps(corrupted), encoding="utf8")

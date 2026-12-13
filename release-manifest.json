@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "e2e383966e6e17ccbd7f03f1833a4625990f2bcd7d331f6dd6d9d25fa1ccc516",
+  "digest": "19118f59fc6833246f22a6dd1909ba3c9235f0214f9e4f13e326c9afc3fdc049",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -127,7 +127,7 @@
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
     "skills/memory/scripts/fleet/broker.py": "e3deb84eaafdbe71f470d5a3929a425fe0cc694c232d3e5f164b86925e9a7322",
     "skills/memory/scripts/fleet/broker_cli.py": "3eee96916820e8c2023a7ed2d3ae431afec9b123ad3198f3936d53b0b25ac956",
-    "skills/memory/scripts/fleet/delivery_status.py": "f4d2cf4a4436b1f92c60fb619f66c900afdaaf9902c62f240bc45a38ddc83c7b",
+    "skills/memory/scripts/fleet/delivery_status.py": "37363ad5fe4072bc0743d8043e58c143910ca31e4fa93cdbe17297293c5dcb3e",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
     "skills/memory/scripts/fleet/opqueue.py": "2ece40fc05c939da9aa210116e0ce3c1af035edcdcd4d11c90680e1e913755fa",
     "skills/memory/scripts/fleet/snapshot.py": "d0428b72726293b175eb0aaf467c1a0b2c96f3afd4b60f32638b870be4b462ff",

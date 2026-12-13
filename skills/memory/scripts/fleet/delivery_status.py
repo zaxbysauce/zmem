@@ -22,12 +22,14 @@ OBSERVATION_REASONS = frozenset({"empty-retrieval", "provider-unavailable"})
 def _package_version() -> str:
     try:
         path = Path(__file__).resolve().parents[4] / ".claude-plugin" / "plugin.json"
-        if path.stat().st_size > 16384:
+        with path.open("rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
             return "unknown"
-        version = json.loads(path.read_text(encoding="utf-8")).get("version")
-        if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        version = json.loads(raw).get("version")
+        if isinstance(version, str) and len(version) <= 64 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
             return version
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         pass
     return "unknown"
 
@@ -88,7 +90,9 @@ def read(host: str, env=None) -> dict:
             valid_reasons.update(OBSERVATION_REASONS)
         if data.get("reason") not in valid_reasons or data.get("remedy") != "Inspect authority acknowledgement when available.":
             return result
-        if not isinstance(data.get("package_version"), str) or not re.fullmatch(r"(?:unknown|[0-9]+\.[0-9]+\.[0-9]+)", data["package_version"]):
+        if (not isinstance(data.get("package_version"), str)
+                or len(data["package_version"]) > 64
+                or not re.fullmatch(r"(?:unknown|[0-9]+\.[0-9]+\.[0-9]+)", data["package_version"])):
             return result
         if not isinstance(data.get("elapsed_ms"), int) or not 0 <= data["elapsed_ms"] <= 60000:
             return result
@@ -123,7 +127,7 @@ def read(host: str, env=None) -> dict:
             return result
         data["remedy"] = "Inspect authority acknowledgement when available."
         return data
-    except (OSError, ValueError, TypeError, UnicodeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return result
 
 
