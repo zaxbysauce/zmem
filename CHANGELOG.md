@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Local SQLite correction can require the observed memory revision and return the same successor on an identical retry (#612).
+
 ### Fixed
 
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line

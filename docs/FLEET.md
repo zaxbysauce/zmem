@@ -897,3 +897,28 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+## Correcting a memory safely
+
+Explicit correction is opt-in. Ordinary `get` and `update` calls keep their existing behavior.
+
+For a local store, read the current fact and its opaque revision:
+
+```sh
+python skills/memory/scripts/store.py get --id <memory-id> --with-revision
+```
+
+Submit a correction only with the revision you just observed and a unique operation ID:
+
+```sh
+python skills/memory/scripts/store.py update --id <memory-id> --content "<corrected fact>" \
+  --expected-revision <revision> --operation-id <operation-id> --json
+```
+
+A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original result without writing another revision. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
+
+If the intended action is to keep a separate fact instead of replacing the existing one, use `add --no-dedup`.
+
+Revision-checked correction is available on a local SQLite store. Fleet mode rejects the correction flags before opening a local store or queuing a write. The successful JSON response includes `replayed`. Keep the original revision, operation ID, and submitted content together when retrying. An operation ID accepts 1–128 ASCII letters, digits, hyphens, and underscores. The store retains existing receipts and returns `receipt_capacity` if it cannot admit another correction. A receipt whose successor is unavailable returns `receipt_unavailable`.
+
+The revision is a concurrency check, not permission to infer or alter a fact. Only an explicit caller correction can request the change. This feature reuses the existing storage version and does not require a schema migration.

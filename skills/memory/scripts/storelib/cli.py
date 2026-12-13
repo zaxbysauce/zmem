@@ -4381,6 +4381,8 @@ def main():
                     "the update returns the OLD content; after returns the NEW.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p_upd.add_argument("--id", required=True, help="id of the live memory to update")
+    p_upd.add_argument("--expected-revision", help="opt in to local content correction against a get revision")
+    p_upd.add_argument("--operation-id", help="stable request ID for retrying a conditional correction")
     p_upd.add_argument("--no-dedup", dest="no_dedup", action="store_true",
                        help="skip the update dedup fold: the replacement row "
                             "always lands as its own live row even when its "
@@ -4444,6 +4446,8 @@ def main():
                     "traceback.")
     p_get.add_argument("--id", required=True,
                        help="id of the memory to show")
+    p_get.add_argument("--with-revision", action="store_true",
+                       help="include a local correction revision when the row is eligible")
 
     p_list = _add_parser("list", help="list memories")
     p_list.add_argument("--namespace", default=None)
@@ -5827,6 +5831,19 @@ def main():
                     ]
 
     args = ap.parse_args(parse_argv)
+    conditional_update = args.cmd == "update" and (
+        args.expected_revision is not None or args.operation_id is not None
+    )
+    if conditional_update:
+        if args.expected_revision is None or args.operation_id is None:
+            p_upd.error("--expected-revision and --operation-id must be supplied together")
+        metadata_options = (
+            "namespace", "expected_old_namespace", "type", "tags", "source_ref",
+            "source_ref_file", "confidence", "signal", "taint", "reason",
+            "evidence", "expiry_class", "inject_until",
+        )
+        if any(getattr(args, key) is not None for key in metadata_options):
+            p_upd.error("conditional correction updates content only")
     if args.cmd == "consolidate" and args.lexical_safe and not (args.namespace or "").strip():
         p_consolidate.error("--lexical-safe requires --namespace")
     if args.cmd == "prefetch":
@@ -5867,6 +5884,8 @@ def main():
     # ALLOW-LOCAL band, letting this local path continue unchanged.
     from storelib import remote_gate  # noqa: PLC0415 - lazy: local path free
     if remote_gate.is_remote_mode():
+        if conditional_update or (args.cmd == "get" and args.with_revision):
+            ap.error("revision-checked correction is not supported in fleet mode")
         if args.cmd == "add" and (args.capture_op_id is not None or args.capture_source_ts is not None):
             ap.error("local capture identity options are unavailable in fleet mode")
         remote_gate.handle_remote(args)
@@ -7812,6 +7831,9 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
+            from storelib import correction
+
+            replayed = False
             try:
                 # #517: resolve file channels before the shared validation path.
                 if args.content_file is not None:
@@ -7849,52 +7871,82 @@ def main():
                     _human_out = None
                 try:
                     _warn_reserved_source_ref(source_ref)
-                    res, created_new = update_memory(
-                        conn,
-                        mid=args.id,
-                        content=content,
-                        namespace=args.namespace,
-                        type_=args.type,
-                        tags=args.tags,
-                        source_ref=source_ref,
-                        confidence=args.confidence,
-                        signal=args.signal,
-                        taint=args.taint,
-                        capture_mode=(args.capture_mode if args.capture_mode
-                                else _intent_capture_mode()),
-                        expected_old_namespace=args.expected_old_namespace,
-                        # Issue #289: parser default None lets the remote
-                        # gate refuse an EXPLICIT --reason while the local
-                        # path keeps the historical "updated" default —
-                        # `is not None` preserves the "" refusal in
-                        # update_memory (write.py ValueError).
-                        supersede_reason=(args.reason if args.reason is not None
-                                          else "updated"),
-                        evidence_ids=args.evidence_ids,
-                        expiry_class=args.expiry_class,
-                        inject_until=args.inject_until,
-                        skip_dedup=getattr(args, "no_dedup", False),
-                    )
+                    if conditional_update:
+                        res, replayed = correction.correct(
+                            conn, mid=args.id, content=content,
+                            expected_revision=args.expected_revision, operation_id=args.operation_id,
+                            capture_mode=args.capture_mode or _intent_capture_mode(),
+                        )
+                        created_new = not replayed
+                    else:
+                        res, created_new = update_memory(
+                            conn,
+                            mid=args.id,
+                            content=content,
+                            namespace=args.namespace,
+                            type_=args.type,
+                            tags=args.tags,
+                            source_ref=source_ref,
+                            confidence=args.confidence,
+                            signal=args.signal,
+                            taint=args.taint,
+                            capture_mode=(args.capture_mode if args.capture_mode
+                                    else _intent_capture_mode()),
+                            expected_old_namespace=args.expected_old_namespace,
+                            # Issue #289: parser default None lets the remote
+                            # gate refuse an EXPLICIT --reason while the local
+                            # path keeps the historical "updated" default —
+                            # `is not None` preserves the "" refusal in
+                            # update_memory (write.py ValueError).
+                            supersede_reason=(args.reason if args.reason is not None
+                                              else "updated"),
+                            evidence_ids=args.evidence_ids,
+                            expiry_class=args.expiry_class,
+                            inject_until=args.inject_until,
+                            skip_dedup=getattr(args, "no_dedup", False),
+                        )
                 finally:
                     if _human_out is not None:
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
-                _session_write_marker(source_ref)
+                if not replayed:
+                    _session_write_marker(source_ref)
                 # #568 binds an installation to the substantive fields of its
                 # source rows. A dedup fold tombstones args.id and merges the
                 # change into a DIFFERENT live row (write.py: the keeper's
                 # confidence, signal, tags and taint are rewritten), so the
                 # keeper's installations must be reconciled as well.
-                procedure_cli.reconcile_after_source_change(conn, args.id)
-                if str(res) != args.id:
-                    procedure_cli.reconcile_after_source_change(conn, str(res))
+                if not replayed:
+                    procedure_cli.reconcile_after_source_change(conn, args.id)
+                    if str(res) != args.id:
+                        procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
-                    print(json.dumps({
+                    result = {
                         "id": str(res),
                         "result": "updated",
                         "created_new": created_new,
                         "warnings": res.warnings,
-                    }))
+                    }
+                    if conditional_update:
+                        result["replayed"] = replayed
+                    print(json.dumps(result))
+                elif replayed:
+                    print(f"[zmem] replayed correction {res}")
+            except correction.CorrectionConflict as exc:
+                if args.json:
+                    print(json.dumps({"error": exc.code, "message": str(exc)}))
+                else:
+                    print(f"[zmem] {exc.code}: {exc}", file=sys.stderr)
+                sys.exit(2)
+            except sqlite3.OperationalError as exc:
+                errcode = getattr(exc, "sqlite_errorcode", 0)
+                if not conditional_update or (errcode & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                if args.json:
+                    print(json.dumps({"error": "correction_busy", "message": "Store busy; retry the same operation."}))
+                else:
+                    print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
+                sys.exit(75)
             except (StalePreparedEmbedding, VectorPreparationUnavailable):
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
@@ -8247,6 +8299,8 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "get":
+            if args.with_revision:
+                sys.exit(0 if get_memory(conn, args.id, with_revision=True) else 1)
             sys.exit(0 if get_memory(conn, args.id) else 1)
         elif args.cmd == "list":
             list_memory(conn, namespace=args.namespace, limit=args.limit,

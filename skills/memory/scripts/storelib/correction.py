@@ -1,0 +1,159 @@
+"""Local revision-checked correction and durable replay."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+
+from storelib import generation, write
+from storelib.schema import _commit, _parse_iso_to_epoch, now_iso
+
+_REVISION_PREFIX = "zmem-correction-v1:"
+_RECEIPT_PREFIX = "correction_receipt:"
+MAX_RECEIPTS = 65536
+_BOUND_FIELDS = (
+    "id", "namespace", "type", "content", "tags", "source_ref", "confidence",
+    "signal", "taint", "state_rev", "ingestion_ts", "valid_from", "valid_until",
+    "correction_expiry", "correction_class", "correction_start", "correction_end",
+    "correction_mentioned", "correction_incarnation",
+)
+
+
+class CorrectionConflict(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _digest(parts: tuple) -> str:
+    data = json.dumps(parts, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _snapshot(conn: sqlite3.Connection, mid: str):
+    return conn.execute(
+        """SELECT m.*, e.inject_until AS correction_expiry,
+                  e.expiry_class AS correction_class,
+                  o.occurred_start AS correction_start,
+                  o.occurred_end AS correction_end,
+                  o.mentioned_at AS correction_mentioned,
+                  (SELECT value FROM meta WHERE key=?) AS correction_incarnation
+           FROM memory m
+           LEFT JOIN memory_expiry e ON e.memory_id=m.id
+           LEFT JOIN memory_occurrence o ON o.memory_id=m.id
+           WHERE m.id=?""",
+        (generation.INCARNATION_KEY, mid),
+    ).fetchone()
+
+
+def _revision(row, now: str) -> str | None:
+    if (row is None or row["superseded_at"] is not None
+            or row["type"] == "entity_card"
+            or write._has_knowledge_prefix(row["source_ref"] or "")):
+        return None
+    instant = _parse_iso_to_epoch(now)
+    if row["valid_from"] and _parse_iso_to_epoch(row["valid_from"]) > instant:
+        return None
+    for expiry in (row["valid_until"], row["correction_expiry"]):
+        if expiry and _parse_iso_to_epoch(expiry) <= instant:
+            return None
+    return _REVISION_PREFIX + _digest((_REVISION_PREFIX, *(row[k] for k in _BOUND_FIELDS)))
+
+
+def read_revision(conn: sqlite3.Connection, mid: str, *, now: str | None = None) -> str | None:
+    return _revision(_snapshot(conn, mid), now if now is not None else now_iso())
+
+
+def read_with_revision(conn: sqlite3.Connection, mid: str) -> dict | None:
+    """Read the returned row and its revision from the same snapshot."""
+    row = _snapshot(conn, mid)
+    if row is None:
+        return None
+    result = {k: row[k] for k in row.keys() if not k.startswith("correction_")}
+    token = _revision(row, now_iso())
+    if token is not None:
+        result["revision"] = token
+    return result
+
+
+def _require_revision(conn: sqlite3.Connection, mid: str, expected: str, now: str) -> None:
+    if read_revision(conn, mid, now=now) != expected:
+        raise CorrectionConflict("revision_conflict", "Memory revision changed; refresh before correcting.")
+
+
+def _replay(conn: sqlite3.Connection, key: str, fingerprint: str) -> write.WriteResult | None:
+    record = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if record is None:
+        return None
+    try:
+        existing, successor = json.loads(record[0])
+        if not isinstance(existing, str) or not isinstance(successor, str) or not successor:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise CorrectionConflict("receipt_unavailable", "The correction receipt is unreadable.") from exc
+    if existing != fingerprint:
+        raise CorrectionConflict("operation_conflict", "Operation ID already belongs to a different correction.")
+    if conn.execute("SELECT 1 FROM memory WHERE id=?", (successor,)).fetchone() is None:
+        raise CorrectionConflict("receipt_unavailable", "The correction receipt's memory is unavailable.")
+    return write.WriteResult(successor)
+
+
+def correct(
+    conn: sqlite3.Connection, *, mid: str, content: str, expected_revision: str,
+    operation_id: str, capture_mode: str = "manual",
+) -> tuple[write.WriteResult, bool]:
+    if conn.in_transaction:
+        raise RuntimeError("conditional correction requires its own write transaction")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
+        raise CorrectionConflict("invalid_operation_id", "Use 1–128 ASCII letters, digits, hyphens, or underscores.")
+    if not re.fullmatch(re.escape(_REVISION_PREFIX) + r"[0-9a-f]{64}", expected_revision):
+        raise CorrectionConflict("invalid_revision", "Use the revision from get --with-revision.")
+    key = _RECEIPT_PREFIX + operation_id
+    fingerprint = _digest((mid, content, expected_revision, capture_mode))
+    existing = _replay(conn, key, fingerprint)
+    if existing is not None:
+        return existing, True
+    try:
+        _require_revision(conn, mid, expected_revision, now_iso())
+        prepared = write.prepare_update_embedding(
+            conn, mid=mid, content=content, capture_mode=capture_mode,
+        )
+    except ValueError:
+        # A competing caller may commit after the initial receipt lookup.
+        existing = _replay(conn, key, fingerprint)
+        if existing is not None:
+            return existing, True
+        _require_revision(conn, mid, expected_revision, now_iso())
+        raise
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        existing = _replay(conn, key, fingerprint)
+        if existing is not None:
+            conn.rollback()
+            return existing, True
+        now = now_iso()
+        _require_revision(conn, mid, expected_revision, now)
+        if conn.execute(
+            "SELECT 1 FROM meta WHERE key >= ? AND key < ? LIMIT 1 OFFSET ?",
+            (_RECEIPT_PREFIX, "correction_receipt;", MAX_RECEIPTS - 1),
+        ).fetchone() is not None:
+            raise CorrectionConflict("receipt_capacity", "This store cannot admit another correction receipt.")
+        result, created_new = write.update_memory(
+            conn, mid=mid, content=content, capture_mode=capture_mode,
+            supersede_reason="explicit correction", skip_dedup=True, now=now,
+            _prepared_embedding=prepared,
+        )
+        if not created_new:
+            raise RuntimeError("conditional correction must create a successor")
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?)",
+            (key, json.dumps((fingerprint, str(result)), separators=(",", ":"))),
+        )
+        _commit(conn)
+        return result, False
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
