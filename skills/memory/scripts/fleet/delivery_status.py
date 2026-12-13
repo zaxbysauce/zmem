@@ -7,6 +7,7 @@ import re
 import stat
 import tempfile
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HOSTS = frozenset({"claude", "codex", "opencode", "zcode", "deepseek", "hermes"})
@@ -17,6 +18,7 @@ REASONS = {
     "credited": "authority-acknowledged",
 }
 OBSERVATION_REASONS = frozenset({"empty-retrieval", "provider-unavailable"})
+FRESHNESS_WINDOW = timedelta(hours=24)
 
 
 def _package_version() -> str:
@@ -59,7 +61,7 @@ def unobserved(host: str) -> dict:
     return {"version": 1, "host": _host(host), "event": "unknown", "package_version": _package_version(),
             "transport": "unknown", "stage": "unobserved", "reason": "no-observation",
             "support": "unobserved", "remedy": "Run a supported host delivery with confirmation.",
-            "elapsed_ms": 0}
+            "elapsed_ms": 0, "observed_at": None, "freshness": "unknown"}
 
 
 def read(host: str, env=None) -> dict:
@@ -77,7 +79,8 @@ def read(host: str, env=None) -> dict:
         if len(raw) > 4096:
             return result
         data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1 or data.get("host") != _host(host):
+        if (not isinstance(data, dict) or type(data.get("version")) is not int
+                or data["version"] != 1 or data.get("host") != _host(host)):
             return result
         if data.get("stage") not in {"offered", "confirmed", "credited", "unobserved"}:
             return result
@@ -94,8 +97,21 @@ def read(host: str, env=None) -> dict:
                 or len(data["package_version"]) > 64
                 or not re.fullmatch(r"(?:unknown|[0-9]+\.[0-9]+\.[0-9]+)", data["package_version"])):
             return result
-        if not isinstance(data.get("elapsed_ms"), int) or not 0 <= data["elapsed_ms"] <= 60000:
+        if type(data.get("elapsed_ms")) is not int or not 0 <= data["elapsed_ms"] <= 60000:
             return result
+        observed_at = data.get("observed_at")
+        freshness = "unknown"
+        if observed_at is not None:
+            if (not isinstance(observed_at, str)
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", observed_at)):
+                return result
+            try:
+                observed_time = datetime.strptime(observed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            except ValueError:
+                return result
+            age = datetime.now(timezone.utc) - observed_time
+            if age >= timedelta(0):
+                freshness = "fresh" if age <= FRESHNESS_WINDOW else "stale"
         if set(data) - set(result) - {"ack_outcome", "attempt_id", "stages", "selected", "timings_ms"}:
             return result
         if not isinstance(data.get("selected"), bool):
@@ -126,6 +142,8 @@ def read(host: str, env=None) -> dict:
         if any(type(value) is not int or not 0 <= value <= 60000 for value in timings.values()):
             return result
         data["remedy"] = "Inspect authority acknowledgement when available."
+        data["observed_at"] = observed_at
+        data["freshness"] = freshness
         return data
     except (OSError, ValueError, TypeError, RecursionError):
         return result
@@ -140,6 +158,8 @@ def write(host: str, event: str, stage: str, outcome: str, elapsed_ms: int, env=
     if stage not in REASONS:
         return
     data.update(event=event, transport="remote", stage=stage, reason=REASONS[stage], support="channel-confirmation", remedy="Inspect authority acknowledgement when available.", elapsed_ms=min(60000, max(0, int(elapsed_ms))))
+    data["observed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data["freshness"] = "fresh"
     if stage == "unobserved" and observation_reason in OBSERVATION_REASONS:
         data["reason"] = observation_reason
     data["stages"] = ["configured", "loaded"]

@@ -408,6 +408,7 @@ jobs:
           tests/test_product_delivery.py::test_states
           tests/test_product_delivery.py::test_confirm
           tests/test_product_delivery.py::test_explain
+          tests/test_product_delivery.py::test_delivery_cli_validation_and_missing_support
           tests/test_product_hermes.py::test_modes
           tests/test_product_hermes.py::test_local
           tests/test_product_hermes.py::test_remote

@@ -105,6 +105,8 @@ def test_states() -> None:
         assert receipt["version"] == 1
         assert receipt["host"] == "zcode"
         assert receipt["stage"] == "unobserved"
+        assert receipt["observed_at"] is None
+        assert receipt["freshness"] == "unknown"
         assert receipt.get("reason")
         assert receipt.get("remedy")
         assert "private prompt body" not in encoded
@@ -148,9 +150,27 @@ def test_explain() -> None:
             first_receipt = _doctor_receipt()
             replay = _event(transport, lambda envelope: True)
             receipt = _doctor_receipt()
+            assert receipt["freshness"] == "fresh"
+            assert isinstance(receipt["observed_at"], str)
+            assert receipt["observed_at"].endswith("Z")
             with mock.patch.object(delivery_status.json, "loads", side_effect=RecursionError):
                 assert delivery_status.read("claude")["stage"] == "unobserved"
             path = Path(scratch) / "delivery-claude.json"
+            legacy = {key: value for key, value in receipt.items()
+                      if key not in {"observed_at", "freshness"}}
+            path.write_text(json.dumps(legacy), encoding="utf8")
+            legacy_read = delivery_status.read("claude")
+            assert legacy_read["stage"] == "credited"
+            assert legacy_read["freshness"] == "unknown"
+            stale = {**receipt, "observed_at": "2000-01-01T00:00:00Z"}
+            path.write_text(json.dumps(stale), encoding="utf8")
+            assert delivery_status.read("claude")["freshness"] == "stale"
+            malformed_version = {**receipt, "version": True}
+            path.write_text(json.dumps(malformed_version), encoding="utf8")
+            assert delivery_status.read("claude")["stage"] == "unobserved"
+            malformed_elapsed = {**receipt, "elapsed_ms": True}
+            path.write_text(json.dumps(malformed_elapsed), encoding="utf8")
+            assert delivery_status.read("claude")["stage"] == "unobserved"
             corrupted = {**receipt, "ack_outcome": "expired"}
             path.write_text(json.dumps(corrupted), encoding="utf8")
             assert _doctor_receipt()["stage"] == "unobserved"
@@ -206,3 +226,33 @@ def test_explain() -> None:
         assert broker_cli.main(["broker_cli.py", "UserPromptSubmit"]) == 0
     assert recorded_after_output == [output.getvalue()]
     assert "fixture memory body" in recorded_after_output[0]
+
+
+def test_delivery_cli_validation_and_missing_support() -> None:
+    """The CLI validates host selection and degrades cleanly without fleet."""
+    for argv in (
+        ["--delivery-host", "claude"],
+        ["--delivery", "--delivery-host", ""],
+        ["--delivery", "--delivery-host", "untrusted-host-value"],
+    ):
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                doctor.main(argv)
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError(f"invalid delivery CLI arguments were accepted: {argv!r}")
+
+    stdout = io.StringIO()
+    with (
+        mock.patch.dict(sys.modules, {"fleet": None}),
+        mock.patch.dict(os.environ, {"ZMEM_HOST": "untrusted-host-value"}),
+        contextlib.redirect_stdout(stdout),
+    ):
+        result = doctor.main(["--delivery", "--format", "json"])
+    assert result == 1
+    report = json.loads(stdout.getvalue())
+    assert report["stage"] == "unobserved"
+    assert report["host"] == "unknown"
+    assert report["reason"] == "diagnostic-unavailable"
+    assert report["freshness"] == "unknown"

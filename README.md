@@ -244,7 +244,10 @@ returning that envelope with the same `context` alias plus the back-compat
 `result`/`namespace`/`ids` fields.
 
 MCP `hello` can describe the selected backend's tools and retry rules. Use
-`doctor.py --delivery --format json` to see the latest observed delivery stage.
+`doctor.py --delivery --delivery-host <host> --format json` to see the latest
+observed delivery stage and its freshness for that host. Observations older
+than 24 hours are marked stale. Freshness describes the age of the last local
+observation and is not a live host health check.
 See [fleet operation discovery](docs/FLEET.md#discover-operations-and-explain-delivery).
 
 ### Evidence, query rewriting, and deterministic replay (0.43.0)

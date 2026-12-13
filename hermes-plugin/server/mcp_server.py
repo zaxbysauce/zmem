@@ -2450,9 +2450,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         descriptors: dict[str, dict[str, Any]] = {}
         for name, parameters in registered_operations.items():
             scope = ["authenticated", "server_authorized"]
-            if "namespace" in parameters:
+            # Batch operations carry scope-bearing fields inside each op.
+            if "namespace" in parameters or name == "apply_ops":
                 scope.append("namespace_authorized_when_scoped")
-            if {"id", "memory_id"} & parameters:
+            if {"id", "memory_id"} & parameters or name == "apply_ops":
                 scope.append("identifier_authorized_when_scoped")
             retry = (
                 "safe" if name in read_only

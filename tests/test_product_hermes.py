@@ -117,8 +117,7 @@ class ProductHermesTest(unittest.TestCase):
         self.assertEqual(acknowledge()["error"], "unsupported_mode")
         self.assertEqual(acknowledge(), outcomes[0])
         unavailable = acknowledge()
-        self.assertFalse(unavailable.get("ok", False))
-        self.assertTrue(unavailable.get("error") or unavailable.get("reason"))
+        self.assertEqual(unavailable, {"error": "unavailable"})
 
         requests = [call.args for call in wire.call_args_list]
         self.assertEqual([name for name, _ in requests], [

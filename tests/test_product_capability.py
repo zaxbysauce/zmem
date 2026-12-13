@@ -92,6 +92,12 @@ class ProductCapabilityTest(unittest.TestCase):
         operations = hello["operations"]
         tools = self._tool_names(server)
         self.assertEqual(set(operations), tools)
+        if backend == "sqlite":
+            batch_scope = operations["apply_ops"]["scope"]
+            self.assertIn("namespace_authorized_when_scoped", batch_scope)
+            self.assertIn("identifier_authorized_when_scoped", batch_scope)
+        else:
+            self.assertNotIn("apply_ops", operations)
         self.assertLessEqual(len(operations), 32)
         for name, descriptor in operations.items():
             with self.subTest(tool=name, backend=backend):
@@ -148,6 +154,8 @@ class ProductCapabilityTest(unittest.TestCase):
 
 
 def _run_case(method_name):
+    if not MCP_AVAILABLE:
+        raise unittest.SkipTest("MCP server tests require the mcp package")
     case = ProductCapabilityTest(methodName=method_name)
     case.setUp()
     try:
