@@ -107,7 +107,7 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         config.mkdir()
         env = dict(self.env, CLAUDE_CONFIG_DIR="   ")
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "   "}):
-            self.assertEqual(doctor._effective_claude_config_dir(self.home), config)
+            self.assertEqual(doctor._effective_claude_config_dir(self.home)[0], config)
             retention = doctor._check_session_retention(self.home)
         self.assertIn("~/.claude/settings.json", retention["summary"], retention)
         result, report = self._doctor(env)
@@ -193,7 +193,7 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         config.mkdir()
         with mock.patch.dict(os.environ):
             os.environ.pop("CLAUDE_CONFIG_DIR", None)
-            self.assertEqual(doctor._effective_claude_config_dir(self.home), config)
+            self.assertEqual(doctor._effective_claude_config_dir(self.home)[0], config)
             retention = doctor._check_session_retention(self.home)
         self.assertEqual(retention["status"], "pass", retention)
         self.assertIn("~/.claude/settings.json", retention["summary"], retention)
@@ -211,7 +211,7 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         hostile.mkdir()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(hostile)}):
             child_env = builder._base_env()
-            effective = doctor._effective_claude_config_dir(self.home)
+            effective = doctor._effective_claude_config_dir(self.home)[0]
         self.assertNotIn("CLAUDE_CONFIG_DIR", child_env)
         self.assertEqual(effective, hostile)
 

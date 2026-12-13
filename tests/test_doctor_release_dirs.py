@@ -264,11 +264,13 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         self.assertTrue(any(str(root) in finding["path"]
                             for finding in check["details"]["offending"]))
 
-    def test_unreadable_version_directory_is_warn_and_recommendation_is_actionable(self):
+    def test_unreadable_release_directory_gets_access_advice(self):
+        # Plan-critic PC-22 / owner-approved plan amendment: removal advice
+        # for a permission error tells the user to delete what they cannot read.
         root = self._codex()
         release = root / "0.170.0"
         release.mkdir()
-        self.addCleanup(shutil.rmtree, release, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         original_iterdir = Path.iterdir
 
         def failing_iterdir(path):
@@ -280,36 +282,69 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
             check = self._check(self._checks())
         self.assertEqual(check["status"], "warn", check)
         self.assertIn("directory denied", json.dumps(check))
+        self.assertEqual([finding["kind"] for finding in check["details"]["offending"]],
+                         ["unreadable"])
         notes = doctor._recommendations([check])
-        self.assertTrue(any("remove the directory" in note.lower()
-                            or "host refresh" in note.lower() for note in notes), notes)
+        self.assertFalse(any("remove the directory" in note.lower()
+                             or "host refresh" in note.lower() for note in notes), notes)
+        self.assertTrue(any("read access" in note.lower() for note in notes), notes)
+
+        # An established empty release still gets the removal advice.
+        (root / "0.171.0").mkdir()
+        with mock.patch.object(Path, "iterdir", failing_iterdir):
+            check = self._check(self._checks())
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("remove the directory" in note and "read access" not in note
+                            for note in notes), notes)
+        self.assertTrue(any("read access" in note and "remove the directory" not in note
+                            for note in notes), notes)
 
     def test_uninspectable_cache_root_warns_instead_of_raising(self):
-        # Plan-critic PC-17: a cache root whose is_dir() raises must become a
-        # structured warning, never an aborted report or a clean skip.
+        # Plan-critic PC-17 / PC-21: a cache root that cannot be inspected is a
+        # structured warning, never an aborted report or a clean skip. The
+        # failure is injected at the primitive the probe uses (os.stat), so the
+        # test does not depend on how one Python version's is_dir behaves.
         self._codex()  # one inspectable root, so the no-roots return is not taken
-        claude_root = self.home / CLAUDE_ROOT
+        claude_root = self.home / ".claude" / "plugins" / "cache" / "zmem" / "zmem"
         claude_root.mkdir(parents=True)
-        original_is_dir = Path.is_dir
-
-        def failing_is_dir(path):
-            if path == claude_root:
-                raise PermissionError("root denied")
-            return original_is_dir(path)
-
-        with mock.patch.object(Path, "is_dir", failing_is_dir):
+        with self._deny_stat(claude_root):
             check = self._check(self._checks())
         self.assertEqual(check["status"], "warn", check)
         self.assertEqual(check["details"]["offending_count"], 1, check)
-        self.assertIn("root denied", json.dumps(check))
+        self.assertIn("stat denied", json.dumps(check))
+        self.assertEqual(check["details"]["offending"][0]["kind"], "unreadable")
+        self.assertEqual(check["details"]["complete_count"], 0, check)
 
-        # With no inspectable root at all, the failure is still reported.
-        with mock.patch.object(Path, "is_dir", failing_is_dir), \
-                mock.patch.object(Path, "exists", return_value=False):
+        # With no inspectable root at all, the early return still reports them.
+        all_roots = tuple(self.home / rel for rel in (CODEX_ROOT, CLAUDE_ROOT, ZCODE_ROOT))
+        with self._deny_stat(*all_roots):
             check = self._check(self._checks())
         self.assertEqual(check["status"], "warn", check)
         self.assertEqual(check["details"]["complete_count"], 0, check)
-        self.assertIn("root denied", json.dumps(check))
+        self.assertEqual(check["details"]["offending_count"], 3, check)
+        self.assertIn("could not be inspected", check["summary"])
+        self.assertIn("stat denied", json.dumps(check))
+
+        # A path that exists but is not a directory is a finding too.
+        claude_root.rmdir()
+        claude_root.write_text("", encoding="utf-8")
+        check = self._check(self._checks())
+        self.assertEqual([finding["kind"] for finding in check["details"]["offending"]],
+                         ["unreadable"])
+        self.assertIn("not a directory", json.dumps(check))
+
+    def _deny_stat(self, *targets):
+        """Make os.stat fail with a permission error for exactly these paths."""
+        denied = {os.path.normcase(os.fspath(Path(target))) for target in targets}
+        real_stat = os.stat
+
+        def denied_stat(path, *args, **kwargs):
+            if not isinstance(path, int):
+                if os.path.normcase(os.fsdecode(os.fspath(path))) in denied:
+                    raise PermissionError("stat denied")
+            return real_stat(path, *args, **kwargs)
+
+        return mock.patch("os.stat", denied_stat)
 
     def test_non_directory_cache_entries_are_ignored(self):
         root = self._codex()

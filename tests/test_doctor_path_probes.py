@@ -1,0 +1,199 @@
+"""Host-path probes classify a failure as unreadable (issue #392).
+
+Every probe in this diff decides presence through one tri-state helper built
+on ``os.stat``: absent, unreadable, or present. A path that cannot be read is
+never reported as not installed, and never lets a check skip or pass. Each
+test injects the failure at the primitive and asserts the branch reached.
+"""
+
+from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DOCTOR = REPO_ROOT / "skills" / "memory" / "scripts" / "doctor.py"
+sys.path.insert(0, str(DOCTOR.parent))
+import doctor  # noqa: E402
+import drift  # noqa: E402
+
+CODEX_ROOT = Path(".codex/plugins/cache/personal/zmem")
+SCRIPTS_DIR = Path("skills/memory/scripts")
+
+
+def _key(path) -> str:
+    return os.path.normcase(os.fsdecode(os.fspath(path)))
+
+
+class _Deny:
+    """Patched over a path-taking primitive: raises PermissionError for the
+    named paths and passes everything else to the real function."""
+
+    def __init__(self, real, *targets):
+        self.real = real
+        self.denied = {_key(target) for target in targets}
+
+    def __call__(self, path=".", *args, **kwargs):
+        if not isinstance(path, int) and _key(path) in self.denied:
+            raise PermissionError("%s denied" % type(self).__name__.strip("_"))
+        return self.real(path, *args, **kwargs)
+
+
+class DoctorPathProbesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="zmem-392-path-probes-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        # Hermetic: an ambient relocation must not change which root is probed.
+        self.addCleanup(os.environ.pop, "CLAUDE_CONFIG_DIR", None)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        self.base = self.tmp / "healthy-release"
+        for rel in drift.load_manifest(REPO_ROOT)["files"]:
+            src = REPO_ROOT.joinpath(*Path(rel).parts)
+            dest = self.base.joinpath(*Path(rel).parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+        shutil.copyfile(REPO_ROOT / "release-manifest.json",
+                        self.base / "release-manifest.json")
+
+    def _codex(self):
+        root = self.home / CODEX_ROOT
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def _release(self, name):
+        root = self._codex()
+        shutil.copytree(self.base, root / name)
+        return root / name
+
+    def _deny_stat(self, *targets):
+        return mock.patch("os.stat", _Deny(os.stat, *targets))
+
+    def _release_check(self):
+        return doctor._check_release_directories(self.home)
+
+    def _kinds(self, check):
+        return [finding["kind"] for finding in check["details"]["offending"]]
+
+    # --- site 1: an override that cannot be resolved to a path ---------------
+    def test_unresolvable_override_is_a_finding_in_every_check(self):
+        # Only POSIX raises here (no home for "~<user>"); on Windows the same
+        # value expands to a drive-relative path. The raise is injected at the
+        # primitive so the test holds on both.
+        error = RuntimeError("Could not determine home directory.")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "~nobody/probe"}), \
+                mock.patch.object(Path, "expanduser", side_effect=error):
+            path, reported = doctor._effective_claude_config_dir(self.home)
+            release = doctor._check_release_directories(self.home)
+            native = doctor._check_claude_native_memory(self.home)
+            retention = doctor._check_session_retention(self.home)
+        self.assertEqual(path, Path("~nobody/probe"))
+        self.assertIn("RuntimeError", reported)
+        self.assertEqual(release["status"], "warn", release)
+        self.assertIn("could not be resolved", release["summary"])
+        self.assertEqual(self._kinds(release), ["unreadable"])
+        self.assertEqual(native["status"], "warn", native)
+        self.assertEqual(native["details"]["error"], reported)
+        # Retention has always passed rather than warned; it must not skip.
+        self.assertEqual(retention["status"], "pass", retention)
+        self.assertIn("could not be resolved", retention["summary"])
+        self.assertEqual(retention["details"]["error"], reported)
+        # The advice follows the finding: nothing was established as broken.
+        notes = doctor._recommendations([release])
+        self.assertTrue(any("read access" in note and "CLAUDE_CONFIG_DIR" in note
+                            for note in notes), notes)
+        self.assertFalse(any("remove the directory" in note for note in notes), notes)
+
+    # --- site 2: the Claude configuration directory (new guard) -------------
+    def test_native_memory_root_unreadable_is_warn_not_skip(self):
+        settings_dir = self.home / ".claude"
+        settings_dir.mkdir()
+        with self._deny_stat(settings_dir):
+            check = doctor._check_claude_native_memory(self.home)
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("could not be inspected", check["summary"])
+        self.assertIn("PermissionError", check["summary"] + str(check["details"]))
+        # The same directory, readable, is inspected as before.
+        check = doctor._check_claude_native_memory(self.home)
+        self.assertNotIn("could not be inspected", check["summary"])
+
+    def test_session_retention_root_unreadable_is_not_reported_absent(self):
+        settings_dir = self.home / ".claude"
+        settings_dir.mkdir()
+        with self._deny_stat(settings_dir):
+            check = doctor._check_session_retention(self.home)
+        self.assertIn("could not be inspected", check["summary"])
+        self.assertNotIn("no Claude Code installation", check["summary"])
+
+    # --- site 5: a version directory that cannot be described ---------------
+    def test_version_directory_unreadable_is_a_finding_not_a_pass(self):
+        release = self._release("0.170.0")
+        with self._deny_stat(release):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(self._kinds(check), ["unreadable"], check)
+        self.assertIn("release directory unreadable", str(check["details"]["offending"]))
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+
+    # --- sites 7 and 8: a directory on an inventory path cannot be listed ---
+    def test_unlistable_inventory_directory_is_unreadable_not_missing(self):
+        release = self._release("0.170.0")
+        scripts = release / SCRIPTS_DIR
+        self.assertTrue(scripts.is_dir())
+        with mock.patch("os.scandir", _Deny(os.scandir, scripts)):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("could not be listed", str(check["details"]["offending"]))
+        # Not re-labelled as a missing file: that advice says "remove it".
+        self.assertNotIn("incomplete", self._kinds(check))
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+        self.assertFalse(any("remove the directory" in note
+                             for note in doctor._recommendations([check])))
+
+    # --- site 9: a listing entry whose type cannot be read ------------------
+    def test_undescribable_listing_entry_is_unreadable_not_missing(self):
+        release = self._release("0.170.0")
+        scripts = release / SCRIPTS_DIR
+        victim = next(path.name for path in scripts.iterdir() if path.is_file())
+        real_describe = doctor._describe_entry
+
+        def failing_describe(entry):
+            if entry.name == victim:
+                raise PermissionError("entry denied")
+            return real_describe(entry)
+
+        with mock.patch.object(doctor, "_describe_entry", failing_describe):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("could not be listed", str(check["details"]["offending"]))
+        self.assertNotIn("incomplete", self._kinds(check))
+        # Readable again, the same release is complete.
+        check = self._release_check()
+        self.assertEqual(check["status"], "pass", check)
+
+    def test_unusable_manifest_is_incomplete_and_gets_removal_advice(self):
+        # A damaged inventory is not an access failure.
+        release = self._release("bad-json")
+        (release / "release-manifest.json").write_text("{", encoding="utf-8")
+        check = self._release_check()
+        self.assertEqual(self._kinds(check), ["incomplete"], check)
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("remove the directory" in note for note in notes), notes)
+        self.assertFalse(any("read access" in note for note in notes), notes)
+
+
+if __name__ == "__main__":
+    suite = unittest.TestSuite()
+    for name, obj in sorted(globals().items()):
+        if (isinstance(obj, type) and issubclass(obj, unittest.TestCase)
+                and obj.__module__ == __name__):
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(obj))
+    outcome = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if outcome.wasSuccessful() else 1)
