@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "a321473150d1ee65299b3b87eeda55307061d8ad0681088f814389d960b1102e",
+  "digest": "6803daabbcb0fd8fe6c1e3fd31aade0e187eba71b8a9f697eb7f4fa42701bb91",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -43,7 +43,7 @@
     "hooks/lib/zmem-log-rotate.py": "d39b64d4b38856771fc91b6a2060ae585028baea6dc2415a9060cc96364f72d0",
     "hooks/lib/zmem-recall-body.py": "2ef570003352fe38cc33feaed37069fd593656552a3df3babf0a0789576371da",
     "hooks/lib/zmem-retain-process.py": "2d51fd826c43f96a6b53f60cf274c99156227d05244a4ed8f24fd7937e925639",
-    "hooks/lib/zmem-session-start-payload.py": "4c7466777a881cfe4065f6724e58d6dd10085ca5e7c2f176ad2e8d448663754f",
+    "hooks/lib/zmem-session-start-payload.py": "18f85da56ac45d4e689e90c90b7f3442a4a3cc3d098b0af5103e702ffb097ffe",
     "hooks/lib/zmem-tilde-expand.sh": "c026ac5d29070a25bfb46aec140b1487908a51d70e8f413934d0265a7e4cbe88",
     "hooks/lib/zmem-training-capture.py": "b0f6ecbb09adb9b6c502c40583000e23c3c2f3f89977c5066ad146a88d11a213",
     "hooks/timeout-budget.json": "00b170e99e7dd626b20c6b27e2d53dff77db6bb509587d52ab72155561ad11c5",

@@ -262,25 +262,54 @@ def _write_session_registry(session_id, host, anonymous, data_dir="",
     verification logic.
     """
     try:
-        root = _registry_data_dir(store_py, data_dir)
-        ops_dir = os.path.join(root, "ops")
         registry = _load_session_registry(store_py)
-        if registry is not None:
-            registry.register_session(ops_dir, session_id, host,
-                                      anonymous=bool(anonymous))
-            return
-        os.makedirs(ops_dir, exist_ok=True)
         record = {
             "session_id": session_id,
             "ts": time.time(),
             "host": str(host or ""),
             "anonymous": bool(anonymous),
         }
-        with open(os.path.join(ops_dir, "sessions.jsonl"), "a",
-                  encoding="utf-8") as handle:
-            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+        for root in _registry_roots(store_py, data_dir):
+            ops_dir = os.path.join(root, "ops")
+            try:
+                if registry is not None:
+                    registry.register_session(
+                        ops_dir, session_id, host,
+                        anonymous=bool(anonymous))
+                    continue
+                os.makedirs(ops_dir, exist_ok=True)
+                with open(os.path.join(ops_dir, "sessions.jsonl"), "a",
+                          encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(record, separators=(",", ":")) + "\n")
+            except Exception:
+                continue
     except Exception:
         pass
+
+
+def _registry_roots(store_py, data_dir=""):
+    """Every ops root the verifier might read this session's record from.
+
+    A plugin ``storeDirectory`` is exported to the HOOK env only
+    (``hooks/zmem-launch.js`` sets ``childEnv.ZMEM_DATA``). The closeout skill
+    then runs ``closeout-ack`` from the agent's own shell, where no ``ZMEM_*``
+    is set and ``_injection_data_dir`` falls back to ``~/.zmem``. Resolving one
+    root here therefore produced exactly the unclearable refusal this change
+    exists to remove: the hook wrote to the custom dir while the CLI read the
+    default one. Writing the record into both roots makes it findable from
+    either environment; the presence check tolerates the duplicate, and every
+    write is independently best-effort.
+    """
+    primary = _registry_data_dir(store_py, data_dir)
+    roots = [primary]
+    default_root = os.path.join(os.path.expanduser("~"), ".zmem")
+    try:
+        if os.path.abspath(default_root) != os.path.abspath(primary):
+            roots.append(default_root)
+    except OSError:
+        pass
+    return roots
 
 
 def _write_decision_line(text, data_dir=""):

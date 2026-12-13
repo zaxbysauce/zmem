@@ -261,8 +261,16 @@ class PayloadSeamTest(unittest.TestCase):
                 if value is not None:
                     os.environ[key] = value
 
-        self.assertEqual(seen, [(os.path.join(self.tmp, "ops"),
-                                 "host-session", "claude", False)])
+        # The writer now covers every root the verifier might read from (a
+        # storeDirectory is exported to the hook env only, so the CLI may resolve
+        # the default ~/.zmem). The primary root must be among them.
+        primary = (os.path.join(self.tmp, "ops"), "host-session", "claude", False)
+        self.assertIn(primary, seen,
+                      f"the argv data dir must be written through the shared "
+                      f"module: {seen}")
+        self.assertTrue(
+            all(entry[1:] == ("host-session", "claude", False) for entry in seen),
+            f"every root must carry the same record: {seen}")
         self.assertFalse(
             (Path(self.tmp) / "ops" / "sessions.jsonl").exists(),
             "the inline fallback must not run when the shared module loads")
