@@ -166,7 +166,13 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
             self.assertEqual(
                 sorted(eval_locomo_store._provider_token_env_names(str(config))),
                 ["ZMEM_BOM_EMBED", "ZMEM_BOM_RERANK"])
-            config.write_bytes(b" " * 32769)
+            # Valid JSON that names a token but exceeds the 32768-byte bound,
+            # so only the size guard (not a parse failure) can empty it.
+            config.write_bytes(json.dumps({
+                "version": 1,
+                "pad": "x" * 32768,
+                "embedding": {"backend": {"token_env": "ZMEM_BOM_EMBED"}},
+            }).encode("utf-8"))
             self.assertEqual(
                 eval_locomo_store._provider_token_env_names(str(config)), [])
 
