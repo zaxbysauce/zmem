@@ -16,6 +16,14 @@ _AMBIENT = {
     "ZMEM_REMOTE_URL", "ZMEM_SCHEMA_LOCK_WAIT_SECONDS", "CLAUDE_CONFIG_DIR",
 }
 _MAX_OUTPUT_BYTES = 256 * 1024
+# One CLI launch over the multi-megabyte stores these tests build. The
+# forced-pass tests take 44-56 s at the 0.169.1 base under the former 60 s, so
+# any added work in store.py or doctor.py left them no margin under load
+# (#392: the release-directories doctor check cost about one second more per
+# launch). A launch returns as soon as the CLI exits, so the larger limit
+# costs nothing when the CLI is quick; it only stops a slow machine from
+# failing these tests for a reason that is not the behaviour under test.
+CLI_TIMEOUT_SECONDS = 120.0
 
 
 def store_env(store: Path) -> dict[str, str]:
@@ -56,7 +64,7 @@ def _run_cli(store, script, args, timeout):
         return subprocess.CompletedProcess(command, status, stdout.result(), stderr.result())
 
 
-def run_store(store: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def run_store(store: Path, *args: str, timeout: float = CLI_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
     return _run_cli(store, STORE_PY, args, timeout)
 
 
@@ -84,7 +92,7 @@ def doctor_text(store: Path) -> str:
     result = _run_cli(
         store, DOCTOR_PY,
         ("--format", "json", "--project", str(REPO_ROOT), "--repo-root", str(REPO_ROOT)),
-        60,
+        CLI_TIMEOUT_SECONDS,
     )
     assert result.returncode in (0, 1), (result.stdout, result.stderr)
     return result.stdout
