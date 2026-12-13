@@ -7261,6 +7261,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, ensure_ascii=False))
         if args.format in ("human", "both"):
             print("Delivery: " + report["stage"] + " (" + report["reason"] + ")")
+            print("Remedy: " + report["remedy"])
         return 0
 
     if args.cleanup_training_staging:

@@ -4181,7 +4181,9 @@ class ZmemMemoryProvider(MemoryProvider):
         schemas = [*_TOOL_SCHEMAS]
         if not initialized or ack_handler is not None:
             ack_schema = dict(_PREFETCH_ACK_SCHEMA)
-            ack_schema["x-zmem-availability"] = "conditional"
+            ack_schema["description"] += (
+                " Availability is conditional on a compatible remote transport."
+            )
             schemas.append(ack_schema)
         return schemas
 

@@ -413,7 +413,7 @@ def _payload_prompt_timestamp(payload: Mapping[str, Any],
 def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
                  payload: Mapping[str, Any], started: float,
                  namespace: Optional[str] = None,
-                 pending_acks: list[Callable[[], None]] | None = None,
+                 pending_acks: list[Callable[[], str]] | None = None,
                  observation: dict[str, str] | None = None) -> dict[str, str]:
     lane = _lane(env)
     session_id = _event_text(payload, "session_id", "sessionId")
@@ -779,7 +779,7 @@ def handle_event(event: str, payload: Mapping[str, Any],
         return _fail_open(event, "store-config-refused", str(exc), started)
 
 
-def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
+def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
                  output_callback: Callable[[dict[str, str]], bool] | None,
                  source: Mapping[str, str], event: str, started: float,
                  observation: dict[str, str]
@@ -787,23 +787,33 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
     """Emit the final rendered response before acknowledging its reservation."""
     stage = "offered" if result.get("additionalContext") else "unobserved"
     outcome = "unknown"
+    timings = {}
+    if stage == "offered":
+        timings["offer_ms"] = int((time.monotonic() - started) * 1000)
     if pending_acks and result.get("additionalContext") and output_callback is not None:
+        callback_started = time.monotonic()
         try:
             delivered = output_callback(result)
         except Exception:
             # An unconfirmed delivery must remain eligible for retry.
             delivered = False
+        timings["callback_ms"] = int((time.monotonic() - callback_started) * 1000)
         if delivered:
             stage = "confirmed"
+            ack_started = time.monotonic()
             for acknowledge in pending_acks:
                 outcome = acknowledge()
                 if outcome in {"committed", "duplicate"}:
                     stage = "credited"
+                else:
+                    stage = "confirmed"
+            timings["ack_ms"] = int((time.monotonic() - ack_started) * 1000)
     try:
         from fleet import delivery_status
         delivery_status.write(source.get("ZMEM_HOST", "zcode"), event, stage,
                               outcome, int((time.monotonic() - started) * 1000),
-                              source, observation.get("reason"), bool(pending_acks))
+                              source, observation.get("reason"), bool(pending_acks),
+                              timings)
     except Exception:
         pass
     return result
@@ -814,7 +824,7 @@ def _handle_event_inner(event: str, payload: Mapping[str, Any],
                         output_callback: Callable[[dict[str, str]], bool] | None = None
                         ) -> dict[str, str]:
     http = _http(source)
-    pending_acks: list[Callable[[], None]] = []
+    pending_acks: list[Callable[[], str]] = []
     observation: dict[str, str] = {}
     if event == "Stop" or event == "SubagentStop":
         return _handle_stop(http, source, event, payload, started)

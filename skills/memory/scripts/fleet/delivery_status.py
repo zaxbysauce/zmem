@@ -92,7 +92,7 @@ def read(host: str, env=None) -> dict:
             return result
         if not isinstance(data.get("elapsed_ms"), int) or not 0 <= data["elapsed_ms"] <= 60000:
             return result
-        if set(data) - set(result) - {"ack_outcome", "attempt_id", "stages", "selected"}:
+        if set(data) - set(result) - {"ack_outcome", "attempt_id", "stages", "selected", "timings_ms"}:
             return result
         if not isinstance(data.get("selected"), bool):
             return result
@@ -109,7 +109,17 @@ def read(host: str, env=None) -> dict:
             return result
         if not isinstance(data.get("attempt_id"), str) or not re.fullmatch(r"[0-9a-f]{32}", data["attempt_id"]):
             return result
-        if "ack_outcome" in data and data["ack_outcome"] not in {"committed", "duplicate", "expired", "unknown"}:
+        outcome = data.get("ack_outcome")
+        if data["stage"] == "credited" and outcome not in {"committed", "duplicate"}:
+            return result
+        if data["stage"] == "confirmed" and outcome not in {"expired", "unknown"}:
+            return result
+        if data["stage"] in {"offered", "unobserved"} and outcome is not None:
+            return result
+        timings = data.get("timings_ms")
+        if not isinstance(timings, dict) or set(timings) - {"offer_ms", "callback_ms", "ack_ms"}:
+            return result
+        if any(type(value) is not int or not 0 <= value <= 60000 for value in timings.values()):
             return result
         data["remedy"] = "Inspect authority acknowledgement when available."
         return data
@@ -118,7 +128,8 @@ def read(host: str, env=None) -> dict:
 
 
 def write(host: str, event: str, stage: str, outcome: str, elapsed_ms: int, env=None,
-          observation_reason: str | None = None, selected: bool = False) -> None:
+          observation_reason: str | None = None, selected: bool = False,
+          timings: dict[str, int] | None = None) -> None:
     if event not in {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolBatch", "SubagentStart", "PreCompact"}:
         return
     data = unobserved(host)
@@ -138,8 +149,13 @@ def write(host: str, event: str, stage: str, outcome: str, elapsed_ms: int, env=
     if stage == "credited":
         data["stages"].append("credited")
     data["attempt_id"] = uuid.uuid4().hex
-    if outcome in {"committed", "duplicate", "expired", "unknown"}:
+    if stage in {"confirmed", "credited"}:
         data["ack_outcome"] = outcome
+    data["timings_ms"] = {
+        key: min(60000, max(0, value))
+        for key, value in (timings or {}).items()
+        if key in {"offer_ms", "callback_ms", "ack_ms"} and type(value) is int
+    }
     temp = None
     try:
         path = _path(host, env)

@@ -143,6 +143,10 @@ def test_explain() -> None:
             first_receipt = _doctor_receipt()
             replay = _event(transport, lambda envelope: True)
             receipt = _doctor_receipt()
+            path = Path(scratch) / "delivery-claude.json"
+            corrupted = {**receipt, "ack_outcome": "expired"}
+            path.write_text(json.dumps(corrupted), encoding="utf8")
+            assert _doctor_receipt()["stage"] == "unobserved"
         assert first == replay == {"additionalContext": "fixture memory body"}
         assert transport.ack_attempts == [
             "delivery-reservation",
@@ -161,6 +165,8 @@ def test_explain() -> None:
             assert len(receipt[field]) <= 240
         assert isinstance(receipt.get("elapsed_ms"), (int, float))
         assert 0 <= receipt["elapsed_ms"] <= 60_000
+        assert set(receipt["timings_ms"]) == {"offer_ms", "callback_ms", "ack_ms"}
+        assert all(0 <= elapsed <= 60_000 for elapsed in receipt["timings_ms"].values())
         encoded = json.dumps(receipt, sort_keys=True)
         assert "private prompt body" not in encoded
         assert "fixture memory body" not in encoded

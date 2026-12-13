@@ -52,14 +52,16 @@ class ProductHermesTest(unittest.TestCase):
 
     def test_modes(self):
         schema = self._ack_schema(self.provider.get_tool_schemas())
-        self.assertEqual(schema.get("x-zmem-availability"), "conditional")
+        self.assertIn("Availability is conditional", schema["description"])
+        self.assertEqual(set(schema), {"name", "description", "parameters"})
         self._initialize(remote=False)
         self.assertIsNone(self._ack_schema(self.provider.get_tool_schemas()))
         self.provider = self.plugin.ZmemMemoryProvider()
         self._initialize(remote=True)
         schema = self._ack_schema(self.provider.get_tool_schemas())
         self.assertIsNotNone(schema)
-        self.assertEqual(schema.get("x-zmem-availability"), "conditional")
+        self.assertIn("Availability is conditional", schema["description"])
+        self.assertEqual(set(schema), {"name", "description", "parameters"})
 
     def test_local(self):
         self._initialize(remote=False)
