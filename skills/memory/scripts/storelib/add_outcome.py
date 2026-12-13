@@ -35,8 +35,7 @@ def with_add_outcome(response, payload):
     outcome = payload.get("write_outcome")
     relation = payload.get("fold_relation")
     folded = payload["result"] == "deduped"
-    valid_relation = (relation in ("normalized_equal", "non_exact")
-                      or (relation is None and (not folded or outcome == "replayed")))
+    valid_relation = relation is None or relation in ("normalized_equal", "non_exact")
     expected = describe_add(
         deduped=folded, exact=None if relation is None else relation == "normalized_equal",
         replayed=outcome == "replayed",

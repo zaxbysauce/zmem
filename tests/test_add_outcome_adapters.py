@@ -2,11 +2,13 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,16 @@ def test_missing_and_malformed_outcomes(runtime):
     ):
         result = runtime.with_add_outcome(legacy, payload)
         assert result == {**legacy, "add_outcome_status": "unavailable"}
+    unknown_relation = {
+        **legacy, "add_outcome_version": 1, "write_outcome": "folded",
+        "fold_relation": None, "incoming_content": "unavailable", "next_actions": [],
+    }
+    assert {**legacy, **runtime.describe_add(deduped=True)} == unknown_relation
+    assert runtime.with_add_outcome(legacy, unknown_relation) == unknown_relation
+    inconsistent = {**unknown_relation, "incoming_content": "not_stored"}
+    assert runtime.with_add_outcome(legacy, inconsistent) == {
+        **legacy, "add_outcome_status": "unavailable",
+    }
     for payload in (None, {"result": "stored"}, {"id": " ", "result": "deduped"},
                     {**legacy, "ok": False}):
         assert runtime.with_add_outcome(legacy, payload) == {
@@ -74,6 +86,36 @@ def test_hermes_preserves_requested_detail_or_strict_rejection(runtime, monkeypa
     assert json.loads(hermes._structured_write_response(
         {"ok": True, "stdout": json.dumps(fresh)}, ok_result="stored", include_outcome=True,
     )) == fresh
+    non_exact = {
+        "result": "deduped", "id": "fixture-id",
+        "add_outcome_version": 1, "write_outcome": "folded",
+        "fold_relation": "non_exact", "incoming_content": "not_stored",
+        "next_actions": ["inspect_keeper"],
+    }
+    assert json.loads(hermes._transport_write_response(
+        non_exact, ok_result="stored", action="Add", include_outcome=True,
+    )) == non_exact
+    uncertain = {"error": "deadline_exceeded", "outcome": "unknown"}
+    assert json.loads(hermes._transport_write_response(
+        uncertain, ok_result="stored", action="Add", include_outcome=True,
+    )) == {"error": "Add failed: deadline_exceeded", "outcome": "unknown"}
+    def expire(argv, **kwargs):
+        assert "--include-outcome" in argv
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(hermes.subprocess, "run", expire)
+    timeout = hermes._run_store(["add", "--json", "--include-outcome"])
+    failure = json.loads(hermes._structured_write_response(timeout, ok_result="stored"))
+    assert "timed out" in failure["error"]
+    assert json.loads(hermes._structured_write_response(
+        timeout, ok_result="stored", include_outcome=True,
+    )) == {**failure, "outcome": "unknown"}
+
+    queued = {"result": "queued", "op_id": "capture", "ok": True}
+    assert json.loads(hermes._structured_write_response(
+        {"ok": True, "stdout": json.dumps(queued)}, ok_result="stored",
+        capture_op_id="capture", include_outcome=True,
+    )) == {"result": "queued", "op_id": "capture"}
 
 
 def test_pg_writer_payload_identity_and_legacy_projection(runtime, monkeypatch):

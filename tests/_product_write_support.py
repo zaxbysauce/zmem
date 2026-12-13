@@ -10,6 +10,8 @@ import pytest
 
 STORE = Path(__file__).resolve().parents[1] / "skills/memory/scripts/store.py"
 NS = "project:product-write-fixture"
+# Leave room for cold imports on contended CI runners.
+CLI_TIMEOUT_S = 30
 
 
 @pytest.fixture
@@ -52,7 +54,7 @@ cli.main()
             result = subprocess.run(
                 [sys.executable, "-X", "utf8", *entry, *args],
                 stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                env=env, timeout=9,
+                env=env, timeout=CLI_TIMEOUT_S,
             )
         assert stdout.stat().st_size < 32768
         assert stderr.stat().st_size < 32768

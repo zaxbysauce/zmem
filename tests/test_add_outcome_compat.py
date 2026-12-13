@@ -9,8 +9,9 @@ import sys
 import uuid
 
 import pytest
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
-from _product_write_support import NS, add, cli
+from _product_write_support import CLI_TIMEOUT_S, NS, add, cli
 
 
 def test_legacy_capture_replay_keeps_exact_json_contract_when_flag_off(cli):
@@ -94,7 +95,7 @@ def _run_cli(store, tmp_path, env, *args, parse_json=True, expected=0):
             stdout=out,
             stderr=err,
             env=env,
-            timeout=10,
+            timeout=CLI_TIMEOUT_S,
             check=False,
         )
     assert stdout.stat().st_size < 32768
@@ -236,3 +237,35 @@ def test_sqlite_mcp_reply_needs_no_storelib_import(cli, monkeypatch):
     assert response["id"] == parsed["id"]
     assert response["write_outcome"] == "stored"
     assert response["incoming_content"] == "stored"
+
+
+def test_sqlite_mcp_add_subprocess_deadline_has_unknown_outcome(monkeypatch):
+    pytest.importorskip("mcp")
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("ZMEM_HOME", str(root))
+    monkeypatch.syspath_prepend(str(root / "hermes-plugin/server"))
+    import mcp_server
+
+    calls = []
+
+    def expire(argv, **kwargs):
+        calls.append(argv)
+        raise subprocess.TimeoutExpired(
+            argv, kwargs["timeout"], output=b"[zmem] added memory fixture-id",
+        )
+
+    monkeypatch.setattr(mcp_server.subprocess, "run", expire)
+    command = ["add", "--json", "--include-outcome"]
+    killed = mcp_server._run_store(command, timeout=0.2)
+    normal = mcp_server._write_response(killed, ok_result="stored")
+    opt_in = mcp_server._write_response(killed, ok_result="stored", include_outcome=True)
+    assert normal["error"] == "deadline_exceeded"
+    assert "fixture-id" in normal["detail"]
+    assert opt_in == {**normal, "outcome": "unknown"}
+    never_started = {
+        "ok": False, "error": "deadline_exceeded", "returncode": 504, "stderr": "",
+    }
+    assert "outcome" not in mcp_server._write_response(
+        never_started, ok_result="stored", include_outcome=True,
+    )
+    assert len(calls) == 1 and calls[0][-len(command):] == command

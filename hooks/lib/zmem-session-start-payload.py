@@ -184,6 +184,134 @@ def _rotate_log(path):
         pass
 
 
+def _load_session_registry(store_py):
+    """Import the shared identity-registry module from the store.py tree.
+
+    ONE append implementation, shared with every host plugin and verified by
+    ``closeout-ack`` (FC-1): a writer that disagreed with the verifier would
+    either refuse every closeout or verify none of them. The payload must
+    not import the storelib PACKAGE — that is the store boundary (selection,
+    SQLite, rendering) — so the storelib DIRECTORY goes on ``sys.path`` and
+    the stdlib-only registry module is imported on its own.
+
+    Returns None when the module is unavailable; the caller then keeps a
+    minimal inline append, because payload delivery must never depend on it.
+    """
+    if not store_py:
+        return None
+    try:
+        scripts_dir = os.path.dirname(os.path.abspath(store_py))
+        module_dir = os.path.join(scripts_dir, "storelib")
+        if not os.path.isfile(os.path.join(module_dir, "session_registry.py")):
+            return None
+        if module_dir not in sys.path:
+            sys.path.insert(0, module_dir)
+        import session_registry
+        return session_registry
+    except Exception:
+        return None
+
+
+def _registry_data_dir(store_py, data_dir=""):
+    """Resolve the ops root through the SAME chain the gate's reader uses.
+
+    The reader derives its directory from the store resolver
+    (``_injection_data_dir`` -> ``_resolve_store_path().parent``, which
+    delegates to ``host.resolve_store_path()``). In the launched hook path the
+    launcher has already exported ``ZMEM_DATA``, and the resolver honours it,
+    so writer and verifier agree on that value and the env branch below is the
+    one that runs. The ``host`` branch therefore covers the launcher-less case
+    (a direct payload invocation with no ``ZMEM_*`` set): without it that path
+    would fall back to ``~/.zmem`` while the verifier could resolve a legacy
+    ``~/.zcode/memory``, and the write would land where the gate never looks.
+    ``host`` is a top-level module beside ``store.py`` — not the storelib
+    package, which the payload must not import.
+    When the environment names a data dir, that answer is authoritative and is
+    what the reader sees too. Otherwise the host resolver is consulted last, so
+    a legacy box with no ``ZMEM_*`` at all still lands where the reader looks.
+    """
+    configured = any(os.environ.get(key, "") for key in
+                     ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
+                      "ZCODE_PLUGIN_DATA"))
+    if configured:
+        return _data_dir()
+    if data_dir:
+        # The caller pinned the directory (the hook wrapper's argv data dir);
+        # honour it rather than second-guessing the caller.
+        return os.path.expanduser(data_dir)
+    if store_py:
+        try:
+            scripts_dir = os.path.dirname(os.path.abspath(store_py))
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import host
+            return os.path.dirname(str(host.resolve_store_path()))
+        except Exception:
+            pass
+    return _data_dir()
+
+
+def _write_session_registry(session_id, host, anonymous, data_dir="",
+                            store_py=""):
+    """Append the resolved SessionStart identity to ops/sessions.jsonl.
+
+    Registry writes are best-effort: SessionStart payload delivery must not
+    depend on the local ops directory being writable. The append itself is
+    the shared implementation (see ``_load_session_registry``); the inline
+    append below is a fail-open fallback, never a second copy of the
+    verification logic.
+    """
+    try:
+        registry = _load_session_registry(store_py)
+        record = {
+            "session_id": session_id,
+            "ts": time.time(),
+            "host": str(host or ""),
+            "anonymous": bool(anonymous),
+        }
+        for root in _registry_roots(store_py, data_dir):
+            ops_dir = os.path.join(root, "ops")
+            try:
+                if registry is not None:
+                    registry.register_session(
+                        ops_dir, session_id, host,
+                        anonymous=bool(anonymous))
+                    continue
+                os.makedirs(ops_dir, exist_ok=True)
+                with open(os.path.join(ops_dir, "sessions.jsonl"), "a",
+                          encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(record, separators=(",", ":")) + "\n")
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _registry_roots(store_py, data_dir=""):
+    """Every ops root the verifier might read this session's record from.
+
+    A plugin ``storeDirectory`` is exported to the HOOK env only
+    (``hooks/zmem-launch.js`` sets ``childEnv.ZMEM_DATA``). The closeout skill
+    then runs ``closeout-ack`` from the agent's own shell, where no ``ZMEM_*``
+    is set and ``_injection_data_dir`` falls back to ``~/.zmem``. Resolving one
+    root here therefore produced exactly the unclearable refusal this change
+    exists to remove: the hook wrote to the custom dir while the CLI read the
+    default one. Writing the record into both roots makes it findable from
+    either environment; the presence check tolerates the duplicate, and every
+    write is independently best-effort.
+    """
+    primary = _registry_data_dir(store_py, data_dir)
+    roots = [primary]
+    default_root = os.path.join(os.path.expanduser("~"), ".zmem")
+    try:
+        if os.path.abspath(default_root) != os.path.abspath(primary):
+            roots.append(default_root)
+    except OSError:
+        pass
+    return roots
+
+
 def _write_decision_line(text, data_dir=""):
     """Append a SessionStart decision line, fail-open.
 
@@ -676,7 +804,7 @@ def main():
     log_session_id = session_id
     drift_json = sys.argv[13] if len(sys.argv) > 13 else ""
     source = sys.argv[14] if len(sys.argv) > 14 else ""
-    _ = (project, data_dir)
+    _ = project
     try:
         validated_host_lane = sys.argv[15]
     except IndexError:
@@ -696,6 +824,9 @@ def main():
     if not session_id:
         session_id = os.environ.get("ZMEM_SESSION", "") or _anonymous_session_id()
         log_session_id = os.environ.get("ZMEM_SESSION", "")
+    _write_session_registry(
+        session_id, host, session_id.startswith("anonymous-"), data_dir,
+        store_py=store_py)
 
     drift_message = ""
     try:

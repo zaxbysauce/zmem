@@ -1331,7 +1331,10 @@ def _run_store(
         # "[zmem] added memory <id>" line. _sanitize_store_error prefers
         # stderr, so the evidence is appended INTO the stderr text (bounded)
         # — the caller's detail then names the commit that landed.
-        child_stdout = (exc.stdout or "").strip()
+        child_stdout = exc.stdout or ""
+        if isinstance(child_stdout, bytes):
+            child_stdout = child_stdout.decode("utf-8", errors="replace")
+        child_stdout = child_stdout.strip()
         stderr_text = f"store.py timed out after {effective}s"
         if "[zmem]" in child_stdout:
             stderr_text += " | child stdout: " + child_stdout[:200]
@@ -1656,9 +1659,8 @@ def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, A
             if spec is not None and spec.loader is not None:
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
-                project = getattr(module, "with_add_outcome", None)
-                if project is not None:
-                    return project(response, payload)
+                if callable(getattr(module, "with_add_outcome", None)):
+                    return module.with_add_outcome(response, payload)
     except (OSError, ImportError, SyntaxError):
         pass
     if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
@@ -1680,6 +1682,9 @@ def _write_response(r: dict[str, Any], *, ok_result: str, include_outcome: bool 
     """
     if not r["ok"]:
         resp = _store_failure(r)
+        # The process may have committed before the timeout interrupted its reply.
+        if include_outcome and r.get("returncode") == 124:
+            resp["outcome"] = "unknown"
         stderr_warnings = _parse_store_warnings(r.get("stderr", ""))
         if stderr_warnings:
             resp["warnings"] = stderr_warnings

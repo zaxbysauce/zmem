@@ -110,8 +110,10 @@ async def exercise_writer_contract(call, *, namespace=NAMESPACE, postgres=False)
     return first["id"], outcomes
 
 
-async def exercise_semantic_writer_contract(call):
+async def exercise_semantic_writer_contract(call, *, include_outcome=False):
     args = dict(namespace=SEMANTIC_NAMESPACE, type="fact", signal="test", taint="trusted_internal")
+    if include_outcome:
+        args["include_outcome"] = True
     # These distinct bodies collide in zmem's deterministic fake embedding profile.
     left, right = await asyncio.gather(
         call("add", content="papa", **args), call("add", content="romeo", **args),
@@ -120,6 +122,15 @@ async def exercise_semantic_writer_contract(call):
     assert sorted((left.get("result"), right.get("result"))) == ["deduped", "stored"], (left, right)
     recent = await call("recent", namespace=SEMANTIC_NAMESPACE, limit=10)
     assert recent.get("count") == 1 and recent["results"][0]["id"] == left["id"], recent
+    if include_outcome:
+        stored, folded = (left, right) if left["result"] == "stored" else (right, left)
+        assert stored["write_outcome"] == "stored", stored
+        assert folded["add_outcome_version"] == 1, folded
+        assert folded["write_outcome"] == "folded", folded
+        assert folded["fold_relation"] == "non_exact", folded
+        assert folded["incoming_content"] == "not_stored", folded
+        assert folded["next_actions"] == ["inspect_keeper"], folded
+    return left["id"], "papa" if left["result"] == "stored" else "romeo"
 
 
 async def profile_projection(owner, reader, connection, scratch, rows_per_namespace):
@@ -752,8 +763,18 @@ def run(owner, fixture):
             assert credits() == baseline_credit + 2, (credits(), baseline_credit)
 
             with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "fake"}):
-                await exercise_semantic_writer_contract(postgres_call)
+                semantic_keeper, stored_text = await exercise_semantic_writer_contract(
+                    postgres_call, include_outcome=True,
+                )
+                stored_rows = owner.execute(
+                    "SELECT content FROM zmem_passive.memory WHERE id=%s",
+                    (UUID(semantic_keeper),),
+                ).fetchall()
+                assert stored_rows == [(stored_text,)], stored_rows
                 args = dict(type="fact", namespace=SEMANTIC_NAMESPACE, signal="test")
+                discarded_text = "romeo" if stored_text == "papa" else "papa"
+                legacy_fold = await postgres_call("add", content=discarded_text, **args)
+                assert legacy_fold == {"result": "deduped", "id": semantic_keeper}, legacy_fold
                 stored = await postgres_call("add", content="An exact fact in another model space.", **args)
                 assert stored.get("result") == "stored", stored
                 owner.execute(

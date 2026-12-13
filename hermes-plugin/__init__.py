@@ -2109,9 +2109,8 @@ def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]
             if spec is not None and spec.loader is not None:
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
-                project = getattr(module, "with_add_outcome", None)
-                if project is not None:
-                    return project(response, payload)
+                if callable(getattr(module, "with_add_outcome", None)):
+                    return module.with_add_outcome(response, payload)
     except (OSError, ImportError, SyntaxError):
         # An interrupted or mixed installation cannot erase a write receipt.
         pass
@@ -2135,7 +2134,10 @@ def _structured_write_response(r: Dict[str, Any], *, ok_result: str,
     (pre-v13 store.py) degrades to the old ``{"result", "raw"}`` shape.
     """
     if not r["ok"]:
-        return _tool_error(f"{ok_result.capitalize()} failed: {_sanitize_store_error(r)}")
+        message = f"{ok_result.capitalize()} failed: {_sanitize_store_error(r)}"
+        if include_outcome and r.get("returncode") == 124:
+            return _safe_json_dumps({"error": message, "outcome": "unknown"}) or "{}"
+        return _tool_error(message)
     stdout = (r["stdout"] or "").strip()
     parsed = None
     if stdout:
@@ -2182,7 +2184,10 @@ def _transport_write_response(resp: Any, *, ok_result: str,
                 f"(ZMEM_MCP_URL/ZMEM_REMOTE_URL target did not answer)")
         return _tool_error(f"{action} failed: {reason}")
     if resp.get("error"):
-        return _tool_error(f"{action} failed: {resp['error']}")
+        message = f"{action} failed: {resp['error']}"
+        if include_outcome and resp.get("outcome") == "unknown":
+            return _safe_json_dumps({"error": message, "outcome": "unknown"}) or "{}"
+        return _tool_error(message)
     out: Dict[str, Any] = {
         "result": resp.get("result", ok_result), "id": resp.get("id")}
     if resp.get("created_new") is not None:
@@ -2411,6 +2416,74 @@ def _load_envelope_key_constants():
         return _ENVELOPE_KEYS_MODULE
     except Exception:
         return None
+
+
+_SESSION_REGISTRY_MODULE: Optional[Any] = None
+
+
+def _load_session_registry_module():
+    """Load ``skills/memory/scripts/storelib/session_registry.py`` by path.
+
+    Same stdlib-only by-path pattern as ``_load_envelope_key_constants``
+    above: the plugin consumes the store-owned registry implementation (one
+    append, one verification, shared with every other host) instead of
+    defining a second one. Returns None on any load failure — registration is
+    best-effort and session start continues without it.
+    """
+    global _SESSION_REGISTRY_MODULE
+    if _SESSION_REGISTRY_MODULE is not None:
+        return _SESSION_REGISTRY_MODULE
+    home = _resolve_zmem_home()
+    if home is None:
+        return None
+    module_path = (Path(home) / "skills" / "memory" / "scripts"
+                   / "storelib" / "session_registry.py")
+    if not module_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "zmem_session_registry", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SESSION_REGISTRY_MODULE = module
+        return module
+    except Exception:
+        return None
+
+
+_REGISTERED_SESSION_IDS: set = set()
+
+
+def _register_session_identity(session_id: str) -> bool:
+    """Append this session's identity to the closeout registry (FC-1d).
+
+    The closeout gate trusts only the host-observed session id, so the caller
+    passes ``self._session_id``. Everything here is best-effort: the ops
+    directory resolves through ``host.resolve_store_path()`` (the same parent
+    the store's own sidecars and ``closeout-status`` use), and any failure
+    returns False rather than touching the session-start path.
+    """
+    try:
+        if not session_id or session_id in _REGISTERED_SESSION_IDS:
+            return False
+        module = _load_session_registry_module()
+        host_module = _load_host_module()
+        if module is None or host_module is None:
+            return False
+        ops_dir = Path(host_module.resolve_store_path()).parent / "ops"
+        written = bool(module.register_session(str(ops_dir), session_id,
+                                               "hermes"))
+        # Latch only a confirmed write: a transient failure must not
+        # suppress every later attempt in this process.
+        if written:
+            _REGISTERED_SESSION_IDS.add(session_id)
+            # A long-lived gateway handles many sessions; keep the latch
+            # bounded rather than growing it for the process lifetime.
+            if len(_REGISTERED_SESSION_IDS) > 512:
+                _REGISTERED_SESSION_IDS.clear()
+        return written
+    except Exception:
+        return False
 
 
 def _is_trivial_query(normalized_query: str) -> bool:
@@ -3982,9 +4055,21 @@ class ZmemMemoryProvider(MemoryProvider):
         the #160 transport under the deadline seam, validate the #158
         envelope strictly, and return ``{"context": <fence + nudge>}`` or
         ``{}`` — never raise into Hermes."""
+        # Identity is not injection. This provider hook is the host-level
+        # session event (it runs without the model calling a tool), so the
+        # registry write happens BEFORE the inject kill switch — exactly as
+        # the SessionStart payload registers before its own gate — otherwise
+        # ZMEM_INJECT=0 would silently disable a closeout control.
+        raw_session_id = str(
+            kwargs.get("session_id") or self._session_id or "").strip()
+        if raw_session_id:
+            # Register the RAW host id. The recall path below bounds it, but
+            # the closeout gate compares the exact string the host will ack
+            # with, so a truncated registration would never verify.
+            _register_session_identity(raw_session_id)
+        session_id = raw_session_id[:_PROVIDER_SESSION_ID_MAX_CHARS]
         if _inject_disabled():
             return {}
-        session_id = str(kwargs.get("session_id") or self._session_id or "").strip()[:_PROVIDER_SESSION_ID_MAX_CHARS]
         if not session_id:
             return {}
         try:
@@ -4721,6 +4806,14 @@ class ZmemMemoryProvider(MemoryProvider):
                 payload = {"reason": _r} if isinstance(_r, str) and _r else {}
             elapsed = timing.get("t_ms", 0)
         else:
+            # FC-1d: the closeout identity gate rests on this call, so it
+            # carries the HOST-OBSERVED id (self._session_id), never the args
+            # override. Local mode only, like every other local touch here
+            # (issue #289 T-10 keeps MCP mode free of local store work, and
+            # the closeout family is remote-refused anyway). It writes the
+            # registry in-process through the store-owned implementation, so
+            # the session-start path gains no store subprocess.
+            _register_session_identity(self._session_id)
             result = _run_passive_store(_passive_store_args(
                 "recent",
                 query="",

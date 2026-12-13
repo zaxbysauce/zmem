@@ -421,7 +421,10 @@ class WriteResult(str):
     id string keeps working) plus the capture-policy warnings as structured
     objects — ``{"type": "redacted", "count": N, "message": ...}`` for automatic
     redactions and ``{"type": "advisory", "message": ...}`` for advisory hits.
-    ``deduped`` marks the add-path fold into an existing row."""
+    ``deduped`` marks the add-path fold into an existing row. ``fold_exact``
+    is true for a normalized-equal fold, false for a non-exact fold, and
+    ``None`` when no fold relation applies or its exactness is unknown.
+    ``replayed`` marks a response from a committed capture receipt."""
 
     warnings: list
     deduped: bool
