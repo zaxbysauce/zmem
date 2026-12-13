@@ -9,13 +9,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Knowledge captures now check the vector index before committing. Managed
-  search embeds the summary and readable note key. Default semantic recall
-  can return verified knowledge references while retaining their untrusted
-  label, original confidence and explicit caller filters. A positive semantic
-  match can surface a verified reference below the default 0.25 confidence
-  floor. Back up existing stores before running `store.py reembed --all
-  --profile managed --confirm` to refresh older managed vectors.
+- Knowledge captures verify generated embeddings against an existing vector
+  index before commit. If that index cannot load, capture, advance and relink
+  roll back. Quarantine still works. Offline capture without an embedding
+  remains possible and needs re-embedding for semantic retrieval.
+- Default hybrid recall admits verified knowledge references below the normal
+  confidence floor at cosine similarity of at least 0.25. References keep
+  their untrusted label and use normal confidence and trust scoring. Explicit
+  confidence filters still apply. Prompt delivery also requires the configured
+  cosine floor (default 0.50) before references can take a result slot.
+- Managed embeddings use the screened summary and readable key. Back up
+  an existing managed store before refreshing older vectors with
+  `store.py reembed --all --profile managed --confirm`. Before switching
+  profiles, update all readers and writers and follow the
+  [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
 
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line
   paste marker. A correction or decision survives through its last complete

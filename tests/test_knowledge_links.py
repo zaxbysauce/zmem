@@ -118,6 +118,11 @@ class _StoreTestCase(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # Keep this fixture independent of the operator's managed provider.
+        profile = mock.patch.dict(os.environ, ZMEM_EMBED_PROFILE="minilm",
+                                  ZMEM_EMBEDDING_WORKER="0", ZMEM_WRITE_EMBEDDING_WORKER="0")
+        profile.start()
+        cls.addClassCleanup(profile.stop)
         cls.conn = _schema.connect()
         _schema.init_db(cls.conn)
         _schema.migrate(cls.conn)
@@ -376,11 +381,16 @@ class LinkPointerCasTest(_StoreTestCase):
         from storelib import knowledge
         old = self._link()["row_id"]
         failure = sqlite3.OperationalError("knowledge vector index write failed")
-        present = knowledge._pointer_index_available(self.conn)
-        with patch.object(knowledge, "_pointer_index_available", side_effect=[present, True]), \
-                patch.object(knowledge, "_verify_pointer_index", side_effect=failure):
-            with self.assertRaisesRegex(sqlite3.OperationalError, "index write failed"):
-                self._link(version=2, full_sha256=self.d2, expected_row_id=old)
+        missing = not knowledge._pointer_index_available(self.conn)
+        if missing:
+            self.conn.execute("CREATE TABLE memory_vec(memory_id TEXT, embedding BLOB)")
+        try:
+            with patch.object(knowledge, "_verify_pointer_index", side_effect=failure):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "index write failed"):
+                    self._link(version=2, full_sha256=self.d2, expected_row_id=old)
+        finally:
+            if missing:
+                self.conn.execute("DROP TABLE memory_vec")
         self.assertEqual(self._current_row_id(), old)
         self.assertFalse(self.conn.in_transaction)
 
@@ -412,6 +422,22 @@ class LinkPointerCasTest(_StoreTestCase):
         self.assertEqual(pointer_document(body, self.ref), expected)
         self.assertEqual(pointer_document(body, "file:copy"), body)
         self.assertEqual(_index_document(self.conn, mid, body)[1], expected)
+        from storelib import knowledge, prepared_embedding
+        provider = mock.Mock(fallback=None)
+        provider.backend.device = "remote"
+        provider.space.marker = "test-managed"
+        with mock.patch.dict(os.environ, ZMEM_EMBED_PROFILE="managed"), \
+                mock.patch.object(prepared_embedding, "_selected_managed_provider",
+                                  return_value=provider), \
+                mock.patch("storelib.managed_index.require_space"), \
+                mock.patch.object(_write, "_embeddings"), \
+                mock.patch("managed_provider.run", return_value=[[1.0, 0.0]]) as run:
+            prepared = knowledge.prepare_link_pointer_embedding(
+                self.conn, target=TARGET, key=KEY, version=1,
+                full_sha256=self.d1, summary="deploy runbook")
+            run.assert_called_once_with(provider, "document", [expected])
+            self.assertEqual(prepared.content, body)
+            self.assertIsNotNone(prepared.vector)
         clone = _write.add_memory(self.conn, namespace=self.ns, type_="fact",
                                   content=body, signal="test")
         self.assertEqual(_index_document(self.conn, str(clone), body)[1], body)
@@ -454,7 +480,17 @@ class LinkPointerCasTest(_StoreTestCase):
                 ) if r["id"] == mid]
 
         hit, = matches()
-        self.assertGreaterEqual(hit["_score"], 0.9)
+        self.assertGreater(hit["_score"], 0)
+        self.assertEqual(matches(distance=0.751), [])
+        for distance in (0.75, 0.698, 0.535):
+            self.assertEqual(len(matches(distance=distance)), 1)
+        self.conn.execute("SAVEPOINT trust_check")
+        try:
+            self.conn.execute("UPDATE memory SET trust_score=0.5 WHERE id=?", (mid,))
+            self.assertAlmostEqual(matches()[0]["_score"], hit["_score"] / 2, places=3)
+        finally:
+            self.conn.execute("ROLLBACK TO trust_check")
+            self.conn.execute("RELEASE trust_check")
         self.assertEqual((hit["confidence"], hit["taint"], hit["signal"]),
                          (0.2, "untrusted_tool", "none"))
         self.assertEqual(matches(floor=0.25), [])
@@ -487,6 +523,77 @@ class LinkPointerCasTest(_StoreTestCase):
         finally:
             self.conn.execute("ROLLBACK TO negative_cases")
             self.conn.execute("RELEASE negative_cases")
+
+    def test_reference_competes_on_confidence_and_cannot_starve_prompt(self):
+        from storelib import recall
+        pointers = [self._link(key=f"runbooks/topic-{i}")["row_id"] for i in range(5)]
+        fact = str(_write.add_memory(self.conn, namespace=self.ns, type_="fact",
+                                    content="Recovery procedures exist", signal="test"))
+        self.conn.commit()
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(_schema, "require_embedding_space", return_value=None), \
+                mock.patch.object(recall, "_embeddings") as model, \
+                mock.patch.object(recall, "_vec_knn_in_namespace") as knn:
+            for key in ("ZMEM_INJECT_FLOOR_PROMPT", "ZMEM_INJECT_FLOOR_GATE_NONE",
+                        "ZMEM_INJECT_FLOOR_COS"):
+                os.environ.pop(key, None)
+            model.is_available.return_value = True
+            model.embed_text.return_value = b"query"
+
+            def result(limit, inject):
+                return [r["id"] for r in recall.recall_memory(
+                    self.conn, query="shipping checklist", namespace=self.ns,
+                    limit=limit, hybrid=True, no_mmr=True, no_bump=True,
+                    no_telemetry=True, for_injection=inject, link_hops=0, link_budget=0)]
+
+            knn.return_value = [(pointers[0], 0.1), (fact, 0.1)]
+            self.assertEqual(result(2, False), [fact, pointers[0]])
+            self.conn.execute("UPDATE memory SET confidence=0.25 WHERE id=?", (fact,))
+            self.conn.commit()
+            knn.return_value = [(fact, 0.50), (pointers[0], 0.51)]
+            self.assertEqual(result(1, True), [fact])
+            # Competing references can outrank the fact but fail the prompt gate.
+            os.environ["ZMEM_INJECT_FLOOR_GATE_NONE"] = "0.6"
+            knn.return_value = [(p, 0.01) for p in pointers] + [(fact, 0.5)]
+            for limit in (1, 5):
+                self.assertNotIn(fact, result(limit, False))
+                self.assertEqual(result(limit, True), [fact])
+
+    def test_native_reference_search_uses_persisted_vector(self):
+        import struct
+        from dataclasses import replace
+        from storelib import knowledge, recall
+        if not knowledge._pointer_index_available(self.conn):
+            self.skipTest("requires sqlite-vec")
+        vector = struct.pack("<384f", 1.0, *([0.0] * 383))
+        prepared = knowledge.prepare_link_pointer_embedding(
+            self.conn, target=TARGET, key=KEY, version=1,
+            full_sha256=self.d1, summary="deploy runbook")
+        mid = self._link(_prepared_embedding=replace(prepared, vector=vector))["row_id"]
+        knowledge._verify_pointer_index(self.conn, mid)
+        with mock.patch.object(recall, "_embeddings") as model:
+            model.is_available.return_value = True
+            model.embed_text.return_value = vector
+            for ns, expected in ((self.ns, [mid]), (_ns(), [])):
+                rows = recall.recall_memory(
+                    self.conn, query="shipping checklist", namespace=ns,
+                    hybrid=True, no_bump=True, no_telemetry=True)
+                self.assertEqual([r["id"] for r in rows], expected)
+
+    def test_relink_probes_index_once_per_batch(self):
+        from storelib import knowledge
+        ids = [_insert_raw_row(self.conn, namespace=self.ns, content=str(i))
+               for i in range(3)]
+        self.conn.execute("SAVEPOINT relink_batch")
+        try:
+            with mock.patch.object(knowledge, "_pointer_index_available",
+                                   return_value=False) as probe:
+                self.assertEqual(knowledge._tombstone_pointer_rows(
+                    self.conn, ids, reason="relink", tx_now=_schema.now_iso()), 3)
+                probe.assert_called_once_with(self.conn)
+        finally:
+            self.conn.execute("ROLLBACK TO relink_batch")
+            self.conn.execute("RELEASE relink_batch")
 
     def test_initial_create_refused_when_verified_pointer_exists(self):
         first = self._link()

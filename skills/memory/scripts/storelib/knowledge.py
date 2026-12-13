@@ -650,6 +650,15 @@ def _tombstone_pointer_rows(
     """Tombstone pointer rows inside the caller's transaction. Returns the
     number actually tombstoned (an already-dead row counts zero; the CAS
     caller checks the count itself for the row it staked)."""
+    if not row_ids:
+        return 0
+    quarantine = reason.startswith(_SUPERSEDE_REASON_QUARANTINE)
+    try:
+        indexed = _pointer_index_available(conn)
+    except sqlite3.OperationalError:
+        if not quarantine:
+            raise
+        indexed = False
     n = 0
     for rid in row_ids:
         cur = conn.execute(
@@ -659,14 +668,13 @@ def _tombstone_pointer_rows(
         )
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
         n += cur.rowcount
-        try:
-            if _pointer_index_available(conn):
+        if indexed:
+            try:
                 conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
-        except sqlite3.OperationalError:
-            # Quarantine must remove the row from live recall even on a
-            # maintenance host without vec0. Version changes remain atomic.
-            if not reason.startswith(_SUPERSEDE_REASON_QUARANTINE):
-                raise
+            except sqlite3.OperationalError:
+                # Keep quarantine effective even if the index is unavailable.
+                if not quarantine:
+                    raise
     return n
 
 

@@ -935,13 +935,19 @@ def _expand_namespace_aliases(conn: sqlite3.Connection, namespace: str | None) -
                 aliases.add(old_ns)
     return list(aliases)
 
+# A semantic relevance threshold, independent of the confidence floor. Keep
+# moderate paraphrase matches while excluding distant top-k neighbors.
+_KNOWLEDGE_MIN_COSINE = 0.25
+
+
 def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
     """Only the knowledge writer's live, verified reference can cross the default floor."""
-    from storelib import knowledge
+    from storelib import knowledge, schema
 
     if (row["type"] != knowledge.POINTER_TYPE or row["tags"] != knowledge.POINTER_TAG
             or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
-            or row["confidence"] != 0.2 or not knowledge.is_pointer_ref(row["source_ref"])):
+            or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
+            or not knowledge.is_pointer_ref(row["source_ref"])):
         return False
     payload = knowledge.parse_payload(row["content"])
     return bool(payload and payload["verified"] and payload["logical_id"] == row["source_ref"])
@@ -979,10 +985,11 @@ def _fetch_by_ids(
     params.append(floor)
     # Only broaden the bounded fused-id lookup, never the FTS, graph or recent
     # candidate generators. Validate the closed pointer payload before scoring.
-    pointer_clause = (
-        "OR (superseded_at IS NULL AND tags='knowledge' AND confidence=0.2)"
-        if knowledge_hits else ""
-    )
+    pointer_clause = ""
+    if knowledge_hits:
+        from storelib import knowledge, schema
+        pointer_clause = "OR (superseded_at IS NULL AND tags=? AND confidence=?)"
+        params.extend((knowledge.POINTER_TAG, schema.SIGNAL_CONFIDENCE["none"]))
     sql = f"""
         SELECT id, namespace, type, content, tags, source_ref,
                source_hash, confidence, signal, valid_from,
@@ -1920,7 +1927,8 @@ def _recall_one_tier(
         # A verified note is useful as a reference, not as a trusted assertion.
         # Preserve its signal, taint and the caller's explicit floor.
         knowledge_hits = (
-            {mid for mid in vec_fused if vec_sim_map.get(mid, 0.0) > 0}
+            {mid for mid in vec_fused
+             if vec_sim_map.get(mid, 0.0) >= _KNOWLEDGE_MIN_COSINE}
             if min_confidence is None else None
         )
         rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of,
@@ -2073,16 +2081,6 @@ def _recall_one_tier(
         score = compute_score(row_fields, fts_r, now_epoch, vec_sim=vsim,
                               relevance=rel, weights=weights, moment=moment,
                               lane=lane, vocab=_tier_vocab)
-        # A pointer is a reference rather than a factual assertion. Let a
-        # strong semantic match compete with high-confidence graph neighbors
-        # without raising stored confidence or bypassing the trust discount.
-        if (min_confidence is None and weights is None and cos_leg
-                and r["id"] in vec_ids and _verified_knowledge_hit(r)):
-            reference_score = cos_leg * trust
-            if moment is not None:
-                reference_score *= type_preference(
-                    r["type"], moment=moment, lane=lane, vocab=_tier_vocab)
-            score = max(score, reference_score)
         norm_map[r["id"]] = r["content_norm"] or ""
         scored.append((score, {
             "id": r["id"],
@@ -2163,6 +2161,14 @@ def _recall_one_tier(
                 "rel": rel,
                 "trust": trust,
             }
+
+    # Only verified references can cross the default confidence floor.
+    # Reject prompt-ineligible exceptions before MMR and the tier limit so
+    # they cannot displace a deliverable fact. Keep the final gate in place.
+    if coverage_for_injection and min_confidence is None:
+        scored = [(score, row) for score, row in scored
+                  if row["confidence"] >= floor or (not _classify_injection(row)
+                      and selective_inject_filter([row])[0])]
 
     # Issue #397: conditional-hazard rank bump — AFTER composite scoring,
     # BEFORE sort/MMR/limit, on both the sort score and `_score`. The caller
@@ -4015,7 +4021,7 @@ def _recall_memory_impl(
     with existing docs, scripts, and tests.
 
     Explicit min_confidence is a hard floor. The default also admits verified
-    knowledge references with a positive vector match, retaining their taint.
+    knowledge references at cosine similarity >= 0.25, retaining their taint.
 
     ``weights`` (issue #64, 9.6): internal keyword for the tune-weights
     evaluator — an optional {"bm25","confidence","recency","popularity"}

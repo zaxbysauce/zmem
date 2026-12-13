@@ -131,11 +131,12 @@ improvising a second, differently-keyed note.
 Write a descriptive, screened summary for semantic search. Managed embeddings use
 the summary and readable key. Without a summary the key is the only topic cue.
 The vault body stays in the vault. Default hybrid recall can return a verified
-pointer on a positive vector match. It remains untrusted tool data with its
-original confidence. Automatic prompt delivery also requires the configured
-cosine relevance floor and existing trust checks. Explicit confidence filters
-still apply. Use knowledge
-read to check the referenced document before relying on it.
+pointer at cosine similarity of at least 0.25. It remains untrusted tool data
+and ranks with its original confidence and trust. Automatic prompt delivery
+also requires the configured cosine floor (default 0.50) and trust checks.
+Explicit confidence filters still apply. A capture without an embedding needs
+re-embedding before semantic recall can find it. Use knowledge read to check
+the referenced document before relying on it.
 
 ## Step 4 — Verify, then report honestly
 

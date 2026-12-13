@@ -2043,7 +2043,7 @@ def selective_inject_filter(
         sig = (r.get("signal") or "none").lower()
         if sig == "none":
             trusted = conf >= gate_none_floor
-            if not trusted and allow_references and r.get("tags") == "knowledge":
+            if not trusted and allow_references and r.get("tags"):
                 # Require measured semantic relevance even when another lane
                 # passes. Missing or malformed metadata cannot grant admission.
                 cosine = r.get("_rel_cos")
