@@ -3939,6 +3939,7 @@ def _recall_memory_impl(
     exact: bool = False,
     _state_hazard_hint: str | None = None,
     _defer_ids: list[str] | None = None,
+    _ranking_now_epoch: float | None = None,
 ) -> list[dict]:
     """FTS5 keyword recall with composite ranking + optional hybrid RRF fusion.
 
@@ -4055,7 +4056,7 @@ def _recall_memory_impl(
                 "reorders results and requires a cross-encoder model, which "
                 "the model-absent literal path never touches"
             )
-    now_epoch = _now_epoch()
+    now_epoch = _now_epoch() if _ranking_now_epoch is None else _ranking_now_epoch
     # Issue #174: the passive present-time lane (for_injection, no as_of)
     # runs the live-expiry gate. The accumulator captures, in arrival
     # order, what each tier/arrival WOULD have contributed pre-gate — the
@@ -4677,7 +4678,7 @@ def _recall_memory_impl(
             envelope["excluded"] = excluded
         if for_injection:
             envelope = injection_details
-        if for_injection and _capture is not None:
+        if _capture is not None:
             _capture.clear()
             _capture.update(envelope)
         else:
@@ -6420,6 +6421,7 @@ def recall_memory(
     _state_hazard_hint: str | None = None,
     _defer_ids: list[str] | None = None,
     exact: bool = False,
+    _ranking_now_epoch: float | None = None,
 ) -> list[dict]:
     """Public recall seam with the correctness-preserving reuse layer
     (issue #474). Signature and behavior are IDENTICAL to the uncached path
@@ -6471,6 +6473,7 @@ def recall_memory(
         _state_hazard_hint=_state_hazard_hint,
         _defer_ids=_defer_ids,
         exact=exact,
+        _ranking_now_epoch=_ranking_now_epoch,
     )
 
     def _impl():
@@ -6518,6 +6521,7 @@ def _recall_memory_uncached(
     _state_hazard_hint: str | None = None,
     _defer_ids: list[str] | None = None,
     exact: bool = False,
+    _ranking_now_epoch: float | None = None,
 ) -> list[dict]:
     """Explicit recall entry point (UserPromptSubmit, SubagentStart,
     and SessionStart hook surfaces share this path).
@@ -6569,6 +6573,7 @@ def _recall_memory_uncached(
             no_telemetry=no_telemetry,
             no_unfold=no_unfold,
             exclude_ids=exclude_ids,
+            _capture=_capture if no_telemetry else None,
             include_cross_project=include_cross_project,
             _cross_moment=_cross_moment,
             _cross_ops_tokens=_cross_ops_tokens,
@@ -6579,6 +6584,7 @@ def _recall_memory_uncached(
             _user_global_floor=_user_global_floor,
             _authorized_namespaces=_authorized_namespaces,
             exact=exact,
+            _ranking_now_epoch=_ranking_now_epoch,
         )
 
     if scopes is not None:
@@ -6776,7 +6782,7 @@ def recent_memory(
 
 
 def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
-                as_json=False):
+                as_json=False, _bounded=False, _after=None):
     params = []
     clauses = []
     if namespace:
@@ -6784,6 +6790,9 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
         params.append(namespace)
     if not include_superseded:
         clauses.append("superseded_at IS NULL")
+    if _bounded and _after is not None:
+        clauses.append("(ingestion_ts, id) < (?, ?)")
+        params.extend(_after)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params.append(limit)
     # Issue #443 AC1: select the FULL content plus source_ref and tags -- the
@@ -6793,8 +6802,9 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
     # withhold pass, never before classification.
     rows = [dict(r) for r in conn.execute(
         f"SELECT id, namespace, type, content, source_ref, tags, confidence, "
-        f"signal, superseded_at FROM memory {where} "
-        f"ORDER BY ingestion_ts DESC LIMIT ?",
+        f"signal, superseded_at"
+        f"{', ingestion_ts' if _bounded else ''} FROM memory {where} "
+        f"ORDER BY ingestion_ts DESC{', id DESC' if _bounded else ''} LIMIT ?",
         params,
     ).fetchall()]
     # Issue #459: read-time identity guard over every entity_card row
@@ -6837,6 +6847,28 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
         if r.get("withheld_for_secret"):
             return ""
         return (r.get("content") or "")[:80]
+
+    if _bounded:
+        projected = []
+        for row in rows:
+            evidence = conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE memory_id=?)",
+                (row["id"],),
+            ).fetchone()[0]
+            projected.append({
+                "id": row["id"],
+                "namespace": row["namespace"],
+                "type": row["type"],
+                "preview": _preview(row),
+                "confidence": row["confidence"],
+                "signal": row["signal"],
+                "tags": "" if row.get("withheld_for_secret") else row["tags"],
+                "superseded_at": row["superseded_at"],
+                "evidence_available": bool(evidence),
+                **({"withheld_for_secret": True} if row.get("withheld_for_secret") else {}),
+                "_sort_ts": row["ingestion_ts"],
+            })
+        return projected
 
     if as_json:
         # Issue #289 (T-10): the JSON shape consumed by the remote read

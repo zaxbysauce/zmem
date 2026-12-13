@@ -289,6 +289,19 @@ def _refuse_write_flags(cmd: str, args: Any) -> None:
             "metadata would be rejected at apply time")
 
 
+_PAGE_FLAG_DEFAULTS = {
+    "max_response_bytes": None, "max_total_rows": None,
+    "max_render_tokens": None, "ids_only": False, "cursor": None,
+}
+
+
+def _remote_page_options(args: Any) -> dict[str, Any]:
+    return {
+        key: getattr(args, key) for key, default in _PAGE_FLAG_DEFAULTS.items()
+        if _supplied(args, key, default)
+    }
+
+
 def _refuse_read_flags(cmd: str, args: Any) -> None:
     for dest, default in _READ_DEFAULTS[cmd].items():
         if _supplied(args, dest, default):
@@ -565,8 +578,118 @@ def _emit_json(obj: Any) -> None:
     sys.exit(0)
 
 
+def _write_remote_page(encoded: str, exit_code: int = 0) -> None:
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(encoded.encode("utf-8"))
+    else:
+        sys.stdout.write(encoded)
+    sys.exit(exit_code)
+
+
+def _remote_page_error(code: str, action: str, **detail) -> None:
+    _write_remote_page(json.dumps({"error": code, "code": code,
+                                  "action": action, **detail},
+                                 separators=(",", ":")) + "\n", 2)
+
+
+def _route_bounded_read(cmd: str, args: Any, options: dict[str, Any],
+                        opqueue: Any, transport: Any) -> None:
+    if not getattr(args, "json", True):
+        _remote_page_error("json_required", "enable_json")
+    options.setdefault("max_response_bytes", 65536)
+    byte_cap = options["max_response_bytes"]
+    if type(byte_cap) is not int or not 512 <= byte_cap <= 1048576:
+        _remote_page_error("invalid_budget", "adjust_budget",
+                           minimum_required_bytes=512)
+    env = dict(os.environ)
+    deadline = time.monotonic() + transport.resolve_deadline_s(env)
+    if opqueue.render_pending("", "local", env=env):
+        _remote_page_error("pending_overlay_unsupported", "retry_without_overlay")
+    http = _hub(transport)
+    expected_revision = None
+    previous_rows = None
+    while True:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            _remote_page_error("bounded_page_unavailable", "retry")
+        common = {"namespace": args.namespace, "limit": args.limit,
+                  "deadline_ms": remaining_ms, **options}
+        if cmd == "recall":
+            payload = http.recall(args.query, **common)
+        else:
+            payload = http.list_memories(
+                include_superseded=bool(getattr(args, "include_superseded", False)),
+                **common,
+            )
+        if not isinstance(payload, dict):
+            _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
+        code = payload.get("code")
+        if code in ("invalid_budget", "minimum_budget", "response_budget_too_small",
+                    "invalid_cursor", "stale_cursor", "unavailable",
+                    "bounded_page_unavailable"):
+            action = ("restart" if code.endswith("_cursor") else
+                      "retry" if code in ("unavailable", "bounded_page_unavailable")
+                      else "adjust_budget")
+            minimum = payload.get("minimum_required_bytes")
+            detail = {"minimum_required_bytes": minimum} if (
+                type(minimum) is int and 0 < minimum <= 16777216
+            ) else {}
+            minimum_tokens = payload.get("minimum_required_tokens")
+            if type(minimum_tokens) is int and 0 <= minimum_tokens <= 16777216:
+                detail["minimum_required_tokens"] = minimum_tokens
+            _remote_page_error(code, action, **detail)
+        if payload.get("error") == "namespace_not_allowed":
+            _remote_page_error("namespace_not_allowed", "choose_allowed_namespace")
+        rows = payload.get("results")
+        revision = payload.get("revision")
+        omitted = payload.get("omitted_count")
+        cursor = payload.get("next_cursor")
+        row_cap = options.get("max_total_rows", 100)
+        if (not isinstance(rows, list) or type(row_cap) is not int
+                or len(rows) > row_cap or not isinstance(revision, str)
+                or not revision or len(revision) > 256
+                or type(omitted) is not int or omitted < 0
+                or not (cursor is None or isinstance(cursor, str) and 0 < len(cursor) <= 4096)
+                or (bool(omitted) != bool(cursor))
+                or any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                       for row in rows)):
+            _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
+        if options.get("ids_only") and any(
+                set(row) != {"id", "evidence_available"}
+                or type(row["evidence_available"]) is not bool for row in rows):
+            _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
+        rendered = "\n".join(
+            "\n".join(value for key in ("content", "preview", "source_ref")
+                      if isinstance(value := row.get(key), str) and value)
+            for row in rows
+        )
+        token_cap = options.get("max_render_tokens", 2048)
+        if type(token_cap) is not int or len(rendered) // 4 > token_cap:
+            _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
+        if expected_revision is not None and (
+            revision != expected_revision or rows != previous_rows[:len(rows)]
+            or len(rows) + omitted != len(previous_rows) + previous_omitted
+        ):
+            _remote_page_error("stale_cursor", "restart")
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        size = len(encoded.encode("utf-8"))
+        if size <= byte_cap:
+            _write_remote_page(encoded)
+        if len(rows) < 2:
+            _remote_page_error("minimum_budget", "adjust_budget",
+                               minimum_required_bytes=size)
+        # Repartition the original bounded selector, never the previous
+        # response. The hub owns both the next position and its revision.
+        expected_revision = revision
+        previous_rows = rows
+        previous_omitted = omitted
+        options["max_total_rows"] = len(rows) // 2
+
+
 def _route_read(cmd: str, args: Any) -> None:
     opqueue, transport = _import_fleet()
+    if cmd in ("list", "recall") and (options := _remote_page_options(args)):
+        _route_bounded_read(cmd, args, options, opqueue, transport)
     # Pre-import the heavy MCP client stack in the MAIN thread, BEFORE the
     # flush and the read: the transport worker's function-level imports
     # (mcp_client.py `from mcp import ClientSession` /
