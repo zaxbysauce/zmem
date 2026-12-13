@@ -796,6 +796,37 @@ def run(owner, fixture):
                     (PRINCIPAL, RECENT_NAMESPACE, left, operation, receipt_hash),
                 ).fetchone()[0]
             assert wrong_scope == {"status": "refused"}, wrong_scope
+
+            # Issue #611: exercise the real scoped MCP add and SQL receipt
+            # transaction. Keep the legacy equality checks above unchanged.
+            detail_args = {"type": "fact", "namespace": ADD_NAMESPACE,
+                           "signal": "test", "include_outcome": True}
+            detail_text = "Fixture observation about an additive write response."
+            detailed = await postgres_call("add", content=detail_text, **detail_args)
+            assert detailed["result"] == detailed["write_outcome"] == "stored", detailed
+            assert detailed["add_outcome_version"] == 1
+            assert detailed["fold_relation"] is None
+            assert detailed["incoming_content"] == "stored"
+            equivalent = await postgres_call("add", content=detail_text.upper(), **detail_args)
+            assert equivalent["id"] == detailed["id"] and equivalent["result"] == "deduped", equivalent
+            assert equivalent["write_outcome"] == "folded"
+            assert equivalent["fold_relation"] == "normalized_equal"
+            assert equivalent["incoming_content"] == "already_present"
+
+            detail_key = UUID(int=611)
+            detail_request = dict(request, include_outcome=True)
+            opted = await writer.add_memory(
+                PRINCIPAL, detail_key, ADD_NAMESPACE, detail_request, budget_s=10,
+            )
+            opted_replay = await writer.add_memory(
+                PRINCIPAL, detail_key, ADD_NAMESPACE, detail_request, budget_s=10,
+            )
+            assert opted["status"] == opted_replay["status"] == "committed"
+            assert opted_replay["response"] == dict(opted["response"], write_outcome="replayed")
+            opted_without_flag = await writer.add_memory(
+                PRINCIPAL, detail_key, ADD_NAMESPACE, request, budget_s=10,
+            )
+            assert opted_without_flag == {"status": "refused"}, opted_without_flag
         print("PASS_POSTGRES_WRITER_CONTRACT_AND_READ_WRITE_PARITY", flush=True)
 
     reader = PostgresPassiveAuthority(conninfo(roles[0]))

@@ -467,6 +467,45 @@ newline-separated allow-list the hub forwards from the token config;
 it can only narrow the legacy identity, refuses an explicit empty
 value, and is mutually exclusive with `--principal`.
 
+## Optional add outcome projection (issue #611)
+
+The fleet-mode CLI queues writes and refuses this option before enqueuing. Use
+the hub MCP add tool when you need the outcome in the response.
+
+The CLI add command keeps its historical JSON response by default. Callers
+can request the versioned outcome fields with
+`store.py add --json --include-outcome`. The projection is opt-in and does
+not change the stored SQLite capture receipt or SQLite capture-operation
+identity.
+
+Version 1 reports `add_outcome_version: 1`,
+`write_outcome: stored|folded|replayed`,
+`fold_relation: normalized_equal|non_exact|null`,
+`incoming_content: stored|already_present|not_stored|unavailable`, and
+`next_actions`. A fresh store has no fold relation, reports its incoming
+content as stored, and has no next action. A normalized-equal fold reports
+`already_present`. A fold of different text reports `not_stored` and the
+single `inspect_keeper` action. Other outcomes do not offer that action.
+On a SQLite capture replay, the receipt says `replayed` and has no fold
+relation or next action. The durable capture receipt distinguishes a stored
+insertion from a fold, but does not retain the fold's historical exactness,
+so a replayed fold reports incoming content as unavailable.
+
+Legacy callers keep the old response. An opted-in call requires an endpoint
+that understands the option. Do not send the option to an older endpoint on
+a legacy call. If an older endpoint confirms a successful write without valid
+outcome metadata, keep its confirmed ID and legacy result and report the
+metadata as unavailable. If success cannot be confirmed from a validated
+receipt, report the outcome as unknown. An explicit rejection remains an
+error. Never retry an opted-in call without its option or automatically retry
+a write whose commit may have succeeded.
+
+For an opted-in PostgreSQL internal operation, the option is part of the
+operation payload digest. Reusing its key after changing the option is a
+payload mismatch and must not write again. SQLite treats the option as a
+response projection outside capture-operation identity, so a replay can
+request the projection without changing the committed capture.
+
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,
 including while the hub is unreachable (the offline-recall scenario is

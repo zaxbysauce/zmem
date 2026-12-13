@@ -425,12 +425,17 @@ class WriteResult(str):
 
     warnings: list
     deduped: bool
+    fold_exact: bool | None
+    replayed: bool
 
     def __new__(cls, memory_id: str, *, warnings: list | None = None,
-                deduped: bool = False) -> "WriteResult":
+                deduped: bool = False, fold_exact: bool | None = None,
+                replayed: bool = False) -> "WriteResult":
         obj = super().__new__(cls, memory_id)
         obj.warnings = list(warnings or [])
         obj.deduped = deduped
+        obj.fold_exact = fold_exact
+        obj.replayed = replayed
         return obj
 
 
@@ -2283,7 +2288,8 @@ def add_memory(
                       "equivalent text is already stored in that row")
             print(f"[zmem] dedup: existing memory {existing['id']} refreshed "
                   f"(similarity={dedup_sim:.3f}, threshold={DEDUP_SIMILARITY_THRESHOLD})")
-            return WriteResult(existing["id"], warnings=warns, deduped=True)
+            return WriteResult(existing["id"], warnings=warns, deduped=True,
+                               fold_exact=add_fold_exact)
 
         mid = str(uuid.uuid4())
         shash = _source_hash(source_ref)
