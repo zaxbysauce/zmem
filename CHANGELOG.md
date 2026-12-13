@@ -14,6 +14,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   sentence when that sentence qualifies on its own. An unpunctuated
   same-line lead-in is treated as unfinished, and a period after an
   abbreviation counts as a sentence end (#584).
+- Verify a closeout's session id against a session registry that every
+  host session start writes, so an id that never belonged to a session
+  cannot record a closeout. The refusal now names the remedy that works
+  (restart or resume the session), and the Stop gate reports it without
+  spending the five-block budget.
 ## [0.169.1](https://github.com/zaxbysauce/zmem/compare/v0.169.0...v0.169.1) (2026-12-12)
 
 ### Bug Fixes

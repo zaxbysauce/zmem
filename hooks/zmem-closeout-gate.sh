@@ -79,6 +79,47 @@ try:
             raise SystemExit(0)
         print("zmem closeout remains armed; request marker changed or cannot be safely cleared", file=sys.stderr)
         raise SystemExit(2)
+    fields = []
+    for field in ("missing_steps", "stale_steps"):
+        value = report.get(field)
+        if isinstance(value, list) and value:
+            fields.append(f"{field}={','.join(str(item)[:80] for item in value[:5])}")
+    rows = report.get("unreviewed_rows")
+    if isinstance(rows, list) and rows:
+        fields.append(f"unreviewed_rows={len(rows)}")
+    status_command = shlex.join([sys.executable, str(store), "closeout-status", "--session-id", session_id])
+    release_command = shlex.join([sys.executable, str(store), "closeout-release", "--session-id", session_id])
+    # FC-3: the identity refusal is the one state the agent cannot clear by
+    # doing more closeout work, so it must not consume the five-block loop
+    # budget that exists to break agent stop loops on fixable gaps. It is
+    # still bounded: after three attempts the gate degrades to advisory, so an
+    # unrestartable session is never blocked on every stop forever. Only the
+    # identity-only refusal takes this path; a session that also owes receipts
+    # keeps the budgeted report below.
+    if report.get("session_verified") is False and not fields:
+        reason = report.get("reason")
+        if not isinstance(reason, str) or not reason:
+            reason = "session id not found in the session registry"
+        blocks = increment_blocks(session_id, state.nonce)
+        if blocks is None:
+            if read_request(session_id) is None:
+                # A concurrent release committed while the status command ran.
+                raise SystemExit(0)
+            blocks = 0
+        if blocks > 3:
+            print(
+                "[zmem] closeout gate: identity refusal repeated three times; "
+                "degrading to advisory (inspect with closeout-status)",
+                file=sys.stderr,
+            )
+            raise SystemExit(0)
+        print(
+            f"zmem closeout is armed ({reason}); the receipts cannot clear this: "
+            f"restart or resume the session so its SessionStart registers the "
+            f"session identity, then re-ack. Inspect with: {status_command}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     blocks = increment_blocks(session_id, state.nonce)
     if blocks is None:
         if read_request(session_id) is None:
@@ -88,20 +129,10 @@ try:
         # status result, but make the operator-visible reason explicit.
         blocks = 0
     if blocks <= 5:
-        fields = []
-        for field in ("missing_steps", "stale_steps"):
-            value = report.get(field)
-            if isinstance(value, list) and value:
-                fields.append(f"{field}={','.join(str(item)[:80] for item in value[:5])}")
-        rows = report.get("unreviewed_rows")
-        if isinstance(rows, list) and rows:
-            fields.append(f"unreviewed_rows={len(rows)}")
         reason = report.get("reason") if isinstance(report.get("reason"), str) else "; ".join(fields)
         if not reason:
             reason = ("request marker is malformed or oversized" if not state.editable
                       else "acknowledgement is missing, stale, or has unreviewed rows")
-        status_command = shlex.join([sys.executable, str(store), "closeout-status", "--session-id", session_id])
-        release_command = shlex.join([sys.executable, str(store), "closeout-release", "--session-id", session_id])
         print(
             f"zmem closeout is armed ({reason}); inspect with: {status_command}; "
             f"after operator confirmation, release with: {release_command}",

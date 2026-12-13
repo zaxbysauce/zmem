@@ -2375,6 +2375,61 @@ def _load_envelope_key_constants():
         return None
 
 
+_SESSION_REGISTRY_MODULE: Optional[Any] = None
+
+
+def _load_session_registry_module():
+    """Load ``skills/memory/scripts/storelib/session_registry.py`` by path.
+
+    Same stdlib-only by-path pattern as ``_load_envelope_key_constants``
+    above: the plugin consumes the store-owned registry implementation (one
+    append, one verification, shared with every other host) instead of
+    defining a second one. Returns None on any load failure — registration is
+    best-effort and session start continues without it.
+    """
+    global _SESSION_REGISTRY_MODULE
+    if _SESSION_REGISTRY_MODULE is not None:
+        return _SESSION_REGISTRY_MODULE
+    home = _resolve_zmem_home()
+    if home is None:
+        return None
+    module_path = (Path(home) / "skills" / "memory" / "scripts"
+                   / "storelib" / "session_registry.py")
+    if not module_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "zmem_session_registry", module_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SESSION_REGISTRY_MODULE = module
+        return module
+    except Exception:
+        return None
+
+
+def _register_session_identity(session_id: str) -> bool:
+    """Append this session's identity to the closeout registry (FC-1d).
+
+    The closeout gate trusts only the host-observed session id, so the caller
+    passes ``self._session_id``. Everything here is best-effort: the ops
+    directory resolves through ``host.resolve_store_path()`` (the same parent
+    the store's own sidecars and ``closeout-status`` use), and any failure
+    returns False rather than touching the session-start path.
+    """
+    try:
+        if not session_id:
+            return False
+        module = _load_session_registry_module()
+        host_module = _load_host_module()
+        if module is None or host_module is None:
+            return False
+        ops_dir = Path(host_module.resolve_store_path()).parent / "ops"
+        return bool(module.register_session(str(ops_dir), session_id, "hermes"))
+    except Exception:
+        return False
+
+
 def _is_trivial_query(normalized_query: str) -> bool:
     """A bare pleasantry never warms the cache nor hits the store (#162)."""
     return normalized_query.casefold() in ("ok", "yes", "no", "thanks",
@@ -4678,6 +4733,14 @@ class ZmemMemoryProvider(MemoryProvider):
                 payload = {"reason": _r} if isinstance(_r, str) and _r else {}
             elapsed = timing.get("t_ms", 0)
         else:
+            # FC-1d: the closeout identity gate rests on this call, so it
+            # carries the HOST-OBSERVED id (self._session_id), never the args
+            # override. Local mode only, like every other local touch here
+            # (issue #289 T-10 keeps MCP mode free of local store work, and
+            # the closeout family is remote-refused anyway). It writes the
+            # registry in-process through the store-owned implementation, so
+            # the session-start path gains no store subprocess.
+            _register_session_identity(self._session_id)
             result = _run_passive_store(_passive_store_args(
                 "recent",
                 query="",

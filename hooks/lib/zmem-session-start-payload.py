@@ -184,19 +184,88 @@ def _rotate_log(path):
         pass
 
 
-def _write_session_registry(session_id, host, anonymous, data_dir=""):
+def _load_session_registry(store_py):
+    """Import the shared identity-registry module from the store.py tree.
+
+    ONE append implementation, shared with every host plugin and verified by
+    ``closeout-ack`` (FC-1): a writer that disagreed with the verifier would
+    either refuse every closeout or verify none of them. The payload must
+    not import the storelib PACKAGE — that is the store boundary (selection,
+    SQLite, rendering) — so the storelib DIRECTORY goes on ``sys.path`` and
+    the stdlib-only registry module is imported on its own.
+
+    Returns None when the module is unavailable; the caller then keeps a
+    minimal inline append, because payload delivery must never depend on it.
+    """
+    if not store_py:
+        return None
+    try:
+        scripts_dir = os.path.dirname(os.path.abspath(store_py))
+        module_dir = os.path.join(scripts_dir, "storelib")
+        if not os.path.isfile(os.path.join(module_dir, "session_registry.py")):
+            return None
+        if module_dir not in sys.path:
+            sys.path.insert(0, module_dir)
+        import session_registry
+        return session_registry
+    except Exception:
+        return None
+
+
+def _registry_data_dir(store_py, data_dir=""):
+    """Resolve the ops root through the SAME chain the gate's reader uses.
+
+    The reader derives its directory from the store resolver
+    (``_injection_data_dir`` -> ``_resolve_store_path().parent``, which
+    delegates to ``host.resolve_store_path()``). Resolving it differently here
+    produced two roots: on a legacy box the payload wrote under ``~/.zmem``
+    while the gate read ``~/.zcode/memory``, so the session was registered
+    where the gate never looks and every ack was refused. ``host`` is a
+    top-level module beside ``store.py`` — not the storelib package, which the
+    payload must not import — so this reaches the identical chain.
+    When the environment names a data dir, that answer is authoritative and is
+    what the reader sees too. Otherwise the host resolver is consulted last, so
+    a legacy box with no ``ZMEM_*`` at all still lands where the reader looks.
+    """
+    configured = any(os.environ.get(key, "") for key in
+                     ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
+                      "ZCODE_PLUGIN_DATA"))
+    if configured:
+        return _data_dir()
+    if data_dir:
+        # The caller pinned the directory (the hook wrapper's argv data dir);
+        # honour it rather than second-guessing the caller.
+        return os.path.expanduser(data_dir)
+    if store_py:
+        try:
+            scripts_dir = os.path.dirname(os.path.abspath(store_py))
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import host
+            return os.path.dirname(str(host.resolve_store_path()))
+        except Exception:
+            pass
+    return _data_dir()
+
+
+def _write_session_registry(session_id, host, anonymous, data_dir="",
+                            store_py=""):
     """Append the resolved SessionStart identity to ops/sessions.jsonl.
 
     Registry writes are best-effort: SessionStart payload delivery must not
-    depend on the local ops directory being writable.
+    depend on the local ops directory being writable. The append itself is
+    the shared implementation (see ``_load_session_registry``); the inline
+    append below is a fail-open fallback, never a second copy of the
+    verification logic.
     """
     try:
-        configured = any(os.environ.get(key, "") for key in
-                         ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
-                          "ZCODE_PLUGIN_DATA"))
-        root = (_data_dir() if configured else
-                os.path.expanduser(data_dir) if data_dir else _data_dir())
+        root = _registry_data_dir(store_py, data_dir)
         ops_dir = os.path.join(root, "ops")
+        registry = _load_session_registry(store_py)
+        if registry is not None:
+            registry.register_session(ops_dir, session_id, host,
+                                      anonymous=bool(anonymous))
+            return
         os.makedirs(ops_dir, exist_ok=True)
         record = {
             "session_id": session_id,
@@ -703,7 +772,7 @@ def main():
     log_session_id = session_id
     drift_json = sys.argv[13] if len(sys.argv) > 13 else ""
     source = sys.argv[14] if len(sys.argv) > 14 else ""
-    _ = (project, data_dir)
+    _ = project
     try:
         validated_host_lane = sys.argv[15]
     except IndexError:
@@ -724,7 +793,8 @@ def main():
         session_id = os.environ.get("ZMEM_SESSION", "") or _anonymous_session_id()
         log_session_id = os.environ.get("ZMEM_SESSION", "")
     _write_session_registry(
-        session_id, host, session_id.startswith("anonymous-"), data_dir)
+        session_id, host, session_id.startswith("anonymous-"), data_dir,
+        store_py=store_py)
 
     drift_message = ""
     try:

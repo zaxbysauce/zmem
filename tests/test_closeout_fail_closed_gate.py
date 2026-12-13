@@ -114,7 +114,6 @@ def _store_add(tmp: str, sid: str, content: str = "closeout gate probe row",
                namespace: str = NS) -> subprocess.CompletedProcess:
     env = _clean_env(tmp, sid)
     env.pop("ZMEM_SESSION", None)  # marker keys on the parsed source-ref
-    env["ZMEM_MODEL_AUTODOWNLOAD"] = "1"
     return subprocess.run(
         [sys.executable, "-X", "utf8", str(STORE_PY), "add",
          "--namespace", namespace, "--type", "fact",
@@ -237,10 +236,16 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
         body = json.loads(p.stdout)
         self.assertFalse(body["ok"])
         self.assertIs(body["session_verified"], False)
-        for remedy in ("session-start memory header",
-                       "CLAUDE_CODE_SESSION_ID", "claim token",
-                       "issue comment"):
+        # FC-2: the hint must name a remedy that works (restart/resume, so
+        # SessionStart re-registers) and the real id resolvers — never the
+        # dead CLAUDE_CODE_SESSION_ID variable.
+        for remedy in ("not in the session registry",
+                       "Restart or resume the session",
+                       "ZMEM_SESSION", "CLAUDE_SESSION_ID",
+                       "ZCODE_SESSION_ID",
+                       "do not delete the registry file"):
             self.assertIn(remedy, body["hint"])
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", body["hint"])
         self.assertFalse(_marker(self.tmp, self.sid, ".closeout").exists())
 
     def test_registered_real_session_ack_succeeds_verified(self):
@@ -547,6 +552,34 @@ class CloseoutGateScriptTest(unittest.TestCase):
                          "the 6th consecutive block must degrade to "
                          "advisory (loop budget)")
         self.assertIn("degrading", (p.stderr or "").lower())
+
+    def test_identity_refusal_is_bounded_and_names_the_registry(self):
+        # FC-3: an id the host never registered cannot be cleared by doing more
+        # closeout work, so the Stop gate must name the identity cause and the
+        # restart/resume recovery, and must NOT claim receipts are missing.
+        # It must also stay bounded: blocking three times then degrading to
+        # advisory, rather than blocking every stop forever for an unrestartable
+        # session (the loop the five-block budget exists to break).
+        self._arm()
+        _register_session(self.tmp, "some-other-session")
+        _all_required_receipts(self.tmp, self.sid)
+        for attempt in range(3):
+            p = _run_script(GATE_SH, self.env)
+            self.assertEqual(
+                p.returncode, 2,
+                f"attempt {attempt + 1}: an identity refusal must block with "
+                f"the registry cause: {p.stdout + p.stderr}")
+            stderr = p.stderr or ""
+            self.assertIn("session registry", stderr)
+            self.assertIn("restart or resume", stderr.lower())
+            self.assertNotIn("missing_steps", stderr)
+            self.assertNotIn("degrading", stderr.lower())
+        p = _run_script(GATE_SH, self.env)
+        self.assertEqual(
+            p.returncode, 0,
+            "the fourth identity refusal must degrade to advisory instead of "
+            f"blocking forever: {p.stdout + p.stderr}")
+        self.assertIn("degrading to advisory", (p.stderr or "").lower())
 
 
 if __name__ == "__main__":

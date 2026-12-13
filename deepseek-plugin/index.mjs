@@ -176,6 +176,12 @@ export function plugin(ctx, config = {}) {
           ...(ident.principal
             ? ["--principal", ident.principal, "--harness", "deepseek"]
             : [])]);
+        // The closeout gate verifies a session id against the local session
+        // registry, so it must be the HOST-OBSERVED id (ident.session), never
+        // an id the model supplied. Best-effort: the same try keeps a failed
+        // registration from breaking session start.
+        await backend.runTool(["session-register", "--session-id",
+          ident.session, "--host", "deepseek"]);
       }
       await backend.runMoment("session_start", {
         session: ident.session, namespace: ident.namespace, cwd: ident.cwd });

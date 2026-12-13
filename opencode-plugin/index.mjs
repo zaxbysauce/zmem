@@ -9,10 +9,13 @@
 // current SDK names so every registered hook is invokable by the real
 // host (no dead registrations).
 //
-// Store boundary: every store touch goes through ONE python subprocess per
-// injection — skills/memory/scripts/opencode_bridge.py — which owns the
-// #158 selector call. This module never imports storelib, opens SQLite,
-// reads the delivery ledger, or writes the correction queue.
+// Store boundary: every store READ and WRITE goes through ONE python
+// subprocess per injection — skills/memory/scripts/opencode_bridge.py — which
+// owns the #158 selector call. The single exception is the session-identity
+// registration at zmem_session_start (registerSession): a storeless sidecar
+// append (one registry line, no SQLite, no selection) the bridge has no
+// operation for. This module never imports storelib, opens SQLite, reads the
+// delivery ledger, or writes the correction queue.
 //
 // Fail-open everywhere: a bridge failure answers the empty envelope and
 // never throws into OpenCode. An unknown-session drive (no callback
@@ -33,6 +36,10 @@ const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.dirname(PLUGIN_DIR);
 const BRIDGE = path.join(REPO_ROOT, "skills", "memory", "scripts",
                          "opencode_bridge.py");
+// The session-register verb is a storeless sidecar (one registry line, no
+// SQLite), so it never rides the injection bridge; this plugin spawns it
+// directly (see registerSession).
+const STORE = path.join(REPO_ROOT, "skills", "memory", "scripts", "store.py");
 // Hosts may pin the interpreter explicitly (the fleet live proof uses the
 // same supported Python as the hub).  Keep the platform fallback for normal
 // standalone installs that do not configure one.
@@ -226,6 +233,26 @@ export async function runInjection(request, spawnEnv) {
     return emptyEnvelope(req.budget_tokens || 1500, "no-session");
   }
   return await callBridge(req, spawnEnv || process.env);
+}
+
+// Session identity registration (FC-1): the closeout gate verifies an id
+// against the local session registry, so ONLY the host-observed session id
+// may be written here — a model-supplied session_id override must never
+// decide what the gate trusts. Fire-and-forget and fail-open: registration
+// must never delay or break session-start injection.
+function registerSession(sessionId, spawnEnv) {
+  if (!sessionId) return;
+  try {
+    const child = spawn(PYTHON, [STORE, "session-register",
+      "--session-id", sessionId, "--host", "opencode"], {
+      stdio: "ignore",
+      env: spawnEnv,
+      windowsHide: true,
+    });
+    // A child that dies (missing interpreter, refused write) is silent by
+    // design; without this listener an ENOENT becomes an uncaughtException.
+    child.on("error", () => { /* fail-open */ });
+  } catch { /* fail-open */ }
 }
 
 // OpenCode 1.18.3 spreads runtime toolCtx into plugin execute ctx;
@@ -916,6 +943,11 @@ export default async function zmemPlugin(input, options = {}) {
             .describe("token budget (default 1500)"),
         },
         execute: async (args, ctx) => {
+          // FC-1d: the closeout identity gate rests on this call, so it
+          // carries the HOST-OBSERVED id (ctx.sessionID) only. args.session_id
+          // is a model-supplied override and must never decide what the gate
+          // trusts; an empty host id skips registration entirely.
+          registerSession((ctx && ctx.sessionID) || "", bridgeEnv());
           const envelope = await runInjection({
             query: "",
             moment: "session_start",
