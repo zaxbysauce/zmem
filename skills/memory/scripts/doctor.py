@@ -3201,26 +3201,35 @@ def _check_release_directories(home: Path) -> dict:
         ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"),
         ("zcode", Path(home) / ".zcode" / "cli" / "plugins" / "cache" / "zmem" / "zmem"),
     )
+    findings: list[dict] = []
+    complete: list[dict] = []
     existing_roots = []
     for host_name, root in roots:
         try:
-                if root.is_dir():
-                    existing_roots.append((host_name, root))
+            if root.is_dir():
+                existing_roots.append((host_name, root))
         except OSError as exc:
+            # A cache root that cannot be inspected is a finding, never a
+            # reason to skip or to abort the report.
             findings.append({
                 "host": host_name,
                 "path": _display_path(root),
                 "reason": f"cache root unreadable: {type(exc).__name__}: {exc}",
             })
 
-    if not existing_roots:
+    if not existing_roots and not findings:
         return _check(
             "release-directories", "skip",
             "No host plugin cache roots were found for release-directory inspection.",
         )
+    if not existing_roots:
+        return _check(
+            "release-directories", "warn",
+            "Host plugin cache roots could not be inspected.",
+            offending_count=len(findings), offending=findings,
+            complete_count=0, complete=[],
+        )
 
-    findings: list[dict] = []
-    complete: list[dict] = []
     for host_name, cache_root in existing_roots:
         try:
             versions = sorted(cache_root.iterdir(), key=lambda path: path.name)

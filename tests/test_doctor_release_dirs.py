@@ -284,6 +284,33 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         self.assertTrue(any("remove the directory" in note.lower()
                             or "host refresh" in note.lower() for note in notes), notes)
 
+    def test_uninspectable_cache_root_warns_instead_of_raising(self):
+        # Plan-critic PC-17: a cache root whose is_dir() raises must become a
+        # structured warning, never an aborted report or a clean skip.
+        self._codex()  # one inspectable root, so the no-roots return is not taken
+        claude_root = self.home / CLAUDE_ROOT
+        claude_root.mkdir(parents=True)
+        original_is_dir = Path.is_dir
+
+        def failing_is_dir(path):
+            if path == claude_root:
+                raise PermissionError("root denied")
+            return original_is_dir(path)
+
+        with mock.patch.object(Path, "is_dir", failing_is_dir):
+            check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(check["details"]["offending_count"], 1, check)
+        self.assertIn("root denied", json.dumps(check))
+
+        # With no inspectable root at all, the failure is still reported.
+        with mock.patch.object(Path, "is_dir", failing_is_dir), \
+                mock.patch.object(Path, "exists", return_value=False):
+            check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+        self.assertIn("root denied", json.dumps(check))
+
     def test_non_directory_cache_entries_are_ignored(self):
         root = self._codex()
         (root / "marketplace.json").write_text("{}", encoding="utf-8")
