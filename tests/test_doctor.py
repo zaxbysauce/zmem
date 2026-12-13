@@ -2092,6 +2092,8 @@ class V15DoctorChecksTest(unittest.TestCase):
         for key in list(os.environ):
             if key.startswith("ZMEM_"):
                 os.environ.pop(key)
+        # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.update({
             "ZMEM_STORE": str(self.store_path),
             "ZMEM_DATA": str(self.tmp),
@@ -3395,11 +3397,12 @@ class DoctorInstallSkewTest(unittest.TestCase):
         from unittest import mock
 
         self._mock = mock
-        self._claude_override = mock.patch.dict(os.environ)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
     def tearDown(self):
-        self._claude_override.__exit__(None, None, None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_relocated_claude_root_is_inspected_in_process(self):

@@ -18,7 +18,7 @@ DOCTOR = REPO_ROOT / "skills" / "memory" / "scripts" / "doctor.py"
 sys.path.insert(0, str(DOCTOR.parent))
 import doctor  # noqa: E402
 sys.path.insert(0, str(REPO_ROOT / "tests"))
-from test_doctor import DoctorCliTest  # noqa: E402
+from test_doctor import DoctorCliTest, DoctorInstallSkewTest  # noqa: E402
 
 
 class DoctorCodexOnlyTest(unittest.TestCase):
@@ -93,8 +93,40 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         self.assertTrue(any(path.startswith(str(relocated)) for path in inspected),
                         inspected)
         self.assertFalse(any(str(self.home) in path for path in inspected),
-                         inspected)
+                        inspected)
         self.assertEqual(result.returncode, 1, result.stderr)
+        # Plan-critic PC-9 (round 2): the human-facing advice must not point
+        # at the default location the relocated install does not read.
+        self.assertIn("Disable Claude native memory", json.dumps(report["recommendations"]))
+        self.assertNotIn("~/.claude/settings", json.dumps(report["recommendations"]))
+
+    def test_whitespace_only_override_uses_default_root(self):
+        # Inspection and advice share one predicate: a whitespace-only
+        # override counts as unset everywhere.
+        config = self.home / ".claude"
+        config.mkdir()
+        env = dict(self.env, CLAUDE_CONFIG_DIR="   ")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "   "}):
+            self.assertEqual(doctor._effective_claude_config_dir(self.home), config)
+            retention = doctor._check_session_retention(self.home)
+        self.assertIn("~/.claude/settings.json", retention["summary"], retention)
+        result, report = self._doctor(env)
+        self.assertEqual(self._native(report)["status"], "fail")
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_install_skew_class_restores_ambient_override(self):
+        # Plan-critic PC-11: the class clears the variable for its tests and
+        # must put the ambient value back afterwards.
+        hostile = self.tmp / "ambient-relocated"
+        hostile.mkdir()
+        case = DoctorInstallSkewTest("test_duplicate_install_is_fail_duplicate_install")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(hostile)}):
+            case.setUp()
+            self.assertNotIn("CLAUDE_CONFIG_DIR", os.environ)
+            case.tearDown()
+            # The restore is registered as a cleanup, which tearDown does not run.
+            case.doCleanups()
+            self.assertEqual(os.environ.get("CLAUDE_CONFIG_DIR"), str(hostile))
 
     def test_empty_override_uses_default_root(self):
         config = self.home / ".claude"

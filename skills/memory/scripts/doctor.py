@@ -2140,7 +2140,9 @@ def _check_inject_switch() -> dict:
 
 
 def _effective_claude_config_dir(home: Path) -> Path:
-    configured = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    # Whitespace-only counts as unset, and the retention advice keys off
+    # the same predicate, so inspection and advice never disagree.
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     return (Path(configured).expanduser() if configured
             else Path(home) / ".claude")
 
@@ -4735,7 +4737,9 @@ def _recommendations(checks: list[dict]) -> list[str]:
         )
     if by_id.get("claude-native-memory", {}).get("status") == "fail":
         notes.append(
-            "Disable Claude native memory yourself; never let zmem auto-edit ~/.claude/settings*.json."
+            # Path-independent on purpose: the settings live under the
+            # effective Claude root, which CLAUDE_CONFIG_DIR may relocate.
+            "Disable Claude native memory yourself in Claude Code's settings; never let zmem auto-edit them."
         )
     if by_id.get("codex-native-memory", {}).get("status") == "fail":
         notes.append(
