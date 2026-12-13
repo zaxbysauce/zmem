@@ -3350,6 +3350,15 @@ def _cmd_session_register(args) -> None:
 
     Best-effort by contract: a failed write answers ``registered:false`` with
     rc 0, because it must never fail a host's session start.
+
+    Scope of that promise: rc 0 holds whenever this dispatch is reached. A
+    misconfigured store-path variable (``ZMEM_DATA`` naming a regular file)
+    still refuses at ``store.py``'s import-time preflight (issue #291) before
+    any verb runs, and that is deliberate — the preflight protects every verb.
+    No host treats the exit code as fatal (deepseek runs it fire-and-forget
+    with ``.catch``, opencode ignores stdio, hermes calls the module in
+    process), so in that state the registry line is simply absent, which is the
+    same outcome as the file being unwritable.
     """
     # The rc-0 contract is unconditional: resolving the data dir can raise
     # (a misconfigured ZMEM_DATA naming a regular file raises StoreConfigError,

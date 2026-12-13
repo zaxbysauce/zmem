@@ -265,6 +265,9 @@ function registerSession(sessionId, spawnEnv) {
       child.stdout.on("data", (chunk) => {
         if (stdout.length < 4096) stdout += chunk;
       });
+      // child.unref() does not unref a piped stdio handle, so a slow
+      // writer could still hold the host open until the deadline.
+      if (typeof child.stdout.unref === "function") child.stdout.unref();
     }
     // A child that dies (missing interpreter, refused write) is silent by
     // design; without this listener an ENOENT becomes an uncaughtException.
@@ -283,7 +286,9 @@ function registerSession(sessionId, spawnEnv) {
       clearTimeout(deadline);
       registeredSessionIds.delete(sessionId);
     });
-    child.on("exit", (code) => {
+    // `close` fires after the stdio streams drain; `exit` can fire first,
+    // which would read an empty receipt and un-latch a good write.
+    child.on("close", (code) => {
       clearTimeout(deadline);
       let written = false;
       try {

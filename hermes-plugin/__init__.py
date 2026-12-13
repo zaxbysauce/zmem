@@ -2434,6 +2434,10 @@ def _register_session_identity(session_id: str) -> bool:
         # suppress every later attempt in this process.
         if written:
             _REGISTERED_SESSION_IDS.add(session_id)
+            # A long-lived gateway handles many sessions; keep the latch
+            # bounded rather than growing it for the process lifetime.
+            if len(_REGISTERED_SESSION_IDS) > 512:
+                _REGISTERED_SESSION_IDS.clear()
         return written
     except Exception:
         return False
@@ -4013,9 +4017,14 @@ class ZmemMemoryProvider(MemoryProvider):
         # registry write happens BEFORE the inject kill switch — exactly as
         # the SessionStart payload registers before its own gate — otherwise
         # ZMEM_INJECT=0 would silently disable a closeout control.
-        session_id = str(kwargs.get("session_id") or self._session_id or "").strip()[:_PROVIDER_SESSION_ID_MAX_CHARS]
-        if session_id:
-            _register_session_identity(session_id)
+        raw_session_id = str(
+            kwargs.get("session_id") or self._session_id or "").strip()
+        if raw_session_id:
+            # Register the RAW host id. The recall path below bounds it, but
+            # the closeout gate compares the exact string the host will ack
+            # with, so a truncated registration would never verify.
+            _register_session_identity(raw_session_id)
+        session_id = raw_session_id[:_PROVIDER_SESSION_ID_MAX_CHARS]
         if _inject_disabled():
             return {}
         if not session_id:

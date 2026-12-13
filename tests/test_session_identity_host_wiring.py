@@ -90,11 +90,23 @@ def test_registration_is_deduped_per_session():
 
 def test_hermes_registers_before_the_inject_kill_switch():
     body = _hermes_method("pre_llm_call")
-    register = body.index("_register_session_identity(session_id)")
+    register = body.index("_register_session_identity(raw_session_id)")
     gate = body.index("if _inject_disabled():")
     assert register < gate, (
         "identity is not injection: ZMEM_INJECT=0 must not disable the registry "
         "write, exactly as the SessionStart payload registers before its gate"
+    )
+
+
+def test_hermes_registers_the_untruncated_host_id():
+    # The recall path bounds the id for display; the registry must hold the
+    # string the host will ack with, or a >128-char id can never verify.
+    body = _hermes_method("pre_llm_call")
+    assert "raw_session_id = str(" in body
+    register = body.index("_register_session_identity(raw_session_id)")
+    truncate = body.index("raw_session_id[:_PROVIDER_SESSION_ID_MAX_CHARS]")
+    assert truncate > register, (
+        "the registered value must be the raw id, not the recall-truncated one"
     )
 
 
