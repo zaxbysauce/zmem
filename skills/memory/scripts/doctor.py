@@ -4648,6 +4648,15 @@ def _check_session_retention(home: Path) -> dict:
             "not applicable — no Claude Code installation detected",
         )
 
+    # The remediation names the file this check inspects. The default
+    # location reads as ~/.claude; under CLAUDE_CONFIG_DIR the real path is
+    # named, because editing ~/.claude/settings.json changes nothing there.
+    settings_file = (
+        str(settings_dir / "settings.json")
+        if os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        else "~/.claude/settings.json"
+    )
+
     # settings.local.json overrides settings.json when the key is present
     # there; a non-int value counts as unset (fail toward the default note,
     # never an error — doctor is read-only diagnostics).
@@ -4677,7 +4686,7 @@ def _check_session_retention(home: Path) -> dict:
             "Claude Code transcript retention is unset (or unreadable/invalid), so the "
             "30-day default applies. Only matters if you want historical "
             "transcript mining; to extend it, set "
-            '{"cleanupPeriodDays": <larger int>} in ~/.claude/settings.json.',
+            f'{{"cleanupPeriodDays": <larger int>}} in {settings_file}.',
             cleanup_period_days=None,
             configured=False,
             default=30,
@@ -4690,7 +4699,7 @@ def _check_session_retention(home: Path) -> dict:
             f"Claude Code deletes transcripts after {days} day(s) ({source}) — "
             "default-like retention. Only matters if you want historical "
             "transcript mining; to extend it, raise cleanupPeriodDays in "
-            "~/.claude/settings.json.",
+            f"{settings_file}.",
             cleanup_period_days=days,
             configured=True,
             default=30,

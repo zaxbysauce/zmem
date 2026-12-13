@@ -121,7 +121,6 @@ class DoctorCodexOnlyTest(unittest.TestCase):
             "ZMEM_MODEL_AUTODOWNLOAD": "0",
         })
         self.assertNotIn("CLAUDE_CONFIG_DIR", child_env)
-        self.assertEqual(doctor._effective_claude_config_dir(self.home), config)
         hostile = self.tmp / "hostile-relocated"
         hostile.mkdir()
         (hostile / "plugins").mkdir()
@@ -145,11 +144,44 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         retention = next(check for check in report["checks"]
                          if check["id"] == "session-retention")
         self.assertNotEqual(retention["status"], "skip", retention)
+        # Plan-critic PC-9: the advice names the file that was inspected, not
+        # the default location the relocated install does not read.
+        self.assertIn(str(relocated / "settings.json"), retention["summary"], retention)
+        self.assertNotIn("~/.claude/settings.json", retention["summary"], retention)
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(relocated)}):
             registries = doctor._check_plugin_registries(self.home, REPO_ROOT)
-        rendered = json.dumps(registries)  # paths are display-formatted
-        self.assertIn("relocated-sibling", rendered)
-        self.assertIn("installed_plugins.json", rendered)
+        registry_checks = registries["details"]["registries"]  # keyed by host
+        claude_registry = str(relocated / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks["claude"]["path"], claude_registry, registries)
+        zcode_registry = str(self.home / ".zcode" / "cli" / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks["zcode"]["path"], zcode_registry, registries)
+
+    def test_default_root_advice_keeps_the_default_location(self):
+        config = self.home / ".claude"
+        config.mkdir()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertEqual(doctor._effective_claude_config_dir(self.home), config)
+            retention = doctor._check_session_retention(self.home)
+        self.assertEqual(retention["status"], "pass", retention)
+        self.assertIn("~/.claude/settings.json", retention["summary"], retention)
+
+    def test_ambient_override_does_not_leak_into_shared_builder(self):
+        # The in-process assertion that the shared child environment drops
+        # CLAUDE_CONFIG_DIR must hold under an ambient override as well.
+        config = self.home / ".claude"
+        config.mkdir()
+        builder = DoctorCliTest.__new__(DoctorCliTest)
+        builder.home = self.home
+        builder.bin = self.tmp / "bin"
+        builder.bin.mkdir()
+        hostile = self.tmp / "hostile-relocated"
+        hostile.mkdir()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(hostile)}):
+            child_env = builder._base_env()
+            effective = doctor._effective_claude_config_dir(self.home)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", child_env)
+        self.assertEqual(effective, hostile)
 
 
 if __name__ == "__main__":

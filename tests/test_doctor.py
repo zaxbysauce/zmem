@@ -3389,9 +3389,50 @@ class DoctorInstallSkewTest(unittest.TestCase):
                 cwd=str(self.project),
                 check=True,
             )
+        # Plan-critic PC-8 (#392): these unit calls read the process
+        # environment, and the Claude-scoped checks follow CLAUDE_CONFIG_DIR;
+        # an ambient override would move them off the scratch fixtures.
+        from unittest import mock
+
+        self._mock = mock
+        self._claude_override = mock.patch.dict(os.environ)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
     def tearDown(self):
+        self._claude_override.__exit__(None, None, None)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_relocated_claude_root_is_inspected_in_process(self):
+        # Phase 4.2 sweep (plan-critic PC-10): the install-skew targets follow
+        # CLAUDE_CONFIG_DIR, so a relocated registry is read although the
+        # scratch HOME has no .claude directory, and the ZCode target stays.
+        doctor = self._doctor()
+        relocated = self.tmp / "relocated-claude"
+        registry = relocated / "plugins" / "installed_plugins.json"
+        registry.parent.mkdir(parents=True)
+        shutil.copy(
+            INSTALL_SKEW_FIXTURES / "claude" / "plugins" / "installed_plugins.json",
+            registry,
+        )
+        self.assertFalse((self.home / ".claude").exists())
+        with self._mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(relocated)}):
+            checks = doctor._host_install_checks(self.home, self.project, self.repo)
+        dupes = [c for c in checks if c.get("id") == "duplicate-install"]
+        self.assertEqual(len(dupes), 1, checks)
+        self.assertIn("ids=zmem@primary,zmem@secondary", dupes[0]["summary"], dupes[0])
+        registry_checks = {
+            c["details"]["host"]: c["details"]["path"]
+            for c in checks if c.get("id") == "host-registry"
+        }
+        # The relocated registry is the one inspected: its entries are read
+        # (hence the duplicate finding above) and any registry finding names
+        # it; the ZCode target stays under the scratch HOME.
+        claude_registry = str(relocated / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks.get("claude"), claude_registry, registry_checks)
+        zcode_registry = str(self.home / ".zcode" / "cli" / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks.get("zcode"), zcode_registry, registry_checks)
+        for path in registry_checks.values():
+            self.assertFalse(path.startswith(str(self.home / ".claude")), registry_checks)
 
     def _write_fake_tools(self):
         node = self.bin / "node.cmd"
