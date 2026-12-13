@@ -3360,18 +3360,12 @@ def _cmd_session_register(args) -> None:
     process), so in that state the registry line is simply absent, which is the
     same outcome as the file being unwritable.
     """
-    # The rc-0 contract is unconditional: resolving the data dir can raise
-    # (a misconfigured ZMEM_DATA naming a regular file raises StoreConfigError,
-    # a ValueError) and a host session start must never see that as a failure.
-    try:
-        data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
-                    else _injection_data_dir(None))
-        ops_dir = os.path.join(data_dir, "ops")
-        registered = _session_registry.register_session(
-            ops_dir, args.session_id, args.host)
-        registry = _session_registry.registry_path(ops_dir)
-    except Exception:  # noqa: BLE001 - best-effort verb must always exit 0
-        registered, registry = False, ""
+    data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
+                else _injection_data_dir(None))
+    ops_dir = os.path.join(data_dir, "ops")
+    registered = _session_registry.register_session(
+        ops_dir, args.session_id, args.host)
+    registry = _session_registry.registry_path(ops_dir)
     print(json.dumps({"ok": True, "registered": bool(registered),
                       "session_id": args.session_id,
                       "host": args.host,

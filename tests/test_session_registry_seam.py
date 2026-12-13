@@ -270,3 +270,14 @@ class PayloadSeamTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_deeply_nested_registry_line_fails_closed(tmp_path):
+    """RR-06: json.loads on a deeply nested line raises RecursionError, which is
+    not a ValueError. It must be a refusal, never a traceback out of the gate."""
+    from storelib import session_registry
+
+    registry = tmp_path / "ops" / "sessions.jsonl"
+    registry.parent.mkdir(parents=True)
+    registry.write_text("[" * 20000 + chr(10), encoding="utf-8")
+    assert session_registry.session_verified(
+        str(registry), "host-session") is False

@@ -54,22 +54,50 @@ def test_opencode_registration_uses_the_host_observed_id():
         "the tool call site must pass the runtime ctx id, not args"
     )
     for wrong in ("registerSession(args.session_id",
-                  "registerSession(args.sessionId"):
+                  "registerSession(args.sessionId",
+                  "registerSession((ctx && ctx.sessionID) || args"):
         assert wrong not in OPENCODE, (
             "a model-supplied id must never reach the registry write: "
             + wrong
         )
 
 
-def test_opencode_spawn_is_bounded_and_does_not_pin_the_host():
+def _opencode_identity_helper() -> str:
     helper = OPENCODE[OPENCODE.index("function registerSession("):]
-    helper = helper[: helper.index("\n}\n") + 3]
-    assert "unref" in helper, (
-        "the identity child must be unref'd, otherwise the opencode host process "
-        "cannot exit until the python child does"
+    return helper[: helper.index("\n}\n") + 3]
+
+
+def test_opencode_spawn_is_bounded_and_does_not_pin_the_host():
+    helper = _opencode_identity_helper()
+    # Exact receivers: a bare "unref" token is satisfied by any of the three
+    # unrefs in this helper, so deleting the one that unpins the host (the
+    # child) or the piped stdout would otherwise stay green.
+    assert "child.unref()" in helper, (
+        "the identity child itself must be unref'd, otherwise the opencode "
+        "host process cannot exit until the python child does"
     )
-    assert "IDENTITY_WRITE_TIMEOUT_MS" in helper and "child.kill()" in helper, (
-        "the identity child must be bounded by a deadline and killed at it"
+    assert "child.stdout.unref" in helper, (
+        "unref'ing the child does not release a piped stdio handle"
+    )
+    assert "deadline.unref" in helper
+    assert "IDENTITY_WRITE_TIMEOUT_MS" in helper
+    assert "child.kill()" in helper[helper.index("setTimeout"):], (
+        "the kill must sit inside the deadline callback, not merely appear"
+    )
+
+
+def test_opencode_reads_the_receipt_after_stdio_closes():
+    helper = _opencode_identity_helper()
+    assert 'child.on("close"' in helper, (
+        "the receipt must be parsed on `close`; `exit` can fire before "
+        "stdout drains, which un-latches a successful write"
+    )
+
+
+def test_hermes_latch_is_bounded():
+    assert "len(_REGISTERED_SESSION_IDS) > 512" in HERMES, (
+        "a long-lived gateway registers one id per session; the latch must "
+        "be bounded or it grows for the process lifetime"
     )
 
 

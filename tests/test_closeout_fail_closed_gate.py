@@ -248,6 +248,17 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", body["hint"])
         self.assertFalse(_marker(self.tmp, self.sid, ".closeout").exists())
 
+    def test_unverified_id_and_owed_steps_name_both_causes(self):
+        # RR-05: an id gap must never hide a fixable gap. With receipts owed
+        # AND an unregistered id, the hint has to name the steps first and the
+        # identity blocker after them.
+        _register_session(self.tmp, "some-other-session")
+        p = _ack(self.tmp, self.sid)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        hint = json.loads(p.stdout)["hint"]
+        self.assertIn("closeout-step receipts", hint)
+        self.assertIn("not in the session registry", hint)
+
     def test_registered_real_session_ack_succeeds_verified(self):
         _register_session(self.tmp, self.sid)
         _all_required_receipts(self.tmp, self.sid)
@@ -579,7 +590,11 @@ class CloseoutGateScriptTest(unittest.TestCase):
             p.returncode, 0,
             "the fourth identity refusal must degrade to advisory instead of "
             f"blocking forever: {p.stdout + p.stderr}")
-        self.assertIn("degrading to advisory", (p.stderr or "").lower())
+        advisory = (p.stderr or "").lower()
+        self.assertIn("degrading to advisory", advisory)
+        self.assertIn("session registry", advisory, (
+            "the advisory line must still name the identity cause, not drop it"
+        ))
 
 
 if __name__ == "__main__":
