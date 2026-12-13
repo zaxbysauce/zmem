@@ -428,7 +428,8 @@ async function install_release_contract() {
   const releaseJson = await readJson(path.join(repo, 'release-manifest.json'));
   const releaseVersion = (releaseJson && releaseJson.version) || null;
   const files = ['plugin.json', 'package.json', 'package-lock.json', 'index.mjs',
-    'launcher.mjs', 'identity.mjs', 'tools.mjs', 'capture.mjs', 'canary.mjs'];
+    'launcher.mjs', 'identity.mjs', 'tools.mjs', 'capture.mjs', 'canary.mjs',
+    'report-scrub.mjs'];
   const filesPresent = {};
   for (const f of files) filesPresent[f] = existsSync(path.join(pluginDir, f));
   // Profile simulation THROUGH THE SHIPPED install.mjs exports (the
@@ -442,6 +443,7 @@ async function install_release_contract() {
   let uninstallRetained = false;
   let installModuleUsed = false;
   let operatorPatchSurvived = null;
+  let shippedScrubberInstalled = null;
   const installer = await import(pathToFileURL(
     path.join(pluginDir, 'install.mjs')).href).catch(() => null);
   try {
@@ -483,6 +485,9 @@ async function install_release_contract() {
       const up = installer.upgrade(profile, pluginDir);
       operatorPatchSurvived = Boolean(up && up.ok
         && (up.preserved || []).includes('operator-patch.json'));
+      shippedScrubberInstalled = Boolean(up && up.ok
+        && !(up.preserved || []).includes('report-scrub.mjs')
+        && existsSync(path.join(copy, 'report-scrub.mjs')));
     }
     // Fake upgrade: bump ONLY the profile copy's version. The canonical
     // release surface must never move (upgrade stays inside the profile).
@@ -527,7 +532,7 @@ async function install_release_contract() {
     peerDependencies: (packageJson && packageJson.peerDependencies) || null,
     dependencies: (packageJson && packageJson.dependencies) || null,
     filesPresent, profileOk, upgradeOk, uninstallRetained,
-    installModuleUsed, operatorPatchSurvived,
+    installModuleUsed, operatorPatchSurvived, shippedScrubberInstalled,
     activationState, driftCovered: null,
   };
 }
