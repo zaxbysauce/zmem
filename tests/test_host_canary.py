@@ -1042,30 +1042,72 @@ class CanaryHelperUnitTest(unittest.TestCase):
 
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set()))
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0))
-        (ops / "fixture.ledger").write_text("fixture\n", encoding="utf-8")
+        segment = ops / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
+        segment.write_text('{"id": "m1", "moment": "session_start"}\n',
+                           encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {"fixture.ledger"}))
-        decisions.write_text("delivered\n", encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {"fixture.ledger"}))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
+        decisions.write_text(
+            "[1] zmem-hook status=injected reason=ok ids=['m1'] all=['m1']\n",
+            encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
 
-    def test_session_registry_alone_is_not_hermes_delivery(self):
-        # The Hermes provider hook registers the session identity before it
-        # honours the inject kill switch, so ops/sessions.jsonl appears on a
-        # probe that delivered nothing. Identity is not delivery.
+    def test_telemetry_alone_is_not_hermes_delivery(self):
+        # Plan-critic PC-25 and PC-26: a Hermes probe that reaches no delivery
+        # path still writes under ops/ and to the decision log. The session
+        # registry is written before the inject kill switch is honoured, a
+        # tool call appends operation-ring entries with no injection gate, and
+        # the session-start tool logs status=silent when injection is off.
+        # Delivery evidence is affirmative: an injected decision line with at
+        # least one id, or a delivery ledger holding rows.
         mod = self._load()
-        data_dir = self._data_dir("hermes-registry-only")
+        data_dir = self._data_dir("hermes-telemetry-only")
         ops = data_dir / "ops"
         ops.mkdir(parents=True)
         decisions = data_dir / "zmem-decisions.log"
-        (ops / "sessions.jsonl").write_text('{"session_id": "fixture"}\n',
-                                            encoding="utf-8")
+        ring = "%s.log" % ("c" * 64)
+        telemetry = {
+            "sessions.jsonl": '{"session_id": "fixture"}\n',
+            ring: '{"op": "append"}\n',
+            "%s.delivery-ended" % ("a" * 32): "1\n",
+            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "staged"}\n',
+            "%s.ledger" % ("a" * 32): "[]\n",
+            "%s.ledger.seg.%s" % ("a" * 32, "e" * 32): "\n",
+        }
+        for name, body in telemetry.items():
+            (ops / name).write_text(body, encoding="utf-8")
+        decisions.write_text(
+            "[1] zmem-hook status=silent reason=inject-disabled ids=[] all=[]\n",
+            encoding="utf-8")
 
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0))
-        (ops / "fixture.ledger").write_text("fixture\n", encoding="utf-8")
+        for baseline in (set(), None, {ring}):
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, baseline),
+                             baseline)
+
+        # A real ledger row under the base ledger is delivery.
+        (ops / ("%s.ledger" % ("a" * 32))).write_text(
+            '[{"id": "m1", "moment": "session_start", "ts": 1, "text": "x"}]\n',
+            encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        # A baseline taken after the registry write still counts the ledger.
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {"sessions.jsonl"}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0))
+        ledger = "%s.ledger" % ("a" * 32)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger}))
+
+        # Only a decision line written after the baseline counts, and only an
+        # injected one: a silent line already in the log is not re-read.
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[2] zmem-hook status=injected reason=omitted "
+                         "ids=[] all=['m1']\n")
+        pre_size = decisions.stat().st_size
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[3] zmem-hook status=injected reason=ok "
+                         "ids=['m1', 'm2'] all=['m1', 'm2']\n")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, pre_size, {ledger}))
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[4] zmem-hook status=silent reason=disabled "
+                         "ids=[] all=[]\n")
+        self.assertFalse(mod._delivery_evidence(
+            data_dir, decisions, decisions.stat().st_size, {ledger}))
 
     def test_lane_changes_only_canary_inventory(self):
         """Issue #96 AC6: only the allowed canary-data paths change across a

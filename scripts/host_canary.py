@@ -1793,37 +1793,68 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
               "surfaces only", **base)
 
 
-def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
-    """Store-side proof the hermes probe reached zmem: a fresh decision line
-    or a delivery-ledger artifact NEWLY written under the isolated data dir
-    (``pre_ops`` is the ops/ listing captured before the probe ran, so stale
-    files from a reused data dir never count as fresh evidence)."""
+# Affirmative delivery evidence, by name and content (delivery_ledger.py):
+# the per-session ledger ``<sha256(session_id)[:32]>.ledger`` and the JSONL
+# segments ``record()`` publishes, ``<hash>.ledger.seg.<hex>``.
+_DELIVERY_LEDGER_NAME = re.compile(r"^[0-9a-f]{32}\.ledger$")
+_DELIVERY_SEGMENT_NAME = re.compile(r"^[0-9a-f]{32}\.ledger\.seg\.[0-9a-f]+$")
+# A decision line that injected at least one memory: ``zmem-hook
+# status=injected ... ids=[...]``. A silent or disabled line is telemetry.
+_INJECTED_DECISION = re.compile(r"zmem-hook status=injected (?![^\n]*\bids=\[\])")
+
+
+def _holds_delivery(path):
+    """True when an ops/ file is a delivery ledger holding at least one
+    delivered memory row."""
     try:
-        if decisions.is_file() and decisions.stat().st_size > pre_size:
-            return True
-        ops = Path(data_dir) / "ops"
-        if ops.is_dir():
-            # Opening the store can create or rotate timing artifacts even
-            # when the probe never reaches a delivery path. The session
-            # identity registry is written by the host-level session event
-            # before the inject kill switch, so it appears even when nothing
-            # was injected: identity is not delivery.
-            current = {
-                p.name for p in ops.iterdir()
-                if p.name not in {"store-open.jsonl", "store-open.jsonl.1",
-                                  ".store-open.lock", "sessions.jsonl"}
-                and not p.name.startswith(".store-open.lock.")
-            }
-            if pre_ops is None:
-                # No baseline captured (legacy caller): any content counts,
-                # but this branch is only used before the probe baselines.
-                if current:
-                    return True
-            elif current - pre_ops:
-                return True
-    except OSError:
+        name = path.name
+        if _DELIVERY_SEGMENT_NAME.match(name):
+            with path.open("rb") as handle:
+                return any(line.strip() for line in handle)
+        if _DELIVERY_LEDGER_NAME.match(name):
+            rows = json.loads(path.read_text(encoding="utf-8"))
+            return isinstance(rows, list) and len(rows) > 0
+    except (OSError, UnicodeError, ValueError):
         pass
     return False
+
+
+def _fresh_injected_decision(decisions, pre_size):
+    """True when the decision log grew past ``pre_size`` with a line that
+    says a memory was injected."""
+    try:
+        with decisions.open("rb") as handle:
+            handle.seek(pre_size)
+            fresh = handle.read()
+    except OSError:
+        return False
+    return any(_INJECTED_DECISION.search(line)
+               for line in fresh.decode("utf-8", errors="replace").splitlines())
+
+
+def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
+    """Store-side proof the hermes probe delivered a memory: a fresh decision
+    line that reports an injection, or a delivery-ledger file holding rows
+    that is NEW under the isolated data dir (``pre_ops`` is the ops/ listing
+    captured before the probe ran, so stale files from a reused data dir never
+    count as fresh evidence).
+
+    Only those two shapes count. A probe that reaches no delivery path still
+    writes under the same directories: store-open timing, the session identity
+    registry, operation-ring ``.log`` entries, lifecycle markers, and a
+    ``status=silent`` decision line when injection is disabled. An open-ended
+    "any new file" rule counted those as delivery."""
+    if _fresh_injected_decision(decisions, pre_size):
+        return True
+    ops = Path(data_dir) / "ops"
+    try:
+        if not ops.is_dir():
+            return False
+        names = [entry.name for entry in ops.iterdir()
+                 if pre_ops is None or entry.name not in pre_ops]
+    except OSError:
+        return False
+    return any(_holds_delivery(ops / name) for name in names)
 
 
 def _hermes_log_wrapped(hermes_home):
