@@ -235,6 +235,20 @@ def selected_embedding():
     return provider
 
 
+def _document_text(value):
+    """Embed the screened meaning of a knowledge pointer, never its hash or vault body."""
+    if (isinstance(value, str) and len(value) <= 16384
+            and value.startswith('{"date":') and '"logical_id":"knowledge:' in value):
+        from storelib.knowledge import parse_payload, parse_ref
+        pointer = parse_payload(value)
+        if pointer and pointer["verified"]:
+            _, key = parse_ref(pointer["logical_id"])
+            title = key.replace("/", " ").replace("-", " ")
+            summary = pointer["summary"]
+            return title if summary == f"knowledge note {key}" else f"{summary}\n{title}"
+    return value
+
+
 def _inputs(space, kind, items):
     if not isinstance(items, (list, tuple)) or not 1 <= len(items) <= MAX_BATCH:
         raise ProviderInputError("provider batch exceeds its input limit")
@@ -254,7 +268,8 @@ def _inputs(space, kind, items):
     prefix = space.query_instruction if kind == "query" else space.document_instruction
     # Match the normal store's accepted text while bounding model input before
     # adding instructions. This is shared by writes, queries, and rebuilds.
-    return [prefix + text(value) for value in items]
+    return [prefix + text(_document_text(value) if kind == "document" else value)
+            for value in items]
 
 
 def _float(value):

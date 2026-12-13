@@ -9,6 +9,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Knowledge captures now check the vector index before committing. Managed
+  search embeds the summary and readable note key. Default semantic recall
+  can return verified knowledge references while retaining their untrusted
+  label, original confidence and explicit caller filters.
+
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line
   paste marker. A correction or decision survives through its last complete
   sentence when that sentence qualifies on its own. An unpunctuated

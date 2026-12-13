@@ -935,9 +935,22 @@ def _expand_namespace_aliases(conn: sqlite3.Connection, namespace: str | None) -
                 aliases.add(old_ns)
     return list(aliases)
 
+def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
+    """Only the knowledge writer's live, verified reference can cross the default floor."""
+    from storelib import knowledge
+
+    if (row["type"] != knowledge.POINTER_TYPE or row["tags"] != knowledge.POINTER_TAG
+            or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
+            or row["confidence"] != 0.2 or not knowledge.is_pointer_ref(row["source_ref"])):
+        return False
+    payload = knowledge.parse_payload(row["content"])
+    return bool(payload and payload["verified"] and payload["logical_id"] == row["source_ref"])
+
+
 def _fetch_by_ids(
     conn: sqlite3.Connection, ids: list[str], namespaces: list[str] | None, floor: float,
     as_of: str | None = None,
+    *, knowledge_hits: set[str] | None = None,
 ) -> list:
     """Fetch full memory rows for a list of IDs, applying the same filters as recall.
 
@@ -964,6 +977,12 @@ def _fetch_by_ids(
     params.extend(as_of_params)
     live_clause = "" if as_of else "AND superseded_at IS NULL"
     params.append(floor)
+    # Only broaden the bounded fused-id lookup, never the FTS, graph or recent
+    # candidate generators. Validate the closed pointer payload before scoring.
+    pointer_clause = (
+        "OR (superseded_at IS NULL AND tags='knowledge' AND confidence=0.2)"
+        if knowledge_hits else ""
+    )
     sql = f"""
         SELECT id, namespace, type, content, tags, source_ref,
                source_hash, confidence, signal, valid_from,
@@ -976,11 +995,15 @@ def _fetch_by_ids(
           {ns_clause}
           {as_of_clause}
           {live_clause}
-          AND confidence >= ?
+          AND (confidence >= ? {pointer_clause})
     """
     rows = conn.execute(sql, params).fetchall()
     # Preserve the fused order (IN clause does not guarantee order).
-    row_map = {r["id"]: r for r in rows}
+    row_map = {
+        r["id"]: r for r in rows
+        if r["confidence"] >= floor
+        or (knowledge_hits and r["id"] in knowledge_hits and _verified_knowledge_hit(r))
+    }
     return [row_map[mid] for mid in ids if mid in row_map]
 
 
@@ -1894,7 +1917,14 @@ def _recall_one_tier(
                           - set(vec_fused) - set(ent_fused)
                           - set(temporal_fused))
         rrf_pos = {mid: i for i, mid in enumerate(fused_ids, 1)}
-        rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of)
+        # A verified note is useful as a reference, not as a trusted assertion.
+        # Preserve its signal, taint and the caller's explicit floor.
+        knowledge_hits = (
+            {mid for mid in vec_fused if vec_sim_map.get(mid, 0.0) > 0}
+            if min_confidence is None else None
+        )
+        rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of,
+                             knowledge_hits=knowledge_hits)
     else:
         rrf_pos = {}
         graph_only_ids = set()
@@ -2043,6 +2073,16 @@ def _recall_one_tier(
         score = compute_score(row_fields, fts_r, now_epoch, vec_sim=vsim,
                               relevance=rel, weights=weights, moment=moment,
                               lane=lane, vocab=_tier_vocab)
+        # A pointer is a reference rather than a factual assertion. Let a
+        # strong semantic match compete with high-confidence graph neighbors
+        # without raising stored confidence or bypassing the trust discount.
+        if (min_confidence is None and weights is None and cos_leg
+                and r["id"] in vec_ids and _verified_knowledge_hit(r)):
+            reference_score = cos_leg * trust
+            if moment is not None:
+                reference_score *= type_preference(
+                    r["type"], moment=moment, lane=lane, vocab=_tier_vocab)
+            score = max(score, reference_score)
         norm_map[r["id"]] = r["content_norm"] or ""
         scored.append((score, {
             "id": r["id"],
@@ -3974,8 +4014,8 @@ def _recall_memory_impl(
     no-op). ``--hybrid`` remains an alias of the auto default for back-compat
     with existing docs, scripts, and tests.
 
-    Confidence is still a hard floor (high-precision-first principle): memories
-    below CONFIDENCE_FLOOR (or min_confidence) are dropped before scoring.
+    Explicit min_confidence is a hard floor. The default also admits verified
+    knowledge references with a positive vector match, retaining their taint.
 
     ``weights`` (issue #64, 9.6): internal keyword for the tune-weights
     evaluator — an optional {"bm25","confidence","recency","popularity"}
@@ -5096,7 +5136,15 @@ def _explain_verdict_for_target(
                 "detail": {"superseded_at": row["superseded_at"],
                            "successor_id": _successor_id(conn, mid)}}
     floor = min_confidence if min_confidence is not None else CONFIDENCE_FLOOR
-    if (row["confidence"] or 0.0) < floor:
+    if (row["confidence"] or 0.0) < floor and not (
+        min_confidence is None and (
+            scoped_tier_for_id or any(r["id"] == mid for r in presented)
+            or any(r["id"] == mid for r, _ in omitted)
+            or any(r["id"] == mid for _, r in project_deep + global_deep)
+            or mid in (selective_rejected or {}) or mid in (margin_pruned or {})
+            or mid in (budget_rejected or {})
+        )
+    ):
         return {"id": mid, "reason": "below_floor", "rank": None, "score": None,
                 "detail": {"confidence": row["confidence"], "floor": floor}}
     for rank, r in enumerate(presented, start=1):

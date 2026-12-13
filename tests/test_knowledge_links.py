@@ -340,6 +340,50 @@ class LinkPointerCasTest(_StoreTestCase):
         self.assertEqual(len(rows), 1)
         return rows[0]["id"]
 
+    def test_existing_store_loads_vec_on_the_writer_connection(self):
+        from unittest.mock import patch
+        from storelib import knowledge
+        import sqlite3
+
+        # Model an existing virtual table on a fresh connection even on
+        # test hosts without sqlite-vec installed.
+        class Writer(sqlite3.Connection):
+            ready = False
+
+            def execute(self, sql, *args):
+                if "FROM memory_vec" in sql and not self.ready:
+                    raise sqlite3.OperationalError("no such module: vec0")
+                return super().execute(sql, *args)
+
+        conn = sqlite3.connect(":memory:", factory=Writer)
+        self.addCleanup(conn.close)
+        self.assertFalse(knowledge._pointer_index_available(conn))
+        conn.execute("CREATE TABLE memory_vec(memory_id TEXT, embedding BLOB)")
+        with patch.object(_schema, "_load_vec", side_effect=lambda c: setattr(c, "ready", True)) as load:
+            self.assertTrue(knowledge._pointer_index_available(conn))
+            self.assertTrue(knowledge._pointer_index_available(conn))
+            load.assert_called_once_with(conn)
+        conn.execute("CREATE TABLE memory(id TEXT, embedding BLOB)")
+        conn.execute("INSERT INTO memory VALUES ('a', X'01')")
+        with self.assertRaises(sqlite3.OperationalError):
+            knowledge._verify_pointer_index(conn, "a")
+        conn.execute("INSERT INTO memory_vec VALUES ('a', X'01')")
+        knowledge._verify_pointer_index(conn, "a")
+
+    def test_index_failure_rolls_back_pointer_advance(self):
+        import sqlite3
+        from unittest.mock import patch
+        from storelib import knowledge
+        old = self._link()["row_id"]
+        failure = sqlite3.OperationalError("knowledge vector index write failed")
+        present = knowledge._pointer_index_available(self.conn)
+        with patch.object(knowledge, "_pointer_index_available", side_effect=[present, True]), \
+                patch.object(knowledge, "_verify_pointer_index", side_effect=failure):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "index write failed"):
+                self._link(version=2, full_sha256=self.d2, expected_row_id=old)
+        self.assertEqual(self._current_row_id(), old)
+        self.assertFalse(self.conn.in_transaction)
+
     def test_initial_create_mints_verified_pointer_row(self):
         out = self._link()
         self.assertEqual(out["status"], "created")
@@ -358,6 +402,60 @@ class LinkPointerCasTest(_StoreTestCase):
         self.assertEqual(ptr.full_sha256, self.d1)
         self.assertEqual(ptr.locator, _documents.version_locator(KEY, self.d1))
         self.assertTrue(self.conn.in_transaction is False)
+
+    def test_managed_embedding_uses_screened_summary_not_hash(self):
+        from managed_provider import _inputs
+        from types import SimpleNamespace
+        space = SimpleNamespace(document_instruction="", query_instruction="")
+        self._link()
+        body = _live_rows(self.conn, self.ns, self.ref)[0]["content"]
+        self.assertEqual(_inputs(space, "document", [body, "plain"]),
+                         ["deploy runbook\nrunbooks deploy window", "plain"])
+        self.assertEqual(_inputs(space, "query", [body]), [body])
+        demoted = demote_imported_payload(body)
+        self.assertEqual(_inputs(space, "document", [demoted]), [demoted])
+
+    def test_default_semantic_recall_preserves_pointer_confidence_and_scope(self):
+        from unittest.mock import patch
+        from storelib import recall
+        import time
+
+        mid = self._link()["row_id"]
+
+        def matches(floor=None, distance=0.1, namespace=None):
+            with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "minilm",
+                                         "ZMEM_EMBEDDING_WORKER": "0"}), \
+                    patch.object(_schema, "require_embedding_space", return_value=None), \
+                    patch.object(recall, "_embeddings") as model, \
+                    patch.object(recall, "_vec_knn_in_namespace",
+                                 return_value=[(mid, distance)]):
+                model.is_available.return_value = True
+                model.embed_text.return_value = b"query"
+                return [r for _, r in recall._recall_one_tier(
+                    self.conn, query="shipping checklist", ns_list=[namespace or self.ns],
+                    limit=5, min_confidence=floor, hybrid=True, now_epoch=time.time(),
+                ) if r["id"] == mid]
+
+        hit, = matches()
+        self.assertGreaterEqual(hit["_score"], 0.9)
+        self.assertEqual((hit["confidence"], hit["taint"], hit["signal"]),
+                         (0.2, "untrusted_tool", "none"))
+        self.assertEqual(matches(floor=0.25), [])
+        self.assertEqual(matches(namespace=_ns()), [])
+        self.assertEqual(matches(distance=1.0), [])
+        self.assertEqual(len(matches(floor=0)), 1)
+        original = _live_rows(self.conn, self.ns, self.ref)[0]["content"]
+        self.conn.execute("SAVEPOINT negative_cases")
+        try:
+            for body in ("ordinary memory", demote_imported_payload(original)):
+                self.conn.execute("UPDATE memory SET content=? WHERE id=?", (body, mid))
+                self.assertEqual(matches(), [])
+            self.conn.execute("UPDATE memory SET content=?, source_ref=? WHERE id=?",
+                              (original, make_source_ref(TARGET, "other/key"), mid))
+            self.assertEqual(matches(), [])
+        finally:
+            self.conn.execute("ROLLBACK TO negative_cases")
+            self.conn.execute("RELEASE negative_cases")
 
     def test_initial_create_refused_when_verified_pointer_exists(self):
         first = self._link()

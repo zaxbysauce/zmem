@@ -596,6 +596,41 @@ def quarantine_pointer_row(
     return n == 1
 
 
+def _pointer_index_available(conn: sqlite3.Connection) -> bool:
+    """Existing-only knowledge writers bypass schema.connect's vec0 setup."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+    ).fetchone() is None:
+        return False  # A store created without the optional native index.
+    try:
+        conn.execute("SELECT memory_id FROM memory_vec LIMIT 0")
+    except sqlite3.OperationalError as exc:
+        if "no such module: vec0" not in str(exc):
+            raise
+        from storelib import schema
+        try:
+            schema._load_vec(conn)
+        except (ImportError, AttributeError, OSError) as cause:
+            raise sqlite3.OperationalError("cannot load existing knowledge vector index") from cause
+        finally:
+            if hasattr(conn, "enable_load_extension"):
+                conn.enable_load_extension(False)
+        conn.execute("SELECT memory_id FROM memory_vec LIMIT 0")
+    return True
+
+
+def _verify_pointer_index(conn: sqlite3.Connection, mid: str) -> None:
+    """Reject a partial write before committing the pointer or releasing its savepoint."""
+    vector = conn.execute("SELECT embedding FROM memory WHERE id=?", (mid,)).fetchone()[0]
+    if vector is None:
+        return
+    rows = conn.execute(
+        "SELECT embedding FROM memory_vec WHERE memory_id=? LIMIT 2", (mid,)
+    ).fetchmany(2)
+    if len(rows) != 1 or rows[0][0] != vector:
+        raise sqlite3.OperationalError("knowledge vector index did not persist the embedding")
+
+
 def _tombstone_pointer_rows(
     conn: sqlite3.Connection, row_ids: list[str], *, reason: str, tx_now: str,
 ) -> int:
@@ -611,10 +646,8 @@ def _tombstone_pointer_rows(
         )
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
         n += cur.rowcount
-        try:
+        if _pointer_index_available(conn):
             conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
-        except sqlite3.OperationalError:
-            pass  # vec0 table not available
     return n
 
 
@@ -889,6 +922,7 @@ def link_pointer(
             full_sha256=fields["full_sha256"], summary=fields["summary"],
             date=fields["date"], verified=True,
         )
+        indexed = _pointer_index_available(conn)
         try:
             result = _write.add_memory(
                 conn,
@@ -919,6 +953,8 @@ def link_pointer(
                 ) from exc
             raise
         new_id = str(result)
+        if indexed:
+            _verify_pointer_index(conn, new_id)
 
         if started_tx:
             _write._commit(conn)
