@@ -4163,21 +4163,46 @@ class ZmemMemoryProvider(MemoryProvider):
 
     # -- tools --------------------------------------------------------------
 
-    def _prefetch_ack_state(self) -> tuple[bool, Optional[Callable[..., Any]]]:
-        """Return initialization and ACK capability from one transport snapshot."""
+    def _prefetch_ack_state(
+        self,
+    ) -> tuple[bool, Any, Optional[Callable[..., Any]]]:
+        """Return the selected transport and ACK callable from one snapshot."""
         with self._turn_ticket_lock:
             if not self._initialized:
-                return False, None
+                return False, None, None
             if not self._remote_active():
-                return True, None
-            handler = getattr(self._transport, "prefetch_ack", None)
-            return True, handler if callable(handler) else None
+                return True, None, None
+            transport = self._transport
+            handler = getattr(transport, "prefetch_ack", None)
+            return True, transport, handler if callable(handler) else None
+
+    @staticmethod
+    def _prefetch_ack_supported(hello: Any) -> Optional[bool]:
+        """Return advertised ACK support, or None when hello is unavailable."""
+        if not isinstance(hello, dict) or hello.get("ok") is False:
+            return None
+        if "operations_version" not in hello and "operations" not in hello:
+            # Compatibility with legacy hubs: this capability is their only
+            # affirmative indication that reservation ACKs are supported.
+            capabilities = hello.get("capabilities")
+            if not isinstance(capabilities, list):
+                return None
+            return "prefetch-reservations" in capabilities
+        version = hello.get("operations_version")
+        if type(version) is not int or version != 1:
+            return None
+        operations = hello.get("operations")
+        if not isinstance(operations, dict):
+            return None
+        if "prefetch_ack" not in operations:
+            return False
+        return True if isinstance(operations["prefetch_ack"], dict) else None
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
         # Hosts can cache the initial list before initialize selects a
         # transport, so mark that schema as conditional. Once mode selection
         # completes, advertise ACK only when the chosen transport implements it.
-        initialized, ack_handler = self._prefetch_ack_state()
+        initialized, _transport_snapshot, ack_handler = self._prefetch_ack_state()
         schemas = [*_TOOL_SCHEMAS]
         if not initialized or ack_handler is not None:
             ack_schema = dict(_PREFETCH_ACK_SCHEMA)
@@ -4211,13 +4236,33 @@ class ZmemMemoryProvider(MemoryProvider):
         if tool_name == "zmem_session_start":
             return self._tool_session_start(args)
         if tool_name == "zmem_prefetch_ack":
-            _, ack_handler = self._prefetch_ack_state()
-            if ack_handler is None:
+            _, transport, ack_handler = self._prefetch_ack_state()
+            if transport is None or ack_handler is None:
                 return _tool_error("unsupported_mode")
             reservation = args.get("reservation")
             if not isinstance(reservation, str) or not re.fullmatch(r"[0-9a-f]{32}", reservation):
                 return _tool_error("Invalid prefetch reservation")
-            return json.dumps(ack_handler(reservation, deadline_ms=1000))
+            # Client support alone does not prove the selected hub supports
+            # ACK. Spend a bounded share of the existing RPC budget on hello,
+            # then give ACK only the remaining absolute-deadline budget.
+            deadline = time.monotonic() + 1.0
+            hello_handler = getattr(transport, "hello", None)
+            if not callable(hello_handler):
+                return _tool_error("unavailable")
+            hello_budget_ms = min(
+                250, max(1, int((deadline - time.monotonic()) * 1000)))
+            hello = hello_handler(deadline_ms=hello_budget_ms)
+            support = self._prefetch_ack_supported(hello)
+            if support is None:
+                return _tool_error("unavailable")
+            if not support:
+                return _tool_error("unsupported_mode")
+            _, selected_transport, _ = self._prefetch_ack_state()
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if selected_transport is not transport or remaining_ms <= 0:
+                return _tool_error("unavailable")
+            return json.dumps(ack_handler(
+                reservation, deadline_ms=remaining_ms))
         return _tool_error(f"Unknown tool: {tool_name}")
 
     def _tool_search(self, args: Dict[str, Any]) -> str:

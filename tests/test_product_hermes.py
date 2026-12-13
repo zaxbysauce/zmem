@@ -90,22 +90,47 @@ class ProductHermesTest(unittest.TestCase):
             {"committed": [], "duplicate": False, "expired": True},
         ]
         # Keep the real McpHttp ACK wrapper and replace only its wire call.
-        wire = Mock(side_effect=[*outcomes, asyncio.CancelledError()])
+        supported = {"operations_version": 1, "operations": {"prefetch_ack": {}}}
+        wire = Mock(side_effect=[
+            supported, outcomes[0],
+            supported, outcomes[1],
+            supported, outcomes[2],
+            supported, asyncio.CancelledError(),
+            {"operations_version": 1, "operations": {},
+             "capabilities": ["prefetch-reservations"]},
+            {"capabilities": ["prefetch-reservations"]}, outcomes[0],
+            {"ok": False, "reason": "deadline_exceeded"},
+        ])
         self.provider._transport._run_tool = wire
-        for expected in outcomes:
-            result = json.loads(self.provider.handle_tool_call(
+        self.assertIsNotNone(self._ack_schema(self.provider.get_tool_schemas()))
+        wire.assert_not_called()
+
+        def acknowledge():
+            return json.loads(self.provider.handle_tool_call(
                 "zmem_prefetch_ack", {"reservation": reservation}))
-            self.assertEqual(result, expected)
-        cancelled = json.loads(self.provider.handle_tool_call(
-            "zmem_prefetch_ack", {"reservation": reservation}))
+
+        for expected in outcomes:
+            self.assertEqual(acknowledge(), expected)
+        cancelled = acknowledge()
         self.assertFalse(cancelled["ok"])
         self.assertTrue(cancelled["reason"])
-        self.assertEqual(wire.call_count, 4)
-        for call in wire.call_args_list:
-            name, args = call.args
-            self.assertEqual(name, "prefetch_ack")
-            self.assertEqual(args["reservation"], reservation)
-            self.assertEqual(args["deadline_ms"], 1000)
+        self.assertEqual(acknowledge()["error"], "unsupported_mode")
+        self.assertEqual(acknowledge(), outcomes[0])
+        unavailable = acknowledge()
+        self.assertFalse(unavailable.get("ok", False))
+        self.assertTrue(unavailable.get("error") or unavailable.get("reason"))
+
+        requests = [call.args for call in wire.call_args_list]
+        self.assertEqual([name for name, _ in requests], [
+            "hello", "prefetch_ack", "hello", "prefetch_ack", "hello",
+            "prefetch_ack", "hello", "prefetch_ack", "hello", "hello",
+            "prefetch_ack", "hello",
+        ])
+        for name, args in requests:
+            self.assertGreaterEqual(args["deadline_ms"], 1)
+            self.assertLessEqual(args["deadline_ms"], 1000)
+            if name == "prefetch_ack":
+                self.assertEqual(args["reservation"], reservation)
 
 
 def _run_case(method_name):

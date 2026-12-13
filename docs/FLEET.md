@@ -825,14 +825,19 @@ grant permission. SQLite can advertise `list_memories`; PostgreSQL advertises
 resolve an uncertain outcome first. A null `deadline_ms` means no shared numeric
 limit is advertised.
 
-Hermes marks `zmem_prefetch_ack` conditional before transport selection. Cached
-schemas may outlast mode changes. Direct calls in the wrong mode return
-`unsupported_mode`; an eligible explicit remote call returns the authority result.
+Hermes marks `zmem_prefetch_ack` conditional when it has no negotiated server
+proof. Enumeration does not connect to the hub. An explicit remote ACK checks the
+hub's hello within the same request budget, then sends one ACK if supported.
+Version 1 operation discovery takes precedence over the legacy
+`prefetch-reservations` capability. An unsupported mode returns
+`unsupported_mode`; an unavailable hello does not send an ACK.
 
 Run `doctor.py --delivery --delivery-host claude --format json` for the latest
-observed delivery stage and ACK outcome. Confirmation establishes channel
-emission, and the authority outcome establishes credit. The diagnostic contains
-no memory or prompt content. It reports an observation limit for unobserved hosts.
+observed delivery stage, timings, and ACK outcome. Confirmation establishes
+channel emission, and the authority outcome establishes credit. This per-host
+record contains no memory or prompt content. It reports an observation limit
+for unobserved hosts. Host-ingestion evidence and per-turn receipt history
+remain in [#614](https://github.com/zaxbysauce/zmem/issues/614).
 
 ## PostgreSQL passive hub
 
