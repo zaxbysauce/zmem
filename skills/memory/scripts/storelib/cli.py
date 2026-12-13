@@ -3366,11 +3366,16 @@ def _cmd_session_register(args) -> None:
     registered = _session_registry.register_session(
         ops_dir, args.session_id, args.host)
     registry = _session_registry.registry_path(ops_dir)
-    print(json.dumps({"ok": True, "registered": bool(registered),
-                      "session_id": args.session_id,
-                      "host": args.host,
-                      "registry": registry},
-                     separators=(",", ":")) + "\n", end="")
+    try:
+        print(json.dumps({"ok": True, "registered": bool(registered),
+                          "session_id": args.session_id,
+                          "host": args.host,
+                          "registry": registry},
+                         separators=(",", ":")) + "\n", end="")
+    except OSError:
+        # A closed/full stdout must not turn a best-effort sidecar write
+        # into a non-zero exit; nothing consumes this receipt.
+        pass
 
 
 def _cmd_closeout_step(args) -> None:

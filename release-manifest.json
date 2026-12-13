@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "6803daabbcb0fd8fe6c1e3fd31aade0e187eba71b8a9f697eb7f4fa42701bb91",
+  "digest": "ac18123058187b0218d3eab6665724f2e79a5f7c97585cc35d17993f8a12816a",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -64,7 +64,7 @@
     "hooks/zmem-subagent-recall.sh": "6583c49f292b03b943e7501d7a000921fa8e99dce9a6958cfd2feae65fcb0474",
     "hooks/zmem-subagent-reflect.sh": "26f698c5269dea8b25737fde48b339f04311904e37dc332e48475c9ab1b2f9d3",
     "marketplace.json": "3a0d362b4ae1ad5aafc6fe2ee58ab189cf386d7500600562fbdef0a72d1ccd91",
-    "opencode-plugin/index.mjs": "f0dbc321900a30bd9477e2728a20592994d7c0b805c6c922d41af18397869bbc",
+    "opencode-plugin/index.mjs": "67bba8b4fa50a284e270ea79378eccce4cedf2f8e28a8352183339d4ce8207c9",
     "opencode-plugin/package-lock.json": "3518fc2cd434c8909cdb47e9d50f9568d0f953fbb6ea163dc7268830ab9f2b7a",
     "opencode-plugin/package.json": "5fcb406332a08ec3a02d225138c56888e8fded42592ec9956810e899c9ebd70a",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
@@ -157,7 +157,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "609c9508e5e9a1f01fd5948ec4def742b5a3f9858158f2ff94a1b259e3f905b8",
-    "skills/memory/scripts/storelib/cli.py": "2196ee7525b804f0d0092d5a22ec2cf611713e98de15236e8915703102cfb9b9",
+    "skills/memory/scripts/storelib/cli.py": "ef54ec2a729ad0b3b96729d269d25d7f6d3179ab60c60a0bd003cabac3c47c3c",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",

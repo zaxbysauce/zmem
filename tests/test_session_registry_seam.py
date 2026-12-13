@@ -276,16 +276,24 @@ class PayloadSeamTest(unittest.TestCase):
             "the inline fallback must not run when the shared module loads")
 
 
+
+class NestedRegistryLineTest(unittest.TestCase):
+    """RR-06: a deeply nested registry line must refuse, never raise."""
+
+    def test_deeply_nested_registry_line_fails_closed(self):
+        from storelib import session_registry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = Path(tmp) / "ops" / "sessions.jsonl"
+            registry.parent.mkdir(parents=True)
+            registry.write_text("[" * 20000 + "\n", encoding="utf-8")
+            self.assertIs(
+                session_registry.session_verified(str(registry), "host-session"),
+                False,
+                "json.loads raises RecursionError on a nested line; the reader "
+                "must treat it as a refusal, not let it escape the gate",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
-
-def test_deeply_nested_registry_line_fails_closed(tmp_path):
-    """RR-06: json.loads on a deeply nested line raises RecursionError, which is
-    not a ValueError. It must be a refusal, never a traceback out of the gate."""
-    from storelib import session_registry
-
-    registry = tmp_path / "ops" / "sessions.jsonl"
-    registry.parent.mkdir(parents=True)
-    registry.write_text("[" * 20000 + chr(10), encoding="utf-8")
-    assert session_registry.session_verified(
-        str(registry), "host-session") is False

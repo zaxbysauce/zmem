@@ -79,10 +79,13 @@ def test_opencode_spawn_is_bounded_and_does_not_pin_the_host():
     assert "child.stdout.unref" in helper, (
         "unref'ing the child does not release a piped stdio handle"
     )
-    assert "deadline.unref" in helper
+    assert "deadline.unref()" in helper
     assert "IDENTITY_WRITE_TIMEOUT_MS" in helper
-    assert "child.kill()" in helper[helper.index("setTimeout"):], (
-        "the kill must sit inside the deadline callback, not merely appear"
+    callback = helper[helper.index("setTimeout"):]
+    callback = callback[: callback.index("IDENTITY_WRITE_TIMEOUT_MS);")]
+    assert "child.kill()" in callback, (
+        "the kill must sit inside the deadline callback body, not merely "
+        "appear after setTimeout on the same line or later"
     )
 
 
@@ -168,3 +171,21 @@ def test_deepseek_registration_does_not_delay_session_start():
         "an empty host id must not be registered: session_verified(file, " "''"
         ") would then match a blank record"
     )
+
+
+if __name__ == "__main__":
+    # CI runs every tests/test_*.py with `python <file>` (ci.yml), so a module
+    # with only pytest-style functions executes ZERO assertions there and exits
+    # 0 — the silent no-op this workflow's zero-tests gate exists for. This
+    # runner makes the file test its guards in that lane too; pytest still
+    # collects the same functions by their global names.
+    import sys
+    import unittest
+
+    _module = sys.modules[__name__]
+    _suite = unittest.TestSuite()
+    for _name in sorted(dir(_module)):
+        if _name.startswith("test_") and callable(getattr(_module, _name)):
+            _suite.addTest(unittest.FunctionTestCase(getattr(_module, _name)))
+    _result = unittest.TextTestRunner(verbosity=2).run(_suite)
+    raise SystemExit(0 if _result.wasSuccessful() else 1)

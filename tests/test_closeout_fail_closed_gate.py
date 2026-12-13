@@ -258,6 +258,14 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
         hint = json.loads(p.stdout)["hint"]
         self.assertIn("closeout-step receipts", hint)
         self.assertIn("not in the session registry", hint)
+        # Order matters: a fixable gap must be named FIRST, with the
+        # identity blocker appended. Presence alone would pass on a hint
+        # that buried the steps behind the restart advice.
+        self.assertLess(
+            hint.index("closeout-step receipts"),
+            hint.index("not in the session registry"),
+            "owed steps must be named before the identity blocker",
+        )
 
     def test_registered_real_session_ack_succeeds_verified(self):
         _register_session(self.tmp, self.sid)

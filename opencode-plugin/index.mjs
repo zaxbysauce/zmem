@@ -295,6 +295,8 @@ function registerSession(sessionId, spawnEnv) {
         written = JSON.parse(stdout.trim()).registered === true;
       } catch { written = false; }
       if (code !== 0 || !written) registeredSessionIds.delete(sessionId);
+      // Bound the latch: a long-lived host handles many sessions.
+      if (registeredSessionIds.size > 512) registeredSessionIds.clear();
     });
     if (typeof child.unref === "function") child.unref();
   } catch { /* fail-open */ }
