@@ -1958,13 +1958,11 @@ def selective_inject_filter(
 ) -> Any:
     """Store-side twin of the hook selective-inject gate (issue #58, 3.8; #114).
 
-    Issue spec: tighten ONLY ``signal=none`` (the agent's self-opinion) to
-    ``gate_none_floor`` (default 0.4). Every GROUNDED signal
-    (test/compile/lint/reviewer/user) passes at the prompt floor (default
-    0.25). Semantics are byte-identical to the hook body's
-    ``_selective_inject_filter`` so the ``--for-injection`` lane (issue #114)
-    applies the same decision the hook used to apply after the subprocess
-    returned — one gate, one source of truth, counted before the write.
+    Grounded signals use the prompt floor (default 0.25). Rows with
+    ``signal=none`` normally require ``gate_none_floor`` (default 0.4).
+    With both confidence floors at their implicit defaults, a verified
+    knowledge reference may also qualify through a positive cosine match
+    meeting the semantic floor. Its confidence and taint stay unchanged.
 
     Issue #113: rows may also carry per-lane relevance values
     (``_rel_lex`` / ``_rel_cos`` / ``_rel_ent``). The floors are DISJUNCTIVE
@@ -2006,8 +2004,10 @@ def selective_inject_filter(
     # Respect operator and caller overrides, including explicit tighter floors.
     allow_references = (
         floor is None and gate_none_floor is None
-        and "ZMEM_INJECT_FLOOR_PROMPT" not in os.environ
-        and "ZMEM_INJECT_FLOOR_GATE_NONE" not in os.environ
+        and getattr(_schema_meta, "INJECT_FLOOR_PROMPT_ENV",
+                    "ZMEM_INJECT_FLOOR_PROMPT") not in os.environ
+        and getattr(_schema_meta, "INJECT_FLOOR_GATE_NONE_ENV",
+                    "ZMEM_INJECT_FLOOR_GATE_NONE") not in os.environ
     )
     if floor is None or gate_none_floor is None or grounded_signals is None:
         c_floor, c_gate_none, c_grounded = _gate_constants()

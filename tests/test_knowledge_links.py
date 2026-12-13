@@ -404,16 +404,33 @@ class LinkPointerCasTest(_StoreTestCase):
         self.assertTrue(self.conn.in_transaction is False)
 
     def test_managed_embedding_uses_screened_summary_not_hash(self):
-        from managed_provider import _inputs
-        from types import SimpleNamespace
-        space = SimpleNamespace(document_instruction="", query_instruction="")
-        self._link()
+        from storelib.knowledge import pointer_document
+        from storelib.managed_index import _index_document
+        mid = self._link()["row_id"]
         body = _live_rows(self.conn, self.ns, self.ref)[0]["content"]
-        self.assertEqual(_inputs(space, "document", [body, "plain"]),
-                         ["deploy runbook\nrunbooks deploy window", "plain"])
-        self.assertEqual(_inputs(space, "query", [body]), [body])
+        expected = "deploy runbook\nrunbooks deploy window"
+        self.assertEqual(pointer_document(body, self.ref), expected)
+        self.assertEqual(pointer_document(body, "file:copy"), body)
+        self.assertEqual(_index_document(self.conn, mid, body)[1], expected)
+        clone = _write.add_memory(self.conn, namespace=self.ns, type_="fact",
+                                  content=body, signal="test")
+        self.assertEqual(_index_document(self.conn, str(clone), body)[1], body)
         demoted = demote_imported_payload(body)
-        self.assertEqual(_inputs(space, "document", [demoted]), [demoted])
+        self.assertEqual(pointer_document(demoted, self.ref), demoted)
+
+    def test_quarantine_survives_missing_vector_runtime(self):
+        import sqlite3
+        from unittest.mock import patch
+        from storelib import knowledge
+        mid = self._link()["row_id"]
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            with patch.object(knowledge, "_pointer_index_available",
+                              side_effect=sqlite3.OperationalError("no such module: vec0")):
+                self.assertTrue(knowledge.quarantine_pointer_row(self.conn, mid, reason="rescan"))
+            self.assertIsNone(get_pointer(self.conn, self.ns, TARGET, KEY))
+        finally:
+            self.conn.rollback()
 
     def test_default_semantic_recall_preserves_pointer_confidence_and_scope(self):
         from unittest.mock import patch

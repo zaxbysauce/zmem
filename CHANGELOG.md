@@ -12,7 +12,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Knowledge captures now check the vector index before committing. Managed
   search embeds the summary and readable note key. Default semantic recall
   can return verified knowledge references while retaining their untrusted
-  label, original confidence and explicit caller filters.
+  label, original confidence and explicit caller filters. A positive semantic
+  match can surface a verified reference below the default 0.25 confidence
+  floor. Back up existing stores before running `store.py reembed --all
+  --profile managed --confirm` to refresh older managed vectors.
 
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line
   paste marker. A correction or decision survives through its last complete

@@ -596,6 +596,19 @@ def quarantine_pointer_row(
     return n == 1
 
 
+def pointer_document(content: str, source_ref: str) -> str:
+    """Use only a verified pointer's screened summary and key for managed inference."""
+    if not is_pointer_ref(source_ref):
+        return content
+    pointer = parse_payload(content)
+    if not pointer or not pointer["verified"] or pointer["logical_id"] != source_ref:
+        return content
+    _, key = parse_ref(source_ref)
+    title = key.replace("/", " ").replace("-", " ")
+    summary = pointer["summary"]
+    return title if summary == f"knowledge note {key}" else f"{summary}\n{title}"
+
+
 def _pointer_index_available(conn: sqlite3.Connection) -> bool:
     """Existing-only knowledge writers bypass schema.connect's vec0 setup."""
     if conn.execute(
@@ -646,8 +659,14 @@ def _tombstone_pointer_rows(
         )
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
         n += cur.rowcount
-        if _pointer_index_available(conn):
-            conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
+        try:
+            if _pointer_index_available(conn):
+                conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
+        except sqlite3.OperationalError:
+            # Quarantine must remove the row from live recall even on a
+            # maintenance host without vec0. Version changes remain atomic.
+            if not reason.startswith(_SUPERSEDE_REASON_QUARANTINE):
+                raise
     return n
 
 
