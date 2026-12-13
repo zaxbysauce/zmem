@@ -340,7 +340,7 @@ class CanarySelfTestTest(unittest.TestCase):
 
     def test_probe_without_data_dir_probes_default_and_prints_verdict(self):
         """F-007/F-013: --probe-store-path standalone (no --data-dir) must use
-        the computed default isolation root instead of crashing with
+        the default temp isolation root instead of crashing with
         TypeError, and probe output must still end in the documented verdict
         line (mode=probe)."""
         proc = run_canary("--host", "claude", "--probe-store-path")

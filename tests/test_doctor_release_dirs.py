@@ -1,0 +1,302 @@
+"""Release-directory inventory diagnostics (issue #392)."""
+
+from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import doctor  # noqa: E402
+import drift  # noqa: E402
+
+MANIFEST = REPO_ROOT / "release-manifest.json"
+CODEX_ROOT = Path(".codex/plugins/cache/personal/zmem")
+CLAUDE_ROOT = Path(".claude/plugins/cache/zmem/zmem")
+ZCODE_ROOT = Path(".zcode/cli/plugins/cache/zmem/zmem")
+
+
+def _write_manifest(root: Path, *, version="9.9.9", files=None):
+    files = dict(files if files is not None else drift.load_manifest(root)["files"])
+    payload = {
+        "version": version,
+        "algorithm": drift.ALGORITHM,
+        "files": files,
+        "digest": drift.aggregate(files),
+    }
+    (root / drift.MANIFEST_NAME).write_text(
+        json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    return payload
+
+
+class DoctorReleaseDirectoriesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="zmem-392-release-dirs-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.base = self.tmp / "healthy-release"
+        self._make_healthy_release(self.base)
+        self.previous = {
+            key: os.environ.get(key)
+            for key in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR",
+                        "ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
+                        "ZMEM_MODEL_AUTODOWNLOAD")
+        }
+        os.environ["HOME"] = str(self.home)
+        os.environ["USERPROFILE"] = str(self.home)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
+        os.environ["ZMEM_DATA"] = str(self.tmp)
+        os.environ["ZMEM_MODELS_DIR"] = str(self.tmp / "missing-models")
+        os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+
+    def tearDown(self):
+        for key, value in self.previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def _make_healthy_release(self, target: Path):
+        manifest = drift.load_manifest(REPO_ROOT)
+        self.assertIsNotNone(manifest)
+        for rel in manifest["files"]:
+            src = REPO_ROOT.joinpath(*Path(rel).parts)
+            dest = target.joinpath(*Path(rel).parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest)
+        shutil.copyfile(MANIFEST, target / "release-manifest.json")
+
+    def _copy_release(self, name="0.169.0"):
+        target = self.tmp / name
+        shutil.copytree(self.base, target)
+        return target
+
+    def _checks(self, home=None):
+        check = doctor._check_release_directories(home or self.home)
+        return [check]
+
+    def _check(self, checks, check_id="release-directories"):
+        return next(check for check in checks if check["id"] == check_id)
+
+    def _codex(self, home=None):
+        root = (home or self.home) / CODEX_ROOT
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def test_healthy_copy_and_two_healthy_same_named_versions_pass(self):
+        root = self._codex()
+        shutil.copytree(self.base, root / "0.169.0")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+        shutil.copytree(self.base, root / "0.170.0")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+
+    def test_no_cache_roots_skips_and_existing_empty_roots_pass(self):
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "skip", check)
+        for rel in (CODEX_ROOT, CLAUDE_ROOT, ZCODE_ROOT):
+            (self.home / rel).mkdir(parents=True)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+
+    def test_empty_and_marketplace_only_siblings_warn_without_failing(self):
+        root = self._codex()
+        (root / "0.170.0").mkdir()
+        marketplace = root / "0.171.0"
+        marketplace.mkdir()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (marketplace / "marketplace.json").write_text("{}\n", encoding="utf-8")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(check["details"]["offending_count"], 2, check)
+        self.assertIn("0.170.0", json.dumps(check))
+        self.assertIn("0.171.0", json.dumps(check))
+        self.assertNotEqual(check["status"], "fail")
+
+    def test_eight_file_tuple_warns_with_or_without_inventory(self):
+        root = self._codex()
+        tuple_dir = root / "0.172.0"
+        tuple_dir.mkdir()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        manifest = drift.load_manifest(self.base)
+        tuple_files = list(manifest["files"])[:8]
+        for rel in tuple_files:
+            dest = tuple_dir.joinpath(*Path(rel).parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.base.joinpath(*Path(rel).parts), dest)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("0.172.0", json.dumps(check))
+        shutil.rmtree(tuple_dir)
+        tuple_dir.mkdir()
+        for rel in tuple_files:
+            dest = tuple_dir.joinpath(*Path(rel).parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.base.joinpath(*Path(rel).parts), dest)
+        shutil.copyfile(MANIFEST, tuple_dir / "release-manifest.json")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("0.172.0", json.dumps(check))
+
+    def test_missing_hook_host_schema_and_manifest_entries_warn(self):
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        cases = (
+            ("missing-hook", "hooks/zmem-session-start.sh"),
+            ("missing-host", "skills/memory/scripts/host.py"),
+            ("missing-schema", "skills/memory/scripts/schema_meta.py"),
+            ("missing-inventory", "release-manifest.json"),
+        )
+        for name, rel in cases:
+            with self.subTest(name=name):
+                release = self._copy_release(name)
+                (release / rel).unlink()
+                dest = root / name
+                shutil.copytree(release, dest)
+                check = self._check(self._checks())
+                self.assertEqual(check["status"], "warn", check)
+                self.assertIn(name, json.dumps(check))
+                shutil.rmtree(dest)
+
+    def test_bad_json_digest_and_files_shape_warn(self):
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        for name, body in (
+            ("bad-json", "{"),
+            ("bad-digest", None),
+            ("bad-files", json.dumps({"version": "9.9.9", "algorithm": drift.ALGORITHM,
+                                      "files": [], "digest": "x"})),
+        ):
+            with self.subTest(name=name):
+                release = self._copy_release(name)
+                manifest_path = release / drift.MANIFEST_NAME
+                if name == "bad-json":
+                    manifest_path.write_text(body, encoding="utf-8")
+                elif name == "bad-digest":
+                    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    payload["digest"] = "0" * 64
+                    manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+                else:
+                    manifest_path.write_text(body, encoding="utf-8")
+                dest = root / name
+                shutil.copytree(release, dest)
+                check = self._check(self._checks())
+                self.assertEqual(check["status"], "warn", check)
+                self.assertIn(name, json.dumps(check))
+                shutil.rmtree(dest)
+
+    def test_escaping_inventory_path_warns_as_missing(self):
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("escape")
+        payload = json.loads((release / drift.MANIFEST_NAME).read_text(encoding="utf-8"))
+        payload["files"] = {"../outside": "not-read"}
+        payload["digest"] = drift.aggregate(payload["files"])
+        (release / drift.MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
+        dest = root / "escape"
+        shutil.copytree(release, dest)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("../outside", json.dumps(check))
+
+    def test_pre_manifest_and_release_identity_rules(self):
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        legacy = root / "0.16.0"
+        legacy.mkdir()
+        (legacy / "legacy-release").write_text("old", encoding="utf-8")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+        self.assertIn("predates", json.dumps(check).lower())
+        empty = root / "0.16.1"
+        empty.mkdir()
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        (empty / "placeholder").write_text("x", encoding="utf-8")
+        shutil.rmtree(empty)
+        mismatch = self._copy_release("declares-9.9.9")
+        manifest_path = mismatch / drift.MANIFEST_NAME
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload["version"] = "0.168.0"
+        manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+        dest = root / "0.169.0"
+        shutil.copytree(mismatch, dest)
+        shutil.rmtree(legacy)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+
+    def test_self_consistent_reduced_inventory_is_disclosed_complete(self):
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("reduced")
+        missing = "skills/memory/scripts/schema_meta.py"
+        (release / missing).unlink()
+        manifest = json.loads((release / drift.MANIFEST_NAME).read_text(encoding="utf-8"))
+        del manifest["files"][missing]
+        manifest["digest"] = drift.aggregate(manifest["files"])
+        (release / drift.MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        shutil.copytree(release, root / "reduced")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+
+    def test_relocated_claude_root_is_scanned(self):
+        relocated = self.tmp / "relocated-claude"
+        root = relocated / "plugins/cache/zmem/zmem"
+        root.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, relocated, ignore_errors=True)
+        (root / "0.170.0").mkdir()
+        env = {"CLAUDE_CONFIG_DIR": str(relocated)}
+        with mock.patch.dict(os.environ, env, clear=False):
+            check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("0.170.0", json.dumps(check))
+        self.assertTrue(any(str(root) in finding["path"]
+                            for finding in check["details"]["offending"]))
+
+    def test_unreadable_version_directory_is_warn_and_recommendation_is_actionable(self):
+        root = self._codex()
+        release = root / "0.170.0"
+        release.mkdir()
+        self.addCleanup(shutil.rmtree, release, ignore_errors=True)
+        original_iterdir = Path.iterdir
+
+        def failing_iterdir(path):
+            if path == release:
+                raise PermissionError("directory denied")
+            return original_iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", failing_iterdir):
+            check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("directory denied", json.dumps(check))
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("remove the directory" in note.lower()
+                            or "host refresh" in note.lower() for note in notes), notes)
+
+    def test_non_directory_cache_entries_are_ignored(self):
+        root = self._codex()
+        (root / "marketplace.json").write_text("{}", encoding="utf-8")
+        self.addCleanup((root / "marketplace.json").unlink)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+
+
+if __name__ == "__main__":
+    suite = unittest.TestSuite()
+    for name, obj in sorted(globals().items()):
+        if (isinstance(obj, type) and issubclass(obj, unittest.TestCase)
+                and obj.__module__ == __name__):
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(obj))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

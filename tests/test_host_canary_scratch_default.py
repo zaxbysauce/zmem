@@ -1,0 +1,152 @@
+"""Regression tests for default host-canary scratch cleanup (issue #392)."""
+
+from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CANARY = REPO_ROOT / "scripts" / "host_canary.py"
+
+
+def _load_canary():
+    spec = importlib.util.spec_from_file_location("host_canary_scratch_test", CANARY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class CanaryScratchDefaultTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="zmem-392-canary-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.temp_root = self.tmp / "redirected-temp"
+        self.temp_root.mkdir()
+        self.repo_tmp = REPO_ROOT / "tmp"
+        self.repo_tmp_existed = self.repo_tmp.exists()
+
+    def _run(self, *args):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_CONFIG_DIR")}
+        env.update({
+            "HOME": str(self.tmp / "home"),
+            "USERPROFILE": str(self.tmp / "home"),
+            "TMPDIR": str(self.temp_root),
+            "TEMP": str(self.temp_root),
+            "TMP": str(self.temp_root),
+            "ZMEM_STORE": str(self.tmp / "decoy.sqlite"),
+            "ZMEM_DATA": str(self.tmp / "decoy-data"),
+            "ZMEM_MODELS_DIR": str(self.tmp / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        })
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(CANARY), *args],
+            cwd=str(REPO_ROOT), env=env, capture_output=True, text=True,
+            timeout=180,
+        )
+
+    def test_default_self_test_uses_redirected_temp_and_cleans(self):
+        proc = self._run("--host", "claude", "--self-test")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("verdict=pass", proc.stdout)
+        store = Path(proc.stdout.rsplit("store=", 1)[1].split()[0])
+        scratch = store.parents[0]
+        self.assertTrue(store.resolve().is_relative_to(self.temp_root.resolve()))
+        self.assertFalse(scratch.exists())
+        self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
+
+    def test_explicit_data_dir_is_kept(self):
+        explicit = self.tmp / "explicit"
+        proc = self._run("--host", "claude", "--self-test", "--data-dir", str(explicit))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(explicit.is_dir())
+        self.assertTrue((explicit / "store.sqlite").is_file())
+
+    def test_default_lane_cleans_up(self):
+        proc = self._run("--host", "codex", "--lane", "codex-trust")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(any(path.name.startswith("zmem-lane-")
+                             for path in self.temp_root.iterdir()))
+        self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
+
+    def test_early_failing_self_test_cleans_up(self):
+        proc = self._run("--host", "claude", "--self-test",
+                         "--plugin-root", str(self.tmp / "missing-plugin"))
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertFalse(any(path.name.startswith("zmem-canary-")
+                             for path in self.temp_root.iterdir()))
+
+    def test_probe_store_path_cleans_up(self):
+        proc = self._run("--host", "claude", "--probe-store-path")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("mode=probe", proc.stdout)
+        self.assertFalse(any(path.name.startswith("zmem-canary-")
+                             for path in self.temp_root.iterdir()))
+
+    def test_repeated_in_process_main_calls_have_no_stale_registration(self):
+        module = _load_canary()
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_CONFIG_DIR")}
+        env.update({
+            "HOME": str(self.tmp / "home"),
+            "USERPROFILE": str(self.tmp / "home"),
+            "TMPDIR": str(self.temp_root),
+            "TEMP": str(self.temp_root),
+            "TMP": str(self.temp_root),
+            "ZMEM_STORE": str(self.tmp / "decoy.sqlite"),
+            "ZMEM_DATA": str(self.tmp / "decoy-data"),
+            "ZMEM_MODELS_DIR": str(self.tmp / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        })
+        old = {k: os.environ.get(k) for k in env}
+        try:
+            os.environ.update(env)
+            with mock.patch("sys.stdout"):
+                self.assertEqual(module.main(["--host", "claude", "--probe-store-path"]), 0)
+                self.assertFalse(any(path.name.startswith("zmem-canary-")
+                                     for path in self.temp_root.iterdir()))
+                self.assertEqual(module.main(["--host", "claude", "--probe-store-path"]), 0)
+            self.assertFalse(any(path.name.startswith("zmem-canary-")
+                                 for path in self.temp_root.iterdir()))
+        finally:
+            for key in env:
+                if old[key] is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old[key]
+
+    def test_cleanup_failure_is_best_effort(self):
+        module = _load_canary()
+        data_dir = self.temp_root / "cleanup-failure"
+        stderr = []
+        with mock.patch.object(module, "_run_main",
+                                side_effect=lambda argv: (
+                                    module._default_data_dir("zmem-canary", "claude"), 7)[1]), \
+                mock.patch.object(module.shutil, "rmtree",
+                                  side_effect=PermissionError("busy")), \
+                mock.patch.object(module.sys, "stderr") as err:
+            err.write.side_effect = lambda text: stderr.append(text)
+            self.assertEqual(module.main([]), 7)
+        self.assertTrue(any("unable to remove scratch directory" in line.lower()
+                            for line in stderr))
+
+
+if __name__ == "__main__":
+    suite = unittest.TestSuite()
+    for name, obj in sorted(globals().items()):
+        if (isinstance(obj, type) and issubclass(obj, unittest.TestCase)
+                and obj.__module__ == __name__):
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(obj))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if result.wasSuccessful() else 1)

@@ -86,6 +86,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -2521,7 +2522,35 @@ def codex_manifest_precheck(host, plugin_root):
     return None
 
 
+_DEFAULT_DATA_DIR = None
+
+
+def _default_data_dir(prefix: str, host: str) -> Path:
+    global _DEFAULT_DATA_DIR
+    data_dir = Path(tempfile.gettempdir()) / (
+        "%s-%s-%d-%s" % (prefix, host, os.getpid(), uuid.uuid4().hex[:8]))
+    data_dir = data_dir.resolve()
+    _DEFAULT_DATA_DIR = data_dir
+    return data_dir
+
+
 def main(argv=None):
+    global _DEFAULT_DATA_DIR
+    _DEFAULT_DATA_DIR = None
+    try:
+        return _run_main(argv)
+    finally:
+        data_dir = _DEFAULT_DATA_DIR
+        _DEFAULT_DATA_DIR = None
+        if data_dir is not None:
+            try:
+                shutil.rmtree(data_dir)
+            except OSError as exc:
+                print("zmem-canary: unable to remove scratch directory %s: %s"
+                      % (data_dir, exc), file=sys.stderr)
+
+
+def _run_main(argv=None):
     parser = argparse.ArgumentParser(
         prog="host_canary.py",
         description="zmem per-host injection canary (issue #108) with the "
@@ -2564,7 +2593,7 @@ def main(argv=None):
     parser.add_argument(
         "--data-dir",
         default=None,
-        help="isolation root (default: tmp/zmem-canary-<host>-<pid>-<rand> under the repo)",
+        help="isolation root (default: a temporary directory under the OS temp dir, removed on exit)",
     )
     parser.add_argument(
         "--plugin-root",
@@ -2607,12 +2636,7 @@ def main(argv=None):
         if args.data_dir:
             data_dir = Path(args.data_dir).resolve()
         else:
-            data_dir = (
-                REPO_ROOT
-                / "tmp"
-                / ("zmem-lane-%s-%d-%s"
-                   % (args.lane, os.getpid(), uuid.uuid4().hex[:8]))
-            )
+            data_dir = _default_data_dir("zmem-lane", args.lane)
         data_dir.mkdir(parents=True, exist_ok=True)
         (data_dir / "workdir").mkdir(parents=True, exist_ok=True)
         plugin_root = Path(args.plugin_root).resolve()
@@ -2664,11 +2688,7 @@ def main(argv=None):
         # its own cwd (the scratch workdir), so a relative root would nest.
         data_dir = Path(args.data_dir).resolve()
     else:
-        data_dir = (
-            REPO_ROOT
-            / "tmp"
-            / ("zmem-canary-%s-%d-%s" % (args.host, os.getpid(), uuid.uuid4().hex[:8]))
-        )
+        data_dir = _default_data_dir("zmem-canary", args.host)
     data_dir.mkdir(parents=True, exist_ok=True)
     workdir = data_dir / "workdir"
     workdir.mkdir(parents=True, exist_ok=True)

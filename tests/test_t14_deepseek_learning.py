@@ -475,7 +475,8 @@ def test_recovery_and_diagnostics():
         # doctor --fleet: the eighth fleet check, privacy-safe.
         token = "t14-doctor-token-do-not-print-771c"
         env = {k: v for k, v in os.environ.items()
-               if not k.startswith("ZMEM_")}
+               if not k.startswith("ZMEM_")
+               and k != "CLAUDE_CONFIG_DIR"}
         env.update({
             "ZMEM_HOME": str(harness.REPO_ROOT),
             "ZMEM_HOST": "deepseek",

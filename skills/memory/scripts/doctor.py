@@ -2139,6 +2139,12 @@ def _check_inject_switch() -> dict:
     )
 
 
+def _effective_claude_config_dir(home: Path) -> Path:
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    return (Path(configured).expanduser() if configured
+            else Path(home) / ".claude")
+
+
 def _check_claude_native_memory(home: Path) -> dict:
     inspected: list[dict] = []
     if _bool_env("CLAUDE_CODE_DISABLE_AUTO_MEMORY"):
@@ -2149,7 +2155,15 @@ def _check_claude_native_memory(home: Path) -> dict:
             inspected=inspected,
         )
 
-    settings_dir = home / ".claude"
+    settings_dir = _effective_claude_config_dir(home)
+    if not settings_dir.is_dir():
+        return _check(
+            "claude-native-memory",
+            "skip",
+            "not applicable - no Claude Code installation detected",
+            inspected=inspected,
+        )
+
     for name in ("settings.json", "settings.local.json"):
         path = settings_dir / name
         data, err = _load_json(path)
@@ -3088,6 +3102,139 @@ def _load_marketplace_version(raw_path, home: Path):
     if _version_tuple(version) is None:
         return None, f"marketplace entry {path} has no valid version"
     return _version_tuple(version), None
+
+
+def _check_release_directories(home: Path) -> dict:
+    """Report empty or incomplete installed host release directories."""
+    config_dir = _effective_claude_config_dir(home)
+    roots = (
+        ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
+        ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"),
+        ("zcode", Path(home) / ".zcode" / "cli" / "plugins" / "cache" / "zmem" / "zmem"),
+    )
+    existing_roots = []
+    for host_name, root in roots:
+        try:
+                if root.is_dir():
+                    existing_roots.append((host_name, root))
+        except OSError as exc:
+            findings.append({
+                "host": host_name,
+                "path": _display_path(root),
+                "reason": f"cache root unreadable: {type(exc).__name__}: {exc}",
+            })
+
+    if not existing_roots:
+        return _check(
+            "release-directories", "skip",
+            "No host plugin cache roots were found for release-directory inspection.",
+        )
+
+    findings: list[dict] = []
+    complete: list[dict] = []
+    for host_name, cache_root in existing_roots:
+        try:
+            versions = sorted(cache_root.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            findings.append({
+                "host": host_name,
+                "path": _display_path(cache_root),
+                "reason": f"cache root unreadable: {type(exc).__name__}: {exc}",
+            })
+            continue
+        for release_dir in versions:
+            try:
+                if not release_dir.is_dir():
+                    continue
+            except OSError:
+                continue
+            try:
+                entries = list(release_dir.iterdir())
+            except OSError as exc:
+                findings.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "reason": f"release directory unreadable: {type(exc).__name__}: {exc}",
+                })
+                continue
+            if not entries:
+                findings.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "reason": "empty release directory",
+                })
+                continue
+
+            manifest = drift.load_manifest(release_dir) if drift is not None else None
+            if manifest is None:
+                version = _version_tuple(release_dir.name)
+                if version is not None and version < (0, 17, 0):
+                    complete.append({
+                        "host": host_name,
+                        "path": _display_path(release_dir),
+                        "version": release_dir.name,
+                        "note": "predates the release manifest",
+                    })
+                    continue
+                findings.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "reason": "no usable release manifest",
+                })
+                continue
+
+            try:
+                root_resolved = release_dir.resolve()
+            except OSError as exc:
+                findings.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "reason": f"release directory unreadable: {type(exc).__name__}: {exc}",
+                })
+                continue
+            missing: list[str] = []
+            for rel in manifest["files"]:
+                relative_path = Path(rel)
+                candidate = release_dir / relative_path
+                try:
+                    resolved = candidate.resolve()
+                    resolved.relative_to(root_resolved)
+                    if not candidate.is_file():
+                        missing.append(rel)
+                except (OSError, RuntimeError, ValueError):
+                    missing.append(rel)
+            if missing:
+                findings.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "reason": "missing %d inventory-listed file(s)" % len(missing),
+                    "missing_count": len(missing),
+                    "missing": missing[:5],
+                })
+            else:
+                complete.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                })
+
+    if findings:
+        return _check(
+            "release-directories", "warn",
+            "Host plugin cache release directories are empty, unreadable, or incomplete.",
+            offending_count=len(findings), offending=findings,
+            complete_count=len(complete), complete=complete,
+        )
+    return _check(
+        "release-directories", "pass",
+        "Host plugin cache release directories satisfy their shipped release inventories.",
+        offending_count=0, offending=[], complete_count=len(complete),
+        complete=complete,
+    )
 
 
 def _host_install_checks(home: Path, project: Path, repo_root: Path) -> list[dict]:
@@ -4568,6 +4715,14 @@ def _recommendations(checks: list[dict]) -> list[str]:
     if by_id.get("store-access", {}).get("status") == "fail":
         notes.append(
             "If Codex cannot write the shared store path, add that directory as a writable root or route store operations through a local broker that owns the store."
+        )
+    if by_id.get("release-directories", {}).get("status") == "warn":
+        notes.append(
+            "A host plugin cache contains an empty or incomplete release "
+            "directory; remove the directory or re-run the host refresh. "
+            "This check judges only inventory-listed paths and does not "
+            "authenticate the inventory, prove the release can run, or "
+            "verify that the directory name matches its release identity."
         )
     if by_id.get("claude-native-memory", {}).get("status") == "fail":
         notes.append(
@@ -6596,6 +6751,7 @@ def build_report(
     # inventory — immediately after store resolution, before second-stores
     # (whose order relative to access/schema checks is unchanged).
     checks.extend(_host_install_checks(Path.home(), project, repo_root))
+    checks.append(_check_release_directories(Path.home()))
     checks.append(_check_zcode_native_memory(Path.home()))
     checks.extend(_check_orphan_stores(resolved_store))
     # Issue #71 E: leftover second stores with live rows not in canonical.

@@ -248,11 +248,15 @@ class TamperedModelRefusal(unittest.TestCase):
         store_dir = self.tmp / "data"
         store_dir.mkdir()
         env = dict(os.environ)
+        env.pop("CLAUDE_CONFIG_DIR", None)
         env["ZMEM_DATA"] = str(store_dir)
         env["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+        child_env = {k: v for k, v in os.environ.items()
+                     if k != "CLAUDE_CONFIG_DIR"}
         r = subprocess.run(
             [sys.executable, str(SCRIPTS / "doctor.py"), "--format", "json"],
             capture_output=True, text=True, timeout=120, cwd=str(SCRIPTS),
+            env=child_env,
         )
         if not r.stdout.strip():
             self.fail(

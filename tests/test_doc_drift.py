@@ -654,7 +654,9 @@ class DoctorChecksTest(unittest.TestCase):
             self.skipTest("doctor not importable in this environment")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_store = Path(tmp) / "store.sqlite"
-            env = {**os.environ, "ZMEM_STORE": str(tmp_store)}
+            env = {k: v for k, v in os.environ.items()
+                   if k != "CLAUDE_CONFIG_DIR"}
+            env["ZMEM_STORE"] = str(tmp_store)
             # doctor exits 1 whenever ANY check is fail-level (e.g.
             # store-access on the nonexistent tmp store, node/bash
             # absence on a bare CI runner) — the exit code is about the
