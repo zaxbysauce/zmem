@@ -5,21 +5,17 @@ Each command uses an isolated store, a deadline, and bounded output files.
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 import sqlite3
-import subprocess
-import sys
-import tempfile
-import time
 from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-STORE = ROOT / "skills" / "memory" / "scripts" / "store.py"
+from _correction_cli import run_store
+
 NAMESPACE = "project:correction612"
-OUTPUT_LIMIT = 1024 * 1024
 
 
 class Store:
@@ -40,34 +36,9 @@ class Store:
         })
 
     def run(self, *arguments: str, exit_code: int = 0) -> dict:
-        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-            process = subprocess.Popen(
-                [sys.executable, "-X", "utf8", str(STORE), *arguments],
-                cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
-                stdout=stdout, stderr=stderr,
-            )
-            deadline = time.monotonic() + 180
-            try:
-                while process.poll() is None:
-                    if (time.monotonic() >= deadline or
-                            os.fstat(stdout.fileno()).st_size > OUTPUT_LIMIT or
-                            os.fstat(stderr.fileno()).st_size > OUTPUT_LIMIT):
-                        process.kill()
-                        process.wait(timeout=10)
-                        pytest.fail("store command exceeded deadline or output limit")
-                    time.sleep(0.05)
-                stdout.seek(0)
-                stderr.seek(0)
-                out = stdout.read(OUTPUT_LIMIT + 1).decode("utf-8")
-                err = stderr.read(OUTPUT_LIMIT + 1).decode("utf-8")
-                assert len(out.encode("utf-8")) <= OUTPUT_LIMIT
-                assert len(err.encode("utf-8")) <= OUTPUT_LIMIT
-                assert process.returncode == exit_code, (arguments, out, err)
-                return json.loads(out)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=10)
+        code, out, err = run_store(self.env, *arguments)
+        assert code == exit_code, (arguments, out, err)
+        return json.loads(out)
 
     def add(self, content: str) -> str:
         result = self.run("add", "--namespace", NAMESPACE, "--type", "fact",
@@ -88,7 +59,7 @@ class Store:
                         exit_code=exit_code)
 
     def rows(self) -> list[tuple]:
-        with sqlite3.connect(self.database) as connection:
+        with closing(sqlite3.connect(self.database)) as connection:
             return connection.execute(
                 "SELECT id, content, update_of, superseded_at, valid_until, "
                 "state_rev, applied_count, violated_count "
@@ -133,7 +104,7 @@ def test_stale(store: Store) -> None:
 
     expiring = store.add("The maintenance window starts at 1000.")
     old_revision = store.revision(expiring)
-    with sqlite3.connect(store.database) as connection:
+    with closing(sqlite3.connect(store.database)) as connection, connection:
         connection.execute(
             "UPDATE memory SET valid_until=? WHERE id=?",
             ("2000-01-01T00:00:00Z", expiring),
@@ -147,7 +118,7 @@ def test_stale(store: Store) -> None:
 
     other = store.add("The fallback port is 6666.")
     old_revision = store.revision(other)
-    with sqlite3.connect(store.database) as connection:
+    with closing(sqlite3.connect(store.database)) as connection, connection:
         connection.execute("UPDATE memory SET confidence=0.25 WHERE id=?", (other,))
     before = store.rows()
     conflict = store.correct(other, "The fallback port is 7777.", old_revision,

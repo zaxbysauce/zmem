@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3d106c893ac76b9224508bd5ca08cffaea3ea898779a837d94c85c50c15b4048",
+  "digest": "ac18123058187b0218d3eab6665724f2e79a5f7c97585cc35d17993f8a12816a",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -157,10 +157,9 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "609c9508e5e9a1f01fd5948ec4def742b5a3f9858158f2ff94a1b259e3f905b8",
-    "skills/memory/scripts/storelib/cli.py": "4a2bf3a5a8d455fd845f7b43f75a28e96b1ee14bed3046d7c745e6ea97679afc",
+    "skills/memory/scripts/storelib/cli.py": "ef54ec2a729ad0b3b96729d269d25d7f6d3179ab60c60a0bd003cabac3c47c3c",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
-    "skills/memory/scripts/storelib/correction.py": "3b6d915e83def9b301b9b5bec8ca6643b3ceb85b5119b818558b09bbf7026a39",
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",
     "skills/memory/scripts/storelib/dataset.py": "3f93f2167e9ee3c1aca45e6048b7b778fd1c2336d421478b357aa67bbfd9f2c4",
     "skills/memory/scripts/storelib/decision_report.py": "453107144d11e8a41f68e0cdb2db9bd9cf78a231fb001ded42d62d562af9c2e1",
@@ -201,7 +200,7 @@
     "skills/memory/scripts/storelib/purge.py": "963d87e61e5f52b4b93a2c5fc09ef9858d4e707cef3e432ea0e126553302be1d",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
     "skills/memory/scripts/storelib/readonly.py": "51a1ed64bc0334ca0b7de1656f2ca5a5f4be1e4a3c43e6d74f0f2721f3f10f02",
-    "skills/memory/scripts/storelib/recall.py": "f78a33d92a78be86a4fcb636fe08c3deb38a086d134413ebe668ddc86e192ca2",
+    "skills/memory/scripts/storelib/recall.py": "03bf6963a9f1410d18119e656dd08835debb5ad8cd575a56b8c4b4a9201b4b25",
     "skills/memory/scripts/storelib/recall_reuse.py": "f954188f15b9e0e055afef674fbaecefaac096a4541b7a486cc8ac61fdcce011",
     "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
     "skills/memory/scripts/storelib/remote_gate.py": "63760d74a3bab8780e2e473aeb88ade05916e281cd18b9cf9a6f8b46973d6a07",

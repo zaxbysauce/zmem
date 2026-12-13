@@ -6977,7 +6977,7 @@ def stats(conn):
     except Exception:
         pass
 
-def get_memory(conn, mid, *, with_revision: bool = False) -> bool:
+def get_memory(conn, mid) -> bool:
     """Print a memory as JSON. Returns True if found, False if not — so the CLI
     dispatch can exit non-zero on a miss (fail-closed, matching `supersede`),
     not silently exit 0 while a caller checking `$?` treats "not found" as
@@ -6986,12 +6986,7 @@ def get_memory(conn, mid, *, with_revision: bool = False) -> bool:
     `SELECT *` would otherwise raise `TypeError: Object of type bytes is not
     JSON serializable` on embedding-enabled hosts — a crash the model-absent
     CI matrix can never see (#38 I7 / #56)."""
-    if with_revision:
-        from storelib.correction import read_with_revision
-
-        r = read_with_revision(conn, mid)
-    else:
-        r = conn.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
+    r = conn.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
     if not r:
         print(f"[zmem] no memory with id {mid}", file=sys.stderr)
         return False
