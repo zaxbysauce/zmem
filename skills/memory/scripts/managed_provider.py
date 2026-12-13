@@ -35,6 +35,10 @@ class ProviderDeadlineError(ProviderError):
     """The recall-wide deadline was exhausted."""
 
 
+class ProviderTransportError(ProviderError):
+    """The remote provider could not be reached (timeout or transport failure)."""
+
+
 class ProviderInputError(ProviderError):
     """The caller supplied malformed or empty inference inputs."""
 
@@ -210,7 +214,25 @@ def _provider(family, value):
 
 
 @lru_cache(maxsize=8)
+def _load_config_cached(path, mtime_ns, size):
+    return _load_config_uncached(path)
+
+
 def _load_config(path):
+    # Keyed on (path, mtime_ns, size) so an in-place edit of the config is
+    # picked up by a long-lived process (the hub) without a restart.
+    try:
+        stat = os.stat(path)
+        key = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = (None, None)
+    return _load_config_cached(path, *key)
+
+
+_load_config.cache_clear = _load_config_cached.cache_clear
+
+
+def _load_config_uncached(path):
     configuration = _json_file(_path(path), 32768)
     _shape(configuration, ("version", "embedding", "reranking"))
     if type(configuration["version"]) is not int or configuration["version"] != 1:
@@ -323,6 +345,8 @@ def _execute(space, backend, kind, items):
         except RemoteProviderError as exc:
             if deadline_clipped and str(exc) == "timeout":
                 raise ProviderDeadlineError("provider deadline exhausted") from None
+            if str(exc) in ("timeout", "transport_error"):
+                raise ProviderTransportError("remote provider request failed") from None
             raise ProviderError("remote provider request failed") from None
         if (not isinstance(data, dict) or set(data) != {"space", "request_id", "outputs"}
                 or data["space"] != space.identity or data["request_id"] != request_id):
@@ -420,6 +444,25 @@ def run(provider, kind, items, *, deadline=None):
         return _execute(provider.space, provider.fallback, kind, items)
     finally:
         _deadline.reset(token)
+
+
+def verify_embedding_backend():
+    """On-demand enrolled-backend canary verdict (issue #558, checks C2/FB-012).
+
+    Shared by doctor --verify-embeddings and embedding-health --verify.
+    Re-runs enrollment against the configured embedding backend and returns
+    {"status", "detail"}: `verified`, `unreachable` (a ProviderTransportError:
+    timeout or transport failure) or `failed` (any other failure). Details are
+    the constant provider error categories — never URLs or credentials."""
+    try:
+        provider = selected_embedding()
+        _enroll.cache_clear()
+        _enroll(provider, provider.backend)
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc) or type(exc).__name__
+        status = "unreachable" if isinstance(exc, ProviderTransportError) else "failed"
+        return {"status": status, "detail": detail[:200]}
+    return {"status": "verified", "detail": "enrollment canary passed"}
 
 
 def pack_vector(vector):

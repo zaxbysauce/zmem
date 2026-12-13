@@ -175,10 +175,11 @@ def test_deadline_expiry_before_request_raises_without_new_contact(
 
 
 def test_fallback_control_flow_real_pipeline(monkeypatch):
-    """Primary remote failure falls through to the fallback arm: the real
-    `_enroll`/`_execute` control flow runs for BOTH arms in order, and the
-    fallback executes the real run_local pipeline with the runtime session
-    provided at the module seam."""
+    """Primary remote failure falls through to the fallback arm. `_enroll`
+    and `_execute` are faked here, so only run()'s sequencing is exercised
+    (primary then fallback, in order); the fallback arm drives the real
+    run_local pipeline with the runtime session provided at the module
+    seam."""
     import numpy as np
 
     import managed_provider_local as local

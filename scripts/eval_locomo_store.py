@@ -12,6 +12,7 @@ import time
 from contextlib import closing, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from typing import Optional
 
 
 _STORE_SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
@@ -31,17 +32,19 @@ def _turn_content(turn: dict) -> str:
     return "\n".join(parts).strip()
 
 
-def _peak_rss_mb() -> float:
+def _peak_rss_mb() -> Optional[float]:
     """Peak resident memory of THIS arm process, in MiB (issue #558, C3).
 
-    POSIX: ru_maxrss (KB); Windows: GetProcessMemoryInfo PeakWorkingSetSize.
+    POSIX: ru_maxrss (KiB on Linux, bytes on macOS); Windows: GetProcessMemoryInfo PeakWorkingSetSize.
     None when the platform probe is unavailable (honest absence, never a
     fake zero)."""
     try:
         import resource
 
-        return round(
-            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # ru_maxrss is bytes on macOS and KiB everywhere else.
+        divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+        return round(peak / divisor, 3)
     except ImportError:
         pass
     try:
@@ -65,26 +68,62 @@ def _peak_rss_mb() -> float:
         # Issue #558 FC-3: 64-bit call needs explicit restype/argtypes and a
         # real process handle; a failed probe returns None (never a fake 0).
         psapi = ctypes.windll.psapi
+        kernel32 = ctypes.windll.kernel32
         psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
         psapi.GetProcessMemoryInfo.argtypes = [
             wintypes.HANDLE, ctypes.POINTER(_PMC), wintypes.DWORD]
+        # Handle-returning APIs need an explicit HANDLE restype or a 64-bit
+        # handle is truncated to a C int.
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         pmc = _PMC()
         pmc.cb = ctypes.sizeof(_PMC)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if handle and handle != -1 and psapi.GetProcessMemoryInfo(
-                handle, ctypes.byref(pmc), pmc.cb):
+        # GetCurrentProcess() is the constant pseudo-handle -1, valid for
+        # GetProcessMemoryInfo without a call.
+        if psapi.GetProcessMemoryInfo(
+                wintypes.HANDLE(-1), ctypes.byref(pmc), pmc.cb):
             return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
-        handle_real = ctypes.windll.kernel32.OpenProcess(0x0400, False, os.getpid())
+        handle_real = kernel32.OpenProcess(0x0400, False, os.getpid())
         if handle_real:
             try:
                 if psapi.GetProcessMemoryInfo(
                         handle_real, ctypes.byref(pmc), pmc.cb):
                     return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
             finally:
-                ctypes.windll.kernel32.CloseHandle(handle_real)
+                kernel32.CloseHandle(handle_real)
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+def _provider_token_env_names(config_path: str | None) -> list[str]:
+    """Env var names the provider config designates as credentials.
+
+    Best effort: an unreadable or malformed config yields no names (the
+    provider layer reports the real configuration error itself)."""
+    if not config_path:
+        return []
+    try:
+        document = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    names: list[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "token_env" and isinstance(value, str) and value:
+                    names.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(document)
+    return names
 
 
 def retrieve(
@@ -130,6 +169,14 @@ def retrieve(
         # managed is selectable end to end.
         provider_config_env = {key: value for key, value in os.environ.items()
                                if key == "ZMEM_PROVIDER_CONFIG"}
+        # The provider config names the env var holding each remote
+        # credential (token_env). A ZMEM_-prefixed name would be stripped
+        # below and the provider would lose its credential, so carry exactly
+        # the named variables across (names only; values are never logged).
+        for name in _provider_token_env_names(
+                provider_config_env.get("ZMEM_PROVIDER_CONFIG")):
+            if name in original_env and name not in provider_config_env:
+                provider_config_env[name] = original_env[name]
         for key in original_env:
             del os.environ[key]
         profile = "locomo-lexical-only"
@@ -318,7 +365,7 @@ def retrieve(
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    f"minilm re-embedding exited with status {reembed_rc}; "
+                                    f"{profile} re-embedding exited with status {reembed_rc}; "
                                     "automatic downloads are disabled"
                                 ),
                                 "observations": [],
@@ -339,7 +386,7 @@ def retrieve(
                             return {
                                 "status": "unavailable",
                                 "unavailable_reason": (
-                                    "minilm vector coverage is incomplete: "
+                                    f"{profile} vector coverage is incomplete: "
                                     f"{embedded_count}/{len(expected)} turns embedded, "
                                     f"{vector_count}/{len(expected)} vector rows available"
                                 ),
@@ -597,6 +644,10 @@ def retrieve(
                         # (executed identity); transfer/setup bytes and
                         # peak RSS are the arm's own cost facts.
                         "embedding_profile": profile,
+                        # The fake profile yields placeholder vectors, not a
+                        # semantic ranking; flag it so reports are not read
+                        # as a semantic comparison.
+                        "semantic": comparison_arm == "hybrid" and profile != "fake",
                         "space_marker": executed_marker,
                         "rerank_requested": rerank,
                         "rerank_enabled": rerank_active,

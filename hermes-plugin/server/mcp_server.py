@@ -469,6 +469,9 @@ def _resolve_store_py() -> Path:
 _managed_provider_module = None
 
 
+_provider_space_warned = False
+
+
 def _managed_provider_standalone():
     """Load managed_provider.py standalone (issue #558, C1 surface).
 
@@ -518,16 +521,46 @@ def _provider_space_descriptor() -> Optional[dict]:
     and is never read here). None when the embedding provider is not the
     managed profile or cannot be resolved: an unconfigured hub serves no
     descriptor rather than failing the handshake."""
-    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip() != "managed":
+    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip().lower() != "managed":
         return None
-    mod = _managed_provider_standalone()
+    global _provider_space_warned
+    try:
+        mod = _managed_provider_standalone()
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - hello must survive
+        logger.debug(
+            "zmem protocol: managed provider module unavailable", exc_info=True)
+        mod = None
+        load_failure = type(exc).__name__
+    else:
+        load_failure = "module missing or failed to load"
     if mod is None:
+        if not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: managed provider module unavailable (%s) — "
+                "hello will report provider_space null", load_failure)
         return None
     try:
-        provider = mod.selected_embedding()
-    except Exception:  # noqa: BLE001
-        logger.debug(
-            "zmem protocol: provider space resolve failed", exc_info=True)
+        # configured() reads the identity without inference; it is also
+        # valid under ZMEM_EMBEDDING_WORKER=1, where selected_embedding()
+        # deliberately refuses (the MiniLM worker cannot serve a managed
+        # profile) but the hub still has a configured space to report.
+        provider = mod.configured("embedding")
+    except Exception as exc:  # noqa: BLE001
+        provider = None
+        if not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: provider space resolve failed (%s: %s) — "
+                "hello will report provider_space null",
+                type(exc).__name__, exc)
+    else:
+        if provider is None and not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: managed profile has no configured embedding "
+                "provider — hello will report provider_space null")
+    if provider is None:
         return None
     try:
         reranker = mod.reranker_descriptor()

@@ -281,6 +281,7 @@ def _comparison_report(
             # executed — set by the worker from the env it pinned, so the
             # report can never name a provider the arm did not run.
             "embedding_profile": result.get("embedding_profile"),
+            "semantic": result.get("semantic"),
             "space_marker": result.get("space_marker"),
             "rerank_requested": result.get("rerank_requested"),
             "rerank_enabled": result.get("rerank_enabled"),
@@ -429,6 +430,23 @@ def main() -> int:
             raise ValueError("--out must not overwrite an input file")
         if not args.force and (out.exists() or out.is_symlink()):
             raise ValueError("--out already exists; use --force to replace it")
+        if not args.compare_multihop and (args.rerank or args.embedding_profile):
+            raise ValueError(
+                "--rerank and --embedding-profile require --compare-multihop"
+            )
+        if args.embedding_profile is not None and args.embedding_profile not in (
+                "fake", "managed"):
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]
+                                   / "skills" / "memory" / "scripts"))
+            try:
+                from embed_profiles import profile_names
+
+                known = profile_names()
+            finally:
+                sys.path.pop(0)
+            if args.embedding_profile not in known:
+                raise ValueError(
+                    f"unknown embedding profile: {args.embedding_profile}")
         if args.compare_multihop and args.responses is not None:
             raise ValueError(
                 "--responses cannot be used with --compare-multihop; "

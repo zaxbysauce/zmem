@@ -2024,18 +2024,11 @@ def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
             # only — never the credential or its env name.
             try:
                 import managed_provider as _managed_provider
-                provider = _managed_provider.selected_embedding()
-                _managed_provider._enroll.cache_clear()
-                _managed_provider._enroll(provider, provider.backend)
-                backend_verify = {"status": "verified", "detail": "enrollment canary passed"}
+                backend_verify = _managed_provider.verify_embedding_backend()
             except Exception as exc:  # noqa: BLE001
-                detail = str(exc) or type(exc).__name__
-                lowered = detail.lower()
-                if "timed out" in lowered or "refused" in lowered or "unreachable" in lowered:
-                    status = "unreachable"
-                else:
-                    status = "failed"
-                backend_verify = {"status": status, "detail": detail[:200]}
+                backend_verify = {
+                    "status": "failed",
+                    "detail": (str(exc) or type(exc).__name__)[:200]}
         result = {
             "reason": reason,
             "vector_status": vector_status,

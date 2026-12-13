@@ -7128,26 +7128,17 @@ def _verify_managed_backend() -> dict:
     credential and its env name never appear in the verdict. Informational
     — the doctor exit contract is unchanged."""
     import os
-    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip() != "managed":
+    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip().lower() != "managed":
         return {"status": "not-managed",
                 "detail": "the embedding profile is not managed"}
     saved = sys.path[:]
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         import managed_provider as _managed_provider
-        provider = _managed_provider.selected_embedding()
-        _managed_provider._enroll.cache_clear()
-        _managed_provider._enroll(provider, provider.backend)
-        return {"status": "verified",
-                "detail": "enrollment canary passed"}
+        return _managed_provider.verify_embedding_backend()
     except Exception as exc:  # noqa: BLE001
-        detail = str(exc) or type(exc).__name__
-        lowered = detail.lower()
-        if "timed out" in lowered or "refused" in lowered or "unreachable" in lowered:
-            status = "unreachable"
-        else:
-            status = "failed"
-        return {"status": status, "detail": detail[:200]}
+        return {"status": "failed",
+                "detail": (str(exc) or type(exc).__name__)[:200]}
     finally:
         sys.path[:] = saved
 
