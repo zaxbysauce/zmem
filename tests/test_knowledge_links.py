@@ -444,6 +444,20 @@ class LinkPointerCasTest(_StoreTestCase):
         self.assertEqual(matches(namespace=_ns()), [])
         self.assertEqual(matches(distance=1.0), [])
         self.assertEqual(len(matches(floor=0)), 1)
+        from storelib.inject import selective_inject_filter
+        with patch.dict(os.environ):
+            for key in ("ZMEM_INJECT_FLOOR_PROMPT", "ZMEM_INJECT_FLOOR_GATE_NONE",
+                        "ZMEM_INJECT_FLOOR_COS"):
+                os.environ.pop(key, None)
+            self.assertEqual(selective_inject_filter([hit])[0], [hit])
+            self.assertFalse(selective_inject_filter([hit], gate_none_floor=0.4)[0])
+            for changes in ({"_rel_cos": None}, {"_rel_cos": 0.1, "_rel_lex": 1.0},
+                            {"trust_score": 0}, {"prompt_injection_risk": True},
+                            {"content": demote_imported_payload(hit["content"])},
+                            {"source_ref": "knowledge:fleet-kb:wrong/key"}):
+                self.assertFalse(selective_inject_filter([{**hit, **changes}])[0])
+            os.environ["ZMEM_INJECT_FLOOR_GATE_NONE"] = "0.6"
+            self.assertFalse(selective_inject_filter([hit])[0])
         original = _live_rows(self.conn, self.ns, self.ref)[0]["content"]
         self.conn.execute("SAVEPOINT negative_cases")
         try:

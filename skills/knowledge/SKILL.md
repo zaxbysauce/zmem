@@ -132,7 +132,9 @@ Write a descriptive, screened summary for semantic search. Managed embeddings us
 the summary and readable key. Without a summary the key is the only topic cue.
 The vault body stays in the vault. Default hybrid recall can return a verified
 pointer on a positive vector match. It remains untrusted tool data with its
-original confidence. Explicit confidence filters still apply. Use knowledge
+original confidence. Automatic prompt delivery also requires the configured
+cosine relevance floor and existing trust checks. Explicit confidence filters
+still apply. Use knowledge
 read to check the referenced document before relying on it.
 
 ## Step 4 — Verify, then report honestly

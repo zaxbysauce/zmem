@@ -2002,6 +2002,13 @@ def selective_inject_filter(
     ``below-relevance`` ("nothing relevant") from ``below-bar`` ("nothing
     trusted"). The default branch stays a 2-tuple.
     """
+    # A verified reference can be useful without endorsing the note's claims.
+    # Respect operator and caller overrides, including explicit tighter floors.
+    allow_references = (
+        floor is None and gate_none_floor is None
+        and "ZMEM_INJECT_FLOOR_PROMPT" not in os.environ
+        and "ZMEM_INJECT_FLOOR_GATE_NONE" not in os.environ
+    )
     if floor is None or gate_none_floor is None or grounded_signals is None:
         c_floor, c_gate_none, c_grounded = _gate_constants()
         floor = c_floor if floor is None else floor
@@ -2036,6 +2043,17 @@ def selective_inject_filter(
         sig = (r.get("signal") or "none").lower()
         if sig == "none":
             trusted = conf >= gate_none_floor
+            if not trusted and allow_references and r.get("tags") == "knowledge":
+                # Require measured semantic relevance even when another lane
+                # passes. Missing or malformed metadata cannot grant admission.
+                cosine = r.get("_rel_cos")
+                if (type(cosine) in (int, float) and 0 < cosine <= 1
+                        and len(lane_floors) >= 2 and cosine >= lane_floors[1]
+                        and not r.get("prompt_injection_risk")
+                        and all(k in r for k in ("type", "source_ref", "content",
+                                                 "taint", "signal", "confidence"))):
+                    from storelib.recall import _verified_knowledge_hit
+                    trusted = _verified_knowledge_hit(r)
         elif sig in grounded_signals:
             trusted = conf >= floor
         else:
