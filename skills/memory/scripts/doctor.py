@@ -3264,11 +3264,16 @@ def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> objec
     return False
 
 
+# The name drift.MANIFEST_NAME gives the release inventory; a test holds the
+# two equal, because the inventory reader below does not depend on drift.
+_RELEASE_MANIFEST_NAME = "release-manifest.json"
+
+
 def _check_release_directories(home: Path) -> dict:
     """Report empty or incomplete installed host release directories.
 
-    Every finding carries a ``kind``: ``empty``, ``incomplete`` or
-    ``unreadable``. A path that could not be inspected is never reported as
+    Every finding carries a ``kind``: ``empty``, ``incomplete``, ``unreadable``
+    or ``unchecked``. A path that could not be inspected is never reported as
     absent, and never lets the check skip or pass."""
     config_dir, resolve_error = _effective_claude_config_dir(home)
     if resolve_error is not None:
@@ -3280,14 +3285,6 @@ def _check_release_directories(home: Path) -> dict:
                          "kind": "unreadable",
                          "reason": f"configuration root unresolvable: {resolve_error}"}],
             complete_count=0, complete=[],
-        )
-    if drift is None:
-        # Nothing can be judged without the inventory reader; reporting every
-        # release as unusable, as the unguarded path did, would be false.
-        return _check(
-            "release-directories", "skip",
-            "The release inventory reader is unavailable; release directories "
-            "were not inspected.",
         )
     roots = (
         ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
@@ -3352,30 +3349,36 @@ def _check_release_directories(home: Path) -> dict:
                     host_name, release_dir, "empty", "empty release directory"))
                 continue
 
-            manifest_state, manifest_detail = _release_manifest_state(release_dir)
+            manifest_state, manifest_detail, manifest = _release_manifest(release_dir)
             if manifest_state == "unreadable":
-                # drift.load_manifest answers None for a permission error as
-                # well as for an absent or malformed manifest, so the read is
-                # classified here first: an unreadable manifest is never
-                # "incomplete" (that advice says to remove the release) and
-                # never a pre-manifest release counted complete.
+                # An unreadable manifest is never "incomplete" (that advice
+                # says to remove the release) and never a pre-manifest release
+                # counted complete.
                 findings.append(_release_finding(
                     host_name, release_dir, "unreadable",
                     f"release manifest unreadable: {manifest_detail}"))
                 continue
-            manifest = drift.load_manifest(release_dir) if drift is not None else None
+            version = _version_tuple(release_dir.name)
+            if (manifest_state == "absent"
+                    and version is not None and version < (0, 17, 0)):
+                complete.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "note": "predates the release manifest",
+                })
+                continue
+            if manifest_state == "unchecked":
+                # Roots, release directories and emptiness were all inspected
+                # above; only the inventory cannot be judged.
+                findings.append(_release_finding(
+                    host_name, release_dir, "unchecked",
+                    "release inventory could not be checked: the inventory "
+                    "reader did not load"))
+                continue
             if manifest is None:
-                version = _version_tuple(release_dir.name)
-                if version is not None and version < (0, 17, 0) and manifest_state == "absent":
-                    complete.append({
-                        "host": host_name,
-                        "path": _display_path(release_dir),
-                        "version": release_dir.name,
-                        "note": "predates the release manifest",
-                    })
-                    continue
-                # An unusable inventory is a damaged release, not an access
-                # failure: it gets the same advice as a missing file.
+                # Damaged content (malformed) or a missing inventory: not an
+                # access failure, so it gets the same advice as a missing file.
                 findings.append(_release_finding(
                     host_name, release_dir, "incomplete",
                     "no usable release manifest"))
@@ -3429,21 +3432,59 @@ def _check_release_directories(home: Path) -> dict:
     )
 
 
-def _release_manifest_state(release_dir: Path) -> tuple[str, str | None]:
-    """("absent", None), ("unreadable", detail) or ("read", None) for the
-    release manifest, with the failure classified the same way as every other
-    host path in this report."""
-    manifest = Path(release_dir) / drift.MANIFEST_NAME
-    state, unreadable, is_directory = _probe_path(manifest)
+def _release_manifest(release_dir: Path) -> tuple[str, str | None, dict | None]:
+    """(state, detail, manifest) for a release's inventory, from ONE read.
+
+    State is ``absent``, ``unreadable`` (the path exists and could not be
+    read: a permission or other I/O failure), ``malformed`` (it was read and is
+    not a usable inventory), ``unchecked`` (it was read, but the inventory
+    reader that defines a usable one did not load) or ``ok``. ``manifest`` is
+    set only for ``ok``.
+
+    The file is read exactly once and the gates below are applied to that
+    text. ``drift.load_manifest`` re-reads the file and answers ``None`` for
+    every one of these states, so it cannot be used here: a permission error
+    would be indistinguishable from a damaged inventory."""
+    manifest_path = Path(release_dir) / _RELEASE_MANIFEST_NAME
+    state, unreadable, is_directory = _probe_path(manifest_path)
     if state == "absent":
-        return "absent", None
+        return "absent", None, None
     if state == "unreadable" or is_directory:
-        return "unreadable", unreadable or "release manifest is not a regular file"
+        return "unreadable", unreadable or "release manifest is not a regular file", None
     try:
-        manifest.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        return "unreadable", f"{type(exc).__name__}: {exc}"
-    return "read", None
+        text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return "unreadable", f"{type(exc).__name__}: {exc}", None
+    except UnicodeError:
+        # Undecodable bytes were read: damaged content, not denied access.
+        return "malformed", None, None
+    if drift is None:
+        return "unchecked", None, None
+    manifest = _validate_release_manifest(text)
+    if manifest is None:
+        return "malformed", None, None
+    return "ok", None, manifest
+
+
+def _validate_release_manifest(text: str) -> dict | None:
+    """The structural gates of ``drift.load_manifest``, applied to text the
+    caller has already read. A test holds the two in step."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return None
+    if not all(isinstance(value, str) for value in files.values()):
+        return None
+    if data.get("algorithm") != drift.ALGORITHM:
+        return None
+    if data.get("digest") != drift.aggregate(files):
+        return None
+    return data
 
 
 def _release_finding(host_name: str, path: Path, kind: str, reason: str, **details) -> dict:
@@ -4982,6 +5023,11 @@ def _recommendations(checks: list[dict]) -> list[str]:
                 "A host plugin cache contains an empty or incomplete release "
                 "directory; remove the directory or re-run the host refresh. "
                 + scope)
+        if "unchecked" in kinds:
+            notes.append(
+                "A host plugin release's inventory could not be checked because "
+                "the inventory reader did not load; re-run doctor from a complete "
+                "zmem installation. " + scope)
         if "unreadable" in kinds:
             notes.append(
                 "A host plugin cache path could not be read; restore read "

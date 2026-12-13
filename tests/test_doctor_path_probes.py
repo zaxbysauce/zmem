@@ -9,6 +9,7 @@ test injects the failure at the primitive and asserts the branch reached.
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import json
 import os
 import shutil
 import sys
@@ -249,6 +250,83 @@ class DoctorPathProbesTest(unittest.TestCase):
         manifest.unlink()
         check = self._release_check()
         self.assertEqual(check["status"], "pass", check)
+
+    def test_manifest_is_read_once_so_a_later_denied_read_cannot_matter(self):
+        # Plan-critic round 9: the first revision read the manifest twice (its
+        # own classified read, then drift.load_manifest), so a failure on the
+        # second read regained the "incomplete" misclassification.
+        release = self._release("0.170.0")
+        manifest = release / "release-manifest.json"
+        real_read_text = Path.read_text
+        reads = []
+
+        def counted_read_text(path, *args, **kwargs):
+            if path == manifest:
+                reads.append(path)
+                if len(reads) > 1:
+                    raise PermissionError("second read denied")
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", counted_read_text):
+            check = self._release_check()
+        self.assertEqual(check["status"], "pass", check)
+        self.assertEqual(len(reads), 1, reads)
+
+    def test_undecodable_manifest_is_damaged_content_not_denied_access(self):
+        # Plan-critic PC-24: undecodable bytes were read; access is fine.
+        release = self._release("0.170.0")
+        (release / "release-manifest.json").write_bytes(b"\xff\xfe{\x00")
+        check = self._release_check()
+        self.assertEqual(self._kinds(check), ["incomplete"], check)
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("remove the directory" in note for note in notes), notes)
+        self.assertFalse(any("read access" in note for note in notes), notes)
+
+    def test_inventory_reader_unavailable_keeps_the_independent_findings(self):
+        # Plan-critic PC-23: roots, release directories and emptiness do not
+        # need the inventory reader and must still be reported.
+        root = self._codex()
+        (root / "0.170.0").mkdir()
+        healthy = self._release("0.171.0")
+        with mock.patch.object(doctor, "drift", None):
+            no_roots = doctor._check_release_directories(self.tmp / "no-such-home")
+            check = self._release_check()
+        self.assertEqual(no_roots["status"], "skip", no_roots)
+        kinds = sorted(finding["kind"] for finding in check["details"]["offending"])
+        self.assertEqual(kinds, ["empty", "unchecked"], check)
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("inventory reader did not load" in note for note in notes), notes)
+        self.assertFalse(any("read access" in note for note in notes), notes)
+        # Reader available: the same directories are judged on their inventory.
+        self.assertTrue(healthy.is_dir())
+        check = self._release_check()
+        self.assertEqual(sorted(self._kinds(check)), ["empty"], check)
+
+    def test_inventory_gates_match_the_drift_reader(self):
+        # _validate_release_manifest applies drift.load_manifest's gates to
+        # text that was read once. If drift's gates change, this fails.
+        self.assertEqual(doctor._RELEASE_MANIFEST_NAME, drift.MANIFEST_NAME)
+        good = (REPO_ROOT / "release-manifest.json").read_text(encoding="utf-8")
+        payload = json.loads(good)
+        variants = {
+            "ok": good,
+            "bad-json": "{",
+            "not-object": "[]",
+            "files-not-object": json.dumps(dict(payload, files=[])),
+            "non-string-hash": json.dumps(
+                dict(payload, files=dict(list(payload["files"].items())[:1], x=1))),
+            "wrong-algorithm": json.dumps(dict(payload, algorithm="other")),
+            "bad-digest": json.dumps(dict(payload, digest="0" * 64)),
+            "deeply-nested": "[" * 2000 + "]" * 2000,
+        }
+        for name, text in variants.items():
+            with self.subTest(name=name):
+                directory = self.tmp / ("gates-" + name)
+                directory.mkdir()
+                (directory / drift.MANIFEST_NAME).write_text(text, encoding="utf-8")
+                self.assertEqual(doctor._validate_release_manifest(text),
+                                 drift.load_manifest(directory))
 
     def test_unusable_manifest_is_incomplete_and_gets_removal_advice(self):
         # A damaged inventory is not an access failure.
