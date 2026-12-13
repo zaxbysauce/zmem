@@ -27,6 +27,7 @@ from storelib.backup import BACKUP_DEFAULT_RETENTION, CONSOLIDATE_LOCK_STALE_SEC
 from storelib.consolidate import CONSOLIDATE_DEFAULT_THRESHOLD, consolidate
 from storelib import beliefs as _beliefs
 from storelib import readonly as _readonly_store
+from storelib import session_registry as _session_registry
 from storelib.organize import organize
 from storelib.entity import (
     ENTITY_KINDS,
@@ -3287,6 +3288,11 @@ def _closeout_gate_report(session_id: str) -> dict:
     the Stop hook: what a valid closeout still needs, computed from the
     ops markers, the receipts file, and (read-only) the store."""
     paths = _closeout_ops_paths(session_id)
+    # One verification implementation, shared with every SessionStart writer
+    # (storelib/session_registry.py): the tri-state is None when no registry
+    # exists at all, True for a registered non-anonymous id, False otherwise.
+    session_verified = _session_registry.session_verified(
+        _session_registry.registry_path(paths["ops"]), session_id)
     last_write = _closeout_marker_ts(paths["wrote"])
     last_ack = _closeout_marker_ts(paths["closeout"])
     receipts = _closeout_read_receipts(session_id)
@@ -3312,9 +3318,11 @@ def _closeout_gate_report(session_id: str) -> dict:
         row for row in _closeout_unreviewed_rows(session_id, last_ack)
         if row["id"] is None or str(row["id"]) not in reviewed_ids
     ]
-    return {
+    report = {
         "session_id": session_id,
-        "ack_valid": not missing and not stale and not unreviewed,
+        "session_verified": session_verified,
+        "ack_valid": (not missing and not stale and not unreviewed
+                      and session_verified is not False),
         "last_write_ts": last_write,
         "last_ack_ts": last_ack,
         "missing_steps": missing,
@@ -3323,6 +3331,51 @@ def _closeout_gate_report(session_id: str) -> dict:
         "receipt_count": len(receipts),
         "receipts_path": paths["receipts"],
     }
+    # FC-3: name the identity refusal, but ONLY when it is the whole refusal.
+    # A session that also owes receipts gets the receipt report (those steps
+    # are the actionable ones), and the Stop gate must not treat a fixable
+    # gap as the unclearable identity state.
+    if session_verified is False and not missing and not stale and not unreviewed:
+        report["reason"] = "session id not found in the session registry"
+    return report
+
+
+def _cmd_session_register(args) -> None:
+    """Append the host-observed SessionStart identity (FC-1 internal verb).
+
+    Written for host session-start writers only: the plugins and the
+    SessionStart payload call this so `closeout-ack` can tell a real host
+    session from an id that never belonged to one. It is NOT an operator
+    remedy — restarting or resuming the session is.
+
+    Best-effort by contract: a failed write answers ``registered:false`` with
+    rc 0, because it must never fail a host's session start.
+
+    Scope of that promise: rc 0 holds whenever this dispatch is reached. A
+    misconfigured store-path variable (``ZMEM_DATA`` naming a regular file)
+    still refuses at ``store.py``'s import-time preflight (issue #291) before
+    any verb runs, and that is deliberate — the preflight protects every verb.
+    No host treats the exit code as fatal (deepseek runs it fire-and-forget
+    with ``.catch``, opencode ignores stdio, hermes calls the module in
+    process), so in that state the registry line is simply absent, which is the
+    same outcome as the file being unwritable.
+    """
+    data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
+                else _injection_data_dir(None))
+    ops_dir = os.path.join(data_dir, "ops")
+    registered = _session_registry.register_session(
+        ops_dir, args.session_id, args.host)
+    registry = _session_registry.registry_path(ops_dir)
+    try:
+        print(json.dumps({"ok": True, "registered": bool(registered),
+                          "session_id": args.session_id,
+                          "host": args.host,
+                          "registry": registry},
+                         separators=(",", ":")) + "\n", end="")
+    except OSError:
+        # A closed/full stdout must not turn a best-effort sidecar write
+        # into a non-zero exit; nothing consumes this receipt.
+        pass
 
 
 def _cmd_closeout_step(args) -> None:
@@ -3470,15 +3523,33 @@ def _cmd_closeout_ack(args) -> None:
     armed)."""
     report = _closeout_gate_report(args.session_id)
     if not report["ack_valid"]:
+        # A fixable gap must never be presented as the identity state: when
+        # receipts are owed, name those steps first and add the identity
+        # sentence as the remaining blocker. Only an identity-only refusal
+        # gets the restart/resume remedy on its own.
+        identity_blocked = report["session_verified"] is False
+        gaps = bool(report["missing_steps"] or report["stale_steps"]
+                    or report["unreviewed_rows"])
+        hint = ("run the closeout skill steps with closeout-step receipts, "
+                "discharge session rows with closeout-review, then re-ack")
+        if identity_blocked:
+            hint = (hint + ". " if gaps else "") + (
+                "this session id is not in the session registry. Restart or "
+                "resume the session so its SessionStart registers the "
+                "identity, then re-ack. If the session cannot be restarted, "
+                "`closeout-status` will keep reporting `ack_valid:false`; do "
+                "not delete the registry file — that disables the check for "
+                "every session on this box. The host-observed id is "
+                "ZMEM_SESSION, CLAUDE_SESSION_ID, or ZCODE_SESSION_ID — never "
+                "prose, a claim token, or an issue comment")
         print(json.dumps({
             "ok": False,
             "closeout_recorded": False,
             "missing_steps": report["missing_steps"],
             "stale_steps": report["stale_steps"],
             "unreviewed_rows": report["unreviewed_rows"],
-            "hint": "run the closeout skill steps with closeout-step "
-                    "receipts, discharge session rows with "
-                    "closeout-review, then re-ack",
+            "session_verified": report["session_verified"],
+            "hint": hint,
         }, separators=(",", ":")) + "\n", end="")
         sys.exit(2)
     paths = _closeout_ops_paths(args.session_id)
@@ -3487,6 +3558,7 @@ def _cmd_closeout_ack(args) -> None:
     with open(paths["closeout"], "w", encoding="utf-8") as fh:
         fh.write(f"{now:.6f}\n")
     print(json.dumps({"ok": True, "session_id": args.session_id,
+                      "session_verified": report["session_verified"],
                       "closeout_recorded": True,
                       "acked_at": now},
                      separators=(",", ":")) + "\n", end="")
@@ -4200,6 +4272,21 @@ def main():
         "closeout-review verdict")
     p_closeout_ack.add_argument("--session-id", required=True,
                                 help="Session id whose closeout is recorded")
+
+    # FC-1: internal SessionStart writer (the host plugins and the payload
+    # hook). Deliberately undocumented as an operator remedy: restarting or
+    # resuming the session is the documented recovery.
+    p_session_register = _add_parser(
+        "session-register", help="append the host-observed session identity "
+        "to ops/sessions.jsonl (internal: SessionStart writers only)")
+    p_session_register.add_argument("--session-id", required=True,
+                                    help="Host-observed session id")
+    p_session_register.add_argument("--host", required=True,
+                                    help="Host lane that observed the id")
+    p_session_register.add_argument(
+        "--data-dir", dest="data_dir", default=None,
+        help="Data directory holding ops/ (default: the resolved store "
+             "data directory)")
 
     p_search = _add_parser("search", help="keyword search (no confidence floor)")
     p_search.add_argument("--text", required=True)
@@ -6239,9 +6326,12 @@ def main():
     # The closeout family (fail-closed gate) stays in the same sidecar tier:
     # these commands run before connect()/migrate() and sys.exit() on their
     # own; closeout-ack's contract refusal exits 2 (machine-readable JSON on
-    # stdout), and only an OSError (marker I/O) exits 1.
+    # stdout), and only an OSError (marker I/O) exits 1. session-register is
+    # the same kind of sidecar write (one registry line, never a store
+    # touch), so a SessionStart writer never pays for connect()/migrate().
     if args.cmd in ("closeout-ack", "closeout-step", "closeout-skip",
-                    "closeout-review", "closeout-status", "closeout-release"):
+                    "closeout-review", "closeout-status", "closeout-release",
+                    "session-register"):
         handler = {
             "closeout-ack": _cmd_closeout_ack,
             "closeout-step": _cmd_closeout_step,
@@ -6249,6 +6339,7 @@ def main():
             "closeout-review": _cmd_closeout_review,
             "closeout-status": _cmd_closeout_status,
             "closeout-release": _cmd_closeout_release,
+            "session-register": _cmd_session_register,
         }[args.cmd]
         try:
             handler(args)

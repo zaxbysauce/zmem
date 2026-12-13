@@ -353,7 +353,11 @@ def _ack_reservation(http: transport.McpHttp, env: Mapping[str, str],
                      envelope: dict[str, Any], started: float) -> str:
     """T-05 fire-and-forget ack: only when a reservation key came back and
     the remaining budget is positive; every failure is swallowed (the
-    delivery already happened; the ledger reaps unacked rows lazily)."""
+    delivery already happened; the ledger reaps unacked rows lazily).
+
+    A duplicate response is idempotent, but does not prove that this ACK
+    committed any delivered rows. Keep it distinct from a positive commit.
+    """
     reservation = envelope.get("reservation")
     if not isinstance(reservation, str) or not reservation:
         return "unknown"
@@ -363,13 +367,28 @@ def _ack_reservation(http: transport.McpHttp, env: Mapping[str, str],
     try:
         result = http.prefetch_ack(reservation, deadline_ms=remaining_ms)
         if isinstance(result, dict):
-            if result.get("expired") is True or result.get("status") == "expired":
-                return "expired"
-            if result.get("duplicate") is True or result.get("status") == "duplicate":
-                return "duplicate"
-            committed = result.get("committed")
-            if result.get("status") == "committed" or (isinstance(committed, list) and committed):
-                return "committed"
+            canonical_fields = {"committed", "duplicate", "expired"}
+            if canonical_fields.intersection(result):
+                # Explicit no-credit outcomes take precedence over any row
+                # list. A positive credit requires concrete committed rows
+                # and no contradictory or malformed outcome flags.
+                if result.get("expired") is True:
+                    return "expired"
+                if result.get("duplicate") is True:
+                    return "duplicate"
+                if any(field in result and type(result[field]) is not bool
+                       for field in ("duplicate", "expired")):
+                    return "unknown"
+                committed = result.get("committed")
+                if (isinstance(committed, list) and committed
+                        and all(isinstance(row, str) and row for row in committed)):
+                    return "committed"
+                return "unknown"
+            # Preserve the preexisting exact synthetic status contract only
+            # when no canonical wire fields are present.
+            status = result.get("status")
+            if status in {"committed", "duplicate", "expired"}:
+                return status
         return "unknown"
     except Exception:  # noqa: BLE001 - fire-and-forget
         return "unknown"
@@ -806,7 +825,7 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
             ack_started = time.monotonic()
             for acknowledge in pending_acks:
                 outcome = acknowledge()
-                if outcome in {"committed", "duplicate"}:
+                if outcome == "committed":
                     stage = "credited"
                 else:
                     stage = "confirmed"
@@ -816,10 +835,12 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
     def record_observation() -> None:
         try:
             from fleet import delivery_status
+            # Reaching _finish_read means the remote broker was selected;
+            # this stays true when the hub returned no reservation or failed.
             delivery_status.write(source.get("ZMEM_HOST", "zcode"), event, stage,
                                   outcome, elapsed_ms, source,
-                                  observation.get("reason"), bool(pending_acks),
-                                  timings)
+                                  observation.get("reason"), selected=True,
+                                  timings=timings)
         except Exception:
             pass
 

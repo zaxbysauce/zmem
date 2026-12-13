@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -130,6 +131,73 @@ class ProductHermesTest(unittest.TestCase):
             self.assertLessEqual(args["deadline_ms"], 1000)
             if name == "prefetch_ack":
                 self.assertEqual(args["reservation"], reservation)
+
+        self._assert_remaining_ack_budget()
+
+    def _assert_remaining_ack_budget(self):
+        self.provider = self.plugin.ZmemMemoryProvider()
+        self._initialize(remote=True)
+        transport = self.provider._transport
+        supported = {
+            "operations_version": 1,
+            "operations": {"prefetch_ack": {}},
+        }
+        outcome = {
+            "committed": ["slow-hub-fixture"],
+            "duplicate": False,
+            "expired": False,
+        }
+        now = [0.0]
+
+        def slow_call(name, arguments):
+            now[0] += 0.3
+            return supported if name == "hello" else outcome
+
+        transport._run_tool = Mock(side_effect=slow_call)
+        with patch.object(
+                self.plugin, "time",
+                SimpleNamespace(monotonic=lambda: now[0])):
+            result = json.loads(self.provider.handle_tool_call(
+                "zmem_prefetch_ack", {"reservation": "b" * 32}))
+
+        self.assertEqual(result, outcome)
+        requests = transport._run_tool.call_args_list
+        self.assertEqual([call.args[0] for call in requests],
+                         ["hello", "prefetch_ack"])
+        self.assertEqual(requests[0].args[1]["deadline_ms"], 1000)
+        self.assertEqual(requests[1].args[1]["deadline_ms"], 700)
+
+        # A discovery call that consumes the absolute budget cannot be
+        # followed by an ACK, even when the hub advertises support.
+        now[0] = 0.0
+
+        def exhausted_hello(name, arguments):
+            now[0] = 1.0
+            return supported
+
+        transport._run_tool = Mock(side_effect=exhausted_hello)
+        with patch.object(
+                self.plugin, "time",
+                SimpleNamespace(monotonic=lambda: now[0])):
+            unavailable = json.loads(self.provider.handle_tool_call(
+                "zmem_prefetch_ack", {"reservation": "c" * 32}))
+        self.assertEqual(unavailable, {"error": "unavailable"})
+        self.assertEqual(
+            [call.args[0] for call in transport._run_tool.call_args_list],
+            ["hello"],
+        )
+
+        # If the budget has already expired before discovery, do not send
+        # hello or ACK.
+        moments = iter((0.0, 1.0))
+        transport._run_tool = Mock()
+        with patch.object(
+                self.plugin, "time",
+                SimpleNamespace(monotonic=lambda: next(moments))):
+            unavailable = json.loads(self.provider.handle_tool_call(
+                "zmem_prefetch_ack", {"reservation": "d" * 32}))
+        self.assertEqual(unavailable, {"error": "unavailable"})
+        transport._run_tool.assert_not_called()
 
 
 def _run_case(method_name):

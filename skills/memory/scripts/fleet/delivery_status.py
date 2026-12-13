@@ -132,7 +132,8 @@ def read(host: str, env=None) -> dict:
         outcome = data.get("ack_outcome")
         if data["stage"] == "credited" and outcome not in {"committed", "duplicate"}:
             return result
-        if data["stage"] == "confirmed" and outcome not in {"expired", "unknown"}:
+        if data["stage"] == "confirmed" and outcome not in {
+                "duplicate", "expired", "unknown"}:
             return result
         if data["stage"] in {"offered", "unobserved"} and outcome is not None:
             return result
@@ -141,6 +142,15 @@ def read(host: str, env=None) -> dict:
             return result
         if any(type(value) is not int or not 0 <= value <= 60000 for value in timings.values()):
             return result
+        # Older receipts treated every idempotent duplicate as newly credited.
+        # The authority also reports duplicate when it admitted no rows, so
+        # retain the outcome but expose the weaker, truthful stage on read.
+        if data["stage"] == "credited" and outcome == "duplicate":
+            data["stage"] = "confirmed"
+            data["reason"] = REASONS["confirmed"]
+            data["stages"] = [
+                stage for stage in data["stages"] if stage != "credited"
+            ]
         data["remedy"] = "Inspect authority acknowledgement when available."
         data["observed_at"] = observed_at
         data["freshness"] = freshness

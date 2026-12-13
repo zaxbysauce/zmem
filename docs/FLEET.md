@@ -834,10 +834,19 @@ Version 1 operation discovery takes precedence over the legacy
 
 Run `doctor.py --delivery --delivery-host claude --format json` for the latest
 observed delivery stage, timings, and ACK outcome. Confirmation establishes
-channel emission, and the authority outcome establishes credit. This per-host
-record contains no memory or prompt content. It reports an observation limit
-for unobserved hosts. Host-ingestion evidence and per-turn receipt history
-remain in [#614](https://github.com/zaxbysauce/zmem/issues/614).
+channel emission. A nonempty authority commit list establishes credit. The
+broker also recognizes a legacy status-only `committed` acknowledgment. A
+duplicate ACK records confirmed handling with credit unverified. The per-host
+record contains no memory or prompt content. The `selected` flag means the
+remote broker path handled the event, regardless of its retrieval outcome.
+An `unobserved` stage means the diagnostic has no evidence of delivery. It can
+include a recorded reason, such as an unavailable provider. With no usable
+receipt, doctor reports `no-observation` and a generic remedy. Doctor does not
+probe the host.
+Freshness is the age of the last persisted observation, not a live health
+check. If writing a newer observation fails, the prior one can remain visible.
+Host-ingestion evidence and per-turn receipt history remain in
+[#614](https://github.com/zaxbysauce/zmem/issues/614).
 
 ## PostgreSQL passive hub
 
