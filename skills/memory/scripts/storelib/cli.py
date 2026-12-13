@@ -3351,15 +3351,22 @@ def _cmd_session_register(args) -> None:
     Best-effort by contract: a failed write answers ``registered:false`` with
     rc 0, because it must never fail a host's session start.
     """
-    data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
-                else _injection_data_dir(None))
-    ops_dir = os.path.join(data_dir, "ops")
-    registered = _session_registry.register_session(
-        ops_dir, args.session_id, args.host)
+    # The rc-0 contract is unconditional: resolving the data dir can raise
+    # (a misconfigured ZMEM_DATA naming a regular file raises StoreConfigError,
+    # a ValueError) and a host session start must never see that as a failure.
+    try:
+        data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
+                    else _injection_data_dir(None))
+        ops_dir = os.path.join(data_dir, "ops")
+        registered = _session_registry.register_session(
+            ops_dir, args.session_id, args.host)
+        registry = _session_registry.registry_path(ops_dir)
+    except Exception:  # noqa: BLE001 - best-effort verb must always exit 0
+        registered, registry = False, ""
     print(json.dumps({"ok": True, "registered": bool(registered),
                       "session_id": args.session_id,
                       "host": args.host,
-                      "registry": _session_registry.registry_path(ops_dir)},
+                      "registry": registry},
                      separators=(",", ":")) + "\n", end="")
 
 
@@ -3508,14 +3515,17 @@ def _cmd_closeout_ack(args) -> None:
     armed)."""
     report = _closeout_gate_report(args.session_id)
     if not report["ack_valid"]:
-        print(json.dumps({
-            "ok": False,
-            "closeout_recorded": False,
-            "missing_steps": report["missing_steps"],
-            "stale_steps": report["stale_steps"],
-            "unreviewed_rows": report["unreviewed_rows"],
-            "session_verified": report["session_verified"],
-            "hint": (
+        # A fixable gap must never be presented as the identity state: when
+        # receipts are owed, name those steps first and add the identity
+        # sentence as the remaining blocker. Only an identity-only refusal
+        # gets the restart/resume remedy on its own.
+        identity_blocked = report["session_verified"] is False
+        gaps = bool(report["missing_steps"] or report["stale_steps"]
+                    or report["unreviewed_rows"])
+        hint = ("run the closeout skill steps with closeout-step receipts, "
+                "discharge session rows with closeout-review, then re-ack")
+        if identity_blocked:
+            hint = (hint + ". " if gaps else "") + (
                 "this session id is not in the session registry. Restart or "
                 "resume the session so its SessionStart registers the "
                 "identity, then re-ack. If the session cannot be restarted, "
@@ -3523,11 +3533,15 @@ def _cmd_closeout_ack(args) -> None:
                 "not delete the registry file — that disables the check for "
                 "every session on this box. The host-observed id is "
                 "ZMEM_SESSION, CLAUDE_SESSION_ID, or ZCODE_SESSION_ID — never "
-                "prose, a claim token, or an issue comment"
-                if report["session_verified"] is False else
-                "run the closeout skill steps with closeout-step receipts, "
-                "discharge session rows with closeout-review, then re-ack"
-            ),
+                "prose, a claim token, or an issue comment")
+        print(json.dumps({
+            "ok": False,
+            "closeout_recorded": False,
+            "missing_steps": report["missing_steps"],
+            "stale_steps": report["stale_steps"],
+            "unreviewed_rows": report["unreviewed_rows"],
+            "session_verified": report["session_verified"],
+            "hint": hint,
         }, separators=(",", ":")) + "\n", end="")
         sys.exit(2)
     paths = _closeout_ops_paths(args.session_id)

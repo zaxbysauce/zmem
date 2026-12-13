@@ -2408,6 +2408,9 @@ def _load_session_registry_module():
         return None
 
 
+_REGISTERED_SESSION_IDS: set = set()
+
+
 def _register_session_identity(session_id: str) -> bool:
     """Append this session's identity to the closeout registry (FC-1d).
 
@@ -2418,14 +2421,20 @@ def _register_session_identity(session_id: str) -> bool:
     returns False rather than touching the session-start path.
     """
     try:
-        if not session_id:
+        if not session_id or session_id in _REGISTERED_SESSION_IDS:
             return False
         module = _load_session_registry_module()
         host_module = _load_host_module()
         if module is None or host_module is None:
             return False
         ops_dir = Path(host_module.resolve_store_path()).parent / "ops"
-        return bool(module.register_session(str(ops_dir), session_id, "hermes"))
+        written = bool(module.register_session(str(ops_dir), session_id,
+                                               "hermes"))
+        # Latch only a confirmed write: a transient failure must not
+        # suppress every later attempt in this process.
+        if written:
+            _REGISTERED_SESSION_IDS.add(session_id)
+        return written
     except Exception:
         return False
 
@@ -3999,9 +4008,16 @@ class ZmemMemoryProvider(MemoryProvider):
         the #160 transport under the deadline seam, validate the #158
         envelope strictly, and return ``{"context": <fence + nudge>}`` or
         ``{}`` — never raise into Hermes."""
+        # Identity is not injection. This provider hook is the host-level
+        # session event (it runs without the model calling a tool), so the
+        # registry write happens BEFORE the inject kill switch — exactly as
+        # the SessionStart payload registers before its own gate — otherwise
+        # ZMEM_INJECT=0 would silently disable a closeout control.
+        session_id = str(kwargs.get("session_id") or self._session_id or "").strip()[:_PROVIDER_SESSION_ID_MAX_CHARS]
+        if session_id:
+            _register_session_identity(session_id)
         if _inject_disabled():
             return {}
-        session_id = str(kwargs.get("session_id") or self._session_id or "").strip()[:_PROVIDER_SESSION_ID_MAX_CHARS]
         if not session_id:
             return {}
         try:

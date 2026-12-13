@@ -217,12 +217,15 @@ def _registry_data_dir(store_py, data_dir=""):
 
     The reader derives its directory from the store resolver
     (``_injection_data_dir`` -> ``_resolve_store_path().parent``, which
-    delegates to ``host.resolve_store_path()``). Resolving it differently here
-    produced two roots: on a legacy box the payload wrote under ``~/.zmem``
-    while the gate read ``~/.zcode/memory``, so the session was registered
-    where the gate never looks and every ack was refused. ``host`` is a
-    top-level module beside ``store.py`` — not the storelib package, which the
-    payload must not import — so this reaches the identical chain.
+    delegates to ``host.resolve_store_path()``). In the launched hook path the
+    launcher has already exported ``ZMEM_DATA``, and the resolver honours it,
+    so writer and verifier agree on that value and the env branch below is the
+    one that runs. The ``host`` branch therefore covers the launcher-less case
+    (a direct payload invocation with no ``ZMEM_*`` set): without it that path
+    would fall back to ``~/.zmem`` while the verifier could resolve a legacy
+    ``~/.zcode/memory``, and the write would land where the gate never looks.
+    ``host`` is a top-level module beside ``store.py`` — not the storelib
+    package, which the payload must not import.
     When the environment names a data dir, that answer is authoritative and is
     what the reader sees too. Otherwise the host resolver is consulted last, so
     a legacy box with no ``ZMEM_*`` at all still lands where the reader looks.

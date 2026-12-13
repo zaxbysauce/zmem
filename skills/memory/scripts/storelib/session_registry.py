@@ -15,9 +15,11 @@ prove a session is genuine (a deliberate forgery is out of scope), and it
 must never be deleted to clear a refusal — that disables the check for every
 session on the box.
 
-On-disk contract (unchanged from the hook that wrote it first): one JSON
-object per line in ``<ops dir>/sessions.jsonl`` with the fields
-``session_id``, ``ts``, ``host`` and ``anonymous``.
+On-disk contract (first shipped with this check; there is no prior data to
+migrate): one JSON object per line in ``<ops dir>/sessions.jsonl`` with the
+fields ``session_id``, ``ts``, ``host`` and ``anonymous``. Readers key on
+``session_id`` and ``anonymous`` and ignore unknown fields, so a later
+additive field is forward-compatible.
 """
 
 from __future__ import annotations
@@ -80,14 +82,19 @@ def session_verified(registry_file: str, session_id: str) -> bool | None:
             for line in handle:
                 try:
                     record = json.loads(line)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
+                    # RecursionError: json.loads on a deeply nested line.
+                    # It is not a ValueError, and this reader must never
+                    # crash the closeout gate (the sibling readers catch it
+                    # too).
                     continue
                 if (isinstance(record, dict)
                         and record.get("session_id") == session_id
                         and record.get("anonymous") is False):
                     return True
-    except (OSError, ValueError):
-        # UnicodeDecodeError (a non-UTF8 byte) is a ValueError: the file is
+    except (OSError, ValueError, RecursionError):
+        # UnicodeDecodeError (a non-UTF8 byte) is a ValueError, and a deeply
+        # nested line raises RecursionError: either way the file is
         # unreadable as a registry, which is a refusal, never a crash.
         return False
     return False

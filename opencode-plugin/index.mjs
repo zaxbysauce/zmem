@@ -240,18 +240,58 @@ export async function runInjection(request, spawnEnv) {
 // may be written here — a model-supplied session_id override must never
 // decide what the gate trusts. Fire-and-forget and fail-open: registration
 // must never delay or break session-start injection.
+const IDENTITY_WRITE_TIMEOUT_MS = 10000;
+// One identity record per session, not one per prompt: the transform hook
+// fires on every chat request, so a second write for the same id would grow
+// the registry without adding a verifiable fact.
+const registeredSessionIds = new Set();
+
 function registerSession(sessionId, spawnEnv) {
-  if (!sessionId) return;
+  if (!sessionId || registeredSessionIds.has(sessionId)) return;
+  registeredSessionIds.add(sessionId);
   try {
     const child = spawn(PYTHON, [STORE, "session-register",
       "--session-id", sessionId, "--host", "opencode"], {
-      stdio: "ignore",
+      // stdout is read so the latch below can key on the verb's own
+      // `registered` answer: it answers rc 0 even when the write fails, so
+      // the exit status alone would latch a session that never registered.
+      stdio: ["ignore", "pipe", "ignore"],
       env: spawnEnv,
       windowsHide: true,
     });
+    let stdout = "";
+    if (child.stdout) {
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        if (stdout.length < 4096) stdout += chunk;
+      });
+    }
     // A child that dies (missing interpreter, refused write) is silent by
     // design; without this listener an ENOENT becomes an uncaughtException.
-    child.on("error", () => { /* fail-open */ });
+    // The write is bounded and decoupled: an identity sidecar must never pin
+    // the host process or outlive it (the sibling fire-and-forget writers
+    // reap a deadline too), while stdio stays ignored so injection is never
+    // delayed or broken.
+    const deadline = setTimeout(() => {
+      try { child.kill(); } catch { /* fail-open */ }
+    }, IDENTITY_WRITE_TIMEOUT_MS);
+    if (typeof deadline.unref === "function") deadline.unref();
+    // A failed write must not latch the dedupe: drop the id so a later
+    // host hook can retry it, otherwise one transient failure suppresses
+    // every later attempt for the session.
+    child.on("error", () => {
+      clearTimeout(deadline);
+      registeredSessionIds.delete(sessionId);
+    });
+    child.on("exit", (code) => {
+      clearTimeout(deadline);
+      let written = false;
+      try {
+        written = JSON.parse(stdout.trim()).registered === true;
+      } catch { written = false; }
+      if (code !== 0 || !written) registeredSessionIds.delete(sessionId);
+    });
+    if (typeof child.unref === "function") child.unref();
   } catch { /* fail-open */ }
 }
 
@@ -851,6 +891,11 @@ export default async function zmemPlugin(input, options = {}) {
     // experimental.session.compacting; `event` is unchanged.
     "experimental.chat.system.transform": async (hookInput, output) => {
       const sessionId = sessionIdFor(hookInput);
+      // Host-level identity registration: this hook runs on every chat
+      // request without the model choosing to call a tool, which is what
+      // makes the closeout gate's registry write a host fact rather than an
+      // assertion by the agent under audit. Deduped in registerSession.
+      registerSession(sessionId, bridgeEnv());
       drainPending(sessionId);          // drained exactly once
       finalizePendingMessages(sessionId); // THIS session's open messages only
       const envelope = await runInjection({

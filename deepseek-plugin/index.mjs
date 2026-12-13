@@ -158,6 +158,21 @@ export function plugin(ctx, config = {}) {
   };
 
   ctx.on("agent/created", async (payload) => {
+    // Identity is not capture. Register the host-observed id BEFORE the
+    // capture/injection kill switches (the SessionStart payload registers
+    // before its own gate), so ZMEM_CAPTURE=0 cannot silently disable a
+    // closeout control. Deliberately not awaited: the session-start
+    // injection path must not pay an extra interpreter boot, and the
+    // write is best-effort either way.
+    try {
+      const registryIdent = sessionOf(payload.agent).ident;
+      if (registryIdent.session
+          && !(process.env.ZMEM_REMOTE_URL || "").trim()) {
+        Promise.resolve(backend.runTool(["session-register",
+          "--session-id", registryIdent.session, "--host", "deepseek"]))
+          .catch(() => { /* fail-open */ });
+      }
+    } catch { /* fail-open */ }
     if (CAPTURE_OFF()) return;
     try {
       const { ident, entry } = sessionOf(payload.agent);
@@ -176,12 +191,6 @@ export function plugin(ctx, config = {}) {
           ...(ident.principal
             ? ["--principal", ident.principal, "--harness", "deepseek"]
             : [])]);
-        // The closeout gate verifies a session id against the local session
-        // registry, so it must be the HOST-OBSERVED id (ident.session), never
-        // an id the model supplied. Best-effort: the same try keeps a failed
-        // registration from breaking session start.
-        await backend.runTool(["session-register", "--session-id",
-          ident.session, "--host", "deepseek"]);
       }
       await backend.runMoment("session_start", {
         session: ident.session, namespace: ident.namespace, cwd: ident.cwd });

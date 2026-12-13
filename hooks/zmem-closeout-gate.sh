@@ -90,12 +90,13 @@ try:
     status_command = shlex.join([sys.executable, str(store), "closeout-status", "--session-id", session_id])
     release_command = shlex.join([sys.executable, str(store), "closeout-release", "--session-id", session_id])
     # FC-3: the identity refusal is the one state the agent cannot clear by
-    # doing more closeout work, so it must not consume the five-block loop
-    # budget that exists to break agent stop loops on fixable gaps. It is
-    # still bounded: after three attempts the gate degrades to advisory, so an
-    # unrestartable session is never blocked on every stop forever. Only the
-    # identity-only refusal takes this path; a session that also owes receipts
-    # keeps the budgeted report below.
+    # doing more closeout work, so it gets its own bound (three blocks) rather
+    # than the five-block loop budget that exists to break agent stop loops on
+    # fixable gaps. It shares the same counter, so those blocks are deducted
+    # from the five; what it does NOT do is spend them silently and then
+    # degrade while claiming receipts are owed. Only the identity-only refusal
+    # takes this path; a session that also owes receipts keeps the budgeted
+    # report below.
     if report.get("session_verified") is False and not fields:
         reason = report.get("reason")
         if not isinstance(reason, str) or not reason:
@@ -108,8 +109,9 @@ try:
             blocks = 0
         if blocks > 3:
             print(
-                "[zmem] closeout gate: identity refusal repeated three times; "
-                "degrading to advisory (inspect with closeout-status)",
+                f"[zmem] closeout gate: identity refusal repeated three "
+                f"times; degrading to advisory ({reason}; inspect with "
+                f"closeout-status)",
                 file=sys.stderr,
             )
             raise SystemExit(0)
