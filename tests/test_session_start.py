@@ -184,6 +184,44 @@ class SessionStartTimeoutTest(unittest.TestCase):
         self.assertIn("reason=omitted", line)
         self.assertIn("store_timeout=1", line)
 
+    def test_session_start_registers_the_host_observed_identity(self):
+        """FC-6: assert the PRODUCTION wiring, not just the helper.
+
+        The closeout gate refuses an ack whose id is not in
+        ``<data>/ops/sessions.jsonl``. Without this assertion an inverted
+        ``anonymous-`` predicate here would refuse every closeout while the
+        whole suite stayed green.
+        """
+        base, data = self._scratch()
+        env = self._env(base, data, "ok")
+        env.pop("ZMEM_SESSION", None)  # argv[12] is the only identity source
+        host = "zcode"
+        argv = [sys.executable, str(PAYLOAD),
+                str(base / "core.md"), "", str(base / "store.py"), str(data),
+                str(base), str(base), "project:fixture/zmem", "25000", host,
+                "", "", "sid-ss", "", ""]
+        observed = subprocess.run(argv, capture_output=True, text=True,
+                                  env=env, cwd=str(REPO_ROOT), timeout=120)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        hostless = subprocess.run(argv[:12] + ["", "", ""],
+                                  capture_output=True, text=True,
+                                  env=env, cwd=str(REPO_ROOT), timeout=120)
+        self.assertEqual(hostless.returncode, 0, hostless.stderr)
+
+        registry = data / "ops" / "sessions.jsonl"
+        self.assertTrue(registry.is_file(),
+                        "SessionStart must append the identity registry")
+        records = [json.loads(line) for line in
+                   registry.read_text(encoding="utf-8").splitlines()
+                   if line.strip()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["session_id"], "sid-ss")
+        self.assertEqual(records[0]["host"], host)
+        self.assertIs(records[0]["anonymous"], False)
+        self.assertTrue(records[1]["session_id"].startswith("anonymous-"),
+                        records[1]["session_id"])
+        self.assertEqual(records[1]["host"], host)
+        self.assertIs(records[1]["anonymous"], True)
 
 
 class LedgerOverBudgetScopingTest(unittest.TestCase):
@@ -249,7 +287,12 @@ class LedgerOverBudgetScopingTest(unittest.TestCase):
             encoding="utf-8"))
         source = Path(PAYLOAD).read_text(encoding="utf-8")
         self.assertNotIn("_record_ledger", source)
-        self.assertNotIn("storelib", source)
+        # The adapter boundary is "never import the storelib PACKAGE"
+        # (selection, SQLite, rendering). FC-1c adds one deliberate seam: the
+        # stdlib-only session_registry module, imported from the storelib
+        # DIRECTORY so the package itself is never loaded.
+        self.assertNotIn("from storelib", source)
+        self.assertNotIn("import storelib", source)
 
 if __name__ == "__main__":
     unittest.main()
