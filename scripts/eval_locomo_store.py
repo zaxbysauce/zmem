@@ -106,8 +106,14 @@ def _provider_token_env_names(config_path: str | None) -> list[str]:
     if not config_path:
         return []
     try:
-        document = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        # Same bounded raw-bytes parse as managed_provider._json_file, so a
+        # config the provider accepts (including a UTF-8 BOM) yields its names.
+        with Path(config_path).open("rb") as config_file:
+            data = config_file.read(32769)
+        if len(data) > 32768:
+            return []
+        document = json.loads(data)
+    except (OSError, ValueError, RecursionError):
         return []
     names: list[str] = []
 
@@ -247,16 +253,17 @@ def retrieve(
                     env_updates["ZMEM_CROSS_ENCODER_BUDGET_MS"] = "60000"
         os.environ.update(env_updates)
         sys.path.insert(0, str(_STORE_SCRIPTS))
-        if (comparison_arm == "hybrid" and embedding_profile is not None
-                and embedding_profile != "fake"):
-            # Fail-closed profile admission (issue #558 C3); embed_profiles
-            # needs the scripts dir on sys.path first.
-            from embed_profiles import profile_names
-
-            if embedding_profile not in profile_names():
-                raise ValueError(
-                    f"unknown embedding profile: {embedding_profile}")
         try:
+            if (comparison_arm == "hybrid" and embedding_profile is not None
+                    and embedding_profile != "fake"):
+                # Fail-closed profile admission (issue #558 C3); embed_profiles
+                # needs the scripts dir on sys.path first. Inside the try so a
+                # rejection still restores the caller's env and sys.path.
+                from embed_profiles import profile_names
+
+                if embedding_profile not in profile_names():
+                    raise ValueError(
+                        f"unknown embedding profile: {embedding_profile}")
             # Imports below must see the effective scratch configuration.
             from storelib import recall, schema, sync
 

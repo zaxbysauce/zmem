@@ -214,18 +214,19 @@ def _provider(family, value):
 
 
 @lru_cache(maxsize=8)
-def _load_config_cached(path, mtime_ns, size):
+def _load_config_cached(path, mtime_ns, size, inode, ctime_ns):
     return _load_config_uncached(path)
 
 
 def _load_config(path):
-    # Keyed on (path, mtime_ns, size) so an in-place edit of the config is
-    # picked up by a long-lived process (the hub) without a restart.
+    # Keyed on (path, mtime_ns, size, inode, ctime_ns) so an in-place edit or
+    # an atomic replacement of the config (even one preserving size and
+    # mtime) is picked up by a long-lived process (the hub) without a restart.
     try:
         stat = os.stat(path)
-        key = (stat.st_mtime_ns, stat.st_size)
+        key = (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns)
     except OSError:
-        key = (None, None)
+        key = (None, None, None, None)
     return _load_config_cached(path, *key)
 
 

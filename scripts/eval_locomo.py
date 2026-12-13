@@ -434,8 +434,7 @@ def main() -> int:
             raise ValueError(
                 "--rerank and --embedding-profile require --compare-multihop"
             )
-        if args.embedding_profile is not None and args.embedding_profile not in (
-                "fake", "managed"):
+        if args.embedding_profile is not None and args.embedding_profile != "fake":
             sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                                    / "skills" / "memory" / "scripts"))
             try:

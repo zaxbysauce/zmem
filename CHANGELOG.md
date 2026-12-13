@@ -25,6 +25,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   separates requested/enabled/executed/partial reranker state and names the
   executed identity only when scoring applied (#558).
 
+### Changed
+- `store.py reembed --check` on a store whose native vector index is absent
+  now prints a per-revision blob census marked `native_index_absent` and exits
+  0; it previously refused with "memory_vec table/runtime is unavailable" and
+  exited 2. Scripts that relied on exit 2 to detect a missing native index
+  should match the `native_index_absent` marker instead (#558).
+
 ### Fixed
 
 - Auto-retain skips explicit instructions cut mid-sentence by a same-line

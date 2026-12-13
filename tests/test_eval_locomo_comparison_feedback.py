@@ -153,6 +153,23 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
             ["--compare-multihop", "--embedding-profile", "no-such-profile"])
         self.assertIn("unknown embedding profile", message)
 
+    def test_provider_token_env_names_parse_like_the_provider_loader(self) -> None:
+        """A UTF-8 BOM config (accepted by managed_provider) still yields its
+        token_env names; an oversize config yields none."""
+        with tempfile.TemporaryDirectory(prefix="zmem-comparison-bom-") as scratch:
+            config = Path(scratch) / "provider.json"
+            config.write_bytes(b"\xef\xbb\xbf" + json.dumps({
+                "version": 1,
+                "embedding": {"backend": {"token_env": "ZMEM_BOM_EMBED"}},
+                "reranking": {"backend": {"token_env": "ZMEM_BOM_RERANK"}},
+            }).encode("utf-8"))
+            self.assertEqual(
+                sorted(eval_locomo_store._provider_token_env_names(str(config))),
+                ["ZMEM_BOM_EMBED", "ZMEM_BOM_RERANK"])
+            config.write_bytes(b" " * 32769)
+            self.assertEqual(
+                eval_locomo_store._provider_token_env_names(str(config)), [])
+
     def test_provider_token_env_survives_the_zmem_env_strip(self) -> None:
         """A ZMEM_-prefixed token_env named by the provider config is carried
         into the child environment; unrelated ZMEM_ variables are not."""
@@ -190,7 +207,8 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
                 "                   embedding_profile='managed', rerank=True)\n"
                 "except Seen as exc:\n"
                 "    print('SEEN' + str(exc))\n"
-                "print('AFTER' + json.dumps(os.environ.get('ZMEM_TEST_EMBED_TOKEN')))\n"
+                "print('AFTER' + json.dumps([os.environ.get('ZMEM_TEST_EMBED_TOKEN'),\n"
+                "    os.environ.get('ZMEM_UNRELATED')]))\n"
             )
             import os
             import subprocess
@@ -204,8 +222,11 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
                 text=True, timeout=120, env=env, cwd=str(ROOT))
             self.assertIn('SEEN["embed-secret", "rerank-secret", null]',
                           done.stdout, msg=done.stderr[-400:])
-            # The caller's environment is restored afterwards.
-            self.assertIn('AFTER"embed-secret"', done.stdout)
+            # The caller's environment is restored afterwards: ZMEM_UNRELATED
+            # was stripped for the child and only the finally block's restore
+            # brings it back.
+            self.assertIn('AFTER["embed-secret", "x"]', done.stdout,
+                          msg=done.stderr[-400:])
 
 
 if __name__ == "__main__":

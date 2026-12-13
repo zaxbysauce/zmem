@@ -163,8 +163,8 @@ the latency samples include the scorer's wall time (the report's
 measured).
 
 `doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
-(contacts the configured endpoint) and reports `verified` / `failed` — an
-availability verdict that reflects the enrollment canary right now rather
+(contacts the configured endpoint) and reports `verified` / `unreachable` /
+`failed` — an availability verdict that reflects the enrollment canary right now rather
 than the first-use, process-local enrollment event (`not-managed` on
 non-managed profiles; a timeout or transport failure reaching the backend
 reports `unreachable`, classified from the provider's transport error type
