@@ -1048,6 +1048,25 @@ class CanaryHelperUnitTest(unittest.TestCase):
         decisions.write_text("delivered\n", encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {"fixture.ledger"}))
 
+    def test_session_registry_alone_is_not_hermes_delivery(self):
+        # The Hermes provider hook registers the session identity before it
+        # honours the inject kill switch, so ops/sessions.jsonl appears on a
+        # probe that delivered nothing. Identity is not delivery.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-registry-only")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        decisions = data_dir / "zmem-decisions.log"
+        (ops / "sessions.jsonl").write_text('{"session_id": "fixture"}\n',
+                                            encoding="utf-8")
+
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set()))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0))
+        (ops / "fixture.ledger").write_text("fixture\n", encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
+        # A baseline taken after the registry write still counts the ledger.
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {"sessions.jsonl"}))
+
     def test_lane_changes_only_canary_inventory(self):
         """Issue #96 AC6: only the allowed canary-data paths change across a
         lane run; operator-config and host-roots stay byte-identical; a

@@ -1804,10 +1804,14 @@ def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
         ops = Path(data_dir) / "ops"
         if ops.is_dir():
             # Opening the store can create or rotate timing artifacts even
-            # when the probe never reaches a delivery path.
+            # when the probe never reaches a delivery path. The session
+            # identity registry is written by the host-level session event
+            # before the inject kill switch, so it appears even when nothing
+            # was injected: identity is not delivery.
             current = {
                 p.name for p in ops.iterdir()
-                if p.name not in {"store-open.jsonl", "store-open.jsonl.1", ".store-open.lock"}
+                if p.name not in {"store-open.jsonl", "store-open.jsonl.1",
+                                  ".store-open.lock", "sessions.jsonl"}
                 and not p.name.startswith(".store-open.lock.")
             }
             if pre_ops is None:
