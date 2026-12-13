@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_DIR = ROOT / "hermes-plugin" / "server"
@@ -39,9 +42,18 @@ class ProductCapabilityTest(unittest.TestCase):
         self.saved_env = {key: os.environ.get(key) for key in (
             "ZMEM_MCP_TOKEN", "ZMEM_MCP_TOKEN_FILE", "ZMEM_MCP_POSTGRES_DSN",
             "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
-            "ZMEM_MCP_POSTGRES_WRITER_CONNINFO")}
+            "ZMEM_MCP_POSTGRES_WRITER_CONNINFO", "ZMEM_HOME",
+            "ZMEM_STORE", "ZMEM_DATA", "ZMEM_MCP_TOKENS_FILE")}
         for key in self.saved_env:
             os.environ.pop(key, None)
+        scratch = tempfile.TemporaryDirectory(prefix="zmem-u03-mcp-")
+        self.addCleanup(scratch.cleanup)
+        os.environ.update(
+            ZMEM_MCP_TOKEN="test-token-for-suite",
+            ZMEM_HOME=str(ROOT),
+            ZMEM_STORE=str(Path(scratch.name) / "store.sqlite"),
+            ZMEM_DATA=scratch.name,
+        )
 
     def tearDown(self):
         for key, value in self.saved_env.items():
@@ -51,10 +63,20 @@ class ProductCapabilityTest(unittest.TestCase):
                 os.environ[key] = value
 
     def _server(self, postgres=False):
-        return self.mcp_server.build_server(
-            host="127.0.0.1", port=0,
-            postgres=_Postgres() if postgres else None,
-            postgres_writer=_PostgresWriter() if postgres else None)
+        if not postgres:
+            return self.mcp_server.build_server(host="127.0.0.1", port=0)
+        tokens = Path(os.environ["ZMEM_DATA"]) / "test-principals.json"
+        tokens.write_text(json.dumps({
+            "test-token-for-suite": {
+                "principal": "test-u03", "host": "test-host", "harness": "claude",
+                "namespaces": ["project:test-u03"],
+            },
+        }), encoding="utf8")
+        tokens.chmod(0o600)
+        with mock.patch.dict(os.environ, {"ZMEM_MCP_TOKENS_FILE": str(tokens)}):
+            return self.mcp_server.build_server(
+                host="127.0.0.1", port=0,
+                postgres=_Postgres(), postgres_writer=_PostgresWriter())
 
     def _hello(self, server):
         return asyncio.run(server._tool_manager.call_tool(
@@ -123,7 +145,10 @@ def _run_case(method_name):
     try:
         getattr(case, method_name)()
     finally:
-        case.tearDown()
+        try:
+            case.tearDown()
+        finally:
+            case.doCleanups()
 
 
 def test_advertise():
