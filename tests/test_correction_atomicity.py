@@ -6,6 +6,7 @@ preparation and executes the competing write on a second connection.
 
 from __future__ import annotations
 
+from contextlib import closing
 import importlib
 import os
 import sqlite3
@@ -158,10 +159,65 @@ def test_receipt_failure_rolls_back_correction(database):
     assert [row[0] for row in rows if row[2] == parent and row[3] is None] == [str(result)]
 
 
-def run_cli(env, *args):
+def test_identical_rows_in_separate_stores_have_distinct_revisions(database, tmp_path):
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    observed = correction.read_revision(conn, parent)
+    clone = sqlite3.connect(tmp_path / "clone.sqlite")
+    clone.row_factory = sqlite3.Row
+    try:
+        conn.backup(clone)
+        assert correction.read_revision(clone, parent) != observed
+        before = snapshot(clone)
+        with pytest.raises(correction.CorrectionConflict) as error:
+            correction.correct(clone, mid=parent, content="The release port is 8674.",
+                               expected_revision=observed, operation_id=str(uuid.uuid4()))
+        assert error.value.code == "revision_conflict"
+        assert snapshot(clone) == before
+    finally:
+        clone.close()
+
+
+# The fixture exercises a synthetic, model-local CLI process. Fail before it
+# starts any additional process so the deadline can reap its only child.
+_NO_DESCENDANTS = r"""
+import os
+import runpy
+import sys
+
+argv = sys.argv[1:]
+sys.argv[:] = argv
+sys.path.insert(0, os.path.dirname(argv[0]))
+
+def refuse_process_creation(event, args):
+    if event in {"subprocess.Popen", "os.system", "os.exec", "os.spawn",
+                 "os.posix_spawn", "os.fork", "os.forkpty",
+                 "os.startfile", "os.startfile/2", "_winapi.CreateProcess"}:
+        raise RuntimeError("correction acceptance CLI must not spawn descendants")
+
+sys.addaudithook(refuse_process_creation)
+marker = os.environ.get("CORRECTION_TEST_RECONCILIATION_LOG")
+if marker:
+    from storelib import procedure_cli
+
+    reconcile = procedure_cli.reconcile_after_source_change
+
+    def observe_reconciliation(conn, memory_id=None):
+        if os.environ.get("CORRECTION_TEST_INTERRUPT_RECONCILIATION"):
+            raise RuntimeError("interrupted before procedure reconciliation")
+        with open(marker, "a", encoding="utf-8") as stream:
+            stream.write(memory_id + "\n")
+        return reconcile(conn, memory_id)
+
+    procedure_cli.reconcile_after_source_change = observe_reconciliation
+runpy.run_path(argv[0], run_name="__main__")
+"""
+
+
+def run_cli(env, *args, split_stderr=False):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = subprocess.Popen(
-            [sys.executable, "-X", "utf8", str(STORE), *args], cwd=ROOT,
+            [sys.executable, "-X", "utf8", "-c", _NO_DESCENDANTS, str(STORE), *args], cwd=ROOT,
             env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
         )
         deadline = time.monotonic() + 180
@@ -176,8 +232,10 @@ def run_cli(env, *args):
                 time.sleep(0.05)
             out.seek(0)
             err.seek(0)
-            output = out.read(1048577) + err.read(1048577)
-            assert len(output) <= 2097152
+            stdout = out.read(1048577)
+            stderr = err.read(1048577)
+            assert len(stdout) <= 1048576 and len(stderr) <= 1048576
+            output = stdout if split_stderr and process.returncode == 0 else stdout + stderr
             return process.returncode, output.decode("utf-8", errors="replace")
         finally:
             if process.poll() is None:
@@ -209,6 +267,57 @@ def test_remote_correction_flags_refuse_without_queue(tmp_path, command):
     assert "unsupported" in output.lower() or "not supported" in output.lower()
     assert not (tmp_path / "store.sqlite").exists()
     assert not (tmp_path / "queue" / "ops-local.jsonl").exists()
+
+
+def test_local_correction_cli_does_not_spawn_and_replays_creation(tmp_path):
+    import json
+
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("ZMEM_") and key not in (
+               "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA")}
+    env.update({
+        "ZMEM_STORE": str(tmp_path / "store.sqlite"),
+        "ZMEM_DATA": str(tmp_path),
+        "ZMEM_MODELS_DIR": str(tmp_path / "no-models"),
+        "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        "ZMEM_EMBED_PROFILE": "fake",
+        "PYTHONIOENCODING": "utf-8",
+    })
+
+    def command(*arguments):
+        code, output = run_cli(env, *arguments, split_stderr=True)
+        assert code == 0, output
+        return json.loads(output)
+
+    parent = command("add", "--namespace", NS, "--type", "fact",
+                     "--content", "The local service listens on 8531.", "--json")["id"]
+    revision = command("get", "--id", parent, "--with-revision")["revision"]
+    request = ("update", "--id", parent, "--content", "The local service listens on 8674.",
+               "--expected-revision", revision, "--operation-id", "retry-612", "--json")
+    result = command(*request)
+    replay = command(*request)
+    assert result["replayed"] is False
+    assert replay["replayed"] is True
+    assert replay["id"] == result["id"]
+    assert replay["created_new"] is True
+
+    next_parent = result["id"]
+    next_revision = command("get", "--id", next_parent, "--with-revision")["revision"]
+    request = ("update", "--id", next_parent, "--content", "The service now listens on 9000.",
+               "--expected-revision", next_revision, "--operation-id", "interrupt-612", "--json")
+    marker = tmp_path / "reconcile.txt"
+    env["CORRECTION_TEST_RECONCILIATION_LOG"] = str(marker)
+    env["CORRECTION_TEST_INTERRUPT_RECONCILIATION"] = "1"
+    code, output = run_cli(env, *request)
+    assert code != 0
+    assert "interrupted before procedure reconciliation" in output
+    assert not marker.exists()
+    del env["CORRECTION_TEST_INTERRUPT_RECONCILIATION"]
+    recovered = command(*request)
+    assert recovered["replayed"] is True
+    assert marker.read_text(encoding="utf-8").splitlines() == [next_parent, recovered["id"]]
+    with closing(sqlite3.connect(tmp_path / "store.sqlite")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memory WHERE update_of=?", (next_parent,)).fetchone() == (1,)
 
 
 if __name__ == "__main__":

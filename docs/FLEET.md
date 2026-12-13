@@ -915,10 +915,10 @@ python skills/memory/scripts/store.py update --id <memory-id> --content "<correc
   --expected-revision <revision> --operation-id <operation-id> --json
 ```
 
-A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original result without writing another revision. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
+A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original successor and the original creation outcome without writing another memory revision. The replay can finish interrupted procedure retirement. Capture and embedding warnings describe the live write and are not retained in the receipt. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
 
 If the intended action is to keep a separate fact instead of replacing the existing one, use `add --no-dedup`.
 
 Revision-checked correction is available on a local SQLite store. Fleet mode rejects the correction flags before opening a local store or queuing a write. The successful JSON response includes `replayed`. Keep the original revision, operation ID, and submitted content together when retrying. An operation ID accepts 1–128 ASCII letters, digits, hyphens, and underscores. The store retains existing receipts and returns `receipt_capacity` if it cannot admit another correction. A receipt whose successor is unavailable returns `receipt_unavailable`.
 
-The revision is a concurrency check, not permission to infer or alter a fact. Only an explicit caller correction can request the change. This feature reuses the existing storage version and does not require a schema migration.
+The revision identifies the observed row and its local store. Read a fresh revision after moving or restoring the store. Use it only for a correction the caller explicitly requested. This feature reuses the existing storage version and does not require a schema migration.

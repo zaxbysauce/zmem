@@ -7877,7 +7877,7 @@ def main():
                             expected_revision=args.expected_revision, operation_id=args.operation_id,
                             capture_mode=args.capture_mode or _intent_capture_mode(),
                         )
-                        created_new = not replayed
+                        created_new = True
                     else:
                         res, created_new = update_memory(
                             conn,
@@ -7916,10 +7916,11 @@ def main():
                 # change into a DIFFERENT live row (write.py: the keeper's
                 # confidence, signal, tags and taint are rewritten), so the
                 # keeper's installations must be reconciled as well.
-                if not replayed:
-                    procedure_cli.reconcile_after_source_change(conn, args.id)
-                    if str(res) != args.id:
-                        procedure_cli.reconcile_after_source_change(conn, str(res))
+                # Reconciliation can have been interrupted after the memory
+                # transaction committed. The existing operation is idempotent.
+                procedure_cli.reconcile_after_source_change(conn, args.id)
+                if str(res) != args.id:
+                    procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
                     result = {
                         "id": str(res),

@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 
-from storelib import generation, write
+from storelib import capture_backlog, generation, write
 from storelib.schema import _commit, _parse_iso_to_epoch, now_iso
 
 _REVISION_PREFIX = "zmem-correction-v1:"
@@ -47,7 +47,7 @@ def _snapshot(conn: sqlite3.Connection, mid: str):
     ).fetchone()
 
 
-def _revision(row, now: str) -> str | None:
+def _revision(conn: sqlite3.Connection, row, now: str) -> str | None:
     if (row is None or row["superseded_at"] is not None
             or row["type"] == "entity_card"
             or write._has_knowledge_prefix(row["source_ref"] or "")):
@@ -58,11 +58,19 @@ def _revision(row, now: str) -> str | None:
     for expiry in (row["valid_until"], row["correction_expiry"]):
         if expiry and _parse_iso_to_epoch(expiry) <= instant:
             return None
-    return _REVISION_PREFIX + _digest((_REVISION_PREFIX, *(row[k] for k in _BOUND_FIELDS)))
+    try:
+        target = capture_backlog.target_identity(conn)
+    except (capture_backlog.BacklogError, OSError):
+        return None
+    if target["incarnation"] != (row["correction_incarnation"] or ""):
+        return None
+    return _REVISION_PREFIX + _digest((
+        _REVISION_PREFIX, target, *(row[k] for k in _BOUND_FIELDS),
+    ))
 
 
 def read_revision(conn: sqlite3.Connection, mid: str, *, now: str | None = None) -> str | None:
-    return _revision(_snapshot(conn, mid), now if now is not None else now_iso())
+    return _revision(conn, _snapshot(conn, mid), now if now is not None else now_iso())
 
 
 def read_with_revision(conn: sqlite3.Connection, mid: str) -> dict | None:
@@ -71,7 +79,7 @@ def read_with_revision(conn: sqlite3.Connection, mid: str) -> dict | None:
     if row is None:
         return None
     result = {k: row[k] for k in row.keys() if not k.startswith("correction_")}
-    token = _revision(row, now_iso())
+    token = _revision(conn, row, now_iso())
     if token is not None:
         result["revision"] = token
     return result
@@ -114,18 +122,17 @@ def correct(
     existing = _replay(conn, key, fingerprint)
     if existing is not None:
         return existing, True
+    preparation_error = None
+    prepared = None
     try:
         _require_revision(conn, mid, expected_revision, now_iso())
         prepared = write.prepare_update_embedding(
             conn, mid=mid, content=content, capture_mode=capture_mode,
         )
-    except ValueError:
-        # A competing caller may commit after the initial receipt lookup.
-        existing = _replay(conn, key, fingerprint)
-        if existing is not None:
-            return existing, True
-        _require_revision(conn, mid, expected_revision, now_iso())
-        raise
+    except ValueError as exc:
+        # A competing correction may have committed since the early receipt
+        # lookup. Settle its receipt and the error under the writer lock.
+        preparation_error = exc
 
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -135,6 +142,8 @@ def correct(
             return existing, True
         now = now_iso()
         _require_revision(conn, mid, expected_revision, now)
+        if preparation_error is not None:
+            raise preparation_error
         if conn.execute(
             "SELECT 1 FROM meta WHERE key >= ? AND key < ? LIMIT 1 OFFSET ?",
             (_RECEIPT_PREFIX, "correction_receipt;", MAX_RECEIPTS - 1),
