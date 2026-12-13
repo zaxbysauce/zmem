@@ -29,7 +29,8 @@ import doctor  # noqa: E402
 class FakeTransport:
     """Small authority fixture that deduplicates repeated ACK attempts."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, expired: bool = False) -> None:
+        self.expired = expired
         self.ack_attempts: list[str] = []
         self.credits: set[str] = set()
 
@@ -42,6 +43,8 @@ class FakeTransport:
 
     def prefetch_ack(self, reservation: str, **kwargs: object) -> dict[str, str]:
         self.ack_attempts.append(reservation)
+        if self.expired:
+            return {"status": "expired"}
         if reservation in self.credits:
             return {"status": "duplicate"}
         self.credits.add(reservation)
@@ -147,6 +150,13 @@ def test_explain() -> None:
             corrupted = {**receipt, "ack_outcome": "expired"}
             path.write_text(json.dumps(corrupted), encoding="utf8")
             assert _doctor_receipt()["stage"] == "unobserved"
+            expired = FakeTransport(expired=True)
+            _event(expired, lambda envelope: True)
+            expired_receipt = _doctor_receipt()
+            assert expired_receipt["stage"] == "confirmed"
+            assert expired_receipt["ack_outcome"] == "expired"
+            assert expired.ack_attempts == ["delivery-reservation"]
+            assert expired.credits == set()
         assert first == replay == {"additionalContext": "fixture memory body"}
         assert transport.ack_attempts == [
             "delivery-reservation",

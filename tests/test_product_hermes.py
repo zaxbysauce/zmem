@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -82,13 +83,29 @@ class ProductHermesTest(unittest.TestCase):
         self.assertIsNone(self._ack_schema(self.provider.get_tool_schemas()))
         self.provider._transport.prefetch_ack = prefetch_ack
         self.assertIsNotNone(self._ack_schema(self.provider.get_tool_schemas()))
-        expected = {"acknowledged": True, "reservation": "a" * 32}
-        self.provider._transport.prefetch_ack = Mock(return_value=expected)
-        result = json.loads(self.provider.handle_tool_call(
-            "zmem_prefetch_ack", {"reservation": "a" * 32}))
-        self.assertEqual(result, expected)
-        self.provider._transport.prefetch_ack.assert_called_once_with(
-            "a" * 32, deadline_ms=1000)
+        reservation = "a" * 32
+        outcomes = [
+            {"committed": ["fixture-id"], "duplicate": False, "expired": False},
+            {"committed": [], "duplicate": True, "expired": False},
+            {"committed": [], "duplicate": False, "expired": True},
+        ]
+        # Keep the real McpHttp ACK wrapper and replace only its wire call.
+        wire = Mock(side_effect=[*outcomes, asyncio.CancelledError()])
+        self.provider._transport._run_tool = wire
+        for expected in outcomes:
+            result = json.loads(self.provider.handle_tool_call(
+                "zmem_prefetch_ack", {"reservation": reservation}))
+            self.assertEqual(result, expected)
+        cancelled = json.loads(self.provider.handle_tool_call(
+            "zmem_prefetch_ack", {"reservation": reservation}))
+        self.assertFalse(cancelled["ok"])
+        self.assertTrue(cancelled["reason"])
+        self.assertEqual(wire.call_count, 4)
+        for call in wire.call_args_list:
+            name, args = call.args
+            self.assertEqual(name, "prefetch_ack")
+            self.assertEqual(args["reservation"], reservation)
+            self.assertEqual(args["deadline_ms"], 1000)
 
 
 def _run_case(method_name):

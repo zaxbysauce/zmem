@@ -62,7 +62,7 @@ class ProductCapabilityTest(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def _server(self, postgres=False):
+    def _server(self, postgres=False, *, writer=True):
         if not postgres:
             return self.mcp_server.build_server(host="127.0.0.1", port=0)
         tokens = Path(os.environ["ZMEM_DATA"]) / "test-principals.json"
@@ -76,7 +76,8 @@ class ProductCapabilityTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ZMEM_MCP_TOKENS_FILE": str(tokens)}):
             return self.mcp_server.build_server(
                 host="127.0.0.1", port=0,
-                postgres=_Postgres(), postgres_writer=_PostgresWriter())
+                postgres=_Postgres(),
+                postgres_writer=_PostgresWriter() if writer else None)
 
     def _hello(self, server):
         return asyncio.run(server._tool_manager.call_tool(
@@ -137,6 +138,13 @@ class ProductCapabilityTest(unittest.TestCase):
         for capability in ("protocol-negotiation", "namespace-scoping",
                            "prefetch-reservations", "delivery-ledger"):
             self.assertIn(capability, hello["capabilities"])
+        read_only = self._hello(self._server(postgres=True, writer=False))
+        writable = self._hello(self._server(postgres=True))
+        self.assertIn("list_memories", hello["operations"])
+        self.assertNotIn("list_memories", read_only["operations"])
+        self.assertNotIn("add", read_only["operations"])
+        self.assertIn("add", writable["operations"])
+        self.assertEqual(read_only["protocol"], hello["protocol"])
 
 
 def _run_case(method_name):
