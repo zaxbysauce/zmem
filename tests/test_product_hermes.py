@@ -1,0 +1,113 @@
+"""Baseline acceptance checks for issue #615 Hermes ACK discovery."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+import _store_guard  # noqa: F401
+from test_hermes_evidence import _load_provider as _load_hermes_provider
+
+
+class ProductHermesTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = _load_hermes_provider()
+        self.tmp = tempfile.TemporaryDirectory(prefix="u03-hermes-")
+        self.provider = self.plugin.ZmemMemoryProvider()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _initialize(self, remote=False):
+        keys = ("ZMEM_HERMES_MODE", "ZMEM_MCP_URL", "ZMEM_MCP_TOKEN",
+                "ZMEM_MCP_TOKEN_FILE", "ZMEM_REMOTE_URL",
+                "ZMEM_HERMES_DEADLINE_S")
+        saved = {key: os.environ.get(key) for key in keys}
+        for key in keys:
+            os.environ.pop(key, None)
+        if remote:
+            os.environ["ZMEM_MCP_URL"] = "https://hub.example.test/mcp"
+        self.addCleanup(self._restore_environment, saved)
+        self.provider.initialize("u03-session", hermes_home=self.tmp.name)
+
+    @staticmethod
+    def _restore_environment(saved):
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    @staticmethod
+    def _ack_schema(schemas):
+        return next((schema for schema in schemas
+                     if schema.get("name") == "zmem_prefetch_ack"), None)
+
+    def test_modes(self):
+        schema = self._ack_schema(self.provider.get_tool_schemas())
+        self.assertEqual(schema.get("x-zmem-availability"), "conditional")
+        self._initialize(remote=False)
+        self.assertIsNone(self._ack_schema(self.provider.get_tool_schemas()))
+        self.provider = self.plugin.ZmemMemoryProvider()
+        self._initialize(remote=True)
+        schema = self._ack_schema(self.provider.get_tool_schemas())
+        self.assertIsNotNone(schema)
+        self.assertEqual(schema.get("x-zmem-availability"), "conditional")
+
+    def test_local(self):
+        self._initialize(remote=False)
+        result = json.loads(self.provider.handle_tool_call(
+            "zmem_prefetch_ack", {"reservation": "a" * 32}))
+        self.assertEqual(result.get("error"), "unsupported_mode")
+        self.assertIsNone(self._ack_schema(
+            self.provider.get_tool_schemas()))
+
+    def test_remote(self):
+        self._initialize(remote=True)
+        schema = self._ack_schema(self.provider.get_tool_schemas())
+        self.assertIsNotNone(schema)
+        self.assertTrue(callable(getattr(self.provider._transport,
+                                         "prefetch_ack", None)))
+        prefetch_ack = self.provider._transport.prefetch_ack
+        self.provider._transport.prefetch_ack = None
+        self.assertIsNone(self._ack_schema(self.provider.get_tool_schemas()))
+        self.provider._transport.prefetch_ack = prefetch_ack
+        self.assertIsNotNone(self._ack_schema(self.provider.get_tool_schemas()))
+        expected = {"acknowledged": True, "reservation": "a" * 32}
+        self.provider._transport.prefetch_ack = Mock(return_value=expected)
+        result = json.loads(self.provider.handle_tool_call(
+            "zmem_prefetch_ack", {"reservation": "a" * 32}))
+        self.assertEqual(result, expected)
+        self.provider._transport.prefetch_ack.assert_called_once_with(
+            "a" * 32, deadline_ms=1000)
+
+
+def _run_case(method_name):
+    result = unittest.TestResult()
+    ProductHermesTest(methodName=method_name).run(result)
+    failures = [message for _, message in result.failures + result.errors]
+    if failures:
+        raise AssertionError("\n".join(failures))
+
+
+def test_modes():
+    _run_case("test_modes")
+
+
+def test_local():
+    _run_case("test_local")
+
+
+def test_remote():
+    _run_case("test_remote")
+
+
+if __name__ == "__main__":
+    unittest.main()

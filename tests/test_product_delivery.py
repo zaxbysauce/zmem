@@ -1,0 +1,166 @@
+"""Delivery lifecycle acceptance checks for issue #614.
+
+The broker tests exercise its public hook entry point with a deterministic
+transport. They establish broker and authority behavior, not host-side hook
+ingestion; the doctor report must state that limit for unobserved hosts.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from fleet import broker  # noqa: E402
+from fleet import snapshot  # noqa: E402
+import doctor  # noqa: E402
+
+
+class FakeTransport:
+    """Small authority fixture that deduplicates repeated ACK attempts."""
+
+    def __init__(self) -> None:
+        self.ack_attempts: list[str] = []
+        self.credits: set[str] = set()
+
+    def prefetch(self, query: str, **kwargs: object) -> dict[str, object]:
+        return {
+            "rendered": "fixture memory body",
+            "reservation": "delivery-reservation",
+            "reason": "selected",
+        }
+
+    def prefetch_ack(self, reservation: str, **kwargs: object) -> dict[str, str]:
+        self.ack_attempts.append(reservation)
+        if reservation in self.credits:
+            return {"status": "duplicate"}
+        self.credits.add(reservation)
+        return {"status": "committed"}
+
+
+def _event(transport: FakeTransport, output_callback: object) -> dict[str, str]:
+    env = {
+        **os.environ,
+        "ZMEM_DATA": os.environ["ZMEM_DATA"],
+        "ZMEM_STORE": os.environ["ZMEM_STORE"],
+        "ZMEM_MODE": "remote",
+        "ZMEM_REMOTE_URL": "http://127.0.0.1:1",
+        "ZMEM_HOST": "claude",
+        "ZMEM_NAMESPACE": "project:delivery-test",
+        "ZMEM_SESSION_ID": "delivery-session",
+        "ZMEM_INJECT": "1",
+    }
+    with (
+        mock.patch.object(broker, "_http", return_value=transport),
+        mock.patch.object(broker, "pending_overlay", return_value=""),
+        mock.patch.object(broker, "_flush_queue", return_value=None),
+        mock.patch.object(snapshot, "_maybe_refresh", return_value=None),
+    ):
+        return broker.handle_event(
+            "UserPromptSubmit",
+            {"session_id": "delivery-session", "prompt": "private prompt body"},
+            env=env,
+            output_callback=output_callback,
+        )
+
+
+def _doctor_receipt(host: str = "claude") -> dict[str, object]:
+    stdout = io.StringIO()
+    argv = ["--delivery", "--delivery-host", host, "--format", "json"]
+    with contextlib.redirect_stdout(stdout):
+        result = doctor.main(argv)
+    assert result == 0
+    assert len(stdout.getvalue()) <= 4096
+    return json.loads(stdout.getvalue())
+
+
+def test_states() -> None:
+    """Unknown/unobserved hosts stay unknown and diagnostics stay content-free."""
+    with tempfile.TemporaryDirectory(prefix="zmem-delivery-states-") as scratch:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZMEM_DATA": scratch,
+                "ZMEM_STORE": str(Path(scratch) / "store.sqlite"),
+                "ZMEM_HOST": "claude",
+            },
+        ):
+            receipt = _doctor_receipt("zcode")
+        encoded = json.dumps(receipt, sort_keys=True)
+        assert receipt["version"] == 1
+        assert receipt["host"] == "zcode"
+        assert receipt["stage"] == "unobserved"
+        assert receipt.get("reason")
+        assert receipt.get("remedy")
+        assert "private prompt body" not in encoded
+        assert "fixture memory body" not in encoded
+
+
+def test_confirm() -> None:
+    """An absent output confirmation cannot ACK or earn authority credit."""
+    with tempfile.TemporaryDirectory(prefix="zmem-delivery-negative-") as scratch:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZMEM_DATA": scratch,
+                "ZMEM_STORE": str(Path(scratch) / "store.sqlite"),
+                "ZMEM_HOST": "claude",
+            },
+        ):
+            transport = FakeTransport()
+            output = _event(transport, lambda envelope: False)
+            receipt = _doctor_receipt()
+        assert output == {"additionalContext": "fixture memory body"}
+        assert transport.ack_attempts == []
+        assert transport.credits == set()
+        assert receipt["stage"] == "offered"
+        assert receipt.get("reason")
+
+
+def test_explain() -> None:
+    """Confirmed output ACKs through the authority path; replay earns no second credit."""
+    with tempfile.TemporaryDirectory(prefix="zmem-delivery-positive-") as scratch:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ZMEM_DATA": scratch,
+                "ZMEM_STORE": str(Path(scratch) / "store.sqlite"),
+                "ZMEM_HOST": "claude",
+            },
+        ):
+            transport = FakeTransport()
+            first = _event(transport, lambda envelope: True)
+            first_receipt = _doctor_receipt()
+            replay = _event(transport, lambda envelope: True)
+            receipt = _doctor_receipt()
+        assert first == replay == {"additionalContext": "fixture memory body"}
+        assert transport.ack_attempts == [
+            "delivery-reservation",
+            "delivery-reservation",
+        ]
+        assert transport.credits == {"delivery-reservation"}
+        assert receipt["version"] == 1
+        assert receipt["host"] == "claude"
+        assert receipt["event"] == "UserPromptSubmit"
+        assert first_receipt["stage"] == "credited"
+        assert first_receipt["ack_outcome"] == "committed"
+        assert receipt["stage"] == "credited"
+        assert receipt["ack_outcome"] == "duplicate"
+        for field in ("package_version", "transport", "reason", "support", "remedy"):
+            assert isinstance(receipt.get(field), str)
+            assert len(receipt[field]) <= 240
+        assert isinstance(receipt.get("elapsed_ms"), (int, float))
+        assert 0 <= receipt["elapsed_ms"] <= 60_000
+        encoded = json.dumps(receipt, sort_keys=True)
+        assert "private prompt body" not in encoded
+        assert "fixture memory body" not in encoded

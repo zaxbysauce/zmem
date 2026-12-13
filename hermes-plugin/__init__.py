@@ -4163,10 +4163,27 @@ class ZmemMemoryProvider(MemoryProvider):
 
     # -- tools --------------------------------------------------------------
 
+    def _prefetch_ack_state(self) -> tuple[bool, Optional[Callable[..., Any]]]:
+        """Return initialization and ACK capability from one transport snapshot."""
+        with self._turn_ticket_lock:
+            if not self._initialized:
+                return False, None
+            if not self._remote_active():
+                return True, None
+            handler = getattr(self._transport, "prefetch_ack", None)
+            return True, handler if callable(handler) else None
+
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        # The host may enumerate schemas before initialize selects a remote
-        # transport from hermes_home. Execution still checks the live mode.
-        return [*_TOOL_SCHEMAS, _PREFETCH_ACK_SCHEMA]
+        # Hosts can cache the initial list before initialize selects a
+        # transport, so mark that schema as conditional. Once mode selection
+        # completes, advertise ACK only when the chosen transport implements it.
+        initialized, ack_handler = self._prefetch_ack_state()
+        schemas = [*_TOOL_SCHEMAS]
+        if not initialized or ack_handler is not None:
+            ack_schema = dict(_PREFETCH_ACK_SCHEMA)
+            ack_schema["x-zmem-availability"] = "conditional"
+            schemas.append(ack_schema)
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "zmem_search":
@@ -4191,11 +4208,14 @@ class ZmemMemoryProvider(MemoryProvider):
             return self._tool_invalidate(args)
         if tool_name == "zmem_session_start":
             return self._tool_session_start(args)
-        if tool_name == "zmem_prefetch_ack" and self._remote_active():
+        if tool_name == "zmem_prefetch_ack":
+            _, ack_handler = self._prefetch_ack_state()
+            if ack_handler is None:
+                return _tool_error("unsupported_mode")
             reservation = args.get("reservation")
             if not isinstance(reservation, str) or not re.fullmatch(r"[0-9a-f]{32}", reservation):
                 return _tool_error("Invalid prefetch reservation")
-            return json.dumps(self._transport.prefetch_ack(reservation, deadline_ms=1000))
+            return json.dumps(ack_handler(reservation, deadline_ms=1000))
         return _tool_error(f"Unknown tool: {tool_name}")
 
     def _tool_search(self, args: Dict[str, Any]) -> str:

@@ -243,6 +243,10 @@ path (`recent --for-injection --json --session-id ... --moment session_start`),
 returning that envelope with the same `context` alias plus the back-compat
 `result`/`namespace`/`ids` fields.
 
+MCP `hello` can describe the selected backend's tools and retry rules. Use
+`doctor.py --delivery --format json` to see the latest observed delivery stage.
+See [fleet operation discovery](docs/FLEET.md#discover-operations-and-explain-delivery).
+
 ### Evidence, query rewriting, and deterministic replay (0.43.0)
 
 Schema v14 adds three additive evidence tables: `evidence`,

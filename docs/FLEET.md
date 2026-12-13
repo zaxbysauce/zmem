@@ -814,6 +814,26 @@ reservation receipts. A raw database replacement keeps the old incarnation.
 Upgrade the launcher, broker and SQLite store tools together before admitting
 reserved deliveries.
 
+## Discover operations and explain delivery
+
+MCP `hello` retains its legacy fields. The additive `operations_version: 1`
+and `operations` describe the selected backend's registered tools, scopes,
+response forms, deadline policy, outcomes, and retry rules. Discovery does not
+grant permission. SQLite can advertise `list_memories`; PostgreSQL advertises
+`add` only with its writer enabled. A `safe` call can be retried. For
+`same_identity`, preserve the original identity and payload. For `reconcile`,
+resolve an uncertain outcome first. A null `deadline_ms` means no shared numeric
+limit is advertised.
+
+Hermes marks `zmem_prefetch_ack` conditional before transport selection. Cached
+schemas may outlast mode changes. Direct calls in the wrong mode return
+`unsupported_mode`; an eligible explicit remote call returns the authority result.
+
+Run `doctor.py --delivery --delivery-host claude --format json` for the latest
+observed delivery stage and ACK outcome. Confirmation establishes channel
+emission, and the authority outcome establishes credit. The diagnostic contains
+no memory or prompt content. It reports an observation limit for unobserved hosts.
+
 ## PostgreSQL passive hub
 
 The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,

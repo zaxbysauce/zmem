@@ -7246,7 +7246,22 @@ def main(argv: list[str] | None = None) -> int:
         "ZMEM_FLEET_FDE_PROBE env (values on/off) overrides the "
         "encryption probe for operators and tests.",
     )
+    ap.add_argument("--delivery", action="store_true",
+                    help="show the latest content-free delivery observation")
+    ap.add_argument("--delivery-host", choices=("claude", "codex", "opencode", "zcode", "deepseek", "hermes"),
+                    default=None, help="host whose delivery observation to inspect")
     args = ap.parse_args(argv)
+
+    if args.delivery:
+        from fleet import delivery_status
+        selected_host = args.delivery_host or os.environ.get("ZMEM_HOST", "zcode")
+        delivery_env = {**os.environ, "ZMEM_STORE": args.store} if args.store else None
+        report = delivery_status.read(selected_host, delivery_env)
+        if args.format in ("json", "both"):
+            print(json.dumps(report, ensure_ascii=False))
+        if args.format in ("human", "both"):
+            print("Delivery: " + report["stage"] + " (" + report["reason"] + ")")
+        return 0
 
     if args.cleanup_training_staging:
         if not args.training_output:
