@@ -283,6 +283,11 @@ def dedup_polarity_conflict(
     ).fetchone()
     if row is None:
         return False
+    return dedup_content_polarity_conflict(row["content"] or "", content)
+
+
+def dedup_content_polarity_conflict(keeper_content: str, content: str) -> bool:
+    """Compare the write-time polarity of the incoming text and its keeper."""
     # Issue #71 G (scope note): the three-band relation refines the
     # CONSOLIDATE cluster decision only. The WRITE-time guard keeps the
     # original polarity-flip contract from #61 — an incoming restatement of a
@@ -290,7 +295,7 @@ def dedup_polarity_conflict(
     # reviewer can supersede), which is the conservative information-preserving
     # choice at write time; the eval corpus (tests/fixtures/eval_store.py)
     # depends on exactly these rows coexisting.
-    return _polarity_signature(row["content"] or "") != _polarity_signature(content)
+    return _polarity_signature(keeper_content) != _polarity_signature(content)
 
 
 def _normalize_text(text: str) -> str:

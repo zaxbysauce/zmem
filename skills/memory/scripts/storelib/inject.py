@@ -2340,6 +2340,7 @@ def select_and_budget_for_injection(
     consume_tasktext: bool = False,
     consume_agent_id: str = "",
     prompt_timestamp: str | None = None,
+    delivery_snapshot: tuple[list[dict], list[str]] | None = None,
 ) -> dict:
     """Select, render, account, and record one passive injection event.
 
@@ -2379,6 +2380,10 @@ def select_and_budget_for_injection(
     are advisory by contract: a row served offline may be re-delivered
     live after reconnect.
 
+    delivery_snapshot supplies delivered entries and clipped IDs from the
+    authority. The caller supplies a private projection directory and owns
+    admission of the returned delivery candidates.
+
     prompt_timestamp (issue #389, AC8): the prompt's own clock for the
     temporal arm — threaded verbatim into BOTH dispatch branches
     (``recall_memory``/``recent_memory``).  PR #458 review UIB-1 (honest
@@ -2403,6 +2408,10 @@ def select_and_budget_for_injection(
         budget = inject_token_budget()
     if budget <= 0:
         budget = inject_token_budget()
+
+    external_delivery = delivery_snapshot is not None
+    if external_delivery and (not no_telemetry or reserve or consume_tasktext or not data_dir):
+        return _selector_silent(budget_tokens=budget)
 
     try:
         resolved_data = _injection_data_dir(data_dir)
@@ -2619,9 +2628,12 @@ def select_and_budget_for_injection(
         # delivered() returns, so this halves the hot-path cost and the two
         # views can no longer disagree across a compaction landing between
         # them.
-        delivered_entries = list(ledger.delivered(
-            resolved_data, session_id,
-            principal=principal, harness=harness))
+        if delivery_snapshot is None:
+            delivered_entries = list(ledger.delivered(
+                resolved_data, session_id,
+                principal=principal, harness=harness, conn=conn))
+        else:
+            delivered_entries = delivery_snapshot[0]
         delivered_ids = [e["id"] for e in delivered_entries
                          if isinstance(e, dict)
                          and isinstance(e.get("id"), str)]
@@ -2633,12 +2645,15 @@ def select_and_budget_for_injection(
     # acknowledged, so without this the same row re-claims the budget on
     # every prompt (the F-01 starvation). The admission lets a recorded
     # row yield while it still cannot be delivered whole.
-    try:
-        clipped_ids = ledger.read_clipped(
-            resolved_data, session_id,
-            principal=principal, harness=harness)
-    except Exception:
-        clipped_ids = []
+    if delivery_snapshot is None:
+        try:
+            clipped_ids = ledger.read_clipped(
+                resolved_data, session_id,
+                principal=principal, harness=harness)
+        except Exception:
+            clipped_ids = []
+    else:
+        clipped_ids = delivery_snapshot[1]
     delivered_by_id = {
         e.get("id"): e for e in delivered_entries
         if isinstance(e, dict) and isinstance(e.get("id"), str)
@@ -3141,14 +3156,15 @@ def select_and_budget_for_injection(
         # render clipped, so the NEXT prompt can let them yield the
         # budget to the rows that fit (the fair cross-prompt selection).
         # Fail-open: a lost write costs one extra stub render.
-        try:
-            ledger.record_clipped(
-                resolved_data, session_id,
-                [str(r.get("id")) for r in rows
-                 if isinstance(r, dict) and r.get("_incomplete_delivery")],
-                principal=principal, harness=harness)
-        except Exception:
-            pass
+        clipped_rows = [str(r.get("id")) for r in rows
+                        if isinstance(r, dict) and r.get("_incomplete_delivery")]
+        if not external_delivery:
+            try:
+                ledger.record_clipped(
+                    resolved_data, session_id, clipped_rows,
+                    principal=principal, harness=harness)
+            except Exception:
+                pass
         # Two accounting sets, one source of truth for "was this rendered".
         #
         #   ledger_rows  DELIVERED (#114): every row proven present in the
@@ -3219,7 +3235,7 @@ def select_and_budget_for_injection(
                 reservation_id = ledger.reserve(
                     resolved_data, session_id, ledger_rows, moment,
                     bump_eligible_ids=[r["id"] for r in bump_rows],
-                    principal=principal, harness=harness)
+                    principal=principal, harness=harness, conn=conn)
             elif not no_telemetry:
                 # Issue #362 remainder (0.118.0): the non-reserve record path
                 # goes through the admit-once admission (exactly one winner
@@ -3233,7 +3249,7 @@ def select_and_budget_for_injection(
                     resolved_data, session_id, ledger_rows, moment,
                     bump_eligible_ids=[r["id"] for r in bump_rows],
                     principal=principal, harness=harness,
-                    refresh_delivered=True)
+                    refresh_delivered=True, conn=conn)
         except Exception:
             # Rendering has already produced safe fenced text; a delivery
             # write failure is fail-open and must not discard that text.
@@ -3263,7 +3279,7 @@ def select_and_budget_for_injection(
                                 "_obligation_generation", "_obligation_preview")}
                 for row in rows
             ]
-        return build_injection_envelope(
+        envelope = build_injection_envelope(
             rows, omitted=parsed.get("omitted", 0), reason=reason,
             excluded=excluded, candidate_ids=candidate_ids,
             tokens_used=parsed.get("tokens_used", 0), tokens_budget=budget,
@@ -3298,5 +3314,15 @@ def select_and_budget_for_injection(
             # acknowledges it via `prefetch-ack` to commit delivery.
             reservation=reservation_id,
         )
+        if external_delivery:
+            eligible = {row["id"] for row in bump_rows}
+            envelope["_authority_admission"] = {
+                "rows": [
+                    {"id": row["id"], "bump": row["id"] in eligible,
+                     "text": ledger.entry_text(row), "moment": moment} for row in ledger_rows
+                ],
+                "clipped": clipped_rows,
+            }
+        return envelope
     except Exception:
         return _selector_silent(budget_tokens=budget, excluded=exclusions)

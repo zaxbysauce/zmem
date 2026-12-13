@@ -352,6 +352,47 @@ def _head_surviving_source(conn: sqlite3.Connection, head_id: str,
 # Transaction (reusable for snapshots)
 # --------------------------------------------------------------------------
 
+def _scrub_reservation_receipts(conn, deleted_ids, needles):
+    """Remove purged content while retaining receipt identities for replay."""
+    if not _table_exists(conn, "reservation_receipt_v1"):
+        return
+
+    def contains_needle(value):
+        if isinstance(value, str):
+            folded = _fold_needle(value).casefold()
+            return any(needle in folded for needle in needles)
+        if isinstance(value, dict):
+            return any(contains_needle(key) or contains_needle(item)
+                       for key, item in value.items())
+        if isinstance(value, list):
+            return any(contains_needle(item) for item in value)
+        return False
+
+    after = 0
+    while True:
+        batch = conn.execute(
+            "SELECT rowid, entries_json FROM reservation_receipt_v1 "
+            "WHERE rowid > ? ORDER BY rowid LIMIT 128", (after,),
+        ).fetchall()
+        if not batch:
+            return
+        for rowid, raw in batch:
+            after = rowid
+            try:
+                entries = json.loads(raw)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("purge REFUSED: unreadable reservation receipt") from exc
+            if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+                raise RuntimeError("purge REFUSED: invalid reservation receipt entries")
+            kept = [item for item in entries
+                    if item.get("id") not in deleted_ids and not contains_needle(item)]
+            if len(kept) != len(entries):
+                conn.execute(
+                    "UPDATE reservation_receipt_v1 SET entries_json=? WHERE rowid=?",
+                    (json.dumps(kept, separators=(",", ":")), rowid),
+                )
+
+
 def _apply_purge_transaction(conn: sqlite3.Connection,
                              res: dict[str, Any]) -> dict[str, Any]:
     """Apply one purge. Caller holds the maintenance ladder (live store) or
@@ -432,6 +473,16 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
 
     try:
         conn.execute("BEGIN IMMEDIATE")
+
+        # Receipts contain rendered copies and are shared by live and backup
+        # stores. Scrub them in the same transaction as memory deletion.
+        receipt_needles = {
+            _fold_needle(row[0]).casefold() for row in conn.execute(
+                "SELECT content FROM memory WHERE id IN (%s)" % dph, dargs,
+            ) if row[0]
+        }
+        receipt_needles.discard("")
+        _scrub_reservation_receipts(conn, set(all_deleted), receipt_needles)
 
         conn.execute("DELETE FROM memory WHERE id IN (%s)" % ph, chain)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census

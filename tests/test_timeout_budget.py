@@ -101,6 +101,38 @@ class TimeoutBudgetTest(unittest.TestCase):
 
     # ---- AC1 surface: watchdog deadline on the injected clock ------------
 
+    def test_watchdog_waits_for_queued_output_with_bounded_grace(self):
+        script = r"""
+const assert = require('assert');
+const launcher = require('./hooks/zmem-launch.js');
+class Clock {
+  constructor() { this.timers = new Map(); this.id = 0; }
+  setTimeout(fn, ms) { assert.strictEqual(ms, 500); const id = ++this.id; this.timers.set(id, fn); return id; }
+  clearTimeout(id) { this.timers.delete(id); }
+  fire() { for (const fn of [...this.timers.values()]) fn(); }
+}
+(async () => {
+  const clock = new Clock();
+  let resolve;
+  const pending = new Promise(r => { resolve = r; });
+  let exits = 0;
+  launcher.finishAfterOutputFlush(pending, () => exits++, clock);
+  assert.strictEqual(exits, 0);
+  resolve();
+  await Promise.resolve();
+  assert.strictEqual(exits, 1);
+  clock.fire();
+  assert.strictEqual(exits, 1);
+  const blocked = new Promise(() => {});
+  launcher.finishAfterOutputFlush(blocked, () => exits++, clock);
+  assert.strictEqual(exits, 1);
+  clock.fire();
+  assert.strictEqual(exits, 2);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = _node_probe(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_watchdog_deadline(self):
         script = r"""
 const l = require('./hooks/zmem-launch.js');

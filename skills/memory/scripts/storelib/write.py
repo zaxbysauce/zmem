@@ -1456,6 +1456,15 @@ def _hostless_project_warning(warns: list, namespace: str) -> None:
 
 def _conditional_contradiction_scan(conn, namespace: str, content: str,
                                     warns: list) -> None:
+    """Check the most recent live rows for a conditional-opposition notice."""
+    _conditional_opposition_notice(content, warns, lambda: conn.execute(
+        "SELECT id, content FROM memory "
+        "WHERE namespace=? AND superseded_at IS NULL "
+        "ORDER BY rowid DESC LIMIT 200", (namespace,),
+    ).fetchall())
+
+
+def _conditional_opposition_notice(content: str, warns: list, load_rows) -> None:
     """Issue #398 item 1: notice-only conditional-opposition detection.
 
     Fires when the NEW row opposes an existing same-namespace row under a
@@ -1477,12 +1486,7 @@ def _conditional_contradiction_scan(conn, namespace: str, content: str,
     if len(new_tokens) < 2:
         return
     try:
-        rows = conn.execute(
-            "SELECT id, content FROM memory "
-            "WHERE namespace=? AND superseded_at IS NULL "
-            "ORDER BY rowid DESC LIMIT 200",
-            (namespace,),
-        ).fetchall()
+        rows = load_rows()
     except Exception:
         return  # fail-open: the notice is advisory, never load-bearing
     for row in rows:
@@ -1837,12 +1841,25 @@ def _emit_capture_policy_warnings(
         print(f"[zmem] {prefix}: {warning['message']}", file=sys.stderr)
 
 
-def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
-                          allow_worker=True, inference_lease=None):
-    content, _, _, _ = apply_capture_policy(
+def prepare_add_content(*, content: str, source_ref: str = "", tags: str = "",
+                        capture_mode: str = "manual") -> tuple[str, str, str, list[dict]]:
+    """Apply canonical capture policy and validate the admitted content.
+
+    The owning write path handles authorization, operation-specific validation,
+    warning delivery, and durable custody of refused automatic captures.
+    """
+    prepared = apply_capture_policy(
         content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
     )
-    validate_write_content(content)
+    validate_write_content(prepared[0])
+    return prepared
+
+
+def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
+                          allow_worker=True, inference_lease=None):
+    content, _, _, _ = prepare_add_content(
+        content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
+    )
     options = {} if inference_lease is None else {"inference_lease": inference_lease}
     return prepare_embedding(conn, content, embeddings_module=_embeddings,
                              allow_worker=allow_worker, **options)
@@ -1865,6 +1882,87 @@ def prepare_update_embedding(conn, *, mid, content, tags=None, source_ref=None,
             f"content is {len(effective)} chars, over the {MAX_CONTENT_CHARS} limit")
     return prepare_embedding(conn, effective, embeddings_module=_embeddings,
                              allow_worker=allow_worker)
+
+
+class _SQLiteAddTransaction:
+    """Apply add-side keeper reads and mutations in the caller's transaction."""
+
+    def __init__(self, conn: sqlite3.Connection, namespace: str):
+        self.conn = conn
+        self.namespace = namespace
+
+    def content(self, memory_id: str) -> str | None:
+        row = self.conn.execute("SELECT content FROM memory WHERE id=?", (memory_id,)).fetchone()
+        return None if row is None else row["content"] or ""
+
+    def exact(self, normalized: str) -> list[sqlite3.Row]:
+        try:
+            return self.conn.execute(
+                "SELECT id, content, tags, type FROM memory "
+                "WHERE namespace=? AND content_norm=? "
+                "AND superseded_at IS NULL "
+                "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
+                "ORDER BY rowid LIMIT ?",
+                (self.namespace, normalized, SUBJECT_MAX_EXACT_CANDIDATES),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []  # pre-v8 store without content_norm
+
+    def polarity_conflict(self, memory_id: str, content: str) -> bool:
+        from storelib.consolidate import dedup_polarity_conflict
+
+        return dedup_polarity_conflict(self.conn, memory_id, content)
+
+    def merge_keeper(self, memory_id: str, *, confidence: float, signal: str,
+                     tags: str, taint: str, now: str, marker_tags: str,
+                     evidence_ids: list[str]) -> None:
+        # Apply the support delta with the metadata so watched columns see
+        # one logical update. An untrusted re-observation can worsen taint.
+        _merge_on_dedup(
+            self.conn, memory_id, confidence, signal, tags, now=now,
+            trust_delta=TRUST_DELTA_SUPPORTS, marker_tags=marker_tags,
+        )
+        row = self.conn.execute("SELECT taint FROM memory WHERE id=?", (memory_id,)).fetchone()
+        keeper_taint = row["taint"] if row and row["taint"] else "trusted_internal"
+        self.conn.execute("UPDATE memory SET taint=? WHERE id=?",
+                          (worse_taint(keeper_taint, taint), memory_id))
+
+        # The tag union can introduce entities even though the body is unchanged.
+        relink_memory(self.conn, memory_id)
+        if evidence_ids:
+            from storelib.evidence import attach_memory_evidence
+
+            attach_memory_evidence(self.conn, memory_id=memory_id, evidence_ids=evidence_ids)
+
+
+def resolve_add_keeper(candidates, existing, similarity: float, *, content: str,
+                       tags: str, type_: str):
+    """Resolve the final add keeper against the transaction's live candidates."""
+    keeper_content = candidates.content(existing["id"])
+    normalized = _normalize_content(content)
+    exact = keeper_content is not None and normalized == _normalize_content(keeper_content)
+    retargeted = False
+    if not exact:
+        # The semantic lane may admit a near match ahead of an equal row.
+        # Examine the canonical live exact window and fall through subject vetoes.
+        ranked = [(row, 1.0) for row in candidates.exact(normalized)]
+        if ranked:
+            admitted = _subject_admit(ranked, tags, type_, content=content)
+            if admitted and admitted[0][0]["id"] != existing["id"]:
+                existing = {"id": admitted[0][0]["id"]}
+                similarity = 1.0
+                exact = retargeted = True
+
+    # Normalization can collapse newlines in quoted spans. Even rows sharing
+    # normalized content can therefore disagree on polarity.
+    if candidates.polarity_conflict(existing["id"], content):
+        print(
+            f"[zmem] dedup skipped: polarity disagreement with "
+            f"{existing['id']} (similarity={similarity:.3f}); "
+            "rows stay separate and link as contradicts"
+        )
+        existing = None
+    return existing, similarity, exact, retargeted
 
 
 def add_memory(
@@ -1909,6 +2007,7 @@ def add_memory(
     _knowledge_cap: object | None = None,
     _prepared_embedding: PreparedEmbedding | None = None,
     _capture_op_id: str | None = None,
+    _scoped_add: bool = False,
 ) -> WriteResult:
     # #179 (issue #179, Workstream K PR 8): the two append-only card controls.
     # Both are appended AFTER the live keyword set (the #177/#178 signature
@@ -1973,13 +2072,12 @@ def add_memory(
     # caller quarantines it instead of losing it to a ContentTooLarge error
     # (review round: a harvest row at exactly MAX was durably lost this way).
     pre_policy_len = len(content)
-    content, source_ref, tags, warns = apply_capture_policy(
+    content, source_ref, tags, warns = prepare_add_content(
         content=content,
         source_ref=source_ref,
         tags=tags,
         capture_mode=capture_mode,
     )
-    validate_write_content(content)
     # Validate the namespace: reject empty and obvious near-miss variants of
     # the global namespace so they cannot be created silently. A row stored
     # under e.g. `global` (instead of `user:global`) is unreachable from every
@@ -2082,105 +2180,31 @@ def add_memory(
         # dedup-on-write semantics to incoming rows without duplicating this logic.
         _warn_fake_active_once()
         _bypass = force_append or skip_dedup
-        existing, dedup_sim, emb, _legacy = call_detect_duplicate(
-            _detect_duplicate, conn, content, namespace, tags=tags,
-            type_=type_, emit=not _bypass, prepared=_prepared_embedding)
-        if _bypass:
-            # #179: the card refresh path appends unconditionally — dedup
-            # would fold the replacement card into the live card it is
-            # replacing (the SHA-256 no-op check already ran above it).
-            # PR #393: skip_dedup is the peer-ingest bypass — an untrusted
-            # caller-driven row must never mutate a pre-existing local
-            # keeper through the merge path.
-            existing = None
+        scope_plan = None
+        transaction = _SQLiteAddTransaction(conn, namespace)
+        if _scoped_add and not _bypass:
+            from storelib.scoped_add import plan_add, sqlite_candidates
 
-        # v11 (issue #61, 6.2): similarity cannot distinguish "always X" from
-        # "never X" — the contested-cluster guard consolidate applies at
-        # cluster time (issue #49 A), applied here at WRITE time. When the
-        # dedup hit and the new content disagree on negation polarity, the
-        # rows contradict: do NOT merge (a merge would absorb a memory's own
-        # refutation into the row it contradicts, and _merge_on_dedup would
-        # bump retrieval_count on the keeper). Fall through to the insert
-        # path, where generate_links_on_write records the `contradicts` pair
-        # (sim >= dedup threshold 0.85 > link threshold 0.75) and applies the
-        # −0.10 trust event to BOTH rows.
-        if existing:
-            from storelib.consolidate import dedup_polarity_conflict
-            # PR #485 broad-review r2 (R3/R7 fix): exactness is decided from
-            # the ADMITTED KEEPER's content FIRST — mirroring update_memory's
-            # gate (the previous code keyed add_fold_exact only on the
-            # rowid-first equal row, so when that row was subject-vetoed but
-            # the keeper itself was normalized-equal, the fold merged into
-            # the keeper while the disclosure falsely claimed "not stored
-            # anywhere"). Only when the keeper is NOT content-exact do we
-            # consult the exact basis below; the polarity guard then runs on
-            # the FINAL selected keeper (exact keepers included — see the
-            # guard comment below for the newline-quoted counterexample).
-            ex_keeper = conn.execute(
-                "SELECT content FROM memory WHERE id=?", (existing["id"],)
-            ).fetchone()
-            add_fold_exact = bool(
-                ex_keeper is not None
-                and _normalize_content(content)
-                == _normalize_content(ex_keeper["content"] or "")
-            )
+            emb = _prepared_embedding.vector_for(content, conn=conn)
+            scope_plan = plan_add(sqlite_candidates(conn, namespace), content=content, tags=tags,
+                                  type_=type_, confidence=confidence, taint=taint, signal=signal, embedding=emb)
+            warns.extend(scope_plan["warnings"])
+            keeper_id = scope_plan["keeper_id"]
+            existing = {"id": keeper_id} if keeper_id is not None else None
+            dedup_sim, add_fold_exact = scope_plan["similarity"], scope_plan["exact"]
             exact_row_retargeted = False
-            if not add_fold_exact:
-                # PR #485 review (top-1 blindspot, add path): the detector's
-                # exact (content_norm) lane never runs once a semantic
-                # candidate is admitted, so a colliding row can outrank the
-                # TRUE exact keeper — the fold then merges metadata into the
-                # wrong row and (post-#472) the disclosure claims "not stored
-                # anywhere" while the identical text IS live. Re-rank against
-                # the canonical exact basis (live rows only, bounded window
-                # with #376 fall-through) BEFORE the merge, exactly like the
-                # update gate.
-                try:
-                    exact_rows = conn.execute(
-                        "SELECT id, content, tags, type FROM memory "
-                        "WHERE namespace=? AND content_norm=? "
-                        "AND superseded_at IS NULL "
-                        "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                        "'knowledge:%') ORDER BY rowid LIMIT ?",
-                        (namespace, _normalize_content(content),
-                         SUBJECT_MAX_EXACT_CANDIDATES),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    exact_rows = []  # pre-v8 store without content_norm
-                exact_ranked = [(r, 1.0) for r in exact_rows]
-                if exact_ranked:
-                    # Review r2 N-A: subject-recheck the exact candidates
-                    # exactly like the detector lanes (a vetoed row is not a
-                    # fold target and never licenses the "already stored"
-                    # wording); _subject_admit falls through vetoed rows.
-                    admitted = _subject_admit(exact_ranked, tags, type_, content=content)
-                    if admitted:
-                        exact_row = admitted[0][0]
-                        if exact_row["id"] != existing["id"]:
-                            existing = {"id": exact_row["id"]}
-                            dedup_sim = 1.000
-                            add_fold_exact = True
-                            exact_row_retargeted = True
-            if dedup_polarity_conflict(conn, existing["id"], content):
-                # v11 (issue #61, 6.2) write-time polarity guard, run on
-                # the FINAL selected keeper at the `if existing:` body level
-                # — exact keepers included, regardless of add_fold_exact.
-                # (Broad-review r2's "a norm-equal keeper can never conflict"
-                # premise is FALSE: the polarity signature strips only
-                # newline-free quoted spans, while normalize_content
-                # collapses whitespace, so `"not\nx"` and `"not x"` are
-                # normalized-equal yet conflict — Stage-B reviewer
-                # counterexample. A contradiction is NOT a duplicate even at
-                # normalized equality.) Skip the merge and insert;
-                # generate_links_on_write below records the `contradicts`
-                # pair (sim >= 0.85 > link threshold 0.75) and applies
-                # the −0.10 trust event to BOTH rows.
-                print(
-                    f"[zmem] dedup skipped: polarity disagreement with "
-                    f"{existing['id']} (similarity={dedup_sim:.3f}); "
-                    "rows stay separate and link as contradicts"
-                )
+        else:
+            existing, dedup_sim, emb, _legacy = call_detect_duplicate(
+                _detect_duplicate, conn, content, namespace, tags=tags,
+                type_=type_, emit=not _bypass, prepared=_prepared_embedding)
+            if _bypass:
+                # A card refresh or an untrusted peer insert must append
+                # without mutating any already-established keeper.
                 existing = None
+            if existing:
+                existing, dedup_sim, add_fold_exact, exact_row_retargeted = resolve_add_keeper(
+                    transaction, existing, dedup_sim, content=content, tags=tags, type_=type_,
+                )
 
         if existing:
             if exact_row_retargeted:
@@ -2195,42 +2219,15 @@ def add_memory(
                     "into the exact live row "
                     f"{existing['id']} instead"
                 )
-            # Merge: upgrade confidence/signal if the new add is stronger.
-            # v20: fold the support delta into the same watched-column UPDATE
-            # as the dedup metadata so this logical write advances state_rev once.
             marker_tags = (
                 _dedup_marker_tags
                 if _dedup_marker_tags and _dedup_marker_ids
                 and existing["id"] in _dedup_marker_ids else ""
             )
-            _merge_on_dedup(
-                conn, existing["id"], confidence, signal, tags, now=tx_now,
-                trust_delta=TRUST_DELTA_SUPPORTS,
-                marker_tags=marker_tags,
+            transaction.merge_keeper(
+                existing["id"], confidence=confidence, signal=signal, tags=tags,
+                taint=taint, now=tx_now, marker_tags=marker_tags, evidence_ids=normalized_evidence_ids,
             )
-            # PR-review PRR-A (issue #59 review round): the dedup target also
-            # absorbs the incoming taint — worst-of its own and the add's —
-            # exactly like update_memory's dedup fold (S1). Without this, a
-            # re-observed untrusted duplicate leaves the keeper's trust
-            # silently overstated.
-            ex_row = conn.execute(
-                "SELECT taint FROM memory WHERE id=?", (existing["id"],)
-            ).fetchone()
-            ex_base = (ex_row["taint"] if ex_row and ex_row["taint"]
-                       else "trusted_internal")
-            conn.execute(
-                "UPDATE memory SET taint=? WHERE id=?",
-                (worse_taint(ex_base, taint), existing["id"]),
-            )
-            # v10 (issue #60, 5.2): the dedup keeper's tags were unioned by
-            # _merge_on_dedup — tags are an extraction input, so re-derive the
-            # keeper's entity links from its (unchanged content, merged tags).
-            relink_memory(conn, existing["id"])
-            if normalized_evidence_ids:
-                from storelib.evidence import attach_memory_evidence
-                attach_memory_evidence(
-                    conn, memory_id=existing["id"], evidence_ids=normalized_evidence_ids
-                )
             if started_tx:
                 _commit(conn)
             # v15 (#173 PR-review F03): a dedup fold keeps the KEEPER's expiry
@@ -2367,6 +2364,7 @@ def add_memory(
         link_report = generate_links_on_write(
             conn, mid, content=content, namespace=namespace, tags=tags, emb=emb,
             propagate_tags=link_attr_propagate, type_=type_,
+            planned_neighbors=scope_plan["neighbors"] if scope_plan is not None else None,
         )
         if link_report["related"] or link_report["contradicts"]:
             print(f"[zmem] links: +{link_report['related']} related, "
@@ -2612,6 +2610,35 @@ def _find_semantic_duplicate(
         return ranked
     return None, 0.0
 
+def dedup_metadata_changes(
+    keeper, new_confidence: float, new_signal: str, new_tags: str,
+    *, trust_delta: float = 0.0, marker_tags: str = "",
+) -> dict:
+    """Compute the keeper's canonical metadata changes without writing to a store."""
+    merged_confidence = max(keeper["confidence"], new_confidence)
+    old_rank = _SIGNAL_RANK.get(keeper["signal"], 1)
+    new_rank = _SIGNAL_RANK.get(new_signal, 1)
+    merged_signal = new_signal if new_rank > old_rank else keeper["signal"]
+    merged_tags = _merge_tag_strings(keeper["tags"], new_tags)
+    if marker_tags:
+        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
+    merged_trust = keeper["trust_score"]
+    if trust_delta:
+        merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
+
+    # SQLite has triggers watching confidence, tags, and trust_score. Omit
+    # unchanged values so a re-observation preserves their update behavior.
+    changes = {"signal": merged_signal}
+    for column, value, prior in (
+        ("confidence", merged_confidence, keeper["confidence"]),
+        ("tags", merged_tags, keeper["tags"] or ""),
+        ("trust_score", merged_trust, keeper["trust_score"]),
+    ):
+        if value != prior:
+            changes[column] = value
+    return changes
+
+
 def _merge_on_dedup(
     conn: sqlite3.Connection, mid: str, new_confidence: float, new_signal: str, new_tags: str,
     *, now: str, trust_delta: float = 0.0, marker_tags: str = "",
@@ -2640,33 +2667,16 @@ def _merge_on_dedup(
     if not row:
         return
 
-    # Take the higher confidence.
-    merged_conf = max(row["confidence"], new_confidence)
-
-    # Upgrade signal if the new one is stronger.
-    old_rank = _SIGNAL_RANK.get(row["signal"], 1)
-    new_rank = _SIGNAL_RANK.get(new_signal, 1)
-    merged_signal = new_signal if new_rank > old_rank else row["signal"]
-
-    # Union the tags.
-    merged_tags = _merge_tag_strings(row["tags"], new_tags)
-    if marker_tags:
-        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
-    merged_trust = row["trust_score"]
-    if trust_delta:
-        merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
-
+    changes = dedup_metadata_changes(
+        row, new_confidence, new_signal, new_tags,
+        trust_delta=trust_delta, marker_tags=marker_tags,
+    )
     assignments = ["signal=?", "last_retrieved=?",
                    "retrieval_count=retrieval_count+1"]
-    params = [merged_signal, now]
-    for column, value, prior in (
-        ("confidence", merged_conf, row["confidence"]),
-        ("tags", merged_tags, row["tags"] or ""),
-        ("trust_score", merged_trust, row["trust_score"]),
-    ):
-        if value != prior:
-            assignments.append(f"{column}=?")
-            params.append(value)
+    params = [changes.pop("signal"), now]
+    for column, value in changes.items():
+        assignments.append(f"{column}=?")
+        params.append(value)
     conn.execute(
         "UPDATE memory SET " + ", ".join(assignments) + " WHERE id=?",
         (*params, mid),

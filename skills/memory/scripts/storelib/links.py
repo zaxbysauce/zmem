@@ -439,7 +439,7 @@ def _subject_incompatible_neighbor(tags: str, type_: str | None, row) -> bool:
 def generate_links_on_write(
     conn: sqlite3.Connection, mid: str, *, content: str, namespace: str,
     tags: str, emb: bytes | None, propagate_tags: bool = True,
-    type_: str | None = None,
+    type_: str | None = None, planned_neighbors=None,
 ) -> dict:
     """Generate + persist automatic links for a freshly-inserted row (6.2).
 
@@ -478,16 +478,19 @@ def generate_links_on_write(
     from storelib.consolidate import _polarity_signature
 
     threshold = LINK_THRESHOLD
-    if emb is not None:
-        neighbors = _link_neighbors_vec(conn, mid, emb, namespace, threshold)
+    if planned_neighbors is not None:
+        # The enclosing SQLite write transaction pins these planned rows.
+        neighbors = ((conn.execute(
+            "SELECT id, content, tags, type FROM memory WHERE id=?", (item["id"],),
+        ).fetchone(), item["score"]) for item in planned_neighbors)
+        count = len(planned_neighbors)
     else:
-        neighbors = _link_neighbors_lexical(
-            conn, mid, content, tags, namespace, threshold
-        )
+        neighbors = (_link_neighbors_vec(conn, mid, emb, namespace, threshold) if emb is not None
+                     else _link_neighbors_lexical(conn, mid, content, tags, namespace, threshold))
+        count = len(neighbors)
 
-    report = {"related": 0, "contradicts": 0, "neighbors": len(neighbors),
-              "subject_suppressed": 0}
-    if not neighbors:
+    report = {"related": 0, "contradicts": 0, "neighbors": count, "subject_suppressed": 0}
+    if not count:
         return report
 
     new_polarity = _polarity_signature(content)

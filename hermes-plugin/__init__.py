@@ -47,6 +47,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
+_POSTGRES_PROVIDER_UNAVAILABLE = (
+    "zmem passive recall is unavailable for the PostgreSQL hub in this Hermes "
+    "provider. Use the direct MCP prefetch tool with reserve=true and call "
+    "prefetch_ack after receiving the context."
+)
+
 try:
     from agent.memory_provider import MemoryProvider
 except ModuleNotFoundError as _exc:
@@ -1995,7 +2001,8 @@ _SESSION_START_SCHEMA: Dict[str, Any] = {
         "retrieval_count (--no-bump), omits injection-risk and untrusted_web "
         "rows, and honors ZMEM_INJECT_TOKEN_BUDGET (decision/constraint rows "
         "are never dropped). Call once at session start; pair with "
-        "zmem_session_end."
+        "zmem_session_end. If the response includes a reservation, acknowledge "
+        "it with zmem_prefetch_ack after receiving the context."
     ),
     "parameters": {
         "type": "object",
@@ -2012,6 +2019,16 @@ _SESSION_START_SCHEMA: Dict[str, Any] = {
             },
         },
         "required": [],
+    },
+}
+
+_PREFETCH_ACK_SCHEMA: Dict[str, Any] = {
+    "name": "zmem_prefetch_ack",
+    "description": "Acknowledge a remote session context reservation after receiving its context.",
+    "parameters": {
+        "type": "object",
+        "properties": {"reservation": {"type": "string"}},
+        "required": ["reservation"],
     },
 }
 
@@ -3477,6 +3494,11 @@ class ZmemMemoryProvider(MemoryProvider):
                 "zmem prefetch: status=silent reason=malformed-envelope")
             self._set_status_count(0)
             return ""
+        if envelope.get("reason") == "postgres-reservation-required":
+            message = _POSTGRES_PROVIDER_UNAVAILABLE
+            logger.error(message)
+            self._set_status_count(0)
+            return message
         if self._is_transport_failure(envelope):
             logger.debug(
                 "zmem prefetch: status=silent reason=transport-failure")
@@ -3987,6 +4009,11 @@ class ZmemMemoryProvider(MemoryProvider):
             # strict check below would blackout every MCP-mode recall.
             envelope = {k: v for k, v in envelope.items() if k != "context"}
         if (isinstance(envelope, dict)
+                and envelope.get("reason") == "postgres-reservation-required"):
+            message = _POSTGRES_PROVIDER_UNAVAILABLE
+            logger.error(message)
+            return {"context": message}
+        if (isinstance(envelope, dict)
                 and envelope.get("reason") == "hub-unreachable"):
             # Issue #290 (T-11): the declared offline mode on the provider
             # lane.  A valid unexpired snapshot serves through the SAME
@@ -4137,7 +4164,9 @@ class ZmemMemoryProvider(MemoryProvider):
     # -- tools --------------------------------------------------------------
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
-        return list(_TOOL_SCHEMAS)
+        # The host may enumerate schemas before initialize selects a remote
+        # transport from hermes_home. Execution still checks the live mode.
+        return [*_TOOL_SCHEMAS, _PREFETCH_ACK_SCHEMA]
 
     def handle_tool_call(self, tool_name: str, args: Dict[str, Any], **kwargs) -> str:
         if tool_name == "zmem_search":
@@ -4162,6 +4191,11 @@ class ZmemMemoryProvider(MemoryProvider):
             return self._tool_invalidate(args)
         if tool_name == "zmem_session_start":
             return self._tool_session_start(args)
+        if tool_name == "zmem_prefetch_ack" and self._remote_active():
+            reservation = args.get("reservation")
+            if not isinstance(reservation, str) or not re.fullmatch(r"[0-9a-f]{32}", reservation):
+                return _tool_error("Invalid prefetch reservation")
+            return json.dumps(self._transport.prefetch_ack(reservation, deadline_ms=1000))
         return _tool_error(f"Unknown tool: {tool_name}")
 
     def _tool_search(self, args: Dict[str, Any]) -> str:
@@ -4616,7 +4650,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # remote path never runs the local runner, and the ladder below
         # reads the flag on every silent outcome).
         store_error = False
-        if self._remote_active():
+        remote_start = self._remote_active()
+        if remote_start:
             t0 = time.monotonic()
             envelope = self._transport.session_start(
                 ns, session_id, lane="hermes-provider", limit=limit)
@@ -4768,7 +4803,7 @@ class ZmemMemoryProvider(MemoryProvider):
             moment="session_start", lane="hermes-provider", t_ms=elapsed,
         )
 
-        return json.dumps({
+        response = {
             "result": "session_started",
             "namespace": ns,
             # Candidate rows are intentionally opaque to this adapter.  The
@@ -4788,7 +4823,11 @@ class ZmemMemoryProvider(MemoryProvider):
             "rendered": rendered,
             "tokens_used": payload.get("tokens_used"),
             "tokens_budget": payload.get("tokens_budget"),
-        })
+        }
+        reservation = payload.get("reservation")
+        if remote_start and has_rendered and isinstance(reservation, str) and reservation:
+            response["reservation"] = reservation
+        return json.dumps(response)
 
     def _tool_session_end(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         """End-of-session pairing (issue #65, 10.5 — MCP session_end twin).
@@ -4955,6 +4994,8 @@ class ZmemMemoryProvider(MemoryProvider):
             # refuses them under ZMEM_REMOTE_URL); skipping here keeps the
             # plugin from spawning a refused subprocess.
             if self._remote_active():
+                if previous_session:
+                    self._transport.session_end(previous_namespace, previous_session, deadline_ms=1000)
                 logger.info(
                     "zmem on_session_end: skipping local organize/backup "
                     "(remote mode; they run on the hub)")

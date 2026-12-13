@@ -37,7 +37,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 # Bootstrap sibling imports (host.py, redaction.py, storelib/) — the same
 # tree the hooks use for ``store.py``.  Idempotent so an embedding test can
@@ -403,7 +403,8 @@ def _payload_prompt_timestamp(payload: Mapping[str, Any],
 
 def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
                  payload: Mapping[str, Any], started: float,
-                 namespace: Optional[str] = None) -> dict[str, str]:
+                 namespace: Optional[str] = None,
+                 pending_acks: list[Callable[[], None]] | None = None) -> dict[str, str]:
     lane = _lane(env)
     session_id = _event_text(payload, "session_id", "sessionId")
     moment = _moment_for(event)
@@ -491,8 +492,8 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
                 overlay) if not fail["additionalContext"] else _neutralize(
                     fail["additionalContext"] + "\n" + overlay)
         return fail
-    _ack_reservation(http, env, envelope, started)
     result = _emit_envelope(envelope)
+    has_rendered_memory = bool(result.get("additionalContext"))
     _flush_queue(http, env, started)
     # Issue #290 (T-11): a successful hub contact is a (re)connection —
     # best-effort snapshot refresh under a bounded slice AFTER the live
@@ -513,6 +514,10 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
         base_text = result.get("additionalContext", "")
         result = {"additionalContext": _neutralize(
             (base_text + "\n" + overlay) if base_text else overlay)}
+    reservation = envelope.get("reservation")
+    if (pending_acks is not None and has_rendered_memory and result.get("additionalContext")
+            and isinstance(reservation, str) and reservation):
+        pending_acks.append(lambda: _ack_reservation(http, env, envelope, started))
     return result
 
 
@@ -716,13 +721,16 @@ def handled_events() -> frozenset[str]:
 
 
 def handle_event(event: str, payload: Mapping[str, Any],
-                 env: Mapping[str, str] | None = None) -> dict[str, str]:
+                 env: Mapping[str, str] | None = None, *,
+                 output_callback: Callable[[dict[str, str]], bool] | None = None
+                 ) -> dict[str, str]:
     """Serve one hook moment in remote mode; ALWAYS returns the fail-open
     hook envelope ``{"additionalContext": str}``.
 
     ``env`` is read at CALL time (``os.environ`` when omitted).  Unknown
     events return the empty envelope unchanged (the launcher only routes
-    broker-covered verbs here).
+    broker-covered verbs here). Reserved memory is credited only when the
+    output callback confirms complete delivery.
     """
     started = time.monotonic()
     source = _source(env)
@@ -731,7 +739,8 @@ def handle_event(event: str, payload: Mapping[str, Any],
     if not is_remote_mode(source):
         return {"additionalContext": ""}
     try:
-        return _handle_event_inner(event, payload, source, started)
+        return _handle_event_inner(event, payload, source, started,
+                                   output_callback=output_callback)
     except ValueError as exc:
         # Issue #291: a StoreConfigError (a directory variable naming an
         # existing file) can surface from ANY of the seam calls below
@@ -754,9 +763,28 @@ def handle_event(event: str, payload: Mapping[str, Any],
         return _fail_open(event, "store-config-refused", str(exc), started)
 
 
+def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
+                 output_callback: Callable[[dict[str, str]], bool] | None
+                 ) -> dict[str, str]:
+    """Emit the final rendered response before acknowledging its reservation."""
+    if pending_acks and result.get("additionalContext") and output_callback is not None:
+        try:
+            delivered = output_callback(result)
+        except Exception:
+            # An unconfirmed delivery must remain eligible for retry.
+            delivered = False
+        if delivered:
+            for acknowledge in pending_acks:
+                acknowledge()
+    return result
+
+
 def _handle_event_inner(event: str, payload: Mapping[str, Any],
-                        source: dict[str, str], started: float) -> dict[str, str]:
+                        source: dict[str, str], started: float,
+                        output_callback: Callable[[dict[str, str]], bool] | None = None
+                        ) -> dict[str, str]:
     http = _http(source)
+    pending_acks: list[Callable[[], None]] = []
     if event == "Stop" or event == "SubagentStop":
         return _handle_stop(http, source, event, payload, started)
     if event == "SessionStart":
@@ -765,11 +793,14 @@ def _handle_event_inner(event: str, payload: Mapping[str, Any],
         # (zmem-session-start.sh:390-391); the broker mirrors the order.
         tier0 = _tier0_section(http, source, event, started)
         envelope = _handle_read(
-            http, source, event, payload, started)
+            http, source, event, payload, started, pending_acks=pending_acks)
         context = envelope.get("additionalContext", "")
         if tier0 and context:
             combined = tier0 + "\n\n" + context
         else:
             combined = tier0 or context
-        return {"additionalContext": combined}
-    return _handle_read(http, source, event, payload, started)
+        return _finish_read({"additionalContext": combined}, pending_acks,
+                            output_callback)
+    result = _handle_read(http, source, event, payload, started,
+                          pending_acks=pending_acks)
+    return _finish_read(result, pending_acks, output_callback)

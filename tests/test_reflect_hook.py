@@ -876,6 +876,23 @@ class CaptureSurfaceTest(unittest.TestCase):
 
 
 class ReflectCompatibilityLaneTest(unittest.TestCase):
+    def test_ack_has_budget_after_slow_prefetch(self):
+        import importlib.util
+
+        path = REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py"
+        spec = importlib.util.spec_from_file_location("zmem_reflect_ack_test", path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        with mock.patch.dict(os.environ, {"ZMEM_MCP_URL": "http://127.0.0.1:8765/mcp",
+                                         "ZMEM_MCP_TIMEOUT": "1"}), \
+                mock.patch.object(module.subprocess, "run") as run, \
+                mock.patch.object(module.time, "monotonic", return_value=100):
+            module._ack_remote_prefetch("a" * 32, 1.0)
+        self.assertEqual(run.call_count, 1)
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertIn("prefetch_ack", run.call_args.args[0])
+
     def test_compatibility_request_has_explicit_lane(self):
         """Issue #122 rework: the reflect hook is a thin adapter over ONE
         query-aware selector call. The remote (compatibility) request is

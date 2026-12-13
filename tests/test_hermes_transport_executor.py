@@ -137,6 +137,62 @@ class RealExecutorDeadlineTest(unittest.TestCase):
         self.assertLess(elapsed, 10.0,
                         "cancel-released op must not wait out its 30s cap")
 
+    def test_explicit_mcp_ack_budget_bounds_connection_and_grace(self):
+        transport = _load_transport()
+        calls = []
+
+        class RecordingExecutor:
+            def run(self, operation, deadline_s):
+                calls.append((deadline_s, operation.cancel_grace_s))
+                return {"committed": []}
+
+        remote = transport.McpHttp(url="http://127.0.0.1:42001/mcp",
+                                   executor=RecordingExecutor(), deadline_s=6.0)
+        remote.prefetch_ack("a" * 32, deadline_ms=19)
+        remote.prefetch_ack("a" * 32, deadline_ms=10000)
+        remote.prefetch_ack("a" * 32, deadline_ms=0)
+        self.assertEqual(calls, [(0.019, 0.0), (6.0, 0.0)])
+
+    def test_non_envelope_timeout_reports_hub_unreachable(self):
+        transport = _load_transport()
+
+        class TimedOutExecutor:
+            def run(self, operation, deadline_s):
+                return None
+
+        remote = transport.McpHttp(url="http://127.0.0.1:42001/mcp",
+                                   executor=TimedOutExecutor())
+        self.assertEqual(remote.stop_evidence("project:test", deadline_ms=50)["reason"],
+                         "hub-unreachable")
+        self.assertEqual(remote.prefetch_ack("a" * 32, deadline_ms=0)["reason"],
+                         "hub-unreachable")
+
+    def test_mcp_cancellation_before_first_task_step_preserves_server(self):
+        from unittest.mock import patch
+
+        transport = _load_transport()
+        calls = []
+
+        async def call(*args):
+            calls.append(args)
+            return {"committed": []}
+
+        operation = transport._McpToolOperation(
+            url="http://127.0.0.1:42001/mcp", explicit_token="fixture", call_fn=call,
+            tool="prefetch_ack", arguments={})
+        loop = transport.asyncio.new_event_loop()
+        real_run = loop.run_until_complete
+
+        def cancel_before_first_step(task):
+            operation.cancel()
+            return real_run(task)
+
+        with patch.object(transport.asyncio, "new_event_loop", return_value=loop), \
+                patch.object(loop, "run_until_complete", side_effect=cancel_before_first_step):
+            with self.assertRaises(transport.asyncio.CancelledError):
+                operation()
+        self.assertEqual(calls, [])
+
     def test_local_subprocess_deadline_kills_child_returns_empty(self):
         transport = _load_transport()
         tmp = Path(tempfile.mkdtemp(prefix="zmem-160-slow-store-"))

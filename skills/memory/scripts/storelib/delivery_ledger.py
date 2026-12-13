@@ -1144,7 +1144,7 @@ def _load_entries(path: Optional[str], now: float) -> List[Dict[str, Any]]:
 def delivered(data_dir: str, session_id: str,
               now: Optional[float] = None,
               principal: Optional[str] = None,
-              harness: Optional[str] = None) -> List[Dict[str, Any]]:
+              harness: Optional[str] = None, *, conn=None) -> List[Dict[str, Any]]:
     """The session's in-window delivered entries (pruned view; no write).
 
     Issue #284 (T-05): optional ``principal``/``harness`` select the
@@ -1167,8 +1167,17 @@ def delivered(data_dir: str, session_id: str,
         entries = _read_seg_file(p)
         if entries is not None:
             seg_lists.append(entries)
+    import sqlite3
+    cleared_at = None
+    if isinstance(conn, sqlite3.Connection):
+        from storelib import reservation_receipt
+        seg_lists.extend(reservation_receipt.active_entries(conn, key, now, _window_s()))
+        cleared_at, _ = reservation_receipt.scope_fence(conn, key)
     base = _load_entries(ledger_path(data_dir, key), now)
-    return _reduce_entries(base, seg_lists, now)
+    entries = _reduce_entries(base, seg_lists, now)
+    if cleared_at is not None:
+        entries = [entry for entry in entries if _entry_ts(entry) > cleared_at]
+    return entries
 
 
 def _entries_for(rows: List[Dict[str, Any]], moment: str, now: float,
@@ -1303,7 +1312,7 @@ def record_undelivered(data_dir: str, session_id: str,
                        principal: Optional[str] = None,
                        harness: Optional[str] = None,
                        refresh_delivered: bool = False, *,
-                       _acknowledge_obligation: bool = False) -> List[str]:
+                       _acknowledge_obligation: bool = False, conn=None) -> List[str]:
     """Admit-once record (issue #362 via issue #284, T-05).
 
     Returns the ids THIS call admitted (first deliveries); a concurrent
@@ -1314,8 +1323,10 @@ def record_undelivered(data_dir: str, session_id: str,
     is O_EXCL and non-reentrant; a nested acquire would burn the bounded
     wait). Compaction runs after release, exactly as record() does. On
     lock-timeout the acquire retries for up to 2 s total, then proceeds
-    lock-free with a fresh delivered() re-read immediately before
-    publishing — so the loser either admits nothing AND observes the
+    lock-free for file-only ledgers with a fresh delivered() re-read
+    immediately before publishing. Receipt-backed admission raises on
+    lock timeout rather than bypassing the durable fence. In the file-only
+    path, the loser either admits nothing AND observes the
     winner's entries, or the retry acquired; in the lock-pathology corner
     (both callers exhausting the retry behind a crashed holder) the call
     degrades to record()-level behavior, the module's documented fail-open
@@ -1343,7 +1354,7 @@ def record_undelivered(data_dir: str, session_id: str,
 
     def _critical(*, locked: bool) -> List[str]:
         current = {e["id"]: e
-                   for e in delivered(data_dir, key, now=now)
+                   for e in delivered(data_dir, key, now=now, conn=conn)
                    if isinstance(e, dict) and isinstance(e.get("id"), str)}
         fresh: List[Dict[str, Any]] = []
         refresh: List[Dict[str, Any]] = []
@@ -1385,6 +1396,8 @@ def record_undelivered(data_dir: str, session_id: str,
             break
         except DeliveryStateLockError:
             if time.monotonic() >= deadline:
+                if conn is not None:
+                    raise
                 admitted = _critical(locked=False)
                 break
             time.sleep(0.05)
@@ -1476,7 +1489,7 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
             moment: str, now: Optional[float] = None,
             bump_eligible_ids: Optional[Iterable[str]] = None,
             principal: Optional[str] = None,
-            harness: Optional[str] = None) -> Optional[str]:
+            harness: Optional[str] = None, *, conn=None) -> Optional[str]:
     """Reserve the rendered rows WITHOUT recording delivery (issue #284).
 
     Writes ``ops/resv-<id>.reserve`` (#252 atomic write, 0o600) holding
@@ -1499,7 +1512,7 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
         now = time.time()
     ttl = _reservation_ttl_s()
     _reap_expired_reservations(data_dir, now)
-    current = {e["id"] for e in delivered(data_dir, key, now=now)}
+    current = {e["id"] for e in delivered(data_dir, key, now=now, conn=conn)}
     # A due obligation is deliberately allowed through once even if the same
     # row was ordinarily delivered earlier in this session.  This exception is
     # narrow: under the shared lock an exact, unexpired marker must still be
@@ -1541,18 +1554,6 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
             fuel.append(entry)
     if not fuel:
         return None
-    # Per-key cap: evict the oldest UNACKED reservation of this key.
-    same_key = []
-    for path in _reservation_files(data_dir):
-        data = _load_reservation(path)
-        if data and data.get("session_key") == key and not data.get("committed"):
-            try:
-                same_key.append((float(data.get("ts", 0)), path))
-            except (TypeError, ValueError):
-                continue
-    same_key.sort()
-    while len(same_key) >= _RESERVATION_CAP:
-        _unlink_delivery_path(same_key.pop(0)[1])
     reservation_id = uuid.uuid4().hex
     payload = {
         "id": reservation_id,
@@ -1565,18 +1566,140 @@ def reserve(data_dir: str, session_id: str, rows: List[Dict[str, Any]],
         "ttl": ttl,
         "rows": fuel,
     }
+    if conn is not None:
+        from storelib.generation import read_store_incarnation
+
+        payload["incarnation"] = read_store_incarnation(conn)
     path = _reservation_sidecar_path(data_dir, reservation_id)
     if not path:
         return None
     try:
-        _atomic_write_json(path, payload)
-    except OSError:
+        with _delivery_state_lock(data_dir):
+            if _delivery_state_ended(data_dir, key):
+                return None
+            # Count, evict, and write under the same lock so concurrent
+            # reservations cannot each consume the same remaining slot.
+            same_key = []
+            for existing_path in _reservation_files(data_dir):
+                data = _load_reservation(existing_path)
+                if data and data.get("session_key") == key and not data.get("committed"):
+                    try:
+                        same_key.append((float(data.get("ts", 0)), existing_path))
+                    except (TypeError, ValueError):
+                        continue
+            same_key.sort()
+            while len(same_key) >= _RESERVATION_CAP:
+                evicted_path = same_key.pop(0)[1]
+                _unlink_delivery_path(evicted_path)
+                if os.path.exists(evicted_path):
+                    return None
+            _atomic_write_json(path, payload)
+    except (OSError, DeliveryStateLockError):
         return None
     return reservation_id
 
 
+def _refresh_receipt_ledger_locked(data_dir: str, key: str, entries: list, now: float) -> None:
+    """Keep the existing ledger view useful to installed sidecar readers."""
+    path = ledger_path(data_dir, key)
+    if not path or not entries:
+        return
+    try:
+        merged = _reduce_entries(_load_entries(path, now), [entries], now)
+        if merged:
+            _atomic_write_json(path, {"entries": merged}, fsync=False)
+    except OSError:
+        # SQLite remains authoritative even if the derived view is lost.
+        pass
+
+
+def _commit_reservation_sqlite(data_dir: str, reservation_id: str, data, conn,
+                              now: float) -> Dict[str, Any]:
+    """Commit a receipt and its telemetry under the delivery-state lock."""
+    from storelib import reservation_receipt
+    from storelib.generation import read_store_incarnation
+
+    with _delivery_state_lock(data_dir):
+        receipt = reservation_receipt.find(conn, reservation_id)
+        if receipt is not None:
+            key, entries, _cleared = receipt
+            if not _cleared:
+                _refresh_receipt_ledger_locked(data_dir, key, entries, now)
+                _confirm_publication_locked(data_dir, key, entries, now)
+            return {"committed": [], "duplicate": True, "expired": False}
+        if data is None:
+            raise ValueError(f"unknown reservation: {reservation_id}")
+        expected_incarnation = data.get("incarnation")
+        if expected_incarnation is not None and expected_incarnation != read_store_incarnation(conn):
+            raise ValueError("reservation belongs to a replaced store")
+        if data.get("committed"):
+            return {"committed": [], "duplicate": True, "expired": False}
+        try:
+            expired = now >= float(data.get("ts", 0)) + float(data.get("ttl", 0))
+        except (TypeError, ValueError):
+            expired = True
+        if expired:
+            return {"committed": [], "duplicate": False, "expired": True}
+        key = _session_key(str(data.get("session_id", "")),
+                           data.get("principal"), data.get("harness"))
+        if key != data.get("session_key"):
+            raise ValueError("reservation scope mismatch")
+        cleared_at, _ = reservation_receipt.scope_fence(conn, key)
+        if cleared_at is not None and float(data.get("ts", 0)) <= cleared_at:
+            return {"committed": [], "duplicate": True, "expired": False}
+        if _delivery_state_ended(data_dir, key):
+            return {"committed": [], "duplicate": True, "expired": False}
+        sidecar_rows = [row for row in data.get("rows", [])
+                        if isinstance(row, dict) and isinstance(row.get("id"), str)
+                        and row.get("id")]
+        if not sidecar_rows:
+            raise ValueError("reservation has no committable rows")
+        bump_ids = ([row["id"] for row in sidecar_rows if row.get("bump")]
+                    if any("bump" in row for row in sidecar_rows) else None)
+        rows = [{"id": row["id"], "content": row.get("text", ""),
+                 "_obligation_namespace": row.get("_obligation_namespace"),
+                 "_obligation_operation": row.get("_obligation_operation"),
+                 "_obligation_generation": row.get("_obligation_generation")}
+                for row in sidecar_rows]
+        current = {entry["id"] for entry in delivered(data_dir, key, now=now, conn=conn)}
+        entries = []
+        seen = set()
+        for entry in _entries_for(rows, str(data.get("moment", "")), now, bump_ids):
+            eid = entry["id"]
+            if eid in seen:
+                continue
+            seen.add(eid)
+            namespace = entry.get("_obligation_namespace")
+            if namespace:
+                from storelib import obligations
+                if not obligations.pending_marker_locked(
+                        data_dir, namespace, key, eid, entry.get("_obligation_operation"),
+                        entry.get("_obligation_generation")):
+                    continue
+            elif eid in current:
+                continue
+            entries.append(entry)
+        entries, _cleared, duplicate = reservation_receipt.commit(
+            conn, reservation_id, key, entries, now,
+            expected_incarnation=expected_incarnation, retention_window_s=_window_s(),
+        )
+        _refresh_receipt_ledger_locked(data_dir, key, entries, now)
+        _confirm_publication_locked(data_dir, key, entries, now)
+        path = _reservation_sidecar_path(data_dir, reservation_id)
+        if path:
+            data["committed"] = True
+            data["committed_ts"] = now
+            try:
+                _atomic_write_json(path, data)
+            except OSError:
+                pass
+        admitted = [entry["id"] for entry in entries]
+        return {"committed": [] if duplicate else admitted,
+                "duplicate": duplicate or not admitted, "expired": False}
+
+
 def commit_reservation(data_dir: str, reservation_id: str,
-                       now: Optional[float] = None) -> Dict[str, Any]:
+                       now: Optional[float] = None, *, conn=None) -> Dict[str, Any]:
     """Acknowledge a reservation: commit exactly its ids, once (idempotent).
 
     Returns ``{"committed": [...], "duplicate": bool, "expired": bool}``.
@@ -1596,6 +1719,9 @@ def commit_reservation(data_dir: str, reservation_id: str,
     _reap_expired_reservations(data_dir, now,
                                keep={reservation_id})
     path = _reservation_sidecar_path(data_dir, reservation_id)
+    if conn is not None:
+        data = _load_reservation(path) if path and os.path.exists(path) else None
+        return _commit_reservation_sqlite(data_dir, reservation_id, data, conn, now)
     if not path or not os.path.exists(path):
         raise ValueError(f"unknown reservation: {reservation_id}")
     data = _load_reservation(path)
@@ -1658,7 +1784,7 @@ def commit_reservation(data_dir: str, reservation_id: str,
 
 def clear(data_dir: str, session_id: str,
           principal: Optional[str] = None,
-          harness: Optional[str] = None) -> None:
+          harness: Optional[str] = None, *, conn=None) -> None:
     """Remove the session's ledger — base file AND any live segments
     (compaction / PreCompact re-admission). Segments ARE ledger state
     since #252: a PreCompact clear that left un-compacted segments behind
@@ -1677,6 +1803,9 @@ def clear(data_dir: str, session_id: str,
         return
     try:
         with _delivery_state_lock(data_dir):
+            if conn is not None:
+                from storelib import reservation_receipt
+                reservation_receipt.clear_scope(conn, key, time.time())
             _unlink_delivery_path(ledger_path(data_dir, key))
             for p in _seg_paths(data_dir, key):
                 _unlink_delivery_path(p)
@@ -1692,7 +1821,8 @@ def end_delivery_state(data_dir: str, session_id: str,
                        receipt_namespace: Optional[str] = None,
                        transcript_path: Optional[str] = None,
                        receipt_budget_ms: Optional[int] = None,
-                       receipt_ids: Any = None) -> Optional[Dict[str, Any]]:
+                       receipt_ids: Any = None, conn=None,
+                       receipt_conn_factory=None) -> Optional[Dict[str, Any]]:
     """Terminal SessionEnd clear with an idempotent per-session marker."""
     key = _session_key(session_id, principal, harness)
     if not delivery_ended_path(data_dir, key):
@@ -1701,6 +1831,17 @@ def end_delivery_state(data_dir: str, session_id: str,
     receipt = None
     acknowledgements = None
     with _delivery_state_lock(data_dir):
+        # Probe while holding the same lock used by ACK, so a receipt cannot
+        # appear between the no-write decision and the terminal marker.
+        receipt_conn = receipt_conn_factory(key) if receipt_conn_factory is not None else None
+        try:
+            active_conn = receipt_conn if receipt_conn is not None else conn
+            if active_conn is not None:
+                from storelib import reservation_receipt
+                reservation_receipt.clear_scope(active_conn, key, time.time(), terminal=True)
+        finally:
+            if receipt_conn is not None:
+                receipt_conn.close()
         _write_delivery_ended_locked(data_dir, key)
         _clear_delivery_sidecars_locked(data_dir, key)
         from storelib import obligations, session_receipt

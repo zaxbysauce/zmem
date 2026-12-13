@@ -95,7 +95,7 @@ def _matcher():
 
 
 def _delivered_matcher_rows(data_dir: str, session_id: str,
-                            event_epoch: float) -> list:
+                            event_epoch: float, *, conn=None) -> list:
     """Delivered rows shaped {id, session_id, timestamp, operation} from the
     session ledger: numeric ledger timestamps converted to the UTC format the
     matcher requires; operation is the entry's recorded operation when it has
@@ -110,7 +110,7 @@ def _delivered_matcher_rows(data_dir: str, session_id: str,
     is the correct reading for a ledger that only ever recorded query-matched
     rows.
     """
-    entries = delivery_ledger.delivered(data_dir, session_id, now=event_epoch)
+    entries = delivery_ledger.delivered(data_dir, session_id, now=event_epoch, conn=conn)
     rows = []
     for entry in entries:
         if entry.get("bump_eligible") is False:
@@ -162,7 +162,7 @@ def apply_operation_feedback(conn: sqlite3.Connection, *, data_dir: str,
             data_dir, session_id, event_id, "", "unmatched"):
         return []
 
-    delivered_rows = _delivered_matcher_rows(data_dir, session_id, event_epoch)
+    delivered_rows = _delivered_matcher_rows(data_dir, session_id, event_epoch, conn=conn)
 
     horizon = False
     for row in delivered_rows:

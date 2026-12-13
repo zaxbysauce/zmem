@@ -152,18 +152,21 @@ def test_s2_guard_presence_in_apply_ops_handler():
     content-classification family)."""
     text = (REPO_ROOT / "hermes-plugin" / "server" / "mcp_server.py").read_text(
         encoding="utf-8")
-    import re
-    segs = re.split(r"^    @mcp\.tool\(\)$", text, flags=re.M)
-    apply_seg = None
-    for seg in segs:
-        if "async def apply_ops(" in seg[:400]:
-            apply_seg = seg
-            break
-    assert apply_seg is not None, "apply_ops tool segment not found"
-    assert "_guard_namespace(" in apply_seg, (
-        "apply_ops handler must call _guard_namespace")
-    assert "caller=resolved" in apply_seg, (
-        "the guard call must pass the resolved principal as caller=")
+    import ast
+    handlers = [
+        node for node in ast.walk(ast.parse(text))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "apply_ops"
+        and any(isinstance(d, ast.Name) and d.id == "_register_tool" for d in node.decorator_list)
+    ]
+    assert len(handlers) == 1, "expected one registered apply_ops handler"
+    assert any(
+        isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        and call.func.id == "_guard_namespace"
+        and call.args and isinstance(call.args[0], ast.Name) and call.args[0].id == "effective_ns"
+        and any(kw.arg == "caller" and isinstance(kw.value, ast.Name) and kw.value.id == "resolved"
+                for kw in call.keywords)
+        for call in ast.walk(handlers[0])
+    ), "apply_ops must guard the effective namespace using the resolved caller"
 
 
 def test_s3_queue_bounds_and_seq():

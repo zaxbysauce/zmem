@@ -222,10 +222,10 @@ def run_census():
 
 
 def _caller_scope_files():
-    """Every non-test production .py under skills/, hooks/, scripts/ as
+    """Every non-test production .py under skills/, hooks/, scripts/, hermes-plugin/ as
     (posix_rel_path, Path) — repo-relative POSIX paths only (no
     backslashes in anything this module builds)."""
-    for scope in ("skills", "hooks", "scripts"):
+    for scope in ("skills", "hooks", "scripts", "hermes-plugin"):
         for path in (REPO_ROOT / scope).rglob("*.py"):
             rel = path.relative_to(REPO_ROOT).as_posix()
             if "/test" in rel or "__pycache__" in rel or "/.agents/" in rel:

@@ -142,6 +142,66 @@ class SchemaNegotiationBoundsTest(unittest.TestCase):
                 else:
                     sys.modules[key] = value
 
+    def test_reserve_requires_both_prefetch_field_and_ack_tool(self):
+        from unittest import mock
+
+        class Page:
+            def __init__(self, tools, next_cursor=None):
+                self.tools = tools
+                self.nextCursor = next_cursor
+
+        class Session:
+            pages = []
+            invoked = []
+            def __init__(self, *_args): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_args): pass
+            async def initialize(self): pass
+            async def list_tools(self, *, cursor=None):
+                return self.pages[0 if cursor is None else 1]
+            async def call_tool(self, name, args):
+                self.invoked.append((name, args))
+                return types.SimpleNamespace(
+                    isError=False, content=[types.SimpleNamespace(text='{"rendered": ""}')],
+                )
+
+        class Stream:
+            async def __aenter__(self): return None, None, None
+            async def __aexit__(self, *_args): pass
+
+        mcp = types.ModuleType("mcp")
+        mcp.ClientSession = Session
+        mcp.__path__ = []
+        client = types.ModuleType("mcp.client")
+        client.__path__ = []
+        stream = types.ModuleType("mcp.client.streamable_http")
+        stream.streamablehttp_client = lambda *_args, **_kwargs: Stream()
+        modules = {"mcp": mcp, "mcp.client": client, "mcp.client.streamable_http": stream}
+        def prefetch(properties):
+            return types.SimpleNamespace(name="prefetch", inputSchema={"properties": properties})
+        ack = types.SimpleNamespace(name="prefetch_ack", inputSchema={"properties": {}})
+        spec = importlib.util.spec_from_file_location(
+            "zmem_reservation_probe_test", REPO_ROOT / "hermes-plugin/server/mcp_client.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(module)
+        with mock.patch.dict(sys.modules, modules):
+            for pages in ([Page([prefetch({}), ack])],
+                          [Page([prefetch({"reserve": {}})])]):
+                Session.pages = pages
+                Session.invoked = []
+                with self.assertRaisesRegex(RuntimeError, "hub-reservation-unsupported"):
+                    asyncio.run(module._call("http://hub.invalid/mcp", "token",
+                                             "prefetch", {"reserve": True}))
+                self.assertEqual(Session.invoked, [])
+            Session.pages = [Page([prefetch({"reserve": {}})], "next"), Page([ack])]
+            Session.invoked = []
+            result = asyncio.run(module._call("http://hub.invalid/mcp", "token",
+                                               "prefetch", {"reserve": True}))
+            self.assertEqual(result, {"rendered": ""})
+            self.assertEqual(Session.invoked, [("prefetch", {"reserve": True})])
+
 
 try:
     import mcp  # noqa: F401

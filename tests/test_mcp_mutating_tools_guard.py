@@ -9,11 +9,11 @@ pr410-20261028 PRR-005; pinned by tests/test_store_guard_wiring_census.py).
 Defect class: a store mutation reachable from the authenticated MCP surface
 WITHOUT namespace confinement of the caller's token. Issue #109 shipped
 exactly this shape for the two tombstone tools — `supersede` and
-`invalidate` were the only mutating @mcp.tool() handlers whose bodies never
+`invalidate` were the only mutating @_register_tool handlers whose bodies never
 referenced `_guard_namespace`, so a scoped fleet token could tombstone rows
 in any namespace by id.
 
-The contract pinned here: EVERY @mcp.tool() handler in
+The contract pinned here: EVERY @_register_tool handler in
 hermes-plugin/server/mcp_server.py whose store argv carries a MUTATING
 subcommand (add / update / supersede / invalidate) must reference
 `_guard_namespace` in its handler body. On the pre-#109 tree this fails for
@@ -33,7 +33,7 @@ Run: python tests/test_mcp_mutating_tools_guard.py   (no pytest -- repo conventi
 
 from __future__ import annotations
 
-import re
+import ast
 import unittest
 from pathlib import Path
 
@@ -47,16 +47,14 @@ GUARD_SYMBOL = "_guard_namespace"
 
 
 def _tool_segments(source: str):
-    """Yield (tool_name, segment) for each @mcp.tool() decorated handler."""
-    # Handlers are nested functions inside build_server, indented one level.
-    # Split on the decorator line; each segment runs to the next decorator
-    # (or EOF) and therefore contains the entire handler body.
-    parts = re.split(r"(?m)^    @mcp\.tool\(\)\s*$", source)
-    for part in parts[1:]:
-        m = re.search(r"async def (\w+)\(", part)
-        if not m:
-            continue
-        yield m.group(1), part
+    """Yield (tool_name, segment) for each @_register_tool decorated handler."""
+    lines = source.splitlines()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.AsyncFunctionDef) and any(
+            isinstance(decorator, ast.Name) and decorator.id == "_register_tool"
+            for decorator in node.decorator_list
+        ):
+            yield node.name, "\n".join(lines[node.lineno - 1:node.end_lineno])
 
 
 class MutatingToolsGuardContractTest(unittest.TestCase):
@@ -94,12 +92,10 @@ class MutatingToolsGuardContractTest(unittest.TestCase):
         # --expected-namespace, and matching prose would not bite a drop.
         pin_line = 'args += ["--expected-namespace", ns_pin]'
         source = SERVER_PY.read_text(encoding="utf-8")
-        missing = []
-        for name, segment in _tool_segments(source):
-            if name not in ("supersede", "invalidate"):
-                continue
-            if pin_line not in segment:
-                missing.append(name)
+        segments = dict(_tool_segments(source))
+        names = ("supersede", "invalidate")
+        self.assertTrue(set(names) <= segments.keys(), "tombstone handlers not found")
+        missing = [name for name in names if pin_line not in segments[name]]
         self.assertEqual(
             [], missing,
             f"tombstone handlers not pinning --expected-namespace "
