@@ -3592,11 +3592,15 @@ def _run_capture_replay(conn, *, limit=1, if_idle=False):
         return {"ok": True, "applied": 0, "status": "busy"}
 
 
+_BOUNDED_GLOBAL_CANDIDATE_LIMIT = 128
+
+
 _BOUNDED_RECALL_FIELDS = (
     "id", "namespace", "type", "content", "tags", "source_ref", "confidence",
     "signal", "valid_from", "valid_until", "taint", "prompt_injection_risk",
     "evidence_ids", "evidence_ids_truncated", "evidence_available",
     "link_relation", "link_score", "link_of", "unfold_of", "unfold_hop",
+    "contested_link", "tier",
     "withheld_for_secret", "entities",
 )
 
@@ -3660,8 +3664,15 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
             "hybrid", "exclude", "include_cross_project", "moment",
             "ops_token", "authorized_namespace", "no_bump", "legacy_unscoped",
         )
+        scoped_arguments = {
+            name: getattr(args, name, None) for name in option_names
+        }
+        if args.cmd == "recall":
+            scoped_arguments["global_limit"] = min(
+                scoped_arguments["global_limit"], _BOUNDED_GLOBAL_CANDIDATE_LIMIT
+            )
         scope = {
-            "arguments": {name: getattr(args, name, None) for name in option_names},
+            "arguments": scoped_arguments,
             "principal": os.environ.get("ZMEM_RESPONSE_BUDGET_SCOPE", ""),
             "config": config_fingerprint(),
             "scopes": scopes,
@@ -3695,7 +3706,6 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                     raise response_budget.BudgetError("stale_cursor", action="restart")
                 return candidates((item[0], boundary["id"]))
         else:
-            seek_candidates = None
             capture = {}
             previous_reuse = os.environ.get("ZMEM_RECALL_REUSE")
             os.environ["ZMEM_RECALL_REUSE"] = "0"
@@ -3707,7 +3717,9 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                         if args.authorized_namespace else None),
                     limit=128, as_json=True, hybrid=hybrid, no_bump=args.no_bump,
                     no_telemetry=True, include_global=args.include_global,
-                    global_limit=args.global_limit, as_of=args.as_of,
+                    global_limit=min(
+                        args.global_limit, _BOUNDED_GLOBAL_CANDIDATE_LIMIT
+                    ), as_of=args.as_of,
                     prompt_timestamp=args.prompt_timestamp,
                     min_confidence=args.min_confidence, no_mmr=args.no_mmr,
                     link_hops=args.link_hops, link_budget=args.link_budget,
@@ -3743,25 +3755,25 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                     if candidate["id"] in seen:
                         continue
                     seen.add(candidate["id"])
-                    candidate["evidence_available"] = bool(conn.execute(
-                        "SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE memory_id=?)",
-                        (candidate["id"],),
-                    ).fetchone()[0])
+                    candidate["evidence_available"] = bool(
+                        candidate.get("evidence_ids")
+                        or candidate.get("evidence_ids_truncated")
+                    )
                     ordered.append({key: candidate[key] for key in _BOUNDED_RECALL_FIELDS
                                     if key in candidate})
                     pending.extend(reversed(links.pop(candidate["id"], [])))
 
-            def candidates():
-                return iter(ordered)
-
         measure = (response_budget.mcp_response_bytes
                    if os.environ.get("ZMEM_RESPONSE_BUDGET_WIRE") == "mcp"
                    else None)
-        result = response_budget.render_page_stream(
-            candidates, options, operation=args.cmd, scope=scope, identity=identity,
-            now=now, ranking_time=ranking_time, measure=measure,
-            seek_factory=seek_candidates,
-        )
+        page_context = dict(operation=args.cmd, scope=scope, identity=identity,
+                            now=now, ranking_time=ranking_time, measure=measure)
+        if args.cmd == "list":
+            result = response_budget.render_page_stream(
+                candidates, options, seek_factory=seek_candidates, **page_context,
+            )
+        else:
+            result = response_budget.render_page(ordered, options, **page_context)
         try:
             after = os.stat(store_path)
         except OSError:

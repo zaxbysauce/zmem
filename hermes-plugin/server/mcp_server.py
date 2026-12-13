@@ -2439,24 +2439,83 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         )
         return len(result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
 
+    def _page_response_cap(options: dict[str, Any]) -> int:
+        cap = options.get("max_response_bytes", 65536)
+        return cap if type(cap) is int and 512 <= cap <= 1048576 else 512
+
+    def _bounded_page_result(
+        payload: dict[str, Any], options: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Cap the complete FastMCP result for every opted-in preview outcome."""
+        cap = _page_response_cap(options)
+        code = payload.get("error", payload.get("code"))
+        if (code == _ERROR_DEADLINE_EXCEEDED
+                or payload.get("deadline_exceeded") is True):
+            normalized = _page_error(_ERROR_DEADLINE_EXCEEDED, "retry")
+            deadline_ms = payload.get("deadline_ms")
+            if isinstance(deadline_ms, (str, int)) and len(str(deadline_ms)) <= 32:
+                normalized["deadline_ms"] = deadline_ms
+            payload = normalized
+        elif code == _ERROR_PROTOCOL_INCOMPATIBLE:
+            # Keep the legacy rich refusal details when they fit, while making
+            # the stable classifier code explicit on preview calls.
+            payload = {**payload, "code": code}
+        try:
+            if _page_wire_bytes(payload) <= cap:
+                return payload
+        except (TypeError, ValueError):
+            pass
+
+        code = payload.get("code")
+        action = payload.get("action")
+        if code == _ERROR_PROTOCOL_INCOMPATIBLE:
+            compact = {"error": code, "code": code}
+        elif (isinstance(code, str) and len(code) <= 64
+              and isinstance(action, str) and len(action) <= 32):
+            # Retain the established refusal code and action, while dropping
+            # caller-provided namespace and verbose explanatory text.
+            compact = {"error": code, "code": code, "action": action}
+        elif isinstance(payload.get("error"), str) and len(payload["error"]) <= 64:
+            # Namespace and other server-side refusals may have only an error
+            # field; preserve that stable classification while dropping the
+            # potentially large namespace and explanation.
+            compact = {"error": payload["error"]}
+        else:
+            compact = _page_error("bounded_page_unavailable", "retry")
+        try:
+            if _page_wire_bytes(compact) <= cap:
+                return compact
+        except (TypeError, ValueError):
+            pass
+        # All admitted caps are at least 512 bytes; this fixed shape is much
+        # smaller and contains no caller- or child-controlled text.
+        return _page_error("bounded_page_unavailable", "retry")
+
+    def _preview_result(payload: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+        return _bounded_page_result(payload, options) if options else payload
+
     async def _preview_page(
         args: list[str], options: dict[str, Any], caller: Principal, deadline,
     ) -> dict[str, Any]:
         byte_cap = options.get("max_response_bytes", 65536)
         if type(byte_cap) is not int or not 512 <= byte_cap <= 1048576:
-            return _page_error("invalid_budget", "adjust_budget",
-                               minimum_required_bytes=512)
+            return _bounded_page_result(
+                _page_error("invalid_budget", "adjust_budget",
+                            minimum_required_bytes=512), options)
         for key in ("max_total_rows", "max_render_tokens"):
             if key in options and (type(options[key]) is not int
                                    or not 1 <= options[key] <= 1048576):
-                return _page_error("invalid_budget", "adjust_budget")
+                return _bounded_page_result(
+                    _page_error("invalid_budget", "adjust_budget"), options)
         if "ids_only" in options and type(options["ids_only"]) is not bool:
-            return _page_error("invalid_budget", "adjust_budget")
+            return _bounded_page_result(
+                _page_error("invalid_budget", "adjust_budget"), options)
         if "cursor" in options:
             cursor = options["cursor"]
             if (not isinstance(cursor, str) or not 1 <= len(cursor) <= 4096
                     or not cursor.isascii() or "\x00" in cursor):
-                return _page_error("invalid_cursor", "restart")
+                return _bounded_page_result(
+                    _page_error("invalid_cursor", "restart"), options)
 
         scope = hashlib.sha256(json.dumps([
             caller.principal_id,
@@ -2472,24 +2531,44 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             page_argv, deadline=deadline, pool="read", budget_scope=scope,
         )
         if caller != current_principal():
-            return _page_error("stale_cursor", "restart")
+            return _bounded_page_result(
+                _page_error("stale_cursor", "restart"), options)
+        if (response.get("deadline_exceeded") is True
+                or response.get("error") == _ERROR_DEADLINE_EXCEEDED):
+            return _bounded_page_result({
+                "deadline_exceeded": True,
+                "deadline_ms": response.get("deadline_ms"),
+            }, options)
         try:
             payload = json.loads(response.get("stdout", ""))
         except (json.JSONDecodeError, TypeError):
-            return _page_error("bounded_page_unavailable", "retry")
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
         if not isinstance(payload, dict):
-            return _page_error("bounded_page_unavailable", "retry")
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
+        if (payload.get("deadline_exceeded") is True
+                or payload.get("error") == _ERROR_DEADLINE_EXCEEDED
+                or payload.get("code") == _ERROR_DEADLINE_EXCEEDED):
+            return _preview_result(payload, options)
         if response["ok"]:
             if not (isinstance(payload.get("results"), list)
                     and isinstance(payload.get("revision"), str)):
-                return _page_error("bounded_page_unavailable", "retry")
+                return _bounded_page_result(
+                    _page_error("bounded_page_unavailable", "retry"), options)
         elif not isinstance(payload.get("code"), str):
-            return _page_error("bounded_page_unavailable", "retry")
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
+        elif "error" not in payload:
+            # Child gate refusals already provide code/action; expose the
+            # stable error field consistently without changing their code.
+            payload["error"] = payload["code"]
         required = _page_wire_bytes(payload)
         if required > byte_cap:
-            return _page_error("minimum_budget", "adjust_budget",
-                               minimum_required_bytes=required)
-        return payload
+            return _bounded_page_result(
+                _page_error("minimum_budget", "adjust_budget",
+                            minimum_required_bytes=required), options)
+        return _bounded_page_result(payload, options)
 
     def _register_preview_transport(function, name: str) -> None:
         if postgres is not None:
@@ -2709,22 +2788,22 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         ``protocol_incompatible`` error when outside the hub's supported
         window.
         """
-        if not _protocol_allowed(client_protocol):
-            return _protocol_refusal(client_protocol)
-        deadline, _bad_deadline = _deadline_gate(deadline_ms)
-        if _bad_deadline is not None:
-            return _bad_deadline
-        if deadline is not None and deadline.expired():
-            return _deadline_response(deadline)
-        q = (query or "").strip()
-        if not q:
-            return _error("query is required")
         options = _page_options(max_response_bytes, max_total_rows,
                                 max_render_tokens, ids_only, cursor)
+        if not _protocol_allowed(client_protocol):
+            return _preview_result(_protocol_refusal(client_protocol), options)
+        deadline, _bad_deadline = _deadline_gate(deadline_ms)
+        if _bad_deadline is not None:
+            return _preview_result(_bad_deadline, options)
+        if deadline is not None and deadline.expired():
+            return _preview_result(_deadline_response(deadline), options)
+        q = (query or "").strip()
+        if not q:
+            return _preview_result(_error("query is required"), options)
         caller = current_principal() if options else None
         denied = _guard_namespace(namespace, caller=caller)
         if denied:
-            return denied
+            return _preview_result(denied, options)
         # Issue #389 (AC8): validated at this boundary — an invalid value is
         # dropped (logged at debug), never an error and never an
         # argparse-exit-2 value on the store child.
@@ -3663,19 +3742,19 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         must pass an allowed namespace explicitly. Bounded options return
         a preview page and an optional continuation cursor.
         """
-        if not _protocol_allowed(client_protocol):
-            return _protocol_refusal(client_protocol)
-        deadline, _bad_deadline = _deadline_gate(deadline_ms)
-        if _bad_deadline is not None:
-            return _bad_deadline
-        if deadline is not None and deadline.expired():
-            return _deadline_response(deadline)
         options = _page_options(max_response_bytes, max_total_rows,
                                 max_render_tokens, ids_only, cursor)
+        if not _protocol_allowed(client_protocol):
+            return _preview_result(_protocol_refusal(client_protocol), options)
+        deadline, _bad_deadline = _deadline_gate(deadline_ms)
+        if _bad_deadline is not None:
+            return _preview_result(_bad_deadline, options)
+        if deadline is not None and deadline.expired():
+            return _preview_result(_deadline_response(deadline), options)
         caller = current_principal() if options else None
         denied = _guard_namespace(namespace, caller=caller)
         if denied:
-            return denied
+            return _preview_result(denied, options)
         n = _clamp_limit(limit)
         args = ["list", "--limit", str(n), "--json"]
         if include_superseded:

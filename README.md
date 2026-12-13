@@ -1516,17 +1516,18 @@ instead of an ordinary interactive list or recall.
 A page returns `results`, `revision`, `omitted_count`, and `next_cursor`.
 Reuse the same query, namespace, and visibility options on the next request.
 You can change the page size and budgets. Restart without a cursor after a
-`stale_cursor` response. Cursors issued by the store expire after 15 minutes
+`stale_cursor` response. Unaltered cursors expire after 15 minutes
 and confer no permission. The store checks access and revision on each request.
 
 Defaults are 100 total rows, 65,536 response bytes, and 2,048 render tokens.
-Response bytes count the whole JSON output, including the MCP tool wrapper
-where applicable. Render tokens use a four-character estimate over the page's
-rendered evidence. A `minimum_budget` response reports the required bytes
-or tokens if the next item cannot fit. Recall pages traverse a bounded
-candidate window of up to 128 primary matches, plus linked evidence. The
-omitted count covers this window. List pages use a stable order and revalidate the eligible
-revision on each request.
+Response bytes count CLI JSON output or the complete MCP tool result.
+The surrounding MCP JSON-RPC frame is outside this budget. Render tokens
+use a four-character estimate over the page's rendered evidence. A
+`minimum_budget` response reports the binding byte or token requirements
+when an item cannot fit. Recall acquires up to 128 primary matches and,
+if requested, up to 128 additional global matches, plus linked evidence.
+The omitted count and cursor cover this acquisition window. List pages use
+a stable order and revalidate the eligible revision on each request.
 
 IDs-only pages return IDs and evidence availability. All pages, including
 full-content pages, are previews and leave retrieval and delivery counters

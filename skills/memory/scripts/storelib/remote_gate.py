@@ -623,7 +623,14 @@ def _route_bounded_read(cmd: str, args: Any, options: dict[str, Any],
             )
         if not isinstance(payload, dict):
             _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
-        code = payload.get("code")
+        if payload.get("ok") is False:
+            if payload.get("reason") == "bounded-page-unsupported":
+                _remote_page_error("bounded_page_unsupported", "use_a_supported_hub")
+            _remote_page_error("bounded_page_unavailable", "retry")
+        code = payload.get("code") or payload.get("error")
+        if code in ("deadline_exceeded", "protocol_incompatible"):
+            action = "retry" if code == "deadline_exceeded" else "use_a_supported_hub"
+            _remote_page_error(code, action)
         if code in ("invalid_budget", "minimum_budget", "response_budget_too_small",
                     "invalid_cursor", "stale_cursor", "unavailable",
                     "bounded_page_unavailable"):

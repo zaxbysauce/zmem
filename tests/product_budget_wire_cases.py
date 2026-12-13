@@ -46,8 +46,6 @@ async def assert_mcp_wire_budget_matrix(
     request against the default streamable HTTP app and return:
       * application_result_bytes: the exact emitted JSON substring for the MCP
         tool result, including content/structuredContent/isError wrappers;
-      * rendered_text: a separately assembled rendering of fixture evidence,
-        not the implementation's reported token count;
       * payload: the decoded application-level result.
 
     JSON-RPC framing and the caller-controlled request ID are deliberately
@@ -63,10 +61,8 @@ async def assert_mcp_wire_budget_matrix(
         )
         assert isinstance(outcome, Mapping)
         raw = outcome.get("application_result_bytes")
-        rendered = outcome.get("rendered_text")
         payload = outcome.get("payload")
         assert isinstance(raw, bytes)
-        assert isinstance(rendered, str)
         assert isinstance(payload, dict)
         assert len(raw) <= byte_ceiling, (
             f"complete MCP application result exceeded {byte_ceiling} bytes "
@@ -79,6 +75,17 @@ async def assert_mcp_wire_budget_matrix(
         structured = result.get("structuredContent")
         if structured is not None:
             assert structured == payload
+        rows = payload["results"]
+        assert rows and any(row.get("source_ref") for row in rows), (
+            "wire token case must include nonempty provenance"
+        )
+        rendered = "\n".join(
+            "\n".join(
+                row[key] for key in ("content", "preview", "source_ref")
+                if isinstance(row.get(key), str) and row[key]
+            )
+            for row in rows
+        )
         measured = independent_render_token_count(rendered)
         assert measured <= token_cap, (
             f"independently measured render cost {measured} exceeds {token_cap}"
@@ -112,6 +119,7 @@ def assert_mcp_ids_first_details(
     """Check body-free projection and real get-by-ID results under current grant."""
     rows = projected.get("results")
     assert isinstance(rows, list)
+    assert len(rows) == len(expected_ids)
     assert {row.get("id") for row in rows} == expected_ids
     assert all("content" not in row for row in rows)
     assert all(isinstance(row.get("evidence_available"), bool) for row in rows)
@@ -222,34 +230,3 @@ def assert_remote_final_budget(
             "pending overlay must be present and included in the byte count"
         )
     assert stdout.endswith(b"\n")
-
-
-def assert_remote_flag_refusal(
-    *,
-    returncode: int,
-    stdout: bytes,
-    stderr: bytes,
-    flag: str,
-) -> None:
-    """Pin remote_gate's existing named-refusal contract for unsupported flags."""
-    combined = (stdout + b"\n" + stderr).decode("utf-8", errors="replace")
-    assert returncode == 2
-    assert f"{flag} is not supported in remote mode" in combined
-    assert "ZMEM_REMOTE_URL is set" in combined
-
-
-# Capability evidence rules for caller-owned cases:
-# - local SQLite MCP is the only backend for which these request assertions
-#   are defined at this base;
-# - remote list/recall currently call hub namespace/limit operations, while
-#   remote_gate rejects unsupported flags by name before routing;
-# - the offline snapshot path projects the legacy live envelope and has no
-#   byte-cap interface; require an explicit unsupported/refusal result there;
-# - PostgreSQL MCP response-cap parity is not established by the cited writer
-#   behavior. Keep it a reported unsupported lane unless a real PG adapter
-#   advertises and exercises the operation. Never feed SQLite results through
-#   a PostgreSQL-named fake to claim parity.
-# - Offline cap behavior is also absent in the current snapshot projection.
-#   The caller should apply assert_remote_flag_refusal to the cap flag for an
-#   explicitly refused offline lane; do not reuse a legacy snapshot payload
-#   and mark it as capped.

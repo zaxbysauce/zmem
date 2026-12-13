@@ -288,6 +288,14 @@ def render_page_stream(
             raise _stale_cursor()
 
     measure_payload = measure or _cli_bytes
+    # The built-in wire encoders serialize mappings compositionally: the
+    # envelope metadata, each result item, and the result-list separator have
+    # independent byte costs. Calibrate the separator from the actual encoder
+    # on the first pair so SDK formatting changes do not invalidate the count.
+    # Arbitrary measurement callbacks may be non-additive and retain the exact
+    # full-prefix path below.
+    additive_wire = (measure is None or measure is _cli_bytes
+                     or measure is mcp_response_bytes)
 
     def size(payload: Mapping[str, Any]) -> int:
         measured = measure_payload(payload)
@@ -299,6 +307,8 @@ def render_page_stream(
 
     selected: list[dict[str, Any]] = []
     selected_ids: list[str] = []
+    selected_delta_sum = 0
+    separator_delta: int | None = None
 
     def envelope(proposed: list[dict[str, Any]], end: int,
                  final_id: str | None) -> dict[str, Any]:
@@ -317,6 +327,7 @@ def render_page_stream(
         }
 
     primary_count = 0
+    proposed_accepted_size = 0
     rendered_characters = 0
     minimum = None
     minimum_tokens = None
@@ -330,24 +341,43 @@ def render_page_stream(
         mid = row.get("id")
         if not isinstance(mid, str) or not mid:
             raise ValueError("every candidate must have a nonempty string id")
-        is_primary = "link_relation" not in row
+        # Linked/unfolded evidence accompanies a primary row but must not use
+        # one of the caller's primary slots.
+        is_primary = "link_relation" not in row and "unfold_of" not in row
         if is_primary and primary_count >= options.limit:
             break
         projected = _project(row, options.ids_only)
         text = _row_text(projected)
-        proposed = envelope([*selected, projected], start + len(selected) + 1, mid)
-        proposed_size = size(proposed)
+        proposed_end = start + len(selected) + 1
         proposed_characters = rendered_characters + len(text) + bool(selected)
         token_count = proposed_characters // 4
+        if additive_wire:
+            base_size = size(envelope([], proposed_end, mid))
+            row_size = size(envelope([projected], proposed_end, mid))
+            row_delta = row_size - base_size
+            if selected and separator_delta is None:
+                first_size = size(envelope([selected[0]], proposed_end, mid))
+                pair_size = size(envelope([selected[0], projected], proposed_end, mid))
+                first_delta = first_size - base_size
+                separator_delta = pair_size - base_size - first_delta - row_delta
+            proposed_size = (base_size + selected_delta_sum + row_delta
+                             + len(selected) * (separator_delta or 0))
+        else:
+            proposed_size = size(envelope([*selected, projected], proposed_end, mid))
         if minimum is None:
-            minimum = proposed_size
-            minimum_tokens = token_count
+            if proposed_size > options.max_response_bytes:
+                minimum = proposed_size
+            if token_count > options.max_render_tokens:
+                minimum_tokens = token_count
         if token_count > options.max_render_tokens:
             break
         if proposed_size > options.max_response_bytes:
             break
         selected.append(projected)
         selected_ids.append(mid)
+        proposed_accepted_size = proposed_size
+        if additive_wire:
+            selected_delta_sum += row_delta
         rendered_characters = proposed_characters
         primary_count += int(is_primary)
 
@@ -358,6 +388,13 @@ def render_page_stream(
                           minimum_required_bytes=minimum,
                           minimum_required_tokens=minimum_tokens)
     final_size = size(result)
+    if additive_wire and selected and final_size != proposed_accepted_size:
+        # If an SDK changes its list formatting, keep exact prefix semantics.
+        return render_page_stream(
+            rows_factory, options, operation=operation, scope=scope,
+            identity=identity, now=now, ranking_time=ranking_time,
+            measure=size, seek_factory=seek_factory,
+        )
     if final_size > options.max_response_bytes:
         raise BudgetError("minimum_budget", action="increase_budget_or_use_ids_only",
                           minimum_required_bytes=final_size)

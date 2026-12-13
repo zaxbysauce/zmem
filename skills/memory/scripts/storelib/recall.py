@@ -6800,10 +6800,15 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
     # content/source_ref/tags blob, so an 80-char preview window would miss a
     # credential past the boundary. Display truncation happens AFTER the
     # withhold pass, never before classification.
+    bounded_projection = ""
+    if _bounded:
+        bounded_projection = (
+            ", ingestion_ts, EXISTS(SELECT 1 FROM memory_evidence WHERE "
+            "memory_evidence.memory_id=memory.id) AS evidence_available"
+        )
     rows = [dict(r) for r in conn.execute(
         f"SELECT id, namespace, type, content, source_ref, tags, confidence, "
-        f"signal, superseded_at"
-        f"{', ingestion_ts' if _bounded else ''} FROM memory {where} "
+        f"signal, superseded_at{bounded_projection} FROM memory {where} "
         f"ORDER BY ingestion_ts DESC{', id DESC' if _bounded else ''} LIMIT ?",
         params,
     ).fetchall()]
@@ -6851,10 +6856,7 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
     if _bounded:
         projected = []
         for row in rows:
-            evidence = conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE memory_id=?)",
-                (row["id"],),
-            ).fetchone()[0]
+            evidence = row["evidence_available"]
             projected.append({
                 "id": row["id"],
                 "namespace": row["namespace"],

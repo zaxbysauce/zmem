@@ -324,7 +324,10 @@ def assert_remote_cli_emitter_cases(gate: Any | None = None) -> None:
         assert retry["results"] == initial["results"][:1]
         assert len(retry["results"]) == 1
         assert retry["omitted_count"] == initial["omitted_count"] + 1
-        assert len(serialize(retry)) <= BYTE_CEILING
+        from product_budget_wire_cases import assert_remote_final_budget
+        assert_remote_final_budget(
+            stdout, byte_ceiling=BYTE_CEILING, expected_payload=retry,
+        )
         assert [row["max_total_rows"] for _, row in hub.calls] == [2, 1]
         for method, forwarded in hub.calls:
             assert method == "recall"
@@ -424,21 +427,39 @@ def assert_remote_cli_emitter_cases(gate: Any | None = None) -> None:
         )
         assert offline2 == [], "bounded mode must not consult offline snapshot"
         assert len(fail_out) + len(fail_err) <= BYTE_CEILING
-        failure_text = (fail_out + fail_err).decode("utf-8", errors="replace").lower()
-        if fail_code == 0:
-            refusal = json.loads(fail_out.decode("utf-8"))
-            assert refusal.get("supported") is False or refusal.get("error"), refusal
-            assert "unsupported" in failure_text or "not supported" in failure_text or (
-                refusal.get("supported") is False
-            ), refusal
-            assert refusal.get("results", []) != [
-                {"id": "offline-substitute", "preview": marker}
-            ]
-        else:
-            assert "unsupported" in failure_text or "not supported" in failure_text, (
-                "bounded offline failure must be explicitly labeled unsupported"
+        assert fail_code == 2
+        assert not fail_err
+        assert json.loads(fail_out) == {
+            "error": "bounded_page_unavailable",
+            "code": "bounded_page_unavailable",
+            "action": "retry",
+        }
+
+        for hub_reply, expected_code, expected_action in (
+            ({"ok": False, "reason": "bounded-page-unsupported"},
+             "bounded_page_unsupported", "use_a_supported_hub"),
+            ({"code": "deadline_exceeded", "error": "deadline_exceeded"},
+             "deadline_exceeded", "retry"),
+            ({"error": "deadline_exceeded", "deadline_exceeded": True},
+             "deadline_exceeded", "retry"),
+            ({"error": "protocol_incompatible", "client_protocol": -1},
+             "protocol_incompatible", "use_a_supported_hub"),
+        ):
+            _, offline_calls, undo = _install_doubles(
+                gate, hub=_Hub(hub_reply), overlay="",
             )
-            assert b"offline-substitute" not in fail_out
+            try:
+                code, out, err = _capture_stdout_bytes(
+                    lambda: gate._route_read("list", args)
+                )
+                assert code == 2 and not err
+                assert json.loads(out) == {
+                    "error": expected_code, "code": expected_code,
+                    "action": expected_action,
+                }
+                assert not offline_calls
+            finally:
+                undo()
 
         # Default remote calls retain today's full legacy formatter, including
         # its separately printed pending overlay.

@@ -15,6 +15,7 @@ import sys
 from threading import Thread
 
 import pytest
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,10 +144,8 @@ async def _mcp_limits(store_env: dict[str, str]) -> None:
         async def request(**budget):
             result = await fixture.call("recall", {**common, "max_total_rows": 10, **budget})
             payload = result["payload"]
-            rendered = "\n".join(row.get("content", "") for row in payload["results"])
             return {
                 "application_result_bytes": result["result_bytes"],
-                "rendered_text": rendered,
                 "payload": payload,
             }
 
@@ -245,8 +244,6 @@ def test_envelope(store_env: dict[str, str]) -> None:
     assert all("preview" in row and "content" not in row for row in doc["results"])
     assert isinstance(doc["revision"], str) and doc["revision"]
     assert isinstance(doc["omitted_count"], int) and doc["omitted_count"] > 0
-    # Count bytes from the actual emitted serialization, not reconstructed JSON.
-    assert len(capped.stdout) == len(capped.stdout.decode("utf-8").encode("utf-8"))
     assert any(text.encode("utf-8") in capped.stdout for text in (
         "Café", "naïve", "übermäßig", "jalapeño", "東京",
     )), "the bounded payload must exercise multibyte UTF-8"
@@ -257,7 +254,7 @@ def test_envelope(store_env: dict[str, str]) -> None:
         conn.execute(
             "INSERT INTO memory_link(src_id,dst_id,relation,score,created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            (seed_id, neighbor_id, "related", 0.99, TEST_NOW),
+            (seed_id, neighbor_id, "contradicts", 0.99, TEST_NOW),
         )
         conn.commit()
 
@@ -297,6 +294,14 @@ def test_envelope(store_env: dict[str, str]) -> None:
             "SELECT id, retrieval_count, surfaced_count FROM memory ORDER BY id"
         ).fetchall() == before
 
+    roomy = _decode_json(_run(
+        store_env, *recall, "--max-total-rows", "20",
+        "--max-response-bytes", "8192", "--max-render-tokens", "2048",
+    ))
+    linked = next(row for row in roomy["results"] if row["id"] == neighbor_id)
+    assert linked["link_relation"] == "contradicts"
+    assert linked["contested_link"] is True
+
     # If even the irreducible wrapper cannot fit, the error is itself bounded.
     too_small = _run(
         store_env, *_list_args(limit=20),
@@ -304,11 +309,64 @@ def test_envelope(store_env: dict[str, str]) -> None:
     )
     assert too_small.returncode != 0
     assert len(too_small.stdout) + len(too_small.stderr) <= 512
-    error_text = (too_small.stdout + too_small.stderr).decode("utf-8", errors="replace")
-    assert "minimum" in error_text.lower() or "budget" in error_text.lower()
+    _error_code(too_small, "invalid_budget")
+    irreducible = _run(
+        store_env, *recall, "--max-total-rows", "20",
+        "--max-response-bytes", "512", "--max-render-tokens", "1",
+    )
+    minimum = _error_code(irreducible, "minimum_budget")
+    assert len(irreducible.stdout) <= 512
+    assert minimum["minimum_required_tokens"] > 1
     for index in range(6):
         _add(store_env, f"mcpbudgetfixture item {index}: 東京 " + "traceable source text " * 62)
+    with closing(sqlite3.connect(store_env["ZMEM_STORE"])) as conn:
+        conn.execute(
+            "UPDATE memory SET source_ref=? WHERE content LIKE ?",
+            ("fixture/provenance/" + "東京 reference " * 12, "mcpbudgetfixture%"),
+        )
+        conn.commit()
     asyncio.run(_mcp_limits(store_env))
+
+
+def test_bounded_recall_caps_and_binds_the_effective_global_limit(store_env: dict[str, str]) -> None:
+    project_id = _add(store_env, "globalbudgetfixture project anchor")
+    global_id = _add(
+        store_env, "globalbudgetfixture user anchor", namespace="user:global",
+    )
+    args = (
+        "recall", "--query", "globalbudgetfixture", "--namespace", NAMESPACE,
+        "--include-global", "--no-hybrid", "--no-mmr", "--ids-only",
+        "--max-total-rows", "1", "--json",
+    )
+    first = _decode_json(_run(store_env, *args, "--global-limit", str(10**20)))
+    assert [row["id"] for row in first["results"]] == [project_id]
+    assert first["next_cursor"]
+    second = _decode_json(_run(
+        store_env, *args, "--global-limit", "128", "--cursor", first["next_cursor"],
+    ))
+    assert [row["id"] for row in second["results"]] == [global_id]
+    assert second["revision"] == first["revision"]
+    assert second["next_cursor"] is None
+
+
+def test_bounded_recall_retains_cross_project_tier(store_env: dict[str, str]) -> None:
+    current = _add(store_env, "crossbudgetfixture primary memory")
+    foreign = _add(
+        store_env, "crossbudgetfixture foreign test result", namespace="project:another",
+    )
+    args = (
+        "recall", "--query", "crossbudgetfixture", "--namespace", NAMESPACE,
+        "--include-cross-project", "--ops-token", "merge", "--no-hybrid",
+        "--no-mmr", "--json",
+    )
+    legacy = _decode_json(_run(store_env, *args, "--no-bump"))
+    assert {(row["id"], row.get("tier")) for row in legacy["results"]} == {
+        (current, None), (foreign, "cross"),
+    }
+    preview = _decode_json(_run(store_env, *args, "--max-total-rows", "10"))
+    assert {(row["id"], row.get("tier")) for row in preview["results"]} == {
+        (current, None), (foreign, "cross"),
+    }
 
 
 def test_project(store_env: dict[str, str]) -> None:
@@ -334,6 +392,7 @@ def test_project(store_env: dict[str, str]) -> None:
         "--ids-only",
     )
     doc = _decode_json(result)
+    assert len(doc["results"]) == len(expected)
     assert {row["id"] for row in doc["results"]} == expected
     assert {row["id"]: row["evidence_available"] for row in doc["results"]} == {
         with_evidence: True, without_evidence: False,
@@ -359,7 +418,8 @@ def test_project(store_env: dict[str, str]) -> None:
 def _telemetry(env: dict[str, str]) -> list[tuple]:
     with closing(sqlite3.connect(env["ZMEM_STORE"])) as conn:
         return conn.execute(
-            "SELECT id, retrieval_count, surfaced_count FROM memory ORDER BY id"
+            "SELECT id, retrieval_count, surfaced_count, last_retrieved, last_surfaced "
+            "FROM memory ORDER BY id"
         ).fetchall()
 
 
@@ -484,3 +544,162 @@ def test_resume(store_env: dict[str, str]) -> None:
     before_mcp = _telemetry(store_env)
     asyncio.run(_mcp_grant_change(store_env))
     assert _telemetry(store_env) == before_mcp
+
+def test_mcp_client_preview_unknown_tool_classifier_uses_sdk_results(
+    store_env: dict[str, str], monkeypatch,
+) -> None:
+    """Distinguish MCP unknown-tool errors from preview and legacy envelopes."""
+    import contextlib
+    import importlib.util
+    import mcp
+    import mcp.client.streamable_http
+    from mcp.types import CallToolResult
+    from product_budget_mcp_fixture import product_budget_mcp_fixture
+
+    client_path = ROOT / "hermes-plugin" / "server" / "mcp_client.py"
+    spec = importlib.util.spec_from_file_location(
+        "product_budget_mcp_client_classifier_test", client_path,
+    )
+    assert spec is not None and spec.loader is not None
+    mcp_client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mcp_client)
+
+    async def call_client(sdk_result, tool: str, arguments: dict):
+        class StubSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+            async def initialize(self):
+                return None
+
+            async def call_tool(self, requested_tool, requested_arguments):
+                assert requested_tool == tool
+                assert requested_arguments == arguments
+                return sdk_result
+
+        class StubStream:
+            async def __aenter__(self):
+                return object(), object(), None
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        @contextlib.asynccontextmanager
+        async def streamablehttp_client(url, *, headers):
+            assert url == "http://sdk-boundary.invalid/mcp"
+            assert headers == {"Authorization": "Bearer synthetic-client-token"}
+            async with StubStream() as streams:
+                yield streams
+
+        monkeypatch.setattr(mcp, "ClientSession", lambda read, write: StubSession())
+        monkeypatch.setattr(
+            mcp.client.streamable_http, "streamablehttp_client", streamablehttp_client,
+        )
+        return await mcp_client._call(
+            "http://sdk-boundary.invalid/mcp", "synthetic-client-token",
+            tool, arguments,
+        )
+
+    async def exercise() -> None:
+        async with product_budget_mcp_fixture(
+            repo_root=ROOT,
+            environment=_mcp_environment(store_env),
+            namespace=NAMESPACE,
+            postgres_inventory=True,
+        ) as old_hub:
+            assert "list_memories_preview" not in await old_hub.tool_names()
+            unknown_wire = await old_hub.call(
+                "list_memories_preview", {"max_response_bytes": 512},
+            )
+            assert unknown_wire["result"]["isError"] is True
+            assert any(
+                block.get("text") == "Unknown tool: list_memories_preview"
+                for block in unknown_wire["result"]["content"]
+            )
+            unknown_sdk = CallToolResult.model_validate(unknown_wire["result"])
+            assert await call_client(
+                unknown_sdk, "list_memories_preview", {"max_response_bytes": 512},
+            ) == {"ok": False, "reason": "bounded-page-unsupported"}
+
+            arbitrary_error = CallToolResult.model_validate({
+                "content": [{"type": "text", "text": "synthetic unrelated tool failure"}],
+                "isError": True,
+            })
+            with pytest.raises(RuntimeError, match="synthetic unrelated tool failure"):
+                await call_client(
+                    arbitrary_error, "list_memories_preview",
+                    {"max_response_bytes": 512},
+                )
+
+        async with product_budget_mcp_fixture(
+            repo_root=ROOT, environment=_mcp_environment(store_env),
+            namespace=NAMESPACE,
+        ) as hub:
+            preview_args = {
+                "namespace": "project:unauthorized",
+                "max_response_bytes": 512,
+            }
+            preview_wire = await hub.call("list_memories_preview", preview_args)
+            assert preview_wire["result"].get("isError") is not True
+            assert preview_wire["payload"]["error"] == "namespace_not_allowed"
+            preview_sdk = CallToolResult.model_validate(preview_wire["result"])
+            assert preview_sdk.structuredContent["error"] == "namespace_not_allowed"
+            preview_client = await call_client(
+                preview_sdk, "list_memories_preview", preview_args,
+            )
+            assert preview_client["error"] == "namespace_not_allowed"
+
+            protocol_args = {
+                "namespace": NAMESPACE,
+                "client_protocol": "unsupported-" + "x" * 1200,
+                "max_response_bytes": 512,
+            }
+            protocol_wire = await hub.call("list_memories_preview", protocol_args)
+            assert protocol_wire["payload"]["error"] == "protocol_incompatible"
+            assert protocol_wire["payload"]["code"] == "protocol_incompatible"
+            protocol_sdk = CallToolResult.model_validate(protocol_wire["result"])
+            protocol_client = await call_client(
+                protocol_sdk, "list_memories_preview", protocol_args,
+            )
+            assert protocol_client["error"] == protocol_client["code"] == "protocol_incompatible"
+
+            for marker in (
+                {"deadline_exceeded": True, "deadline_ms": 17},
+                {"code": "deadline_exceeded", "deadline_ms": 23},
+            ):
+                async def stdout_deadline(*_args, **_kwargs):
+                    return {
+                        "ok": False, "stdout": json.dumps(marker), "stderr": "",
+                    }
+
+                monkeypatch.setattr(
+                    hub.implementation, "_run_store_async", stdout_deadline,
+                )
+                deadline_args = {"namespace": NAMESPACE, "max_response_bytes": 512}
+                deadline_wire = await hub.call("list_memories_preview", deadline_args)
+                assert deadline_wire["result"].get("isError") is not True
+                deadline_payload = deadline_wire["payload"]
+                assert deadline_payload["error"] == "deadline_exceeded"
+                assert deadline_payload["code"] == "deadline_exceeded"
+                assert deadline_payload["action"] == "retry"
+                assert deadline_payload["deadline_ms"] == marker["deadline_ms"]
+                deadline_sdk = CallToolResult.model_validate(deadline_wire["result"])
+                deadline_client = await call_client(
+                    deadline_sdk, "list_memories_preview", deadline_args,
+                )
+                assert deadline_client["error"] == "deadline_exceeded"
+                assert deadline_client["action"] == "retry"
+                assert deadline_client["deadline_ms"] == marker["deadline_ms"]
+
+            legacy_args = {"namespace": "project:unauthorized"}
+            legacy_wire = await hub.call("list_memories", legacy_args)
+            assert legacy_wire["result"].get("isError") is not True
+            legacy_sdk = CallToolResult.model_validate(legacy_wire["result"])
+            with pytest.raises(mcp_client.ToolRefusalError) as refusal:
+                await call_client(legacy_sdk, "list_memories", legacy_args)
+            assert str(refusal.value) == "namespace_not_allowed"
+
+    asyncio.run(exercise())

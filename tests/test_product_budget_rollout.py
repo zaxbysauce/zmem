@@ -5,10 +5,17 @@ answer the request through ordinary recall, which records retrieval telemetry.
 """
 from __future__ import annotations
 
-import importlib.util
 import asyncio
+from contextlib import closing
+import importlib.util
+import os
 from pathlib import Path
+import sqlite3
 import sys
+from types import SimpleNamespace
+
+import pytest
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 from test_product_budget import (
     NAMESPACE, _add, _mcp_environment, _telemetry, store_env,
@@ -98,6 +105,102 @@ def test_missing_preview_tool_fails_without_legacy_retry():
             result = client.list_memories(max_response_bytes=8192)
         assert result.get("ok") is False
         assert calls == [operation + "_preview"]
+
+
+@pytest.mark.parametrize("operation", ("list", "recall"))
+def test_bounded_evidence_reads_are_batched(operation, store_env, monkeypatch):
+    ids = [
+        _add(store_env, f"batchproof unique recall row {index}")
+        for index in range(3)
+    ]
+    with closing(sqlite3.connect(store_env["ZMEM_STORE"])) as setup:
+        setup.execute(
+            "INSERT INTO evidence(id,session_id,lane,moment,kind,ts,hash,excerpt,ref_path,ref_offset) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ("batchproof-evidence", "session", "codex", "pretool", "tool_call",
+             "2026-06-01T00:00:00Z", "hash", "bounded evidence fixture", "fixture", 0),
+        )
+        setup.execute(
+            "INSERT INTO memory_evidence(memory_id,evidence_id) VALUES(?,?)",
+            (ids[0], "batchproof-evidence"),
+        )
+        setup.commit()
+
+    for key in tuple(os.environ):
+        if key.startswith("ZMEM_") and key not in store_env:
+            monkeypatch.delenv(key, raising=False)
+    for key, value in store_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("ZMEM_HOME", str(ROOT))
+    monkeypatch.syspath_prepend(str(ROOT / "skills" / "memory" / "scripts"))
+    from storelib import cli
+
+    common = dict(
+        limit=10, max_total_rows=10, max_response_bytes=65536,
+        max_render_tokens=2048, ids_only=True, cursor=None, json=True,
+        for_injection=False, explain=False, namespace=NAMESPACE,
+        include_superseded=False, query="batchproof unique",
+        include_global=False, global_limit=3, as_of=None,
+        prompt_timestamp=None, min_confidence=None, no_mmr=True,
+        link_hops=1, link_budget=8, no_unfold=True, no_bump=True,
+        no_hybrid=True, hybrid=False, exclude=[], include_cross_project=False,
+        moment="pretool", ops_token=[], authorized_namespace=[],
+        legacy_unscoped=False,
+    )
+    statement_log = []
+    overflow = {"seen": False}
+    max_statements = 128
+
+    def record_statement(sql):
+        if len(statement_log) < max_statements:
+            statement_log.append(sql)
+        else:
+            overflow["seen"] = True
+
+    with closing(sqlite3.connect(store_env["ZMEM_STORE"])) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.set_trace_callback(record_statement)
+        before = _telemetry(store_env)
+        args = SimpleNamespace(cmd=operation, **common)
+        if operation == "recall":
+            page = cli._bounded_preview_page(conn, args, hybrid=False)
+        else:
+            page = cli._bounded_preview_page(conn, args)
+        rows = page["results"]
+        assert {row["id"] for row in rows} == set(ids)
+        assert {row["id"]: row["evidence_available"] for row in rows} == {
+            ids[0]: True, ids[1]: False, ids[2]: False,
+        }
+        evidence_statements = [
+            sql for sql in statement_log if "memory_evidence" in sql.lower()
+        ]
+        normalized = [" ".join(sql.lower().split()) for sql in evidence_statements]
+        direct_probes = [
+            sql for sql in normalized
+            if "select exists(select 1 from memory_evidence where memory_id=" in sql
+        ]
+        assert not overflow["seen"], "SQLite trace exceeded its 128-statement cap"
+        assert not direct_probes, direct_probes
+
+        if operation == "list":
+            # The keyset pager performs a bounded revision pass and a bounded
+            # render pass. Each pass projects evidence with its page SELECT.
+            assert 1 <= len(evidence_statements) <= 4, evidence_statements
+            page_probe = (
+                "exists(select 1 from memory_evidence where " +
+                "memory_evidence.memory_id=memory.id)"
+            )
+            projected = [sql for sql in normalized if page_probe in sql]
+            assert 1 <= len(projected) <= 4, evidence_statements
+        else:
+            batched_reads = [
+                sql for sql in normalized
+                if "union all" in sql and "select memory_id, evidence_id" in sql
+            ]
+            assert len(batched_reads) == 1, evidence_statements
+
+        assert _telemetry(store_env) == before
+        conn.set_trace_callback(None)
 
 
 def _load_response_budget():
@@ -262,8 +365,120 @@ def test_preview_tools_default_to_bounded_pages_and_keep_telemetry(
             )
             error = too_small["payload"]
             assert error["code"] == "minimum_budget"
-            assert error["minimum_required_bytes"] > 512
-            assert len(too_small["result_bytes"]) <= 512
+            from product_budget_wire_cases import assert_bounded_minimum_budget_error
+            assert_bounded_minimum_budget_error(
+                too_small["result_bytes"], error, byte_ceiling=512,
+                minimum_required_bytes=error["minimum_required_bytes"],
+            )
 
     asyncio.run(exercise())
     assert _telemetry(store_env) == before
+
+
+
+def test_mcp_preview_refusals_fit_the_application_wire_cap(store_env) -> None:
+    from product_budget_mcp_fixture import product_budget_mcp_fixture
+
+    async def exercise() -> None:
+        async with product_budget_mcp_fixture(
+            repo_root=ROOT, environment=_mcp_environment(store_env), namespace=NAMESPACE,
+        ) as fixture:
+            for tool in ("recall", "recall_preview", "list_memories", "list_memories_preview"):
+                args = {"namespace": "project:" + "界" * 1200, "max_response_bytes": 512}
+                if tool.startswith("recall"):
+                    args["query"] = "synthetic evidence"
+                reply = await fixture.call(tool, args)
+                assert reply["payload"]["error"] == "namespace_not_allowed"
+                assert len(reply["result_bytes"]) <= 512
+            incompatible = await fixture.call("list_memories_preview", {
+                "namespace": NAMESPACE, "client_protocol": "界" * 1200,
+                "max_response_bytes": 512,
+            })
+            assert incompatible["payload"]["error"] == "protocol_incompatible"
+            assert len(incompatible["result_bytes"]) <= 512
+
+    asyncio.run(exercise())
+
+
+def test_mcp_preview_preserves_post_admission_deadline_and_error_codes(
+    store_env, monkeypatch,
+) -> None:
+    from product_budget_mcp_fixture import product_budget_mcp_fixture
+
+    async def exercise() -> None:
+        async with product_budget_mcp_fixture(
+            repo_root=ROOT, environment=_mcp_environment(store_env), namespace=NAMESPACE,
+        ) as fixture:
+            for child_output, code in (
+                ({"ok": False, "stdout": "", "deadline_exceeded": True}, "deadline_exceeded"),
+                ({"ok": False, "stdout": '{"code":"stale_cursor","action":"restart"}'}, "stale_cursor"),
+            ):
+                calls = []
+
+                async def child(*args, **kwargs):
+                    calls.append(kwargs)
+                    return child_output
+
+                monkeypatch.setattr(fixture.implementation, "_run_store_async", child)
+                result = await fixture.call("list_memories_preview", {
+                    "namespace": NAMESPACE, "max_response_bytes": 512, "deadline_ms": 5000,
+                })
+                assert len(calls) == 1, "the fixture must reach post-admission handling"
+                assert result["payload"]["error"] == code
+                assert len(result["result_bytes"]) <= 512
+
+    asyncio.run(exercise())
+
+
+
+def test_pager_fast_measurement_matches_exact_for_partial_and_final_pages():
+    from dataclasses import replace
+
+    budget = _load_response_budget()
+    fixed = {"operation": "recall", "scope": {"namespace": "project:test"},
+             "identity": {"incarnation": "fixed"}, "now": 1_800_000_000.0}
+    rows = [
+        {"id": "primary", "content": "quoted \"日本語\n" * 100},
+        {"id": "past", "content": "an unfolded version", "unfold_of": "primary"},
+        {"id": "neighbor", "content": "linked evidence",
+         "link_of": "primary", "link_relation": "contradicts", "contested_link": True},
+        {"id": "second", "content": "next result", "source_ref": "東京/provenance"},
+    ]
+    for measure in (budget._cli_bytes, budget.mcp_response_bytes):
+        def reference(payload):
+            return measure(payload)
+
+        options = replace(_budget_options(budget, max_rows=4), limit=1)
+        first = budget.render_page(rows, options, measure=reference, **fixed)
+        assert [row["id"] for row in first["results"]] == ["primary", "past", "neighbor"]
+        second = budget.render_page(
+            rows, replace(options, cursor=first["next_cursor"]), measure=reference, **fixed,
+        )
+        assert [row["id"] for row in second["results"]] == ["second"]
+        assert second["next_cursor"] is None
+        for cursor, expected in ((None, first), (first["next_cursor"], second)):
+            wire = measure(expected)
+            exact_bytes = len(wire) if isinstance(wire, bytes) else wire
+            tightly_capped = replace(options, cursor=cursor, max_response_bytes=exact_bytes)
+            assert budget.render_page(rows, tightly_capped, measure=measure, **fixed) == expected
+
+
+def test_ids_page_sizing_touches_only_small_probes_and_one_final_envelope(monkeypatch):
+    from dataclasses import replace
+
+    budget = _load_response_budget()
+    exact = budget._cli_bytes
+    measured_lengths = []
+
+    def measured(payload):
+        measured_lengths.append(len(payload["results"]))
+        return exact(payload)
+
+    monkeypatch.setattr(budget, "_cli_bytes", measured)
+    opts = replace(_budget_options(budget, max_rows=256), limit=256, ids_only=True)
+    page = budget.render_page(
+        [{"id": f"preview-row-{index:04}"} for index in range(256)], opts,
+        operation="list", scope={}, identity={"fixture": 1}, now=1_800_000_000.0,
+    )
+    assert len(page["results"]) == 256
+    assert [length for length in measured_lengths if length > 2] == [256]

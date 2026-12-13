@@ -78,6 +78,7 @@ def _payload(result: Any) -> Any:
 @dataclass
 class ProductBudgetMcpFixture:
     server: Any
+    implementation: Any
     app: Any
     client: Any
     verifier: Any
@@ -243,7 +244,7 @@ async def product_budget_mcp_fixture(
             timeout=httpx.Timeout(_REQUEST_TIMEOUT_S),
         )
         fixture = ProductBudgetMcpFixture(
-            server=server, app=app, client=client, verifier=verifier,
+            server=server, implementation=module, app=app, client=client, verifier=verifier,
             principal_map=principal_map, verified_token=verified_token,
             token=token, map_path=map_path, key=token,
         )
