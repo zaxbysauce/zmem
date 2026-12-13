@@ -207,6 +207,49 @@ class DoctorPathProbesTest(unittest.TestCase):
         check = self._release_check()
         self.assertEqual(check["status"], "pass", check)
 
+    def test_unreadable_manifest_is_unreadable_and_gets_access_advice(self):
+        # Plan-critic round 8: drift.load_manifest answers None for a
+        # permission error as well as for a malformed manifest, which turned
+        # it into "incomplete" and its removal advice.
+        release = self._release("0.170.0")
+        manifest = release / "release-manifest.json"
+        real_read_text = Path.read_text
+
+        def denied_read_text(path, *args, **kwargs):
+            if path == manifest:
+                raise PermissionError("manifest denied")
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", denied_read_text):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(self._kinds(check), ["unreadable"], check)
+        self.assertIn("manifest denied", str(check["details"]["offending"]))
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+        notes = doctor._recommendations([check])
+        self.assertTrue(any("read access" in note for note in notes), notes)
+        self.assertFalse(any("remove the directory" in note for note in notes), notes)
+
+    def test_unreadable_manifest_in_a_pre_manifest_release_is_not_complete(self):
+        release = self._release("0.16.0")  # below 0.17.0: no manifest required
+        manifest = release / "release-manifest.json"
+        real_read_text = Path.read_text
+
+        def denied_read_text(path, *args, **kwargs):
+            if path == manifest:
+                raise PermissionError("manifest denied")
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", denied_read_text):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertEqual(check["details"]["complete_count"], 0, check)
+        self.assertEqual(self._kinds(check), ["unreadable"], check)
+        # Readable, malformed or absent: the release's own rules apply again.
+        manifest.unlink()
+        check = self._release_check()
+        self.assertEqual(check["status"], "pass", check)
+
     def test_unusable_manifest_is_incomplete_and_gets_removal_advice(self):
         # A damaged inventory is not an access failure.
         release = self._release("bad-json")

@@ -3281,6 +3281,14 @@ def _check_release_directories(home: Path) -> dict:
                          "reason": f"configuration root unresolvable: {resolve_error}"}],
             complete_count=0, complete=[],
         )
+    if drift is None:
+        # Nothing can be judged without the inventory reader; reporting every
+        # release as unusable, as the unguarded path did, would be false.
+        return _check(
+            "release-directories", "skip",
+            "The release inventory reader is unavailable; release directories "
+            "were not inspected.",
+        )
     roots = (
         ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
         ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"),
@@ -3344,10 +3352,21 @@ def _check_release_directories(home: Path) -> dict:
                     host_name, release_dir, "empty", "empty release directory"))
                 continue
 
+            manifest_state, manifest_detail = _release_manifest_state(release_dir)
+            if manifest_state == "unreadable":
+                # drift.load_manifest answers None for a permission error as
+                # well as for an absent or malformed manifest, so the read is
+                # classified here first: an unreadable manifest is never
+                # "incomplete" (that advice says to remove the release) and
+                # never a pre-manifest release counted complete.
+                findings.append(_release_finding(
+                    host_name, release_dir, "unreadable",
+                    f"release manifest unreadable: {manifest_detail}"))
+                continue
             manifest = drift.load_manifest(release_dir) if drift is not None else None
             if manifest is None:
                 version = _version_tuple(release_dir.name)
-                if version is not None and version < (0, 17, 0):
+                if version is not None and version < (0, 17, 0) and manifest_state == "absent":
                     complete.append({
                         "host": host_name,
                         "path": _display_path(release_dir),
@@ -3408,6 +3427,23 @@ def _check_release_directories(home: Path) -> dict:
         offending_count=0, offending=[], complete_count=len(complete),
         complete=complete,
     )
+
+
+def _release_manifest_state(release_dir: Path) -> tuple[str, str | None]:
+    """("absent", None), ("unreadable", detail) or ("read", None) for the
+    release manifest, with the failure classified the same way as every other
+    host path in this report."""
+    manifest = Path(release_dir) / drift.MANIFEST_NAME
+    state, unreadable, is_directory = _probe_path(manifest)
+    if state == "absent":
+        return "absent", None
+    if state == "unreadable" or is_directory:
+        return "unreadable", unreadable or "release manifest is not a regular file"
+    try:
+        manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        return "unreadable", f"{type(exc).__name__}: {exc}"
+    return "read", None
 
 
 def _release_finding(host_name: str, path: Path, kind: str, reason: str, **details) -> dict:
