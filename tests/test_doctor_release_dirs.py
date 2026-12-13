@@ -309,10 +309,54 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
             listings.append(str(path))
             return real_scandir(path, *args, **kwargs)
 
-        with mock.patch("os.scandir", counting_scandir):
+        with mock.patch("os.scandir", counting_scandir), \
+                mock.patch.object(Path, "resolve", side_effect=AssertionError(
+                    "the release-directory check resolved a path")):
             check = self._check(self._checks())
         self.assertEqual(check["status"], "pass", check)
         self.assertLessEqual(len(listings), len(directories) + 3, listings)
+
+    def test_repeated_component_path_under_a_file_is_missing(self):
+        # Plan-critic PC-12: the last component is found by position, so a
+        # self-consistent inventory naming file/file cannot be satisfied by the
+        # parent file alone, and a real dir/dir file is still found.
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("repeat")
+        # A real file whose last component repeats its parent's name.
+        nested = release / "skills" / "skills"
+        nested.mkdir()
+        (nested / "skills").write_text("x", encoding="utf-8")
+        payload = json.loads((release / drift.MANIFEST_NAME).read_text(encoding="utf-8"))
+        payload["files"] = {"release-manifest.json/release-manifest.json": "x",
+                            "skills/skills/skills": "x"}
+        payload["digest"] = drift.aggregate(payload["files"])
+        (release / drift.MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
+        shutil.copytree(release, root / "repeat")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("release-manifest.json/release-manifest.json", json.dumps(check))
+        self.assertNotIn("skills/skills/skills", json.dumps(check), check)
+        self.assertEqual(check["details"]["offending"][0]["missing_count"], 1, check)
+
+    def test_case_only_rename_keeps_the_release_complete(self):
+        # Plan-critic PC-13: NTFS matches names case-insensitively, so a
+        # case-only rename of a listed directory or file must not warn.
+        if os.name != "nt":
+            self.skipTest("case-insensitive matching is a Windows property")
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("cased")
+        dest = root / "cased"
+        shutil.copytree(release, dest)
+        renamed = dest / "SKILLS"
+        (dest / "skills").rename(renamed)
+        scripts = renamed / "memory" / "SCRIPTS"
+        (renamed / "memory" / "scripts").rename(scripts)
+        (scripts / "doctor.py").rename(scripts / "Doctor.py")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+        self.assertTrue((scripts / "Doctor.py").is_file())
 
     def test_linked_inventory_file_is_reported_missing(self):
         # A link inside a release is not followed: nothing outside the release

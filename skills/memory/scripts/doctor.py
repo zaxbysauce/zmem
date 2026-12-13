@@ -3107,9 +3107,15 @@ def _load_marketplace_version(raw_path, home: Path):
 
 
 def _directory_listing(directory: object) -> dict:
-    """name -> (is a directory, is a regular file, is a link or junction), from
-    one ``os.scandir``. Windows answers all three from the listing itself, so
-    no file is opened or resolved. An unreadable directory yields ``None``."""
+    """folded name -> (name, is a directory, is a regular file, is a link or
+    junction), from one ``os.scandir``. Windows answers all three from the
+    listing itself, so no file is opened or resolved. An unreadable directory
+    yields ``None``.
+
+    On Windows, NTFS preserves case but matches it case-insensitively, so an
+    inventory path must find its entry after a case-only rename: the key is
+    the case-folded name, exactly as ``PureWindowsPath`` compares. On
+    case-sensitive platforms the fold is the identity."""
     listing: dict = {}
     try:
         with os.scandir(directory) as entries:
@@ -3119,16 +3125,21 @@ def _directory_listing(directory: object) -> dict:
                         entry.stat(follow_symlinks=False), "st_file_attributes", 0
                     )
                     linked = bool(entry.is_symlink() or attributes & 0x400)
-                    listing[entry.name] = (
+                    listing[_fold_name(entry.name)] = (
+                        entry.name,
                         entry.is_dir(follow_symlinks=False),
                         entry.is_file(follow_symlinks=False),
                         linked,
                     )
                 except OSError:
-                    listing[entry.name] = (False, False, True)
+                    listing[_fold_name(entry.name)] = (entry.name, False, False, True)
     except OSError:
         return None
     return listing
+
+
+def _fold_name(name: str) -> str:
+    return name.casefold() if os.name == "nt" else name
 
 
 def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> bool:
@@ -3145,36 +3156,30 @@ def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> bool:
     if (relative_path.is_absolute() or relative_path.drive or not parts
             or any(part == ".." or ":" in part for part in parts)):
         return False
-    # All inventory paths share one release root, so the directories they
-    # name are walked once per release: a cache of the entries seen so far
-    # turns the repeated prefixes into dictionary lookups.
-    key = (str(release_dir), parts[:-1])
-    chain = listings.get(key)
-    if chain is None:
-        chain = []
-        current = str(release_dir)
-        for part in parts[:-1]:
-            current = os.path.join(current, part)
-            chain.append(current)
-        listings[key] = chain
+    # All inventory paths share one release root, so each directory is listed
+    # once: cached listings turn the repeated prefixes into dictionary lookups.
     current = str(release_dir)
+    last_index = len(parts) - 1
     for index, part in enumerate(parts):
+        # The directory reached is the one the REAL parent names, so a path
+        # whose components repeat (file/file) cannot short-cut to the parent.
         entry = listings.get((current, part))
         if entry is None:
             entries = listings.get(current)
             if entries is None:
                 entries = _directory_listing(current)
                 listings[current] = entries
-            entry = entries.get(part) if entries else None
+            entry = entries.get(_fold_name(part)) if entries else None
             listings[(current, part)] = entry
-        if entry is None or entry[2]:
+        if entry is None or entry[3]:
             return False
-        is_last = part == parts[-1]
-        if is_last:
-            return bool(entry[1])
-        if not entry[0]:
+        if index == last_index:
+            return bool(entry[2])
+        if not entry[1]:
             return False
-        current = chain[index]
+        # Step through the entry's real on-disk name so the next listing is
+        # of the directory that exists, whatever case the inventory used.
+        current = os.path.join(current, entry[0])
     return False
 
 
