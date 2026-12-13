@@ -3106,6 +3106,78 @@ def _load_marketplace_version(raw_path, home: Path):
     return _version_tuple(version), None
 
 
+def _directory_listing(directory: object) -> dict:
+    """name -> (is a directory, is a regular file, is a link or junction), from
+    one ``os.scandir``. Windows answers all three from the listing itself, so
+    no file is opened or resolved. An unreadable directory yields ``None``."""
+    listing: dict = {}
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    attributes = getattr(
+                        entry.stat(follow_symlinks=False), "st_file_attributes", 0
+                    )
+                    linked = bool(entry.is_symlink() or attributes & 0x400)
+                    listing[entry.name] = (
+                        entry.is_dir(follow_symlinks=False),
+                        entry.is_file(follow_symlinks=False),
+                        linked,
+                    )
+                except OSError:
+                    listing[entry.name] = (False, False, True)
+    except OSError:
+        return None
+    return listing
+
+
+def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> bool:
+    """True when the inventory-listed path ``rel`` is a regular file inside
+    ``release_dir`` with no link or junction on its way. The containment the
+    per-file ``resolve()`` used to prove is decided lexically (absolute paths
+    and parent references are rejected) plus the no-links rule: a link inside
+    a release is reported missing rather than followed, so nothing outside the
+    release directory is ever counted as present."""
+    if not isinstance(rel, str) or not rel:
+        return False
+    relative_path = Path(rel)
+    parts = relative_path.parts
+    if (relative_path.is_absolute() or relative_path.drive or not parts
+            or any(part == ".." or ":" in part for part in parts)):
+        return False
+    # All inventory paths share one release root, so the directories they
+    # name are walked once per release: a cache of the entries seen so far
+    # turns the repeated prefixes into dictionary lookups.
+    key = (str(release_dir), parts[:-1])
+    chain = listings.get(key)
+    if chain is None:
+        chain = []
+        current = str(release_dir)
+        for part in parts[:-1]:
+            current = os.path.join(current, part)
+            chain.append(current)
+        listings[key] = chain
+    current = str(release_dir)
+    for index, part in enumerate(parts):
+        entry = listings.get((current, part))
+        if entry is None:
+            entries = listings.get(current)
+            if entries is None:
+                entries = _directory_listing(current)
+                listings[current] = entries
+            entry = entries.get(part) if entries else None
+            listings[(current, part)] = entry
+        if entry is None or entry[2]:
+            return False
+        is_last = part == parts[-1]
+        if is_last:
+            return bool(entry[1])
+        if not entry[0]:
+            return False
+        current = chain[index]
+    return False
+
+
 def _check_release_directories(home: Path) -> dict:
     """Report empty or incomplete installed host release directories."""
     config_dir = _effective_claude_config_dir(home)
@@ -3187,26 +3259,13 @@ def _check_release_directories(home: Path) -> dict:
                 })
                 continue
 
-            try:
-                root_resolved = release_dir.resolve()
-            except OSError as exc:
-                findings.append({
-                    "host": host_name,
-                    "path": _display_path(release_dir),
-                    "version": release_dir.name,
-                    "reason": f"release directory unreadable: {type(exc).__name__}: {exc}",
-                })
-                continue
             missing: list[str] = []
+            # One directory listing per directory, not one resolved (opened)
+            # path per file: a host with a hundred cached releases lists
+            # tens of thousands of files here, and doctor must stay quick.
+            listings: dict = {}
             for rel in manifest["files"]:
-                relative_path = Path(rel)
-                candidate = release_dir / relative_path
-                try:
-                    resolved = candidate.resolve()
-                    resolved.relative_to(root_resolved)
-                    if not candidate.is_file():
-                        missing.append(rel)
-                except (OSError, RuntimeError, ValueError):
+                if not _release_lists_file(release_dir, rel, listings):
                     missing.append(rel)
             if missing:
                 findings.append({

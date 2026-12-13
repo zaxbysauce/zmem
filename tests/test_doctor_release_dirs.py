@@ -291,6 +291,50 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         check = self._check(self._checks())
         self.assertEqual(check["status"], "pass", check)
 
+    def test_inventory_files_cost_one_listing_per_directory(self):
+        # Guardrail: the check once resolved (opened) every inventory-listed
+        # file, which added seconds to doctor on a host with many cached
+        # releases. It must list each directory once and resolve no file.
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("budget")
+        shutil.copytree(release, root / "budget")
+        files = drift.load_manifest(REPO_ROOT)["files"]
+        directories = {Path(rel).parts[:-1] for rel in files}
+        self.assertGreater(len(files), 100)
+        listings = []
+        real_scandir = os.scandir
+
+        def counting_scandir(path=".", *args, **kwargs):
+            listings.append(str(path))
+            return real_scandir(path, *args, **kwargs)
+
+        with mock.patch("os.scandir", counting_scandir):
+            check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+        self.assertLessEqual(len(listings), len(directories) + 3, listings)
+
+    def test_linked_inventory_file_is_reported_missing(self):
+        # A link inside a release is not followed: nothing outside the release
+        # directory can make a listed path count as present.
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("linked")
+        dest = root / "linked"
+        shutil.copytree(release, dest)
+        rel = sorted(drift.load_manifest(REPO_ROOT)["files"])[0]
+        target = dest.joinpath(*Path(rel).parts)
+        outside = self.tmp / "outside-target"
+        shutil.copyfile(target, outside)
+        target.unlink()
+        try:
+            os.symlink(outside, target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symbolic links are not permitted on this host")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn(rel, json.dumps(check))
+
 
 if __name__ == "__main__":
     suite = unittest.TestSuite()
