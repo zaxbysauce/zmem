@@ -2456,7 +2456,7 @@ def _check_plugin_registries(home: Path, repo_root: Path) -> dict:
     and makes no cache-path claim.
     """
     targets = (
-        ("claude", home / ".claude" / "plugins" / "installed_plugins.json"),
+        ("claude", _effective_claude_config_dir(home) / "plugins" / "installed_plugins.json"),
         ("zcode", home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
     )
     registries: dict[str, dict] = {}
@@ -3254,7 +3254,7 @@ def _host_install_checks(home: Path, project: Path, repo_root: Path) -> list[dic
     checks: list[dict] = []
     registries: list[tuple[str, Path, object]] = []
     targets = (
-        ("claude", home / ".claude" / "plugins" / "installed_plugins.json"),
+        ("claude", _effective_claude_config_dir(home) / "plugins" / "installed_plugins.json"),
         ("zcode", home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
     )
     if host_registry is None:
@@ -4638,9 +4638,9 @@ def _check_session_retention(home: Path) -> dict:
     (scripts/session_start_reminder.py + reflect_utils.get_cleanup_period_days).
     Deliberately `pass` (never warn or fail): the default is a host policy,
     not a misconfiguration, and the remediation only matters if the user wants
-    historical mining. Claude-Code scoped — a box with no ~/.claude reports a
-    clean not-applicable skip."""
-    settings_dir = home / ".claude"
+    historical mining. Claude-Code scoped — a box with no Claude Code
+    configuration directory reports a clean not-applicable skip."""
+    settings_dir = _effective_claude_config_dir(home)
     if not settings_dir.is_dir():
         return _check(
             "session-retention",

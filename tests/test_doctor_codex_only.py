@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCTOR = REPO_ROOT / "skills" / "memory" / "scripts" / "doctor.py"
@@ -133,6 +134,22 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         direct_result, direct_report = self._doctor(hostile_env)
         self.assertEqual(self._native(direct_report)["status"], "fail")
         self.assertEqual(direct_result.returncode, 1, direct_result.stderr)
+
+    def test_sibling_checks_use_the_relocated_root(self):
+        # Phase 4.2 sweep: the other Claude-scoped checks must not decide
+        # "no Claude Code installation" from the default directory alone.
+        relocated = self.tmp / "relocated-sibling"
+        relocated.mkdir()
+        env = dict(self.env, CLAUDE_CONFIG_DIR=str(relocated))
+        result, report = self._doctor(env)
+        retention = next(check for check in report["checks"]
+                         if check["id"] == "session-retention")
+        self.assertNotEqual(retention["status"], "skip", retention)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(relocated)}):
+            registries = doctor._check_plugin_registries(self.home, REPO_ROOT)
+        rendered = json.dumps(registries)  # paths are display-formatted
+        self.assertIn("relocated-sibling", rendered)
+        self.assertIn("installed_plugins.json", rendered)
 
 
 if __name__ == "__main__":
