@@ -3113,9 +3113,13 @@ def _directory_listing(directory: object) -> dict:
     yields ``None``.
 
     On Windows, NTFS preserves case but matches it case-insensitively, so an
-    inventory path must find its entry after a case-only rename: the key is
-    the case-folded name, exactly as ``PureWindowsPath`` compares. On
-    case-sensitive platforms the fold is the identity."""
+    inventory path must find its entry after a case-only rename. The key folds
+    ASCII letters only (A-Z to a-z). That is deliberately narrower than full
+    Unicode case folding, which would merge names NTFS keeps apart (``ss`` and
+    ``ß``, for instance) and count a missing path as present. A non-ASCII name
+    is therefore matched exactly, which is the safe direction: it can only
+    report a listed non-ASCII path as missing, never a missing one as present.
+    On case-sensitive platforms the fold is the identity."""
     listing: dict = {}
     try:
         with os.scandir(directory) as entries:
@@ -3139,7 +3143,13 @@ def _directory_listing(directory: object) -> dict:
 
 
 def _fold_name(name: str) -> str:
-    return name.casefold() if os.name == "nt" else name
+    if os.name != "nt":
+        return name
+    # ASCII-only: one character maps to one character, so two distinct
+    # names can never fold together.
+    return "".join(
+        chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in name
+    )
 
 
 def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> bool:

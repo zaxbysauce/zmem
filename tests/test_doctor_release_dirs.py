@@ -339,6 +339,27 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         self.assertNotIn("skills/skills/skills", json.dumps(check), check)
         self.assertEqual(check["details"]["offending"][0]["missing_count"], 1, check)
 
+    def test_unicode_names_ntfs_keeps_apart_are_not_merged(self):
+        # Plan-critic PC-16: full Unicode case folding merges "ss" with "ß"
+        # and "σ" with "ς"; NTFS keeps those names apart. Only ASCII letters
+        # are folded, so a listed "ss" is missing when only "ß" exists.
+        if os.name != "nt":
+            self.skipTest("Windows name matching is what this pins")
+        root = self._codex()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        release = self._copy_release("unicode")
+        (release / "ß").write_text("x", encoding="utf-8")
+        (release / "ς").write_text("x", encoding="utf-8")
+        payload = json.loads((release / drift.MANIFEST_NAME).read_text(encoding="utf-8"))
+        payload["files"] = {"ss": "x", "σ": "x", "ß": "x"}
+        payload["digest"] = drift.aggregate(payload["files"])
+        (release / drift.MANIFEST_NAME).write_text(json.dumps(payload), encoding="utf-8")
+        shutil.copytree(release, root / "unicode")
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "warn", check)
+        missing = check["details"]["offending"][0]["missing"]
+        self.assertEqual(sorted(missing), ["ss", "σ"], check)
+
     def test_case_only_rename_keeps_the_release_complete(self):
         # Plan-critic PC-13: NTFS matches names case-insensitively, so a
         # case-only rename of a listed directory or file must not warn.
