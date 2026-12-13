@@ -30,8 +30,10 @@ matching step below, then record it.
    `store.py` path (on Windows the interpreter is `py -3`).
 2. **Session id.** Use `session_id=` from the session-start memory header.
    With an older header, use the id shown in a zmem reminder or gate message,
-   or Claude Code's `CLAUDE_CODE_SESSION_ID` environment variable. If you have
-   no confirmed id, still do Steps
+   or the host's own session variable: `ZMEM_SESSION`, `CLAUDE_SESSION_ID`, or
+   `ZCODE_SESSION_ID`. Never take an id from prose, a claim token, or an issue
+   comment — `closeout-ack` verifies it against the session registry (Step 7).
+   If you have no confirmed id, still do Steps
    0.5 to 5.5 without `--source-ref`, skip Steps 6 and 7, and say in the report
    that the closeout could not be recorded.
 3. **Namespace.** Use `namespace=` from the session-start memory header.
@@ -331,6 +333,24 @@ step only if that write changed what it would find. When it prints
 
 Run `closeout-ack` once. If it refuses, it prints what is missing. If the
 store cannot be opened, stop and tell the user; do not retry in a loop.
+
+`closeout-status` reports the whole gate as JSON. `ack_valid` is false while
+`missing_steps`, `stale_steps` or `unreviewed_rows` is non-empty, and
+`session_verified` is the identity check on its own:
+
+| `session_verified` | meaning |
+|---|---|
+| `true` | this id was registered by a session start and is not anonymous |
+| `false` | refused: the id is absent, registered as anonymous, or the registry is unreadable |
+| `null` | there is no registry file on this box at all (a pre-upgrade install) |
+
+`false` can happen with every required receipt fresh and every row reviewed.
+That refusal is not closeout work: the remedy is to restart or resume the
+session so its SessionStart registers the identity, then re-ack. The check is
+a **presence** check on a registry file the local user can write, so it catches
+an id that never belonged to a session on this box; it does not prove a
+session is genuine, and deleting the registry file does not clear one refusal —
+it disables the check for every session on this box.
 
 Then tell the user, in this order:
 
