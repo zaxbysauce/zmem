@@ -111,6 +111,35 @@ class DoctorPathProbesTest(unittest.TestCase):
                             for note in notes), notes)
         self.assertFalse(any("remove the directory" in note for note in notes), notes)
 
+    def test_build_report_completes_with_unresolvable_override(self):
+        # PC-18: the whole report must be produced, not only the helper result.
+        import sqlite3
+        import storelib.schema as schema
+        store = self.tmp / "store.sqlite"
+        conn = sqlite3.connect(str(store))
+        schema.init_db(conn)
+        schema.migrate(conn)
+        conn.close()
+        real_expanduser = Path.expanduser
+
+        def failing_expanduser(path):
+            # "~" itself resolves (HOME is set); only "~<user>" has no home.
+            first = path.parts[0] if path.parts else ""
+            if first.startswith("~") and first != "~":
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(path)
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "~nobody/probe"}), \
+                mock.patch.object(Path, "expanduser", failing_expanduser):
+            report = doctor.build_report(REPO_ROOT, REPO_ROOT, store_override=store)
+        by_id = {check["id"]: check for check in report["checks"]}
+        self.assertEqual(by_id["release-directories"]["status"], "warn")
+        self.assertEqual(self._kinds(by_id["release-directories"]), ["unreadable"])
+        self.assertEqual(by_id["claude-native-memory"]["status"], "warn")
+        self.assertNotEqual(by_id["session-retention"]["status"], "skip")
+        self.assertTrue(any("CLAUDE_CONFIG_DIR" in note and "read access" in note
+                            for note in report["recommendations"]))
+
     # --- site 2: the Claude configuration directory (new guard) -------------
     def test_native_memory_root_unreadable_is_warn_not_skip(self):
         settings_dir = self.home / ".claude"
