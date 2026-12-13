@@ -738,7 +738,8 @@ def handled_events() -> frozenset[str]:
 
 def handle_event(event: str, payload: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, *,
-                 output_callback: Callable[[dict[str, str]], bool] | None = None
+                 output_callback: Callable[[dict[str, str]], bool] | None = None,
+                 defer_observation: Callable[[Callable[[], None]], None] | None = None
                  ) -> dict[str, str]:
     """Serve one hook moment in remote mode; ALWAYS returns the fail-open
     hook envelope ``{"additionalContext": str}``.
@@ -756,7 +757,8 @@ def handle_event(event: str, payload: Mapping[str, Any],
         return {"additionalContext": ""}
     try:
         return _handle_event_inner(event, payload, source, started,
-                                   output_callback=output_callback)
+                                   output_callback=output_callback,
+                                   defer_observation=defer_observation)
     except ValueError as exc:
         # Issue #291: a StoreConfigError (a directory variable naming an
         # existing file) can surface from ANY of the seam calls below
@@ -782,7 +784,8 @@ def handle_event(event: str, payload: Mapping[str, Any],
 def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
                  output_callback: Callable[[dict[str, str]], bool] | None,
                  source: Mapping[str, str], event: str, started: float,
-                 observation: dict[str, str]
+                 observation: dict[str, str],
+                 defer_observation: Callable[[Callable[[], None]], None] | None = None
                  ) -> dict[str, str]:
     """Emit the final rendered response before acknowledging its reservation."""
     stage = "offered" if result.get("additionalContext") else "unobserved"
@@ -808,20 +811,29 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
                 else:
                     stage = "confirmed"
             timings["ack_ms"] = int((time.monotonic() - ack_started) * 1000)
-    try:
-        from fleet import delivery_status
-        delivery_status.write(source.get("ZMEM_HOST", "zcode"), event, stage,
-                              outcome, int((time.monotonic() - started) * 1000),
-                              source, observation.get("reason"), bool(pending_acks),
-                              timings)
-    except Exception:
-        pass
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    def record_observation() -> None:
+        try:
+            from fleet import delivery_status
+            delivery_status.write(source.get("ZMEM_HOST", "zcode"), event, stage,
+                                  outcome, elapsed_ms, source,
+                                  observation.get("reason"), bool(pending_acks),
+                                  timings)
+        except Exception:
+            pass
+
+    if defer_observation is None:
+        record_observation()
+    else:
+        defer_observation(record_observation)
     return result
 
 
 def _handle_event_inner(event: str, payload: Mapping[str, Any],
                         source: dict[str, str], started: float,
-                        output_callback: Callable[[dict[str, str]], bool] | None = None
+                        output_callback: Callable[[dict[str, str]], bool] | None = None,
+                        defer_observation: Callable[[Callable[[], None]], None] | None = None
                         ) -> dict[str, str]:
     http = _http(source)
     pending_acks: list[Callable[[], str]] = []
@@ -842,7 +854,9 @@ def _handle_event_inner(event: str, payload: Mapping[str, Any],
         else:
             combined = tier0 or context
         return _finish_read({"additionalContext": combined}, pending_acks,
-                            output_callback, source, event, started, observation)
+                            output_callback, source, event, started, observation,
+                            defer_observation)
     result = _handle_read(http, source, event, payload, started,
                           pending_acks=pending_acks, observation=observation)
-    return _finish_read(result, pending_acks, output_callback, source, event, started, observation)
+    return _finish_read(result, pending_acks, output_callback, source, event,
+                        started, observation, defer_observation)

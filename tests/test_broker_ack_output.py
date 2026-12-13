@@ -109,7 +109,7 @@ def test_broker_cli_does_not_write_callback_output_twice(monkeypatch):
         buffer=io.BytesIO(b"{}")))
     monkeypatch.setattr(broker_cli.sys, "stdout", stdout)
 
-    def handle_event(_event, _payload, *, output_callback):
+    def handle_event(_event, _payload, *, output_callback, defer_observation):
         output_callback(expected)
         return expected
 

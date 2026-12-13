@@ -22,6 +22,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from fleet import broker  # noqa: E402
+from fleet import broker_cli  # noqa: E402
 from fleet import delivery_status  # noqa: E402
 from fleet import snapshot  # noqa: E402
 import doctor  # noqa: E402
@@ -183,3 +184,25 @@ def test_explain() -> None:
         encoded = json.dumps(receipt, sort_keys=True)
         assert "private prompt body" not in encoded
         assert "fixture memory body" not in encoded
+
+    output = io.StringIO()
+    recorded_after_output = []
+
+    def read_with_observation(event, payload, *, output_callback, defer_observation):
+        def persist():
+            recorded_after_output.append(output.getvalue())
+
+        defer_observation(persist)
+        # No reservation, so the hook envelope is returned instead of going
+        # through the ACK confirmation callback.
+        return {"additionalContext": "fixture memory body"}
+
+    with (
+        io.TextIOWrapper(io.BytesIO(b"{}"), encoding="utf8") as stdin,
+        mock.patch.object(sys, "stdin", stdin),
+        mock.patch.object(broker, "handle_event", side_effect=read_with_observation),
+        contextlib.redirect_stdout(output),
+    ):
+        assert broker_cli.main(["broker_cli.py", "UserPromptSubmit"]) == 0
+    assert recorded_after_output == [output.getvalue()]
+    assert "fixture memory body" in recorded_after_output[0]
