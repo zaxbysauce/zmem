@@ -8,10 +8,32 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
-
+- Serve the configured managed model space to consumers: the hub handshake and
+  snapshot payloads carry a `provider_space` descriptor (plus the configured
+  reranker's identity under `provider_space.reranker`, null when unconfigured),
+  doctor and `embedding-health --verify` re-verify the enrolled backend on
+  demand, stats and `reembed --check` report index membership per model revision
+  (answering even when the native index is absent; the per-revision blob output
+  of `reembed --check` appears only when the native index is absent), and `eval_locomo
+  --embedding-profile` compares providers on identical tasks with per-arm
+  latency, memory, and ingest/setup costs (#558). Without `--model-dir` or
+  `--embedding-profile`, the hybrid arm now defaults to the artifact-free `fake`
+  profile (flagged `semantic: false` on the arm record), so those results are
+  not comparable with earlier runs, where hybrid was unavailable.
+- Let `eval_locomo --rerank` score the hybrid arm's rendered set through the
+  configured managed reranker as a distinct scored outcome; the arm record
+  separates requested/enabled/executed/partial reranker state and names the
+  executed identity only when scoring applied (#558).
 - Add opt-in response budgets and continuation cursors for interactive SQLite
   list and recall. Bounded pages are previews and never update retrieval or
   delivery counters (#620).
+
+### Changed
+- `store.py reembed --check` on a store whose native vector index is absent
+  now prints a per-revision blob census marked `native_index_absent` and exits
+  0; it previously refused with "memory_vec table/runtime is unavailable" and
+  exited 2. Scripts that relied on exit 2 to detect a missing native index
+  should match the `native_index_absent` marker instead (#558).
 
 ### Fixed
 

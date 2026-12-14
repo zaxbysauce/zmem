@@ -863,6 +863,40 @@ reservation receipts. A raw database replacement keeps the old incarnation.
 Upgrade the launcher, broker and SQLite store tools together before admitting
 reserved deliveries.
 
+## Discover operations and explain delivery
+
+MCP `hello` retains its legacy fields. The additive `operations_version: 1`
+and `operations` describe the selected backend's registered tools, scopes,
+response forms, deadline policy, outcomes, and retry rules. Discovery does not
+grant permission. SQLite can advertise `list_memories`; PostgreSQL advertises
+`add` only with its writer enabled. A `safe` call can be retried. For
+`same_identity`, preserve the original identity and payload. For `reconcile`,
+resolve an uncertain outcome first. A null `deadline_ms` means no shared numeric
+limit is advertised.
+
+Hermes marks `zmem_prefetch_ack` conditional when it has no negotiated server
+proof. Enumeration does not connect to the hub. An explicit remote ACK checks the
+hub's hello within the same request budget, then sends one ACK if supported.
+Version 1 operation discovery takes precedence over the legacy
+`prefetch-reservations` capability. An unsupported mode returns
+`unsupported_mode`; an unavailable hello does not send an ACK.
+
+Run `doctor.py --delivery --delivery-host claude --format json` for the latest
+observed delivery stage, timings, and ACK outcome. Confirmation establishes
+channel emission. A nonempty authority commit list establishes credit. The
+broker also recognizes a legacy status-only `committed` acknowledgment. A
+duplicate ACK records confirmed handling with credit unverified. The per-host
+record contains no memory or prompt content. The `selected` flag means the
+remote broker path handled the event, regardless of its retrieval outcome.
+An `unobserved` stage means the diagnostic has no evidence of delivery. It can
+include a recorded reason, such as an unavailable provider. With no usable
+receipt, doctor reports `no-observation` and a generic remedy. Doctor does not
+probe the host.
+Freshness is the age of the last persisted observation, not a live health
+check. If writing a newer observation fails, the prior one can remain visible.
+Host-ingestion evidence and per-turn receipt history remain in
+[#614](https://github.com/zaxbysauce/zmem/issues/614).
+
 ## PostgreSQL passive hub
 
 The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
