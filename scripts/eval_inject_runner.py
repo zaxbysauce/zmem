@@ -62,6 +62,7 @@ import math
 import os
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -255,20 +256,51 @@ def _validity(conn, identifiers):
         batch = ids[offset:offset + 500]
         marks = ", ".join("?" for _ in batch)
         results.update({
-            row["id"]: (row["valid_from"], row["valid_until"])
+            row["id"]: row
             for row in conn.execute(
-                f"SELECT id, valid_from, valid_until FROM memory WHERE id IN ({marks})", batch,
+                f"SELECT id, namespace, ingestion_ts, valid_from, valid_until, superseded_at "
+                f"FROM memory WHERE id IN ({marks})", batch,
             )
         })
     return results
 
 
+def _instant(value):
+    if not value:
+        return None
+    try:
+        raw = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def _temporal_evidence(reference, cutoff):
+    if cutoff is None:
+        return "expired_reference" if reference["superseded_at"] else None
+    ingestion = _instant(reference["ingestion_ts"])
+    lower = _instant(reference["valid_from"])
+    upper = _instant(reference["valid_until"])
+    if ingestion is None or (reference["valid_from"] and lower is None) or (reference["valid_until"] and upper is None):
+        return "unknown_reference_time"
+    if ingestion > cutoff or (lower is not None and lower > cutoff):
+        return "future_reference"
+    if upper is not None and upper <= cutoff:
+        return "expired_reference"
+    return None
+
+
 def _scorecard(conn, args, items, rows, gold_sha, store_sha):
+    from storelib.recall import _expand_namespace_aliases
+    from storelib.schema import GLOBAL_NAMESPACE
     evidence = dict.fromkeys((
         "any_hits", "partial_hits", "full_support", "misses", "false_injections",
         "justified_silence", "forbidden_evidence",
     ), 0)
-    reasons = dict.fromkeys(("missing_reference", "future_reference", "expired_reference", "unlabeled"), 0)
+    reasons = dict.fromkeys((
+        "missing_reference", "future_reference", "expired_reference", "unknown_reference_time",
+        "out_of_scope", "unlabeled",
+    ), 0)
     rendering = {"tokens_used": 0, "tokens_budget": 0}
     eligible = set()
     positive = negative = 0
@@ -276,18 +308,30 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
     for item, row in zip(items, rows, strict=True):
         required = set(item.must_include_ids)
         rendered = set(row["rendered_ids"])
-        cutoff = row["as_of"]
+        cutoff = _instant(row["as_of"])
+        if row["as_of"] and cutoff is None:
+            raise eval_scorecard.ScorecardError("unknown_decision_time")
         validity = _validity(conn, required | rendered)
-        if cutoff and any(validity.get(mid, ("", ""))[0] > cutoff for mid in rendered):
+        scoped = _expand_namespace_aliases(conn, item.namespace) if item.namespace else None
+        allowed = (set(scoped) | set(_expand_namespace_aliases(conn, GLOBAL_NAMESPACE))) if scoped else None
+        temporal = {mid: _temporal_evidence(reference, cutoff) for mid, reference in validity.items()}
+        if any(temporal.get(mid) == "future_reference" for mid in rendered):
             raise eval_scorecard.ScorecardError("future_evidence_leak")
+        if cutoff is not None and any(temporal.get(mid) == "unknown_reference_time" for mid in rendered):
+            raise eval_scorecard.ScorecardError("unknown_rendered_evidence_time")
         if required - validity.keys():
-            reasons["missing_reference"] += 1
-        elif cutoff and any(validity[mid][0] > cutoff for mid in required):
-            reasons["future_reference"] += 1
-        elif cutoff and any(validity[mid][1] and validity[mid][1] <= cutoff for mid in required):
-            reasons["expired_reference"] += 1
+            reason = "missing_reference"
+        elif allowed is not None and any(validity[mid]["namespace"] not in allowed for mid in required):
+            reason = "out_of_scope"
         elif item.expect == "inject" and not required:
-            reasons["unlabeled"] += 1
+            reason = "unlabeled"
+        else:
+            observed = {temporal[mid] for mid in required}
+            reason = next((key for key in (
+                "future_reference", "unknown_reference_time", "expired_reference",
+            ) if key in observed), None)
+        if reason is not None:
+            reasons[reason] += 1
         else:
             eligible.add(item.id)
             rendering["tokens_used"] += row["tokens_used"]
@@ -307,7 +351,7 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
                 evidence["partial_hits"] += bool(hits) and not full
                 evidence["misses"] += not hits
                 evidence["forbidden_evidence"] += forbidden
-    missing = reasons["missing_reference"]
+    missing = reasons["missing_reference"] + reasons["unknown_reference_time"]
     metrics = {
         "hit_at_k": eval_scorecard.rate(evidence["any_hits"], positive),
         "full_support_rate": eval_scorecard.rate(evidence["full_support"], positive),

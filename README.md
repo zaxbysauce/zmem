@@ -541,15 +541,17 @@ comparisons return exit 2.
 Injection evaluates the actual rendered IDs at the lane's token budget. The
 scorecard distinguishes any hit, partial hits, complete evidence, misses,
 false injections and justified silence. Historical labels are checked against
+ingestion time and the labeled namespace (including the runner's global tier).
 `valid_from` (inclusive) and `valid_until` (exclusive). The reasons
-`missing_reference`, `future_reference`, `expired_reference` and
-`unlabeled` describe unscored cases. Replay counts lane/moment buckets and
+`missing_reference`, `future_reference`, `expired_reference`,
+`unknown_reference_time`, `out_of_scope` and `unlabeled` describe unscored cases. Replay counts lane/moment buckets and
 reports its measured reference and miss denominators, with
 `observation_unavailable` on populated buckets without observations and
 `empty_bucket` on empty buckets. Replay logs cannot supply labeled support
 or render-token measurements.
 
-Supply a disposable, standalone SQLite snapshot. `--scorecard-row-out PATH`
+Supply a disposable, standalone SQLite snapshot. Injection fingerprints the
+exact SQLite backup it evaluated. `--scorecard-row-out PATH`
 writes the dated scorecard object as local JSON. `--scorecard-baseline PATH`
 returns deltas for matched input digests, eligibility, runtime and profile,
 while accepting a change in build. `--scorecard-paired PATH` takes an object

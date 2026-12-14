@@ -8,6 +8,8 @@ import os
 import re
 import sqlite3
 import sys
+import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -88,37 +90,35 @@ def digest_json(value):
 
 
 def stage_store(original, destination):
-    """Copy a standalone evaluation store and hash exactly the bytes staged."""
-    original = Path(original)
+    """Read a coherent SQLite snapshot and hash the exact staged bytes."""
+    original = Path(original).resolve()
     if not original.is_file():
         raise ScorecardError("scorecard store must be a regular file")
-    wal = Path(str(original) + "-wal")
-    info = original.stat()
-
-    def verify():
-        current = original.stat()
-        if wal.exists() and wal.stat().st_size:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(str(original) + suffix)
+        if sidecar.is_file() and sidecar.stat().st_size:
             raise ScorecardError("scorecard requires a standalone SQLite snapshot")
-        if (info.st_size, info.st_mtime_ns, info.st_ino) != (
-            current.st_size, current.st_mtime_ns, current.st_ino,
-        ):
-            raise ScorecardError("scorecard store changed while staging")
+    deadline = time.monotonic() + 20
 
-    verify()
-    if info.st_size > MAX_STORE_BYTES:
-        raise ScorecardError("scorecard SQLite snapshot exceeds the byte limit")
+    def check_progress(_status, remaining, total):
+        if time.monotonic() >= deadline or total * page_size > MAX_STORE_BYTES:
+            raise ScorecardError("scorecard snapshot exceeded the staging limit")
+
+    try:
+        with closing(sqlite3.connect(original.as_uri() + "?mode=ro", uri=True, timeout=0.5)) as source:
+            with closing(sqlite3.connect(destination)) as target:
+                source.execute("BEGIN")
+                page_size = source.execute("PRAGMA page_size").fetchone()[0]
+                page_count = source.execute("PRAGMA page_count").fetchone()[0]
+                if page_size * page_count > MAX_STORE_BYTES:
+                    raise ScorecardError("scorecard SQLite snapshot exceeds the byte limit")
+                source.backup(target, pages=128, progress=check_progress, sleep=0.02)
+    except sqlite3.Error as exc:
+        raise ScorecardError("cannot stage a consistent SQLite snapshot") from exc
     digest = hashlib.sha256()
-    copied = 0
-    with original.open("rb") as source, destination.open("xb") as target:
-        while block := source.read(1024 * 1024):
-            copied += len(block)
-            if copied > info.st_size:
-                raise ScorecardError("scorecard store changed while staging")
-            target.write(block)
+    with destination.open("rb") as stream:
+        while block := stream.read(1024 * 1024):
             digest.update(block)
-    verify()
-    if copied != info.st_size:
-        raise ScorecardError("scorecard store changed while staging")
     return digest.hexdigest()
 
 

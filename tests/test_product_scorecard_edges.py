@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,21 +188,72 @@ class ScorecardEdges(unittest.TestCase):
         # Simulate a regression in the renderer by passing a rendered row whose
         # valid_from falls after the decision. The scorecard must reject it even
         # when the gold label itself would be excluded.
-        sys.path.insert(0, str(ROOT))
+        sys.path[:0] = [str(ROOT), str(ROOT / "skills" / "memory" / "scripts")]
         try:
             from scripts.eval_inject_runner import _scorecard
             from scripts.eval_scorecard import ScorecardError
         finally:
-            sys.path.pop(0)
+            del sys.path[:2]
+        self.addCleanup(lambda: sys.path.remove(str(ROOT / "skills" / "memory" / "scripts")))
+        sys.path.insert(0, str(ROOT / "skills" / "memory" / "scripts"))
         with sqlite3.connect(":memory:") as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("CREATE TABLE memory(id TEXT, valid_from TEXT, valid_until TEXT)")
-            conn.execute("INSERT INTO memory VALUES (?, ?, '')", (NEW, "2026-01-15T00:00:00Z"))
+            conn.execute("CREATE TABLE memory(id TEXT, ingestion_ts TEXT, valid_from TEXT, "
+                         "valid_until TEXT, namespace TEXT, superseded_at TEXT)")
+            conn.execute("INSERT INTO memory VALUES (?, ?, ?, '', 'project:eval-asof', NULL)",
+                         (NEW, "2026-01-15T00:00:00Z", "2026-01-01T00:00:00Z"))
             from types import SimpleNamespace
-            item = SimpleNamespace(must_include_ids=[NEW])
+            item = SimpleNamespace(must_include_ids=[NEW], namespace=None)
             row = {"rendered_ids": [NEW], "as_of": "2026-01-10T00:00:00Z"}
             with self.assertRaisesRegex(ScorecardError, "^future_evidence_leak$"):
                 _scorecard(conn, None, [item], [row], None, None)
+
+    def test_out_of_scope_label_is_excluded(self):
+        item = {**self.positive(), "namespace": "project:eval-injection"}
+        code, report = self.run_eval([item], "--scorecard")
+        self.assertEqual(code, 0, self.diagnostic)
+        card = report["scorecard"]
+        self.assertEqual(card["cohort"]["eligible"], 0)
+        self.assertEqual(card["reason_counts"]["out_of_scope"], 1)
+
+    def test_public_path_refuses_backdated_render(self):
+        code, _ = self.run_eval([self.positive()], "--scorecard")
+        self.assertEqual(code, 0, self.diagnostic)
+        staged = self.directory / "late-ingestion.sqlite"
+        shutil.copyfile(self.store, staged)
+        with sqlite3.connect(staged) as conn:
+            conn.execute("UPDATE memory SET ingestion_ts = ? WHERE id = ?",
+                         ("2026-01-20T00:00:00Z", OLD))
+        conn.close()
+        original = self.store
+        self.store = staged
+        try:
+            code, report = self.run_eval([self.positive()], "--scorecard")
+        finally:
+            self.store = original
+        self.assertEqual(code, 2, self.diagnostic)
+        self.assertIn("future_evidence_leak", self.diagnostic)
+        self.assertIsNone(report)
+
+    def test_refuses_a_live_rollback_journal(self):
+        code, _ = self.run_eval([self.positive()], "--scorecard")
+        self.assertEqual(code, 0, self.diagnostic)
+        staged = self.directory / "in-use.sqlite"
+        shutil.copyfile(self.store, staged)
+        connection = sqlite3.connect(staged)
+        self.addCleanup(connection.close)
+        connection.execute("PRAGMA journal_mode = DELETE")
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("UPDATE memory SET ingestion_ts = ? WHERE id = ?",
+                           ("2026-01-20T00:00:00Z", OLD))
+        self.store = staged
+        try:
+            code, report = self.run_eval([self.positive()], "--scorecard")
+        finally:
+            connection.rollback()
+        self.assertEqual(code, 2, self.diagnostic)
+        self.assertIn("standalone SQLite snapshot", self.diagnostic)
+        self.assertIsNone(report)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "legacy runner needs Git metadata")
     def test_legacy_report_has_no_scorecard(self):
