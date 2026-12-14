@@ -14,6 +14,12 @@ import os
 import sys
 from pathlib import Path
 
+# The standalone managed CLI owns its process. Bound the default OpenBLAS
+# pool before loading any runtime, while preserving operator settings and
+# leaving programmatic store imports free of this process-wide default.
+if __name__ == "__main__" and os.environ.get("ZMEM_EMBED_PROFILE", "").strip().lower() == "managed":
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 # Ensure this directory (which contains storelib/) is importable regardless of
 # how store.py is launched (hook PATH, MCP subprocess, `python store.py`, ...).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

@@ -5,6 +5,7 @@ import _store_guard  # noqa: F401  (import runs the guard)
 import hashlib
 import json
 import math
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pathlib
 import sys
@@ -669,6 +670,7 @@ def test_pinned_artifact_reads_at_most_its_actual_size_plus_one(tmp_path, monkey
 
 
 def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     local, ov, compiled_calls = _install_fake_openvino(monkeypatch)
     model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
     default_session, _ = local._load(
@@ -678,6 +680,7 @@ def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tm
         model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
     )
     assert default_session is not precise_session
+    assert "OPENBLAS_NUM_THREADS" not in os.environ
     assert len(local._CACHE) == 2
     assert compiled_calls[0][2] is None
     assert compiled_calls[1][2] == {"INFERENCE_PRECISION_HINT": ov.Type.f32}

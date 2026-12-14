@@ -152,9 +152,6 @@ def _load(
         verified_meta = (model_meta, tokenizer_meta)
         if verified_meta != current_meta:
             raise LocalProviderError("artifact changed during load")
-        # The managed runtimes control inference concurrency separately.
-        # Limit the default BLAS pool before either runtime imports NumPy.
-        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         try:
             from tokenizers import Tokenizer
             tokenizer = Tokenizer.from_buffer(tokenizer_data)
