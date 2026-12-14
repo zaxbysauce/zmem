@@ -359,7 +359,9 @@ def run(owner, fixture):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
     import mcp_server
-    from postgres_passive import AuthorityOutcomeUnknown, PostgresPassiveAuthority
+    from postgres_passive import AuthorityOutcomeUnknown, AuthorityUnavailable, PostgresPassiveAuthority
+
+    receipt_contract = runpy.run_path(str(ROOT / "tests/frozen/run_616_capture_outcome.py"))
 
     def conninfo(role):
         return make_conninfo(
@@ -679,6 +681,8 @@ def run(owner, fixture):
             assert attempts == ["stale_selection", None], attempts
         print("PASS_POSTGRES_RECENT_EVIDENCE_AND_CREDIT", flush=True)
 
+        await receipt_contract["enable"](owner, writer, right, AuthorityUnavailable)
+
         def build_add(port):
             return mcp_server.build_server(
                 host="127.0.0.1", port=port, use_tls=False, postgres=reader, postgres_writer=writer,
@@ -848,6 +852,21 @@ def run(owner, fixture):
                 PRINCIPAL, detail_key, ADD_NAMESPACE, request, budget_s=10,
             )
             assert opted_without_flag == {"status": "refused"}, opted_without_flag
+
+            async def reconnect_capture():
+                fresh = await connect(stack, url, PRINCIPAL, "reconnect")
+
+                async def call_fresh(name, **arguments):
+                    return await call(fresh, name, **arguments)
+
+                return call_fresh
+
+            await receipt_contract["exercise"](
+                owner, writer, postgres_call, lambda name, **args: call(other, name, **args),
+                reconnect_capture, PRINCIPAL, OTHER, ADD_NAMESPACE, RECENT_NAMESPACE,
+                [NAMESPACE], [NAMESPACE, RECENT_NAMESPACE, ADD_NAMESPACE, SEMANTIC_NAMESPACE],
+                AuthorityOutcomeUnknown,
+            )
         print("PASS_POSTGRES_WRITER_CONTRACT_AND_READ_WRITE_PARITY", flush=True)
 
     reader = PostgresPassiveAuthority(conninfo(roles[0]))
