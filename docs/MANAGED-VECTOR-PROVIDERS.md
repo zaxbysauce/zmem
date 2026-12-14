@@ -85,6 +85,25 @@ Embedding outputs are finite unit-length vectors of the declared dimension.
 Reranking outputs are finite scalar scores. Remote provider telemetry should
 exclude request contents and credentials.
 
+## Empty store setup
+
+With `ZMEM_EMBED_PROFILE=managed` and a configured provider, use
+`store.py init --json` to initialize storage and inspect setup. An unbound empty
+store reports `storage: initialized`, `enrollment: required` and the next command
+`init --enroll`. The original `store.py init` still reports storage initialization.
+
+Run `store.py init --enroll` to bind the empty store explicitly. Add `--json`
+for the result. Repeating the action against a matching binding reports
+`changed: false`, even after a successful write. For populated unbound stores or
+incompatible bindings, the structured refusal points to
+`store.py reembed --all --dry-run` to preview a migration.
+
+Init reports inference separately from storage and enrollment. A configured
+provider reports `configured_unverified` because init performs no inference.
+Use `store.py embedding-health --verify` to check the configured backend. It
+opens the store through the read-only diagnostics path. A store or lease
+contention error is reported separately from provider availability.
+
 ## Rebuild and rollback
 
 Keep all readers and writers on the current runtime before selecting a managed

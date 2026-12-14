@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "372fbeb21f9fdfca3e0054c7204883116fe3ac2e5a7fbe0489ecd2ce08d6a22b",
+  "digest": "ec7e8fba1c8414ff47bf858204bca0d8e0faa45de496db79a21835e0799d6cde",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -159,7 +159,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "e8bb65f82a5b57bc9a5c0a36942380b1ab31a1192a449346b340ff05f982e253",
-    "skills/memory/scripts/storelib/cli.py": "f6354859246a1df2cc986cb18298de5c84853f79163fbe7243670a2bcecc9376",
+    "skills/memory/scripts/storelib/cli.py": "633307dd345b1aeaa37f7c63b7c4e815755b16acfc497d44d11acbbdd55d5ad7",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",
@@ -178,7 +178,7 @@
     "skills/memory/scripts/storelib/knowledge.py": "a8f8914bc65376299078af35450e36cb54e7f2a8e85ac3ba5905fd0177ef5f5f",
     "skills/memory/scripts/storelib/links.py": "a0548ffdf89efc3886b4f5230c646dbafe221c6da9e788ff9a0a0106ac63b160",
     "skills/memory/scripts/storelib/log_rotate.py": "829c83b48f02018efe0780a3fda47bb1d578735818cafe481eb9b07920d65055",
-    "skills/memory/scripts/storelib/managed_index.py": "43a0bc4a7e1c7ade7f8e9a0a654fad5ed0749235589576f5895619655fac3391",
+    "skills/memory/scripts/storelib/managed_index.py": "a578d571d6f1213d32ca4ae2481f171668500f4944e6d80f3208b1fdb8cdbfa8",
     "skills/memory/scripts/storelib/mine.py": "57ff6f328839bdf7b8d0467ba5e470c42fa4efb634f2ea0749745ef75964a52a",
     "skills/memory/scripts/storelib/miss_rate.py": "091e22449cea887b2c6af2a3cf55122bc0924b859e6d904e92a910129bc1c847",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
