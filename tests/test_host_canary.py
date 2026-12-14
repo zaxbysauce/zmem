@@ -1068,8 +1068,20 @@ class CanaryHelperUnitTest(unittest.TestCase):
                 ("%s.ledger.seg.%s" % (stem, "c" * 32), '{"id": "m1"}\nbroken\n', False),
                 ("%s.ledger.seg.%s" % (stem, "d" * 32), '"a bare string"\n', False),
                 ("%s.ledger.seg.%s" % (stem, "e" * 32), '{"id": "m1"}\r\n', True),
+                # Implementation review IR-4: an object that parses is not
+                # yet a delivery entry. The writer's own rule is a non-empty
+                # string id.
+                ("%s.ledger.seg.%s" % (stem, "0" * 32), "{}\n", False),
+                ("%s.ledger.seg.%s" % (stem, "1" * 32), '{"moment": "x", "ts": 1}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "2" * 32), '{"id": ""}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "3" * 32), '{"id": 7}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "4" * 32),
+                 '{"id": "m1", "moment": "session_start", "ts": 1, "text": "x"}\n', True),
                 ("%s.ledger" % stem, '{"entries": ["not an object"]}', False),
-                ("%s.ledger" % ("f" * 32), '{"entries": [{}], "extra": 1}', True),
+                ("%s.ledger" % ("f" * 32), '{"entries": [{}], "extra": 1}', False),
+                ("%s.ledger" % ("9" * 32), '{"entries": [{"ts": 1, "text": "x"}]}', False),
+                ("%s.ledger" % ("8" * 32), '{"entries": [{"id": "m1"}, {}]}', False),
+                ("%s.ledger" % ("7" * 32), '{"entries": [{"id": "m1"}], "extra": 1}', True),
         ):
             path = ops / name
             path.write_bytes(body.encode("utf-8"))
@@ -1253,10 +1265,11 @@ class CanaryHelperUnitTest(unittest.TestCase):
         ops.mkdir(parents=True)
         ledger = ops / ("%s.ledger" % ("a" * 32))
         decisions = data_dir / "zmem-decisions.log"
-        empty = '{"entries": [  ]}'
-        delivered = '{"entries": [{}]}'
+        delivered = '{"entries": [{"id": "m"}]}'
         # Same length as the settled file, and written with the settled
-        # timestamp: a size+mtime baseline cannot see it.
+        # timestamp: a size+mtime baseline cannot see it. The settled file
+        # holds no entry where the delivered one does.
+        empty = '{"entries": [%s]}' % (" " * (len(delivered) - len('{"entries": []}')))
         self.assertEqual(len(empty), len(delivered))
         ledger.write_text(empty, encoding="utf-8")
         stat = ledger.stat()

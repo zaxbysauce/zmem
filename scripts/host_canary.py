@@ -1842,34 +1842,35 @@ _DELIVERY_SEGMENT_NAME = re.compile(r"^[0-9a-f]{32}\.ledger\.seg\.[0-9a-f]+$")
 _INJECTED_DECISION = re.compile(r"zmem-hook status=injected (?![^\n]*\bids=\[\])")
 
 
-def _is_row(line):
-    """A delivery-ledger line is a JSON object. Anything else (plain text, a
-    torn write, a bare scalar) is not a delivered-memory row."""
-    try:
-        return isinstance(json.loads(line), dict)
-    except (UnicodeError, ValueError):
-        return False
+def _is_delivery_entry(value):
+    """A delivered-memory entry as the ledger writer produces it: an object
+    with a non-empty string ``id``. That is the writer's own rule
+    (delivery_ledger._entries_for skips a row without one), so an empty or
+    unrelated object is not a delivery."""
+    return (isinstance(value, dict)
+            and isinstance(value.get("id"), str) and bool(value["id"]))
 
 
 def _holds_delivery(path):
     """True when an ops/ file is a delivery ledger holding at least one
-    delivered memory row. A segment is JSONL, one object per line; the base
+    delivered-memory entry. A segment is JSONL, one entry per line; the base
     ledger is the JSON object the compactor writes (``{"entries": [...]}``,
-    see delivery_ledger._load_entries). A file that merely has content is
-    not a ledger: every non-blank line of a segment, and every entry of a
-    base ledger, must be an object."""
+    see delivery_ledger._load_entries). A file that merely has content, or
+    merely parses, is not a ledger: every non-blank line of a segment, and
+    every entry of a base ledger, must be a delivery entry."""
     try:
         name = path.name
         if _DELIVERY_SEGMENT_NAME.match(name):
             with path.open("rb") as handle:
                 lines = [line.strip() for line in handle
                          if line.strip()]
-            return bool(lines) and all(_is_row(line) for line in lines)
+            return bool(lines) and all(
+                _is_delivery_entry(json.loads(line)) for line in lines)
         if _DELIVERY_LEDGER_NAME.match(name):
             ledger = json.loads(path.read_text(encoding="utf-8"))
             entries = ledger.get("entries") if isinstance(ledger, dict) else None
             return (isinstance(entries, list) and len(entries) > 0
-                    and all(isinstance(entry, dict) for entry in entries))
+                    and all(_is_delivery_entry(entry) for entry in entries))
     except (OSError, UnicodeError, ValueError):
         pass
     return False

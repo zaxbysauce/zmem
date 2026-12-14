@@ -174,6 +174,80 @@ class CanaryScratchDefaultTest(unittest.TestCase):
                          sorted(path.name for path in self.temp_root.iterdir()))
         self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
 
+    def test_hermes_lanes_that_fail_midway_clean_up_their_scratch(self):
+        # Plan-critic PC-5, round 2: the exits that happen after the lane has
+        # set up its isolated home and seeded a store: a failed seed, a probe
+        # deadline, an exception inside the probe, and an exception while the
+        # lane is still setting up. Each leaves no scratch directory.
+        module = _load_canary()
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_CONFIG_DIR")}
+        env.update({
+            "HOME": str(self.tmp / "home"),
+            "USERPROFILE": str(self.tmp / "home"),
+            "TMPDIR": str(self.temp_root),
+            "TEMP": str(self.temp_root),
+            "TMP": str(self.temp_root),
+            "ZMEM_STORE": str(self.tmp / "decoy.sqlite"),
+            "ZMEM_DATA": str(self.tmp / "decoy-data"),
+            "ZMEM_MODELS_DIR": str(self.tmp / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        })
+        root = self.tmp / "hermes-root"
+        root.mkdir()
+        (root / "hermes").write_bytes(b"not an executable\n")
+        head = "cdf4c76" + "0" * 32
+
+        def measured(argv, **kwargs):
+            # A host that measures cleanly and then, for a chat probe, hits
+            # its deadline (the runner answers None).
+            argv = [str(a) for a in argv]
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, b"Hermes 0.21.1\n", b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, head, b"")
+            return None
+
+        def lane(name):
+            return ["--host", "hermes", "--lane", name,
+                    "--hermes-root", str(root)]
+
+        cases = (
+            ("seed-failed", lane("hermes-provider-mode"),
+             mock.patch.object(module, "seed_row", return_value=None)),
+            ("deadline", lane("hermes-provider-mode"),
+             mock.patch.object(module, "run_command", measured)),
+            ("lane-error", lane("hermes-compat-mode"), mock.patch.object(
+                module, "_run_hermes_probe",
+                side_effect=RuntimeError("probe exploded"))),
+        )
+        old = {k: os.environ.get(k) for k in env}
+        codes = []
+        try:
+            os.environ.update(env)
+            with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                for label, argv, patched in cases:
+                    with patched:
+                        codes.append((label, module.main(argv)))
+                # An exception while the lane is setting up is caught by main,
+                # which reports it and still removes the scratch directory.
+                with mock.patch.object(module, "snapshot_inventories",
+                                       side_effect=RuntimeError("setup exploded")):
+                    codes.append(("setup-error", module.main(lane("hermes-gateway"))))
+        finally:
+            for key in env:
+                if old[key] is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old[key]
+        self.assertEqual([label for label, _ in codes],
+                         ["seed-failed", "deadline", "lane-error", "setup-error"])
+        self.assertTrue(all(code != 0 for _, code in codes), codes)
+        self.assertFalse(any(path.name.startswith(("zmem-lane-", "zmem-canary-"))
+                             for path in self.temp_root.iterdir()),
+                         sorted(path.name for path in self.temp_root.iterdir()))
+        self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
+
     def test_cleanup_failure_is_best_effort(self):
         module = _load_canary()
         data_dir = self.temp_root / "cleanup-failure"
