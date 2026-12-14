@@ -25,6 +25,11 @@ import tempfile
 from bisect import bisect_right
 from datetime import datetime, timezone
 
+if __package__:
+    from . import eval_scorecard
+else:
+    import eval_scorecard
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "memory" / "scripts"
@@ -404,7 +409,7 @@ def _validate_log(staged: Path):
     return parsed, exclusions
 
 
-def _latest_log_timestamp(staged: Path) -> int:
+def _latest_log_timestamp(staged: Path, *, allow_empty=False) -> int:
     """Read decision timestamps before importing store libraries.
 
     Recognized launcher diagnostics are excluded from the replay clock.  The
@@ -424,6 +429,8 @@ def _latest_log_timestamp(staged: Path) -> int:
                 timestamps.append(int(match.group(1)))
             except ValueError:
                 continue
+    if not timestamps and allow_empty and not decision_lines:
+        return 0
     if not timestamps:
         raise ReplayError("replay: decision log contains no valid rows\n")
     return max(timestamps)
@@ -719,10 +726,11 @@ def _build_report(
     staged_transcripts: list[Path],
     version: str | None,
     transcript_records: list[list[dict]] | None = None,
+    scorecard_coverage: dict | None = None,
 ) -> tuple[dict, list[str]]:
-    if not lines:
+    if not lines and scorecard_coverage is None:
         raise ReplayError("replay: decision log contains no valid rows\n")
-    latest = max(int(line["ts"]) for line in lines)
+    latest = max((int(line["ts"]) for line in lines), default=0)
     cutoff = latest - days * 86400
     selected = [line for line in lines if cutoff <= int(line["ts"]) <= latest]
     # Only rows projected into the fixed eight-bucket report can contribute
@@ -842,6 +850,8 @@ def _build_report(
                 counts["miss"] = miss
                 miss_den = miss + surfaced
                 miss_num_total += miss
+                if scorecard_coverage is not None and (ref_checked or miss_den):
+                    scorecard_coverage[f"{lane}:{moment}"] = (ref_checked, miss_den)
                 miss_den_total += miss_den
                 ref_ok_total += ref_ok
                 ref_checked_total += ref_checked
@@ -1140,6 +1150,38 @@ def match_observational_actions(
     return results
 
 
+def _scorecard(args, report, coverage):
+    """Keep observational coverage distinct from labeled injection support."""
+    rows = report["rows"]
+    occupied = sum(bool(row["counts"]["decisions"]) for row in rows)
+    eligible = set(coverage)
+    reference = sum(counts[0] for counts in coverage.values())
+    misses = sum(counts[1] for counts in coverage.values())
+    card = eval_scorecard.receipt(
+        kind="replay",
+        provenance={
+            "corpus_sha256": report["input_digest"],
+            "source_sha256": report["store_sha256"],
+            "build": eval_scorecard.build_id(ROOT),
+            "profile": "offline replay",
+        },
+        cohort={
+            "total": len(rows), "eligible": len(eligible), "missing": occupied - len(eligible),
+            "excluded": len(rows) - occupied,
+        },
+        eligible=eligible,
+        denominators={"reference_checks": reference, "miss_observations": misses},
+        metrics={
+            "reference_precision": report["aggregate"]["reference_precision"] if reference else None,
+            "miss_rate": report["aggregate"]["miss_rate"] if misses else None,
+        },
+        reasons={"observation_unavailable": occupied - len(eligible), "empty_bucket": len(rows) - occupied},
+        settings={"days": args.days, "units": "lane_moment_buckets"},
+    )
+    eval_scorecard.bind_optional_inputs(card, eligible, args)
+    return card
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eval_replay.py")
     parser.add_argument("--store", dest="store", type=str, required=True, help="read-only store snapshot")
@@ -1151,11 +1193,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--actions", dest="actions", action="store_true", default=False, help="report first same-session evidence action for each delivered row")
     parser.add_argument("--actions-input", dest="actions_input", type=str, default=None, help="recorded action observation rows (JSON) consumed by --actions")
     parser.add_argument("--json-out", dest="json_out", type=str, default=None, help="write the report JSON")
+    eval_scorecard.add_arguments(parser)
     return parser
 
 
 def main() -> int:
-    args = _parser().parse_args()
+    parser = _parser()
+    args = parser.parse_args()
+    eval_scorecard.validate_flags(parser, args)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8")
@@ -1165,6 +1210,8 @@ def main() -> int:
         if args.days <= 0:
             raise ReplayError("replay: --days must be a positive integer\n")
         thresholds = _parse_thresholds(args.fail_under)
+        if args.scorecard and thresholds and not args.compare_baseline:
+            raise ReplayError("replay: --fail-under requires --compare-baseline with --scorecard")
         candidates = _operator_store_candidates()
         try:
             store_candidate = Path(args.store).expanduser().resolve()
@@ -1191,6 +1238,11 @@ def main() -> int:
                for i in range(len(all_inputs)) for j in range(i)):
             raise ReplayError("replay: input files must be distinct\n")
         out = Path(args.json_out).expanduser().resolve() if args.json_out else None
+        if args.scorecard:
+            eval_scorecard.validate_paths(args, [*all_inputs, args.compare_baseline])
+            for extra in (args.scorecard_baseline, args.scorecard_paired, args.scorecard_row_out):
+                if extra and _is_operator_alias(Path(extra).expanduser().resolve(), candidates):
+                    raise ReplayError("replay: scorecard path is inside the operator store")
         if any(_is_operator_alias(path, candidates) for path in [log, *transcript_paths, *([actions_path] if actions_path else [])]):
             raise ReplayError("replay: input file is inside the operator store\n")
         if out is not None and (_is_operator_alias(out, candidates)
@@ -1250,13 +1302,14 @@ def main() -> int:
                 staged.write_bytes(source_bytes[path])
                 staged_transcripts.append(staged)
                 transcript_records.append(_validate_transcript(path, source_bytes[path]))
-            replay_now = _latest_log_timestamp(staged_log)
+            replay_now = _latest_log_timestamp(staged_log, allow_empty=args.scorecard)
             _bootstrap_env(staged_store, staging, replay_now)
             lines, exclusions = _validate_log(staged_log)
             version = _valid_version(lines)
+            coverage = {} if args.scorecard else None
             report, diagnostics = _build_report(
                 lines, staged_store, _sha(source_bytes[store]), args.days,
-                staged_transcripts, version, transcript_records,
+                staged_transcripts, version, transcript_records, scorecard_coverage=coverage,
             )
             diagnostics = _excluded_diagnostic_messages(exclusions) + diagnostics
             report["input_digest"] = _digest(
@@ -1288,12 +1341,25 @@ def main() -> int:
                 actions_path, "actions input", MAX_ACTIONS_BYTES
             ) != actions_bytes:
                 raise ReplayError("replay: input changed during evaluation: actions input\n")
+            card = _scorecard(args, report, coverage) if args.scorecard else None
+            if card is not None:
+                report["scorecard"] = card
             report_bytes = _json_bytes_sorted(report) if args.actions else _json_bytes(report)
             breached = _check_baseline(report, baseline, thresholds) if baseline else False
+            if args.scorecard_row_out:
+                eval_scorecard.write_row(args.scorecard_row_out, card)
             if out is not None:
                 _write_atomic(out, report_bytes)
             if diagnostics:
                 sys.stderr.write("".join(diagnostics))
+            unavailable_gate = args.scorecard and (
+                (args.require_evidence and card["status"] == "insufficient_evidence")
+                or ("precision_delta" in thresholds and not card["denominators"]["reference_checks"])
+                or ("miss_delta" in thresholds and not card["denominators"]["miss_observations"])
+            )
+            if unavailable_gate:
+                sys.stderr.write("replay: scorecard: insufficient_evidence\n")
+                return 1
             if breached:
                 return 1
             return 0
@@ -1303,7 +1369,10 @@ def main() -> int:
             message += "\n"
         sys.stderr.write(message)
         return 2
-    except (OSError, sqlite3.Error, RuntimeError) as exc:
+    except eval_scorecard.ScorecardError as exc:
+        sys.stderr.write(f"replay: scorecard: {exc}\n")
+        return 2
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         sys.stderr.write(f"replay: evaluation failed: {type(exc).__name__}\n")
         return 2
 

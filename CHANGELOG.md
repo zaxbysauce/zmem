@@ -7,6 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Features
+
+- Add opt-in evaluation scorecards with explicit evidence coverage, rendered
+  support, comparable input fingerprints, and local score rows (#621).
+
 ## [0.171.0](https://github.com/zaxbysauce/zmem/compare/v0.170.0...v0.171.0) (2026-12-14)
 
 

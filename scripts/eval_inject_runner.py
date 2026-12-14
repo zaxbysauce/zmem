@@ -56,11 +56,19 @@ zero code changes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import sqlite3
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from . import eval_scorecard
+else:
+    import eval_scorecard
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -239,6 +247,100 @@ def _apply_baseline_deltas(per_moment: dict, baseline_path: str) -> dict:
     return per_moment
 
 
+def _validity(conn, identifiers):
+    """Reuse the validity interval from recall: [valid_from, valid_until)."""
+    ids = sorted(identifiers)
+    results = {}
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        marks = ", ".join("?" for _ in batch)
+        results.update({
+            row["id"]: (row["valid_from"], row["valid_until"])
+            for row in conn.execute(
+                f"SELECT id, valid_from, valid_until FROM memory WHERE id IN ({marks})", batch,
+            )
+        })
+    return results
+
+
+def _scorecard(conn, args, items, rows, gold_sha, store_sha):
+    evidence = dict.fromkeys((
+        "any_hits", "partial_hits", "full_support", "misses", "false_injections",
+        "justified_silence", "forbidden_evidence",
+    ), 0)
+    reasons = dict.fromkeys(("missing_reference", "future_reference", "expired_reference", "unlabeled"), 0)
+    rendering = {"tokens_used": 0, "tokens_budget": 0}
+    eligible = set()
+    positive = negative = 0
+    measured_budgets = []
+    for item, row in zip(items, rows, strict=True):
+        required = set(item.must_include_ids)
+        rendered = set(row["rendered_ids"])
+        cutoff = row["as_of"]
+        validity = _validity(conn, required | rendered)
+        if cutoff and any(validity.get(mid, ("", ""))[0] > cutoff for mid in rendered):
+            raise eval_scorecard.ScorecardError("future_evidence_leak")
+        if required - validity.keys():
+            reasons["missing_reference"] += 1
+        elif cutoff and any(validity[mid][0] > cutoff for mid in required):
+            reasons["future_reference"] += 1
+        elif cutoff and any(validity[mid][1] and validity[mid][1] <= cutoff for mid in required):
+            reasons["expired_reference"] += 1
+        elif item.expect == "inject" and not required:
+            reasons["unlabeled"] += 1
+        else:
+            eligible.add(item.id)
+            rendering["tokens_used"] += row["tokens_used"]
+            rendering["tokens_budget"] += row["tokens_budget"]
+            measured_budgets.append((item.id, row["tokens_budget"]))
+            if item.expect == "silent":
+                negative += 1
+                evidence["false_injections"] += bool(rendered)
+                evidence["justified_silence"] += not rendered
+            else:
+                positive += 1
+                hits = required & rendered
+                forbidden = bool(set(item.must_exclude_ids) & rendered)
+                full = hits == required and not forbidden
+                evidence["any_hits"] += bool(hits)
+                evidence["full_support"] += full
+                evidence["partial_hits"] += bool(hits) and not full
+                evidence["misses"] += not hits
+                evidence["forbidden_evidence"] += forbidden
+    missing = reasons["missing_reference"]
+    metrics = {
+        "hit_at_k": eval_scorecard.rate(evidence["any_hits"], positive),
+        "full_support_rate": eval_scorecard.rate(evidence["full_support"], positive),
+        "false_injection_rate": eval_scorecard.rate(evidence["false_injections"], negative),
+    }
+    provenance = {
+        "corpus_sha256": gold_sha,
+        "source_sha256": store_sha,
+        "build": eval_scorecard.build_id(REPO_ROOT),
+        "profile": "fake (model-absent)",
+    }
+    try:
+        vector_engine = conn.execute("SELECT vec_version()").fetchone()[0]
+    except sqlite3.OperationalError:
+        vector_engine = None
+    card = eval_scorecard.receipt(
+        kind="injection", provenance=provenance,
+        cohort={
+            "total": len(items), "eligible": len(eligible), "missing": missing,
+            "excluded": len(items) - len(eligible) - missing,
+        },
+        eligible=eligible, denominators={"positive": positive, "negative": negative},
+        metrics=metrics, reasons=reasons, evidence=evidence, rendering=rendering,
+        settings={
+            "k": args.k, "clock": os.environ.get("ZMEM_TEST_NOW"), "vector_engine": vector_engine,
+            "moment_weights": "neutral" if args.moment_weights_neutral else "configured",
+            "render_budget_sha256": eval_scorecard.digest_json(sorted(measured_budgets)),
+        },
+    )
+    eval_scorecard.bind_optional_inputs(card, eligible, args)
+    return card
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="eval_inject_runner.py",
@@ -317,7 +419,9 @@ def main() -> int:
         "fixture or serve as a scoring gate run; stamps the report "
         "moment_weights=neutral.",
     )
+    eval_scorecard.add_arguments(ap)
     args = ap.parse_args()
+    eval_scorecard.validate_flags(ap, args)
     if args.moment_weights_neutral:
         if args.profile_json_out:
             ap.error(
@@ -346,8 +450,46 @@ def main() -> int:
         except (AttributeError, OSError):
             pass
 
+    if not args.scorecard:
+        return _run(args)
+    try:
+        eval_scorecard.validate_paths(
+            args, (args.store, args.gold, args.compare_baseline, DEFAULT_BASELINE),
+            extra_outputs=(args.profile_json_out,),
+        )
+        with TemporaryDirectory(prefix="zmem-injection-scorecard-") as raw:
+            return _run(args, Path(raw))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[eval] scorecard: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(args, scratch=None):
     _bootstrap_env(args.store)
-    _ensure_store(args.store)
+    if scratch is None:
+        _ensure_store(args.store)
+    elif not Path(args.store).exists():
+        # Seeding imports storelib to verify its fixture. Keep that import
+        # out of this process so it cannot pin STORE_PATH to the original.
+        import subprocess
+
+        try:
+            subprocess.run(
+                [sys.executable, str(FIXTURES_DIR / "eval_store.py"), args.store],
+                stdout=subprocess.DEVNULL, timeout=150, check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise eval_scorecard.ScorecardError("cannot seed scorecard fixture") from exc
+    gold_path = args.gold
+    gold_sha = store_sha = None
+    if scratch is not None:
+        gold_bytes = eval_scorecard.read_limited(args.gold)
+        gold_sha = hashlib.sha256(gold_bytes).hexdigest()
+        gold_path = str(scratch / "gold.jsonl")
+        Path(gold_path).write_bytes(gold_bytes)
+        store = scratch / "store.sqlite"
+        store_sha = eval_scorecard.stage_store(args.store, store)
+        os.environ["ZMEM_STORE"] = str(store)
 
     sys.path.insert(0, str(SCRIPTS_DIR))
     from storelib.eval_gold import (  # noqa: E402
@@ -377,14 +519,18 @@ def main() -> int:
         )
 
     try:
-        items = load_gold(args.gold)
+        items = load_gold(gold_path, allow_empty=args.scorecard)
     except GoldError as exc:
         print(f"[eval] invalid gold set: {exc}", file=sys.stderr)
         return 2
 
     try:
         conn = connect()
-        per_item, metrics = evaluate_injection_items(conn, items, k_default=args.k)
+        try:
+            per_item, metrics = evaluate_injection_items(conn, items, k_default=args.k)
+            card = _scorecard(conn, args, items, per_item, gold_sha, store_sha) if args.scorecard else None
+        finally:
+            conn.close()
     except BypassError as exc:
         print(f"[eval] BYPASS INVARIANT FAILED: {exc}", file=sys.stderr)
         return 2
@@ -396,10 +542,9 @@ def main() -> int:
         injection_per_moment(per_item), str(DEFAULT_BASELINE)
     )
     try:
-        commit_sha = _git_commit_sha()
+        commit_sha = _git_commit_sha() if card is None or (REPO_ROOT / ".git").exists() else None
     except SystemExit as exc:
         return int(exc.code or 0)
-    import hashlib
     from storelib.eval_gold import GOLD_MOMENT_TO_RUNTIME
     from storelib.recall import PER_LANE_TYPE_WEIGHTS, PER_MOMENT_TYPE_WEIGHTS
 
@@ -411,7 +556,7 @@ def main() -> int:
         "profile": "fake (model-absent)",
         "clock": os.environ.get("ZMEM_TEST_NOW"),
         "lane": "for-injection",
-        "gold_sha256": hashlib.sha256(Path(args.gold).read_bytes()).hexdigest(),
+        "gold_sha256": gold_sha or hashlib.sha256(Path(args.gold).read_bytes()).hexdigest(),
         "commit": commit_sha,
         "profiles": {
             "per_moment": PER_MOMENT_TYPE_WEIGHTS,
@@ -428,6 +573,10 @@ def main() -> int:
         # reports keep the pre-#234 report key set (metrics values still
         # change with the reseed, as intended).
         report["moment_weights"] = "neutral"
+    if card is not None:
+        report["scorecard"] = card
+        if args.scorecard_row_out:
+            eval_scorecard.write_row(args.scorecard_row_out, card)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     # Same line-terminator escaping sync.py's export applies (U+2028/2029/0085
     # are not escaped by json.dumps but terminate lines for splitlines-based
@@ -481,6 +630,14 @@ def main() -> int:
             return 2
 
     exit_code = 0
+    unavailable_gate = args.scorecard and (
+        (args.require_evidence and card["status"] == "insufficient_evidence")
+        or (args.fail_under_precision is not None and not card["denominators"]["positive"])
+        or (args.fail_under_false_injection is not None and not card["denominators"]["negative"])
+    )
+    if unavailable_gate:
+        print("[eval] scorecard: insufficient_evidence", file=sys.stderr)
+        exit_code = 1
     if args.compare_baseline:
         try:
             drift = _compare_baseline(metrics, args.compare_baseline)

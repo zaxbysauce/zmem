@@ -527,6 +527,38 @@ baseline.
 - Every public capability claim is audited in `docs/CLAIMS-AUDIT.md`; scores
   never gate CI.
 
+### Evaluation evidence scorecard
+
+Use `--scorecard` with `scripts/eval_inject_runner.py` or
+`scripts/eval_replay.py` to add a versioned `scorecard` to the existing
+evaluation report. The scorecard accounts for eligible, missing, and excluded
+samples. It reports a missing denominator as `null` and marks an entirely
+unscored run `insufficient_evidence`. `--require-evidence` returns exit 1
+for that status after writing the report. Opted-in metric ratchets also fail
+when their own denominator is unavailable. Input errors and incompatible
+comparisons return exit 2.
+
+Injection evaluates the actual rendered IDs at the lane's token budget. The
+scorecard distinguishes any hit, partial hits, complete evidence, misses,
+false injections and justified silence. Historical labels are checked against
+`valid_from` (inclusive) and `valid_until` (exclusive). The reasons
+`missing_reference`, `future_reference`, `expired_reference` and
+`unlabeled` describe unscored cases. Replay counts lane/moment buckets and
+reports its measured reference and miss denominators, with
+`observation_unavailable` on populated buckets without observations and
+`empty_bucket` on empty buckets. Replay logs cannot supply labeled support
+or render-token measurements.
+
+Supply a disposable, standalone SQLite snapshot. `--scorecard-row-out PATH`
+writes the dated scorecard object as local JSON. `--scorecard-baseline PATH`
+returns deltas for matched input digests, eligibility, runtime and profile,
+while accepting a change in build. `--scorecard-paired PATH` takes an object
+with `schema_version` set to 1 and a `pairs` list. Each row has an eligible
+`id` and two booleans, `baseline_passed` and `candidate_passed`. Injection
+uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
+counts and build/input fingerprints. The existing detailed report can
+contain query text, so use the summary row when sharing only counts.
+
 ### Operation feedback (issue #124)
 
 Passive recall alone can't tell a helpful memory from a harmful one, so the
