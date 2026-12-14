@@ -101,8 +101,17 @@ incompatible bindings, the structured refusal points to
 Init reports inference separately from storage and enrollment. A configured
 provider reports `configured_unverified` because init performs no inference.
 Use `store.py embedding-health --verify` to check the configured backend. It
-opens the store through the read-only diagnostics path. A store or lease
-contention error is reported separately from provider availability.
+opens the store through the read-only diagnostics path. An invalid profile
+reports `profile_invalid`. If the active profile differs from an existing
+managed binding, restore the matching profile or use the reported rebuild
+preview to plan a migration. SQLite and schema or maintenance lock timeouts
+report `store_busy`. If storage initialized but the writer lease could not
+be obtained, enrollment reports `writer_lease_unavailable` while storage
+reports `initialized`.
+
+If `sqlite_vec` becomes available after enrollment, a missing native index
+uses the committed managed vector width, including when the first open uses
+a different profile. Existing native indexes are left in place.
 
 ## Rebuild and rollback
 

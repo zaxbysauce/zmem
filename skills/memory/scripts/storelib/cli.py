@@ -1892,6 +1892,10 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
 
 
 def _setup_sqlite_reason(exc: Exception) -> str:
+    from storelib.schema import StoreLockTimeout
+
+    if isinstance(exc, StoreLockTimeout):
+        return "store_busy"
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
         return "store_busy"
@@ -1919,17 +1923,33 @@ def _setup_open_error(args, reason: str, *, storage: str = "unready") -> None:
 
 
 def _managed_init(conn, args) -> int:
-    from embed_profiles import get_env_raw
+    from embed_profiles import ProfileError, get_env_raw, resolve_active_profile
     from managed_provider import ProviderError, selected_embedding
-    from storelib.managed_index import ManagedEnrollmentError, enroll_empty, enrollment_state
+    from storelib.managed_index import (
+        ManagedEnrollmentError, ManagedIndexError, enroll_empty, enrollment_state, require_space,
+    )
 
     result = _setup_result(
         storage="initialized", enrollment="not_applicable", inference="not_checked", reason=None,
     )
     failure = None
     if (get_env_raw() or "").strip().lower() != "managed":
+        try:
+            resolve_active_profile()
+        except ProfileError:
+            result.update(enrollment="unavailable", reason="profile_invalid")
+        else:
+            try:
+                require_space(conn, None)
+            except ManagedIndexError:
+                result.update(enrollment="rebuild_required", reason="rebuild_required",
+                              next_command="reembed --all --dry-run")
+            except sqlite3.Error as exc:
+                result.update(enrollment="unavailable", reason=_setup_sqlite_reason(exc))
+                failure = str(exc)
         if args.enroll:
-            result["reason"] = "managed_profile_required"
+            if result["reason"] is None:
+                result["reason"] = "managed_profile_required"
             failure = "set ZMEM_EMBED_PROFILE=managed before enrolling an empty store"
     else:
         result["diagnostic_command"] = "embedding-health --verify"
@@ -7691,7 +7711,7 @@ def main():
             except (RuntimeError, OSError) as e:
                 close_open_connection()
                 if init_setup:
-                    _setup_open_error(args, "writer_lease_unavailable")
+                    _setup_open_error(args, "writer_lease_unavailable", storage="initialized")
                 print(f"[zmem] {e}", file=sys.stderr)
                 sys.exit(2)
             except BaseException:

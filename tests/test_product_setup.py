@@ -325,6 +325,10 @@ def test_enroll():
             metadata, rows, schema = _snapshot(root / "store.sqlite")
             assert dict(metadata).get(SPACE_META_KEY) == expected_marker
             assert dict(metadata).get(BYTES_META_KEY) == "8"
+            assert dict(metadata).get("mutation_generation") == "1"
+            assert {name for kind, name, _sql in schema if kind == "trigger"} >= {
+                "zmem_managed_embedding_insert", "zmem_managed_embedding_update",
+            }
             assert rows == []
             assert provider.request_count == 0
             replay = _json_result(_run(root, "init", "--enroll", "--json", config=config))
@@ -369,6 +373,33 @@ def test_enroll():
             assert populated_replay.get("enrollment") == "bound"
             assert populated_replay.get("changed") is False
             assert _snapshot(root / "store.sqlite") == populated_snapshot
+
+
+def test_store_busy_json():
+    """Public init commands return a stable lock error without mutating state."""
+    with _LoopbackProvider() as provider:
+        for command in (("init", "--json"), ("init", "--enroll", "--json")):
+            with tempfile.TemporaryDirectory(prefix="zmem-setup-busy-") as raw:
+                root = Path(raw)
+                config, _marker = _write_provider_config(root, provider.url)
+                ready = _run(root, "init", "--json", config=config)
+                assert ready.returncode == 0, ready.stderr
+                before = _snapshot(root / "store.sqlite")
+                writer = sqlite3.connect(
+                    root / "store.sqlite", timeout=0, isolation_level=None
+                )
+                try:
+                    writer.execute("BEGIN IMMEDIATE")
+                    result = _run(root, *command, config=config)
+                finally:
+                    if writer.in_transaction:
+                        writer.rollback()
+                    writer.close()
+                assert result.returncode == 2, result.stderr[:1000]
+                payload = _json_object(result.stdout)
+                assert payload.get("reason") == "store_busy"
+                assert _snapshot(root / "store.sqlite") == before
+                assert provider.request_count == 0
 
 
 def test_refuse():
@@ -492,9 +523,201 @@ def test_refuse():
             assert _snapshot(root / "store.sqlite") == before
 
 
+def test_enrollment_locks_before_snapshot():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    with patch.object(sys, "path", [str(STORE_PY.parent), *sys.path]):
+        from storelib import managed_index
+
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-lock-order-") as raw:
+        root = Path(raw)
+        assert _run(root, "init", profile="fake").returncode == 0
+        store = root / "store.sqlite"
+
+        class SnapshotReached(RuntimeError):
+            pass
+
+        def probe(conn, _space):
+            assert conn.in_transaction
+            writer = sqlite3.connect(store, timeout=0)
+            try:
+                with unittest.TestCase().assertRaises(sqlite3.OperationalError) as busy:
+                    writer.execute("BEGIN IMMEDIATE")
+                assert busy.exception.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+            finally:
+                writer.close()
+            raise SnapshotReached()
+
+        conn = sqlite3.connect(store, timeout=0)
+        try:
+            with patch.object(managed_index, "_enrollment_snapshot", probe):
+                with unittest.TestCase().assertRaises(SnapshotReached):
+                    managed_index.enroll_empty(conn, SimpleNamespace(space=None))
+            assert not conn.in_transaction
+        finally:
+            conn.close()
+
+
+def test_setup_host_lock_contention():
+    from unittest.mock import patch
+
+    with patch.object(sys, "path", [str(STORE_PY.parent), *sys.path]):
+        import host
+
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-host-lock-") as raw:
+        root = Path(raw)
+        assert _run(root, "init", profile="fake").returncode == 0
+        before = _snapshot(root / "store.sqlite")
+        for name, env in (
+            ("schema", {"ZMEM_SCHEMA_LOCK_WAIT_SECONDS": "0"}),
+            ("maintenance", {"ZMEM_MAINTENANCE_WAIT_DEADLINE_MONOTONIC": "0"}),
+        ):
+            lock = root / f".zmem-{name}.lock"
+            token = host.acquire_lock(lock, 300.0)
+            assert token and token != getattr(host, "_NO_LOCK_TOKEN", "unlocked")
+            try:
+                blocked = _run(root, "init", "--json", profile="fake", extra_env=env)
+                assert blocked.returncode == 2, blocked.stderr[:1000]
+                payload = _json_object(blocked.stdout)
+                assert payload.get("reason") == "store_busy", payload
+                assert payload.get("storage") == "unready"
+            finally:
+                host.release_lock(lock, token)
+            assert not lock.exists()
+            assert _snapshot(root / "store.sqlite") == before
+
+
+def test_setup_native_orphans_are_refused():
+    try:
+        import sqlite_vec
+    except ImportError:
+        raise unittest.SkipTest("sqlite_vec required for native orphan fixture")
+
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-orphan-vector-") as raw:
+        root = Path(raw)
+        with _LoopbackProvider() as provider:
+            config, _marker_value = _write_provider_config(root, provider.url)
+            initialized = _json_result(_run(root, "init", "--json", config=config))
+            assert initialized.get("enrollment") == "required"
+            conn = sqlite3.connect(root / "store.sqlite")
+            try:
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                conn.execute("INSERT INTO memory_vec(memory_id, embedding) VALUES (?, ?)",
+                             ("orphan", "[1.0,0.0]"))
+                conn.commit()
+                before = _snapshot(root / "store.sqlite")
+                _assert_rebuild_refusal(_run(root, "init", "--enroll", "--json", config=config))
+                assert conn.execute("SELECT memory_id FROM memory_vec").fetchall() == [("orphan",)]
+                assert _snapshot(root / "store.sqlite") == before
+                assert provider.request_count == 0
+            finally:
+                conn.close()
+
+
+def test_setup_profile_status():
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-profile-") as raw:
+        root = Path(raw)
+        legacy = _json_result(_run(root, "init", "--json", profile="fake"))
+        assert legacy.get("enrollment") == "not_applicable"
+        invalid = _json_result(_run(root, "init", "--json", profile="not-a-zmem-profile"))
+        assert invalid.get("enrollment") == "unavailable"
+        assert invalid.get("reason") == "profile_invalid"
+        with _LoopbackProvider() as provider:
+            config, _marker_value = _write_provider_config(root, provider.url)
+            enrolled = _json_result(_run(root, "init", "--enroll", "--json", config=config))
+            assert enrolled.get("enrollment") == "bound"
+            before = _snapshot(root / "store.sqlite")
+            for profile in ("", "fake"):
+                mismatch = _json_result(_run(root, "init", "--json", profile=profile))
+                assert mismatch.get("storage") == "initialized"
+                assert mismatch.get("reason") == "rebuild_required"
+                assert mismatch.get("enrollment") == "rebuild_required"
+                assert mismatch.get("next_command") == "reembed --all --dry-run"
+            assert _snapshot(root / "store.sqlite") == before
+            assert provider.request_count == 0
+
+
+def test_setup_writer_lease_failure():
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-lease-") as raw:
+        root = Path(raw)
+        (root / ".zmem-writers").touch()
+        with _LoopbackProvider() as provider:
+            config, _marker_value = _write_provider_config(root, provider.url)
+            result = _run(root, "init", "--enroll", "--json", config=config)
+            assert result.returncode == 2, result.stderr[:1000]
+            payload = _json_object(result.stdout)
+            assert payload.get("storage") == "initialized"
+            assert payload.get("enrollment") == "unavailable"
+            assert payload.get("reason") == "writer_lease_unavailable"
+            metadata, rows, _schema = _snapshot(root / "store.sqlite")
+            assert dict(metadata).get(SPACE_META_KEY) is None
+            assert rows == []
+            assert provider.request_count == 0
+
+
+def test_late_native_index_uses_managed_width():
+    from importlib.util import find_spec
+
+    if find_spec("sqlite_vec") is None:
+        raise unittest.SkipTest("sqlite_vec required to test late native index creation")
+
+    with tempfile.TemporaryDirectory(prefix="zmem-setup-late-vector-") as raw:
+        root = Path(raw)
+        no_vec = root / "without-sqlite-vec"
+        no_vec.mkdir()
+        (no_vec / "sqlite_vec.py").write_text(
+            "raise ImportError('extension absent in this fixture')\n", encoding="utf-8",
+        )
+        with _LoopbackProvider() as provider:
+            config, marker = _write_provider_config(root, provider.url)
+            absent = _json_result(_run(
+                root, "init", "--enroll", "--json", config=config,
+                extra_env={"PYTHONPATH": str(no_vec)},
+            ))
+            assert absent.get("enrollment") == "bound"
+            pre, _rows, schema = _snapshot(root / "store.sqlite")
+            assert dict(pre).get(SPACE_META_KEY) == marker
+            assert all(name != "memory_vec" for _kind, name, _sql in schema)
+            assert provider.request_count == 0
+
+            # Restore extension visibility under a profile of a different width.
+            other_profile = _run(root, "init", profile="fake")
+            assert other_profile.returncode == 0, other_profile.stderr[:1000]
+            _metadata, _rows, schema = _snapshot(root / "store.sqlite")
+            ddl = next(sql for _kind, name, sql in schema if name == "memory_vec")
+            assert "float[2]" in ddl.lower(), ddl
+            assert provider.request_count == 0
+
+            replay = _json_result(_run(root, "init", "--enroll", "--json", config=config))
+            assert replay.get("enrollment") == "bound"
+            assert replay.get("changed") is False
+            added = _json_result(_run(
+                root, "add", "--namespace", NAMESPACE, "--type", "fact",
+                "--content", "late native index memory", "--signal", "user", "--json",
+                config=config,
+            ))
+            found = _json_result(_run(
+                root, "recall", "--query", "orion", "--namespace", NAMESPACE,
+                "--limit", "5", "--hybrid", "--json", config=config,
+            ))
+            assert any(item.get("id") == added["id"] for item in found.get("results", []))
+
+
 if __name__ == "__main__":
-    suite = unittest.TestSuite(
-        unittest.FunctionTestCase(test) for test in (test_ready, test_enroll, test_refuse)
+    tests = (
+        test_ready,
+        test_enroll,
+        test_refuse,
+        test_store_busy_json,
+        test_enrollment_locks_before_snapshot,
+        test_setup_host_lock_contention,
+        test_setup_profile_status,
+        test_setup_writer_lease_failure,
+        test_setup_native_orphans_are_refused,
+        test_late_native_index_uses_managed_width,
     )
+    suite = unittest.TestSuite(unittest.FunctionTestCase(test) for test in tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)

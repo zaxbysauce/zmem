@@ -48,6 +48,30 @@ def space_marker(conn: sqlite3.Connection) -> str | None:
     return None if row is None else row[0]
 
 
+def persisted_space_dim(conn: sqlite3.Connection) -> int | None:
+    """Return a valid managed binding's width, or None for an unbound store."""
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key IN (?, ?)",
+                            (SPACE_KEY, BYTES_KEY)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: meta":
+            return None
+        raise
+    values = dict(rows)
+    if not values:
+        return None
+    marker, width = values.get(SPACE_KEY), values.get(BYTES_KEY)
+    if (not isinstance(marker, str)
+            or re.fullmatch(re.escape(MANAGED_EMBEDDING_MARKER_PREFIX) + r"[0-9a-f]{64}", marker) is None
+            or not isinstance(width, str)
+            or re.fullmatch(r"[1-9][0-9]{0,4}", width) is None):
+        raise ManagedIndexError("invalid managed embedding metadata")
+    vector_bytes = int(width)
+    if vector_bytes % 4 or not 0 < vector_bytes <= MAX_DIM * 4:
+        raise ManagedIndexError("invalid managed embedding metadata")
+    return vector_bytes // 4
+
+
 def require_space(conn: sqlite3.Connection, expected: str | None) -> None:
     actual = space_marker(conn)
     if expected != actual:
