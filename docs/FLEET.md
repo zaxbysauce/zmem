@@ -980,3 +980,28 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+## Correcting a memory safely
+
+Explicit correction is opt-in. Ordinary `get` and `update` calls keep their existing behavior.
+
+Read the current fact from the local store. Eligible facts include an opaque `revision` field in the JSON response:
+
+```sh
+python skills/memory/scripts/store.py get --id <memory-id> --with-revision
+```
+
+If the response has no `revision` field, re-read the current fact. Proceed only after the response includes a revision. Submit a correction only with the revision you just observed and a unique operation ID:
+
+```sh
+python skills/memory/scripts/store.py update --id <memory-id> --content "<corrected fact>" \
+  --expected-revision <revision> --operation-id <operation-id> --json
+```
+
+A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original successor and the original creation outcome without writing another memory revision. The replay can finish interrupted procedure retirement. Capture and embedding warnings describe the live write. Replay returns `warning_status: "not_retained_on_replay"` because the receipt does not store those warnings. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
+
+Conditional correction always skips deduplication. Passing `update --no-dedup` in this mode is redundant. To keep a separate fact instead of replacing the existing one, use `add --no-dedup`.
+
+Revision-checked correction is available on a local SQLite store. Fleet mode rejects the correction flags before opening a local store or queuing a write. The successful JSON response includes `replayed`. Keep the original revision, operation ID, submitted content, and any explicit `--capture-mode` when retrying. Changes to the environment's default capture mode do not affect replay. The default applies when the correction is first written. A fresh automatic correction whose content requires redaction returns `correction_requires_sanitized_content` without writing a receipt. Remove the sensitive material and submit the correction again. A retry with a committed receipt returns the original result under the policy used when it was written. An operation ID accepts 1–128 ASCII letters, digits, hyphens, and underscores. The store retains existing receipts and returns `receipt_capacity` if it cannot admit another correction. A receipt whose successor is unavailable returns `receipt_unavailable`.
+
+The revision identifies the observed row and its local store. Read a fresh revision after moving or restoring the store. A change to the row or a write that advances the store's mutation generation can require a fresh revision. Historical recall uses whole-second timestamps. A fractional validity start after the current whole-second timestamp becomes eligible at the next tick. A fact stamped exactly at the tick can be corrected immediately. If both writes share that timestamp, the predecessor has no distinct `--as-of` interval. Use its original memory ID to inspect it. Use it only for a correction the caller explicitly requested. This feature reuses the existing storage version and does not require a schema migration.
