@@ -2713,6 +2713,28 @@ def codex_manifest_precheck(host, plugin_root):
 
 
 _DEFAULT_DATA_DIR = None
+# Seconds to wait before each retry of the scratch removal. On Windows a
+# directory that was a child's working directory can stay locked for a
+# moment after the child exits (a sharing violation that clears by itself).
+_SCRATCH_RETRY_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
+
+
+def _remove_scratch(data_dir):
+    """Remove the scratch directory, retrying a transient lock; an error
+    that persists through every wait is raised."""
+    last = None
+    for wait in (0,) + _SCRATCH_RETRY_WAITS:
+        if wait:
+            time.sleep(wait)
+        try:
+            shutil.rmtree(data_dir)
+        except OSError as exc:
+            if not os.path.exists(data_dir):
+                return
+            last = exc
+            continue
+        return
+    raise last
 
 
 def _default_data_dir(prefix: str, host: str) -> Path:
@@ -2734,7 +2756,7 @@ def main(argv=None):
         _DEFAULT_DATA_DIR = None
         if data_dir is not None:
             try:
-                shutil.rmtree(data_dir)
+                _remove_scratch(data_dir)
             except OSError as exc:
                 print("zmem-canary: unable to remove scratch directory %s: %s"
                       % (data_dir, exc), file=sys.stderr)

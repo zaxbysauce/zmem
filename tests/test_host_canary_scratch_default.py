@@ -275,13 +275,50 @@ class CanaryScratchDefaultTest(unittest.TestCase):
                          sorted(path.name for path in self.temp_root.iterdir()))
         self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
 
+    def test_cleanup_retries_a_transient_lock(self):
+        # Observed under the swarm probe runner: the scratch directory's
+        # workdir stayed locked for a moment after the hook chain exited and
+        # a single removal attempt left the scratch behind with a passing
+        # verdict. A lock that clears is retried; nothing is reported.
+        module = _load_canary()
+        data_dir = self.tmp / "transient-lock"
+        data_dir.mkdir()
+        real_rmtree = shutil.rmtree
+        attempts = []
+
+        def flaky_rmtree(path, *args, **kwargs):
+            attempts.append(path)
+            if len(attempts) <= 2:
+                raise PermissionError(32, "The process cannot access the file")
+            real_rmtree(path, *args, **kwargs)
+
+        def registered(argv):
+            # The lane has claimed this existing directory as its scratch.
+            module._DEFAULT_DATA_DIR = data_dir
+            return 7
+
+        with mock.patch.object(module, "_run_main", side_effect=registered), \
+                mock.patch.object(module, "_SCRATCH_RETRY_WAITS", (0.0, 0.0)), \
+                mock.patch.object(module.shutil, "rmtree",
+                                  side_effect=flaky_rmtree), \
+                mock.patch("sys.stderr") as err:
+            err.write.side_effect = lambda text: None
+            self.assertEqual(module.main([]), 7)
+        self.assertEqual(len(attempts), 3)
+        self.assertFalse(data_dir.exists())
+
     def test_cleanup_failure_is_best_effort(self):
         module = _load_canary()
         data_dir = self.temp_root / "cleanup-failure"
+        data_dir.mkdir()
+
+        def registered(argv):
+            module._DEFAULT_DATA_DIR = data_dir
+            return 7
+
         stderr = []
-        with mock.patch.object(module, "_run_main",
-                                side_effect=lambda argv: (
-                                    module._default_data_dir("zmem-canary", "claude"), 7)[1]), \
+        with mock.patch.object(module, "_run_main", side_effect=registered), \
+                mock.patch.object(module, "_SCRATCH_RETRY_WAITS", ()), \
                 mock.patch.object(module.shutil, "rmtree",
                                   side_effect=PermissionError("busy")), \
                 mock.patch.object(module.sys, "stderr") as err:
