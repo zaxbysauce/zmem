@@ -125,7 +125,7 @@ _WRITE_REFUSALS: dict[str, tuple[tuple[str, Any], ...]] = {
     # unconditionally requires expiry_class; see _refuse_write_flags).
     "add": (
         ("confidence", None), ("taint", None), ("evidence", None),
-        ("no_dedup", False),
+        ("no_dedup", False), ("include_outcome", False),
         ("occurred_start", ""), ("occurred_end", ""), ("mentioned_at", ""),
     ),
     "update": (

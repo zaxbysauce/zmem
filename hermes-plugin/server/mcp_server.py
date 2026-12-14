@@ -1455,7 +1455,10 @@ def _run_store(
         # "[zmem] added memory <id>" line. _sanitize_store_error prefers
         # stderr, so the evidence is appended INTO the stderr text (bounded)
         # — the caller's detail then names the commit that landed.
-        child_stdout = (exc.stdout or "").strip()
+        child_stdout = exc.stdout or ""
+        if isinstance(child_stdout, bytes):
+            child_stdout = child_stdout.decode("utf-8", errors="replace")
+        child_stdout = child_stdout.strip()
         stderr_text = f"store.py timed out after {effective}s"
         if "[zmem]" in child_stdout:
             stderr_text += " | child stdout: " + child_stdout[:200]
@@ -1768,7 +1771,34 @@ def _invalid_argument(field: str, value: Any) -> dict[str, Any]:
     }
 
 
-def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
+def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, Any]:
+    # Direct SQLite server startup does not need the store on sys.path.
+    # Load only the pure response contract, and keep a confirmed receipt
+    # even when a mixed installation lacks the contract module.
+    import importlib.util
+
+    configured = os.environ.get("ZMEM_HOME", "").strip()
+    home = Path(configured).expanduser() if configured else Path(__file__).resolve().parents[2]
+    path = home / "skills" / "memory" / "scripts" / "storelib" / "add_outcome.py"
+    try:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("zmem_add_outcome_mcp", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if callable(getattr(module, "with_add_outcome", None)):
+                    return module.with_add_outcome(response, payload)
+    except (OSError, ImportError, SyntaxError):
+        pass
+    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
+            and payload["id"].strip() and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped")):
+        return {**response, "add_outcome_status": "unavailable"}
+    return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
+
+
+def _write_response(r: dict[str, Any], *, ok_result: str, include_outcome: bool = False) -> dict[str, Any]:
     """Shape an add/update tool response from store.py's ``--json`` output.
 
     v13 (issue #65, 10.8): the CLI prints ``{"id", "result", "warnings"}``
@@ -1779,6 +1809,9 @@ def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
     """
     if not r["ok"]:
         resp = _store_failure(r)
+        # The process may have committed before the timeout interrupted its reply.
+        if include_outcome and r.get("returncode") == 124:
+            resp["outcome"] = "unknown"
         stderr_warnings = _parse_store_warnings(r.get("stderr", ""))
         if stderr_warnings:
             resp["warnings"] = stderr_warnings
@@ -1809,6 +1842,8 @@ def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
         stderr_warnings = _parse_store_warnings(r.get("stderr", ""))
         if stderr_warnings:
             resp["warnings"] = stderr_warnings
+    if include_outcome:
+        return _project_add_response(resp, parsed)
     return resp
 
 
@@ -3245,8 +3280,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         inject_until: Optional[str] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
+        include_outcome: bool = False,
     ) -> dict[str, Any]:
         """Capture a grounded memory to the shared store.
+
+        Set include_outcome to request versioned write and fold details.
 
         type: fact | lesson | convention | preference | decision |
         constraint | state. For type=state, expiry_class (endpoint|setting|
@@ -3364,6 +3402,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             request = {"type": mtype, "content": body, "tags": effective_tags or "", "signal": sig,
                        "source_ref": str(source_ref or ""), "taint": t,
                        "expiry_class": expiry or None, "inject_until": until or None}
+            if include_outcome:
+                request["include_outcome"] = True
             try:
                 result = await postgres_writer.add_memory(
                     caller.principal_id, uuid4(), ns, request,
@@ -3380,7 +3420,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             except (AuthorityUnavailable, KeyError, TypeError, ValueError):
                 return _error("PostgreSQL add unavailable")
             if result.get("status") == "committed":
-                return result["response"]
+                response = result["response"]
+                if include_outcome:
+                    return _project_add_response(response, response)
+                return response
             return _error("PostgreSQL add refused")
         args = [
             "add",
@@ -3402,6 +3445,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             # structured objects.
             "--json",
         ]
+        if include_outcome:
+            args.append("--include-outcome")
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:
@@ -3421,7 +3466,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             args[args.index("--content") + 1] = "-"
             input_text = body
         r = await _run_store_async(args, input_text=input_text, deadline=deadline, pool="write")
-        return _write_response(r, ok_result="stored")
+        return _write_response(r, ok_result="stored", include_outcome=include_outcome)
 
     @_register_tool
     async def search(

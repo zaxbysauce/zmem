@@ -488,6 +488,55 @@ refuses any store whose version exceeds the client's FORWARD ceiling: a
 machines BEFORE the first v19 client opens the store (a FORWARD-15 client
 refuses it the same way).
 
+## Optional add outcome projection (issue #611)
+
+The fleet-mode CLI queues writes and refuses this option before enqueuing. Use
+the hub MCP add tool when you need the outcome in the response. A Hermes
+capture that acknowledges durable queue custody returns its `queued`
+result and operation ID. The outcome projection applies to a committed write.
+
+The CLI add command keeps its historical JSON response by default. Callers
+can request the versioned outcome fields with
+`store.py add --json --include-outcome`. The projection is opt-in and does
+not change the stored SQLite capture receipt or SQLite capture-operation
+identity.
+
+Version 1 reports `add_outcome_version: 1`,
+`write_outcome: stored|folded|replayed`,
+`fold_relation: normalized_equal|non_exact|null`,
+`incoming_content: stored|already_present|not_stored|unavailable`, and
+`next_actions`. A fresh store has no fold relation, reports its incoming
+content as stored, and has no next action. A normalized-equal fold reports
+`already_present`. The comparison lowercases both texts, trims their ends,
+and collapses whitespace. Case-only and whitespace-only differences can
+therefore fold into the existing spelling. A non-exact fold reports
+`not_stored` and offers only `inspect_keeper`. If a compatible receipt
+confirms a fold without its comparison details, it can report
+`fold_relation: null`, `incoming_content: unavailable`, and no next action.
+On a SQLite capture replay, the receipt says `replayed` and has no fold
+relation or next action. The durable capture receipt distinguishes a stored
+insertion from a fold, but does not retain the fold's historical exactness,
+so a replayed fold reports incoming content as unavailable.
+
+Legacy callers keep the old response. An opted-in call requires an endpoint
+that understands the option. Do not send the option to an older endpoint on
+a legacy call. If an older endpoint confirms a successful write without valid
+outcome metadata, keep its confirmed ID and legacy result and report the
+metadata as unavailable. A successful subprocess without a valid write
+receipt, or a local-store subprocess that times out after launch, can leave
+the commit unconfirmed. Opted-in MCP and Hermes responses report
+`outcome: unknown` in those cases. An explicit rejection remains an error.
+Never retry an opted-in call without its option or automatically retry a
+write whose commit may have succeeded.
+
+For an opted-in PostgreSQL internal operation, the option is part of the
+operation payload digest. Reusing its key after changing the option is a
+payload mismatch and must not write again. SQLite treats the option as a
+response projection outside capture-operation identity, so a replay can
+request the projection without changing the committed capture. PostgreSQL
+replays preserve the committed fold relation and content disposition from
+the receipt and set `write_outcome` to `replayed`.
+
 ## T-10 delivery: the CLI and explicit tools route through the backend (issue #289)
 
 When `ZMEM_REMOTE_URL` is set, `store.py` gains a remote-mode gate (one

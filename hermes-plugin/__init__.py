@@ -1825,6 +1825,10 @@ _ADD_SCHEMA: Dict[str, Any] = {
     "parameters": {
         "type": "object",
         "properties": {
+            "include_outcome": {
+                "type": "boolean",
+                "description": "Request versioned add and fold details; default false.",
+            },
             "type": {
                 "type": "string",
                 "enum": _ADD_TYPE_ENUM,
@@ -2094,8 +2098,35 @@ def _capture_identity_middleware(*, tool_name, args, next_call, session_id=None,
         _capture_call.reset(marker)
 
 
+def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]:
+    # Load the pure response contract without injecting the store stack into
+    # the host application's module search path.
+    home = _resolve_zmem_home() or Path(__file__).resolve().parents[1]
+    path = home / "skills" / "memory" / "scripts" / "storelib" / "add_outcome.py"
+    try:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("zmem_add_outcome_contract", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if callable(getattr(module, "with_add_outcome", None)):
+                    return module.with_add_outcome(response, payload)
+    except (OSError, ImportError, SyntaxError):
+        # An interrupted or mixed installation cannot erase a write receipt.
+        pass
+    # Mixed installations may lack the projection helper. Preserve a
+    # confirmed legacy receipt without inventing new fold details.
+    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
+            and payload["id"].strip() and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped")):
+        return {**response, "add_outcome_status": "unavailable"}
+    return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
+
+
 def _structured_write_response(r: Dict[str, Any], *, ok_result: str,
-                               capture_op_id: str | None = None) -> str:
+                               capture_op_id: str | None = None,
+                               include_outcome: bool = False) -> str:
     """Shape an add/update tool response from store.py ``--json`` output.
 
     v13 (issue #65, 10.8): the CLI prints ``{"id", "result", "warnings"}``
@@ -2103,7 +2134,10 @@ def _structured_write_response(r: Dict[str, Any], *, ok_result: str,
     (pre-v13 store.py) degrades to the old ``{"result", "raw"}`` shape.
     """
     if not r["ok"]:
-        return _tool_error(f"{ok_result.capitalize()} failed: {_sanitize_store_error(r)}")
+        message = f"{ok_result.capitalize()} failed: {_sanitize_store_error(r)}"
+        if include_outcome and r.get("returncode") == 124:
+            return _safe_json_dumps({"error": message, "outcome": "unknown"}) or "{}"
+        return _tool_error(message)
     stdout = (r["stdout"] or "").strip()
     parsed = None
     if stdout:
@@ -2124,12 +2158,16 @@ def _structured_write_response(r: Dict[str, Any], *, ok_result: str,
             resp["created_new"] = parsed.get("created_new")
         if parsed.get("warnings"):
             resp["warnings"] = parsed.get("warnings")
+        if include_outcome:
+            resp = _relay_add_outcome(resp, parsed)
         return _safe_json_dumps(resp) or "{}"
+    if include_outcome:
+        return _safe_json_dumps(_relay_add_outcome({}, None)) or "{}"
     return _safe_json_dumps({"result": ok_result, "raw": stdout}) or "{}"
 
 
 def _transport_write_response(resp: Any, *, ok_result: str,
-                              action: str) -> str:
+                              action: str, include_outcome: bool = False) -> str:
     """Issue #289 (T-10): shape a hub MCP write-tool response (an already
     parsed dict from ``fleet.transport.McpHttp``) into the same JSON string
     ``_structured_write_response`` produces for the local path.  A transport
@@ -2146,13 +2184,18 @@ def _transport_write_response(resp: Any, *, ok_result: str,
                 f"(ZMEM_MCP_URL/ZMEM_REMOTE_URL target did not answer)")
         return _tool_error(f"{action} failed: {reason}")
     if resp.get("error"):
-        return _tool_error(f"{action} failed: {resp['error']}")
+        message = f"{action} failed: {resp['error']}"
+        if include_outcome and resp.get("outcome") == "unknown":
+            return _safe_json_dumps({"error": message, "outcome": "unknown"}) or "{}"
+        return _tool_error(message)
     out: Dict[str, Any] = {
         "result": resp.get("result", ok_result), "id": resp.get("id")}
     if resp.get("created_new") is not None:
         out["created_new"] = resp.get("created_new")
     if resp.get("warnings"):
         out["warnings"] = resp.get("warnings")
+    if include_outcome:
+        out = _relay_add_outcome(out, resp)
     return _safe_json_dumps(out) or "{}"
 
 
@@ -4475,6 +4518,7 @@ class ZmemMemoryProvider(MemoryProvider):
 
     def _tool_add(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         consts = _store_constants()
+        include_outcome = args.get("include_outcome") is True
         mtype = (args.get("type") or "").strip()
         content = (args.get("content") or "").strip()
         if not mtype:
@@ -4544,9 +4588,10 @@ class ZmemMemoryProvider(MemoryProvider):
                 content, type_=mtype, namespace=ns, signal=signal,
                 source_ref=source_ref, tags=tags, taint=taint,
                 expiry_class=expiry_class or None,
-                inject_until=inject_until or None)
-            return _transport_write_response(resp, ok_result="stored",
-                                             action="Add")
+                inject_until=inject_until or None,
+                **({"include_outcome": True} if include_outcome else {}))
+            return _transport_write_response(resp, ok_result="stored", action="Add",
+                                             include_outcome=include_outcome)
         # PR-review PRR-L (issue #59 review round): Hermes writes are agent
         # surface traffic — pass --capture-mode auto so secret-like content is
         # redacted exactly as the MCP add path does (#36 M4 parity).
@@ -4563,6 +4608,8 @@ class ZmemMemoryProvider(MemoryProvider):
             # structured data (parity with the MCP add tool).
             "--json",
         ]
+        if include_outcome:
+            cli_args.append("--include-outcome")
         if tags:
             cli_args += ["--tags", tags]
         if source_ref:
@@ -4583,7 +4630,8 @@ class ZmemMemoryProvider(MemoryProvider):
             cli_args += ["--capture-op-id", capture_op_id]
         r = _run_store(cli_args, input_text=input_text)
         # v13 (issue #65, 10.8): structured result + warnings from --json.
-        return _structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id)
+        return _structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id,
+                                          include_outcome=include_outcome)
 
     def _tool_supersede(self, args: Dict[str, Any]) -> str:
         mid = (args.get("id") or "").strip()
