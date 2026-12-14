@@ -61,8 +61,10 @@ jobs:
           )
           $outLog = Join-Path $evidence 'container-output.log'
           $errLog = Join-Path $evidence 'container-stderr.log'
+          $ErrorActionPreference = 'Continue'
           & docker @args 1> $outLog 2> $errLog
           $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
           Get-Content -LiteralPath $outLog, $errLog
           @{
             suite = '${{ matrix.suite }}'
