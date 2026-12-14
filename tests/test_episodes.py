@@ -321,10 +321,12 @@ class EpisodeIsolationTest(unittest.TestCase):
         _run(["episode-close", "--episode", eid])
         r = _run(["episode-open", "--namespace", "project:eps", "--json"])
         # second open episode stays open
+        child_env = {k: v for k, v in os.environ.items()
+                     if k != "CLAUDE_CONFIG_DIR"}
         rep = subprocess.run(
             [sys.executable, DOCTOR_PY, "--format", "json",
              "--repo-root", str(REPO_ROOT), "--project", str(REPO_ROOT)],
-            capture_output=True, text=True, timeout=120,
+            capture_output=True, text=True, timeout=120, env=child_env,
         )
         # doctor exits 1 when ANY check fails (report-with-fails convention);
         # this test only asserts the episode-tables check, so accept both.

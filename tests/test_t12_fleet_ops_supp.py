@@ -662,13 +662,17 @@ def test_cleanup_training_staging_through_build_report():
         decoy = repo_parent / ".training-staging-decoy"
         decoy.mkdir()
         os.utime(decoy, (old_ts, old_ts))
-        report = doctor.build_report(
-            project, repo_root,
-            training_output=str(out_parent / "export-out"),
-            cleanup_training_staging=True,
-            training_staging_max_age_hours=0.001,
-            confirm_no_training_export=True,
-        )
+        # In-process build_report follows CLAUDE_CONFIG_DIR (#392); an
+        # empty value means the default root, and the patch restores it.
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}):
+            report = doctor.build_report(
+                project, repo_root,
+                training_output=str(out_parent / "export-out"),
+                cleanup_training_staging=True,
+                training_staging_max_age_hours=0.001,
+                confirm_no_training_export=True,
+            )
         cleanup = report.get("training_staging_cleanup") or {}
         removed = cleanup.get("removed") or []
         assert any("training-staging-old" in str(r) for r in removed), cleanup

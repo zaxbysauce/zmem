@@ -47,6 +47,7 @@ import _store_guard  # noqa: F401,E402  (issue #244: never the operator's store)
 def _pin_env(store_dir: Path) -> dict:
     for key in [k for k in os.environ if k.startswith("ZMEM_")]:
         del os.environ[key]
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)
     os.environ["ZMEM_STORE"] = str(store_dir / "store.sqlite")
     os.environ["ZMEM_DATA"] = str(store_dir)
     os.environ["ZMEM_MODELS_DIR"] = str(store_dir / "no-such-models")
@@ -433,10 +434,8 @@ class ReadonlyNoSidecarsTest(unittest.TestCase):
     def test_doctor_expiring_command_end_to_end_no_sidecars(self):
         store = _build_store(self.scratch / "doctor-cmd")
         env = _pin_env(store.parent)
-        # Hermeticity: doctor's claude-native-memory check reads the REAL
-        # ~/.claude state and FAILS when it is absent (CI runners, sandboxed
-        # HOME). The check's own documented override makes this leg depend
-        # only on the scratch store.
+        # Hermeticity: the check's documented override keeps this leg
+        # independent of Claude native-memory settings.
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
         proc = subprocess.run(
             [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "doctor.py"),
