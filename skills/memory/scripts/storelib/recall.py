@@ -942,15 +942,21 @@ _KNOWLEDGE_MIN_COSINE = 0.25
 
 def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
     """Only the knowledge writer's live, verified reference can cross the default floor."""
-    from storelib import knowledge, schema
+    from storelib import knowledge, schema, subject
 
-    if (row["type"] != knowledge.POINTER_TYPE or row["tags"] != knowledge.POINTER_TAG
+    if (row["type"] != knowledge.POINTER_TYPE
             or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
             or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
             or not knowledge.is_pointer_ref(row["source_ref"])):
         return False
     payload = knowledge.parse_payload(row["content"])
-    return bool(payload and payload["verified"] and payload["logical_id"] == row["source_ref"])
+    if not (payload and payload["verified"] and payload["logical_id"] == row["source_ref"]):
+        return False
+    # Accept a plain structural tag or exactly what the writer inferred from
+    # this payload. Extra, mismatched and risk tags must not cross the floor.
+    return row["tags"] == knowledge.POINTER_TAG or row["tags"] == subject.derive_capture_identity(
+        knowledge.POINTER_TAG, row["content"]
+    )
 
 
 def _fetch_by_ids(
@@ -988,8 +994,9 @@ def _fetch_by_ids(
     pointer_clause = ""
     if knowledge_hits:
         from storelib import knowledge, schema
-        pointer_clause = "OR (superseded_at IS NULL AND tags=? AND confidence=?)"
-        params.extend((knowledge.POINTER_TAG, schema.SIGNAL_CONFIDENCE["none"]))
+        pointer_clause = "OR (superseded_at IS NULL AND (tags=? OR tags GLOB ?) AND confidence=?)"
+        params.extend((knowledge.POINTER_TAG, knowledge.POINTER_TAG + ",*",
+                       schema.SIGNAL_CONFIDENCE["none"]))
     sql = f"""
         SELECT id, namespace, type, content, tags, source_ref,
                source_hash, confidence, signal, valid_from,

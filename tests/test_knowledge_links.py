@@ -434,7 +434,8 @@ class LinkPointerCasTest(_StoreTestCase):
                 mock.patch("managed_provider.run", return_value=[[1.0, 0.0]]) as run:
             prepared = knowledge.prepare_link_pointer_embedding(
                 self.conn, target=TARGET, key=KEY, version=1,
-                full_sha256=self.d1, summary="deploy runbook")
+                full_sha256=self.d1, summary="deploy runbook",
+                date=parse_payload(body)["date"])
             run.assert_called_once_with(provider, "document", [expected])
             self.assertEqual(prepared.content, body)
             self.assertIsNotNone(prepared.vector)
@@ -463,7 +464,9 @@ class LinkPointerCasTest(_StoreTestCase):
         from storelib import recall
         import time
 
-        mid = self._link()["row_id"]
+        mid = self._link(summary="Deployment checklist for PR #544")["row_id"]
+        self.assertEqual(_live_rows(self.conn, self.ns, self.ref)[0]["tags"],
+                         "knowledge,zmem:captured:captured-pr-544")
 
         def matches(floor=None, distance=0.1, namespace=None):
             with patch.dict(os.environ, {"ZMEM_EMBED_PROFILE": "minilm",
@@ -514,6 +517,11 @@ class LinkPointerCasTest(_StoreTestCase):
         original = _live_rows(self.conn, self.ns, self.ref)[0]["content"]
         self.conn.execute("SAVEPOINT negative_cases")
         try:
+            for tags in ("knowledge,extra", "knowledge,prompt-injection-risk",
+                         "knowledge,zmem:captured:captured-pr-545"):
+                self.conn.execute("UPDATE memory SET tags=? WHERE id=?", (tags, mid))
+                self.assertEqual(matches(), [])
+            self.conn.execute("UPDATE memory SET tags=? WHERE id=?", (hit["tags"], mid))
             for body in ("ordinary memory", demote_imported_payload(original)):
                 self.conn.execute("UPDATE memory SET content=? WHERE id=?", (body, mid))
                 self.assertEqual(matches(), [])
