@@ -924,6 +924,7 @@ against the same database and in this order.
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
+7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
@@ -947,6 +948,33 @@ commit together. If a durable request reaches its deadline before the hub
 knows the commit result, the hub reports an unknown outcome. Its worker
 continues to own the operation until the database call exits. Authority close
 stops admitting operations without waiting for an in-flight database call.
+
+On a PostgreSQL hub that advertises `capture_outcome_v1` in `hello`, callers
+can resolve an uncertain ordinary `add` without issuing another write:
+
+1. Keep `hello.capture_authority_instance`, the exact capture namespace, and
+   a fresh client-generated UUID before submitting `add`.
+2. Pass the namespace, UUID as `operation_id`, and hub identity as
+   `authority_instance` to `add`. Both UUIDs must be canonical lowercase
+   strings. Omit both fields to use the legacy add contract.
+3. If the reply is lost or the outcome is unknown, call `resolve_add` with
+   those same three inputs and the original authorized principal. A committed
+   result returns `outcome: committed`, `result: stored` or `deduped`, and
+   the stable memory `id`.
+
+An unknown result includes `retry: resolve_add`. This covers pending or
+missing receipts, wrong scope or authority, and temporary lookup failure.
+Repeat the status query against the original authority. A missing receipt
+cannot establish rejection or justify sending another write. The query never
+returns request content or executes capture, embedding, or write replay.
+
+For a rolling deployment, update the gateway before applying migration 7
+and restart it after the permission change so it rediscovers the capability.
+An older schema remains supported without this capability. Before reverting
+to a gateway that predates migration 7, revoke the writer's execute grant on
+`zmem_passive.resolve_add_v1(text,text,uuid,uuid)` as schema owner. The resolver
+adds no receipt table and does not change previously stored receipts.
+
 The PostgreSQL writer considers only candidates in the requested namespace.
 A normalized duplicate takes precedence over a semantic match. When the best
 semantic score is tied, the writer keeps the incoming memory as a separate

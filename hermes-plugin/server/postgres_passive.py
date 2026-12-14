@@ -104,6 +104,7 @@ class PostgresPassiveAuthority:
     _QUEUED = 8
     _MAX_OPERATION_SECONDS = 1.0
     _MAX_RECENT_SECONDS = 30.0
+    _RESOLVE_ADD_ROUTINE = "zmem_passive.resolve_add_v1(text,text,uuid,uuid)"
     _MANIFEST_PAGE_ROWS = 1024
     _MANIFEST_MAX_PAGES = 64
 
@@ -144,6 +145,7 @@ class PostgresPassiveAuthority:
         )
         self._routines.append("zmem_passive.authority_identity_v1()")
         self._bound_instance = None
+        self._capture_outcome_available = False
         self._database_errors = (Error, PoolTimeout, TooManyRequests)
         self._timeouts = (QueryCanceled, PoolTimeout)
         self._slots = BoundedSemaphore(self._WORKERS + self._QUEUED)
@@ -179,7 +181,18 @@ class PostgresPassiveAuthority:
         finally:
             self._pool.close(timeout=1.0)
 
+    @property
+    def authority_instance(self) -> UUID | None:
+        return self._bound_instance
+
+    @property
+    def capture_outcome_available(self) -> bool:
+        return self._capture_outcome_available and self._bound_instance is not None
+
     async def bind_authority(self) -> UUID:
+        self._capture_outcome_available = False
+        optional = self._RESOLVE_ADD_ROUTINE if self._role == "zmem_passive_writer" else None
+        recognized = [*self._routines, optional] if optional else self._routines
         probe = await self._request(
             lambda conn, expiry: self._fetch_json(conn, expiry, """
                 SELECT jsonb_build_object(
@@ -189,6 +202,9 @@ class PostgresPassiveAuthority:
                     'allowed', (SELECT bool_and(coalesce(
                         has_function_privilege(to_regprocedure(name), 'EXECUTE'), false
                     )) FROM unnest(%s::text[]) AS routine(name)),
+                    'capture_outcome', coalesce(
+                        has_function_privilege(to_regprocedure(%s::text), 'EXECUTE'), false
+                    ),
                     'restricted', EXISTS (
                         SELECT FROM pg_roles WHERE rolname = current_user
                             AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
@@ -196,8 +212,9 @@ class PostgresPassiveAuthority:
                     'extra_routine', EXISTS (
                         SELECT FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace
                         WHERE n.nspname = 'zmem_passive' AND has_function_privilege(p.oid, 'EXECUTE')
-                            AND p.oid NOT IN (
-                                SELECT to_regprocedure(name)::oid FROM unnest(%s::text[]) AS routine(name)
+                            AND NOT EXISTS (
+                                SELECT FROM unnest(%s::text[]) AS routine(name)
+                                WHERE to_regprocedure(name)::oid = p.oid
                             )
                     ),
                     'direct_table_access', EXISTS (
@@ -206,7 +223,7 @@ class PostgresPassiveAuthority:
                             AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
                     )
                 )
-                """, (self._role, self._routines, self._routines)),
+                """, (self._role, self._routines, optional, recognized)),
             None,
         )
         authority = probe.get("authority")
@@ -218,6 +235,7 @@ class PostgresPassiveAuthority:
             self._bound_instance = UUID(authority["instance"])
         except (KeyError, TypeError, ValueError, AttributeError):
             raise AuthorityUnavailable("PostgreSQL authority identity is invalid") from None
+        self._capture_outcome_available = optional is not None and probe.get("capture_outcome") is True
         return self._bound_instance
 
     async def create_memory(
@@ -247,6 +265,20 @@ class PostgresPassiveAuthority:
             lambda conn, deadline: write_add(self, conn, deadline, principal, namespace,
                                              instance, operation, request),
             budget_s, settle_commit=True, max_seconds=self._MAX_RECENT_SECONDS,
+        )
+
+    async def resolve_add(
+        self, principal: str, operation: UUID, namespace: str, *, budget_s: float | None,
+    ) -> dict:
+        instance = self._bound_instance
+        if not self.capture_outcome_available or instance is None:
+            raise AuthorityUnavailable("PostgreSQL capture outcome lookup unavailable")
+        return await self._request(
+            lambda conn, expiry: self._fetch_json(
+                conn, expiry, "SELECT zmem_passive.resolve_add_v1(%s,%s,%s,%s)",
+                (principal, namespace, instance, operation),
+            ),
+            budget_s,
         )
 
     async def quarantine_memory(

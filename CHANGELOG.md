@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Resolve uncertain PostgreSQL MCP captures by client operation ID through a scoped read-only receipt lookup (#616).
+
 ## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
 
 ### Features
