@@ -1637,11 +1637,33 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
         hook_ids = ["pre_llm_call:%s" % reflect.name]
     (hermes_home / "config.yaml").write_text(config, encoding="utf-8",
                                              newline="\n")
-    before = snapshot_inventories(data_dir)
 
-    env = _canary_env("hermes", plugin_root, data_dir)
+    # Injection stays ENABLED for the Hermes lanes: the probe exists to
+    # deliver a memory through the Hermes provider and to read that delivery
+    # back from the isolated store. The exec-form kill switch
+    # (_canary_env, ZMEM_INJECT=0) made every Hermes delivery path return
+    # before any store call, so the lanes could never deliver. Capture and
+    # auto-retain stay off so the probe writes nothing but its delivery.
+    env = _canary_store_env("hermes", plugin_root, data_dir)
+    env["ZMEM_CAPTURE"] = "0"
+    env["ZMEM_AUTO_RETAIN"] = "0"
     env["HERMES_HOME"] = str(hermes_home)
     env["ZMEM_HOME"] = str(zmem_copy)
+
+    # Seed before the before-snapshot and before the probe's own baselines:
+    # the seed is run-start setup whose store writes (the lease directories
+    # beside the store) belong to the baseline, never to delivery evidence.
+    # Without a seeded row there is nothing to deliver; that is a structured
+    # fail, not an unverified probe.
+    seeded_row = None
+    try:
+        seeded_row = seed_row(env, plugin_root, CANARY_NS, data_dir)
+    except Exception as exc:  # noqa: BLE001
+        seeded_row = None
+        seed_error = "%s: %s" % (type(exc).__name__, exc)
+    else:
+        seed_error = None
+    before = snapshot_inventories(data_dir)
     result = build_result(lane, "hermes", "fail", "unexecuted",
                           mode=mode, manifest_hook_ids=hook_ids,
                           callback_evidence=["pre_llm_call"])
@@ -1689,10 +1711,22 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
                     notes="version/git measurement did not produce a usable "
                           "outcome (deadline or nonzero exit)")
             else:
-                result = _run_hermes_probe(
-                    lane, mode, hermes_exe, env, workdir, data_dir,
-                    plugin_root, runner, gateway_harness, deadline, version,
-                    head, hook_ids)
+                if seeded_row is None:
+                    result = build_result(
+                        lane, "hermes", "fail", "hermes-seed-failed", mode=mode,
+                        sha=_exe_sha256(hermes_exe), version=version,
+                        command=[str(hermes_exe), "--version"],
+                        manifest_hook_ids=hook_ids,
+                        callback_evidence=["pre_llm_call"],
+                        hermes_sha=hermes_sha, hermes_version_measured=version,
+                        notes="the isolated store could not be seeded, so the "
+                              "probe has no memory to deliver"
+                              + (" (%s)" % seed_error if seed_error else ""))
+                else:
+                    result = _run_hermes_probe(
+                        lane, mode, hermes_exe, env, workdir, data_dir,
+                        plugin_root, runner, gateway_harness, deadline, version,
+                        head, hook_ids, seeded_row)
     except Exception as exc:  # noqa: BLE001
         result = build_result(lane, "hermes", "fail", "lane-error", mode=mode,
                               manifest_hook_ids=hook_ids,
@@ -1705,10 +1739,14 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
 
 def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                       plugin_root, runner, gateway_harness, deadline,
-                      version, head, hook_ids):
+                      version, head, hook_ids, seeded_row):
     """The supported live probe for one hermes mode, with delivery evidence
     read from the isolated store surfaces only (baselined before the probe,
-    so a reused data dir's stale files never count as fresh delivery)."""
+    so a reused data dir's stale files never count as fresh delivery).
+
+    The prompt names the seeded row's marker so recall can find the row; a
+    prompt with no relation to the seeded content can come back empty and
+    would honestly report delivery unverified."""
     base = dict(mode=mode, sha=_exe_sha256(hermes_exe), version=version,
                 manifest_hook_ids=hook_ids,
                 callback_evidence=["pre_llm_call"], hermes_sha=None,
@@ -1739,7 +1777,8 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                 "cwd": str(workdir),
                 "namespace": CANARY_NS,
                 "timestamp": CANARY_TIMESTAMP,
-                "prompt": "canary gateway prompt",
+                "prompt": "canary gateway prompt: recall the row marked "
+                          "%s host canary marker" % MARKER,
             })
             harness.inject_event(payload)
             injected = True
@@ -1761,8 +1800,9 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
             command=argv, bare_fence_delivered=bool(delivered),
             notes="gateway harness cycle completed; delivery evidence from "
                   "the isolated store surfaces only", **base)
-    prompt = ("canary provider prompt" if mode == "provider"
-              else "canary compatibility prompt")
+    lead = ("canary provider prompt" if mode == "provider"
+            else "canary compatibility prompt")
+    prompt = "%s: recall the row marked %s host canary marker" % (lead, MARKER)
     argv = [str(hermes_exe), "chat", "-q", prompt, "--oneshot",
             "--accept-hooks"]
     out = runner(argv, input_bytes=None, env=env, cwd=workdir,
@@ -1821,26 +1861,61 @@ def _holds_delivery(path):
     return False
 
 
+# Returned by _ops_baseline when the listing could not be completed: not the
+# same as a proven-empty directory, and never treated as one.
+_BASELINE_UNKNOWN = object()
+
+# Bytes of a base ledger hashed into its baseline identity.
+_DIGEST_BYTES = 1 << 20
+
+
+def _ops_identity(entry, info):
+    """``(size, mtime_ns, digest)`` for an ops/ file. The digest covers only
+    the base ledger, which compaction rewrites in place: a rewrite that keeps
+    the size and the timestamp would otherwise read as unchanged."""
+    if not _DELIVERY_LEDGER_NAME.match(entry.name):
+        return (info.st_size, info.st_mtime_ns, None)
+    digest = hashlib.sha256()
+    try:
+        with entry.open("rb") as handle:
+            read = 0
+            while read < _DIGEST_BYTES:
+                chunk = handle.read(min(65536, _DIGEST_BYTES - read))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                read += len(chunk)
+    except OSError:
+        return None
+    return (info.st_size, info.st_mtime_ns, digest.hexdigest())
+
+
 def _ops_baseline(ops_dir):
-    """``name -> (size, mtime_ns)`` for the ops/ directory before a probe.
+    """``name -> (size, mtime_ns, digest)`` for the ops/ directory before a
+    probe, ``{}`` when the path is absent or not a directory, and
+    ``_BASELINE_UNKNOWN`` when the listing itself failed.
 
     Compaction merges new rows into the session's base ledger, which keeps
     its file name, so a new delivery on a reused data dir can be an existing
     name with new content. The baseline therefore records each file's
-    identity, not only that the name existed."""
+    identity, not only that the name existed. A file whose identity could not
+    be read is recorded as ``None`` so it never counts as fresh. ``is_dir``
+    answers False for an unreadable path as well as an absent one, so the
+    listing itself decides what is empty."""
     try:
-        if not Path(ops_dir).is_dir():
-            return {}
-        baseline = {}
-        for entry in Path(ops_dir).iterdir():
-            try:
-                info = entry.stat()
-            except OSError:
-                continue
-            baseline[entry.name] = (info.st_size, info.st_mtime_ns)
-        return baseline
-    except OSError:
+        entries = list(Path(ops_dir).iterdir())
+    except (FileNotFoundError, NotADirectoryError):
         return {}
+    except OSError:
+        return _BASELINE_UNKNOWN
+    baseline = {}
+    for entry in entries:
+        try:
+            identity = _ops_identity(entry, entry.stat())
+        except OSError:
+            identity = None
+        baseline[entry.name] = identity
+    return baseline
 
 
 def _fresh_injected_decision(decisions, pre_size):
@@ -1863,11 +1938,13 @@ def _is_fresh(entry, pre_ops):
         return True
     if not isinstance(pre_ops, dict):
         return False
+    if pre_ops[entry.name] is None:
+        return False
     try:
-        info = entry.stat()
+        identity = _ops_identity(entry, entry.stat())
     except OSError:
         return False
-    return pre_ops[entry.name] != (info.st_size, info.st_mtime_ns)
+    return pre_ops[entry.name] != identity
 
 
 def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
@@ -1883,7 +1960,13 @@ def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
     ``status=silent`` decision line when injection is disabled. An open-ended
     "any new file" rule counted those as delivery. An automatic Hermes
     injection writes no decision line, so the ledger arm alone must recognise
-    a real delivery, compacted or not."""
+    a real delivery, compacted or not.
+
+    A baseline that could not be captured (``_BASELINE_UNKNOWN``) proves
+    nothing about which files are new, so the ledger arm is withheld and only
+    a fresh decision line can carry the verdict."""
+    if pre_ops is _BASELINE_UNKNOWN:
+        return _fresh_injected_decision(decisions, pre_size)
     if _fresh_injected_decision(decisions, pre_size):
         return True
     ops = Path(data_dir) / "ops"

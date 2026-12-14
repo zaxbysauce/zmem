@@ -699,6 +699,14 @@ Semantics every consumer should know:
   — never a traceback and never a faked pass. Hermes pass/fail artifacts
   additionally carry nonempty `callback_evidence` (the asserted delivery
   callback, e.g. `pre_llm_call`).
+- **Hermes delivery.** Each Hermes lane seeds its isolated store with one
+  row and runs with passive injection enabled (`ZMEM_CAPTURE=0`,
+  `ZMEM_AUTO_RETAIN=0`). The prompt names the seeded row's marker. A lane
+  passes only on delivery evidence written after the probe began: a decision
+  line that reports an injection, or a delivery ledger holding rows that is
+  new or changed. Session registrations, store-open timing and operation-ring
+  entries are not delivery. A store that cannot be seeded is
+  `reason=hermes-seed-failed`.
 - **Derived hook identifiers.** `manifest_hook_ids` (the full
   `<event>:<command-basename>` set derived from the host's real manifest,
   e.g. `PreCompact:zmem-launch.js`) and `fired_hook_ids` (the runtime-fired
