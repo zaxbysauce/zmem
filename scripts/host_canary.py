@@ -1865,26 +1865,23 @@ def _holds_delivery(path):
 # same as a proven-empty directory, and never treated as one.
 _BASELINE_UNKNOWN = object()
 
-# Bytes of a base ledger hashed into its baseline identity.
-_DIGEST_BYTES = 1 << 20
+# Bytes read per step while hashing a base ledger. The whole file is hashed:
+# a prefix digest cannot see a rewrite that lands only in the tail.
+_DIGEST_CHUNK = 1 << 16
 
 
 def _ops_identity(entry, info):
-    """``(size, mtime_ns, digest)`` for an ops/ file. The digest covers only
-    the base ledger, which compaction rewrites in place: a rewrite that keeps
-    the size and the timestamp would otherwise read as unchanged."""
+    """``(size, mtime_ns, digest)`` for an ops/ file, or ``None`` when the
+    content could not be read. The digest covers the whole base ledger, which
+    compaction rewrites in place: a rewrite that keeps the size and the
+    timestamp would otherwise read as unchanged."""
     if not _DELIVERY_LEDGER_NAME.match(entry.name):
         return (info.st_size, info.st_mtime_ns, None)
     digest = hashlib.sha256()
     try:
         with entry.open("rb") as handle:
-            read = 0
-            while read < _DIGEST_BYTES:
-                chunk = handle.read(min(65536, _DIGEST_BYTES - read))
-                if not chunk:
-                    break
+            for chunk in iter(lambda: handle.read(_DIGEST_CHUNK), b""):
                 digest.update(chunk)
-                read += len(chunk)
     except OSError:
         return None
     return (info.st_size, info.st_mtime_ns, digest.hexdigest())
@@ -1943,6 +1940,9 @@ def _is_fresh(entry, pre_ops):
     try:
         identity = _ops_identity(entry, entry.stat())
     except OSError:
+        return False
+    # A current identity that could not be read proves nothing about change.
+    if identity is None:
         return False
     return pre_ops[entry.name] != identity
 

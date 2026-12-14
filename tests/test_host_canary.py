@@ -1181,7 +1181,48 @@ class CanaryHelperUnitTest(unittest.TestCase):
         settled = mod._ops_baseline(ops)
         ledger.write_text(delivered, encoding="utf-8")
         os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(ledger.stat().st_mtime_ns, stat.st_mtime_ns)
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        # Plan-critic PC-27, round 15: a ledger larger than a digest prefix
+        # whose change lands only in the tail. Padding of one mebibyte and a
+        # tail entry whose id changes; same size, same timestamp.
+        def big(tail_id):
+            return ('{"entries": [{"text": "%s", "id": "%s"}]}'
+                    % ("x" * (1 << 20), tail_id))
+        before = big("11111111")
+        ledger.write_text(before, encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        big_stat = ledger.stat()
+        settled = mod._ops_baseline(ops)
+        ledger.write_text(big("22222222"), encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(ledger.stat().st_size, big_stat.st_size)
+        self.assertEqual(ledger.stat().st_mtime_ns, big_stat.st_mtime_ns)
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+    def test_unreadable_current_identity_is_never_fresh(self):
+        # Plan-critic PC-29, round 15: a valid baseline, no delivery, and a
+        # transient failure of the after-probe identity read while the content
+        # read succeeds. The old ledger must not become fresh evidence.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-current-identity")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        ledger = ops / ("%s.ledger" % ("a" * 32))
+        decisions = data_dir / "zmem-decisions.log"
+        ledger.write_text('{"entries": [{"id": "m1"}]}\n', encoding="utf-8")
+        settled = mod._ops_baseline(ops)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        real_identity = mod._ops_identity
+        with unittest.mock.patch.object(
+                mod, "_ops_identity", return_value=None):
+            self.assertIsNone(mod._ops_identity(ledger, ledger.stat()))
+            self.assertTrue(mod._holds_delivery(ledger))
+            self.assertFalse(
+                mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertEqual(mod._ops_identity, real_identity)
 
     def test_incomplete_baseline_never_proves_delivery(self):
         # Plan-critic PC-29: a baseline that could not be captured must not
@@ -1258,7 +1299,10 @@ class CanaryHelperUnitTest(unittest.TestCase):
                              expect_injection, env)
             with unittest.mock.patch.dict(os.environ, env, clear=True), \
                     unittest.mock.patch.dict(sys.modules, {
-                        "agent": types.ModuleType("agent")}):
+                        "agent": types.ModuleType("agent")}), \
+                    unittest.mock.patch.object(sys, "dont_write_bytecode", True):
+                # Hermes starts with the lane env, so it never writes
+                # bytecode into the copied source.
                 # The Hermes runtime places agent.memory_provider on the
                 # path; here a minimal stand-in stands in for it.
                 runtime = types.ModuleType("agent.memory_provider")
@@ -1267,7 +1311,6 @@ class CanaryHelperUnitTest(unittest.TestCase):
                 sys.modules["agent.memory_provider"] = runtime
                 # Hermes starts with the lane env, so it never writes
                 # bytecode into the copied source.
-                sys.dont_write_bytecode = True
                 adapter = (Path(cwd).parent / "hermes-home" / "plugins"
                            / "memory" / "zmem")
                 spec = importlib.util.spec_from_file_location(
