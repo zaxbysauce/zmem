@@ -242,7 +242,9 @@ class CanaryScratchDefaultTest(unittest.TestCase):
                     os.environ[key] = old[key]
         self.assertEqual([label for label, _ in codes],
                          ["seed-failed", "deadline", "lane-error", "setup-error"])
-        self.assertTrue(all(code != 0 for _, code in codes), codes)
+        # A lane that completes with a failing verdict exits 0: the verdict is
+        # in its artifact. Only the escaped-setup case is a nonzero exit.
+        self.assertEqual([code for _, code in codes], [0, 0, 0, 1], codes)
         self.assertFalse(any(path.name.startswith(("zmem-lane-", "zmem-canary-"))
                              for path in self.temp_root.iterdir()),
                          sorted(path.name for path in self.temp_root.iterdir()))
