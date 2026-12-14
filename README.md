@@ -2237,15 +2237,18 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    `payload_integrity` is `unchecked`. The reported store generation and
    incarnation are diagnostic metadata from the same snapshot.
 
-   The JSON census uses one SQLite read transaction. On WAL stores SQLite
-   may create an empty `-wal` and `-shm` or update shared-memory read marks.
+   The JSON census uses one SQLite read transaction on a supported local
+   filesystem. On WAL stores SQLite may create an empty `-wal` and `-shm`
+   or update shared-memory read marks.
    The connection protects database content and committed WAL data from
-   writes. If a `-wal` file remains after the JSON check, a subsequent plain
-   check refuses it. Run the plain check first if you need both on a
-   quiescent store. Schema, lock, database and extension failures return
-   `status: unavailable` with a reason and exit 2. With an index, nonzero
-   legacy counts exit 1, and a zero-length stored blob is a dimension
-   mismatch.
+   writes. A retained `-wal` can cause the plain check, namespace-map
+   preview, or doctor's expiry scan to refuse the read. Run those checks
+   first on a quiescent store. If a sidecar remains, use normal SQLite
+   checkpoint and close on the local store before retrying. Leave the
+   sidecar files under SQLite's control. Schema, path, lock, database, and
+   extension failures return `status: unavailable` with a reason and exit 2.
+   With an index, nonzero legacy counts exit 1, and a zero-length stored
+   blob is a dimension mismatch.
 
    With the extension available and no native index table, the JSON census
    returns `status: native_index_absent` and exits 0. Its

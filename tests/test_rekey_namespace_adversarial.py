@@ -332,6 +332,7 @@ class NativeVectorCensusParity(unittest.TestCase):
 
     def test_embedding_census_matches_native_baseline(self):
         import sqlite_vec
+        from unittest.mock import patch
 
         sys.path.insert(0, str(SCRIPTS))
         from storelib.rekey import embedding_census
@@ -360,8 +361,26 @@ class NativeVectorCensusParity(unittest.TestCase):
 
         def compare():
             expected = tuple(conn.execute(original, (8,)).fetchone())
-            actual = embedding_census(conn, 2)
-            self.assertEqual(actual, expected)
+            for version, supports_hints in (
+                ((3, 34, 99), False),
+                ((3, 35, 0), True),
+            ):
+                traced = []
+                conn.set_trace_callback(
+                    lambda statement: traced.append(statement)
+                    if statement.startswith("WITH ") else None
+                )
+                try:
+                    with patch.object(sqlite3, "sqlite_version_info", version):
+                        actual = embedding_census(conn, 2)
+                finally:
+                    conn.set_trace_callback(None)
+                self.assertEqual(actual, expected)
+                self.assertEqual(len(traced), 1)
+                if supports_hints:
+                    self.assertEqual(traced[0].count("AS MATERIALIZED ("), 4)
+                else:
+                    self.assertNotIn("MATERIALIZED", traced[0])
             return expected
 
         self.assertEqual(compare(), (0, 0, 0))

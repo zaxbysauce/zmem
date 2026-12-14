@@ -21,6 +21,14 @@ class ManagedIndexError(RuntimeError):
     """The requested managed index operation cannot safely proceed."""
 
 
+class ManagedEnrollmentError(ManagedIndexError):
+    """An explicit empty-store enrollment refused before publication."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 SPACE_KEY = "managed_embedding_space"
 BYTES_KEY = "managed_embedding_bytes"
 MAX_ROWS = 50_000
@@ -38,6 +46,30 @@ def space_marker(conn: sqlite3.Connection) -> str | None:
             return None
         raise
     return None if row is None else row[0]
+
+
+def persisted_space_dim(conn: sqlite3.Connection) -> int | None:
+    """Return a valid managed binding's width, or None for an unbound store."""
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key IN (?, ?)",
+                            (SPACE_KEY, BYTES_KEY)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: meta":
+            return None
+        raise
+    values = dict(rows)
+    if not values:
+        return None
+    marker, width = values.get(SPACE_KEY), values.get(BYTES_KEY)
+    if (not isinstance(marker, str)
+            or re.fullmatch(re.escape(MANAGED_EMBEDDING_MARKER_PREFIX) + r"[0-9a-f]{64}", marker) is None
+            or not isinstance(width, str)
+            or re.fullmatch(r"[1-9][0-9]{0,4}", width) is None):
+        raise ManagedIndexError("invalid managed embedding metadata")
+    vector_bytes = int(width)
+    if vector_bytes % 4 or not 0 < vector_bytes <= MAX_DIM * 4:
+        raise ManagedIndexError("invalid managed embedding metadata")
+    return vector_bytes // 4
 
 
 def require_space(conn: sqlite3.Connection, expected: str | None) -> None:
@@ -313,6 +345,108 @@ def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
         stage.commit()
 
 
+def _has_native_index(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+    ).fetchone() is not None
+
+
+def _enrollment_snapshot(conn, space):
+    marker, width, profile, occupied = conn.execute(
+        "SELECT (SELECT value FROM meta WHERE key=?), "
+        "(SELECT value FROM meta WHERE key=?), "
+        "(SELECT value FROM meta WHERE key='embedding_profile'), "
+        "EXISTS(SELECT 1 FROM memory)",
+        (SPACE_KEY, BYTES_KEY),
+    ).fetchone()
+    if (marker, width, profile) == (space.marker, str(space.dimensions * 4), "managed"):
+        return "bound", profile
+    if marker is not None or width is not None or occupied:
+        return "rebuild_required", profile
+    if _has_native_index(conn) and conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
+        return "rebuild_required", profile
+    return "required", profile
+
+
+def enrollment_state(conn, space) -> str:
+    """Describe store binding without activating the provider or writing metadata."""
+    if conn.in_transaction:
+        return _enrollment_snapshot(conn, space)[0]
+    conn.execute("BEGIN")
+    try:
+        return _enrollment_snapshot(conn, space)[0]
+    finally:
+        conn.rollback()
+
+
+def _replace_space_layout(conn, *, target_dim, marker, managed, profile, vec_create_sql):
+    """Install the shared schema and metadata inside the caller's transaction."""
+    native = _has_native_index(conn)
+    if native:
+        conn.execute("DROP TABLE memory_vec")
+        conn.execute(vec_create_sql(target_dim))
+    _install_guards(conn)
+    if managed:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (SPACE_KEY, marker))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     (BYTES_KEY, str(target_dim * 4)))
+    else:
+        conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SPACE_KEY, BYTES_KEY))
+    if profile is not None:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     ("embedding_profile", profile))
+    return native
+
+
+def _require_current_provider(provider) -> None:
+    from embed_profiles import get_env_raw
+    from managed_provider import ProviderError, selected_embedding
+
+    try:
+        current = selected_embedding() if (get_env_raw() or "").strip().lower() == "managed" else None
+    except ProviderError:
+        current = None
+    if current != provider:
+        raise ManagedEnrollmentError("profile_changed", "managed provider changed; retry")
+
+
+def enroll_empty(conn, provider) -> bool:
+    """Bind a verified empty store once, with no row staging or inference."""
+    from storelib.generation import bump_mutation_generation
+    from storelib.schema import _vec0_create_sql
+
+    if conn.in_transaction:
+        raise ManagedEnrollmentError("transaction_active", "enrollment requires a clean connection")
+    old_profile = conn.execute(
+        "SELECT value FROM meta WHERE key='embedding_profile'"
+    ).fetchone()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        state, profile = _enrollment_snapshot(conn, provider.space)
+        if state == "rebuild_required":
+            raise ManagedEnrollmentError(
+                state, "this store needs a model-space migration; preview with reembed --all --dry-run"
+            )
+        _require_current_provider(provider)
+        if state == "bound":
+            conn.rollback()
+            return False
+        if profile != (old_profile[0] if old_profile else None):
+            raise ManagedEnrollmentError("profile_changed", "store embedding profile changed; retry")
+        _replace_space_layout(
+            conn, target_dim=provider.space.dimensions, marker=provider.space.marker,
+            managed=True, profile="managed", vec_create_sql=_vec0_create_sql,
+        )
+        bump_mutation_generation(conn)
+        _require_current_provider(provider)
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return True
+
+
 def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
              target_dim, marker, managed, profile, vec_create_sql, bump_generation, finish_stage):
     """Check the baseline and publish every active representation in one transaction."""
@@ -337,20 +471,10 @@ def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db
             saved = stage.execute("SELECT digest FROM staged WHERE id=?", (ident,)).fetchone()
             if saved is None or _digest(content) != saved[0]:
                 raise ManagedIndexError("managed rebuild source changed; retry")
-        native = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                              "AND name='memory_vec'").fetchone() is not None
-        if native:
-            conn.execute("DROP TABLE memory_vec")
-            conn.execute(vec_create_sql(target_dim))
-        _install_guards(conn)
-        if managed:
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (SPACE_KEY, marker))
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (BYTES_KEY, str(vector_bytes)))
-        else:
-            conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SPACE_KEY, BYTES_KEY))
-        if profile is not None:
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                         ("embedding_profile", profile))
+        native = _replace_space_layout(
+            conn, target_dim=target_dim, marker=marker, managed=managed,
+            profile=profile, vec_create_sql=vec_create_sql,
+        )
         conn.execute("UPDATE memory SET embedding=NULL, embedding_model=NULL, embedded_at=NULL WHERE "
                      + _RETIRED_DIRTY)
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()

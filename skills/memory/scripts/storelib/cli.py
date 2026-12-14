@@ -1800,6 +1800,13 @@ def _connect_existing_store_readonly(
 
 def open_census_snapshot(store_path: Path) -> sqlite3.Connection:
     """Start a locked read snapshot without allowing database writes."""
+    try:
+        # The read-only SQLite URI can still create/update WAL bookkeeping
+        # files. Apply the same local-filesystem boundary used for writes.
+        # Check both the literal path and its resolved target.
+        _schema_host.assert_local_fs(store_path)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     conn = sqlite3.connect(store_path.resolve().as_uri() + "?mode=ro",
                            uri=True, timeout=2.0)
     try:
@@ -1839,7 +1846,7 @@ def _cmd_reembed_census_json() -> int:
             # The dimension helper also returns None on SQLite read errors.
             # Verify actual absence before issuing a successful blob census.
             if check_conn.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type IN ('table','view') "
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') "
                 "AND name='memory_vec' COLLATE NOCASE"
             ).fetchone():
                 raise RuntimeError("memory_vec exists without a usable dimension")
@@ -1964,6 +1971,105 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
     finally:
         if handle is not None:
             handle.close()
+
+
+def _setup_sqlite_reason(exc: Exception) -> str:
+    from storelib.schema import StoreLockTimeout
+
+    if isinstance(exc, StoreLockTimeout):
+        return "store_busy"
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "store_busy"
+    return "storage_error"
+
+
+def _setup_result(*, storage: str, enrollment: str, inference: str, reason: str | None):
+    return {
+        "storage": storage,
+        "path": str(STORE_PATH),
+        "enrollment": enrollment,
+        "inference": inference,
+        "reason": reason,
+        "changed": False,
+        "next_command": None,
+        "diagnostic_command": None,
+    }
+
+
+def _setup_open_error(args, reason: str, *, storage: str = "unready") -> None:
+    if args.cmd == "init" and args.json:
+        print(json.dumps(_setup_result(
+            storage=storage, enrollment="unavailable", inference="not_checked", reason=reason,
+        )))
+
+
+def _managed_init(conn, args) -> int:
+    from embed_profiles import ProfileError, get_env_raw, resolve_active_profile
+    from managed_provider import ProviderError, selected_embedding
+    from storelib.managed_index import (
+        ManagedEnrollmentError, ManagedIndexError, enroll_empty, enrollment_state, require_space,
+    )
+
+    result = _setup_result(
+        storage="initialized", enrollment="not_applicable", inference="not_checked", reason=None,
+    )
+    failure = None
+    if (get_env_raw() or "").strip().lower() != "managed":
+        try:
+            resolve_active_profile()
+        except ProfileError:
+            result.update(enrollment="unavailable", reason="profile_invalid")
+        else:
+            try:
+                require_space(conn, None)
+            except ManagedIndexError:
+                result.update(enrollment="rebuild_required", reason="rebuild_required",
+                              next_command="reembed --all --dry-run")
+            except sqlite3.Error as exc:
+                result.update(enrollment="unavailable", reason=_setup_sqlite_reason(exc))
+                failure = str(exc)
+        if args.enroll:
+            if result["reason"] is None:
+                result["reason"] = "managed_profile_required"
+            failure = "set ZMEM_EMBED_PROFILE=managed before enrolling an empty store"
+    else:
+        result["diagnostic_command"] = "embedding-health --verify"
+        try:
+            provider = selected_embedding()
+        except ProviderError:
+            result.update(enrollment="unavailable", inference="unavailable", reason="provider_unavailable")
+            if args.enroll:
+                failure = "a valid managed embedding provider configuration is required"
+        else:
+            result["inference"] = "configured_unverified"
+            try:
+                if args.enroll:
+                    result["changed"] = enroll_empty(conn, provider)
+                    result["enrollment"] = "bound"
+                else:
+                    result["enrollment"] = enrollment_state(conn, provider.space)
+            except ManagedEnrollmentError as exc:
+                failure = str(exc)
+                result.update(
+                    enrollment="rebuild_required" if exc.reason == "rebuild_required" else "unavailable",
+                    reason=exc.reason,
+                )
+            except sqlite3.Error as exc:
+                failure = str(exc)
+                result.update(enrollment="unavailable", reason=_setup_sqlite_reason(exc))
+            if result["enrollment"] == "required":
+                result.update(reason="empty_store_unbound", next_command="init --enroll")
+            elif result["enrollment"] == "rebuild_required":
+                result.update(reason="rebuild_required", next_command="reembed --all --dry-run")
+    if args.json:
+        print(json.dumps(result))
+    if failure:
+        print(f"[zmem] init: {failure}", file=sys.stderr)
+        return 1
+    if not args.json:
+        print(f"[zmem] managed embedding space bound at {STORE_PATH}")
+    return 0
 
 
 def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
@@ -3961,7 +4067,11 @@ def main():
                                   default=False,
                                   help="emit the sorted proposal as JSON")
 
-    _add_parser("init", help="create the store if absent (idempotent)")
+    p_init = _add_parser("init", help="create the store if absent (idempotent)")
+    p_init.add_argument("--json", action="store_true", help="report storage and managed embedding setup")
+    p_init.add_argument(
+        "--enroll", action="store_true", help="bind an empty store to the configured managed embedding space",
+    )
 
     p_add = _add_parser("add", help="add a memory")
     p_add.add_argument("--namespace", required=True)
@@ -7544,6 +7654,7 @@ def main():
             _release_writer_lease(writer_lease)
             _release_writer_lease(open_lease)
 
+    init_setup = args.cmd == "init" and (args.json or args.enroll)
     try:
         open_lease = _acquire_open_lease(args.cmd)
         # Export snapshots need their writer lease before opening SQLite.
@@ -7567,7 +7678,7 @@ def main():
         else:
             conn = _connect_existing_store() if existing_only_evidence_write else connect()
         if not existing_only_evidence_write and not bounded_preview:
-            if defer_content_repair:
+            if defer_content_repair or init_setup:
                 _prepare_store(conn, track_content_norm=False)
             else:
                 _prepare_store(conn)
@@ -7576,6 +7687,8 @@ def main():
         # F-019 (swarm-pr-review round 2): the early lease/open failure
         # names the COMMAND that failed, so the operator knows what to
         # re-run; it is one line and exit 2, never a traceback.
+        if init_setup:
+            _setup_open_error(args, _setup_sqlite_reason(e))
         print(f"[zmem] {args.cmd}: {e}", file=sys.stderr)
         sys.exit(2)
     except BaseException:
@@ -7591,7 +7704,7 @@ def main():
     # their command targets — turning --dry-run into an empty preview and
     # --confirm into "no matching live rows found".
     if (args.cmd not in {"rekey-namespace", "rescan-secrets"}
-            and not existing_only_evidence_write and not defer_content_repair):
+            and not existing_only_evidence_write and not defer_content_repair and not init_setup):
         # rescan-secrets joins it (issue #181) as defense-in-depth: the
         # command early-dispatches above and never reaches this site, but if
         # that ever changes, a dry-run must not write and apply's write set
@@ -7654,6 +7767,7 @@ def main():
         # write. --dry-run is read-only by contract and must never block on —
         # or be blocked as — a writer.
         or (args.cmd == "reembed" and not args.dry_run)
+        or (args.cmd == "init" and args.enroll)
         # recall/recent/search DO write on the `--no-bump` path now that it records a
         # surface (issue #21), but they must NOT take a writer lease when passive:
         # the SubagentStart/UserPromptSubmit/prefetch hook fires at high fan-out, and
@@ -7693,6 +7807,8 @@ def main():
                 writer_lease = _acquire_writer_lease(args.cmd, open_lease=open_lease)
             except (RuntimeError, OSError) as e:
                 close_open_connection()
+                if init_setup:
+                    _setup_open_error(args, "writer_lease_unavailable", storage="initialized")
                 print(f"[zmem] {e}", file=sys.stderr)
                 sys.exit(2)
             except BaseException:
@@ -7701,6 +7817,8 @@ def main():
 
     try:
         if args.cmd == "init":
+            if init_setup:
+                sys.exit(_managed_init(conn, args))
             print(f"[zmem] store ready at {STORE_PATH}")
         elif args.cmd == "evidence":
             if args.evidence_cmd == "write":

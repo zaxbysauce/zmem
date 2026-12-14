@@ -200,17 +200,22 @@ def _embedding_coverage(conn: sqlite3.Connection, declared_dim: int, *,
     if sample_limit < 0 or sample_limit > 100:
         raise ValueError("sample_limit must be between 0 and 100")
 
+    # MATERIALIZED CTE hints require SQLite 3.35. Keep the query plan hints
+    # where supported while allowing the same census on older linked runtimes.
+    materialization_hint = (
+        "MATERIALIZED" if sqlite3.sqlite_version_info >= (3, 35, 0) else ""
+    )
     rows = conn.execute(
         "WITH "
-        " vector_keys AS MATERIALIZED (SELECT memory_id FROM memory_vec),"
-        " all_ids AS MATERIALIZED (SELECT id FROM memory),"
-        " active AS MATERIALIZED ("
+        f" vector_keys AS {materialization_hint} (SELECT memory_id FROM memory_vec),"
+        f" all_ids AS {materialization_hint} (SELECT id FROM memory),"
+        f" active AS {materialization_hint} ("
         "  SELECT id, embedding IS NOT NULL AS has_embedding,"
         "   CASE WHEN id IS NULL THEN 0 ELSE id IN (SELECT memory_id FROM vector_keys"
         "    WHERE memory_id IS NOT NULL) END AS has_key,"
         "   embedding IS NOT NULL AND length(embedding)<>? AS bad_dimension"
         "  FROM memory WHERE superseded_at IS NULL"
-        " ), orphan_keys AS MATERIALIZED ("
+        f" ), orphan_keys AS {materialization_hint} ("
         "  SELECT memory_id FROM vector_keys WHERE"
         "   memory_id IS NULL OR memory_id NOT IN "
         "    (SELECT id FROM all_ids WHERE id IS NOT NULL)"

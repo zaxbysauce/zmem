@@ -7,9 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Added
+## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
 
-- Local SQLite correction can require the observed memory revision and return the same successor on an identical retry (#612).
+### Features
+
+- Add managed SQLite setup status and explicit empty-store enrollment through
+  `store.py init --json` and `store.py init --enroll` (#610).
+- Add revision-checked corrections for local SQLite memories. A correction replaces the observed revision, preserves its predecessor, and returns the same successor when retried with the original operation ID (#612).
+- Expose opt-in `add_outcome` for CLI JSON, MCP, and Hermes. It distinguishes stored, folded, replayed, and unconfirmed writes while preserving the default response (#611).
+- Publish the active MCP operation map and report broker delivery and authority acknowledgements through bounded doctor diagnostics. Hermes checks advertised support before an explicit remote acknowledgement (#613, #615).
 - Serve the configured managed model space to consumers: the hub handshake and
   snapshot payloads carry a `provider_space` descriptor (plus the configured
   reranker's identity under `provider_space.reranker`, null when unconfigured),
@@ -26,18 +32,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   configured managed reranker as a distinct scored outcome; the arm record
   separates requested/enabled/executed/partial reranker state and names the
   executed identity only when scoring applied (#558).
-- Add opt-in response budgets and continuation cursors for interactive SQLite
-  list and recall. Bounded pages are previews and never update retrieval or
-  delivery counters (#620).
 
-### Changed
 - `store.py reembed --check` on a store whose native vector index is absent
   now prints a per-revision blob census marked `native_index_absent` and exits
   0; it previously refused with "memory_vec table/runtime is unavailable" and
   exited 2. Scripts that relied on exit 2 to detect a missing native index
   should match the `native_index_absent` marker instead (#558).
 
-### Fixed
+* **memory:** add bounded evidence preview pages ([#620](https://github.com/zaxbysauce/zmem/issues/620)) ([#640](https://github.com/zaxbysauce/zmem/issues/640)) ([ca8654d](https://github.com/zaxbysauce/zmem/commit/ca8654d37d57b773c062b691321783ebdaf635de))
+
+  Add opt-in response budgets and continuation cursors for interactive SQLite
+  list and recall. Bounded pages are previews and never update retrieval or
+  delivery counters (#620).
+
+### Bug Fixes
 
 - Default host-canary scratch stores use a temporary directory under the OS temp
   root and are removed on exit; explicit `--data-dir` locations are preserved.
@@ -48,17 +56,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Doctor skips Claude native-memory checks when Claude Code is absent, and warns
   about empty or incomplete host-cache release directories using each release's
   inventory (inventory limitations are disclosed in the diagnostic).
-- Auto-retain skips explicit instructions cut mid-sentence by a same-line
-  paste marker. A correction or decision survives through its last complete
-  sentence when that sentence qualifies on its own. An unpunctuated
-  same-line lead-in is treated as unfinished, and a period after an
-  abbreviation counts as a sentence end (#584).
-- Verify a closeout's session id against a session registry written on
+
+* **closeout:** verify the session id before recording a closeout ([#607](https://github.com/zaxbysauce/zmem/issues/607)) ([f02eb6e](https://github.com/zaxbysauce/zmem/commit/f02eb6eb40b227ec40f70b6b366c84b212702ecc))
+
+  Verify a closeout's session id against a session registry written on
   every host's own session start, so an id that never belonged to a
   session cannot record a closeout. The refusal names the remedy that
   works (restart or resume the session), and the Stop gate reports that
   cause instead of claiming receipts are missing, bounding the identity
   case at three blocks before it degrades to advisory.
+
 ## [0.169.1](https://github.com/zaxbysauce/zmem/compare/v0.169.0...v0.169.1) (2026-12-12)
 
 ### Bug Fixes

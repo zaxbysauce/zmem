@@ -209,6 +209,27 @@ def _identity(conn):
             "store_incarnation": str(rows.get("store_incarnation") or "")}
 
 
+def test_json_census_rejects_nonlocal_store_before_connect(monkeypatch, tmp_path, capsys):
+    import pytest
+
+    pytest.importorskip("sqlite_vec", reason="storelib CLI dependencies required")
+    sys.path.insert(0, str(SCRIPTS))
+    from storelib import cli
+
+    store_path = tmp_path / "blocked-store.sqlite"
+    connect = mock.Mock(side_effect=AssertionError("SQLite must not be opened"))
+    refuse = mock.Mock(side_effect=ValueError("refusing non-local store path"))
+    monkeypatch.setattr(cli, "STORE_PATH", store_path)
+    monkeypatch.setattr(cli.sqlite3, "connect", connect)
+    monkeypatch.setattr(cli._schema_host, "assert_local_fs", refuse)
+
+    assert cli._cmd_reembed_census_json() == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report == {"status": "unavailable", "reason": "refusing non-local store path"}
+    refuse.assert_called_once_with(store_path)
+    connect.assert_not_called()
+
+
 def test_coverage(tmp_path):
     path, env = _build(tmp_path)
     blob = struct.pack("<384f", *([0.125] * 384))
