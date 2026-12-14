@@ -29,6 +29,15 @@ def _entity_set(memory_id, content, tags, namespace):
     }
 
 
+def _add_replay(receipt, include_outcome):
+    # Keep the default receipt identical to what the database stored.
+    if include_outcome and receipt.get("status") == "committed":
+        response = receipt.get("response")
+        if isinstance(response, dict) and response.get("add_outcome_version") == 1:
+            return {**receipt, "response": {**response, "write_outcome": "replayed"}}
+    return receipt
+
+
 def write_add(authority, conn, deadline, principal, namespace, instance, operation, request):
     from storelib.prepared_embedding import VectorPreparationUnavailable, prepare_embedding
     from storelib.schema import now_iso
@@ -40,6 +49,7 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                    for tag in tags.split(","))):
         raise ValueError("reserved source reference or tag")
 
+    include_outcome = request.get("include_outcome") is True
     encoded = json.dumps([namespace, request], sort_keys=True, allow_nan=False)
     fingerprint = sha256(encoded.encode()).digest()
     key = (principal, namespace, instance, operation, fingerprint)
@@ -61,7 +71,7 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     begin_statement = "SELECT zmem_passive.begin_add_v1(%s,%s,%s,%s,%s)"
     existing = authority._fetch_json(conn, deadline, begin_statement, key)
     if existing.get("status") != "ready":
-        return existing
+        return _add_replay(existing, include_outcome)
     # Do not hold authority or scope locks while calling a model provider.
     # Admission below reacquires the locks and checks for an intervening replay.
     conn.rollback()
@@ -79,7 +89,7 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
              if embedding is not None else None)
     begun = authority._fetch_json(conn, deadline, begin_statement, key)
     if begun.get("status") != "ready":
-        return begun
+        return _add_replay(begun, include_outcome)
 
     notices = deque(maxlen=199)
     need_opposition_rows = write._TRIGGER_MARKER_RE.search(content) is not None
@@ -160,6 +170,10 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         outcome = "stored"
 
     response = {"result": outcome, "id": mid}
+    if include_outcome:
+        from storelib.add_outcome import describe_add
+
+        response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"]))
     if warnings:
         response["warnings"] = warnings
     return authority._fetch_json(conn, deadline,

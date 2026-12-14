@@ -893,8 +893,9 @@ class AgentWriteSurfaceParityTest(unittest.TestCase):
         self.assertIn('_write_response(r, ok_result="stored"', mcp)
         self.assertIn('_write_response(r, ok_result="updated"', mcp)
         self.assertIn(
-            '_structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id)',
-            hermes,
+            '_structured_write_response(r, ok_result="stored", capture_op_id=capture_op_id, '
+            'include_outcome=include_outcome)',
+            " ".join(hermes.split()),
         )
         self.assertIn('_structured_write_response(r, ok_result="updated")', hermes)
 

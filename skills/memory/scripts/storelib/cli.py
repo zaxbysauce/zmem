@@ -3910,6 +3910,8 @@ def main():
     p_add.add_argument("--capture-mode", default=None, choices=list(CAPTURE_MODES),
                        help="manual/reviewed keep the original text with warnings; "
                              "auto redacts likely secrets by default before writing")
+    p_add.add_argument("--include-outcome", action="store_true",
+                       help="include versioned write and fold details in --json output")
     p_add.add_argument("--capture-op-id", default=None,
                        help="stable UUID for an automatic local capture")
     p_add.add_argument("--capture-source-ts", default=None,
@@ -6125,6 +6127,9 @@ def main():
             and not (args.occurred_start and args.occurred_end)):
         ap.error("--type event requires --occurred-start and --occurred-end")
 
+    if args.cmd == "add" and args.include_outcome and not args.json:
+        ap.error("add --include-outcome requires --json")
+
     # Issue #289 (T-10): in remote mode (ZMEM_REMOTE_URL set) the gate
     # routes the user-facing subcommands through the fleet backend (op
     # queue for writes, hub MCP tools for reads), keeps the verified
@@ -8002,12 +8007,18 @@ def main():
                     # writer's envelope shape ({"ok": true, "id": ...}) so the
                     # frozen certification drivers can assert success —
                     # additive, existing keys and their order are unchanged.
-                    print(json.dumps({
+                    payload = {
                         "ok": True,
                         "id": str(res),
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
-                    }))
+                    }
+                    if args.include_outcome:
+                        from storelib.add_outcome import describe_add
+
+                        payload.update(describe_add(deduped=res.deduped, exact=res.fold_exact,
+                                                    replayed=res.replayed))
+                    print(json.dumps(payload))
             except capture_write.QueuedCapture as exc:
                 if args.json:
                     print(json.dumps({"ok": True, "result": "queued", "op_id": exc.op_id}))
