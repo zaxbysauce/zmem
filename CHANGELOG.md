@@ -5,6 +5,18 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
+
+
+### Features
+
+* **memory:** add bounded evidence preview pages ([#620](https://github.com/zaxbysauce/zmem/issues/620)) ([#640](https://github.com/zaxbysauce/zmem/issues/640)) ([ca8654d](https://github.com/zaxbysauce/zmem/commit/ca8654d37d57b773c062b691321783ebdaf635de))
+
+
+### Bug Fixes
+
+* **closeout:** verify the session id before recording a closeout ([#607](https://github.com/zaxbysauce/zmem/issues/607)) ([f02eb6e](https://github.com/zaxbysauce/zmem/commit/f02eb6eb40b227ec40f70b6b366c84b212702ecc))
+
 ## [Unreleased]
 
 ### Added
