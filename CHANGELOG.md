@@ -8,6 +8,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Added
+
+- Local SQLite correction can require the observed memory revision and return the same successor on an identical retry (#612).
 - Serve the configured managed model space to consumers: the hub handshake and
   snapshot payloads carry a `provider_space` descriptor (plus the configured
   reranker's identity under `provider_space.reranker`, null when unconfigured),
