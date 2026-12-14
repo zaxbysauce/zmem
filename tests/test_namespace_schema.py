@@ -17,6 +17,7 @@ Run: python tests/test_namespace_schema.py
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import ast
 import sys
 import importlib.util
 import json
@@ -399,17 +400,18 @@ class McpServerNamespaceDocsStayCorrectTest(unittest.TestCase):
         all namespaces' and must NOT claim 'user:global' searches all namespaces.
         Scoped to the recall function's own docstring (NOT a whole-file
         substring, which would pass even if the recall docstring regressed)."""
-        # Isolate the recall function definition + its docstring window.
-        self.assertIn("def recall(", self.src)
-        recall_start = self.src.index("def recall(")
-        # v13 (issue #65): the docstring grew (scoped-token notes); keep the
-        # window generous so the closing triple-quote stays inside it.
-        recall_block = self.src[recall_start:recall_start + 2400]
-        # The docstring is the first triple-quoted span after the def.
-        self.assertIn('"""', recall_block)
-        ds_start = recall_block.index('"""')
-        ds_end = recall_block.index('"""', ds_start + 3)
-        recall_docstring = recall_block[ds_start + 3:ds_end]
+        # Parse and isolate the actual async recall definition. Source slicing
+        # can begin at a decorator-adjacent substring and truncate its docstring
+        # as the function grows, producing a false CI failure.
+        tree = ast.parse(self.src)
+        recall_defs = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "recall"
+        ]
+        self.assertEqual(len(recall_defs), 1, "expected exactly one recall tool")
+        recall_docstring = ast.get_docstring(recall_defs[0])
+        self.assertIsNotNone(recall_docstring)
         # '*' is presented as the all-namespaces path.
         self.assertIn("namespace='*'", recall_docstring)
         self.assertIn("all namespaces", recall_docstring)

@@ -7,6 +7,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Add opt-in response budgets and continuation cursors for interactive SQLite
+  list and recall. Bounded pages are previews and never update retrieval or
+  delivery counters (#620).
+
 ### Fixed
 
 - Knowledge captures verify generated embeddings against an existing vector
