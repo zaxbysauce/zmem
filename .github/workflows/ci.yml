@@ -418,6 +418,22 @@ jobs:
         # Local: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
         run: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
 
+      - name: Product capability, delivery, and Hermes ACK contracts
+        timeout-minutes: 5
+        shell: bash
+        run: >-
+          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short
+          tests/test_product_capability.py::test_advertise
+          tests/test_product_capability.py::test_retry
+          tests/test_product_capability.py::test_compat
+          tests/test_product_delivery.py::test_states
+          tests/test_product_delivery.py::test_confirm
+          tests/test_product_delivery.py::test_explain
+          tests/test_product_delivery.py::test_delivery_cli_validation_and_missing_support
+          tests/test_product_hermes.py::test_modes
+          tests/test_product_hermes.py::test_local
+          tests/test_product_hermes.py::test_remote
+
       - name: Run Python test suites
         shell: bash
         run: |

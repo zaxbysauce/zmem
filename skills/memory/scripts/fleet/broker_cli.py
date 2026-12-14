@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 _MAX_HOOK_INPUT_BYTES = 256 * 1024  # Same input cap as hooks/zmem-launch.js.
@@ -62,10 +63,17 @@ def main(argv: list[str]) -> int:
         payload = {}
 
     output_attempted = False
+    output_flushed = False
+    pending_observation: Callable[[], None] | None = None
+
+    def defer_observation(observation: Callable[[], None]) -> None:
+        nonlocal pending_observation
+        pending_observation = observation
 
     def write_envelope(envelope: dict[str, str]) -> bool:
-        nonlocal output_attempted
+        nonlocal output_attempted, output_flushed
         output_attempted = True
+        output_flushed = False
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):  # noqa: BLE001 - best effort
@@ -75,16 +83,20 @@ def main(argv: list[str]) -> int:
         # already neutralized fence markers inside the payload text.
         sys.stdout.write("<<<ZMEM_JSON>>>" + body + "<<<END>>>\n")
         sys.stdout.flush()
+        output_flushed = True
         return await_delivery and sys.stdin.buffer.read(1) == b"1"
 
     try:
         envelope = broker.handle_event(
-            event, payload, output_callback=write_envelope)
+            event, payload, output_callback=write_envelope,
+            defer_observation=defer_observation)
     except Exception as exc:  # noqa: BLE001 - the hook contract is fail-open
         print(f"broker_cli: broker failure: {exc}", file=sys.stderr)
         envelope = {"additionalContext": ""}
     if not output_attempted:
         write_envelope(envelope)
+    if output_flushed and pending_observation is not None:
+        pending_observation()
     return 0
 
 

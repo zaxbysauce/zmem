@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-from fleet import broker, broker_cli, snapshot  # noqa: E402
+from fleet import broker, broker_cli, delivery_status, snapshot  # noqa: E402
 
 
 class _ReservedRead:
@@ -109,7 +109,7 @@ def test_broker_cli_does_not_write_callback_output_twice(monkeypatch):
         buffer=io.BytesIO(b"{}")))
     monkeypatch.setattr(broker_cli.sys, "stdout", stdout)
 
-    def handle_event(_event, _payload, *, output_callback):
+    def handle_event(_event, _payload, *, output_callback, defer_observation):
         output_callback(expected)
         return expected
 
@@ -117,6 +117,29 @@ def test_broker_cli_does_not_write_callback_output_twice(monkeypatch):
     assert broker_cli.main(["broker_cli", "UserPromptSubmit"]) == 0
     assert stdout.getvalue().count("<<<ZMEM_JSON>>>") == 1
     assert '"additionalContext": "rendered"' in stdout.getvalue()
+
+
+def test_broker_cli_skips_observation_when_envelope_flush_fails(monkeypatch):
+    events: list[tuple[str, object]] = []
+    _patch_read(monkeypatch, events, "memory text")
+    monkeypatch.setenv(broker.REMOTE_URL_ENV, "http://hub")
+    payload = b'{"session_id":"session-1"}'
+    observed = []
+
+    class FailedFlush(io.StringIO):
+        def flush(self):
+            raise OSError("host output failed")
+
+    stdout = FailedFlush()
+    monkeypatch.setattr(broker_cli.sys, "stdin", SimpleNamespace(
+        buffer=io.BytesIO(str(len(payload)).encode() + b"\n" + payload + b"1")))
+    monkeypatch.setattr(broker_cli.sys, "stdout", stdout)
+    monkeypatch.setattr(delivery_status, "write", lambda *args, **kwargs: observed.append(args))
+
+    assert broker_cli.main(["broker_cli", "UserPromptSubmit", "--await-delivery"]) == 0
+    assert "memory text" in stdout.getvalue()
+    assert observed == []
+    assert events == []
 
 
 @pytest.mark.parametrize("answer", [b"1", b"0", b""])
