@@ -1054,6 +1054,98 @@ class CanaryHelperUnitTest(unittest.TestCase):
             encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
 
+    def test_content_that_is_not_a_delivery_row_is_not_delivery(self):
+        # Implementation review IR-3: a fresh ledger-shaped file with content
+        # that is not a delivered-memory row must not be delivery evidence.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-not-rows")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        decisions = data_dir / "zmem-decisions.log"
+        stem = "a" * 32
+        for name, body, expected in (
+                ("%s.ledger.seg.%s" % (stem, "b" * 32), "not-json\n", False),
+                ("%s.ledger.seg.%s" % (stem, "c" * 32), '{"id": "m1"}\nbroken\n', False),
+                ("%s.ledger.seg.%s" % (stem, "d" * 32), '"a bare string"\n', False),
+                ("%s.ledger.seg.%s" % (stem, "e" * 32), '{"id": "m1"}\r\n', True),
+                ("%s.ledger" % stem, '{"entries": ["not an object"]}', False),
+                ("%s.ledger" % ("f" * 32), '{"entries": [{}], "extra": 1}', True),
+        ):
+            path = ops / name
+            path.write_bytes(body.encode("utf-8"))
+            with self.subTest(name=name[-6:]):
+                # An empty baseline: the file is new, so freshness alone
+                # must not carry it.
+                self.assertEqual(mod._holds_delivery(path), expected)
+                self.assertEqual(
+                    mod._delivery_evidence(data_dir, decisions, 0, {}), expected)
+                path.unlink()
+
+    def test_hermes_gateway_probe_stops_its_harness_on_every_early_return(self):
+        # Plan-critic PC-5, carried to the implementation review: each early
+        # return of the gateway probe releases the gateway process it started.
+        mod = self._load()
+        fake_hermes = FakeExecutable("hermes", b"#!/bin/sh\n", b"Hermes 0.21.1\n")
+        root = fake_hermes.path.parent
+        head = "cdf4c76" + "0" * 32
+        probes = []
+
+        def runner(argv, *, input_bytes, env, cwd, deadline_s, deadline=None):
+            argv = [str(a) for a in argv]
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, fake_hermes.version, b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, head, b"")
+            probes.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        class Harness:
+            def __init__(self, start=True, inject=None):
+                self.starts, self.stops = 0, 0
+                self._start, self._inject = start, inject
+
+            def start(self, argv, env, cwd):
+                self.starts += 1
+                return self._start
+
+            def inject_event(self, payload):
+                if self._inject is not None:
+                    raise self._inject
+
+            def stop(self):
+                self.stops += 1
+
+        cases = (
+            ("hermes-gateway", Harness(start=False), "gateway-start-failed"),
+            ("hermes-gateway", Harness(inject=OSError("stdin closed")),
+             "gateway-inject-unsupported"),
+        )
+        for index, (lane, harness, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                data_dir = self._data_dir("hermes-gateway-stop-%d" % index)
+                result = mod.run_hermes_lane(
+                    lane, root, data_dir, "cdf4c76", None,
+                    command_runner=runner, gateway_harness=harness)
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(harness.starts, 1)
+                self.assertEqual(harness.stops, 1)
+        self.assertEqual(len(probes), 0)
+
+        # The chat probes start no gateway process at all: a deadline and a
+        # nonzero exit leave nothing running to stop.
+        def stalling(argv, **kwargs):
+            if "chat" in argv:
+                return None
+            return runner(argv, **kwargs)
+
+        for index, (stand, reason) in enumerate((
+                (stalling, "deadline"), (runner, "hermes-delivery-unverified"))):
+            data_dir = self._data_dir("hermes-chat-exit-%d" % index)
+            result = mod.run_hermes_lane(
+                "hermes-provider-mode", root, data_dir, "cdf4c76", None,
+                command_runner=stand)
+            self.assertEqual(result["reason"], reason, result)
+
     def test_telemetry_alone_is_not_hermes_delivery(self):
         # Plan-critic PC-25 and PC-26: a Hermes probe that reaches no delivery
         # path still writes under ops/ and to the decision log. The session

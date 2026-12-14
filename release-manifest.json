@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2eeabfa426cd0415b0449d02bcd17c236336ca3099d5e22be6390b4440603afb",
+  "digest": "5a33679b4f69fcdd846940ba44341dd18d188d96f77a87caf5f3009afb10269f",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -88,7 +88,7 @@
     "scripts/fleet/serve-status-classify.sh": "0529bbe8f947bf84b2018b189a4693bf661aa2f6e7f3e20d214ac1ddd969dc49",
     "scripts/fleet/serve-status-lib.ps1": "a3b2756754548a6673be830da7d8afd9b9e54cf92696decfa83175b0ef652f28",
     "scripts/generate_canary_fixtures.py": "382467197fdb868ae31f982980750c45103e8b873a897083388f5231427e1b22",
-    "scripts/host_canary.py": "e22a275ced7426398edc91f20f9cd76b672dc3d9105c5ad2497278a9d480c940",
+    "scripts/host_canary.py": "c6c3f2522fb4ff9c22c69c128ebb3307cfe5fafa491586fc924e4f6926b98ff0",
     "scripts/host_evidence_guard.py": "9fc902c385c5df1d41ada417eeb6049f45096585c43aa4661a22c6adae54d870",
     "scripts/host_registry.py": "f6beab143eeec65f7d16f0a3cac2bd2b6436656ab38e84175088e3051511dd8e",
     "scripts/ingest_harvest.py": "830666cf0aa033ac6bbb03fdb5ba53831b70079c7677251f823ab5239e8121d3",
@@ -113,7 +113,7 @@
     "skills/memory/scripts/correction_queue.py": "643b99aec9a261912c2a01c2b3037496b1507fd20ace6a7573bae541a929e496",
     "skills/memory/scripts/corrections.py": "4e81998568b2ecf25f36a804ea862efdbb3dbbbf87f8f4d5e5ee6afa34e4caaf",
     "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
-    "skills/memory/scripts/doctor.py": "80bb302f87b1b71f77399a45a7651c510c39ea76ac7e339bd910aef352e39caf",
+    "skills/memory/scripts/doctor.py": "5450e94b93c01452c8dd51fe19f6cd89458b7698288770d07e83ac82280493ca",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "502946b4b10640cb1631cd7f2b7a216004e5ccb75e347ff9ccd8afb6b04942ee",
     "skills/memory/scripts/embedding_client.py": "e248763259d36bebade0792c0d4909a3069f9dfb8d9b6248a77b316f8f62777c",

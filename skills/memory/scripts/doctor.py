@@ -3196,7 +3196,10 @@ def _describe_entry(entry: object) -> tuple:
             False,
         )
     except OSError:
-        return (entry.name, False, False, True, True)
+        # Not a link and not missing: only the fifth field is set, so the
+        # consumer reaches its "unreadable" branch instead of reading the
+        # entry as absent and the release as incomplete.
+        return (entry.name, False, False, False, True)
 
 
 def _fold_name(name: str) -> str:
@@ -3276,22 +3279,22 @@ def _check_release_directories(home: Path) -> dict:
     or ``unchecked``. A path that could not be inspected is never reported as
     absent, and never lets the check skip or pass."""
     config_dir, resolve_error = _effective_claude_config_dir(home)
-    if resolve_error is not None:
-        return _check(
-            "release-directories", "warn",
-            "CLAUDE_CONFIG_DIR could not be resolved to a path; the Claude "
-            "plugin cache was not inspected.",
-            offending=[{"host": "claude", "path": None, "version": None,
-                         "kind": "unreadable",
-                         "reason": f"configuration root unresolvable: {resolve_error}"}],
-            complete_count=0, complete=[],
-        )
-    roots = (
-        ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
-        ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"),
-        ("zcode", Path(home) / ".zcode" / "cli" / "plugins" / "cache" / "zmem" / "zmem"),
-    )
     findings: list[dict] = []
+    if resolve_error is not None:
+        # Only the Claude root is withheld. The Codex and ZCode caches do not
+        # depend on it and are still inspected, so a finding there is not
+        # hidden behind a Claude configuration problem.
+        findings.append({"host": "claude", "path": None, "version": None,
+                         "kind": "unreadable",
+                         "reason": f"configuration root unresolvable: {resolve_error}"})
+    roots = [
+        ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
+    ]
+    if resolve_error is None:
+        roots.append(
+            ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"))
+    roots.append(
+        ("zcode", Path(home) / ".zcode" / "cli" / "plugins" / "cache" / "zmem" / "zmem"))
     complete: list[dict] = []
     existing_roots = []
     for host_name, root in roots:

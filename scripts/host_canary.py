@@ -1842,20 +1842,34 @@ _DELIVERY_SEGMENT_NAME = re.compile(r"^[0-9a-f]{32}\.ledger\.seg\.[0-9a-f]+$")
 _INJECTED_DECISION = re.compile(r"zmem-hook status=injected (?![^\n]*\bids=\[\])")
 
 
+def _is_row(line):
+    """A delivery-ledger line is a JSON object. Anything else (plain text, a
+    torn write, a bare scalar) is not a delivered-memory row."""
+    try:
+        return isinstance(json.loads(line), dict)
+    except (UnicodeError, ValueError):
+        return False
+
+
 def _holds_delivery(path):
     """True when an ops/ file is a delivery ledger holding at least one
-    delivered memory row. The base ledger is the JSON object the compactor
-    writes (``{"entries": [...]}``, see delivery_ledger._load_entries)."""
+    delivered memory row. A segment is JSONL, one object per line; the base
+    ledger is the JSON object the compactor writes (``{"entries": [...]}``,
+    see delivery_ledger._load_entries). A file that merely has content is
+    not a ledger: every non-blank line of a segment, and every entry of a
+    base ledger, must be an object."""
     try:
         name = path.name
         if _DELIVERY_SEGMENT_NAME.match(name):
             with path.open("rb") as handle:
-                return any(line.strip() for line in handle)
+                lines = [line.strip() for line in handle
+                         if line.strip()]
+            return bool(lines) and all(_is_row(line) for line in lines)
         if _DELIVERY_LEDGER_NAME.match(name):
             ledger = json.loads(path.read_text(encoding="utf-8"))
-            return (isinstance(ledger, dict)
-                    and isinstance(ledger.get("entries"), list)
-                    and len(ledger["entries"]) > 0)
+            entries = ledger.get("entries") if isinstance(ledger, dict) else None
+            return (isinstance(entries, list) and len(entries) > 0
+                    and all(isinstance(entry, dict) for entry in entries))
     except (OSError, UnicodeError, ValueError):
         pass
     return False

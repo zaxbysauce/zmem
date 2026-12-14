@@ -89,6 +89,9 @@ class DoctorPathProbesTest(unittest.TestCase):
         # value expands to a drive-relative path. The raise is injected at the
         # primitive so the test holds on both.
         error = RuntimeError("Could not determine home directory.")
+        # An empty Codex release that does not depend on the Claude root:
+        # it must still be reported while the Claude root is withheld.
+        (self._codex() / "0.0.1-empty").mkdir()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "~nobody/probe"}), \
                 mock.patch.object(Path, "expanduser", side_effect=error):
             path, reported = doctor._effective_claude_config_dir(self.home)
@@ -98,19 +101,83 @@ class DoctorPathProbesTest(unittest.TestCase):
         self.assertEqual(path, Path("~nobody/probe"))
         self.assertIn("RuntimeError", reported)
         self.assertEqual(release["status"], "warn", release)
-        self.assertIn("could not be resolved", release["summary"])
-        self.assertEqual(self._kinds(release), ["unreadable"])
+        by_host = {(finding["host"], finding["kind"]) for finding
+                   in release["details"]["offending"]}
+        self.assertEqual(by_host, {("claude", "unreadable"),
+                                   ("codex", "empty")}, release)
+        claude = [finding for finding in release["details"]["offending"]
+                  if finding["host"] == "claude"]
+        self.assertIn("configuration root unresolvable", claude[0]["reason"])
+        self.assertTrue(any("read access" in note and "CLAUDE_CONFIG_DIR" in note
+                            for note in doctor._recommendations([release])),
+                        doctor._recommendations([release]))
         self.assertEqual(native["status"], "warn", native)
         self.assertEqual(native["details"]["error"], reported)
         # Retention has always passed rather than warned; it must not skip.
         self.assertEqual(retention["status"], "pass", retention)
         self.assertIn("could not be resolved", retention["summary"])
         self.assertEqual(retention["details"]["error"], reported)
-        # The advice follows the finding: nothing was established as broken.
+        # The advice follows each finding: the Claude root was not established
+        # as broken, so its advice is access repair; the empty Codex release
+        # was, so it is advised for removal and named as Codex.
         notes = doctor._recommendations([release])
         self.assertTrue(any("read access" in note and "CLAUDE_CONFIG_DIR" in note
                             for note in notes), notes)
-        self.assertFalse(any("remove the directory" in note for note in notes), notes)
+        removal = [note for note in notes if "remove the directory" in note]
+        self.assertTrue(removal, notes)
+        # The advice is general; the finding it answers names the directory.
+        self.assertTrue(all(finding.get("path") for finding
+                            in release["details"]["offending"]
+                            if finding["kind"] == "empty"), release)
+
+    def test_entry_whose_type_cannot_be_read_is_unreadable_not_missing(self):
+        # Implementation review IR-1: one listing entry whose stat fails
+        # (the others are readable) must be "unreadable", never "missing",
+        # or the release reads as incomplete and is advised for removal.
+        release = self._release("0.170.0")
+        scripts = release / SCRIPTS_DIR
+        victim = next(path.name for path in scripts.iterdir() if path.is_file())
+        real_scandir = os.scandir
+
+        class Denied:
+            def __init__(self, entry):
+                self._entry = entry
+
+            def __getattr__(self, name):
+                return getattr(self._entry, name)
+
+            def stat(self, *args, **kwargs):
+                raise PermissionError("entry denied")
+
+        class Listing:
+            def __init__(self, entries):
+                self._entries = entries
+
+            def __enter__(self):
+                return iter(self._entries)
+
+            def __exit__(self, *exc):
+                return False
+
+        def scandir(path="."):
+            with real_scandir(path) as entries:
+                listing = list(entries)
+            if os.path.normcase(os.fsdecode(os.fspath(path))) != _key(scripts):
+                return Listing(listing)
+            return Listing([Denied(entry) if entry.name == victim else entry
+                            for entry in listing])
+
+        with mock.patch.object(doctor.os, "scandir", scandir):
+            check = self._release_check()
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn(victim, str(check["details"]["offending"]))
+        self.assertNotIn("incomplete", self._kinds(check))
+        self.assertTrue(all(kind == "unreadable" for kind in self._kinds(check)),
+                        check)
+        self.assertFalse(any("remove the directory" in note
+                             for note in doctor._recommendations([check])))
+        check = self._release_check()
+        self.assertEqual(check["status"], "pass", check)
 
     def test_build_report_completes_with_unresolvable_override(self):
         # PC-18: the whole report must be produced, not only the helper result.

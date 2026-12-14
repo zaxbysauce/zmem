@@ -126,6 +126,54 @@ class CanaryScratchDefaultTest(unittest.TestCase):
                 else:
                     os.environ[key] = old[key]
 
+    def test_hermes_lanes_that_return_early_clean_up_their_scratch(self):
+        # Plan-critic PC-5, carried to the implementation review: a Hermes
+        # lane that returns before any probe (no executable, so skip; an
+        # unusable executable, so a measurement failure) leaves no scratch
+        # directory behind. The lane's own copies live under that directory.
+        module = _load_canary()
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_CONFIG_DIR")}
+        env.update({
+            "HOME": str(self.tmp / "home"),
+            "USERPROFILE": str(self.tmp / "home"),
+            "TMPDIR": str(self.temp_root),
+            "TEMP": str(self.temp_root),
+            "TMP": str(self.temp_root),
+            "ZMEM_STORE": str(self.tmp / "decoy.sqlite"),
+            "ZMEM_DATA": str(self.tmp / "decoy-data"),
+            "ZMEM_MODELS_DIR": str(self.tmp / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        })
+        absent = self.tmp / "no-hermes"
+        unusable = self.tmp / "bad-hermes"
+        unusable.mkdir()
+        (unusable / "hermes").write_bytes(b"not an executable\n")
+        old = {k: os.environ.get(k) for k in env}
+        codes = []
+        try:
+            os.environ.update(env)
+            with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+                for lane, root in (("hermes-gateway", absent),
+                                   ("hermes-provider-mode", absent),
+                                   ("hermes-compat-mode", absent),
+                                   ("hermes-gateway", unusable),
+                                   ("hermes-provider-mode", unusable)):
+                    codes.append(module.main(
+                        ["--host", "hermes", "--lane", lane,
+                         "--hermes-root", str(root)]))
+        finally:
+            for key in env:
+                if old[key] is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = old[key]
+        self.assertTrue(codes)
+        self.assertFalse(any(path.name.startswith(("zmem-lane-", "zmem-canary-"))
+                             for path in self.temp_root.iterdir()),
+                         sorted(path.name for path in self.temp_root.iterdir()))
+        self.assertEqual(self.repo_tmp.exists(), self.repo_tmp_existed)
+
     def test_cleanup_failure_is_best_effort(self):
         module = _load_canary()
         data_dir = self.temp_root / "cleanup-failure"
