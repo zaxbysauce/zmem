@@ -454,9 +454,11 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         outside = self.tmp / "outside-target"
         shutil.copyfile(target, outside)
         target.unlink()
+        if not hasattr(os, "symlink"):
+            self.skipTest("this host has no symbolic links")
         try:
             os.symlink(outside, target)
-        except (OSError, NotImplementedError):
+        except OSError:
             self.skipTest("symbolic links are not permitted on this host")
         check = self._check(self._checks())
         self.assertEqual(check["status"], "warn", check)
