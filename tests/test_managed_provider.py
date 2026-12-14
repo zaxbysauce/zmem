@@ -696,7 +696,9 @@ def test_managed_blas_default_is_standalone_only(monkeypatch, run_name, existing
 
     monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
     if existing is None:
-        monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+        # Register restoration even when the real CLI sets an initially absent key.
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", "fixture-sentinel")
+        monkeypatch.delenv("OPENBLAS_NUM_THREADS")
     else:
         monkeypatch.setenv("OPENBLAS_NUM_THREADS", existing)
     monkeypatch.setattr(sys, "path", list(sys.path))
