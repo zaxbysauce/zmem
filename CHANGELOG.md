@@ -5,25 +5,7 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
-
-
-### Features
-
-* **memory:** add bounded evidence preview pages ([#620](https://github.com/zaxbysauce/zmem/issues/620)) ([#640](https://github.com/zaxbysauce/zmem/issues/640)) ([ca8654d](https://github.com/zaxbysauce/zmem/commit/ca8654d37d57b773c062b691321783ebdaf635de))
-
-
-### Bug Fixes
-
-* **closeout:** verify the session id before recording a closeout ([#607](https://github.com/zaxbysauce/zmem/issues/607)) ([f02eb6e](https://github.com/zaxbysauce/zmem/commit/f02eb6eb40b227ec40f70b6b366c84b212702ecc))
-
 ## [Unreleased]
-
-### Added
-
-- Add opt-in response budgets and continuation cursors for interactive SQLite
-  list and recall. Bounded pages are previews and never update retrieval or
-  delivery counters (#620).
 
 ### Fixed
 
@@ -32,12 +14,28 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   sentence when that sentence qualifies on its own. An unpunctuated
   same-line lead-in is treated as unfinished, and a period after an
   abbreviation counts as a sentence end (#584).
-- Verify a closeout's session id against a session registry written on
+
+## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
+
+### Features
+
+* **memory:** add bounded evidence preview pages ([#620](https://github.com/zaxbysauce/zmem/issues/620)) ([#640](https://github.com/zaxbysauce/zmem/issues/640)) ([ca8654d](https://github.com/zaxbysauce/zmem/commit/ca8654d37d57b773c062b691321783ebdaf635de))
+
+  Add opt-in response budgets and continuation cursors for interactive SQLite
+  list and recall. Bounded pages are previews and never update retrieval or
+  delivery counters (#620).
+
+### Bug Fixes
+
+* **closeout:** verify the session id before recording a closeout ([#607](https://github.com/zaxbysauce/zmem/issues/607)) ([f02eb6e](https://github.com/zaxbysauce/zmem/commit/f02eb6eb40b227ec40f70b6b366c84b212702ecc))
+
+  Verify a closeout's session id against a session registry written on
   every host's own session start, so an id that never belonged to a
   session cannot record a closeout. The refusal names the remedy that
   works (restart or resume the session), and the Stop gate reports that
   cause instead of claiming receipts are missing, bounding the identity
   case at three blocks before it degrades to advisory.
+
 ## [0.169.1](https://github.com/zaxbysauce/zmem/compare/v0.169.0...v0.169.1) (2026-12-12)
 
 ### Bug Fixes
