@@ -76,8 +76,16 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
             report = json.loads(report_path.read_text(encoding="utf-8"))
             arms = report["arms"]
             self.assertEqual(set(arms), {"lexical", "hybrid", "matched", "multihop"})
-            self.assertEqual(arms["hybrid"]["status"], "unavailable")
-            self.assertTrue(arms["hybrid"]["unavailable_reason"])
+            # Issue #558: without --model-dir the hybrid arm defaults to the
+            # registered artifact-free fake profile, so the hermetic run now
+            # executes all four arms instead of degrading hybrid to
+            # unavailable (executed identity reported per arm).
+            self.assertEqual(arms["hybrid"]["status"], "available")
+            self.assertEqual(arms["hybrid"]["embedding_profile"], "fake")
+            # The fake profile is placeholder vectors, not a semantic ranking.
+            self.assertIs(arms["hybrid"]["semantic"], False)
+            self.assertIs(arms["lexical"]["semantic"], False)
+            self.assertIsNone(arms["hybrid"].get("unavailable_reason"))
             self.assertEqual(arms["multihop"]["status"], "available")
             # The one gold row requires both distinct dialogue turns, so a true
             # strict evidence score demonstrates that both parts were retrieved.
@@ -111,6 +119,120 @@ class LocomoComparisonFeedbackTests(unittest.TestCase):
             self.assertIn("LoCoMo lexical comparison worker timed out after 300 seconds", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
             self.assertFalse(report_path.exists())
+
+    def _run_main_expecting_error(self, extra: list[str]) -> str:
+        with tempfile.TemporaryDirectory(prefix="zmem-comparison-flags-") as scratch:
+            scratch_path = Path(scratch)
+            input_path = scratch_path / "explicit-two-part.json"
+            input_path.write_text(json.dumps(_explicit_two_part_fixture()), encoding="utf-8")
+            argv = [
+                str(ROOT / "scripts" / "eval_locomo.py"),
+                "--input", str(input_path),
+                "--out", str(scratch_path / "report.json"),
+                *extra,
+            ]
+            stderr = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch("scripts.eval_locomo_store.subprocess.run") as run_mock,
+                contextlib.redirect_stderr(stderr),
+            ):
+                returncode = eval_locomo.main()
+            self.assertEqual(returncode, 2, msg=stderr.getvalue())
+            run_mock.assert_not_called()
+            self.assertFalse((scratch_path / "report.json").exists())
+            return stderr.getvalue()
+
+    def test_rerank_and_profile_require_compare_multihop(self) -> None:
+        for extra in (["--rerank"], ["--embedding-profile", "fake"]):
+            message = self._run_main_expecting_error(extra)
+            self.assertIn("require --compare-multihop", message)
+
+    def test_unknown_embedding_profile_is_rejected_in_the_parent(self) -> None:
+        message = self._run_main_expecting_error(
+            ["--compare-multihop", "--embedding-profile", "no-such-profile"])
+        self.assertIn("unknown embedding profile", message)
+
+    def test_provider_token_env_names_parse_like_the_provider_loader(self) -> None:
+        """A UTF-8 BOM config (accepted by managed_provider) still yields its
+        token_env names; an oversize config yields none."""
+        with tempfile.TemporaryDirectory(prefix="zmem-comparison-bom-") as scratch:
+            config = Path(scratch) / "provider.json"
+            config.write_bytes(b"\xef\xbb\xbf" + json.dumps({
+                "version": 1,
+                "embedding": {"backend": {"token_env": "ZMEM_BOM_EMBED"}},
+                "reranking": {"backend": {"token_env": "ZMEM_BOM_RERANK"}},
+            }).encode("utf-8"))
+            self.assertEqual(
+                sorted(eval_locomo_store._provider_token_env_names(str(config))),
+                ["ZMEM_BOM_EMBED", "ZMEM_BOM_RERANK"])
+            # Valid JSON that names a token but exceeds the 32768-byte bound,
+            # so only the size guard (not a parse failure) can empty it.
+            config.write_bytes(json.dumps({
+                "version": 1,
+                "pad": "x" * 32768,
+                "embedding": {"backend": {"token_env": "ZMEM_BOM_EMBED"}},
+            }).encode("utf-8"))
+            self.assertEqual(
+                eval_locomo_store._provider_token_env_names(str(config)), [])
+
+    def test_provider_token_env_survives_the_zmem_env_strip(self) -> None:
+        """A ZMEM_-prefixed token_env named by the provider config is carried
+        into the child environment; unrelated ZMEM_ variables are not."""
+        with tempfile.TemporaryDirectory(prefix="zmem-comparison-token-") as scratch:
+            config = Path(scratch) / "provider.json"
+            config.write_text(json.dumps({
+                "version": 1,
+                "embedding": {"backend": {"device": "remote",
+                                          "token_env": "ZMEM_TEST_EMBED_TOKEN"},
+                              "fallback": None},
+                "reranking": {"backend": {"device": "remote",
+                                          "token_env": "ZMEM_TEST_RERANK_TOKEN"},
+                              "fallback": None},
+            }), encoding="utf-8")
+            names = eval_locomo_store._provider_token_env_names(str(config))
+            self.assertEqual(
+                sorted(names), ["ZMEM_TEST_EMBED_TOKEN", "ZMEM_TEST_RERANK_TOKEN"])
+            self.assertEqual(
+                eval_locomo_store._provider_token_env_names(str(config) + ".missing"), [])
+            probe = (
+                "import os, sys, json\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from importlib.abc import MetaPathFinder\n"
+                "class Seen(Exception): pass\n"
+                "class Finder(MetaPathFinder):\n"
+                "    def find_spec(self, name, path, target=None):\n"
+                "        if name == 'embed_profiles':\n"
+                "            raise Seen(json.dumps([os.environ.get('ZMEM_TEST_EMBED_TOKEN'),\n"
+                "                os.environ.get('ZMEM_TEST_RERANK_TOKEN'),\n"
+                "                os.environ.get('ZMEM_UNRELATED')]))\n"
+                "sys.meta_path.insert(0, Finder())\n"
+                "from scripts import eval_locomo_store as store\n"
+                "try:\n"
+                "    store.retrieve([], [], 5, comparison_arm='hybrid', token_budget=512,\n"
+                "                   embedding_profile='managed', rerank=True)\n"
+                "except Seen as exc:\n"
+                "    print('SEEN' + str(exc))\n"
+                "print('AFTER' + json.dumps([os.environ.get('ZMEM_TEST_EMBED_TOKEN'),\n"
+                "    os.environ.get('ZMEM_UNRELATED')]))\n"
+            )
+            import os
+            import subprocess
+
+            env = dict(os.environ, ZMEM_PROVIDER_CONFIG=str(config),
+                       ZMEM_TEST_EMBED_TOKEN="embed-secret",
+                       ZMEM_TEST_RERANK_TOKEN="rerank-secret",
+                       ZMEM_UNRELATED="x", PYTHONUTF8="1")
+            done = subprocess.run(
+                [sys.executable, "-c", probe, str(ROOT)], capture_output=True,
+                text=True, timeout=120, env=env, cwd=str(ROOT))
+            self.assertIn('SEEN["embed-secret", "rerank-secret", null]',
+                          done.stdout, msg=done.stderr[-400:])
+            # The caller's environment is restored afterwards: ZMEM_UNRELATED
+            # was stripped for the child and only the finally block's restore
+            # brings it back.
+            self.assertIn('AFTER["embed-secret", "x"]', done.stdout,
+                          msg=done.stderr[-400:])
 
 
 if __name__ == "__main__":

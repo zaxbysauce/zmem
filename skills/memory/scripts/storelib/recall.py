@@ -7002,6 +7002,71 @@ def stats(conn):
     n_live_noemb = n_live - n_live_emb
     print("embedding coverage (live):")
     print(f"  with_embedding={n_live_emb} without_embedding={n_live_noemb}")
+    # Issue #558 (C5): per-model-revision membership census. The frozen
+    # audit found live rows carrying blobs in a revision the native index
+    # no longer attributed — observable only by grouping the visibility
+    # breakdown per revision. The census answers even when the native
+    # vector table is absent (the audit's own state): blobs are reported
+    # with every native entry missing instead of hiding the anomaly.
+    try:
+        has_vec = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='memory_vec'").fetchone() is not None
+        rev_rows = conn.execute(
+            "SELECT COALESCE(embedding_model, '') AS revision, "
+            "SUM(CASE WHEN superseded_at IS NULL THEN 1 ELSE 0 END) AS c, "
+            "SUM(CASE WHEN superseded_at IS NOT NULL THEN 1 ELSE 0 END) AS sup, "
+            "COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
+            " AND length(embedding) > 0 AND superseded_at IS NULL "
+            " THEN 1 ELSE 0 END), 0) AS blobs "
+            "FROM memory "
+            "GROUP BY COALESCE(embedding_model, '') ORDER BY revision").fetchall()
+        if rev_rows:
+            print("embedding revisions (live):")
+            # Native counts per revision are computed once: a correlated
+            # EXISTS against memory_vec would scan the vec0 table per row
+            # (quadratic). The native query is scoped on its own so a missing
+            # vec0 module only marks that column unavailable.
+            native_by_rev = None
+            if has_vec:
+                try:
+                    native_ids = {
+                        row[0] for row in conn.execute(
+                            "SELECT DISTINCT memory_id FROM memory_vec")}
+                    native_by_rev = {}
+                    for row in conn.execute(
+                            "SELECT id, COALESCE(embedding_model,'') AS revision "
+                            "FROM memory WHERE superseded_at IS NULL "
+                            "AND embedding IS NOT NULL "
+                            "AND length(embedding) > 0"):
+                        if row["id"] in native_ids:
+                            native_by_rev[row["revision"]] = (
+                                native_by_rev.get(row["revision"], 0) + 1)
+                except sqlite3.Error:
+                    native_by_rev = None
+            for r in rev_rows:
+                label = r["revision"] or "(none)"
+                if has_vec and native_by_rev is not None:
+                    # Issue #558 R3: "missing" counts BLOB-bearing rows whose
+                    # native entry is absent; native rows without a blob are
+                    # a different anomaly and never subtract from coverage.
+                    native = native_by_rev.get(r["revision"], 0)
+                    missing = r["blobs"] - native
+                    print(f"  revision {label}: {r['c']} live rows "
+                          f"({r['sup']} superseded), "
+                          f"{r['blobs']} with blob, {missing} missing "
+                          f"native index entry")
+                elif has_vec:
+                    print(f"  revision {label}: {r['c']} live rows "
+                          f"({r['sup']} superseded), "
+                          f"{r['blobs']} with blob, native index unavailable")
+                else:
+                    print(f"  revision {label}: {r['c']} live rows "
+                          f"({r['sup']} superseded), "
+                          f"{r['blobs']} with blob, native index absent "
+                          f"({r['blobs']} missing native index entry)")
+    except sqlite3.Error:
+        print("  embedding revisions: unavailable")
     if _embeddings:
         try:
             st = (_embeddings.availability_status(purpose="write")
