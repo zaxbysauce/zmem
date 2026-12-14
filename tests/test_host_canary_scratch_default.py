@@ -212,23 +212,48 @@ class CanaryScratchDefaultTest(unittest.TestCase):
             return ["--host", "hermes", "--lane", name,
                     "--hermes-root", str(root)]
 
+        # Every case measures the host cleanly (the fake executable cannot
+        # start, which would otherwise end the lane at hermes-measure-failed
+        # before reaching the branch under test), and the lane's result is
+        # read back to prove the intended branch ran.
+        seeded = {"id": "seeded", "marker": "row"}
         cases = (
-            ("seed-failed", lane("hermes-provider-mode"),
+            ("seed-failed", lane("hermes-provider-mode"), "hermes-seed-failed",
              mock.patch.object(module, "seed_row", return_value=None)),
-            ("deadline", lane("hermes-provider-mode"),
-             mock.patch.object(module, "run_command", measured)),
-            ("lane-error", lane("hermes-compat-mode"), mock.patch.object(
-                module, "_run_hermes_probe",
-                side_effect=RuntimeError("probe exploded"))),
+            ("deadline", lane("hermes-provider-mode"), "deadline",
+             mock.patch.object(module, "run_command", side_effect=measured)),
+            ("lane-error", lane("hermes-compat-mode"), "lane-error",
+             mock.patch.object(
+                 module, "_run_hermes_probe",
+                 side_effect=RuntimeError("probe exploded"))),
         )
         old = {k: os.environ.get(k) for k in env}
         codes = []
+        reasons = {}
+        labels = []
+        real_finalize = module._lane_finalize
+
+        def recording_finalize(*args, **kwargs):
+            result = real_finalize(*args, **kwargs)
+            reasons[labels[-1]] = result["reason"]
+            return result
+
         try:
             os.environ.update(env)
-            with mock.patch("sys.stdout"), mock.patch("sys.stderr"):
-                for label, argv, patched in cases:
-                    with patched:
+            with mock.patch("sys.stdout"), mock.patch("sys.stderr"), \
+                    mock.patch.object(module, "run_command", measured), \
+                    mock.patch.object(module, "seed_row", return_value=seeded), \
+                    mock.patch.object(module, "_lane_finalize",
+                                      side_effect=recording_finalize):
+                for label, argv, reason, patched in cases:
+                    labels.append(label)
+                    with patched as seam:
                         codes.append((label, module.main(argv)))
+                    # The case's own seam was reached (the deadline case
+                    # measures the host twice before its chat probe).
+                    self.assertGreaterEqual(seam.call_count, 1, label)
+                self.assertEqual(
+                    reasons, {label: reason for label, _, reason, _ in cases})
                 # An exception while the lane is setting up is caught by main,
                 # which reports it and still removes the scratch directory.
                 with mock.patch.object(module, "snapshot_inventories",
