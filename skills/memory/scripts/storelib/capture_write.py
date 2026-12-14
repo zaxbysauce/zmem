@@ -169,7 +169,7 @@ def _receipt(conn, key, fingerprint):
         raise capture_backlog.TerminalError("invalid capture receipt")
     if recorded != fingerprint:
         raise capture_backlog.TerminalError("capture operation ID has a different payload")
-    return write.WriteResult(memory_id, deduped=deduped)
+    return write.WriteResult(memory_id, deduped=deduped, replayed=True)
 
 
 def apply(conn, op_id: str, payload: dict, target, *, direct=False, inference_lease=None):

@@ -421,16 +421,24 @@ class WriteResult(str):
     id string keeps working) plus the capture-policy warnings as structured
     objects — ``{"type": "redacted", "count": N, "message": ...}`` for automatic
     redactions and ``{"type": "advisory", "message": ...}`` for advisory hits.
-    ``deduped`` marks the add-path fold into an existing row."""
+    ``deduped`` marks the add-path fold into an existing row. ``fold_exact``
+    is true for a normalized-equal fold, false for a non-exact fold, and
+    ``None`` when no fold relation applies or its exactness is unknown.
+    ``replayed`` marks a response from a committed capture receipt."""
 
     warnings: list
     deduped: bool
+    fold_exact: bool | None
+    replayed: bool
 
     def __new__(cls, memory_id: str, *, warnings: list | None = None,
-                deduped: bool = False) -> "WriteResult":
+                deduped: bool = False, fold_exact: bool | None = None,
+                replayed: bool = False) -> "WriteResult":
         obj = super().__new__(cls, memory_id)
         obj.warnings = list(warnings or [])
         obj.deduped = deduped
+        obj.fold_exact = fold_exact
+        obj.replayed = replayed
         return obj
 
 
@@ -2283,7 +2291,8 @@ def add_memory(
                       "equivalent text is already stored in that row")
             print(f"[zmem] dedup: existing memory {existing['id']} refreshed "
                   f"(similarity={dedup_sim:.3f}, threshold={DEDUP_SIMILARITY_THRESHOLD})")
-            return WriteResult(existing["id"], warnings=warns, deduped=True)
+            return WriteResult(existing["id"], warnings=warns, deduped=True,
+                               fold_exact=add_fold_exact)
 
         mid = str(uuid.uuid4())
         shash = _source_hash(source_ref)

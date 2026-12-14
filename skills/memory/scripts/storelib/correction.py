@@ -56,7 +56,7 @@ def _revision(conn: sqlite3.Connection, row, instant: float) -> str | None:
             or write._has_knowledge_prefix(row["source_ref"] or "")):
         return None
     # Historical recall compares canonical whole-second timestamps. A row
-    # born later in this second cannot yet be replaced at that precision.
+    # with a fractional start later than the current history tick must wait.
     if row["valid_from"] and _parse_iso_to_epoch(row["valid_from"]) > int(instant):
         return None
     for expiry in (row["valid_until"], row["correction_expiry"]):
@@ -117,7 +117,8 @@ def _replay(conn: sqlite3.Connection, key: str, fingerprint: str) -> write.Write
 
 def correct(
     conn: sqlite3.Connection, *, mid: str, content: str, expected_revision: str,
-    operation_id: str, capture_mode: str = "manual",
+    operation_id: str, capture_mode: str | None = None,
+    default_capture_mode: str = "manual",
 ) -> tuple[write.WriteResult, bool]:
     if conn.in_transaction:
         raise RuntimeError("conditional correction requires its own write transaction")
@@ -130,12 +131,20 @@ def correct(
     existing = _replay(conn, key, fingerprint)
     if existing is not None:
         return existing, True
+    effective_mode = write._normalize_capture_mode(
+        capture_mode if capture_mode is not None else default_capture_mode,
+    )
     preparation_error = None
     prepared = None
     try:
         _require_revision(conn, mid, expected_revision, time())
+        if effective_mode == "auto" and write.redact_text(content)[0] != content:
+            raise CorrectionConflict(
+                "correction_requires_sanitized_content",
+                "Remove secret-like material before submitting a correction.",
+            )
         prepared = write.prepare_update_embedding(
-            conn, mid=mid, content=content, capture_mode=capture_mode,
+            conn, mid=mid, content=content, capture_mode=effective_mode,
         )
     except ValueError as exc:
         # A competing correction may have committed since the early receipt
@@ -158,7 +167,7 @@ def correct(
         ).fetchone() is not None:
             raise CorrectionConflict("receipt_capacity", "This store cannot admit another correction receipt.")
         result, created_new = write.update_memory(
-            conn, mid=mid, content=content, capture_mode=capture_mode,
+            conn, mid=mid, content=content, capture_mode=effective_mode,
             supersede_reason="explicit correction", skip_dedup=True,
             now=datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             _prepared_embedding=prepared,

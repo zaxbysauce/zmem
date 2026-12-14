@@ -189,6 +189,232 @@ def test_malformed_receipt_refuses_replay_without_writing(database, shape):
     assert not conn.in_transaction
     assert snapshot(conn) == before
 
+def test_native_whole_second_correction_preserves_predecessor_by_id(database, tmp_path, monkeypatch):
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    valid_from = conn.execute(
+        "SELECT valid_from FROM memory WHERE id=?", (parent,)
+    ).fetchone()["valid_from"]
+    born_at = correction._parse_iso_to_epoch(valid_from)
+    assert born_at is not None and born_at.is_integer()
+
+    observed_at = born_at + 0.5
+    monkeypatch.setattr(correction, "time", lambda: observed_at)
+    revision = correction.read_revision(conn, parent)
+    assert revision is not None
+    successor, replayed = correction.correct(
+        conn, mid=parent, content="The release port is 8674.",
+        expected_revision=revision, operation_id="native-whole-second",
+    )
+    assert replayed is False
+
+    predecessor = conn.execute(
+        "SELECT content, valid_until FROM memory WHERE id=?", (parent,)
+    ).fetchone()
+    current = conn.execute(
+        "SELECT content, update_of, valid_from FROM memory WHERE id=?",
+        (str(successor),),
+    ).fetchone()
+    assert tuple(predecessor) == ("The release port is 8531.", current["valid_from"])
+    assert current["content"] == "The release port is 8674."
+    assert current["update_of"] == parent
+
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("ZMEM_") and key not in (
+            "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA",
+        )
+    }
+    env.update({
+        "ZMEM_STORE": str(tmp_path / "store.sqlite"),
+        "ZMEM_DATA": str(tmp_path),
+        "ZMEM_MODELS_DIR": str(tmp_path / "no-models"),
+        "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        "ZMEM_EMBED_PROFILE": "fake",
+        "PYTHONIOENCODING": "utf-8",
+    })
+    code, stdout, stderr = run_store(env, "get", "--id", parent)
+    assert code == 0, (stdout, stderr)
+    historical = json.loads(stdout)
+    assert historical["id"] == parent
+    assert historical["content"] == "The release port is 8531."
+
+
+def test_receipt_capacity_preserves_replay_and_rejects_new_correction(database, monkeypatch):
+    conn, _, write, correction = database
+    monkeypatch.setattr(correction, "MAX_RECEIPTS", 2)
+    requests = []
+
+    for index, port in enumerate((8531, 8541), start=1):
+        parent = str(write.add_memory(
+            conn, namespace=NS, type_="fact",
+            content=f"The release port is {port}.", tags="correction-capacity",
+            source_ref="test:612", signal="test", skip_dedup=True,
+        ))
+        born_at = correction._parse_iso_to_epoch(
+            conn.execute("SELECT valid_from FROM memory WHERE id=?", (parent,)).fetchone()[0]
+        )
+        assert born_at is not None and born_at.is_integer()
+        observed_at = int(born_at) + index
+        monkeypatch.setattr(correction, "time", lambda value=observed_at: value)
+        request = {
+            "mid": parent,
+            "content": f"The corrected release port is {port + 100}.",
+            "expected_revision": correction.read_revision(conn, parent),
+            "operation_id": f"capacity-{index}",
+        }
+        assert request["expected_revision"] is not None
+        result, replayed = correction.correct(conn, **request)
+        assert replayed is False
+        requests.append((request, str(result)))
+
+    assert len(snapshot(conn)[1]) == correction.MAX_RECEIPTS
+    first_request, first_successor = requests[0]
+    before_replay = snapshot(conn)
+    result, replayed = correction.correct(conn, **first_request)
+    assert replayed is True
+    assert str(result) == first_successor
+    assert snapshot(conn) == before_replay
+
+    parent = str(write.add_memory(
+        conn, namespace=NS, type_="fact", content="The release port is 8551.",
+        tags="correction-capacity", source_ref="test:612", signal="test",
+        skip_dedup=True,
+    ))
+    born_at = correction._parse_iso_to_epoch(
+        conn.execute("SELECT valid_from FROM memory WHERE id=?", (parent,)).fetchone()[0]
+    )
+    assert born_at is not None and born_at.is_integer()
+    monkeypatch.setattr(correction, "time", lambda: int(born_at) + 1)
+    request = {
+        "mid": parent,
+        "content": "The corrected release port is 8651.",
+        "expected_revision": correction.read_revision(conn, parent),
+        "operation_id": "capacity-full",
+    }
+    assert request["expected_revision"] is not None
+    before_rejection = snapshot(conn)
+    with pytest.raises(correction.CorrectionConflict) as error:
+        correction.correct(conn, **request)
+    assert error.value.code == "receipt_capacity"
+    assert not conn.in_transaction
+    assert snapshot(conn) == before_rejection
+
+
+def test_zero_timeout_sqlite_writer_lock_refuses_without_mutation(database, monkeypatch):
+    conn_a, conn_b, write, correction = database
+    parent = add(conn_a, write)
+    born_at = correction._parse_iso_to_epoch(
+        conn_a.execute("SELECT valid_from FROM memory WHERE id=?", (parent,)).fetchone()[0]
+    )
+    assert born_at is not None and born_at.is_integer()
+    monkeypatch.setattr(correction, "time", lambda: int(born_at) + 1)
+    revision = correction.read_revision(conn_b, parent)
+    assert revision is not None
+    request = {
+        "mid": parent,
+        "content": "The release port is 8674.",
+        "expected_revision": revision,
+        "operation_id": "busy-writer",
+    }
+    before = snapshot(conn_a)
+    conn_a.execute("PRAGMA busy_timeout=0")
+    conn_b.execute("PRAGMA busy_timeout=0")
+    conn_a.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            correction.correct(conn_b, **request)
+        assert (error.value.sqlite_errorcode & 0xFF) in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+        )
+        assert not conn_b.in_transaction
+    finally:
+        conn_a.rollback()
+    assert snapshot(conn_a) == before
+    assert snapshot(conn_b) == before
+
+
+def test_ambient_mode_change_does_not_recheck_a_committed_manual_receipt(database, monkeypatch):
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    born_at = correction._parse_iso_to_epoch(
+        conn.execute("SELECT valid_from FROM memory WHERE id=?", (parent,)).fetchone()[0]
+    )
+    assert born_at is not None and born_at.is_integer()
+    monkeypatch.setattr(correction, "time", lambda: int(born_at) + 1)
+    revision = correction.read_revision(conn, parent)
+    assert revision is not None
+
+    redaction_calls = []
+
+    def would_redact(content):
+        redaction_calls.append(content)
+        return "The synthetic credential is [REDACTED].", 1
+
+    monkeypatch.setattr(write, "redact_text", would_redact)
+    request = {
+        "mid": parent,
+        "content": "The synthetic credential is synthetic-secret-marker.",
+        "expected_revision": revision,
+        "operation_id": "ambient-mode-replay",
+        "capture_mode": None,
+    }
+    first, replayed = correction.correct(
+        conn, **request, default_capture_mode="manual",
+    )
+    assert replayed is False
+    assert redaction_calls == []
+    before_replay = snapshot(conn)
+    replay, replayed = correction.correct(
+        conn, **request, default_capture_mode="auto",
+    )
+    assert replayed is True
+    assert str(replay) == str(first)
+    assert redaction_calls == []
+    assert snapshot(conn) == before_replay
+
+
+def test_auto_correction_refuses_redacted_content_without_writing(database, monkeypatch):
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    born_at = correction._parse_iso_to_epoch(
+        conn.execute("SELECT valid_from FROM memory WHERE id=?", (parent,)).fetchone()[0]
+    )
+    assert born_at is not None and born_at.is_integer()
+    monkeypatch.setattr(correction, "time", lambda: int(born_at) + 1)
+    revision = correction.read_revision(conn, parent)
+    assert revision is not None
+
+    raw = "The synthetic credential is synthetic-secret-marker."
+    sanitized = "The synthetic credential is [REDACTED]."
+
+    def redact(content):
+        if content == raw:
+            return sanitized, 1
+        return content, 0
+
+    monkeypatch.setattr(write, "redact_text", redact)
+    request = {
+        "mid": parent,
+        "expected_revision": revision,
+        "operation_id": "auto-redaction",
+        "capture_mode": "auto",
+    }
+    before = snapshot(conn)
+    with pytest.raises(correction.CorrectionConflict) as error:
+        correction.correct(conn, **request, content=raw)
+    assert error.value.code == "correction_requires_sanitized_content"
+    assert not conn.in_transaction
+    assert snapshot(conn) == before
+
+    result, replayed = correction.correct(conn, **request, content=sanitized)
+    assert replayed is False
+    rows, receipts = snapshot(conn)
+    assert len(receipts) == 1
+    successor = next(row for row in rows if row[0] == str(result))
+    assert successor[1] == sanitized
+    assert successor[2] == parent
+
 
 def test_identical_rows_in_separate_stores_have_distinct_revisions(database, tmp_path):
     conn, _, write, correction = database
@@ -328,6 +554,7 @@ def test_local_correction_cli_does_not_spawn_and_replays_creation(tmp_path):
     request = ("update", "--id", parent, "--content", "The local service listens on 8674.",
                "--expected-revision", revision, "--operation-id", "retry-612", "--json")
     result, _ = command(*request)
+    env["ZMEM_CAPTURE_MODE"] = "reviewed"
     replay, replay_stderr = command(*request)
     assert result["replayed"] is False
     assert replay["replayed"] is True
@@ -336,6 +563,12 @@ def test_local_correction_cli_does_not_spawn_and_replays_creation(tmp_path):
     assert replay["warnings"] == []
     assert replay["warning_status"] == "not_retained_on_replay"
     assert "updated memory" not in replay_stderr
+
+    conflict_code, conflict_stdout, conflict_stderr = run_store(
+        env, *request, "--capture-mode", "auto",
+    )
+    assert conflict_code == 2, (conflict_stdout, conflict_stderr)
+    assert json.loads(conflict_stdout)["error"] == "operation_conflict"
 
     next_parent = result["id"]
     next_revision = command("get", "--id", next_parent, "--with-revision")[0]["revision"]
