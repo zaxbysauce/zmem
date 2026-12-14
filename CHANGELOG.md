@@ -24,6 +24,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   profiles, update all readers and writers and follow the
   [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
 
+## [0.171.0](https://github.com/zaxbysauce/zmem/compare/v0.170.0...v0.171.0) (2026-12-14)
+
+
+### Features
+
+* **fleet:** resolve uncertain PostgreSQL captures ([#655](https://github.com/zaxbysauce/zmem/issues/655)) ([0ae37a3](https://github.com/zaxbysauce/zmem/commit/0ae37a351c73d55bb56004e84444f0aae458504b)), closes [#616](https://github.com/zaxbysauce/zmem/issues/616)
+  Adds a scoped read-only lookup by client operation ID, with rollout and
+  rollback guidance for the optional resolver grant.
+
 ## [0.170.0](https://github.com/zaxbysauce/zmem/compare/v0.169.1...v0.170.0) (2026-12-14)
 
 ### Features
