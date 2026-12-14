@@ -3592,6 +3592,219 @@ def _run_capture_replay(conn, *, limit=1, if_idle=False):
         return {"ok": True, "applied": 0, "status": "busy"}
 
 
+_BOUNDED_GLOBAL_CANDIDATE_LIMIT = 128
+
+
+_BOUNDED_RECALL_FIELDS = (
+    "id", "namespace", "type", "content", "tags", "source_ref", "confidence",
+    "signal", "valid_from", "valid_until", "taint", "prompt_injection_risk",
+    "evidence_ids", "evidence_ids_truncated", "evidence_available",
+    "link_relation", "link_score", "link_of", "unfold_of", "unfold_hop",
+    "contested_link", "tier",
+    "withheld_for_secret", "entities",
+)
+
+
+def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
+                          cross_rerank=False):
+    """Render an opt-in preview from one authorized SQLite snapshot."""
+    from storelib import response_budget
+    from storelib.recall_reuse import config_fingerprint
+
+    options = response_budget.BudgetOptions(
+        limit=args.limit,
+        max_total_rows=args.max_total_rows if args.max_total_rows is not None else 100,
+        max_response_bytes=(args.max_response_bytes
+                            if args.max_response_bytes is not None else 65536),
+        max_render_tokens=(args.max_render_tokens
+                           if args.max_render_tokens is not None else 2048),
+        ids_only=args.ids_only,
+        cursor=args.cursor,
+    )
+    for value in (options.limit, options.max_total_rows, options.max_render_tokens):
+        if not 1 <= value <= 1048576:
+            raise response_budget.BudgetError("invalid_budget")
+    if not 512 <= options.max_response_bytes <= 1048576:
+        raise response_budget.BudgetError("invalid_budget", minimum_required_bytes=512)
+    if not args.json:
+        raise response_budget.BudgetError("json_required")
+    if args.cmd == "recall" and (args.for_injection or args.explain):
+        raise response_budget.BudgetError("unsupported")
+    if conn.in_transaction:
+        raise response_budget.BudgetError("unavailable", action="retry")
+
+    database = conn.execute("PRAGMA database_list").fetchone()
+    if not database or not database[2]:
+        raise response_budget.BudgetError("unavailable", action="retry")
+    store_path = os.path.realpath(database[2])
+    try:
+        before = os.stat(store_path)
+    except OSError:
+        raise response_budget.BudgetError("unavailable", action="retry") from None
+    if not before.st_ino:
+        raise response_budget.BudgetError("unavailable", action="retry")
+
+    conn.execute("BEGIN")
+    try:
+        metadata = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN "
+            "('store_incarnation', 'mutation_generation')"
+        ).fetchall())
+        identity = {
+            "path": os.path.normcase(store_path),
+            "device": before.st_dev,
+            "inode": before.st_ino,
+            "incarnation": metadata.get("store_incarnation", ""),
+            "generation": metadata.get("mutation_generation", "0"),
+        }
+        option_names = (
+            "namespace", "query", "include_superseded", "include_global",
+            "global_limit", "as_of", "prompt_timestamp", "min_confidence",
+            "no_mmr", "link_hops", "link_budget", "no_unfold", "no_hybrid",
+            "hybrid", "exclude", "include_cross_project", "moment",
+            "ops_token", "authorized_namespace", "no_bump", "legacy_unscoped",
+        )
+        scoped_arguments = {
+            name: getattr(args, name, None) for name in option_names
+        }
+        if args.cmd == "recall":
+            scoped_arguments["global_limit"] = min(
+                scoped_arguments["global_limit"], _BOUNDED_GLOBAL_CANDIDATE_LIMIT
+            )
+        scope = {
+            "arguments": scoped_arguments,
+            "principal": os.environ.get("ZMEM_RESPONSE_BUDGET_SCOPE", ""),
+            "config": config_fingerprint(),
+            "scopes": scopes,
+        }
+        now = response_budget.current_time()
+        cursor = response_budget.decode_cursor(
+            args.cursor, operation=args.cmd, scope=scope, identity=identity, now=now,
+        )
+        ranking_time = cursor["ranking_time"] if cursor is not None else now
+
+        if args.cmd == "list":
+            def candidates(after=None):
+                while True:
+                    batch = list_memory(
+                        conn, namespace=args.namespace, limit=128,
+                        include_superseded=args.include_superseded,
+                        _bounded=True, _after=after,
+                    )
+                    if not batch:
+                        break
+                    for row in batch:
+                        after = (row.pop("_sort_ts"), row["id"])
+                        yield row
+
+            def seek_candidates(boundary):
+                if boundary is None:
+                    return candidates()
+                item = conn.execute("SELECT ingestion_ts FROM memory WHERE id=?",
+                                    (boundary["id"],)).fetchone()
+                if item is None:
+                    raise response_budget.BudgetError("stale_cursor", action="restart")
+                return candidates((item[0], boundary["id"]))
+        else:
+            capture = {}
+            previous_reuse = os.environ.get("ZMEM_RECALL_REUSE")
+            os.environ["ZMEM_RECALL_REUSE"] = "0"
+            try:
+                recall_memory(
+                    conn, query=args.query, namespace=args.namespace, scopes=scopes,
+                    _authorized_namespaces=(
+                        frozenset(args.authorized_namespace)
+                        if args.authorized_namespace else None),
+                    limit=128, as_json=True, hybrid=hybrid, no_bump=args.no_bump,
+                    no_telemetry=True, include_global=args.include_global,
+                    global_limit=min(
+                        args.global_limit, _BOUNDED_GLOBAL_CANDIDATE_LIMIT
+                    ), as_of=args.as_of,
+                    prompt_timestamp=args.prompt_timestamp,
+                    min_confidence=args.min_confidence, no_mmr=args.no_mmr,
+                    link_hops=args.link_hops, link_budget=args.link_budget,
+                    cross_rerank=cross_rerank, no_unfold=args.no_unfold,
+                    exclude_ids=args.exclude,
+                    include_cross_project=cross_project_surface_enabled(
+                        args.moment, explicit=args.include_cross_project),
+                    _cross_moment=args.moment,
+                    _cross_ops_tokens=list(args.ops_token) or None,
+                    _cross_explicit=args.include_cross_project,
+                    _capture=capture, _ranking_now_epoch=ranking_time,
+                )
+            finally:
+                for key, value in (("ZMEM_RECALL_REUSE", previous_reuse),):
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            rows = capture.get("results")
+            if not isinstance(rows, list):
+                raise response_budget.BudgetError("unavailable", action="retry")
+            primaries = [row for row in rows if "link_relation" not in row]
+            links = {}
+            for row in rows:
+                if "link_relation" in row:
+                    links.setdefault(row.get("link_of"), []).append(row)
+            ordered = []
+            seen = set()
+            for row in primaries:
+                pending = [row]
+                while pending:
+                    candidate = pending.pop()
+                    if candidate["id"] in seen:
+                        continue
+                    seen.add(candidate["id"])
+                    candidate["evidence_available"] = bool(
+                        candidate.get("evidence_ids")
+                        or candidate.get("evidence_ids_truncated")
+                    )
+                    ordered.append({key: candidate[key] for key in _BOUNDED_RECALL_FIELDS
+                                    if key in candidate})
+                    pending.extend(reversed(links.pop(candidate["id"], [])))
+
+        measure = (response_budget.mcp_response_bytes
+                   if os.environ.get("ZMEM_RESPONSE_BUDGET_WIRE") == "mcp"
+                   else None)
+        page_context = dict(operation=args.cmd, scope=scope, identity=identity,
+                            now=now, ranking_time=ranking_time, measure=measure)
+        if args.cmd == "list":
+            result = response_budget.render_page_stream(
+                candidates, options, seek_factory=seek_candidates, **page_context,
+            )
+        else:
+            result = response_budget.render_page(ordered, options, **page_context)
+        try:
+            after = os.stat(store_path)
+        except OSError:
+            raise response_budget.BudgetError("unavailable", action="retry") from None
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise response_budget.BudgetError("stale_cursor", action="restart")
+        return result
+    finally:
+        conn.rollback()
+
+
+def _print_bounded_preview(conn, args, **kwargs):
+    from storelib.response_budget import BudgetError, cli_response_bytes
+
+    try:
+        payload = _bounded_preview_page(conn, args, **kwargs)
+    except BudgetError as exc:
+        print(json.dumps(exc.as_dict(), separators=(",", ":")))
+        return 2
+    except (OSError, sqlite3.Error, ValueError):
+        print(json.dumps({"code": "unavailable", "action": "retry"},
+                         separators=(",", ":")))
+        return 2
+    data = cli_response_bytes(payload)
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(data)
+    else:
+        sys.stdout.write(data.decode("utf-8"))
+    return 0
+
+
 def main():
     # Production-stream encoding hardening (issue #62 editorial round, Claude
     # Code F-005): every ``print`` in store.py, including consolidate's
@@ -3724,7 +3937,20 @@ def main():
     backlog_discard.add_argument("--confirm", action="store_true", required=True)
     backlog_discard.add_argument("--json", action="store_true")
 
+    def _add_response_budget_options(parser):
+        parser.add_argument("--max-response-bytes", type=nonnegative_int, default=None,
+                            help="bound the complete JSON response in UTF-8 bytes")
+        parser.add_argument("--max-total-rows", type=nonnegative_int, default=None,
+                            help="bound the total primary and linked rows")
+        parser.add_argument("--max-render-tokens", type=nonnegative_int, default=None,
+                            help="bound the estimated rendered tokens")
+        parser.add_argument("--ids-only", action="store_true",
+                            help="return identifiers and evidence availability first")
+        parser.add_argument("--cursor", default=None,
+                            help="resume a previously returned bounded preview")
+
     p_recall = _add_parser("recall", help="recall relevant memories")
+    _add_response_budget_options(p_recall)
     p_recall.add_argument("--query", required=True)
     p_recall.add_argument("--namespace", default=None)
     p_recall.add_argument(
@@ -4446,6 +4672,7 @@ def main():
                        help="id of the memory to show")
 
     p_list = _add_parser("list", help="list memories")
+    _add_response_budget_options(p_list)
     p_list.add_argument("--namespace", default=None)
     p_list.add_argument("--limit", type=nonnegative_int, default=50)
     p_list.add_argument("--include-superseded", action="store_true")
@@ -7133,6 +7360,10 @@ def main():
     } and bool(args.after_namespace) != bool(args.after_memory_id)):
         ap.error("association cursor requires both --after-namespace and --after-memory-id")
 
+    bounded_preview = args.cmd in {"recall", "list"} and (
+        args.max_response_bytes is not None or args.max_total_rows is not None
+        or args.max_render_tokens is not None or args.ids_only or args.cursor is not None
+    )
     writer_lease = None
     open_lease = None
     conn = None
@@ -7140,7 +7371,8 @@ def main():
     # Dry-runs, diagnostics and governed snapshot exports must not consume
     # pending repair markers or write store-open timing during setup.
     defer_content_repair = (
-        explain
+        bounded_preview
+        or explain
         or getattr(args, "dry_run", False)
         or (args.cmd == "entity-merge" and not args.confirm)
         or args.cmd in {"export-dataset", "export-training", "tune-weights"}
@@ -7159,8 +7391,24 @@ def main():
         # Export snapshots need their writer lease before opening SQLite.
         if args.cmd == "export-training":
             writer_lease = _acquire_writer_lease(args.cmd, open_lease=open_lease)
-        conn = _connect_existing_store() if existing_only_evidence_write else connect()
-        if not existing_only_evidence_write:
+        if bounded_preview:
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            if not STORE_PATH.is_file():
+                raise FileNotFoundError(STORE_PATH)
+            conn = sqlite3.connect(STORE_PATH.resolve().as_uri() + "?mode=ro",
+                                   uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            assert_store_schema_compatible(conn, STORE_PATH)
+            try:
+                load_vec_extension_if_available(conn)
+            except RuntimeError:
+                pass  # Match the normal vector extension fail-open policy.
+        else:
+            conn = _connect_existing_store() if existing_only_evidence_write else connect()
+        if not existing_only_evidence_write and not bounded_preview:
             if defer_content_repair:
                 _prepare_store(conn, track_content_norm=False)
             else:
@@ -7259,7 +7507,7 @@ def main():
         # Issue #82 (PR-review PRR-002): --explain is a zero-write read-only
         # debugger — it must never hold the writer lease (which would make a
         # concurrent restore/backup refuse against a diagnostic read).
-        or (args.cmd == "recall" and not args.no_bump
+        or (args.cmd == "recall" and not bounded_preview and not args.no_bump
             and not getattr(args, "for_injection", False)
             and not getattr(args, "explain", False))
         or (args.cmd == "recent" and not args.no_bump
@@ -7920,6 +8168,8 @@ def main():
                 print(f"[zmem] {exc}", file=sys.stderr)
                 sys.exit(2)
         elif args.cmd == "recall":
+            if bounded_preview and (args.for_injection or args.explain):
+                sys.exit(_print_bounded_preview(conn, args))
             if getattr(args, "state_hint", None) and not (
                     args.for_injection and args.json and args.session_id):
                 # W1.2: the hint is a passive-only ranking lever; any other
@@ -8004,6 +8254,10 @@ def main():
                     and not effective_cross_project)
                 else None
             )
+            if bounded_preview:
+                sys.exit(_print_bounded_preview(
+                    conn, args, scopes=scoped_cli_scopes, hybrid=hybrid_arg,
+                    cross_rerank=rerank_flag))
             # Issue #82: --explain dispatches to the read-only retrieval
             # debugger (zero writes, never unfolds, fail-open). It is a flag,
             # not a subcommand, so KNOWN_SUBCMDS stays byte-identical.
@@ -8249,6 +8503,8 @@ def main():
         elif args.cmd == "get":
             sys.exit(0 if get_memory(conn, args.id) else 1)
         elif args.cmd == "list":
+            if bounded_preview:
+                sys.exit(_print_bounded_preview(conn, args))
             list_memory(conn, namespace=args.namespace, limit=args.limit,
                         include_superseded=args.include_superseded,
                         as_json=bool(getattr(args, "json", False)))
