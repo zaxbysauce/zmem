@@ -418,6 +418,22 @@ jobs:
         # Local: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
         run: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
 
+      - name: Product capability, delivery, and Hermes ACK contracts
+        timeout-minutes: 5
+        shell: bash
+        run: >-
+          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short
+          tests/test_product_capability.py::test_advertise
+          tests/test_product_capability.py::test_retry
+          tests/test_product_capability.py::test_compat
+          tests/test_product_delivery.py::test_states
+          tests/test_product_delivery.py::test_confirm
+          tests/test_product_delivery.py::test_explain
+          tests/test_product_delivery.py::test_delivery_cli_validation_and_missing_support
+          tests/test_product_hermes.py::test_modes
+          tests/test_product_hermes.py::test_local
+          tests/test_product_hermes.py::test_remote
+
       - name: Run Python test suites
         shell: bash
         run: |
@@ -454,6 +470,14 @@ jobs:
             # cases with a checksum-verified model. This matrix has no model.
             if [ "$f" = "tests/test_subject_dedup_contract.py" ]; then
               echo "=== $f (runs in test-real-model with pinned model bytes) ==="
+              continue
+            fi
+            # Issue #558: provider-level deadline/fallback control-flow tests
+            # drive the real run_local pipeline and need numpy + the runtime
+            # seam; their authoritative run is the provisioned managed-provider
+            # lane in test-embeddings (named-file list below).
+            if [ "$f" = "tests/test_managed_provider_deadline_fallback.py" ]; then
+              echo "=== $f (runs in test-embeddings managed-provider lane with embedding dependencies) ==="
               continue
             fi
             # (Issue #256 gate removed: #180 landed, so the full
@@ -803,7 +827,7 @@ jobs:
       - name: Run managed provider and index contracts with embedding dependencies
         run: |
           python -c "import numpy, sqlite_vec, tokenizers"
-          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py
+          python -m pytest -q tests/test_managed_provider.py tests/test_managed_index.py tests/test_managed_provider_deadline_fallback.py
         shell: bash
       - name: Run vec-gated suites under sqlite-vec (issue #77)
         # These suites hand-craft minilm-shaped (384-dim) vectors, so they

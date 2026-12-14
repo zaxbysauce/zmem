@@ -168,6 +168,32 @@ def _load_provider(tmp_path, monkeypatch, **kwargs):
     return loaded, config_path, fixture_path
 
 
+def test_config_cache_reloads_after_same_size_same_mtime_replacement(tmp_path, monkeypatch):
+    """An atomic replacement that preserves size and mtime still reloads
+    (the cache key carries inode and ctime, not only mtime and size)."""
+    loads = []
+    monkeypatch.setattr(provider, "_load_config_uncached",
+                        lambda path: loads.append(path) or len(loads))
+    provider._load_config.cache_clear()
+    try:
+        target = tmp_path / "provider.json"
+        replacement = tmp_path / "replacement.json"
+        target.write_text("AAAA", encoding="utf-8")
+        replacement.write_text("BBBB", encoding="utf-8")
+        before = target.stat()
+        first = provider._load_config(str(target))
+        assert provider._load_config(str(target)) == first  # cached
+        import os
+        os.replace(replacement, target)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert target.stat().st_size == before.st_size
+        assert target.stat().st_mtime_ns == before.st_mtime_ns
+        assert provider._load_config(str(target)) != first
+        assert len(loads) == 2
+    finally:
+        provider._load_config.cache_clear()
+
+
 def test_config_is_bounded_strict_and_keeps_fixture_under_temp_root(tmp_path, monkeypatch):
     loaded, config_path, fixture_path = _load_provider(tmp_path, monkeypatch)
     assert loaded.fixture_path == fixture_path
