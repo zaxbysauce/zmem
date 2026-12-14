@@ -230,7 +230,7 @@ def _embedding_coverage(conn: sqlite3.Connection, declared_dim: int, *,
         "   FROM active WHERE has_embedding=1 AND has_key=0"
         "   ORDER BY id COLLATE BINARY LIMIT ?)"
         "  UNION ALL"
-        "  SELECT category, memory_id FROM (SELECT 'orphan_keys' AS category, memory_id"
+        "  SELECT category, memory_id FROM (SELECT DISTINCT 'orphan_keys' AS category, memory_id"
         "   FROM orphan_keys ORDER BY memory_id COLLATE BINARY LIMIT ?)"
         "  UNION ALL"
         "  SELECT category, id FROM (SELECT 'dimension_mismatch' AS category, id"

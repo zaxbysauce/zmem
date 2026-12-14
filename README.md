@@ -243,6 +243,13 @@ path (`recent --for-injection --json --session-id ... --moment session_start`),
 returning that envelope with the same `context` alias plus the back-compat
 `result`/`namespace`/`ids` fields.
 
+MCP `hello` can describe the selected backend's tools and retry rules. Use
+`doctor.py --delivery --delivery-host <host> --format json` to see the latest
+observed delivery stage and its freshness for that host. Observations older
+than 24 hours are marked stale. Freshness describes the age of the last local
+observation and is not a live host health check.
+See [fleet operation discovery](docs/FLEET.md#discover-operations-and-explain-delivery).
+
 ### Evidence, query rewriting, and deterministic replay (0.43.0)
 
 Schema v14 adds three additive evidence tables: `evidence`,
@@ -2208,22 +2215,35 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    blobs whose byte length does not match the declared vector dimension. A
    clean store prints `reembed check: 0 inconsistencies`; an inconsistent store
    exits 1, and a store with an active `-wal` sidecar exits 2 so the check cannot
-   recover or create shared-memory files. The command never downloads a model
-   or changes the store.
+   recover or create shared-memory files. When the native index table
+   (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
+   marked `native_index_absent` instead of refusing. The command never
+   downloads a model or changes the store.
 
    Run `<interpreter> <store.py> reembed --check --json` for an opt-in
    SQLite census that separates text-only rows from embedded memories whose
    index keys are missing. It also returns the legacy counts, orphan key
    and dimension counts, and up to ten example IDs for each category.
+   Orphan counts include repeated keys, while orphan examples show each key
+   once. Non-text identifiers are diagnostic values.
    `payload_integrity` is `unchecked`. The reported store generation and
    incarnation are diagnostic metadata from the same snapshot.
 
    The JSON census uses one SQLite read transaction. On WAL stores SQLite
    may create an empty `-wal` and `-shm` or update shared-memory read marks.
    The connection protects database content and committed WAL data from
-   writes. An unavailable database, lock, extension, or native index returns
-   `status: unavailable` with a reason and exit 2. Available results use the
-   plain check's exit codes, including exit 1 when a legacy count is nonzero.
+   writes. If a `-wal` file remains after the JSON check, a subsequent plain
+   check refuses it. Run the plain check first if you need both on a
+   quiescent store. Schema, lock, database and extension failures return
+   `status: unavailable` with a reason and exit 2. With an index, nonzero
+   legacy counts exit 1, and a zero-length stored blob is a dimension
+   mismatch.
+
+   With the extension available and no native index table, the JSON census
+   returns `status: native_index_absent` and exits 0. Its
+   `blobs_by_revision` entries contain `revision`, `active` row count, and
+   `nonempty_blobs`. It also returns generation and incarnation. Key counts
+   and examples require a native index.
 
 Backfilling before fixing the root cause only treats the backlog — new captures
 keep landing unembedded until embeddings are available in the capturing

@@ -379,16 +379,31 @@ class NativeVectorCensusParity(unittest.TestCase):
         )
         self.assertEqual(compare(), (2, 2, 1))
 
-        # vec0 metadata typing is decided by sqlite-vec itself. Keep every
-        # accepted value in the common fixture before the next comparison.
+        # SQLite accepts NULL in a non-integer PRIMARY KEY. Both live rows
+        # are missing keys and neither can satisfy an orphan lookup.
+        conn.executemany(
+            "INSERT INTO memory(id,superseded_at,embedding) VALUES (NULL,NULL,?)",
+            [(None,), (b"",)],
+        )
+        self.assertEqual(compare(), (4, 2, 2))
+
+        # vec0 metadata typing is decided by sqlite-vec itself. An unsuccessful
+        # insert can leave a partial virtual-table change until rollback.
         for label, value in (("null", None), ("integer", 10), ("blob", b"10")):
             with self.subTest(metadata=label):
+                conn.commit()
+                before = compare()
+                key_count = conn.execute("SELECT count(*) FROM memory_vec").fetchone()[0]
                 try:
                     cursor = conn.execute(
                         "INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)",
                         (vector, value),
                     )
                 except sqlite3.Error as exc:
+                    conn.rollback()
+                    self.assertEqual(conn.execute("SELECT count(*) FROM memory_vec").fetchone()[0],
+                                     key_count)
+                    self.assertEqual(compare(), before)
                     print(f"vec0 metadata {label}: rejected ({type(exc).__name__}: {exc})")
                 else:
                     stored = conn.execute(
