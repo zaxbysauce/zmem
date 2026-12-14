@@ -65,6 +65,8 @@ class FeedbackRoundBase(unittest.TestCase):
         for key in list(os.environ):
             if key.startswith("ZMEM_"):
                 os.environ.pop(key)
+        # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.update(self._isolation_env(self.tmp))
         self._purge()
 
@@ -84,7 +86,8 @@ class FeedbackRoundBase(unittest.TestCase):
     def _isolation_env(store_dir: Path, now: str | None = None) -> dict:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("ZMEM_")
-               and k not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA")}
+               and k not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA",
+                             "CLAUDE_CONFIG_DIR")}
         env.update({
             "ZMEM_STORE": str(store_dir / "store.sqlite"),
             "ZMEM_DATA": str(store_dir),

@@ -1485,14 +1485,17 @@ class DoctorEmbeddingsTests(unittest.TestCase):
         store_path = os.path.join(tmp, "fresh_store.sqlite")
         models_dir = os.path.join(tmp, "nomodel")
         os.makedirs(models_dir, exist_ok=True)
-        env = {**os.environ,
-               "ZMEM_STORE": store_path,
-               "ZMEM_MODELS_DIR": models_dir,
-               "ZMEM_MODEL_AUTODOWNLOAD": "0"}
+        env = {k: v for k, v in os.environ.items()
+               if k != "CLAUDE_CONFIG_DIR"}
+        env.update({
+            "ZMEM_STORE": store_path,
+            "ZMEM_MODELS_DIR": models_dir,
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+        })
         doctor_py = REPO_ROOT / "skills" / "memory" / "scripts" / "doctor.py"
         r = subprocess.run(
             [PYTHON, str(doctor_py), "--project", str(REPO_ROOT), "--format", "json"],
-            capture_output=True, text=True, env=env,
+            capture_output=True, text=True, env=env, timeout=120,
         )
         # Doctor prints the JSON report regardless of overall ok/fail (other
         # env-specific checks may legitimately fail in a bare CI box). We parse

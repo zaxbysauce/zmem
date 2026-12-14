@@ -160,6 +160,7 @@ class DoctorCliTest(unittest.TestCase):
             "ZCODE_PLUGIN_DATA",
             "CLAUDE_PLUGIN_OPTION_STOREDIRECTORY",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CLAUDE_CONFIG_DIR",
             "OneDrive",
             "OneDriveConsumer",
             "OneDriveCommercial",
@@ -1504,6 +1505,7 @@ class DoctorIssue49ChecksTest(unittest.TestCase):
             "ZCODE_PLUGIN_DATA",
             "CLAUDE_PLUGIN_OPTION_STOREDIRECTORY",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CLAUDE_CONFIG_DIR",
             # issue #63 review round: the new embedding/CE knobs must not
             # leak from a developer shell into doctor's sandbox (PRR-013)
             "ZMEM_EMBED_PROFILE",
@@ -2082,15 +2084,16 @@ class V15DoctorChecksTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-doctor-v15-"))
         self.store_path = self.tmp / "store.sqlite"
-        # Scratch HOME for the spawned doctor subprocess (PRR-002): its
-        # claude-native-memory check reads the real ~/.claude/settings.json
-        # and fails closed when auto-memory is not explicitly disabled.
+        # Scratch HOME for the spawned doctor subprocess (PRR-002): the
+        # claude-native-memory check skips when Claude Code is absent.
         self.home = self.tmp / "home"
         self.home.mkdir(parents=True, exist_ok=True)
         self._saved_env = os.environ.copy()
         for key in list(os.environ):
             if key.startswith("ZMEM_"):
                 os.environ.pop(key)
+        # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.update({
             "ZMEM_STORE": str(self.store_path),
             "ZMEM_DATA": str(self.tmp),
@@ -2214,18 +2217,14 @@ class V15DoctorChecksTest(unittest.TestCase):
         self._report(self.T_ZERO)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("ZMEM_")
-               and k not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA")}
+               and k not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA",
+                             "CLAUDE_CONFIG_DIR")}
         env.update({
             # Hermetic (PR #341 swarm-pr-review PRR-002 — the review round's
             # CI-red root cause): doctor's exit code is the GLOBAL report
-            # verdict, and its pre-existing claude-native-memory check reads
-            # ~/.claude/settings.json and FAILS CLOSED when auto-memory is
-            # not explicitly disabled. Inheriting the real HOME made this
-            # assertion pass on a dev box and fail on every clean runner
-            # (both matrix legs, both runs). Pin HOME/USERPROFILE at a
-            # scratch dir and set that check's own documented kill switch,
-            # exactly as every sibling doctor-spawning helper in this file
-            # already does (see _base_env and the PR #306 hermeticity fix).
+            # verdict. This fixture pins HOME/USERPROFILE, strips the
+            # effective-config override, and disables native memory
+            # explicitly (see _base_env and the PR #306 hermeticity fix).
             "HOME": str(self.home),
             "USERPROFILE": str(self.home),
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
@@ -2887,7 +2886,8 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         data = Path(tmp) / "data"
         data.mkdir()
         (data / "store.sqlite").write_bytes(b"")  # empty file: doctor skips
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items()
+               if k != "CLAUDE_CONFIG_DIR"}
         env["ZMEM_DATA"] = str(data)
         env.pop("ZMEM_EMBED_PROFILE", None)
         env.update(env_extra)
@@ -3263,11 +3263,9 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         both against an isolated ZMEM_DATA with a nonexistent models dir
         (never the operator store).
 
-        Hermetic (PR #306 CI-red fix): _report inherits the ambient HOME, so
-        on a fresh runner without ~/.claude/settings.json the unrelated
-        claude-native-memory check fails closed and would add a top-level
-        fail. CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 is that check's own
-        documented kill switch."""
+        Hermetic (PR #306 CI-red fix): _report inherits the ambient HOME
+        but uses the scratch config root. Claude-native-memory therefore
+        skips unless disabled explicitly with CLAUDE_CODE_DISABLE_AUTO_MEMORY."""
         tmp = tempfile.mkdtemp(prefix="zmem-doctor131-")
         self.addCleanup(shutil.rmtree, tmp, True)
         rep = self._report({
@@ -3300,11 +3298,9 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
         schema-version check (no meta table), which would muddy the fail
         count this test pins.
 
-        Hermetic (PR #306 CI-red fix): _report inherits the ambient HOME, so
-        on a fresh runner without ~/.claude/settings.json the unrelated
-        claude-native-memory check fails closed and summary.fail would be 1
-        (exactly why CI was red on both runners). CLAUDE_CODE_DISABLE_
-        AUTO_MEMORY=1 is that check's own documented kill switch."""
+        Hermetic (PR #306 CI-red fix): _report inherits the ambient HOME
+        but uses the scratch config root. Claude-native-memory therefore
+        skips unless disabled explicitly with CLAUDE_CODE_DISABLE_AUTO_MEMORY."""
         tmp = Path(tempfile.mkdtemp(prefix="zmem-doctor131b-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         env = dict(os.environ)
@@ -3314,6 +3310,7 @@ class EmbeddingsHealthCheckTest(unittest.TestCase):
             "ZMEM_MODELS_DIR": str(tmp / "no-such-models"),
             "ZMEM_MODEL_AUTODOWNLOAD": "0",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            "CLAUDE_CONFIG_DIR": str(tmp / "absent-claude"),
         })
         r = subprocess.run([sys.executable, str(STORE_PY), "init"],
                            capture_output=True, text=True, env=env)
@@ -3394,9 +3391,51 @@ class DoctorInstallSkewTest(unittest.TestCase):
                 cwd=str(self.project),
                 check=True,
             )
+        # Plan-critic PC-8 (#392): these unit calls read the process
+        # environment, and the Claude-scoped checks follow CLAUDE_CONFIG_DIR;
+        # an ambient override would move them off the scratch fixtures.
+        from unittest import mock
+
+        self._mock = mock
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_relocated_claude_root_is_inspected_in_process(self):
+        # Phase 4.2 sweep (plan-critic PC-10): the install-skew targets follow
+        # CLAUDE_CONFIG_DIR, so a relocated registry is read although the
+        # scratch HOME has no .claude directory, and the ZCode target stays.
+        doctor = self._doctor()
+        relocated = self.tmp / "relocated-claude"
+        registry = relocated / "plugins" / "installed_plugins.json"
+        registry.parent.mkdir(parents=True)
+        shutil.copy(
+            INSTALL_SKEW_FIXTURES / "claude" / "plugins" / "installed_plugins.json",
+            registry,
+        )
+        self.assertFalse((self.home / ".claude").exists())
+        with self._mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(relocated)}):
+            checks = doctor._host_install_checks(self.home, self.project, self.repo)
+        dupes = [c for c in checks if c.get("id") == "duplicate-install"]
+        self.assertEqual(len(dupes), 1, checks)
+        self.assertIn("ids=zmem@primary,zmem@secondary", dupes[0]["summary"], dupes[0])
+        registry_checks = {
+            c["details"]["host"]: c["details"]["path"]
+            for c in checks if c.get("id") == "host-registry"
+        }
+        # The relocated registry is the one inspected: its entries are read
+        # (hence the duplicate finding above) and any registry finding names
+        # it; the ZCode target stays under the scratch HOME.
+        claude_registry = str(relocated / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks.get("claude"), claude_registry, registry_checks)
+        zcode_registry = str(self.home / ".zcode" / "cli" / "plugins" / "installed_plugins.json")
+        self.assertEqual(registry_checks.get("zcode"), zcode_registry, registry_checks)
+        for path in registry_checks.values():
+            self.assertFalse(path.startswith(str(self.home / ".claude")), registry_checks)
 
     def _write_fake_tools(self):
         node = self.bin / "node.cmd"
@@ -3440,6 +3479,7 @@ class DoctorInstallSkewTest(unittest.TestCase):
             "ZCODE_PLUGIN_DATA",
             "CLAUDE_PLUGIN_OPTION_STOREDIRECTORY",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CLAUDE_CONFIG_DIR",
             "ZMEM_MODELS_DIR",
             "ZMEM_MODEL_AUTODOWNLOAD",
             "ZMEM_EMBED_PROFILE",

@@ -88,7 +88,7 @@ _PIN_KEYS = (
     "ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR", "ZMEM_MODEL_AUTODOWNLOAD",
     "ZMEM_HOME", "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA",
     "ZMEM_CAPTURE_MODE", "ZMEM_TEST_LEDGER_FAMILIES", "ZMEM_TEST_NOW",
-    "ZMEM_INJECT", "ZMEM_BACKUP_DIR",
+    "ZMEM_INJECT", "ZMEM_BACKUP_DIR", "CLAUDE_CONFIG_DIR",
     # HOME/USERPROFILE are SET to the scratch home for every child (PR
     # #452 review round): doctor reads Path.home() for the host plugin
     # registry, so an install-skew host would leak its marketplace-skew /
@@ -153,6 +153,7 @@ class _P07Base(unittest.TestCase):
         self.store = os.path.join(self.tmp, "store.sqlite")
         self.data_dir = self.tmp
         self.env = {**os.environ}
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
         self.env.update({
             "ZMEM_STORE": self.store,
             "ZMEM_DATA": self.data_dir,

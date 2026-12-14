@@ -2139,6 +2139,54 @@ def _check_inject_switch() -> dict:
     )
 
 
+# Windows error codes that surface as FileNotFoundError although the path
+# may exist: a network host that cannot be reached. An unknown share or an
+# unmapped drive (bad net name, bad path) still reads as absent.
+_UNREACHABLE_WINERRORS = frozenset({53})
+
+
+def _probe_path(path: object) -> tuple[str, str | None, bool]:
+    """Classify a host path as ("absent", None, False), ("unreadable", detail,
+    False) or ("present", None, is_directory).
+
+    Built on ``os.stat``, never on ``Path.is_dir`` or ``Path.exists``: those
+    raise on a permission error before Python 3.14 and return False from 3.14
+    on, so a guard written on them either crashes doctor or reports an
+    inaccessible host path as not installed, depending on the interpreter.
+    ``os.stat`` raises on every supported version, and the kind of failure is
+    classified here once for every probe in this report."""
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError as exc:
+        # Windows raises "file not found" for a network host that cannot be
+        # reached (see _UNREACHABLE_WINERRORS): the share may exist and merely
+        # be offline, so that is not "absent".
+        if getattr(exc, "winerror", None) in _UNREACHABLE_WINERRORS:
+            return "unreadable", f"{type(exc).__name__}: {exc}", False
+        return "absent", None, False
+    except NotADirectoryError:
+        return "absent", None, False
+    except OSError as exc:
+        return "unreadable", f"{type(exc).__name__}: {exc}", False
+    return "present", None, _stat.S_ISDIR(mode)
+
+
+def _effective_claude_config_dir(home: Path) -> tuple[Path, str | None]:
+    """The effective Claude configuration root, and an error when the
+    configured value cannot be resolved to a path (it is never allowed to
+    raise into the report)."""
+    # Whitespace-only counts as unset, and the retention advice keys off
+    # the same predicate, so inspection and advice never disagree.
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not configured:
+        return Path(home) / ".claude", None
+    try:
+        return Path(configured).expanduser(), None
+    except RuntimeError as exc:
+        # An override naming a home that cannot be resolved (~unknown-user).
+        return Path(configured), f"{type(exc).__name__}: {exc}"
+
+
 def _check_claude_native_memory(home: Path) -> dict:
     inspected: list[dict] = []
     if _bool_env("CLAUDE_CODE_DISABLE_AUTO_MEMORY"):
@@ -2149,7 +2197,44 @@ def _check_claude_native_memory(home: Path) -> dict:
             inspected=inspected,
         )
 
-    settings_dir = home / ".claude"
+    settings_dir, resolve_error = _effective_claude_config_dir(home)
+    if resolve_error is not None:
+        return _check(
+            "claude-native-memory",
+            "warn",
+            "CLAUDE_CONFIG_DIR could not be resolved to a path; Claude native "
+            "memory was not inspected.",
+            inspected=inspected,
+            error=resolve_error,
+        )
+    state, unreadable, _is_directory = _probe_path(settings_dir)
+    if state == "absent":
+        return _check(
+            "claude-native-memory",
+            "skip",
+            "not applicable - no Claude Code installation detected",
+            inspected=inspected,
+        )
+    if state == "unreadable":
+        # Present but not inspectable is not "not installed": reporting it as
+        # a skip would clear a machine whose settings could not be read.
+        return _check(
+            "claude-native-memory",
+            "warn",
+            "the Claude Code configuration directory could not be inspected; "
+            "Claude native memory was not determined",
+            inspected=[{"path": _display_path(settings_dir), "status": unreadable}],
+        )
+    if not _is_directory:
+        # Something other than a directory stands at the root: there are no
+        # settings to read and nothing to disable.
+        return _check(
+            "claude-native-memory",
+            "skip",
+            "not applicable - no Claude Code installation detected",
+            inspected=inspected,
+        )
+
     for name in ("settings.json", "settings.local.json"):
         path = settings_dir / name
         data, err = _load_json(path)
@@ -2442,17 +2527,29 @@ def _check_plugin_registries(home: Path, repo_root: Path) -> dict:
     and makes no cache-path claim.
     """
     targets = (
-        ("claude", home / ".claude" / "plugins" / "installed_plugins.json"),
+        ("claude", _effective_claude_config_dir(home)[0] / "plugins" / "installed_plugins.json"),
         ("zcode", home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
     )
     registries: dict[str, dict] = {}
     any_present = False
+    claude_root, claude_resolve_error = _effective_claude_config_dir(home)
     for host_name, path in targets:
         record: dict = {
             "path": _display_path(path),
             "status": "skip",
             "warnings": [],
         }
+        if host_name == "claude" and claude_resolve_error is not None:
+            # The literal, unexpanded value is probed by nothing: an
+            # unresolvable root is reported, never read as "not present".
+            any_present = True
+            record["status"] = "warn"
+            record["warnings"].append({
+                "kind": "configuration-root-unresolvable",
+                "reason": _display_path(claude_resolve_error),
+            })
+            registries[host_name] = record
+            continue
         if path.exists():
             any_present = True
             if host_registry is None:
@@ -3090,6 +3187,365 @@ def _load_marketplace_version(raw_path, home: Path):
     return _version_tuple(version), None
 
 
+def _directory_listing(directory: object) -> dict | None:
+    """folded name -> (name, is a directory, is a regular file, is a link or
+    junction, could not be described), from one ``os.scandir``. Windows
+    answers all three from the listing itself, so no file is opened or
+    resolved. An unreadable directory yields ``None``; an entry whose type
+    could not be read is flagged in its fifth field rather than being
+    reported as a missing file.
+
+    On Windows, NTFS preserves case but matches it case-insensitively, so an
+    inventory path must find its entry after a case-only rename. The key folds
+    ASCII letters only (A-Z to a-z). That is deliberately narrower than full
+    Unicode case folding, which would merge names NTFS keeps apart (``ss`` and
+    ``ß``, for instance) and count a missing path as present. A non-ASCII name
+    is therefore matched exactly, which is the safe direction: it can only
+    report a listed non-ASCII path as missing, never a missing one as present.
+    On case-sensitive platforms the fold is the identity."""
+    listing: dict = {}
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                listing[_fold_name(entry.name)] = _describe_entry(entry)
+    except OSError:
+        return None
+    return listing
+
+
+def _describe_entry(entry: object) -> tuple:
+    """One listing entry as ``(name, is a directory, is a regular file, is a
+    link or junction, could not be described)``. The type is read from the
+    listing itself; if that read fails the entry is flagged undescribable, not
+    typed as a missing file."""
+    try:
+        attributes = getattr(
+            entry.stat(follow_symlinks=False), "st_file_attributes", 0
+        )
+        return (
+            entry.name,
+            entry.is_dir(follow_symlinks=False),
+            entry.is_file(follow_symlinks=False),
+            bool(entry.is_symlink() or attributes & 0x400),
+            False,
+        )
+    except OSError:
+        # Not a link and not missing: only the fifth field is set, so the
+        # consumer reaches its "unreadable" branch instead of reading the
+        # entry as absent and the release as incomplete.
+        return (entry.name, False, False, False, True)
+
+
+def _fold_name(name: str) -> str:
+    if os.name != "nt":
+        return name
+    # ASCII-only: one character maps to one character, so two distinct
+    # names can never fold together.
+    return "".join(
+        chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in name
+    )
+
+
+def _release_lists_file(release_dir: Path, rel: object, listings: dict) -> object:
+    """``True`` when the inventory-listed path ``rel`` is a regular file inside
+    ``release_dir`` with no link or junction on its way; ``False`` when it is
+    absent or not a contained regular file; the string ``"unreadable"`` when a
+    directory on its way could not be listed or described, which must be
+    reported as such and never as a missing file.
+
+    The containment the per-file ``resolve()`` used to prove is decided
+    lexically (absolute paths and parent references are rejected) plus the
+    no-links rule: a link inside a release is reported missing rather than
+    followed, so nothing outside the release directory is ever counted as
+    present."""
+    if not isinstance(rel, str) or not rel:
+        return False
+    relative_path = Path(rel)
+    parts = relative_path.parts
+    if (relative_path.is_absolute() or relative_path.drive or not parts
+            or any(part == ".." or ":" in part for part in parts)):
+        return False
+    # All inventory paths share one release root, so each directory is listed
+    # once: cached listings turn the repeated prefixes into dictionary lookups.
+    current = str(release_dir)
+    last_index = len(parts) - 1
+    for index, part in enumerate(parts):
+        # The directory reached is the one the REAL parent names, so a path
+        # whose components repeat (file/file) cannot short-cut to the parent.
+        entry = listings.get((current, part))
+        if entry is None:
+            entries = listings.get(current)
+            if entries is None:
+                entries = _directory_listing(current)
+                if entries is None:
+                    # The directory holding this component could not be
+                    # listed; it is not re-attempted for sibling paths.
+                    listings[(current, part)] = "unreadable"
+                    return "unreadable"
+                listings[current] = entries
+            entry = entries.get(_fold_name(part))
+            listings[(current, part)] = entry
+        if entry == "unreadable":
+            return "unreadable"
+        if entry is None or entry[3]:
+            return False
+        if entry[4]:
+            return "unreadable"
+        if index == last_index:
+            return bool(entry[2])
+        if not entry[1]:
+            return False
+        # Step through the entry's real on-disk name so the next listing is
+        # of the directory that exists, whatever case the inventory used.
+        current = os.path.join(current, entry[0])
+    return False
+
+
+# The name drift.MANIFEST_NAME gives the release inventory; a test holds the
+# two equal, because the inventory reader below does not depend on drift.
+_RELEASE_MANIFEST_NAME = "release-manifest.json"
+
+
+def _check_release_directories(home: Path) -> dict:
+    """Report empty or incomplete installed host release directories.
+
+    Every finding carries a ``kind``: ``empty``, ``incomplete``, ``unreadable``
+    or ``unchecked``. A path that could not be inspected is never reported as
+    absent, and never lets the check skip or pass."""
+    config_dir, resolve_error = _effective_claude_config_dir(home)
+    findings: list[dict] = []
+    if resolve_error is not None:
+        # Only the Claude root is withheld. The Codex and ZCode caches do not
+        # depend on it and are still inspected, so a finding there is not
+        # hidden behind a Claude configuration problem.
+        findings.append({"host": "claude", "path": None, "version": None,
+                         "kind": "unreadable",
+                         "reason": f"configuration root unresolvable: {resolve_error}"})
+    roots = [
+        ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
+    ]
+    if resolve_error is None:
+        roots.append(
+            ("claude", config_dir / "plugins" / "cache" / "zmem" / "zmem"))
+    roots.append(
+        ("zcode", Path(home) / ".zcode" / "cli" / "plugins" / "cache" / "zmem" / "zmem"))
+    complete: list[dict] = []
+    existing_roots = []
+    for host_name, root in roots:
+        state, unreadable, is_directory = _probe_path(root)
+        if state == "present" and is_directory:
+            existing_roots.append((host_name, root))
+        elif state == "unreadable" or (state == "present" and not is_directory):
+            # A cache root that cannot be inspected is a finding, never a
+            # reason to skip or to abort the report.
+            findings.append(_release_finding(
+                host_name, root, "unreadable",
+                f"cache root unreadable: {unreadable}" if unreadable
+                else "cache root is not a directory"))
+
+    if not existing_roots and not findings:
+        return _check(
+            "release-directories", "skip",
+            "No host plugin cache roots were found for release-directory inspection.",
+        )
+    if not existing_roots:
+        return _check(
+            "release-directories", "warn",
+            "Host plugin cache roots could not be inspected.",
+            offending_count=len(findings), offending=findings,
+            complete_count=0, complete=[],
+        )
+
+    for host_name, cache_root in existing_roots:
+        try:
+            versions = sorted(cache_root.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            findings.append(_release_finding(
+                host_name, cache_root, "unreadable",
+                f"cache root unreadable: {type(exc).__name__}: {exc}"))
+            continue
+        for release_dir in versions:
+            if release_dir.name.startswith(".zmem-refresh-"):
+                # A host refresh's own staged directory or retained backup,
+                # not a release: never inventoried, never advised for removal.
+                continue
+            state, unreadable, is_directory = _probe_path(release_dir)
+            if state == "absent":
+                continue
+            if state == "unreadable" or not is_directory:
+                if state == "unreadable":
+                    findings.append(_release_finding(
+                        host_name, release_dir, "unreadable",
+                        f"release directory unreadable: {unreadable}"))
+                continue
+            try:
+                entries = list(release_dir.iterdir())
+            except OSError as exc:
+                findings.append(_release_finding(
+                    host_name, release_dir, "unreadable",
+                    f"release directory unreadable: {type(exc).__name__}: {exc}"))
+                continue
+            if not entries:
+                findings.append(_release_finding(
+                    host_name, release_dir, "empty", "empty release directory"))
+                continue
+
+            manifest_state, manifest_detail, manifest = _release_manifest(release_dir)
+            if manifest_state == "unreadable":
+                # An unreadable manifest is never "incomplete" (that advice
+                # says to remove the release) and never a pre-manifest release
+                # counted complete.
+                findings.append(_release_finding(
+                    host_name, release_dir, "unreadable",
+                    f"release manifest unreadable: {manifest_detail}"))
+                continue
+            version = _version_tuple(release_dir.name)
+            if (manifest_state == "absent"
+                    and version is not None and version < (0, 17, 0)):
+                complete.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                    "note": "predates the release manifest; judged only for "
+                            "emptiness",
+                })
+                continue
+            if manifest_state == "unchecked":
+                # Roots, release directories and emptiness were all inspected
+                # above; only the inventory cannot be judged.
+                findings.append(_release_finding(
+                    host_name, release_dir, "unchecked",
+                    "release inventory could not be checked: the inventory "
+                    "reader did not load"))
+                continue
+            if manifest is None:
+                # Damaged content (malformed) or a missing inventory: not an
+                # access failure, so it gets the same advice as a missing file.
+                findings.append(_release_finding(
+                    host_name, release_dir, "incomplete",
+                    "no usable release manifest"))
+                continue
+
+            missing: list[str] = []
+            unreadable_dirs: list[str] = []
+            # One directory listing per directory, not one resolved (opened)
+            # path per file: a host with a hundred cached releases lists
+            # tens of thousands of files here, and doctor must stay quick.
+            listings: dict = {}
+            for rel in manifest["files"]:
+                outcome = _release_lists_file(release_dir, rel, listings)
+                if outcome is True:
+                    continue
+                if outcome == "unreadable":
+                    unreadable_dirs.append(rel)
+                else:
+                    missing.append(rel)
+            if unreadable_dirs:
+                findings.append(_release_finding(
+                    host_name, release_dir, "unreadable",
+                    "a directory holding inventory-listed files could not be listed",
+                    unreadable_count=len(unreadable_dirs),
+                    unreadable=unreadable_dirs[:5]))
+            if missing:
+                findings.append(_release_finding(
+                    host_name, release_dir, "incomplete",
+                    "missing %d inventory-listed file(s)" % len(missing),
+                    missing_count=len(missing),
+                    missing=missing[:5]))
+            if not missing and not unreadable_dirs:
+                complete.append({
+                    "host": host_name,
+                    "path": _display_path(release_dir),
+                    "version": release_dir.name,
+                })
+
+    if findings:
+        return _check(
+            "release-directories", "warn",
+            "Host plugin cache release directories are empty, unreadable, or incomplete.",
+            offending_count=len(findings), offending=findings,
+            complete_count=len(complete), complete=complete,
+        )
+    # A release older than the first shipped manifest has no inventory: it was
+    # judged only for emptiness, and the default output says so.
+    pre_manifest = any(entry.get("note") for entry in complete)
+    return _check(
+        "release-directories", "pass",
+        "Host plugin cache release directories satisfy their shipped release "
+        "inventories."
+        + (" Releases that predate the manifest are judged only for emptiness."
+           if pre_manifest else ""),
+        offending_count=0, offending=[], complete_count=len(complete),
+        complete=complete,
+    )
+
+
+def _release_manifest(release_dir: Path) -> tuple[str, str | None, dict | None]:
+    """(state, detail, manifest) for a release's inventory, from ONE read.
+
+    State is ``absent``, ``unreadable`` (the path exists and could not be
+    read: a permission or other I/O failure), ``malformed`` (it was read and is
+    not a usable inventory), ``unchecked`` (it was read, but the inventory
+    reader that defines a usable one did not load) or ``ok``. ``manifest`` is
+    set only for ``ok``.
+
+    The file is read exactly once and the gates below are applied to that
+    text. ``drift.load_manifest`` re-reads the file and answers ``None`` for
+    every one of these states, so it cannot be used here: a permission error
+    would be indistinguishable from a damaged inventory."""
+    manifest_path = Path(release_dir) / _RELEASE_MANIFEST_NAME
+    state, unreadable, is_directory = _probe_path(manifest_path)
+    if state == "absent":
+        return "absent", None, None
+    if state == "unreadable" or is_directory:
+        return "unreadable", unreadable or "release manifest is not a regular file", None
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return "unreadable", f"{type(exc).__name__}: {exc}", None
+    except UnicodeError:
+        # Undecodable bytes were read: damaged content, not denied access.
+        return "malformed", None, None
+    if drift is None:
+        return "unchecked", None, None
+    manifest = _validate_release_manifest(text)
+    if manifest is None:
+        return "malformed", None, None
+    return "ok", None, manifest
+
+
+def _validate_release_manifest(text: str) -> dict | None:
+    """The structural gates of ``drift.load_manifest``, applied to text the
+    caller has already read. A test holds the two in step."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    files = data.get("files")
+    if not isinstance(files, dict):
+        return None
+    if not all(isinstance(value, str) for value in files.values()):
+        return None
+    if data.get("algorithm") != drift.ALGORITHM:
+        return None
+    if data.get("digest") != drift.aggregate(files):
+        return None
+    return data
+
+
+def _release_finding(host_name: str, path: Path, kind: str, reason: str, **details) -> dict:
+    return {
+        "host": host_name,
+        "path": _display_path(path),
+        "version": path.name,
+        "kind": kind,
+        "reason": reason,
+        **details,
+    }
+
+
 def _host_install_checks(home: Path, project: Path, repo_root: Path) -> list[dict]:
     """Issue #185: install-skew diagnostics across the Claude/ZCode hosts.
 
@@ -3106,10 +3562,20 @@ def _host_install_checks(home: Path, project: Path, repo_root: Path) -> list[dic
     """
     checks: list[dict] = []
     registries: list[tuple[str, Path, object]] = []
-    targets = (
-        ("claude", home / ".claude" / "plugins" / "installed_plugins.json"),
+    claude_root, claude_resolve_error = _effective_claude_config_dir(home)
+    if claude_resolve_error is not None:
+        # Reported here too, not only in the checks that read settings: an
+        # unresolvable root never reads as "registry not present".
+        checks.append(_host_registry_status(
+            "claude", claude_root / "plugins" / "installed_plugins.json",
+            detail_error="CLAUDE_CONFIG_DIR could not be resolved to a path; "
+                         f"the Claude registry was not inspected: {claude_resolve_error}"))
+    targets: list[tuple[str, Path]] = [
         ("zcode", home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
-    )
+    ]
+    if claude_resolve_error is None:
+        targets.insert(0, (
+            "claude", claude_root / "plugins" / "installed_plugins.json"))
     if host_registry is None:
         for host, path in targets:
             checks.append(
@@ -4491,15 +4957,46 @@ def _check_session_retention(home: Path) -> dict:
     (scripts/session_start_reminder.py + reflect_utils.get_cleanup_period_days).
     Deliberately `pass` (never warn or fail): the default is a host policy,
     not a misconfiguration, and the remediation only matters if the user wants
-    historical mining. Claude-Code scoped — a box with no ~/.claude reports a
-    clean not-applicable skip."""
-    settings_dir = home / ".claude"
-    if not settings_dir.is_dir():
+    historical mining. Claude-Code scoped — a box with no Claude Code
+    configuration directory reports a clean not-applicable skip."""
+    settings_dir, resolve_error = _effective_claude_config_dir(home)
+    if resolve_error is not None:
+        return _check(
+            "session-retention",
+            "pass",
+            "CLAUDE_CONFIG_DIR could not be resolved to a path; Claude Code "
+            "transcript retention was not inspected.",
+            configured=False,
+            error=resolve_error,
+        )
+    _state, unreadable, _is_directory = _probe_path(settings_dir)
+    if unreadable is not None:
+        # Present but not inspectable. Kept `pass` as this check always was
+        # (retention is a host policy, not a misconfiguration); distinguishing
+        # unreadable from absent here is carried by the follow-up issue.
+        return _check(
+            "session-retention",
+            "pass",
+            "the Claude Code configuration directory could not be inspected; "
+            "Claude Code transcript retention was not determined",
+            configured=False,
+            inspected=[{"path": _display_path(settings_dir), "status": unreadable}],
+        )
+    if not _is_directory:
         return _check(
             "session-retention",
             "skip",
             "not applicable — no Claude Code installation detected",
         )
+
+    # The remediation names the file this check inspects. The default
+    # location reads as ~/.claude; under CLAUDE_CONFIG_DIR the real path is
+    # named, because editing ~/.claude/settings.json changes nothing there.
+    settings_file = (
+        str(settings_dir / "settings.json")
+        if os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        else "~/.claude/settings.json"
+    )
 
     # settings.local.json overrides settings.json when the key is present
     # there; a non-int value counts as unset (fail toward the default note,
@@ -4530,7 +5027,7 @@ def _check_session_retention(home: Path) -> dict:
             "Claude Code transcript retention is unset (or unreadable/invalid), so the "
             "30-day default applies. Only matters if you want historical "
             "transcript mining; to extend it, set "
-            '{"cleanupPeriodDays": <larger int>} in ~/.claude/settings.json.',
+            f'{{"cleanupPeriodDays": <larger int>}} in {settings_file}.',
             cleanup_period_days=None,
             configured=False,
             default=30,
@@ -4543,7 +5040,7 @@ def _check_session_retention(home: Path) -> dict:
             f"Claude Code deletes transcripts after {days} day(s) ({source}) — "
             "default-like retention. Only matters if you want historical "
             "transcript mining; to extend it, raise cleanupPeriodDays in "
-            "~/.claude/settings.json.",
+            f"{settings_file}.",
             cleanup_period_days=days,
             configured=True,
             default=30,
@@ -4569,9 +5066,36 @@ def _recommendations(checks: list[dict]) -> list[str]:
         notes.append(
             "If Codex cannot write the shared store path, add that directory as a writable root or route store operations through a local broker that owns the store."
         )
+    release = by_id.get("release-directories", {})
+    if release.get("status") == "warn":
+        # The advice follows the kind of finding: removal repairs an empty or
+        # incomplete release, but tells a user with a permission error to
+        # delete a directory they cannot read in the first place.
+        scope = ("This check judges only inventory-listed paths and does not "
+                 "authenticate the inventory, prove the release can run, or "
+                 "verify that the directory name matches its release identity.")
+        kinds = {finding.get("kind")
+                 for finding in release.get("details", {}).get("offending", [])}
+        if kinds & {"empty", "incomplete"}:
+            notes.append(
+                "A host plugin cache contains an empty or incomplete release "
+                "directory; remove the directory or re-run the host refresh. "
+                + scope)
+        if "unchecked" in kinds:
+            notes.append(
+                "A host plugin release's inventory could not be checked because "
+                "the inventory reader did not load; re-run doctor from a complete "
+                "zmem installation. " + scope)
+        if "unreadable" in kinds:
+            notes.append(
+                "A host plugin cache path could not be read; restore read "
+                "access to it (or correct CLAUDE_CONFIG_DIR if the finding "
+                "names it). " + scope)
     if by_id.get("claude-native-memory", {}).get("status") == "fail":
         notes.append(
-            "Disable Claude native memory yourself; never let zmem auto-edit ~/.claude/settings*.json."
+            # Path-independent on purpose: the settings live under the
+            # effective Claude root, which CLAUDE_CONFIG_DIR may relocate.
+            "Disable Claude native memory yourself in Claude Code's settings; never let zmem auto-edit them."
         )
     if by_id.get("codex-native-memory", {}).get("status") == "fail":
         notes.append(
@@ -6596,6 +7120,7 @@ def build_report(
     # inventory — immediately after store resolution, before second-stores
     # (whose order relative to access/schema checks is unchanged).
     checks.extend(_host_install_checks(Path.home(), project, repo_root))
+    checks.append(_check_release_directories(Path.home()))
     checks.append(_check_zcode_native_memory(Path.home()))
     checks.extend(_check_orphan_stores(resolved_store))
     # Issue #71 E: leftover second stores with live rows not in canonical.

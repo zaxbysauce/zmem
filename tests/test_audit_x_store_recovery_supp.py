@@ -120,7 +120,8 @@ A_NOW = "2026-11-25T12:00:00Z"
 
 
 def _child_env(store_dir: Path, store: Path) -> dict:
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items()
+           if k != "CLAUDE_CONFIG_DIR"}
     env.update({
         "ZMEM_STORE": str(store),
         "ZMEM_DATA": str(store_dir),
