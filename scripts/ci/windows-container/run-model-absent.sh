@@ -3,6 +3,7 @@
 # Model/embedding files delegated by that job run in their authoritative lanes.
 set -euo pipefail
 export ZMEM_MODEL_AUTODOWNLOAD=0 PYTHONUTF8=1 RUNNER_TEMP=/tmp
+export PATH="/c/venv/Scripts:/c/Tools/node:$PATH"
 cd /c/src
 
 

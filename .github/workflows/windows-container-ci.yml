@@ -57,7 +57,7 @@ jobs:
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
             'zmem-ci:${{ github.run_id }}-${{ matrix.suite }}',
-            'bash', 'scripts/ci/windows-container/${{ matrix.script }}'
+            'C:\Tools\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
           )
           & docker @args 2>&1 | Tee-Object -FilePath (Join-Path $evidence 'container-output.log')
           $code = $LASTEXITCODE

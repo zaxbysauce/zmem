@@ -2,6 +2,7 @@
 # Exact command inventory from the existing native Windows test-embeddings job.
 set -euo pipefail
 export ZMEM_MODEL_AUTODOWNLOAD=0 ZMEM_EMBED_PROFILE=fake PYTHONUTF8=1 RUNNER_TEMP=/tmp
+export PATH="/c/venv/Scripts:/c/Tools/node:$PATH"
 cd /c/src
 
 
