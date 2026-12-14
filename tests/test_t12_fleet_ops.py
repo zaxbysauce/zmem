@@ -70,6 +70,7 @@ STRIP_VARS = (
     "ZMEM_MCP_TOKENS_FILE",
     "ZMEM_CORE_MD",
     "ZMEM_FLEET_FDE_PROBE",
+    "CLAUDE_CONFIG_DIR",
 )
 
 # The frozen fleet check-id vocabulary (issue #291 AC2): every fleet check

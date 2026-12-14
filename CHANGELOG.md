@@ -45,6 +45,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Bug Fixes
 
+- Default host-canary scratch stores use a temporary directory under the OS temp
+  root and are removed on exit; explicit `--data-dir` locations are preserved.
+- Each Hermes host-canary lane now seeds its isolated store with one row and
+  passes only on delivery evidence written after the probe began (an injection
+  decision line, or a new or changed delivery ledger). Session registrations,
+  store-open timing and operation-ring entries no longer count as delivery.
+- Doctor skips Claude native-memory checks when Claude Code is absent, and warns
+  about empty or incomplete host-cache release directories using each release's
+  inventory (inventory limitations are disclosed in the diagnostic).
+
 * **closeout:** verify the session id before recording a closeout ([#607](https://github.com/zaxbysauce/zmem/issues/607)) ([f02eb6e](https://github.com/zaxbysauce/zmem/commit/f02eb6eb40b227ec40f70b6b366c84b212702ecc))
 
   Verify a closeout's session id against a session registry written on
