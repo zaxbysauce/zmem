@@ -61,6 +61,22 @@ class DoctorCodexOnlyTest(unittest.TestCase):
         self.assertIn("no Claude Code installation detected", check["summary"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_claude_root_that_is_not_a_directory_skips(self):
+        # The approved plan (AC6 option A): skip when the effective root is
+        # not a directory, for the default root and for an override alike.
+        # Final-critic F6: the check used to read settings that cannot exist
+        # and report a failure.
+        (self.home / ".claude").write_text("not a directory", encoding="utf-8")
+        result, report = self._doctor()
+        check = self._native(report)
+        self.assertEqual(check["status"], "skip", check)
+        self.assertIn("no Claude Code installation detected", check["summary"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        relocated = self.tmp / "relocated-file"
+        relocated.write_text("not a directory", encoding="utf-8")
+        result, report = self._doctor(dict(self.env, CLAUDE_CONFIG_DIR=str(relocated)))
+        self.assertEqual(self._native(report)["status"], "skip", self._native(report))
+
     def test_present_claude_root_without_disabling_setting_fails(self):
         config = self.home / ".claude"
         config.mkdir()

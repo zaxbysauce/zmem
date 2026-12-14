@@ -2212,6 +2212,15 @@ def _check_claude_native_memory(home: Path) -> dict:
             "Claude native memory was not determined",
             inspected=[{"path": _display_path(settings_dir), "status": unreadable}],
         )
+    if not _is_directory:
+        # Something other than a directory stands at the root: there are no
+        # settings to read and nothing to disable.
+        return _check(
+            "claude-native-memory",
+            "skip",
+            "not applicable - no Claude Code installation detected",
+            inspected=inspected,
+        )
 
     for name in ("settings.json", "settings.local.json"):
         path = settings_dir / name
