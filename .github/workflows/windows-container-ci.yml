@@ -59,8 +59,11 @@ jobs:
             'zmem-ci:${{ github.run_id }}-${{ matrix.suite }}',
             'C:\Tools\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
           )
-          & docker @args 2>&1 | Tee-Object -FilePath (Join-Path $evidence 'container-output.log')
+          $outLog = Join-Path $evidence 'container-output.log'
+          $errLog = Join-Path $evidence 'container-stderr.log'
+          & docker @args 1> $outLog 2> $errLog
           $code = $LASTEXITCODE
+          Get-Content -LiteralPath $outLog, $errLog
           @{
             suite = '${{ matrix.suite }}'
             commit = '${{ github.sha }}'
