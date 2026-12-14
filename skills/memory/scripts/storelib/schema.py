@@ -3954,8 +3954,10 @@ def _load_vec(conn: sqlite3.Connection) -> None:
     # The Python wrapper imports NumPy for array registration. SQLite can
     # load the wheel's vec0 library directly without starting BLAS workers.
     package = find_spec("sqlite_vec")
-    if package is None or package.origin is None:
+    if package is None:
         raise ImportError("the sqlite-vec package is not installed")
+    if package.origin is None or package.submodule_search_locations is None:
+        raise RuntimeError("the sqlite-vec package has no loadable wheel location")
     extension = Path(package.origin).parent / "vec0"
     conn.enable_load_extension(True)
     try:

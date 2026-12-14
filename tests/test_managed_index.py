@@ -210,11 +210,26 @@ def test_native_vector_loader_reports_missing_wheel(monkeypatch):
     assert not conn.mock_calls
 
 
+@pytest.mark.parametrize("origin", [None, "sqlite_vec.py"])
+def test_native_vector_loader_refuses_discovered_incomplete_package(monkeypatch, origin):
+    from storelib import schema
+    from storelib.rekey import load_vec_extension_if_available
+
+    incomplete = SimpleNamespace(origin=origin, submodule_search_locations=None)
+    monkeypatch.setattr(schema, "find_spec", lambda _name: incomplete)
+    conn = MagicMock(spec=sqlite3.Connection)
+
+    with pytest.raises(RuntimeError, match="no loadable wheel location"):
+        load_vec_extension_if_available(conn)
+
+    assert not conn.mock_calls
+
+
 def test_native_vector_loader_disables_extension_loading_on_failure(monkeypatch, tmp_path):
     from storelib import schema
     from storelib.rekey import load_vec_extension_if_available
 
-    monkeypatch.setattr(schema, "find_spec", lambda _name: SimpleNamespace(origin=str(tmp_path / "__init__.py")))
+    monkeypatch.setattr(schema, "find_spec", lambda _name: SimpleNamespace(origin=str(tmp_path / "__init__.py"), submodule_search_locations=[str(tmp_path)]))
     conn = MagicMock(spec=sqlite3.Connection)
     conn.load_extension.side_effect = sqlite3.OperationalError("broken wheel")
 

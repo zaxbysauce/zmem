@@ -669,6 +669,52 @@ def test_pinned_artifact_reads_at_most_its_actual_size_plus_one(tmp_path, monkey
     assert local._read_pinned(model, pin, local._MODEL_MAX_BYTES)[0] == data
 
 
+def test_oversized_pinned_artifact_fails_without_opening_it(tmp_path, monkeypatch):
+    import managed_provider_local as local
+
+    data = b"pinned model"
+    model = tmp_path / "model.onnx"
+    model.write_bytes(data)
+    original_open = pathlib.Path.open
+
+    def reject_model_open(path, *args, **kwargs):
+        if path == model:
+            pytest.fail("oversized artifact was opened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", reject_model_open)
+    with pytest.raises(local.LocalProviderError, match="artifact bounds"):
+        local._read_pinned(model, hashlib.sha256(data).hexdigest(), len(data) - 1)
+
+
+@pytest.mark.parametrize(
+    ("run_name", "existing", "expected"),
+    [("__main__", None, "1"), ("__main__", "4", "4"), ("store_probe", None, None)],
+)
+def test_managed_blas_default_is_standalone_only(monkeypatch, run_name, existing, expected):
+    import runpy
+
+    monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
+    if existing is None:
+        monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    else:
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", existing)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    host = SimpleNamespace(resolve_store_path=lambda: None, _SUPPRESS_LEGACY_WARNING=False)
+    launched = []
+    storelib = SimpleNamespace(
+        main=lambda: launched.append(os.environ.get("OPENBLAS_NUM_THREADS")),
+        _refresh_env_state=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "host", host)
+    monkeypatch.setitem(sys.modules, "storelib", storelib)
+
+    runpy.run_path(str(SCRIPT_DIR / "store.py"), run_name=run_name)
+
+    assert os.environ.get("OPENBLAS_NUM_THREADS") == expected
+    assert launched == ([expected] if run_name == "__main__" else [])
+
+
 def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     local, ov, compiled_calls = _install_fake_openvino(monkeypatch)

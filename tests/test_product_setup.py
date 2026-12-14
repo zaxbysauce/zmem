@@ -665,11 +665,10 @@ def test_late_native_index_uses_managed_width():
 
     with tempfile.TemporaryDirectory(prefix="zmem-setup-late-vector-") as raw:
         root = Path(raw)
+        from support.sqlite_vec_absence import block_sqlite_vec_discovery
+
         no_vec = root / "without-sqlite-vec"
-        no_vec.mkdir()
-        (no_vec / "sqlite_vec.py").write_text(
-            "raise ImportError('extension absent in this fixture')\n", encoding="utf-8",
-        )
+        block_sqlite_vec_discovery(no_vec)
         with _LoopbackProvider() as provider:
             config, marker = _write_provider_config(root, provider.url)
             absent = _json_result(_run(
