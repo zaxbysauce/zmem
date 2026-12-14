@@ -307,9 +307,11 @@ class CanaryScratchDefaultTest(unittest.TestCase):
         self.assertEqual(len(attempts), 3)
         self.assertFalse(data_dir.exists())
 
-    def _persistent_failure(self, path_answer):
+    def _persistent_failure(self, rmtree_error=PermissionError("busy"),
+                            lstat_error=None):
         """Drive main with a lane that passed and a removal that keeps
-        failing; `os.path.exists` answers `path_answer` for the scratch."""
+        failing; `lstat_error`, when given, is what stat'ing the scratch
+        directory raises."""
         module = _load_canary()
         data_dir = self.temp_root / "cleanup-failure"
         data_dir.mkdir()
@@ -323,31 +325,41 @@ class CanaryScratchDefaultTest(unittest.TestCase):
         with mock.patch.object(module, "_run_main", side_effect=registered), \
                 mock.patch.object(module, "_SCRATCH_RETRY_WAITS", ()), \
                 mock.patch.object(module.shutil, "rmtree",
-                                  side_effect=PermissionError("busy")), \
-                mock.patch.object(module.os.path, "exists",
-                                  return_value=path_answer), \
+                                  side_effect=rmtree_error), \
+                mock.patch.object(module.os, "lstat",
+                                  side_effect=lstat_error), \
                 mock.patch.object(module.sys, "stderr") as err:
             err.write.side_effect = lambda text: stderr.append(text)
             code = module.main([])
         return code, stderr, data_dir
 
-    def test_cleanup_failure_fails_the_run(self):
-        # Review R6: a lane that passed is still a failed run when its
-        # scratch directory stays behind.
-        code, stderr, data_dir = self._persistent_failure(path_answer=True)
-        self.assertEqual(code, 1)
+    def test_cleanup_failure_is_reported_and_leaves_the_exit_code(self):
+        # The approved plan's edge case: a removal that keeps failing prints
+        # one line naming the directory and does not change the exit code.
+        # (Whether that should change is the owner's decision, ASK-392-6.)
+        code, stderr, data_dir = self._persistent_failure()
+        self.assertEqual(code, 0)
         self.assertTrue(any("unable to remove scratch directory" in line.lower()
                             for line in stderr))
         self.assertTrue(data_dir.exists())
 
     def test_unstatable_scratch_is_not_treated_as_removed(self):
-        # Review R7: os.path.exists is False for a path that cannot be
-        # stat'ed as well as for an absent one. Only the removal reporting
-        # the directory absent counts as removed.
-        code, stderr, data_dir = self._persistent_failure(path_answer=False)
-        self.assertEqual(code, 1)
+        # Review R7: a path that cannot be stat'ed is not an absent one.
+        # Only the scratch directory itself being missing counts as removed.
+        code, stderr, data_dir = self._persistent_failure(
+            lstat_error=PermissionError("denied"))
         self.assertTrue(any("unable to remove scratch directory" in line.lower()
                             for line in stderr))
+
+    def test_a_vanished_child_is_not_a_removed_scratch(self):
+        # shutil.rmtree raises FileNotFoundError from an inner unlink or
+        # rmdir too; while the scratch directory itself still exists that
+        # is a failed removal, not a completed one.
+        code, stderr, data_dir = self._persistent_failure(
+            rmtree_error=FileNotFoundError("child vanished"))
+        self.assertTrue(any("unable to remove scratch directory" in line.lower()
+                            for line in stderr))
+        self.assertTrue(data_dir.exists())
 
     def test_a_scratch_removed_elsewhere_is_not_a_failure(self):
         module = _load_canary()

@@ -2721,18 +2721,21 @@ _SCRATCH_RETRY_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 def _remove_scratch(data_dir):
     """Remove the scratch directory, retrying a transient lock; an error
-    that persists through every wait is raised. Only the removal itself
-    reporting the directory absent counts as removed: a path that cannot be
-    stat'ed is not evidence of absence."""
+    that persists through every wait is raised. Only the scratch directory
+    itself being absent counts as removed: a path that cannot be stat'ed is
+    not evidence of absence, and neither is a child entry that vanished
+    mid-walk while the directory still exists."""
     last = None
     for wait in (0,) + _SCRATCH_RETRY_WAITS:
         if wait:
             time.sleep(wait)
         try:
             shutil.rmtree(data_dir)
-        except FileNotFoundError:
-            return
         except OSError as exc:
+            try:
+                os.lstat(data_dir)
+            except FileNotFoundError:
+                return
             last = exc
             continue
         return
@@ -2752,7 +2755,11 @@ def main(argv=None):
     global _DEFAULT_DATA_DIR
     _DEFAULT_DATA_DIR = None
     try:
-        code = _run_main(argv)
+        # A failed removal reports the directory and leaves the exit code
+        # alone: the approved plan's edge case ("best effort, stderr note,
+        # exit code unchanged"). Whether that should change is the owner's
+        # decision (ASK-392-6), not this code's.
+        return _run_main(argv)
     finally:
         data_dir = _DEFAULT_DATA_DIR
         _DEFAULT_DATA_DIR = None
@@ -2760,12 +2767,8 @@ def main(argv=None):
             try:
                 _remove_scratch(data_dir)
             except OSError as exc:
-                # A scratch directory that stays behind is a failed run,
-                # whatever the lane concluded: say so and exit nonzero.
                 print("zmem-canary: unable to remove scratch directory %s: %s"
                       % (data_dir, exc), file=sys.stderr)
-                code = 1
-    return code
 
 
 def _run_main(argv=None):
