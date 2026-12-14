@@ -145,6 +145,7 @@ _STRIP_ENV = (
     "ZMEM_TRANSCRIPT", "ZMEM_TIER0", "ZMEM_SKILLS_DIRS", "ZMEM_PYTHON",
     "ZMEM_CROSS_PROJECT", "ZMEM_REMOTE_URL", "ZMEM_CROSS_ENCODER",
     "ZMEM_MAINTENANCE_WAIT_SECONDS", "ZMEM_MAINTENANCE_POLL_SECONDS",
+    "CLAUDE_CONFIG_DIR",
 )
 
 # Emulates a killed first open: the child dies at the trace point of the
@@ -696,8 +697,8 @@ class InterruptedSchemaAndFtsTests(AuditSchemaRecoveryBase):
         #     leg. Host-state checks (the runner's claude-native-memory, the
         #     served-install family) diagnose the MACHINE, not the store, and
         #     are out of this leg's scope — a CI runner with no Claude
-        #     install fails them while the store is perfectly healthy (the
-        #     ubuntu lane proved exactly that; AMENDED CHECK_WRONG after the
+        #     install skips the native-memory check while the store is
+        #     perfectly healthy (the ubuntu lane proved the unrelated-fail
         #     first CI round).
         _HOST_STATE_MARKERS = ("claude", "native-memory", "served", "install",
                                "host-config")
