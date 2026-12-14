@@ -552,11 +552,17 @@ class HermesSessionToolsTest(unittest.TestCase):
                 os.environ[k] = v
 
     def test_tool_schemas_list_session_tools(self):
+        pre_init_schemas = self.mod.ZmemMemoryProvider().get_tool_schemas()
+        pre_init_ack = next(
+            schema for schema in pre_init_schemas
+            if schema["name"] == "zmem_prefetch_ack"
+        )
+        self.assertIn("conditional", pre_init_ack["description"])
+
         names = [s["name"] for s in self.provider.get_tool_schemas()]
         self.assertIn("zmem_session_start", names)
         self.assertIn("zmem_session_end", names)
-        # Hermes may register this list before initialize selects remote mode.
-        self.assertIn("zmem_prefetch_ack", names)
+        self.assertNotIn("zmem_prefetch_ack", names)
 
     def test_remote_session_start_waits_for_a_separate_ack(self):
         reservation = "a" * 32
@@ -565,6 +571,10 @@ class HermesSessionToolsTest(unittest.TestCase):
             "result": "session_started", "rendered": "delivered context", "ids": ["one"],
             "reservation": reservation,
         }
+        transport.hello.return_value = {
+            "operations_version": 1,
+            "operations": {"prefetch_ack": {}},
+        }
         transport.prefetch_ack.return_value = {"committed": ["one"]}
         with mock.patch.object(self.provider, "_remote_active", return_value=True), \
                 mock.patch.object(self.provider, "_transport", transport):
@@ -572,12 +582,18 @@ class HermesSessionToolsTest(unittest.TestCase):
             prepared = json.loads(self.provider.handle_tool_call("zmem_session_start", {}))
             self.assertEqual(prepared["context"], "delivered context")
             self.assertEqual(prepared["reservation"], reservation)
+            transport.hello.assert_not_called()
             transport.prefetch_ack.assert_not_called()
             result = json.loads(self.provider.handle_tool_call("zmem_prefetch_ack", {
                 "reservation": reservation,
             }))
         self.assertEqual(result, {"committed": ["one"]})
-        transport.prefetch_ack.assert_called_once_with(reservation, deadline_ms=1000)
+        transport.hello.assert_called_once()
+        transport.prefetch_ack.assert_called_once()
+        ack_args, ack_kwargs = transport.prefetch_ack.call_args
+        self.assertEqual(ack_args, (reservation,))
+        self.assertGreater(ack_kwargs["deadline_ms"], 0)
+        self.assertLessEqual(ack_kwargs["deadline_ms"], 1000)
 
     def test_session_start_no_bump_and_fenced(self):
         self.provider.handle_tool_call(

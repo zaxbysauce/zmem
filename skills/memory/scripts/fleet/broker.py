@@ -350,20 +350,48 @@ def _emit_envelope(envelope: dict[str, Any]) -> dict[str, str]:
 
 
 def _ack_reservation(http: transport.McpHttp, env: Mapping[str, str],
-                     envelope: dict[str, Any], started: float) -> None:
+                     envelope: dict[str, Any], started: float) -> str:
     """T-05 fire-and-forget ack: only when a reservation key came back and
     the remaining budget is positive; every failure is swallowed (the
-    delivery already happened; the ledger reaps unacked rows lazily)."""
+    delivery already happened; the ledger reaps unacked rows lazily).
+
+    A duplicate response is idempotent, but does not prove that this ACK
+    committed any delivered rows. Keep it distinct from a positive commit.
+    """
     reservation = envelope.get("reservation")
     if not isinstance(reservation, str) or not reservation:
-        return
+        return "unknown"
     remaining_ms = _remaining_ms(started, env)
     if remaining_ms <= 0:
-        return
+        return "unknown"
     try:
-        http.prefetch_ack(reservation, deadline_ms=remaining_ms)
+        result = http.prefetch_ack(reservation, deadline_ms=remaining_ms)
+        if isinstance(result, dict):
+            canonical_fields = {"committed", "duplicate", "expired"}
+            if canonical_fields.intersection(result):
+                # Explicit no-credit outcomes take precedence over any row
+                # list. A positive credit requires concrete committed rows
+                # and no contradictory or malformed outcome flags.
+                if result.get("expired") is True:
+                    return "expired"
+                if result.get("duplicate") is True:
+                    return "duplicate"
+                if any(field in result and type(result[field]) is not bool
+                       for field in ("duplicate", "expired")):
+                    return "unknown"
+                committed = result.get("committed")
+                if (isinstance(committed, list) and committed
+                        and all(isinstance(row, str) and row for row in committed)):
+                    return "committed"
+                return "unknown"
+            # Preserve the preexisting exact synthetic status contract only
+            # when no canonical wire fields are present.
+            status = result.get("status")
+            if status in {"committed", "duplicate", "expired"}:
+                return status
+        return "unknown"
     except Exception:  # noqa: BLE001 - fire-and-forget
-        pass
+        return "unknown"
 
 
 # --- read moments ------------------------------------------------------
@@ -404,7 +432,8 @@ def _payload_prompt_timestamp(payload: Mapping[str, Any],
 def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
                  payload: Mapping[str, Any], started: float,
                  namespace: Optional[str] = None,
-                 pending_acks: list[Callable[[], None]] | None = None) -> dict[str, str]:
+                 pending_acks: list[Callable[[], str]] | None = None,
+                 observation: dict[str, str] | None = None) -> dict[str, str]:
     lane = _lane(env)
     session_id = _event_text(payload, "session_id", "sessionId")
     moment = _moment_for(event)
@@ -444,6 +473,8 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
                 # values onto the hub request).
                 prompt_timestamp=prompt_ts)
     except Exception as exc:  # noqa: BLE001 - fail open
+        if observation is not None:
+            observation["reason"] = "provider-unavailable"
         return _fail_open(event, "broker-error", str(exc), started)
     # Read-your-writes (issue #288 AC3) holds in BOTH hub states: render
     # the pending overlay FIRST, flush (which may clear some entries), then
@@ -451,6 +482,8 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     # neutralized, so the hub being unreachable never suppresses it.
     overlay = pending_overlay("local", env)
     if envelope.get("reason") == transport.REASON_HUB_UNREACHABLE:
+        if observation is not None:
+            observation["reason"] = "provider-unavailable"
         # Issue #290 (T-11): the declared offline mode.  Record the
         # failure for the reconnect transition (the persisted stamp is
         # the only cross-moment memory — every broker moment is a fresh
@@ -494,6 +527,8 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
         return fail
     result = _emit_envelope(envelope)
     has_rendered_memory = bool(result.get("additionalContext"))
+    if observation is not None and not has_rendered_memory:
+        observation["reason"] = "empty-retrieval"
     _flush_queue(http, env, started)
     # Issue #290 (T-11): a successful hub contact is a (re)connection —
     # best-effort snapshot refresh under a bounded slice AFTER the live
@@ -722,7 +757,8 @@ def handled_events() -> frozenset[str]:
 
 def handle_event(event: str, payload: Mapping[str, Any],
                  env: Mapping[str, str] | None = None, *,
-                 output_callback: Callable[[dict[str, str]], bool] | None = None
+                 output_callback: Callable[[dict[str, str]], bool] | None = None,
+                 defer_observation: Callable[[Callable[[], None]], None] | None = None
                  ) -> dict[str, str]:
     """Serve one hook moment in remote mode; ALWAYS returns the fail-open
     hook envelope ``{"additionalContext": str}``.
@@ -740,7 +776,8 @@ def handle_event(event: str, payload: Mapping[str, Any],
         return {"additionalContext": ""}
     try:
         return _handle_event_inner(event, payload, source, started,
-                                   output_callback=output_callback)
+                                   output_callback=output_callback,
+                                   defer_observation=defer_observation)
     except ValueError as exc:
         # Issue #291: a StoreConfigError (a directory variable naming an
         # existing file) can surface from ANY of the seam calls below
@@ -763,28 +800,67 @@ def handle_event(event: str, payload: Mapping[str, Any],
         return _fail_open(event, "store-config-refused", str(exc), started)
 
 
-def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], None]],
-                 output_callback: Callable[[dict[str, str]], bool] | None
+def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
+                 output_callback: Callable[[dict[str, str]], bool] | None,
+                 source: Mapping[str, str], event: str, started: float,
+                 observation: dict[str, str],
+                 defer_observation: Callable[[Callable[[], None]], None] | None = None
                  ) -> dict[str, str]:
     """Emit the final rendered response before acknowledging its reservation."""
+    stage = "offered" if result.get("additionalContext") else "unobserved"
+    outcome = "unknown"
+    timings = {}
+    if stage == "offered":
+        timings["offer_ms"] = int((time.monotonic() - started) * 1000)
     if pending_acks and result.get("additionalContext") and output_callback is not None:
+        callback_started = time.monotonic()
         try:
             delivered = output_callback(result)
         except Exception:
             # An unconfirmed delivery must remain eligible for retry.
             delivered = False
+        timings["callback_ms"] = int((time.monotonic() - callback_started) * 1000)
         if delivered:
+            stage = "confirmed"
+            ack_started = time.monotonic()
             for acknowledge in pending_acks:
-                acknowledge()
+                outcome = acknowledge()
+                if outcome == "committed":
+                    stage = "credited"
+                else:
+                    stage = "confirmed"
+            timings["ack_ms"] = int((time.monotonic() - ack_started) * 1000)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    def record_observation() -> None:
+        try:
+            from fleet import delivery_status
+            # Reaching _finish_read means the remote broker was selected;
+            # this stays true when the hub returned no reservation or failed.
+            delivery_status.write(source.get("ZMEM_HOST", "zcode"), event, stage,
+                                  outcome, elapsed_ms, source,
+                                  observation.get("reason"), selected=True,
+                                  timings=timings)
+        except Exception:
+            pass
+
+    if defer_observation is None:
+        # Direct broker callers own their output lifecycle. The CLI supplies
+        # defer_observation so it can persist only after its envelope flush.
+        record_observation()
+    else:
+        defer_observation(record_observation)
     return result
 
 
 def _handle_event_inner(event: str, payload: Mapping[str, Any],
                         source: dict[str, str], started: float,
-                        output_callback: Callable[[dict[str, str]], bool] | None = None
+                        output_callback: Callable[[dict[str, str]], bool] | None = None,
+                        defer_observation: Callable[[Callable[[], None]], None] | None = None
                         ) -> dict[str, str]:
     http = _http(source)
-    pending_acks: list[Callable[[], None]] = []
+    pending_acks: list[Callable[[], str]] = []
+    observation: dict[str, str] = {}
     if event == "Stop" or event == "SubagentStop":
         return _handle_stop(http, source, event, payload, started)
     if event == "SessionStart":
@@ -793,14 +869,17 @@ def _handle_event_inner(event: str, payload: Mapping[str, Any],
         # (zmem-session-start.sh:390-391); the broker mirrors the order.
         tier0 = _tier0_section(http, source, event, started)
         envelope = _handle_read(
-            http, source, event, payload, started, pending_acks=pending_acks)
+            http, source, event, payload, started, pending_acks=pending_acks,
+            observation=observation)
         context = envelope.get("additionalContext", "")
         if tier0 and context:
             combined = tier0 + "\n\n" + context
         else:
             combined = tier0 or context
         return _finish_read({"additionalContext": combined}, pending_acks,
-                            output_callback)
+                            output_callback, source, event, started, observation,
+                            defer_observation)
     result = _handle_read(http, source, event, payload, started,
-                          pending_acks=pending_acks)
-    return _finish_read(result, pending_acks, output_callback)
+                          pending_acks=pending_acks, observation=observation)
+    return _finish_read(result, pending_acks, output_callback, source, event,
+                        started, observation, defer_observation)
