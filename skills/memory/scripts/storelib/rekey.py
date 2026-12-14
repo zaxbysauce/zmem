@@ -13,6 +13,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
+from typing import TypedDict
 
 from schema_meta import is_valid_namespace
 from storelib.backup import (_ensure_backup_dir, _new_snapshot_path,
@@ -178,21 +179,108 @@ def embedding_census(conn: sqlite3.Connection, declared_dim: int) -> tuple[int, 
     One statement pins all three values to one immutable snapshot and avoids
     three independent Python round trips over the store.
     """
-    row = conn.execute(
-        "WITH live_memory AS ("
-        " SELECT id, embedding, EXISTS(SELECT 1 FROM memory_vec mv "
-        " WHERE mv.memory_id=memory.id) AS has_vector "
-        " FROM memory WHERE superseded_at IS NULL"
-        ") SELECT "
-        " COALESCE(SUM(CASE WHEN has_vector=0 THEN 1 ELSE 0 END), 0), "
-        " (SELECT COUNT(*) FROM memory_vec mv WHERE NOT EXISTS "
-        "  (SELECT 1 FROM memory m WHERE m.id=mv.memory_id)), "
-        " COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
-        "  AND length(embedding)<>? THEN 1 ELSE 0 END), 0) "
-        "FROM live_memory",
-        (4 * declared_dim,),
-    ).fetchone()
-    return tuple(int(value) for value in row)
+    report = _embedding_coverage(conn, declared_dim, sample_limit=0)
+    legacy = report["legacy"]
+    return legacy["missing"], legacy["orphan"], legacy["dimension"]
+
+
+class EmbeddingCoverage(TypedDict):
+    status: str
+    legacy: dict[str, int]
+    coverage: dict[str, int]
+    examples: dict[str, list[object]]
+    payload_integrity: str
+
+
+def _embedding_coverage(conn: sqlite3.Connection, declared_dim: int, *,
+                        sample_limit: int = 10) -> EmbeddingCoverage:
+    """Report live key coverage and bounded IDs without reading vector blobs."""
+    if isinstance(sample_limit, bool) or not isinstance(sample_limit, int):
+        raise TypeError("sample_limit must be an integer")
+    if sample_limit < 0 or sample_limit > 100:
+        raise ValueError("sample_limit must be between 0 and 100")
+
+    rows = conn.execute(
+        "WITH "
+        " vector_keys AS MATERIALIZED (SELECT memory_id FROM memory_vec),"
+        " all_ids AS MATERIALIZED (SELECT id FROM memory),"
+        " active AS MATERIALIZED ("
+        "  SELECT id, embedding IS NOT NULL AS has_embedding,"
+        "   CASE WHEN id IS NULL THEN 0 ELSE id IN (SELECT memory_id FROM vector_keys"
+        "    WHERE memory_id IS NOT NULL) END AS has_key,"
+        "   embedding IS NOT NULL AND length(embedding)<>? AS bad_dimension"
+        "  FROM memory WHERE superseded_at IS NULL"
+        " ), orphan_keys AS MATERIALIZED ("
+        "  SELECT memory_id FROM vector_keys WHERE"
+        "   memory_id IS NULL OR memory_id NOT IN "
+        "    (SELECT id FROM all_ids WHERE id IS NOT NULL)"
+        " ), totals AS ("
+        "  SELECT (SELECT COUNT(*) FROM active) AS active,"
+        "   (SELECT COUNT(*) FROM active WHERE has_key=0) AS legacy_missing,"
+        "   (SELECT COUNT(*) FROM active WHERE has_embedding=0) AS without_blob,"
+        "   (SELECT COUNT(*) FROM active WHERE has_embedding=1 AND has_key=0)"
+        "    AS embedded_without_key,"
+        "   (SELECT COUNT(*) FROM orphan_keys) AS orphan_keys,"
+        "   (SELECT COUNT(*) FROM active WHERE bad_dimension=1) AS dimension_mismatch"
+        " ), examples AS ("
+        "  SELECT category, id FROM (SELECT 'without_blob' AS category, id"
+        "   FROM active WHERE has_embedding=0 ORDER BY id COLLATE BINARY LIMIT ?)"
+        "  UNION ALL"
+        "  SELECT category, id FROM (SELECT 'embedded_without_key' AS category, id"
+        "   FROM active WHERE has_embedding=1 AND has_key=0"
+        "   ORDER BY id COLLATE BINARY LIMIT ?)"
+        "  UNION ALL"
+        "  SELECT category, memory_id FROM (SELECT 'orphan_keys' AS category, memory_id"
+        "   FROM orphan_keys ORDER BY memory_id COLLATE BINARY LIMIT ?)"
+        "  UNION ALL"
+        "  SELECT category, id FROM (SELECT 'dimension_mismatch' AS category, id"
+        "   FROM active WHERE bad_dimension=1 ORDER BY id COLLATE BINARY LIMIT ?)"
+        " )"
+        " SELECT * FROM ("
+        " SELECT 'summary' AS kind, NULL AS category, NULL AS example,"
+        "  active, legacy_missing, without_blob, embedded_without_key, orphan_keys,"
+        "  dimension_mismatch FROM totals"
+        " UNION ALL"
+        " SELECT 'example', category, id, NULL, NULL, NULL, NULL, NULL, NULL FROM examples"
+        " )"
+        " ORDER BY kind DESC, category COLLATE BINARY, example COLLATE BINARY",
+        (4 * declared_dim, sample_limit, sample_limit, sample_limit, sample_limit),
+    ).fetchall()
+
+    summary = next(row for row in rows if row[0] == "summary")
+    examples: dict[str, list[object]] = {
+        "without_blob": [],
+        "embedded_without_key": [],
+        "orphan_keys": [],
+        "dimension_mismatch": [],
+    }
+    for row in rows:
+        if row[0] == "example":
+            value = row[2]
+            examples[row[1]].append(
+                value if value is None or isinstance(value, (str, int, float, bool))
+                else repr(value)
+            )
+
+    counts = {
+        "active": int(summary[3]),
+        "without_blob": int(summary[5]),
+        "embedded_without_key": int(summary[6]),
+        "orphan_keys": int(summary[7]),
+        "dimension_mismatch": int(summary[8]),
+    }
+    legacy = {
+        "missing": int(summary[4]),
+        "orphan": counts["orphan_keys"],
+        "dimension": counts["dimension_mismatch"],
+    }
+    return {
+        "status": "ok",
+        "legacy": legacy,
+        "coverage": counts,
+        "examples": examples,
+        "payload_integrity": "unchecked",
+    }
 
 
 def _namespace_census(conn: sqlite3.Connection, *, entries: list[tuple[str, str]],

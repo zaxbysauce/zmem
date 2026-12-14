@@ -26,6 +26,7 @@ from pathlib import Path
 from storelib.backup import BACKUP_DEFAULT_RETENTION, CONSOLIDATE_LOCK_STALE_SECONDS, SENTINEL_SWEEP_DAYS_DEFAULT, SNAPSHOT_GLOB, _acquire_lock, _release_lock, cmd_backup, cmd_restore, cmd_sweep
 from storelib.consolidate import CONSOLIDATE_DEFAULT_THRESHOLD, consolidate
 from storelib import beliefs as _beliefs
+from storelib import generation as _store_generation
 from storelib import readonly as _readonly_store
 from storelib import session_registry as _session_registry
 from storelib.organize import organize
@@ -66,7 +67,8 @@ from storelib.inject import (INJECTION_LANES, INJECTION_MOMENTS,
                              select_and_budget_for_injection)
 from storelib.cross_encoder import cli_allowed as _ce_cli_allowed
 from storelib.recall import _declared_vec0_dim, reembed_embeddings
-from storelib.rekey import (MapError, apply_namespace_map, assert_store_schema_compatible,
+from storelib.rekey import (MapError, _embedding_coverage, apply_namespace_map,
+                            assert_store_schema_compatible,
                             embedding_census, load_vec_extension,
                             load_vec_extension_if_available, open_readonly_store, parse_namespace_map,
                             preview_namespace_map)
@@ -1794,6 +1796,48 @@ def _connect_existing_store_readonly(
     422R-003: the 2.0 s probe kill mid-copy leaked the full plaintext
     staging copy into TEMP with no sweeper on the child side)."""
     return _readonly_store.open_readonly(STORE_PATH, shallow=shallow)
+
+
+def open_census_snapshot(store_path: Path) -> sqlite3.Connection:
+    """Start a locked read snapshot without allowing database writes."""
+    conn = sqlite3.connect(store_path.resolve().as_uri() + "?mode=ro",
+                           uri=True, timeout=2.0)
+    try:
+        conn.execute("PRAGMA query_only=1")
+        conn.execute("BEGIN")
+    except sqlite3.Error:
+        conn.close()
+        raise
+    return conn
+
+
+def _cmd_reembed_census_json() -> int:
+    check_conn = None
+    try:
+        check_conn = open_census_snapshot(STORE_PATH)
+        assert_store_schema_compatible(check_conn, STORE_PATH)
+        load_vec_extension(check_conn)
+        declared_dim = _declared_vec0_dim(check_conn)
+        if declared_dim is None:
+            raise RuntimeError("memory_vec table/runtime is unavailable")
+        census = _embedding_coverage(check_conn, declared_dim)
+        identity = dict(check_conn.execute(
+            "SELECT key, value FROM meta WHERE key IN (?, ?)",
+            (_store_generation.GENERATION_KEY, _store_generation.INCARNATION_KEY),
+        ))
+        report = {
+            **census,
+            "store_generation": identity.get(_store_generation.GENERATION_KEY, "0"),
+            "store_incarnation": identity.get(_store_generation.INCARNATION_KEY, ""),
+        }
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        print(json.dumps({"status": "unavailable", "reason": str(exc)}))
+        return 2
+    finally:
+        if check_conn is not None:
+            check_conn.close()
+    print(json.dumps(report))
+    return int(any(census["legacy"].values()))
 
 
 def _cmd_obligation(args, parser) -> int:
@@ -4932,6 +4976,9 @@ def main():
                               "(conversion overwrites them with placeholders)")
     p_reembed.add_argument("--check", action="store_true",
                            help="read-only embedding/vector consistency census")
+    p_reembed.add_argument("--json", action="store_true",
+                           help="with --check: report coverage as JSON from a read snapshot; "
+                                "SQLite may use WAL coordination files")
 
 
     p_consolidate = _add_parser("consolidate", help="merge near-duplicate memories")
@@ -6110,6 +6157,8 @@ def main():
     # `None` is an explicit parser sentinel: --check rejects an operator's
     # supplied --batch but ordinary reembed retains its historical default.
     if args.cmd == "reembed":
+        if args.json and not args.check:
+            ap.error("reembed: --json requires --check")
         args.batch_supplied = args.batch is not None
         if args.batch is None:
             args.batch = 64
@@ -6323,6 +6372,9 @@ def main():
             if ra_ro is not None:
                 ra_ro.close()
             _release_writer_lease(ra_lease)
+
+    if args.cmd == "reembed" and args.check and args.json:
+        sys.exit(_cmd_reembed_census_json())
 
     if args.cmd == "reembed" and args.check:
         check_conn = None

@@ -326,5 +326,79 @@ class ReadonlyAndCensusGuardrail(unittest.TestCase):
         conn.close()
 
 
+@unittest.skipUnless(_sqlite_vec_available(), "sqlite-vec required for native census parity")
+class NativeVectorCensusParity(unittest.TestCase):
+    """Compare census membership against the original query on the real vec0 table."""
+
+    def test_embedding_census_matches_native_baseline(self):
+        import sqlite_vec
+
+        sys.path.insert(0, str(SCRIPTS))
+        from storelib.rekey import embedding_census
+
+        original = (
+            "WITH live_memory AS ("
+            " SELECT id, embedding, EXISTS(SELECT 1 FROM memory_vec mv "
+            " WHERE mv.memory_id=memory.id) AS has_vector "
+            " FROM memory WHERE superseded_at IS NULL"
+            ") SELECT "
+            " COALESCE(SUM(CASE WHEN has_vector=0 THEN 1 ELSE 0 END), 0), "
+            " (SELECT COUNT(*) FROM memory_vec mv WHERE NOT EXISTS "
+            "  (SELECT 1 FROM memory m WHERE m.id=mv.memory_id)), "
+            " COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
+            "  AND length(embedding)<>? THEN 1 ELSE 0 END), 0) FROM live_memory"
+        )
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.execute("CREATE TABLE memory(id TEXT PRIMARY KEY, superseded_at TEXT, embedding BLOB)")
+        conn.execute(
+            "CREATE VIRTUAL TABLE memory_vec USING vec0("
+            "embedding float[2] distance_metric=cosine, memory_id TEXT)"
+        )
+
+        def compare():
+            expected = tuple(conn.execute(original, (8,)).fetchone())
+            actual = embedding_census(conn, 2)
+            self.assertEqual(actual, expected)
+            return expected
+
+        self.assertEqual(compare(), (0, 0, 0))
+        vector = struct.pack("<2f", 0.25, 0.5)
+        conn.executemany(
+            "INSERT INTO memory(id,superseded_at,embedding) VALUES (?,?,?)",
+            [("text-only", None, None), ("missing", None, vector),
+             ("bad-size", None, b"bad"), ("retired", "2026-01-01", vector),
+             ("10", None, vector)],
+        )
+        conn.executemany(
+            "INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)",
+            [(vector, "bad-size"), (vector, "retired"), (vector, "10"),
+             (vector, "orphan"), (vector, "orphan")],
+        )
+        self.assertEqual(compare(), (2, 2, 1))
+
+        # vec0 metadata typing is decided by sqlite-vec itself. Keep every
+        # accepted value in the common fixture before the next comparison.
+        for label, value in (("null", None), ("integer", 10), ("blob", b"10")):
+            with self.subTest(metadata=label):
+                try:
+                    cursor = conn.execute(
+                        "INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)",
+                        (vector, value),
+                    )
+                except sqlite3.Error as exc:
+                    print(f"vec0 metadata {label}: rejected ({type(exc).__name__}: {exc})")
+                else:
+                    stored = conn.execute(
+                        "SELECT memory_id, typeof(memory_id) FROM memory_vec WHERE rowid=?",
+                        (cursor.lastrowid,),
+                    ).fetchone()
+                    self.assertIsNotNone(stored)
+                    print(f"vec0 metadata {label}: accepted as {stored!r}")
+                    compare()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

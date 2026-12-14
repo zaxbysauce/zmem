@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "72b28c6e9abc74de4ceb62108d30c0301a99d5700824b4d9272aa6f6c2f7d14a",
+  "digest": "c3200ced87ae04e6e0fea445619383610b3d1e18c059dc99172c191385927023",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -157,7 +157,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "609c9508e5e9a1f01fd5948ec4def742b5a3f9858158f2ff94a1b259e3f905b8",
-    "skills/memory/scripts/storelib/cli.py": "873fc3ee5843f57ac372fcce17ed2d18f6b8f74408090d79801782a63c7d0801",
+    "skills/memory/scripts/storelib/cli.py": "f61460827347da31f66caf215823d38631a8bb5825095d42b1ad118545b8bb30",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",
@@ -202,7 +202,7 @@
     "skills/memory/scripts/storelib/readonly.py": "51a1ed64bc0334ca0b7de1656f2ca5a5f4be1e4a3c43e6d74f0f2721f3f10f02",
     "skills/memory/scripts/storelib/recall.py": "6e1bf224004d380b0f22f97085e1dd9bb4d3c66a356534bd0705e98b1da5b466",
     "skills/memory/scripts/storelib/recall_reuse.py": "f954188f15b9e0e055afef674fbaecefaac096a4541b7a486cc8ac61fdcce011",
-    "skills/memory/scripts/storelib/rekey.py": "eee63391a577cd4321c94b2004094283b4987a2e38af196a1c6ee80b11ece486",
+    "skills/memory/scripts/storelib/rekey.py": "17dc317b1bfd8d37e2e8fb483fe07b8471962d1fbf0c78a5c4e108606a501e5a",
     "skills/memory/scripts/storelib/remote_gate.py": "a176b950f81694f684f44bdc1e49fed53bdb76706259ac5837fce4211942c547",
     "skills/memory/scripts/storelib/reservation_receipt.py": "7cc280a63dfc787859b84cb93d35e7340206826b76db19f8497ebf29f4af86bb",
     "skills/memory/scripts/storelib/response_budget.py": "6fd7da8a40a95818b04de717eccf452ea6c89a0c3107ac7731e7ee2a3431ae9f",

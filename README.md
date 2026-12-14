@@ -2210,6 +2210,21 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    exits 1, and a store with an active `-wal` sidecar exits 2 so the check cannot
    recover or create shared-memory files. The command never downloads a model
    or changes the store.
+
+   Run `<interpreter> <store.py> reembed --check --json` for an opt-in
+   SQLite census that separates text-only rows from embedded memories whose
+   index keys are missing. It also returns the legacy counts, orphan key
+   and dimension counts, and up to ten example IDs for each category.
+   `payload_integrity` is `unchecked`. The reported store generation and
+   incarnation are diagnostic metadata from the same snapshot.
+
+   The JSON census uses one SQLite read transaction. On WAL stores SQLite
+   may create an empty `-wal` and `-shm` or update shared-memory read marks.
+   The connection protects database content and committed WAL data from
+   writes. An unavailable database, lock, extension, or native index returns
+   `status: unavailable` with a reason and exit 2. Available results use the
+   plain check's exit codes, including exit 1 when a legacy count is nonzero.
+
 Backfilling before fixing the root cause only treats the backlog — new captures
 keep landing unembedded until embeddings are available in the capturing
 environment. When embeddings are unavailable, ZMem prints a one-time-per-process
