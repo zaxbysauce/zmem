@@ -668,7 +668,8 @@ class RemoteReadFlagCompletenessTest(unittest.TestCase):
     # meta / client-side presentation that never needs a hub parameter.
     FORWARDED_OR_META = {
         "recall": {"help", "json", "limit", "namespace", "no_auto_rekey",
-                   "query"},
+                   "query", "max_response_bytes", "max_total_rows",
+                   "max_render_tokens", "ids_only", "cursor"},
         "recent": {"help", "json", "limit", "namespace", "no_auto_rekey"},
     }
     # Pinned prefetch dest set (remote_gate._route_prefetch forwards

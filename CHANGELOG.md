@@ -24,6 +24,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   configured managed reranker as a distinct scored outcome; the arm record
   separates requested/enabled/executed/partial reranker state and names the
   executed identity only when scoring applied (#558).
+- Add opt-in response budgets and continuation cursors for interactive SQLite
+  list and recall. Bounded pages are previews and never update retrieval or
+  delivery counters (#620).
 
 ### Changed
 - `store.py reembed --check` on a store whose native vector index is absent
