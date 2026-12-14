@@ -213,6 +213,31 @@ def test_fractional_expiry_is_exclusive(database, monkeypatch):
     assert error.value.code == "revision_conflict"
 
 
+def test_fractional_birth_waits_for_representable_history(database, monkeypatch):
+    from datetime import datetime, timezone
+
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    before = "2026-07-01T12:30:05.250Z"
+    conn.execute("UPDATE memory SET valid_from=? WHERE id=?", (before, parent))
+    conn.commit()
+    observed_time = datetime(2026, 7, 1, 12, 30, 5, 400000, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(correction, "time", lambda: observed_time)
+    assert correction.read_revision(conn, parent) is None
+    monkeypatch.setattr(correction, "time", lambda: observed_time + 1)
+    revision = correction.read_revision(conn, parent)
+    assert revision is not None
+    result, replayed = correction.correct(
+        conn, mid=parent, content="The release port is 8674.",
+        expected_revision=revision, operation_id="whole-second-history",
+    )
+    assert replayed is False
+    actual = conn.execute("SELECT valid_from, valid_until FROM memory WHERE id=?", (parent,)).fetchone()
+    assert tuple(actual) == (before, "2026-07-01T12:30:06Z")
+    successor = conn.execute("SELECT valid_from FROM memory WHERE id=?", (str(result),)).fetchone()
+    assert successor[0] == actual[1]
+
+
 def run_cli(env, *args):
     code, stdout, stderr = run_store(env, *args)
     return code, stdout + stderr

@@ -55,7 +55,9 @@ def _revision(conn: sqlite3.Connection, row, instant: float) -> str | None:
             or row["type"] == "entity_card"
             or write._has_knowledge_prefix(row["source_ref"] or "")):
         return None
-    if row["valid_from"] and _parse_iso_to_epoch(row["valid_from"]) > instant:
+    # Historical recall compares canonical whole-second timestamps. A row
+    # born later in this second cannot yet be replaced at that precision.
+    if row["valid_from"] and _parse_iso_to_epoch(row["valid_from"]) > int(instant):
         return None
     for expiry in (row["valid_until"], row["correction_expiry"]):
         if expiry and _parse_iso_to_epoch(expiry) <= instant:
