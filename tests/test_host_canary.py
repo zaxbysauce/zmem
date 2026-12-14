@@ -1224,6 +1224,40 @@ class CanaryHelperUnitTest(unittest.TestCase):
                 mod._delivery_evidence(data_dir, decisions, 0, settled))
         self.assertEqual(mod._ops_identity, real_identity)
 
+    def test_unknown_decision_baseline_hides_old_injection_lines(self):
+        # Plan-critic PC-33: an existing decision log whose size could not be
+        # read at baseline time must not be treated as an empty one, or its
+        # old injected line would count as a fresh delivery.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-decision-baseline")
+        decisions = data_dir / "zmem-decisions.log"
+        self.assertEqual(mod._decision_baseline(decisions), 0)
+        decisions.write_text(
+            "[1] zmem-hook status=injected reason=ok ids=['old'] all=['old']\n",
+            encoding="utf-8")
+        size = decisions.stat().st_size
+        self.assertEqual(mod._decision_baseline(decisions), size)
+
+        def refused(self):
+            raise PermissionError("stat refused")
+
+        with unittest.mock.patch.object(mod.Path, "stat", refused):
+            self.assertIsNone(mod._decision_baseline(decisions))
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+        self.assertEqual(mod._decision_baseline(decisions), size)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+
+        # A known baseline reads only what was appended, and the ledger arm
+        # gives independent evidence when the decision baseline is unknown.
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[2] zmem-hook status=injected reason=ok "
+                         "ids=['new'] all=['new']\n")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, size, {}))
+        segment = data_dir / "ops" / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
+        segment.parent.mkdir(parents=True)
+        segment.write_text('{"id": "m1"}\n', encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, None, {}))
+
     def test_incomplete_baseline_never_proves_delivery(self):
         # Plan-critic PC-29: a baseline that could not be captured must not
         # read as a proven-empty directory, and a file whose identity could

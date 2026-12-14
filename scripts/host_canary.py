@@ -1752,7 +1752,7 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                 callback_evidence=["pre_llm_call"], hermes_sha=None,
                 hermes_version_measured=version)
     decisions = Path(data_dir) / "zmem-decisions.log"
-    pre_size = decisions.stat().st_size if decisions.is_file() else 0
+    pre_size = _decision_baseline(decisions)
     ops_dir = Path(data_dir) / "ops"
     pre_ops = _ops_baseline(ops_dir)
     if mode == "gateway":
@@ -1915,9 +1915,27 @@ def _ops_baseline(ops_dir):
     return baseline
 
 
+def _decision_baseline(decisions):
+    """Size in bytes of the decision log before a probe, ``0`` when no log
+    exists, and ``None`` when that could not be established.
+
+    ``is_file()`` answers False for an unreadable log as well as for an absent
+    one; a zero taken from an unreadable log would let its old lines count as
+    fresh, so the stat itself decides and only a missing path is empty."""
+    try:
+        return decisions.stat().st_size
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    except OSError:
+        return None
+
+
 def _fresh_injected_decision(decisions, pre_size):
     """True when the decision log grew past ``pre_size`` with a line that
-    says a memory was injected."""
+    says a memory was injected. An unknown baseline (``None``) proves nothing
+    about which lines are new."""
+    if pre_size is None:
+        return False
     try:
         with decisions.open("rb") as handle:
             handle.seek(pre_size)
