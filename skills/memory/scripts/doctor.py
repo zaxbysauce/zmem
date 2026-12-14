@@ -7278,7 +7278,48 @@ def main(argv: list[str] | None = None) -> int:
         "ZMEM_FLEET_FDE_PROBE env (values on/off) overrides the "
         "encryption probe for operators and tests.",
     )
+    ap.add_argument("--delivery", action="store_true",
+                    help="show the latest content-free delivery observation")
+    ap.add_argument("--delivery-host",
+                    default=None, help="host whose delivery observation to inspect")
     args = ap.parse_args(argv)
+
+    if args.delivery_host is not None and not args.delivery:
+        ap.error("--delivery-host requires --delivery")
+
+    if args.delivery:
+        try:
+            from fleet import delivery_status
+        except ImportError:
+            delivery_status = None
+        selected_host = args.delivery_host or os.environ.get("ZMEM_HOST", "zcode")
+        delivery_env = {**os.environ, "ZMEM_STORE": args.store} if args.store else None
+        if delivery_status is None:
+            report = {
+                "version": 1,
+                "host": "unknown",
+                "event": "unknown",
+                "package_version": "unknown",
+                "transport": "unknown",
+                "stage": "unobserved",
+                "reason": "diagnostic-unavailable",
+                "support": "unobserved",
+                "remedy": "Install fleet diagnostic support.",
+                "elapsed_ms": 0,
+                "observed_at": None,
+                "freshness": "unknown",
+            }
+        else:
+            if args.delivery_host is not None and args.delivery_host not in delivery_status.HOSTS:
+                ap.error("--delivery-host must name a supported host")
+            report = delivery_status.read(selected_host, delivery_env)
+        if args.format in ("json", "both"):
+            print(json.dumps(report, ensure_ascii=False))
+        if args.format in ("human", "both"):
+            print("Delivery: " + report["stage"] + " (" + report["reason"] + ")")
+            print("Observed: " + str(report.get("observed_at") or "unknown") + " (" + report.get("freshness", "unknown") + ")")
+            print("Remedy: " + report["remedy"])
+        return 0 if delivery_status is not None else 1
 
     if args.cleanup_training_staging:
         if not args.training_output:

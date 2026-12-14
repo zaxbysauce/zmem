@@ -2531,10 +2531,91 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     if postgres is not None and postgres_writer is not None:
         postgres_tools.add("add")
 
+    # This registry is populated by the same branch that registers the
+    # callable tool.  It is intentionally per server instance: PostgreSQL
+    # and SQLite expose different operations and writer availability.
+    registered_operations: dict[str, frozenset[str]] = {}
+
     def _register_tool(function):
         if postgres is None or function.__name__ in postgres_tools:
-            return mcp.tool()(function)
+            registered = mcp.tool()(function)
+            registered_operations[function.__name__] = frozenset(
+                function.__annotations__
+            )
+            return registered
         return function
+
+    def _operation_descriptors() -> dict[str, dict[str, Any]]:
+        # Only calls with an established identity-based replay contract are
+        # classified as same_identity.  A lost outcome of any other operation
+        # that can write, reserve, or credit requires reconciliation.
+        read_only = {
+            "hello", "snapshot", "evidence_for", "evidence_show",
+            "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
+            "recall_preview", "list_memories_preview",
+        }
+        identity_retry = {"prefetch_ack", "apply_ops"}
+        # These are response forms the operations actually return, not
+        # caller-selectable field filters.  No unsupported projection is
+        # implied by the default empty list.
+        projections = {
+            "snapshot": ["scoped_snapshot"],
+            "recall": ["ranked_results"],
+            "evidence_for": ["paged_evidence", "rendered"],
+            "evidence_show": ["evidence", "rendered"],
+            "search": ["keyword_results"],
+            "recent": ["recent_results"],
+            "list_memories": ["memory_rows"],
+            "get_memory": ["memory_row"],
+            "knowledge_pointer": ["knowledge_pointer"],
+            "prefetch": ["selector_envelope", "rendered"],
+            "session_start": ["selector_envelope", "rendered"],
+            "tier0_get": ["tier0_content"],
+        }
+        # These outcome tokens describe the actual ACK booleans and
+        # per-operation batch statuses, not new response fields.
+        outcome_contracts = {
+            "prefetch_ack": [
+                "committed", "duplicate", "expired", "unknown",
+                "protocol_incompatible", "deadline_exceeded",
+            ],
+            "apply_ops": [
+                "committed", "rejected", "duplicate", "blocked",
+                "protocol_incompatible", "deadline_exceeded",
+            ],
+        }
+        descriptors: dict[str, dict[str, Any]] = {}
+        for name, parameters in registered_operations.items():
+            scope = ["authenticated", "server_authorized"]
+            # Batch operations carry scope-bearing fields inside each op.
+            if "namespace" in parameters or name == "apply_ops":
+                scope.append("namespace_authorized_when_scoped")
+            if {"id", "memory_id"} & parameters or name == "apply_ops":
+                scope.append("identifier_authorized_when_scoped")
+            retry = (
+                "safe" if name in read_only
+                else "same_identity" if name in identity_retry
+                else "reconcile"
+            )
+            descriptors[name] = {
+                "backend": "postgresql" if postgres is not None else "sqlite",
+                "scope": scope,
+                "projections": projections.get(name, []),
+                # No universal upper bound exists for declared deadlines.
+                # hello does not take this parameter at all.
+                "deadline_ms": None,
+                "deadline": (
+                    "optional_caller_budget_ms" if "deadline_ms" in parameters
+                    else "not_supported"
+                ),
+                "outcomes": outcome_contracts.get(
+                    name, ["operation_result", "refusal", "unknown"]
+                ),
+                "retry": retry,
+                # #616 owns the explicit operation-resolution surface.
+                "resolution_available": False,
+            }
+        return descriptors
 
     def _page_options(
         max_response_bytes, max_total_rows, max_render_tokens, ids_only, cursor,
@@ -2707,6 +2788,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             return await function(**kwargs)
 
         mcp.tool(name=name)(preview_only)
+        registered_operations[name] = frozenset(function.__annotations__)
 
     # Minimal unauthenticated liveness + readiness route (#39 E2). FastMCP's
     # custom_route decorator registers a Starlette route that does NOT require
@@ -2801,6 +2883,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             # identity (the refusal envelope already carries it).
             "supported_protocol_majors": list(_SUPPORTED_PROTOCOL_MAJORS),
             "capabilities": sorted(capabilities),
+            "operations_version": 1,
+            "operations": _operation_descriptors(),
         }
 
     @_register_tool
