@@ -912,13 +912,15 @@ class McpHttp:
 
     def recall(self, query: str, *, namespace: str | None = None,
                limit: int | None = None,
-               deadline_ms: int | None = None) -> dict[str, Any]:
+               deadline_ms: int | None = None,
+               **page_options: Any) -> dict[str, Any]:
         args: dict[str, Any] = {"query": query, "deadline_ms": deadline_ms}
         if namespace is not None:
             args["namespace"] = namespace
         if limit is not None:
             args["limit"] = limit
-        return self._explicit_call("recall", args, "hub-response-invalid")
+        tool = "recall_preview" if page_options else "recall"
+        return self._explicit_call(tool, {**args, **page_options}, "hub-response-invalid")
 
     def search(self, query: str, *, namespace: str | None = None,
                limit: int | None = None,
@@ -949,7 +951,8 @@ class McpHttp:
 
     def list_memories(self, *, namespace: str | None = None,
                       limit: int | None = None, include_superseded: bool = False,
-                      deadline_ms: int | None = None) -> dict[str, Any]:
+                      deadline_ms: int | None = None,
+                      **page_options: Any) -> dict[str, Any]:
         args: dict[str, Any] = {
             "include_superseded": include_superseded,
             "deadline_ms": deadline_ms,
@@ -958,8 +961,8 @@ class McpHttp:
             args["namespace"] = namespace
         if limit is not None:
             args["limit"] = limit
-        return self._explicit_call("list_memories", args,
-                                   "hub-response-invalid")
+        tool = "list_memories_preview" if page_options else "list_memories"
+        return self._explicit_call(tool, {**args, **page_options}, "hub-response-invalid")
 
     def get_memory(self, memory_id: str,
                    deadline_ms: int | None = None) -> dict[str, Any]:

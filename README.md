@@ -1510,6 +1510,42 @@ below (`py -3` on Windows). Common operations:
   --tags "env,endpoint" --signal none --expiry-class endpoint
 ```
 
+### Bounded list and recall previews
+
+Use `--json` with any of `--max-total-rows`, `--max-response-bytes`,
+`--max-render-tokens`, `--ids-only`, or `--cursor` to request a page
+instead of an ordinary interactive list or recall.
+
+```bash
+<interpreter> <store.py> list --namespace project:myrepo --json \
+  --ids-only --limit 20 --max-response-bytes 8192
+```
+
+A page returns `results`, `revision`, `omitted_count`, and `next_cursor`.
+Reuse the same query, namespace, and visibility options on the next request.
+You can change the page size and budgets. Restart without a cursor after a
+`stale_cursor` response. Unaltered cursors expire after 15 minutes
+and confer no permission. The store checks access and revision on each request.
+
+Defaults are 100 total rows, 65,536 response bytes, and 2,048 render tokens.
+Response bytes count CLI JSON output or the complete MCP tool result.
+The surrounding MCP JSON-RPC frame is outside this budget. Render tokens
+use a four-character estimate over the page's rendered evidence. A
+`minimum_budget` response reports the binding byte or token requirements
+when an item cannot fit. Recall acquires up to 128 primary matches and,
+if requested, up to 128 additional global matches, plus linked evidence.
+The omitted count and cursor cover this acquisition window. List pages use
+a stable order and revalidate the eligible revision on each request.
+
+IDs-only pages return IDs and evidence availability. All pages, including
+full-content pages, are previews and leave retrieval and delivery counters
+unchanged. Use the normal scoped detail operation to fetch an item by ID.
+
+SQLite MCP `list_memories` and `recall` accept the same controls with
+underscore names. The hub advertises `bounded-preview-v1`. A fleet-routed
+CLI uses the hub's preview-only tools. The requested mode is unavailable
+with offline snapshots, pending queue overlays, and the PostgreSQL hub.
+
 ### `state` rows and injection expiry (v15, issue #173)
 
 A `state` memory records a piece of the current environment — an endpoint, a
