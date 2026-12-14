@@ -32,6 +32,8 @@ on:
       - 'tests/frozen/run_557_projection_delta_order.py'
       - 'tests/fixtures/prefetch/**'
       - 'tests/frozen/run_557_pg_*.py'
+      - 'tests/frozen/run_616_capture_outcome.py'
+      - 'tests/test_product_receipts.py'
   pull_request:
     paths:
       - '.github/workflows/postgres-passive.yml'
@@ -62,6 +64,8 @@ on:
       - 'tests/frozen/run_557_projection_delta_order.py'
       - 'tests/fixtures/prefetch/**'
       - 'tests/frozen/run_557_pg_*.py'
+      - 'tests/frozen/run_616_capture_outcome.py'
+      - 'tests/test_product_receipts.py'
   workflow_dispatch:
 
 permissions:
@@ -141,6 +145,52 @@ jobs:
           -r hermes-plugin/server/requirements.txt
           -r hermes-plugin/server/requirements-postgres.txt
           "sqlite-vec>=0.1.6,<1.0"
+      - name: Verify capture outcome MCP contract
+        if: matrix.contract == 'gateway'
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir "pytest>=8"
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_resolve
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_unknown
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_bound
+      - name: Verify capture outcome checks reject broken behavior
+        if: matrix.contract == 'gateway' && github.event_name == 'workflow_dispatch'
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          import xml.etree.ElementTree as ET
+
+          source = Path("hermes-plugin/server/mcp_server.py")
+          original = source.read_bytes()
+          cases = (
+              (b'return {"outcome": "committed", "id": str(result_id), "result": disposition}',
+               b'return _unresolved_capture()', ("test_resolve", "test_unknown")),
+              (b'operation if operation is not None else uuid4(), ns, request,',
+               b'operation if operation is not None else UUID(int=0), ns, request,', ("test_bound",)),
+          )
+          with tempfile.TemporaryDirectory(prefix="capture-receipt-checks-") as scratch:
+              for index, (expected, mutation, checks) in enumerate(cases):
+                  assert original.count(expected) == 1
+                  report = Path(scratch) / f"mutation-{index}.xml"
+                  try:
+                      source.write_bytes(original.replace(expected, mutation, 1))
+                      run = subprocess.run(
+                          [sys.executable, "-B", "-X", "utf8", "-m", "pytest", "--disable-plugin-autoload",
+                           "--noconftest", "-p", "no:cacheprovider", "-q", "--tb=short",
+                           f"--junitxml={report}",
+                           *[f"tests/test_product_receipts.py::{check}" for check in checks]],
+                          timeout=45,
+                      )
+                      assert run.returncode == 1 and report.is_file()
+                      failed = {case.get("name") for case in ET.parse(report).iter("testcase")
+                                if case.find("failure") is not None}
+                      assert failed == set(checks), failed
+                      print("Verified mutation failures:", ", ".join(sorted(failed)), flush=True)
+                  finally:
+                      source.write_bytes(original)
+          PY
       - name: Verify PostgreSQL hostssl readiness
         if: matrix.contract == 'gateway'
         env:

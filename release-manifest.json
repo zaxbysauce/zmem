@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "8cb268b5682f6d3d51834549663d09cf870cd96ad2707c93d3ceeb5d562e64bc",
+  "digest": "abf4e71084b30ec2eee2c4723a7b0dce222d0ba8dcf3ffffdb3e5114a4215058",
   "files": {
     ".agents/plugins/marketplace.json": "da1dac92b98cfb70a697837ed22305ce564ec2bbef463ad2fcd7d5f47849221b",
     ".claude-plugin/marketplace.json": "3a7f51a04619d40d8f40a9fc02fc877012b24cfcb936eed906c29bf3156a9da5",
@@ -29,9 +29,9 @@
     "hermes-plugin/server/auth.py": "a19930bc442f97e87829bb0d08042ca552d24ffc630e8a3b4b0c99b09114ea11",
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "a2fdd6d1c852746c9564fdb04ade0edaaae64d21c0d78efcd967fa3631d6cebf",
-    "hermes-plugin/server/mcp_server.py": "32de6d5b7bd863029975dafccc2ed748913ea020844ebecccbd914ea8b4e8c0f",
+    "hermes-plugin/server/mcp_server.py": "19b02ca2fbc64979d3ef7dda6c8b79dd401b40e00df1098a5bf9724f8218354d",
     "hermes-plugin/server/postgres_add.py": "676170e603840cf8a6d0b359c261b0fe4b28be7b960cc7ea75366dbf415d556d",
-    "hermes-plugin/server/postgres_passive.py": "38bae376b9ff340ff0717a732506ac3872deddca0a23db3bd35656973834f716",
+    "hermes-plugin/server/postgres_passive.py": "c6fe971160fe96daed81eda054053a779ab42e58229919e071ce7f626c8ea862",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
     "hermes-plugin/server/requirements-postgres.txt": "f081e9f4618f6ea35af112ccdca70d68efcab6439192addc01f2e0c14bab6e8d",
     "hermes-plugin/server/requirements.txt": "799aad6ca2a111d8c21b746fae1a2770278b29554900f95b9241c686d7149189",
@@ -191,6 +191,7 @@
     "skills/memory/scripts/storelib/pages.py": "166030b4c5e4e8034a74d627390630cc70ab3f1f1bbb62ad8db23c7b78f6d1cd",
     "skills/memory/scripts/storelib/passive_projection.py": "641c6fa9d2667263f9aa66c7687610d90b1dddda5d56e11a12105da39aab4640",
     "skills/memory/scripts/storelib/postgres_passive_add_v1.sql": "8a3258df39ab4f810b74ddcddc46628e214267ffd0611928446b5417f305d907",
+    "skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql": "17c9ae4d1371e1b7a8258a49e73948e074423a1662d2b76f6b53e86043db5c99",
     "skills/memory/scripts/storelib/postgres_passive_projection_v1.sql": "763b597ef888c18a53e6779b2e21a6275971fb6ecce2eed960a4ce5c73f994dd",
     "skills/memory/scripts/storelib/postgres_passive_recent_v1.sql": "3687ac06fbc7d5dd4ed3dcc09c46ae167582bac94263af4b06d4ef889ddf936a",
     "skills/memory/scripts/storelib/postgres_passive_session_v1.sql": "3eb410bc7be966127235339ca3779987932b940f246955e00d75796f9bbdfb2f",
