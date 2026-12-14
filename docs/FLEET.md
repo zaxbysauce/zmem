@@ -968,12 +968,41 @@ Repeat the status query against the original authority. A missing receipt
 cannot establish rejection or justify sending another write. The query never
 returns request content or executes capture, embedding, or write replay.
 
-For a rolling deployment, update the gateway before applying migration 7
-and restart it after the permission change so it rediscovers the capability.
-An older schema remains supported without this capability. Before reverting
-to a gateway that predates migration 7, revoke the writer's execute grant on
-`zmem_passive.resolve_add_v1(text,text,uuid,uuid)` as schema owner. The resolver
-adds no receipt table and does not change previously stored receipts.
+**Rollout, rollback, and re-enable**
+
+For a rolling deployment, upgrade all gateways that use the writer role
+before applying optional migration 7. After the grant is in place, restart each
+compatible gateway and verify that `hello` advertises `capture_outcome_v1` before
+routing opted-in captures to it. An older schema remains supported without
+receipt lookup.
+
+To return to a gateway that predates migration 7:
+
+1. Stop routing new opted-in `add` requests to every compatible gateway.
+   Let in-flight captures settle and resolve outstanding handles while the
+   resolver is still available. Keep any unresolved handle with its original
+   authority, namespace, operation ID, and caller identity. An unknown outcome
+   is never permission to resend the write.
+2. Take the compatible gateways out of service before changing the grant.
+   As schema owner, revoke `EXECUTE` on
+   `zmem_passive.resolve_add_v1(text,text,uuid,uuid)` from
+   `zmem_passive_writer`, then start the older gateways. Receipt lookup is
+   unavailable during rollback. Retain unresolved handles until it is restored
+   on the original authority.
+
+To re-enable lookup, upgrade all gateways that use the writer role before
+restoring the grant. As schema owner, grant access to the existing function:
+
+```sql
+GRANT EXECUTE ON FUNCTION zmem_passive.resolve_add_v1(text,text,uuid,uuid)
+    TO zmem_passive_writer;
+```
+
+Restart each compatible gateway after restoring the grant. Verify in `hello`
+that the capability is advertised and that `capture_authority_instance` matches
+the authority recorded on outstanding handles. Resume status queries for those
+handles using their original principal and namespace. The grant change leaves
+existing receipts intact.
 
 The PostgreSQL writer considers only candidates in the requested namespace.
 A normalized duplicate takes precedence over a semantic match. When the best
