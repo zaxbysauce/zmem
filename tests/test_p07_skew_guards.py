@@ -107,7 +107,8 @@ def _env(extra=None):
     # os.environ FIRST, explicit overrides AFTER (an inverted order lets a
     # passed dict REPLACE the environment - subprocesses then lose
     # PATH/HOME/USERPROFILE and crash in unrelated checks).
-    env = dict(os.environ)
+    env = {key: value for key, value in os.environ.items()
+           if key != "CLAUDE_CONFIG_DIR"}
     env.update({
         "ZMEM_STORE": str(_SCRATCH / "store.sqlite"),
         "ZMEM_DATA": str(_SCRATCH),
@@ -334,7 +335,8 @@ class InvalidTokenTest(unittest.TestCase):
             [sys.executable, "-X", "utf8", str(DOCTOR_PY),
              "--format", "json"],
             capture_output=True, text=True,
-            env=_env({"ZMEM_TEST_LEDGER_FAMILIES": "bogus"}),
+            env=_env({"ZMEM_TEST_LEDGER_FAMILIES": "bogus",
+                      "CLAUDE_CONFIG_DIR": ""}),
             timeout=600, cwd=str(REPO_ROOT))
         # doctor's EXIT CODE mirrors overall install health and legitimately
         # varies with the environment (sandboxed HOME fails install checks);

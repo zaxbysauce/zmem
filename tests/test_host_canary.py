@@ -8,6 +8,7 @@ fixture, which is exactly the AC4 never-touch-the-real-store contract.
 Runs standalone: python tests/test_host_canary.py
 """
 import atexit
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -340,7 +342,7 @@ class CanarySelfTestTest(unittest.TestCase):
 
     def test_probe_without_data_dir_probes_default_and_prints_verdict(self):
         """F-007/F-013: --probe-store-path standalone (no --data-dir) must use
-        the computed default isolation root instead of crashing with
+        the default temp isolation root instead of crashing with
         TypeError, and probe output must still end in the documented verdict
         line (mode=probe)."""
         proc = run_canary("--host", "claude", "--probe-store-path")
@@ -1008,8 +1010,8 @@ class CanaryHelperUnitTest(unittest.TestCase):
         self.assertIn("hooks_auto_accept: true", compat_cfg)
         self.assertEqual(provider["mode"], "provider")
         self.assertEqual(compat["mode"], "compatibility")
-        self.assertIn("canary provider prompt", provider["command"])
-        self.assertIn("canary compatibility prompt", compat["command"])
+        self.assertIn("canary provider prompt", " ".join(provider["command"]))
+        self.assertIn("canary compatibility prompt", " ".join(compat["command"]))
         for lane_result in (provider, compat):
             self.assertEqual(lane_result["callback_evidence"],
                              ["pre_llm_call"])
@@ -1042,11 +1044,496 @@ class CanaryHelperUnitTest(unittest.TestCase):
 
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set()))
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0))
-        (ops / "fixture.ledger").write_text("fixture\n", encoding="utf-8")
+        segment = ops / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
+        segment.write_text('{"id": "m1", "moment": "session_start"}\n',
+                           encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {"fixture.ledger"}))
-        decisions.write_text("delivered\n", encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {"fixture.ledger"}))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
+        decisions.write_text(
+            "[1] zmem-hook status=injected reason=ok ids=['m1'] all=['m1']\n",
+            encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
+
+    def test_content_that_is_not_a_delivery_row_is_not_delivery(self):
+        # Implementation review IR-3: a fresh ledger-shaped file with content
+        # that is not a delivered-memory row must not be delivery evidence.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-not-rows")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        decisions = data_dir / "zmem-decisions.log"
+        stem = "a" * 32
+        for name, body, expected in (
+                ("%s.ledger.seg.%s" % (stem, "b" * 32), "not-json\n", False),
+                ("%s.ledger.seg.%s" % (stem, "c" * 32), '{"id": "m1"}\nbroken\n', False),
+                ("%s.ledger.seg.%s" % (stem, "d" * 32), '"a bare string"\n', False),
+                ("%s.ledger.seg.%s" % (stem, "e" * 32), '{"id": "m1"}\r\n', True),
+                # Implementation review IR-4: an object that parses is not
+                # yet a delivery entry. The writer's own rule is a non-empty
+                # string id.
+                ("%s.ledger.seg.%s" % (stem, "0" * 32), "{}\n", False),
+                ("%s.ledger.seg.%s" % (stem, "1" * 32), '{"moment": "x", "ts": 1}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "2" * 32), '{"id": ""}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "3" * 32), '{"id": 7}\n', False),
+                ("%s.ledger.seg.%s" % (stem, "4" * 32),
+                 '{"id": "m1", "moment": "session_start", "ts": 1, "text": "x"}\n', True),
+                ("%s.ledger" % stem, '{"entries": ["not an object"]}', False),
+                ("%s.ledger" % ("f" * 32), '{"entries": [{}], "extra": 1}', False),
+                ("%s.ledger" % ("9" * 32), '{"entries": [{"ts": 1, "text": "x"}]}', False),
+                ("%s.ledger" % ("8" * 32), '{"entries": [{"id": "m1"}, {}]}', False),
+                ("%s.ledger" % ("7" * 32), '{"entries": [{"id": "m1"}], "extra": 1}', True),
+        ):
+            path = ops / name
+            path.write_bytes(body.encode("utf-8"))
+            with self.subTest(name=name[-6:]):
+                # An empty baseline: the file is new, so freshness alone
+                # must not carry it.
+                self.assertEqual(mod._holds_delivery(path), expected)
+                self.assertEqual(
+                    mod._delivery_evidence(data_dir, decisions, 0, {}), expected)
+                path.unlink()
+
+    def test_hermes_gateway_probe_stops_its_harness_on_every_early_return(self):
+        # Plan-critic PC-5, carried to the implementation review: each early
+        # return of the gateway probe releases the gateway process it started.
+        mod = self._load()
+        fake_hermes = FakeExecutable("hermes", b"#!/bin/sh\n", b"Hermes 0.21.1\n")
+        root = fake_hermes.path.parent
+        head = "cdf4c76" + "0" * 32
+        probes = []
+
+        def runner(argv, *, input_bytes, env, cwd, deadline_s, deadline=None):
+            argv = [str(a) for a in argv]
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, fake_hermes.version, b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, head, b"")
+            probes.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        class Harness:
+            def __init__(self, start=True, inject=None):
+                self.starts, self.stops = 0, 0
+                self._start, self._inject = start, inject
+
+            def start(self, argv, env, cwd):
+                self.starts += 1
+                return self._start
+
+            def inject_event(self, payload):
+                if self._inject is not None:
+                    raise self._inject
+
+            def stop(self):
+                self.stops += 1
+
+        cases = (
+            ("hermes-gateway", Harness(start=False), "gateway-start-failed"),
+            ("hermes-gateway", Harness(inject=OSError("stdin closed")),
+             "gateway-inject-unsupported"),
+        )
+        for index, (lane, harness, reason) in enumerate(cases):
+            with self.subTest(reason=reason):
+                data_dir = self._data_dir("hermes-gateway-stop-%d" % index)
+                result = mod.run_hermes_lane(
+                    lane, root, data_dir, "cdf4c76", None,
+                    command_runner=runner, gateway_harness=harness)
+                self.assertEqual(result["reason"], reason, result)
+                self.assertEqual(harness.starts, 1)
+                self.assertEqual(harness.stops, 1)
+        self.assertEqual(len(probes), 0)
+
+        # The chat probes start no gateway process at all: a deadline and a
+        # nonzero exit leave nothing running to stop.
+        def stalling(argv, **kwargs):
+            if "chat" in argv:
+                return None
+            return runner(argv, **kwargs)
+
+        for index, (stand, reason) in enumerate((
+                (stalling, "deadline"), (runner, "hermes-delivery-unverified"))):
+            data_dir = self._data_dir("hermes-chat-exit-%d" % index)
+            result = mod.run_hermes_lane(
+                "hermes-provider-mode", root, data_dir, "cdf4c76", None,
+                command_runner=stand)
+            self.assertEqual(result["reason"], reason, result)
+
+    def test_telemetry_alone_is_not_hermes_delivery(self):
+        # Plan-critic PC-25 and PC-26: a Hermes probe that reaches no delivery
+        # path still writes under ops/ and to the decision log. The session
+        # registry is written before the inject kill switch is honoured, a
+        # tool call appends operation-ring entries with no injection gate, and
+        # the session-start tool logs status=silent when injection is off.
+        # Delivery evidence is affirmative: an injected decision line with at
+        # least one id, or a delivery ledger holding rows.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-telemetry-only")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        decisions = data_dir / "zmem-decisions.log"
+        ring = "%s.log" % ("c" * 64)
+        telemetry = {
+            "sessions.jsonl": '{"session_id": "fixture"}\n',
+            ring: '{"op": "append"}\n',
+            "%s.delivery-ended" % ("a" * 32): "1\n",
+            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "staged"}\n',
+            "%s.ledger" % ("a" * 32): '{"entries": []}\n',
+            "%s.ledger.seg.%s" % ("a" * 32, "e" * 32): "\n",
+        }
+        for name, body in telemetry.items():
+            (ops / name).write_text(body, encoding="utf-8")
+        decisions.write_text(
+            "[1] zmem-hook status=silent reason=inject-disabled ids=[] all=[]\n",
+            encoding="utf-8")
+
+        for baseline in (set(), None, {ring}, mod._ops_baseline(ops)):
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, baseline),
+                             baseline)
+
+        # The compacted base ledger is delivery: the JSON object the
+        # compactor writes (delivery_ledger._compact_one_pass).
+        ledger = "%s.ledger" % ("a" * 32)
+        (ops / ledger).write_text(
+            '{"entries": [{"id": "m1", "moment": "session_start", "ts": 1, '
+            '"text": "x"}]}\n', encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger}))
+
+        # Only a decision line written after the baseline counts, and only an
+        # injected one: a silent line already in the log is not re-read.
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[2] zmem-hook status=injected reason=omitted "
+                         "ids=[] all=['m1']\n")
+        pre_size = decisions.stat().st_size
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[3] zmem-hook status=injected reason=ok "
+                         "ids=['m1', 'm2'] all=['m1', 'm2']\n")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, pre_size, {ledger}))
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[4] zmem-hook status=silent reason=disabled "
+                         "ids=[] all=[]\n")
+        self.assertFalse(mod._delivery_evidence(
+            data_dir, decisions, decisions.stat().st_size, {ledger}))
+
+    def test_real_ledger_record_is_hermes_delivery_without_a_decision_line(self):
+        # Plan-critic PC-27: an automatic Hermes injection writes no decision
+        # line, and record() compacts its segment into the session's base
+        # ledger, which keeps its file name. The probe must see a real
+        # delivery on first use and on a reused data dir, and must not see
+        # one when nothing was delivered. This drives the real record path.
+        scripts = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            from storelib import delivery_ledger
+        finally:
+            sys.path.remove(str(scripts))
+        mod = self._load()
+        data_dir = self._data_dir("hermes-real-ledger")
+        ops = data_dir / "ops"
+        decisions = data_dir / "zmem-decisions.log"
+        session = "canary-real-ledger-session"
+        row = {"id": "11111111-1111-4111-8111-111111111111", "content": "fixture"}
+
+        baseline = mod._ops_baseline(ops)
+        self.assertEqual(baseline, {})
+        delivery_ledger.record(str(data_dir), session, [row], "session_start")
+        self.assertFalse(decisions.exists())
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, baseline))
+        ledger = Path(delivery_ledger.ledger_path(str(data_dir), session))
+        self.assertTrue(ledger.is_file(), sorted(p.name for p in ops.iterdir()))
+        self.assertTrue(mod._holds_delivery(ledger))
+
+        # Nothing new since a baseline taken now.
+        settled = mod._ops_baseline(ops)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        # A reused data dir: the second delivery lands in the same base
+        # ledger file, so a name-only baseline would miss it.
+        row2 = dict(row, id="22222222-2222-4222-8222-222222222222")
+        delivery_ledger.record(str(data_dir), session, [row2], "user_prompt")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger.name}))
+
+    def test_same_size_same_time_ledger_rewrite_is_fresh(self):
+        # Plan-critic PC-27: compaction rewrites the base ledger in place. A
+        # rewrite that lands on the same size and the same timestamp must
+        # still read as changed, so the baseline carries a content digest.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-same-size-rewrite")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        ledger = ops / ("%s.ledger" % ("a" * 32))
+        decisions = data_dir / "zmem-decisions.log"
+        delivered = '{"entries": [{"id": "m"}]}'
+        # Same length as the settled file, and written with the settled
+        # timestamp: a size+mtime baseline cannot see it. The settled file
+        # holds no entry where the delivered one does.
+        empty = '{"entries": [%s]}' % (" " * (len(delivered) - len('{"entries": []}')))
+        self.assertEqual(len(empty), len(delivered))
+        ledger.write_text(empty, encoding="utf-8")
+        stat = ledger.stat()
+        settled = mod._ops_baseline(ops)
+        self.assertEqual(len(settled[ledger.name]), 3)
+        self.assertIsNotNone(settled[ledger.name][2])
+        ledger.write_text(delivered, encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual((ledger.stat().st_size, ledger.stat().st_mtime_ns),
+                         (stat.st_size, stat.st_mtime_ns))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        # Byte-identical content with the same size and time is not a change.
+        settled = mod._ops_baseline(ops)
+        ledger.write_text(delivered, encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(ledger.stat().st_mtime_ns, stat.st_mtime_ns)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        # Plan-critic PC-27, round 15: a ledger larger than a digest prefix
+        # whose change lands only in the tail. Padding of one mebibyte and a
+        # tail entry whose id changes; same size, same timestamp.
+        def big(tail_id):
+            return ('{"entries": [{"text": "%s", "id": "%s"}]}'
+                    % ("x" * (1 << 20), tail_id))
+        before = big("11111111")
+        ledger.write_text(before, encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        big_stat = ledger.stat()
+        settled = mod._ops_baseline(ops)
+        ledger.write_text(big("22222222"), encoding="utf-8")
+        os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        self.assertEqual(ledger.stat().st_size, big_stat.st_size)
+        self.assertEqual(ledger.stat().st_mtime_ns, big_stat.st_mtime_ns)
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+    def test_unreadable_current_identity_is_never_fresh(self):
+        # Plan-critic PC-29, round 15: a valid baseline, no delivery, and a
+        # transient failure of the after-probe identity read while the content
+        # read succeeds. The old ledger must not become fresh evidence.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-current-identity")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        ledger = ops / ("%s.ledger" % ("a" * 32))
+        decisions = data_dir / "zmem-decisions.log"
+        ledger.write_text('{"entries": [{"id": "m1"}]}\n', encoding="utf-8")
+        settled = mod._ops_baseline(ops)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        real_identity = mod._ops_identity
+        with unittest.mock.patch.object(
+                mod, "_ops_identity", return_value=None):
+            self.assertIsNone(mod._ops_identity(ledger, ledger.stat()))
+            self.assertTrue(mod._holds_delivery(ledger))
+            self.assertFalse(
+                mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertEqual(mod._ops_identity, real_identity)
+
+    def test_unknown_decision_baseline_hides_old_injection_lines(self):
+        # Plan-critic PC-33: an existing decision log whose size could not be
+        # read at baseline time must not be treated as an empty one, or its
+        # old injected line would count as a fresh delivery.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-decision-baseline")
+        decisions = data_dir / "zmem-decisions.log"
+        self.assertEqual(mod._decision_baseline(decisions), 0)
+        decisions.write_text(
+            "[1] zmem-hook status=injected reason=ok ids=['old'] all=['old']\n",
+            encoding="utf-8")
+        size = decisions.stat().st_size
+        self.assertEqual(mod._decision_baseline(decisions), size)
+
+        def refused(self):
+            raise PermissionError("stat refused")
+
+        with unittest.mock.patch.object(mod.Path, "stat", refused):
+            self.assertIsNone(mod._decision_baseline(decisions))
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+        self.assertEqual(mod._decision_baseline(decisions), size)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+
+        # A known baseline reads only what was appended, and the ledger arm
+        # gives independent evidence when the decision baseline is unknown.
+        with decisions.open("a", encoding="utf-8") as handle:
+            handle.write("[2] zmem-hook status=injected reason=ok "
+                         "ids=['new'] all=['new']\n")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, size, {}))
+        segment = data_dir / "ops" / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
+        segment.parent.mkdir(parents=True)
+        segment.write_text('{"id": "m1"}\n', encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, None, {}))
+
+    def test_incomplete_baseline_never_proves_delivery(self):
+        # Plan-critic PC-29: a baseline that could not be captured must not
+        # read as a proven-empty directory, and a file whose identity could
+        # not be read must never count as fresh.
+        mod = self._load()
+        data_dir = self._data_dir("hermes-baseline-unknown")
+        ops = data_dir / "ops"
+        ops.mkdir(parents=True)
+        decisions = data_dir / "zmem-decisions.log"
+        segment = ops / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
+        segment.write_text('{"id": "m1"}\n', encoding="utf-8")
+
+        # A failed listing: the ledger arm is withheld even though a ledger
+        # holds rows; a fresh injected decision line still carries it.
+        self.assertFalse(mod._delivery_evidence(
+            data_dir, decisions, 0, mod._BASELINE_UNKNOWN))
+        decisions.write_text(
+            "[1] zmem-hook status=injected reason=ok ids=['m1'] all=['m1']\n",
+            encoding="utf-8")
+        self.assertTrue(mod._delivery_evidence(
+            data_dir, decisions, 0, mod._BASELINE_UNKNOWN))
+
+        # The listing itself failing is reported as unknown, not as empty.
+        unreadable_ops = data_dir / "unreadable"
+        unreadable_ops.write_text("not a directory", encoding="utf-8")
+        self.assertEqual(mod._ops_baseline(data_dir / "absent"), {})
+        # A file where ops/ should be is not a directory a ledger can appear
+        # in: empty. A listing refused for any other reason is unknown.
+        self.assertEqual(mod._ops_baseline(unreadable_ops), {})
+        with unittest.mock.patch.object(
+                mod.Path, "iterdir", side_effect=PermissionError("refused")):
+            self.assertIs(mod._ops_baseline(ops), mod._BASELINE_UNKNOWN)
+
+        # One unreadable file in a readable listing.
+        def refused(self):
+            raise PermissionError("stat refused")
+
+        with unittest.mock.patch.object(
+                type(ops), "iterdir", return_value=iter([segment, ops / "x"])), \
+            unittest.mock.patch.object(mod.Path, "stat", refused):
+            partial = mod._ops_baseline(ops)
+        self.assertEqual(sorted(partial), sorted(["x", segment.name]))
+        self.assertTrue(all(value is None for value in partial.values()))
+        self.assertFalse(mod._delivery_evidence(
+            data_dir, decisions, decisions.stat().st_size, partial))
+
+    def test_hermes_lane_passes_on_a_real_provider_delivery(self):
+        # Plan-critic PC-28: the lane must be able to deliver. A stand-in
+        # `hermes chat` loads the adapter copy the lane installed and runs the
+        # REAL provider hook against the lane's seeded isolated store. The
+        # stand-in is not a pinned Hermes checkout (none on this machine); it
+        # proves the lane's env, seed and evidence agree, not Hermes itself.
+        mod = self._load()
+        fake_hermes = FakeExecutable("hermes", b"#!/bin/sh\n",
+                                     b"Hermes 0.21.1\n")
+        root = fake_hermes.path.parent
+        head = "cdf4c76" + "0" * 32
+        calls = []
+
+        def stand_in(argv, *, expect_injection=True, **kwargs):
+            env = kwargs["env"]
+            cwd = kwargs["cwd"]
+            argv = [str(a) for a in argv]
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0,
+                                                   fake_hermes.version, b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, head, b"")
+            calls.append((argv, dict(env)))
+            # The lane hands its child an env with injection enabled: the
+            # exec-form kill switch is what made the lanes undeliverable.
+            self.assertEqual(env.get("ZMEM_INJECT", "1") != "0",
+                             expect_injection, env)
+            with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                    unittest.mock.patch.dict(sys.modules, {
+                        "agent": types.ModuleType("agent")}), \
+                    unittest.mock.patch.object(sys, "dont_write_bytecode", True):
+                # Hermes starts with the lane env, so it never writes
+                # bytecode into the copied source.
+                # The Hermes runtime places agent.memory_provider on the
+                # path; here a minimal stand-in stands in for it.
+                runtime = types.ModuleType("agent.memory_provider")
+                runtime.MemoryProvider = type("MemoryProvider", (), {})
+                sys.modules["agent"].memory_provider = runtime
+                sys.modules["agent.memory_provider"] = runtime
+                # Hermes starts with the lane env, so it never writes
+                # bytecode into the copied source.
+                adapter = (Path(cwd).parent / "hermes-home" / "plugins"
+                           / "memory" / "zmem")
+                spec = importlib.util.spec_from_file_location(
+                    "zmem_canary_provider_%d" % len(calls), adapter / "__init__.py")
+                plugin = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(plugin)
+                spec = importlib.util.spec_from_file_location(
+                    "zmem_canary_transport_%d" % len(calls), adapter / "transport.py")
+                transport = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(transport)
+                deadline_exec = transport.DeadlineExecutor()
+                deadline_exec.run = lambda fn, _s: fn()
+                scheduler = fake_executor.FakeExecutor()
+                original_submit = scheduler.submit
+                scheduler.submit = lambda fn, delay_s=None: original_submit(
+                    fn, 0.0 if delay_s is None else delay_s)
+                provider = plugin.ZmemMemoryProvider(
+                    scheduler=scheduler, deadline=deadline_exec)
+                prompt = argv[argv.index("-q") + 1]
+                result = provider.pre_llm_call(
+                    session_id=mod.CANARY_SESSION_ID, user_message=prompt)
+            calls[-1][1]["result"] = result
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        data_dir = self._data_dir("hermes-real-delivery")
+        provider_lane = mod.run_hermes_lane(
+            "hermes-provider-mode", root, data_dir / "prov", "cdf4c76", None,
+            command_runner=stand_in)
+        self.assertEqual(provider_lane["verdict"], "pass", provider_lane)
+        self.assertEqual(provider_lane["reason"], "hermes-delivery-verified")
+        # The seed's own store writes are baseline, not probe writes.
+        self.assertNotIn("inventory-", provider_lane["notes"])
+        self.assertEqual(len(calls), 1)
+        fence = calls[0][1]["result"].get("context")
+        self.assertIsNotNone(fence)
+        self.assertIn(mod.MARKER, fence)
+        # An automatic provider injection writes no decision line: the
+        # evidence is a delivery ledger holding the seeded row.
+        ops = data_dir / "prov" / "ops"
+        self.assertTrue(any(mod._holds_delivery(path) for path in ops.iterdir()),
+                        sorted(path.name for path in ops.iterdir()))
+
+        # Control: the same delivery path with the exec-form kill switch the
+        # lane used to run under cannot deliver, and the lane says so.
+        def silenced(argv, **kwargs):
+            kwargs["env"]["ZMEM_INJECT"] = "0"
+            kwargs["expect_injection"] = False
+            return stand_in(argv, **kwargs)
+
+        compat = mod.run_hermes_lane(
+            "hermes-compat-mode", root, data_dir / "compat", "cdf4c76", None,
+            command_runner=silenced)
+        self.assertEqual(compat["verdict"], "fail", compat)
+        self.assertEqual(compat["reason"], "hermes-delivery-unverified")
+        self.assertNotIn("inventory-", compat["notes"])
+
+    def test_hermes_seed_failure_is_a_structured_fail(self):
+        # Nothing to deliver is its own reason, never "delivery unverified".
+        mod = self._load()
+        fake_hermes = FakeExecutable("hermes", b"#!/bin/sh\n", b"Hermes 0.21.1\n")
+        root = fake_hermes.path.parent
+        head = "cdf4c76" + "0" * 32
+        probes = []
+
+        def runner(argv, **kwargs):
+            argv = [str(a) for a in argv]
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, fake_hermes.version, b"")
+            if "rev-parse" in argv:
+                return subprocess.CompletedProcess(argv, 0, head, b"")
+            probes.append(argv)
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        data_dir = self._data_dir("hermes-seed-failed")
+        with unittest.mock.patch.object(
+                mod, "seed_row", return_value=None), \
+            unittest.mock.patch.object(
+                mod, "_run_hermes_probe", side_effect=AssertionError("probe ran")):
+            result = mod.run_hermes_lane(
+                "hermes-provider-mode", root, data_dir, "cdf4c76", None,
+                command_runner=runner)
+        self.assertEqual(result["verdict"], "fail", result)
+        self.assertEqual(result["reason"], "hermes-seed-failed")
+        self.assertNotIn("inventory-", result["notes"])
 
     def test_lane_changes_only_canary_inventory(self):
         """Issue #96 AC6: only the allowed canary-data paths change across a
