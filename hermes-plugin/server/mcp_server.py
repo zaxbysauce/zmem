@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -38,6 +39,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
@@ -1276,6 +1278,7 @@ def _run_store(
     args: list[str], input_text: str | None = None,
     timing: Optional[dict[str, int]] = None,
     timeout: Optional[float] = None,
+    budget_scope: str | None = None,
 ) -> dict[str, Any]:
     """Run ``store.py <args>``; returns {ok, stdout, stderr, returncode}.
 
@@ -1294,7 +1297,12 @@ def _run_store(
     hub_child_env = {k: v for k, v in os.environ.items()
                      if k not in {"ZMEM_REMOTE_URL", "ZMEM_MCP_SCOPED_ADD",
                                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
-                                  "ZMEM_MCP_POSTGRES_WRITER_CONNINFO"}}
+                                  "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
+                                  "ZMEM_RESPONSE_BUDGET_SCOPE",
+                                  "ZMEM_RESPONSE_BUDGET_WIRE"}}
+    if budget_scope is not None:
+        hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
+        hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
     if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
@@ -1419,6 +1427,7 @@ async def _run_store_async(
     timing: Optional[dict[str, int]] = None,
     deadline: "Optional[_Deadline]" = None,
     pool: str = "write",
+    budget_scope: str | None = None,
 ) -> dict[str, Any]:
     """Async, concurrency-bounded wrapper around the sync ``_run_store``.
 
@@ -1516,6 +1525,8 @@ async def _run_store_async(
     # wrapper (whose callback fires on cancellation, too early).
     executor = _get_executor()
     submit_kwargs: dict[str, Any] = {"input_text": input_text}
+    if budget_scope is not None:
+        submit_kwargs["budget_scope"] = budget_scope
     if deadline is not None:
         # The timeout kwarg rides ONLY when the CALLER's remaining budget is
         # the tighter bound (R-3: kwarg presence must equal causation — a
@@ -2416,6 +2427,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         read_only = {
             "hello", "snapshot", "evidence_for", "evidence_show",
             "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
+            "recall_preview", "list_memories_preview",
         }
         identity_retry = {"prefetch_ack", "apply_ops"}
         # These are response forms the operations actually return, not
@@ -2480,6 +2492,179 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             }
         return descriptors
 
+    def _page_options(
+        max_response_bytes, max_total_rows, max_render_tokens, ids_only, cursor,
+    ) -> dict[str, Any]:
+        return {
+            key: value for key, value in (
+                ("max_response_bytes", max_response_bytes),
+                ("max_total_rows", max_total_rows),
+                ("max_render_tokens", max_render_tokens),
+                ("ids_only", ids_only),
+                ("cursor", cursor),
+            ) if value is not None and (key != "ids_only" or value is not False)
+        }
+
+    def _page_error(code: str, action: str, **detail) -> dict[str, Any]:
+        return {"error": code, "code": code, "action": action, **detail}
+
+    def _page_wire_bytes(payload: dict[str, Any]) -> int:
+        # Match FastMCP's structured dict path, including its text copy.
+        from mcp.types import CallToolResult, TextContent
+        from pydantic_core import to_json
+
+        result = CallToolResult(
+            content=[TextContent(type="text", text=to_json(
+                payload, fallback=str, indent=2).decode("utf-8"))],
+            structuredContent=payload,
+        )
+        return len(result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8"))
+
+    def _page_response_cap(options: dict[str, Any]) -> int:
+        cap = options.get("max_response_bytes", 65536)
+        return cap if type(cap) is int and 512 <= cap <= 1048576 else 512
+
+    def _bounded_page_result(
+        payload: dict[str, Any], options: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Cap the complete FastMCP result for every opted-in preview outcome."""
+        cap = _page_response_cap(options)
+        code = payload.get("error", payload.get("code"))
+        if (code == _ERROR_DEADLINE_EXCEEDED
+                or payload.get("deadline_exceeded") is True):
+            normalized = _page_error(_ERROR_DEADLINE_EXCEEDED, "retry")
+            deadline_ms = payload.get("deadline_ms")
+            if isinstance(deadline_ms, (str, int)) and len(str(deadline_ms)) <= 32:
+                normalized["deadline_ms"] = deadline_ms
+            payload = normalized
+        elif code == _ERROR_PROTOCOL_INCOMPATIBLE:
+            # Keep the legacy rich refusal details when they fit, while making
+            # the stable classifier code explicit on preview calls.
+            payload = {**payload, "code": code}
+        try:
+            if _page_wire_bytes(payload) <= cap:
+                return payload
+        except (TypeError, ValueError):
+            pass
+
+        code = payload.get("code")
+        action = payload.get("action")
+        if code == _ERROR_PROTOCOL_INCOMPATIBLE:
+            compact = {"error": code, "code": code}
+        elif (isinstance(code, str) and len(code) <= 64
+              and isinstance(action, str) and len(action) <= 32):
+            # Retain the established refusal code and action, while dropping
+            # caller-provided namespace and verbose explanatory text.
+            compact = {"error": code, "code": code, "action": action}
+        elif isinstance(payload.get("error"), str) and len(payload["error"]) <= 64:
+            # Namespace and other server-side refusals may have only an error
+            # field; preserve that stable classification while dropping the
+            # potentially large namespace and explanation.
+            compact = {"error": payload["error"]}
+        else:
+            compact = _page_error("bounded_page_unavailable", "retry")
+        try:
+            if _page_wire_bytes(compact) <= cap:
+                return compact
+        except (TypeError, ValueError):
+            pass
+        # All admitted caps are at least 512 bytes; this fixed shape is much
+        # smaller and contains no caller- or child-controlled text.
+        return _page_error("bounded_page_unavailable", "retry")
+
+    def _preview_result(payload: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+        return _bounded_page_result(payload, options) if options else payload
+
+    async def _preview_page(
+        args: list[str], options: dict[str, Any], caller: Principal, deadline,
+    ) -> dict[str, Any]:
+        byte_cap = options.get("max_response_bytes", 65536)
+        if type(byte_cap) is not int or not 512 <= byte_cap <= 1048576:
+            return _bounded_page_result(
+                _page_error("invalid_budget", "adjust_budget",
+                            minimum_required_bytes=512), options)
+        for key in ("max_total_rows", "max_render_tokens"):
+            if key in options and (type(options[key]) is not int
+                                   or not 1 <= options[key] <= 1048576):
+                return _bounded_page_result(
+                    _page_error("invalid_budget", "adjust_budget"), options)
+        if "ids_only" in options and type(options["ids_only"]) is not bool:
+            return _bounded_page_result(
+                _page_error("invalid_budget", "adjust_budget"), options)
+        if "cursor" in options:
+            cursor = options["cursor"]
+            if (not isinstance(cursor, str) or not 1 <= len(cursor) <= 4096
+                    or not cursor.isascii() or "\x00" in cursor):
+                return _bounded_page_result(
+                    _page_error("invalid_cursor", "restart"), options)
+
+        scope = hashlib.sha256(json.dumps([
+            caller.principal_id,
+            sorted(caller.namespaces) if caller.namespaces is not None else None,
+        ], ensure_ascii=False).encode("utf-8")).hexdigest()
+        page_argv = [*args, "--max-response-bytes", str(byte_cap)]
+        for key in ("max_total_rows", "max_render_tokens", "cursor"):
+            if key in options:
+                page_argv += ["--" + key.replace("_", "-"), str(options[key])]
+        if options.get("ids_only"):
+            page_argv.append("--ids-only")
+        response = await _run_store_async(
+            page_argv, deadline=deadline, pool="read", budget_scope=scope,
+        )
+        if caller != current_principal():
+            return _bounded_page_result(
+                _page_error("stale_cursor", "restart"), options)
+        if (response.get("deadline_exceeded") is True
+                or response.get("error") == _ERROR_DEADLINE_EXCEEDED):
+            return _bounded_page_result({
+                "deadline_exceeded": True,
+                "deadline_ms": response.get("deadline_ms"),
+            }, options)
+        try:
+            payload = json.loads(response.get("stdout", ""))
+        except (json.JSONDecodeError, TypeError):
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
+        if not isinstance(payload, dict):
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
+        if (payload.get("deadline_exceeded") is True
+                or payload.get("error") == _ERROR_DEADLINE_EXCEEDED
+                or payload.get("code") == _ERROR_DEADLINE_EXCEEDED):
+            return _preview_result(payload, options)
+        if response["ok"]:
+            if not (isinstance(payload.get("results"), list)
+                    and isinstance(payload.get("revision"), str)):
+                return _bounded_page_result(
+                    _page_error("bounded_page_unavailable", "retry"), options)
+        elif not isinstance(payload.get("code"), str):
+            return _bounded_page_result(
+                _page_error("bounded_page_unavailable", "retry"), options)
+        elif "error" not in payload:
+            # Child gate refusals already provide code/action; expose the
+            # stable error field consistently without changing their code.
+            payload["error"] = payload["code"]
+        required = _page_wire_bytes(payload)
+        if required > byte_cap:
+            return _bounded_page_result(
+                _page_error("minimum_budget", "adjust_budget",
+                            minimum_required_bytes=required), options)
+        return _bounded_page_result(payload, options)
+
+    def _register_preview_transport(function, name: str) -> None:
+        if postgres is not None:
+            return
+        # Separate wire names let a newer fleet CLI fail safely against older
+        # hubs whose legacy recall would ignore the options and record a read.
+        @wraps(function)
+        async def preview_only(**kwargs):
+            if kwargs.get("max_response_bytes") is None:
+                kwargs["max_response_bytes"] = 65536
+            return await function(**kwargs)
+
+        mcp.tool(name=name)(preview_only)
+        registered_operations[name] = frozenset(function.__annotations__)
+
     # Minimal unauthenticated liveness + readiness route (#39 E2). FastMCP's
     # custom_route decorator registers a Starlette route that does NOT require
     # authorization — the documented pattern for public health checks. Wrapped
@@ -2530,6 +2715,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "delivery-ledger",
             "prefetch-reservations",
             "evidence-paging",
+            "bounded-preview-v1",
             # issue #287 (Workstream T PR 8): the broker's hub surface.
             "stop-evidence",
             "tier0",
@@ -2548,7 +2734,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if postgres is not None:
             capabilities = [cap for cap in capabilities if cap not in {
                 "evidence-paging", "stop-evidence", "tier0", "apply-ops", "snapshot",
-                "knowledge_link_v1",
+                "knowledge_link_v1", "bounded-preview-v1",
             }]
             capabilities.append("authority:postgresql")
         return {
@@ -2641,6 +2827,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         prompt_timestamp: Optional[str] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
+        max_response_bytes: object = None,
+        max_total_rows: object = None,
+        max_render_tokens: object = None,
+        ids_only: object = None,
+        cursor: object = None,
     ) -> dict[str, Any]:
         """Recall memories relevant to a query (semantic + full-text).
 
@@ -2673,24 +2864,30 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         phrases like 'last week' resolve against it instead of wall time.
         Invalid values are ignored.
 
+        Opt into a non-delivery preview page with max_response_bytes,
+        max_total_rows, max_render_tokens, ids_only, or cursor.
+
         Issue #285: ``client_protocol`` (optional, your protocol major —
         see the ``hello`` tool) is refused with the stable
         ``protocol_incompatible`` error when outside the hub's supported
         window.
         """
+        options = _page_options(max_response_bytes, max_total_rows,
+                                max_render_tokens, ids_only, cursor)
         if not _protocol_allowed(client_protocol):
-            return _protocol_refusal(client_protocol)
+            return _preview_result(_protocol_refusal(client_protocol), options)
         deadline, _bad_deadline = _deadline_gate(deadline_ms)
         if _bad_deadline is not None:
-            return _bad_deadline
+            return _preview_result(_bad_deadline, options)
         if deadline is not None and deadline.expired():
-            return _deadline_response(deadline)
+            return _preview_result(_deadline_response(deadline), options)
         q = (query or "").strip()
         if not q:
-            return _error("query is required")
-        denied = _guard_namespace(namespace)
+            return _preview_result(_error("query is required"), options)
+        caller = current_principal() if options else None
+        denied = _guard_namespace(namespace, caller=caller)
         if denied:
-            return denied
+            return _preview_result(denied, options)
         # Issue #389 (AC8): validated at this boundary — an invalid value is
         # dropped (logged at debug), never an error and never an
         # argparse-exit-2 value on the store child.
@@ -2705,13 +2902,17 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--global-limit", "3",
             "--json",
         ]
-        if _include_global_allowed():
+        if _include_global_allowed(caller=caller):
             args.insert(3, "--include-global")
         args += _namespace_flag(namespace)
         args += _legacy_unscoped_flag(namespace)
         if prompt_ts:
             args += ["--prompt-timestamp", prompt_ts]
+        if caller is not None:
+            return await _preview_page(args, options, caller, deadline)
         return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
+
+    _register_preview_transport(recall, "recall_preview")
 
     @_register_tool
     async def evidence_for(
@@ -3611,29 +3812,40 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         include_superseded: bool = False,
         client_protocol: object = None,
         deadline_ms: object = None,
+        max_response_bytes: object = None,
+        max_total_rows: object = None,
+        max_render_tokens: object = None,
+        ids_only: object = None,
+        cursor: object = None,
     ) -> dict[str, Any]:
         """List memories newest-first (issue #289, T-10 remote read route).
 
         Serves the remote ``store.py list`` subcommand: returns the JSON
         object shape of ``store.py list --json`` (namespace, count,
         memories[]).  Namespace-guarded like every read tool: scoped tokens
-        must pass an allowed namespace explicitly.
+        must pass an allowed namespace explicitly. Bounded options return
+        a preview page and an optional continuation cursor.
         """
+        options = _page_options(max_response_bytes, max_total_rows,
+                                max_render_tokens, ids_only, cursor)
         if not _protocol_allowed(client_protocol):
-            return _protocol_refusal(client_protocol)
+            return _preview_result(_protocol_refusal(client_protocol), options)
         deadline, _bad_deadline = _deadline_gate(deadline_ms)
         if _bad_deadline is not None:
-            return _bad_deadline
+            return _preview_result(_bad_deadline, options)
         if deadline is not None and deadline.expired():
-            return _deadline_response(deadline)
-        denied = _guard_namespace(namespace)
+            return _preview_result(_deadline_response(deadline), options)
+        caller = current_principal() if options else None
+        denied = _guard_namespace(namespace, caller=caller)
         if denied:
-            return denied
+            return _preview_result(denied, options)
         n = _clamp_limit(limit)
         args = ["list", "--limit", str(n), "--json"]
         if include_superseded:
             args.append("--include-superseded")
         args += _namespace_flag(namespace)
+        if caller is not None:
+            return await _preview_page(args, options, caller, deadline)
         r = await _run_store_async(args, deadline=deadline, pool="read")
         if not r["ok"]:
             return _store_failure(r)
@@ -3646,6 +3858,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             return _error(f"non-JSON from store.py list: {exc}")
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected list payload shape")
+
+    _register_preview_transport(list_memories, "list_memories_preview")
 
     @_register_tool
     async def get_memory(

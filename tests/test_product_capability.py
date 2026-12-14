@@ -96,8 +96,15 @@ class ProductCapabilityTest(unittest.TestCase):
             batch_scope = operations["apply_ops"]["scope"]
             self.assertIn("namespace_authorized_when_scoped", batch_scope)
             self.assertIn("identifier_authorized_when_scoped", batch_scope)
+            for name in ("recall_preview", "list_memories_preview"):
+                preview = operations[name]
+                self.assertIn("namespace_authorized_when_scoped", preview["scope"])
+                self.assertEqual(preview["deadline"], "optional_caller_budget_ms")
+                self.assertEqual(preview["retry"], "safe")
         else:
             self.assertNotIn("apply_ops", operations)
+            self.assertNotIn("recall_preview", operations)
+            self.assertNotIn("list_memories_preview", operations)
         self.assertLessEqual(len(operations), 32)
         for name, descriptor in operations.items():
             with self.subTest(tool=name, backend=backend):
