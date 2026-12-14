@@ -9,6 +9,7 @@ so the bytes consumed are the bytes that were pinned.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import threading
 from pathlib import Path
@@ -51,9 +52,10 @@ def _read_pinned(path: Path, expected: str, byte_limit: int) -> tuple[bytes, tup
         size = before[2]
         if size <= 0 or size > byte_limit:
             raise LocalProviderError("artifact bounds")
-        # Read at most limit + 1 to remain bounded if the file grows after stat.
+        # Bound the allocation by the observed file size. One extra byte
+        # detects growth between stat and the read.
         with path.open("rb") as stream:
-            data = stream.read(byte_limit + 1)
+            data = stream.read(size + 1)
     except LocalProviderError:
         raise
     except Exception as exc:
@@ -150,6 +152,9 @@ def _load(
         verified_meta = (model_meta, tokenizer_meta)
         if verified_meta != current_meta:
             raise LocalProviderError("artifact changed during load")
+        # The managed runtimes control inference concurrency separately.
+        # Limit the default BLAS pool before either runtime imports NumPy.
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
         try:
             from tokenizers import Tokenizer
             tokenizer = Tokenizer.from_buffer(tokenizer_data)
@@ -157,7 +162,7 @@ def _load(
                 import onnxruntime as ort
 
                 options = ort.SessionOptions()
-                options.intra_op_num_threads = min(2, max(1, __import__("os").cpu_count() or 1))
+                options.intra_op_num_threads = min(2, max(1, os.cpu_count() or 1))
                 options.inter_op_num_threads = 1
                 options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 for key_name in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning"):
@@ -175,8 +180,10 @@ def _load(
 
                 core = ov.Core()
                 model = core.read_model(model=model_data)
+                del model_data  # OpenVINO owns the parsed weights.
                 properties = {"INFERENCE_PRECISION_HINT": ov.Type.f32} if precision == "f32" else None
                 compiled = core.compile_model(model, "GPU", properties) if properties else core.compile_model(model, "GPU")
+                del model
                 actual = compiled.get_property("EXECUTION_DEVICES")
                 raw_devices = actual.split(",") if isinstance(actual, str) else actual
                 devices = [str(part).strip().upper() for part in raw_devices if str(part).strip()]

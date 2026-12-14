@@ -20,6 +20,7 @@ import uuid
 import glob
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from pathlib import Path
 
 import schema_meta  # single authority for ENTITY_KINDS (issue #356)
@@ -3949,10 +3950,18 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
     return norm_timing
 
 def _load_vec(conn: sqlite3.Connection) -> None:
-    """Load the sqlite-vec extension. Raises if unavailable."""
-    import sqlite_vec
+    """Load the native extension from the optional sqlite-vec wheel."""
+    # The Python wrapper imports NumPy for array registration. SQLite can
+    # load the wheel's vec0 library directly without starting BLAS workers.
+    package = find_spec("sqlite_vec")
+    if package is None or package.origin is None:
+        raise ImportError("the sqlite-vec package is not installed")
+    extension = Path(package.origin).parent / "vec0"
     conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
+    try:
+        conn.load_extension(str(extension))
+    finally:
+        conn.enable_load_extension(False)
 
 def _normalize_content(s: str) -> str:
     """Alias of schema_meta.normalize_content — kept because every writer

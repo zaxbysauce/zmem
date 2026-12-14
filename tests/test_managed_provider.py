@@ -644,6 +644,30 @@ def _write_pinned_artifacts(tmp_path):
             hashlib.sha256(tokenizer_path.read_bytes()).hexdigest())
 
 
+def test_pinned_artifact_reads_at_most_its_actual_size_plus_one(tmp_path, monkeypatch):
+    import io
+    import managed_provider_local as local
+
+    data = b"pinned model"
+    model = tmp_path / "model.onnx"
+    model.write_bytes(data)
+    open_path = pathlib.Path.open
+
+    class BoundedStream(io.BytesIO):
+        def read(self, size=-1):
+            assert size == len(data) + 1
+            return super().read(size)
+
+    def open_artifact(path, *args, **kwargs):
+        if path == model:
+            return BoundedStream(data)
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", open_artifact)
+    pin = hashlib.sha256(data).hexdigest()
+    assert local._read_pinned(model, pin, local._MODEL_MAX_BYTES)[0] == data
+
+
 def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tmp_path, monkeypatch):
     local, ov, compiled_calls = _install_fake_openvino(monkeypatch)
     model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)

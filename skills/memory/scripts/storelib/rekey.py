@@ -18,7 +18,7 @@ from schema_meta import is_valid_namespace
 from storelib.backup import (_ensure_backup_dir, _new_snapshot_path,
                              create_snapshot)
 from storelib.entity import relink_memory
-from storelib.schema import SCHEMA_VERSION_KEY, _commit, _schema_compat
+from storelib.schema import SCHEMA_VERSION_KEY, _commit, _load_vec, _schema_compat
 from storelib import generation as _store_generation
 
 
@@ -96,9 +96,7 @@ def open_readonly_store(store_path: Path, *, load_vec: bool = False) -> sqlite3.
 def load_vec_extension(conn: sqlite3.Connection) -> None:
     """Load sqlite-vec only after read-only schema admission succeeds."""
     try:
-        import sqlite_vec
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
+        _load_vec(conn)
     except Exception as exc:
         raise RuntimeError(f"cannot load sqlite-vec: {exc}") from exc
 

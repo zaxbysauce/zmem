@@ -1,18 +1,22 @@
 import _store_guard  # noqa: F401
 
+import builtins
+from importlib.util import find_spec
 import sqlite3
 import struct
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock, call
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"))
 
 from storelib.managed_index import ManagedIndexError, rebuild, require_space, space_marker
-from storelib.schema import _vec0_create_sql
+from storelib.rekey import load_vec_extension
+from storelib.schema import _load_vec, _vec0_create_sql
 
 
 OLD = "legacy-test"
@@ -171,6 +175,78 @@ def test_source_retirement_after_staging_refuses_swap(db):
     assert db.execute("SELECT id, embedding_model, superseded_at FROM memory ORDER BY id").fetchall() == [
         ("a", OLD, None), ("b", OLD, "concurrent"), ("r", OLD, "retired"),
     ]
+
+
+@pytest.mark.parametrize("loader", [_load_vec, load_vec_extension])
+def test_native_vector_loader_uses_package_path_without_import(loader, monkeypatch, tmp_path):
+    package = tmp_path / "sqlite_vec"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "raise AssertionError('the sqlite_vec wrapper must not be imported')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delitem(sys.modules, "sqlite_vec", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    conn = MagicMock(spec=sqlite3.Connection)
+
+    loader(conn)
+
+    assert conn.mock_calls == [
+        call.enable_load_extension(True),
+        call.load_extension(str(package / "vec0")),
+        call.enable_load_extension(False),
+    ]
+
+
+def test_native_vector_loader_reports_missing_wheel(monkeypatch):
+    from storelib import schema
+    from storelib.rekey import load_vec_extension_if_available
+
+    monkeypatch.setattr(schema, "find_spec", lambda _name: None)
+    conn = MagicMock(spec=sqlite3.Connection)
+    with pytest.raises(ImportError, match="sqlite-vec package"):
+        _load_vec(conn)
+    assert load_vec_extension_if_available(conn) is False
+    assert not conn.mock_calls
+
+
+def test_native_vector_loader_disables_extension_loading_on_failure(monkeypatch, tmp_path):
+    from storelib import schema
+    from storelib.rekey import load_vec_extension_if_available
+
+    monkeypatch.setattr(schema, "find_spec", lambda _name: SimpleNamespace(origin=str(tmp_path / "__init__.py")))
+    conn = MagicMock(spec=sqlite3.Connection)
+    conn.load_extension.side_effect = sqlite3.OperationalError("broken wheel")
+
+    with pytest.raises(RuntimeError, match="broken wheel"):
+        load_vec_extension_if_available(conn)
+
+    assert conn.mock_calls == [
+        call.enable_load_extension(True),
+        call.load_extension(str(tmp_path / "vec0")),
+        call.enable_load_extension(False),
+    ]
+
+
+@pytest.mark.parametrize("loader", [_load_vec, load_vec_extension])
+def test_native_vector_loader_does_not_import_the_python_wrapper(loader, monkeypatch):
+    if find_spec("sqlite_vec") is None:
+        pytest.skip("sqlite-vec extension wheel is not installed")
+    original_import = builtins.__import__
+
+    def check_import(name, *args, **kwargs):
+        assert name != "sqlite_vec", "loading vec0 imported the NumPy-dependent wrapper"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", check_import)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        loader(conn)
+        conn.execute(_vec0_create_sql(2))
+        conn.execute("INSERT INTO memory_vec(embedding, memory_id) VALUES (?, 'first')", (VECTOR,))
+        assert conn.execute(
+            "SELECT memory_id, distance FROM memory_vec "
+            "WHERE embedding MATCH ? AND k = 1 ORDER BY distance", (VECTOR,),
+        ).fetchone() == ("first", 0.0)
 
 
 def test_native_mirror_contains_only_exact_live_rows(db):
