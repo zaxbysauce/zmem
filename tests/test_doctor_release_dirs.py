@@ -219,6 +219,13 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         check = self._check(self._checks())
         self.assertEqual(check["status"], "pass", check)
         self.assertIn("predates", json.dumps(check).lower())
+        self.assertIn("judged only for emptiness", json.dumps(check).lower())
+        self.assertIn("judged only for emptiness", check["summary"], check)
+        # The caveat belongs to the entry itself, whatever the summary says.
+        legacy_entry = [entry for entry in check["details"]["complete"]
+                        if entry["version"] == "0.16.0"]
+        self.assertEqual(len(legacy_entry), 1, check)
+        self.assertIn("judged only for emptiness", legacy_entry[0]["note"], check)
         empty = root / "0.16.1"
         empty.mkdir()
         check = self._check(self._checks())
@@ -263,6 +270,26 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         self.assertIn("0.170.0", json.dumps(check))
         self.assertTrue(any(str(root) in finding["path"]
                             for finding in check["details"]["offending"]))
+
+    def test_refresh_staging_and_backup_siblings_are_not_releases(self):
+        # PR #648 review F-01: the host refresh leaves `.zmem-refresh-*`
+        # staging directories and retained backups beside the releases. They
+        # are not releases: an empty one is not reported, a full one is not
+        # listed complete, and neither is ever advised for removal.
+        root = self._codex()
+        shutil.copytree(self._copy_release("0.169.0"), root / "0.169.0")
+        staging = root / ".zmem-refresh-codex-cache-stage-0123abcd5678ef01.tmp"
+        staging.mkdir()
+        backup = root / ".zmem-refresh-codex-cache-backup-0123abcd5678ef01.tmp"
+        shutil.copytree(self.base, backup)
+        check = self._check(self._checks())
+        self.assertEqual(check["status"], "pass", check)
+        self.assertEqual(check["details"]["offending"], [])
+        self.assertEqual([entry["version"]
+                          for entry in check["details"]["complete"]], ["0.169.0"])
+        self.assertNotIn("zmem-refresh", json.dumps(check))
+        # Nothing was removed: the check is read-only.
+        self.assertTrue(staging.is_dir() and backup.is_dir())
 
     def test_unreadable_release_directory_gets_access_advice(self):
         # Plan-critic PC-22 / owner-approved plan amendment: removal advice

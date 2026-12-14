@@ -2139,6 +2139,12 @@ def _check_inject_switch() -> dict:
     )
 
 
+# Windows error codes that surface as FileNotFoundError although the path
+# may exist: a network host that cannot be reached. An unknown share or an
+# unmapped drive (bad net name, bad path) still reads as absent.
+_UNREACHABLE_WINERRORS = frozenset({53})
+
+
 def _probe_path(path: object) -> tuple[str, str | None, bool]:
     """Classify a host path as ("absent", None, False), ("unreadable", detail,
     False) or ("present", None, is_directory).
@@ -2151,7 +2157,14 @@ def _probe_path(path: object) -> tuple[str, str | None, bool]:
     classified here once for every probe in this report."""
     try:
         mode = os.stat(path).st_mode
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError as exc:
+        # Windows raises "file not found" for a network host that cannot be
+        # reached (see _UNREACHABLE_WINERRORS): the share may exist and merely
+        # be offline, so that is not "absent".
+        if getattr(exc, "winerror", None) in _UNREACHABLE_WINERRORS:
+            return "unreadable", f"{type(exc).__name__}: {exc}", False
+        return "absent", None, False
+    except NotADirectoryError:
         return "absent", None, False
     except OSError as exc:
         return "unreadable", f"{type(exc).__name__}: {exc}", False
@@ -2519,12 +2532,24 @@ def _check_plugin_registries(home: Path, repo_root: Path) -> dict:
     )
     registries: dict[str, dict] = {}
     any_present = False
+    claude_root, claude_resolve_error = _effective_claude_config_dir(home)
     for host_name, path in targets:
         record: dict = {
             "path": _display_path(path),
             "status": "skip",
             "warnings": [],
         }
+        if host_name == "claude" and claude_resolve_error is not None:
+            # The literal, unexpanded value is probed by nothing: an
+            # unresolvable root is reported, never read as "not present".
+            any_present = True
+            record["status"] = "warn"
+            record["warnings"].append({
+                "kind": "configuration-root-unresolvable",
+                "reason": _display_path(claude_resolve_error),
+            })
+            registries[host_name] = record
+            continue
         if path.exists():
             any_present = True
             if host_registry is None:
@@ -3340,6 +3365,10 @@ def _check_release_directories(home: Path) -> dict:
                 f"cache root unreadable: {type(exc).__name__}: {exc}"))
             continue
         for release_dir in versions:
+            if release_dir.name.startswith(".zmem-refresh-"):
+                # A host refresh's own staged directory or retained backup,
+                # not a release: never inventoried, never advised for removal.
+                continue
             state, unreadable, is_directory = _probe_path(release_dir)
             if state == "absent":
                 continue
@@ -3377,7 +3406,8 @@ def _check_release_directories(home: Path) -> dict:
                     "host": host_name,
                     "path": _display_path(release_dir),
                     "version": release_dir.name,
-                    "note": "predates the release manifest",
+                    "note": "predates the release manifest; judged only for "
+                            "emptiness",
                 })
                 continue
             if manifest_state == "unchecked":
@@ -3436,9 +3466,15 @@ def _check_release_directories(home: Path) -> dict:
             offending_count=len(findings), offending=findings,
             complete_count=len(complete), complete=complete,
         )
+    # A release older than the first shipped manifest has no inventory: it was
+    # judged only for emptiness, and the default output says so.
+    pre_manifest = any(entry.get("note") for entry in complete)
     return _check(
         "release-directories", "pass",
-        "Host plugin cache release directories satisfy their shipped release inventories.",
+        "Host plugin cache release directories satisfy their shipped release "
+        "inventories."
+        + (" Releases that predate the manifest are judged only for emptiness."
+           if pre_manifest else ""),
         offending_count=0, offending=[], complete_count=len(complete),
         complete=complete,
     )
@@ -3526,10 +3562,20 @@ def _host_install_checks(home: Path, project: Path, repo_root: Path) -> list[dic
     """
     checks: list[dict] = []
     registries: list[tuple[str, Path, object]] = []
-    targets = (
-        ("claude", _effective_claude_config_dir(home)[0] / "plugins" / "installed_plugins.json"),
+    claude_root, claude_resolve_error = _effective_claude_config_dir(home)
+    if claude_resolve_error is not None:
+        # Reported here too, not only in the checks that read settings: an
+        # unresolvable root never reads as "registry not present".
+        checks.append(_host_registry_status(
+            "claude", claude_root / "plugins" / "installed_plugins.json",
+            detail_error="CLAUDE_CONFIG_DIR could not be resolved to a path; "
+                         f"the Claude registry was not inspected: {claude_resolve_error}"))
+    targets: list[tuple[str, Path]] = [
         ("zcode", home / ".zcode" / "cli" / "plugins" / "installed_plugins.json"),
-    )
+    ]
+    if claude_resolve_error is None:
+        targets.insert(0, (
+            "claude", claude_root / "plugins" / "installed_plugins.json"))
     if host_registry is None:
         for host, path in targets:
             checks.append(

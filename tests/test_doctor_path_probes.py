@@ -129,6 +129,66 @@ class DoctorPathProbesTest(unittest.TestCase):
         self.assertTrue(all(finding.get("path") for finding
                             in release["details"]["offending"]
                             if finding["kind"] == "empty"), release)
+        # PR #648 review F-02: the two registry readers must not probe the
+        # literal, unexpanded value and call the registry "not present".
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "~nobody/probe"}),\
+                mock.patch.object(Path, "expanduser", side_effect=error):
+            registries = doctor._check_plugin_registries(self.home, REPO_ROOT)
+            host_checks = [
+                check for check in doctor._host_install_checks(
+                    self.home, self.tmp, REPO_ROOT)
+                if check["details"].get("host") == "claude"]
+        claude_registry = registries["details"]["registries"]["claude"]
+        self.assertEqual(claude_registry["status"], "warn", registries)
+        self.assertEqual([warning["kind"] for warning in claude_registry["warnings"]],
+                         ["configuration-root-unresolvable"], claude_registry)
+        self.assertIn("RuntimeError", claude_registry["warnings"][0]["reason"])
+        # The ZCode registry does not depend on the Claude root: still skip.
+        self.assertEqual(
+            registries["details"]["registries"]["zcode"]["status"], "skip", registries)
+        self.assertTrue(host_checks)
+        for check in host_checks:
+            self.assertEqual(check["status"], "warn", check)
+            self.assertIn("could not be resolved", check["summary"], check)
+
+    def test_unreachable_network_host_is_unreadable_not_absent(self):
+        # PR #648 review F-04: Windows answers an unreachable network host
+        # with "file not found" (winerror 53). The share may exist and be
+        # offline, so that is unreadable, never "no installation".
+        root = r"\\host\share"
+        error = FileNotFoundError(2, "The network path was not found")
+        error.winerror = 53
+
+        def unreachable(*paths, error=error):
+            """os.stat that raises ``error`` for the named paths only; every
+            other path reaches the real stat, so nothing touches the network."""
+            denied = {_key(path) for path in paths}
+            real = os.stat
+
+            def stat(path=".", *args, **kwargs):
+                if not isinstance(path, int) and _key(path) in denied:
+                    raise error
+                return real(path, *args, **kwargs)
+
+            return stat
+
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": root}), \
+                mock.patch("os.stat", unreachable(root + "\\x")):
+            self.assertEqual(doctor._probe_path(root + "\\x"),
+                             ("unreadable", "FileNotFoundError: " + str(error), False))
+        # The check itself must read the unreachable root as unreadable,
+        # never as "no Claude Code installation".
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": root}), \
+                mock.patch("os.stat", unreachable(root)):
+            native = doctor._check_claude_native_memory(self.home)
+        self.assertEqual(native["status"], "warn", native)
+        self.assertIn(str(error), json.dumps(native), native)
+        # An unknown share or an unmapped drive is still absent.
+        missing = FileNotFoundError(2, "The network name cannot be found")
+        missing.winerror = 67
+        with mock.patch("os.stat", side_effect=missing):
+            self.assertEqual(doctor._probe_path(r"\\host\nosuchshare"),
+                             ("absent", None, False))
 
     def test_entry_whose_type_cannot_be_read_is_unreadable_not_missing(self):
         # Implementation review IR-1: one listing entry whose stat fails
