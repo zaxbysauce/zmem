@@ -1071,7 +1071,7 @@ class CanaryHelperUnitTest(unittest.TestCase):
             ring: '{"op": "append"}\n',
             "%s.delivery-ended" % ("a" * 32): "1\n",
             "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "staged"}\n',
-            "%s.ledger" % ("a" * 32): "[]\n",
+            "%s.ledger" % ("a" * 32): '{"entries": []}\n',
             "%s.ledger.seg.%s" % ("a" * 32, "e" * 32): "\n",
         }
         for name, body in telemetry.items():
@@ -1080,17 +1080,18 @@ class CanaryHelperUnitTest(unittest.TestCase):
             "[1] zmem-hook status=silent reason=inject-disabled ids=[] all=[]\n",
             encoding="utf-8")
 
-        for baseline in (set(), None, {ring}):
+        for baseline in (set(), None, {ring}, mod._ops_baseline(ops)):
             self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, baseline),
                              baseline)
 
-        # A real ledger row under the base ledger is delivery.
-        (ops / ("%s.ledger" % ("a" * 32))).write_text(
-            '[{"id": "m1", "moment": "session_start", "ts": 1, "text": "x"}]\n',
-            encoding="utf-8")
+        # The compacted base ledger is delivery: the JSON object the
+        # compactor writes (delivery_ledger._compact_one_pass).
+        ledger = "%s.ledger" % ("a" * 32)
+        (ops / ledger).write_text(
+            '{"entries": [{"id": "m1", "moment": "session_start", "ts": 1, '
+            '"text": "x"}]}\n', encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
         self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0))
-        ledger = "%s.ledger" % ("a" * 32)
         self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger}))
 
         # Only a decision line written after the baseline counts, and only an
@@ -1108,6 +1109,45 @@ class CanaryHelperUnitTest(unittest.TestCase):
                          "ids=[] all=[]\n")
         self.assertFalse(mod._delivery_evidence(
             data_dir, decisions, decisions.stat().st_size, {ledger}))
+
+    def test_real_ledger_record_is_hermes_delivery_without_a_decision_line(self):
+        # Plan-critic PC-27: an automatic Hermes injection writes no decision
+        # line, and record() compacts its segment into the session's base
+        # ledger, which keeps its file name. The probe must see a real
+        # delivery on first use and on a reused data dir, and must not see
+        # one when nothing was delivered. This drives the real record path.
+        scripts = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            from storelib import delivery_ledger
+        finally:
+            sys.path.remove(str(scripts))
+        mod = self._load()
+        data_dir = self._data_dir("hermes-real-ledger")
+        ops = data_dir / "ops"
+        decisions = data_dir / "zmem-decisions.log"
+        session = "canary-real-ledger-session"
+        row = {"id": "11111111-1111-4111-8111-111111111111", "content": "fixture"}
+
+        baseline = mod._ops_baseline(ops)
+        self.assertEqual(baseline, {})
+        delivery_ledger.record(str(data_dir), session, [row], "session_start")
+        self.assertFalse(decisions.exists())
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, baseline))
+        ledger = Path(delivery_ledger.ledger_path(str(data_dir), session))
+        self.assertTrue(ledger.is_file(), sorted(p.name for p in ops.iterdir()))
+        self.assertTrue(mod._holds_delivery(ledger))
+
+        # Nothing new since a baseline taken now.
+        settled = mod._ops_baseline(ops)
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+
+        # A reused data dir: the second delivery lands in the same base
+        # ledger file, so a name-only baseline would miss it.
+        row2 = dict(row, id="22222222-2222-4222-8222-222222222222")
+        delivery_ledger.record(str(data_dir), session, [row2], "user_prompt")
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger.name}))
 
     def test_lane_changes_only_canary_inventory(self):
         """Issue #96 AC6: only the allowed canary-data paths change across a

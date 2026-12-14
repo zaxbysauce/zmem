@@ -1716,8 +1716,7 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
     decisions = Path(data_dir) / "zmem-decisions.log"
     pre_size = decisions.stat().st_size if decisions.is_file() else 0
     ops_dir = Path(data_dir) / "ops"
-    pre_ops = ({p.name for p in ops_dir.iterdir()}
-               if ops_dir.is_dir() else set())
+    pre_ops = _ops_baseline(ops_dir)
     if mode == "gateway":
         harness = gateway_harness
         if harness is None:
@@ -1805,18 +1804,43 @@ _INJECTED_DECISION = re.compile(r"zmem-hook status=injected (?![^\n]*\bids=\[\])
 
 def _holds_delivery(path):
     """True when an ops/ file is a delivery ledger holding at least one
-    delivered memory row."""
+    delivered memory row. The base ledger is the JSON object the compactor
+    writes (``{"entries": [...]}``, see delivery_ledger._load_entries)."""
     try:
         name = path.name
         if _DELIVERY_SEGMENT_NAME.match(name):
             with path.open("rb") as handle:
                 return any(line.strip() for line in handle)
         if _DELIVERY_LEDGER_NAME.match(name):
-            rows = json.loads(path.read_text(encoding="utf-8"))
-            return isinstance(rows, list) and len(rows) > 0
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            return (isinstance(ledger, dict)
+                    and isinstance(ledger.get("entries"), list)
+                    and len(ledger["entries"]) > 0)
     except (OSError, UnicodeError, ValueError):
         pass
     return False
+
+
+def _ops_baseline(ops_dir):
+    """``name -> (size, mtime_ns)`` for the ops/ directory before a probe.
+
+    Compaction merges new rows into the session's base ledger, which keeps
+    its file name, so a new delivery on a reused data dir can be an existing
+    name with new content. The baseline therefore records each file's
+    identity, not only that the name existed."""
+    try:
+        if not Path(ops_dir).is_dir():
+            return {}
+        baseline = {}
+        for entry in Path(ops_dir).iterdir():
+            try:
+                info = entry.stat()
+            except OSError:
+                continue
+            baseline[entry.name] = (info.st_size, info.st_mtime_ns)
+        return baseline
+    except OSError:
+        return {}
 
 
 def _fresh_injected_decision(decisions, pre_size):
@@ -1832,29 +1856,44 @@ def _fresh_injected_decision(decisions, pre_size):
                for line in fresh.decode("utf-8", errors="replace").splitlines())
 
 
+def _is_fresh(entry, pre_ops):
+    """True when an ops/ file is new or changed since the baseline. A set
+    baseline (legacy callers) knows names only."""
+    if pre_ops is None or entry.name not in pre_ops:
+        return True
+    if not isinstance(pre_ops, dict):
+        return False
+    try:
+        info = entry.stat()
+    except OSError:
+        return False
+    return pre_ops[entry.name] != (info.st_size, info.st_mtime_ns)
+
+
 def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
     """Store-side proof the hermes probe delivered a memory: a fresh decision
     line that reports an injection, or a delivery-ledger file holding rows
-    that is NEW under the isolated data dir (``pre_ops`` is the ops/ listing
-    captured before the probe ran, so stale files from a reused data dir never
-    count as fresh evidence).
+    that is new or changed under the isolated data dir (``pre_ops`` is the
+    ops/ baseline captured before the probe ran, so stale files from a reused
+    data dir never count as fresh evidence).
 
     Only those two shapes count. A probe that reaches no delivery path still
     writes under the same directories: store-open timing, the session identity
     registry, operation-ring ``.log`` entries, lifecycle markers, and a
     ``status=silent`` decision line when injection is disabled. An open-ended
-    "any new file" rule counted those as delivery."""
+    "any new file" rule counted those as delivery. An automatic Hermes
+    injection writes no decision line, so the ledger arm alone must recognise
+    a real delivery, compacted or not."""
     if _fresh_injected_decision(decisions, pre_size):
         return True
     ops = Path(data_dir) / "ops"
     try:
         if not ops.is_dir():
             return False
-        names = [entry.name for entry in ops.iterdir()
-                 if pre_ops is None or entry.name not in pre_ops]
+        entries = [entry for entry in ops.iterdir() if _is_fresh(entry, pre_ops)]
     except OSError:
         return False
-    return any(_holds_delivery(ops / name) for name in names)
+    return any(_holds_delivery(entry) for entry in entries)
 
 
 def _hermes_log_wrapped(hermes_home):
