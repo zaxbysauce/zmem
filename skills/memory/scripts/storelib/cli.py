@@ -1891,7 +1891,7 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
             handle.close()
 
 
-def cmd_embedding_health(as_json: bool = False) -> int:
+def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
     """Store-side embedding lane health (issue #131).
 
     Read-only against the live store (`_connect_existing_store_readonly` —
@@ -2010,11 +2010,36 @@ def cmd_embedding_health(as_json: bool = False) -> int:
         except sqlite3.Error:
             last_index = None
 
+        backend_verify = None
+        if verify and st.get("profile") != "managed":
+            # FC-4: an explicit --verify on a non-managed profile is
+            # acknowledged, never silently ignored.
+            backend_verify = {"status": "not-managed",
+                              "detail": "the embedding profile is not managed"}
+        elif verify and st.get("profile") == "managed":
+            # Issue #558 (C2): on-demand re-verification of the ENROLLED
+            # backend. Runs the real enrollment canary against the
+            # configured backend (a remote stub sees the request), so the
+            # verdict reflects reachability right now rather than the
+            # first-use, process-local enrollment event. Error categories
+            # only — never the credential or its env name.
+            try:
+                import managed_provider as _managed_provider
+                backend_verify = _managed_provider.verify_embedding_backend()
+            except Exception as exc:  # noqa: BLE001
+                backend_verify = {
+                    "status": "failed",
+                    "detail": (str(exc) or type(exc).__name__)[:200]}
         result = {
             "reason": reason,
             "vector_status": vector_status,
             "notice_created": notice_created,
             "notice_present": notice_present,
+            **(
+                {"backend_verify": backend_verify}
+                if backend_verify is not None
+                else {}
+            ),
             "models_dir": st.get("models_dir"),
             "profile": st.get("profile"),
             **(
@@ -2037,6 +2062,16 @@ def cmd_embedding_health(as_json: bool = False) -> int:
             try:
                 sys.stderr.write(
                     f"vector lane: degraded ({reason})\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
+        if backend_verify is not None:
+            # FC-4: the verdict appears on every output format that runs
+            # the canary (human line to stderr, JSON key in the payload).
+            try:
+                sys.stderr.write(
+                    f"backend verify: {backend_verify['status']} "
+                    f"({backend_verify['detail']})\n")
                 sys.stderr.flush()
             except Exception:
                 pass
@@ -3875,6 +3910,8 @@ def main():
     p_add.add_argument("--capture-mode", default=None, choices=list(CAPTURE_MODES),
                        help="manual/reviewed keep the original text with warnings; "
                              "auto redacts likely secrets by default before writing")
+    p_add.add_argument("--include-outcome", action="store_true",
+                       help="include versioned write and fold details in --json output")
     p_add.add_argument("--capture-op-id", default=None,
                        help="stable UUID for an automatic local capture")
     p_add.add_argument("--capture-source-ts", default=None,
@@ -4607,6 +4644,8 @@ def main():
                     "the update returns the OLD content; after returns the NEW.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p_upd.add_argument("--id", required=True, help="id of the live memory to update")
+    p_upd.add_argument("--expected-revision", help="opt in to local content correction against a get revision")
+    p_upd.add_argument("--operation-id", help="stable request ID for retrying a conditional correction")
     p_upd.add_argument("--no-dedup", dest="no_dedup", action="store_true",
                        help="skip the update dedup fold: the replacement row "
                             "always lands as its own live row even when its "
@@ -4670,6 +4709,8 @@ def main():
                     "traceback.")
     p_get.add_argument("--id", required=True,
                        help="id of the memory to show")
+    p_get.add_argument("--with-revision", action="store_true",
+                       help="include a local correction revision when the row is eligible")
 
     p_list = _add_parser("list", help="list memories")
     _add_response_budget_options(p_list)
@@ -5968,6 +6009,10 @@ def main():
     p_eh.add_argument("--json", dest="as_json", action="store_true",
                       default=False,
                       help="print embedding lane health as JSON")
+    p_eh.add_argument("--verify", dest="verify", action="store_true",
+                      default=False,
+                      help="re-verify the enrolled managed backend on demand "
+                           "(runs the enrollment canary; issue #558)")
 
     # Source's public error contract intentionally predates its argparse
     # metadata. Validate the source-only required values and context before
@@ -6054,6 +6099,19 @@ def main():
                     ]
 
     args = ap.parse_args(parse_argv)
+    conditional_update = args.cmd == "update" and (
+        args.expected_revision is not None or args.operation_id is not None
+    )
+    if conditional_update:
+        if args.expected_revision is None or args.operation_id is None:
+            p_upd.error("--expected-revision and --operation-id must be supplied together")
+        metadata_options = (
+            "namespace", "expected_old_namespace", "type", "tags", "source_ref",
+            "source_ref_file", "confidence", "signal", "taint", "reason",
+            "evidence", "expiry_class", "inject_until",
+        )
+        if any(getattr(args, key) is not None for key in metadata_options):
+            p_upd.error("conditional correction updates content only")
     if args.cmd == "consolidate" and args.lexical_safe and not (args.namespace or "").strip():
         p_consolidate.error("--lexical-safe requires --namespace")
     if args.cmd == "prefetch":
@@ -6086,6 +6144,9 @@ def main():
             and not (args.occurred_start and args.occurred_end)):
         ap.error("--type event requires --occurred-start and --occurred-end")
 
+    if args.cmd == "add" and args.include_outcome and not args.json:
+        ap.error("add --include-outcome requires --json")
+
     # Issue #289 (T-10): in remote mode (ZMEM_REMOTE_URL set) the gate
     # routes the user-facing subcommands through the fleet backend (op
     # queue for writes, hub MCP tools for reads), keeps the verified
@@ -6094,6 +6155,8 @@ def main():
     # ALLOW-LOCAL band, letting this local path continue unchanged.
     from storelib import remote_gate  # noqa: PLC0415 - lazy: local path free
     if remote_gate.is_remote_mode():
+        if conditional_update or (args.cmd == "get" and args.with_revision):
+            ap.error("revision-checked correction is not supported in fleet mode")
         if args.cmd == "add" and (args.capture_op_id is not None or args.capture_source_ts is not None):
             ap.error("local capture identity options are unavailable in fleet mode")
         remote_gate.handle_remote(args)
@@ -6332,7 +6395,31 @@ def main():
             load_vec_extension(check_conn)
             declared_dim = _declared_vec0_dim(check_conn)
             if declared_dim is None:
-                raise RuntimeError("memory_vec table/runtime is unavailable")
+                # Issue #558 (C5/plan surface 5): the native index being
+                # absent is the frozen audit's own state — a census must
+                # answer there instead of refusing. Report the blob census
+                # per model revision with an explicit marker and exit 0;
+                # runtime errors keep their distinct nonzero classes and
+                # native-index-present output is unchanged.
+                try:
+                    rev_rows = check_conn.execute(
+                        "SELECT COALESCE(embedding_model,'') AS revision, "
+                        "count(*) AS c, COALESCE(SUM(CASE WHEN embedding "
+                        "IS NOT NULL AND length(embedding) > 0 THEN 1 "
+                        "ELSE 0 END), 0) AS blobs FROM memory "
+                        "WHERE superseded_at IS NULL "
+                        "GROUP BY COALESCE(embedding_model,'') "
+                        "ORDER BY revision").fetchall()
+                except sqlite3.Error as exc:
+                    raise RuntimeError(
+                        f"blob census failed on a store without a native "
+                        f"vector index: {exc}") from exc
+                print("reembed check: native_index_absent (blob census)")
+                for r in rev_rows:
+                    print(f"  revision {r['revision'] or '(none)'}: "
+                          f"{r['c']} live rows, {r['blobs']} with blob, "
+                          f"{r['blobs']} missing native index entry")
+                sys.exit(0)
             missing, orphan, dimension = embedding_census(check_conn, declared_dim)
             total = missing + orphan + dimension
             if total:
@@ -6826,7 +6913,7 @@ def main():
     # load/checksum seam so a tampered model is reported truthfully, and
     # creates the once-per-data-dir degraded sentinel when degraded.
     if args.cmd == "embedding-health":
-        sys.exit(cmd_embedding_health(as_json=args.as_json))
+        sys.exit(cmd_embedding_health(as_json=args.as_json, verify=args.verify))
 
     # Query rewriting is intentionally an early, read-only command.  Keeping
     # this branch before every connect/_prepare/migration path is what makes a
@@ -7939,12 +8026,18 @@ def main():
                     # writer's envelope shape ({"ok": true, "id": ...}) so the
                     # frozen certification drivers can assert success —
                     # additive, existing keys and their order are unchanged.
-                    print(json.dumps({
+                    payload = {
                         "ok": True,
                         "id": str(res),
                         "result": "deduped" if res.deduped else "stored",
                         "warnings": res.warnings,
-                    }))
+                    }
+                    if args.include_outcome:
+                        from storelib.add_outcome import describe_add
+
+                        payload.update(describe_add(deduped=res.deduped, exact=res.fold_exact,
+                                                    replayed=res.replayed))
+                    print(json.dumps(payload))
             except capture_write.QueuedCapture as exc:
                 if args.json:
                     print(json.dumps({"ok": True, "result": "queued", "op_id": exc.op_id}))
@@ -8060,6 +8153,9 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
+            from storelib import correction
+
+            replayed = False
             try:
                 # #517: resolve file channels before the shared validation path.
                 if args.content_file is not None:
@@ -8097,52 +8193,85 @@ def main():
                     _human_out = None
                 try:
                     _warn_reserved_source_ref(source_ref)
-                    res, created_new = update_memory(
-                        conn,
-                        mid=args.id,
-                        content=content,
-                        namespace=args.namespace,
-                        type_=args.type,
-                        tags=args.tags,
-                        source_ref=source_ref,
-                        confidence=args.confidence,
-                        signal=args.signal,
-                        taint=args.taint,
-                        capture_mode=(args.capture_mode if args.capture_mode
-                                else _intent_capture_mode()),
-                        expected_old_namespace=args.expected_old_namespace,
-                        # Issue #289: parser default None lets the remote
-                        # gate refuse an EXPLICIT --reason while the local
-                        # path keeps the historical "updated" default —
-                        # `is not None` preserves the "" refusal in
-                        # update_memory (write.py ValueError).
-                        supersede_reason=(args.reason if args.reason is not None
-                                          else "updated"),
-                        evidence_ids=args.evidence_ids,
-                        expiry_class=args.expiry_class,
-                        inject_until=args.inject_until,
-                        skip_dedup=getattr(args, "no_dedup", False),
-                    )
+                    if conditional_update:
+                        res, replayed = correction.correct(
+                            conn, mid=args.id, content=content,
+                            expected_revision=args.expected_revision, operation_id=args.operation_id,
+                            capture_mode=args.capture_mode,
+                            default_capture_mode=_intent_capture_mode(),
+                        )
+                        created_new = True
+                    else:
+                        res, created_new = update_memory(
+                            conn,
+                            mid=args.id,
+                            content=content,
+                            namespace=args.namespace,
+                            type_=args.type,
+                            tags=args.tags,
+                            source_ref=source_ref,
+                            confidence=args.confidence,
+                            signal=args.signal,
+                            taint=args.taint,
+                            capture_mode=(args.capture_mode if args.capture_mode
+                                    else _intent_capture_mode()),
+                            expected_old_namespace=args.expected_old_namespace,
+                            # Issue #289: parser default None lets the remote
+                            # gate refuse an EXPLICIT --reason while the local
+                            # path keeps the historical "updated" default —
+                            # `is not None` preserves the "" refusal in
+                            # update_memory (write.py ValueError).
+                            supersede_reason=(args.reason if args.reason is not None
+                                              else "updated"),
+                            evidence_ids=args.evidence_ids,
+                            expiry_class=args.expiry_class,
+                            inject_until=args.inject_until,
+                            skip_dedup=getattr(args, "no_dedup", False),
+                        )
                 finally:
                     if _human_out is not None:
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
-                _session_write_marker(source_ref)
+                if not replayed:
+                    _session_write_marker(source_ref)
                 # #568 binds an installation to the substantive fields of its
                 # source rows. A dedup fold tombstones args.id and merges the
                 # change into a DIFFERENT live row (write.py: the keeper's
                 # confidence, signal, tags and taint are rewritten), so the
                 # keeper's installations must be reconciled as well.
+                # Reconciliation can have been interrupted after the memory
+                # transaction committed. The existing operation is idempotent.
                 procedure_cli.reconcile_after_source_change(conn, args.id)
                 if str(res) != args.id:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
-                    print(json.dumps({
+                    result = {
                         "id": str(res),
                         "result": "updated",
                         "created_new": created_new,
                         "warnings": res.warnings,
-                    }))
+                    }
+                    if conditional_update:
+                        result["replayed"] = replayed
+                        result["warning_status"] = "not_retained_on_replay" if replayed else "current_write"
+                    print(json.dumps(result))
+                elif replayed:
+                    print(f"[zmem] replayed correction {res}")
+            except correction.CorrectionConflict as exc:
+                if args.json:
+                    print(json.dumps({"error": exc.code, "message": str(exc)}))
+                else:
+                    print(f"[zmem] {exc.code}: {exc}", file=sys.stderr)
+                sys.exit(2)
+            except sqlite3.OperationalError as exc:
+                errcode = getattr(exc, "sqlite_errorcode", 0)
+                if not conditional_update or (errcode & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                if args.json:
+                    print(json.dumps({"error": "correction_busy", "message": "Store busy; retry the same operation."}))
+                else:
+                    print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
+                sys.exit(75)
             except (StalePreparedEmbedding, VectorPreparationUnavailable):
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
@@ -8501,6 +8630,8 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "get":
+            if args.with_revision:
+                sys.exit(0 if get_memory(conn, args.id, with_revision=True) else 1)
             sys.exit(0 if get_memory(conn, args.id) else 1)
         elif args.cmd == "list":
             if bounded_preview:

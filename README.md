@@ -243,6 +243,13 @@ path (`recent --for-injection --json --session-id ... --moment session_start`),
 returning that envelope with the same `context` alias plus the back-compat
 `result`/`namespace`/`ids` fields.
 
+MCP `hello` can describe the selected backend's tools and retry rules. Use
+`doctor.py --delivery --delivery-host <host> --format json` to see the latest
+observed delivery stage and its freshness for that host. Observations older
+than 24 hours are marked stale. Freshness describes the age of the last local
+observation and is not a live host health check.
+See [fleet operation discovery](docs/FLEET.md#discover-operations-and-explain-delivery).
+
 ### Evidence, query rewriting, and deterministic replay (0.43.0)
 
 Schema v14 adds three additive evidence tables: `evidence`,
@@ -2208,8 +2215,10 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    blobs whose byte length does not match the declared vector dimension. A
    clean store prints `reembed check: 0 inconsistencies`; an inconsistent store
    exits 1, and a store with an active `-wal` sidecar exits 2 so the check cannot
-   recover or create shared-memory files. The command never downloads a model
-   or changes the store.
+   recover or create shared-memory files. When the native index table
+   (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
+   marked `native_index_absent` instead of refusing. The command never
+   downloads a model or changes the store.
 Backfilling before fixing the root cause only treats the backlog — new captures
 keep landing unembedded until embeddings are available in the capturing
 environment. When embeddings are unavailable, ZMem prints a one-time-per-process

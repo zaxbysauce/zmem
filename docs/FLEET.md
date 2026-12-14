@@ -488,6 +488,55 @@ refuses any store whose version exceeds the client's FORWARD ceiling: a
 machines BEFORE the first v19 client opens the store (a FORWARD-15 client
 refuses it the same way).
 
+## Optional add outcome projection (issue #611)
+
+The fleet-mode CLI queues writes and refuses this option before enqueuing. Use
+the hub MCP add tool when you need the outcome in the response. A Hermes
+capture that acknowledges durable queue custody returns its `queued`
+result and operation ID. The outcome projection applies to a committed write.
+
+The CLI add command keeps its historical JSON response by default. Callers
+can request the versioned outcome fields with
+`store.py add --json --include-outcome`. The projection is opt-in and does
+not change the stored SQLite capture receipt or SQLite capture-operation
+identity.
+
+Version 1 reports `add_outcome_version: 1`,
+`write_outcome: stored|folded|replayed`,
+`fold_relation: normalized_equal|non_exact|null`,
+`incoming_content: stored|already_present|not_stored|unavailable`, and
+`next_actions`. A fresh store has no fold relation, reports its incoming
+content as stored, and has no next action. A normalized-equal fold reports
+`already_present`. The comparison lowercases both texts, trims their ends,
+and collapses whitespace. Case-only and whitespace-only differences can
+therefore fold into the existing spelling. A non-exact fold reports
+`not_stored` and offers only `inspect_keeper`. If a compatible receipt
+confirms a fold without its comparison details, it can report
+`fold_relation: null`, `incoming_content: unavailable`, and no next action.
+On a SQLite capture replay, the receipt says `replayed` and has no fold
+relation or next action. The durable capture receipt distinguishes a stored
+insertion from a fold, but does not retain the fold's historical exactness,
+so a replayed fold reports incoming content as unavailable.
+
+Legacy callers keep the old response. An opted-in call requires an endpoint
+that understands the option. Do not send the option to an older endpoint on
+a legacy call. If an older endpoint confirms a successful write without valid
+outcome metadata, keep its confirmed ID and legacy result and report the
+metadata as unavailable. A successful subprocess without a valid write
+receipt, or a local-store subprocess that times out after launch, can leave
+the commit unconfirmed. Opted-in MCP and Hermes responses report
+`outcome: unknown` in those cases. An explicit rejection remains an error.
+Never retry an opted-in call without its option or automatically retry a
+write whose commit may have succeeded.
+
+For an opted-in PostgreSQL internal operation, the option is part of the
+operation payload digest. Reusing its key after changing the option is a
+payload mismatch and must not write again. SQLite treats the option as a
+response projection outside capture-operation identity, so a replay can
+request the projection without changing the committed capture. PostgreSQL
+replays preserve the committed fold relation and content disposition from
+the receipt and set `write_outcome` to `replayed`.
+
 ## T-10 delivery: the CLI and explicit tools route through the backend (issue #289)
 
 When `ZMEM_REMOTE_URL` is set, `store.py` gains a remote-mode gate (one
@@ -814,6 +863,40 @@ reservation receipts. A raw database replacement keeps the old incarnation.
 Upgrade the launcher, broker and SQLite store tools together before admitting
 reserved deliveries.
 
+## Discover operations and explain delivery
+
+MCP `hello` retains its legacy fields. The additive `operations_version: 1`
+and `operations` describe the selected backend's registered tools, scopes,
+response forms, deadline policy, outcomes, and retry rules. Discovery does not
+grant permission. SQLite can advertise `list_memories`; PostgreSQL advertises
+`add` only with its writer enabled. A `safe` call can be retried. For
+`same_identity`, preserve the original identity and payload. For `reconcile`,
+resolve an uncertain outcome first. A null `deadline_ms` means no shared numeric
+limit is advertised.
+
+Hermes marks `zmem_prefetch_ack` conditional when it has no negotiated server
+proof. Enumeration does not connect to the hub. An explicit remote ACK checks the
+hub's hello within the same request budget, then sends one ACK if supported.
+Version 1 operation discovery takes precedence over the legacy
+`prefetch-reservations` capability. An unsupported mode returns
+`unsupported_mode`; an unavailable hello does not send an ACK.
+
+Run `doctor.py --delivery --delivery-host claude --format json` for the latest
+observed delivery stage, timings, and ACK outcome. Confirmation establishes
+channel emission. A nonempty authority commit list establishes credit. The
+broker also recognizes a legacy status-only `committed` acknowledgment. A
+duplicate ACK records confirmed handling with credit unverified. The per-host
+record contains no memory or prompt content. The `selected` flag means the
+remote broker path handled the event, regardless of its retrieval outcome.
+An `unobserved` stage means the diagnostic has no evidence of delivery. It can
+include a recorded reason, such as an unavailable provider. With no usable
+receipt, doctor reports `no-observation` and a generic remedy. Doctor does not
+probe the host.
+Freshness is the age of the last persisted observation, not a live health
+check. If writing a newer observation fails, the prior one can remain visible.
+Host-ingestion evidence and per-turn receipt history remain in
+[#614](https://github.com/zaxbysauce/zmem/issues/614).
+
 ## PostgreSQL passive hub
 
 The PostgreSQL settings opt the MCP hub into scoped `prefetch`, `prefetch_ack`,
@@ -897,3 +980,28 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+## Correcting a memory safely
+
+Explicit correction is opt-in. Ordinary `get` and `update` calls keep their existing behavior.
+
+Read the current fact from the local store. Eligible facts include an opaque `revision` field in the JSON response:
+
+```sh
+python skills/memory/scripts/store.py get --id <memory-id> --with-revision
+```
+
+If the response has no `revision` field, re-read the current fact. Proceed only after the response includes a revision. Submit a correction only with the revision you just observed and a unique operation ID:
+
+```sh
+python skills/memory/scripts/store.py update --id <memory-id> --content "<corrected fact>" \
+  --expected-revision <revision> --operation-id <operation-id> --json
+```
+
+A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original successor and the original creation outcome without writing another memory revision. The replay can finish interrupted procedure retirement. Capture and embedding warnings describe the live write. Replay returns `warning_status: "not_retained_on_replay"` because the receipt does not store those warnings. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
+
+Conditional correction always skips deduplication. Passing `update --no-dedup` in this mode is redundant. To keep a separate fact instead of replacing the existing one, use `add --no-dedup`.
+
+Revision-checked correction is available on a local SQLite store. Fleet mode rejects the correction flags before opening a local store or queuing a write. The successful JSON response includes `replayed`. Keep the original revision, operation ID, submitted content, and any explicit `--capture-mode` when retrying. Changes to the environment's default capture mode do not affect replay. The default applies when the correction is first written. A fresh automatic correction whose content requires redaction returns `correction_requires_sanitized_content` without writing a receipt. Remove the sensitive material and submit the correction again. A retry with a committed receipt returns the original result under the policy used when it was written. An operation ID accepts 1–128 ASCII letters, digits, hyphens, and underscores. The store retains existing receipts and returns `receipt_capacity` if it cannot admit another correction. A receipt whose successor is unavailable returns `receipt_unavailable`.
+
+The revision identifies the observed row and its local store. Read a fresh revision after moving or restoring the store. A change to the row or a write that advances the store's mutation generation can require a fresh revision. Historical recall uses whole-second timestamps. A fractional validity start after the current whole-second timestamp becomes eligible at the next tick. A fact stamped exactly at the tick can be corrected immediately. If both writes share that timestamp, the predecessor has no distinct `--as-of` interval. Use its original memory ID to inspect it. Use it only for a correction the caller explicitly requested. This feature reuses the existing storage version and does not require a schema migration.

@@ -468,6 +468,122 @@ def _resolve_store_py() -> Path:
     return _resolve_zmem_home() / _STORE_PY_REL
 
 
+_managed_provider_module = None
+
+
+_provider_space_warned = False
+
+
+def _managed_provider_standalone():
+    """Load managed_provider.py standalone (issue #558, C1 surface).
+
+    The hub never runs inference here — this reads the CONFIGURED space
+    identity only, resolved ZMEM_HOME-first like every other identity
+    field, loaded once per process. Top-level managed_provider imports are
+    stdlib-only (the runtime import is lazy inside its execute path), so a
+    standalone exec cannot drag the model stack into the hub."""
+    global _managed_provider_module
+    if _managed_provider_module is not None:
+        return _managed_provider_module
+    scripts = _resolve_zmem_home() / "skills" / "memory" / "scripts"
+    path = scripts / "managed_provider.py"
+    if not path.is_file():
+        return None
+    saved = sys.path[:]
+    sys.path.insert(0, str(scripts))
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "zmem_managed_provider_mcp", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        # dataclass field resolution looks the module up in sys.modules
+        # during exec; an unregistered module crashes @dataclass.
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        _managed_provider_module = mod
+        return mod
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: managed provider config load failed",
+            exc_info=True)
+        return None
+    finally:
+        sys.path[:] = saved
+
+
+def _provider_space_descriptor() -> Optional[dict]:
+    """Serve the configured managed space identity (issue #558, C1).
+
+    hello/snapshot carry marker, revision, dimensions, pooling,
+    normalization, max_tokens and instruction PRESENCE only — artifact
+    sha256 pins, backend endpoints and the bearer secret are never
+    serialized (the token value lives in the env var named by token_env
+    and is never read here). None when the embedding provider is not the
+    managed profile or cannot be resolved: an unconfigured hub serves no
+    descriptor rather than failing the handshake."""
+    if os.environ.get("ZMEM_EMBED_PROFILE", "").strip().lower() != "managed":
+        return None
+    global _provider_space_warned
+    try:
+        mod = _managed_provider_standalone()
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - hello must survive
+        logger.debug(
+            "zmem protocol: managed provider module unavailable", exc_info=True)
+        mod = None
+        load_failure = type(exc).__name__
+    else:
+        load_failure = "module missing or failed to load"
+    if mod is None:
+        if not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: managed provider module unavailable (%s) — "
+                "hello will report provider_space null", load_failure)
+        return None
+    try:
+        # configured() reads the identity without inference; it is also
+        # valid under ZMEM_EMBEDDING_WORKER=1, where selected_embedding()
+        # deliberately refuses (the MiniLM worker cannot serve a managed
+        # profile) but the hub still has a configured space to report.
+        provider = mod.configured("embedding")
+    except Exception as exc:  # noqa: BLE001
+        provider = None
+        if not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: provider space resolve failed (%s: %s) — "
+                "hello will report provider_space null",
+                type(exc).__name__, exc)
+    else:
+        if provider is None and not _provider_space_warned:
+            _provider_space_warned = True
+            logger.warning(
+                "zmem protocol: managed profile has no configured embedding "
+                "provider — hello will report provider_space null")
+    if provider is None:
+        return None
+    try:
+        reranker = mod.reranker_descriptor()
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "zmem protocol: reranker descriptor resolve failed", exc_info=True)
+        reranker = None
+    space = provider.space
+    return {
+        "marker": space.marker,
+        "revision": space.revision,
+        "dimensions": space.dimensions,
+        "pooling": space.pooling,
+        "normalization": space.normalization,
+        "max_tokens": space.max_tokens,
+        "has_query_instruction": bool(space.query_instruction),
+        "has_document_instruction": bool(space.document_instruction),
+        "reranker": reranker,
+    }
+
+
 _split_tag_tokens = None
 
 
@@ -1339,7 +1455,10 @@ def _run_store(
         # "[zmem] added memory <id>" line. _sanitize_store_error prefers
         # stderr, so the evidence is appended INTO the stderr text (bounded)
         # — the caller's detail then names the commit that landed.
-        child_stdout = (exc.stdout or "").strip()
+        child_stdout = exc.stdout or ""
+        if isinstance(child_stdout, bytes):
+            child_stdout = child_stdout.decode("utf-8", errors="replace")
+        child_stdout = child_stdout.strip()
         stderr_text = f"store.py timed out after {effective}s"
         if "[zmem]" in child_stdout:
             stderr_text += " | child stdout: " + child_stdout[:200]
@@ -1652,7 +1771,34 @@ def _invalid_argument(field: str, value: Any) -> dict[str, Any]:
     }
 
 
-def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
+def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, Any]:
+    # Direct SQLite server startup does not need the store on sys.path.
+    # Load only the pure response contract, and keep a confirmed receipt
+    # even when a mixed installation lacks the contract module.
+    import importlib.util
+
+    configured = os.environ.get("ZMEM_HOME", "").strip()
+    home = Path(configured).expanduser() if configured else Path(__file__).resolve().parents[2]
+    path = home / "skills" / "memory" / "scripts" / "storelib" / "add_outcome.py"
+    try:
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("zmem_add_outcome_mcp", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                if callable(getattr(module, "with_add_outcome", None)):
+                    return module.with_add_outcome(response, payload)
+    except (OSError, ImportError, SyntaxError):
+        pass
+    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
+            and payload["id"].strip() and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped")):
+        return {**response, "add_outcome_status": "unavailable"}
+    return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
+
+
+def _write_response(r: dict[str, Any], *, ok_result: str, include_outcome: bool = False) -> dict[str, Any]:
     """Shape an add/update tool response from store.py's ``--json`` output.
 
     v13 (issue #65, 10.8): the CLI prints ``{"id", "result", "warnings"}``
@@ -1663,6 +1809,9 @@ def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
     """
     if not r["ok"]:
         resp = _store_failure(r)
+        # The process may have committed before the timeout interrupted its reply.
+        if include_outcome and r.get("returncode") == 124:
+            resp["outcome"] = "unknown"
         stderr_warnings = _parse_store_warnings(r.get("stderr", ""))
         if stderr_warnings:
             resp["warnings"] = stderr_warnings
@@ -1693,6 +1842,8 @@ def _write_response(r: dict[str, Any], *, ok_result: str) -> dict[str, Any]:
         stderr_warnings = _parse_store_warnings(r.get("stderr", ""))
         if stderr_warnings:
             resp["warnings"] = stderr_warnings
+    if include_outcome:
+        return _project_add_response(resp, parsed)
     return resp
 
 
@@ -1972,6 +2123,14 @@ def _build_snapshot_payload(
         len(str(v)) for trip in expiry for v in trip)
     if payload_bytes > max_bytes:
         raise ValueError("payload exceeds the cap (expiry family)")
+    # Issue #558 (C1/PC-7): the additive provider-space descriptor rides in
+    # the payload and its serialized size counts against the same cap —
+    # descriptor-inclusive accounting keeps the broker's boundary honest.
+    provider_space = _provider_space_descriptor()
+    if provider_space is not None:
+        payload_bytes += len(json.dumps(provider_space))
+        if payload_bytes > max_bytes:
+            raise ValueError("payload exceeds the cap (provider_space)")
     return {
         "ok": True,
         "principal": principal_id,
@@ -1982,6 +2141,7 @@ def _build_snapshot_payload(
         if embed_profile is not None else _embed_profile_name,
         "revocations": revoked,
         "expiry": expiry,
+        "provider_space": provider_space,
         "snapshot_revision": len(rows) + len(revoked),
         "payload_bytes": payload_bytes,
     }
@@ -2406,10 +2566,91 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     if postgres is not None and postgres_writer is not None:
         postgres_tools.add("add")
 
+    # This registry is populated by the same branch that registers the
+    # callable tool.  It is intentionally per server instance: PostgreSQL
+    # and SQLite expose different operations and writer availability.
+    registered_operations: dict[str, frozenset[str]] = {}
+
     def _register_tool(function):
         if postgres is None or function.__name__ in postgres_tools:
-            return mcp.tool()(function)
+            registered = mcp.tool()(function)
+            registered_operations[function.__name__] = frozenset(
+                function.__annotations__
+            )
+            return registered
         return function
+
+    def _operation_descriptors() -> dict[str, dict[str, Any]]:
+        # Only calls with an established identity-based replay contract are
+        # classified as same_identity.  A lost outcome of any other operation
+        # that can write, reserve, or credit requires reconciliation.
+        read_only = {
+            "hello", "snapshot", "evidence_for", "evidence_show",
+            "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
+            "recall_preview", "list_memories_preview",
+        }
+        identity_retry = {"prefetch_ack", "apply_ops"}
+        # These are response forms the operations actually return, not
+        # caller-selectable field filters.  No unsupported projection is
+        # implied by the default empty list.
+        projections = {
+            "snapshot": ["scoped_snapshot"],
+            "recall": ["ranked_results"],
+            "evidence_for": ["paged_evidence", "rendered"],
+            "evidence_show": ["evidence", "rendered"],
+            "search": ["keyword_results"],
+            "recent": ["recent_results"],
+            "list_memories": ["memory_rows"],
+            "get_memory": ["memory_row"],
+            "knowledge_pointer": ["knowledge_pointer"],
+            "prefetch": ["selector_envelope", "rendered"],
+            "session_start": ["selector_envelope", "rendered"],
+            "tier0_get": ["tier0_content"],
+        }
+        # These outcome tokens describe the actual ACK booleans and
+        # per-operation batch statuses, not new response fields.
+        outcome_contracts = {
+            "prefetch_ack": [
+                "committed", "duplicate", "expired", "unknown",
+                "protocol_incompatible", "deadline_exceeded",
+            ],
+            "apply_ops": [
+                "committed", "rejected", "duplicate", "blocked",
+                "protocol_incompatible", "deadline_exceeded",
+            ],
+        }
+        descriptors: dict[str, dict[str, Any]] = {}
+        for name, parameters in registered_operations.items():
+            scope = ["authenticated", "server_authorized"]
+            # Batch operations carry scope-bearing fields inside each op.
+            if "namespace" in parameters or name == "apply_ops":
+                scope.append("namespace_authorized_when_scoped")
+            if {"id", "memory_id"} & parameters or name == "apply_ops":
+                scope.append("identifier_authorized_when_scoped")
+            retry = (
+                "safe" if name in read_only
+                else "same_identity" if name in identity_retry
+                else "reconcile"
+            )
+            descriptors[name] = {
+                "backend": "postgresql" if postgres is not None else "sqlite",
+                "scope": scope,
+                "projections": projections.get(name, []),
+                # No universal upper bound exists for declared deadlines.
+                # hello does not take this parameter at all.
+                "deadline_ms": None,
+                "deadline": (
+                    "optional_caller_budget_ms" if "deadline_ms" in parameters
+                    else "not_supported"
+                ),
+                "outcomes": outcome_contracts.get(
+                    name, ["operation_result", "refusal", "unknown"]
+                ),
+                "retry": retry,
+                # #616 owns the explicit operation-resolution surface.
+                "resolution_available": False,
+            }
+        return descriptors
 
     def _page_options(
         max_response_bytes, max_total_rows, max_render_tokens, ids_only, cursor,
@@ -2582,6 +2823,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             return await function(**kwargs)
 
         mcp.tool(name=name)(preview_only)
+        registered_operations[name] = frozenset(function.__annotations__)
 
     # Minimal unauthenticated liveness + readiness route (#39 E2). FastMCP's
     # custom_route decorator registers a Starlette route that does NOT require
@@ -2662,6 +2904,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "store_schema": _store_schema_version,
             "embed_profile": _embed_profile_name,
             "reranker_profile": _reranker_profile_name,
+            # Issue #558 (C1): the configured managed space identity so
+            # consumers can honor the authoritative index without env
+            # inheritance. None (key present, null) when unmanaged.
+            "provider_space": _provider_space_descriptor(),
             # Deliberately non-semver "unknown" outside a checkout: a
             # caller must treat an unidentifiable hub as incompatible.
             # PRR-005: the version resolves with the SAME ZMEM_HOME-first
@@ -2672,6 +2918,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             # identity (the refusal envelope already carries it).
             "supported_protocol_majors": list(_SUPPORTED_PROTOCOL_MAJORS),
             "capabilities": sorted(capabilities),
+            "operations_version": 1,
+            "operations": _operation_descriptors(),
         }
 
     @_register_tool
@@ -3032,8 +3280,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         inject_until: Optional[str] = None,
         client_protocol: object = None,
         deadline_ms: object = None,
+        include_outcome: bool = False,
     ) -> dict[str, Any]:
         """Capture a grounded memory to the shared store.
+
+        Set include_outcome to request versioned write and fold details.
 
         type: fact | lesson | convention | preference | decision |
         constraint | state. For type=state, expiry_class (endpoint|setting|
@@ -3151,6 +3402,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             request = {"type": mtype, "content": body, "tags": effective_tags or "", "signal": sig,
                        "source_ref": str(source_ref or ""), "taint": t,
                        "expiry_class": expiry or None, "inject_until": until or None}
+            if include_outcome:
+                request["include_outcome"] = True
             try:
                 result = await postgres_writer.add_memory(
                     caller.principal_id, uuid4(), ns, request,
@@ -3167,7 +3420,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             except (AuthorityUnavailable, KeyError, TypeError, ValueError):
                 return _error("PostgreSQL add unavailable")
             if result.get("status") == "committed":
-                return result["response"]
+                response = result["response"]
+                if include_outcome:
+                    return _project_add_response(response, response)
+                return response
             return _error("PostgreSQL add refused")
         args = [
             "add",
@@ -3189,6 +3445,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             # structured objects.
             "--json",
         ]
+        if include_outcome:
+            args.append("--include-outcome")
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:
@@ -3208,7 +3466,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             args[args.index("--content") + 1] = "-"
             input_text = body
         r = await _run_store_async(args, input_text=input_text, deadline=deadline, pool="write")
-        return _write_response(r, ok_result="stored")
+        return _write_response(r, ok_result="stored", include_outcome=include_outcome)
 
     @_register_tool
     async def search(
