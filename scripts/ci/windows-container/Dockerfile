@@ -15,7 +15,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv,C:\npm-cache,C:\
     if ((Get-FileHash C:\Tools\mingit.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:MINGIT_SHA256) { throw 'MinGit digest mismatch' }; `
     Expand-Archive C:\Tools\mingit.zip C:\Tools\MinGit; Remove-Item C:\Tools\mingit.zip,C:\Tools\node.zip; `
     python -m venv C:\venv; C:\venv\Scripts\python.exe -m pip install --no-cache-dir --upgrade pip
-RUN setx /M PATH "C:\venv\Scripts;C:\Tools\node;C:\Tools\MinGit\cmd;C:\Tools\MinGit\bin;C:\Tools\MinGit\usr\bin;$env:PATH" | Out-Null; `
+RUN $containerPath = 'C:\venv\Scripts;C:\Tools\node;C:\Tools\MinGit\cmd;C:\Tools\MinGit\bin;C:\Tools\MinGit\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY hermes-plugin/server/requirements.txt hermes-plugin/server/requirements-embeddings.txt hermes-plugin/server/
