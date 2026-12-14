@@ -307,25 +307,61 @@ class CanaryScratchDefaultTest(unittest.TestCase):
         self.assertEqual(len(attempts), 3)
         self.assertFalse(data_dir.exists())
 
-    def test_cleanup_failure_is_best_effort(self):
+    def _persistent_failure(self, path_answer):
+        """Drive main with a lane that passed and a removal that keeps
+        failing; `os.path.exists` answers `path_answer` for the scratch."""
         module = _load_canary()
         data_dir = self.temp_root / "cleanup-failure"
         data_dir.mkdir()
+        self.addCleanup(shutil.rmtree, data_dir, True)
 
         def registered(argv):
             module._DEFAULT_DATA_DIR = data_dir
-            return 7
+            return 0
 
         stderr = []
         with mock.patch.object(module, "_run_main", side_effect=registered), \
                 mock.patch.object(module, "_SCRATCH_RETRY_WAITS", ()), \
                 mock.patch.object(module.shutil, "rmtree",
                                   side_effect=PermissionError("busy")), \
+                mock.patch.object(module.os.path, "exists",
+                                  return_value=path_answer), \
                 mock.patch.object(module.sys, "stderr") as err:
             err.write.side_effect = lambda text: stderr.append(text)
-            self.assertEqual(module.main([]), 7)
+            code = module.main([])
+        return code, stderr, data_dir
+
+    def test_cleanup_failure_fails_the_run(self):
+        # Review R6: a lane that passed is still a failed run when its
+        # scratch directory stays behind.
+        code, stderr, data_dir = self._persistent_failure(path_answer=True)
+        self.assertEqual(code, 1)
         self.assertTrue(any("unable to remove scratch directory" in line.lower()
                             for line in stderr))
+        self.assertTrue(data_dir.exists())
+
+    def test_unstatable_scratch_is_not_treated_as_removed(self):
+        # Review R7: os.path.exists is False for a path that cannot be
+        # stat'ed as well as for an absent one. Only the removal reporting
+        # the directory absent counts as removed.
+        code, stderr, data_dir = self._persistent_failure(path_answer=False)
+        self.assertEqual(code, 1)
+        self.assertTrue(any("unable to remove scratch directory" in line.lower()
+                            for line in stderr))
+
+    def test_a_scratch_removed_elsewhere_is_not_a_failure(self):
+        module = _load_canary()
+        data_dir = self.temp_root / "already-gone"
+
+        def registered(argv):
+            module._DEFAULT_DATA_DIR = data_dir
+            return 0
+
+        with mock.patch.object(module, "_run_main", side_effect=registered), \
+                mock.patch.object(module, "_SCRATCH_RETRY_WAITS", ()), \
+                mock.patch.object(module.sys, "stderr") as err:
+            err.write.side_effect = lambda text: None
+            self.assertEqual(module.main([]), 0)
 
 
 if __name__ == "__main__":
