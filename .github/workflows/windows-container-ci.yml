@@ -1,0 +1,79 @@
+name: windows-container-ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  test:
+    name: ${{ matrix.suite }} (Windows Server Core)
+    runs-on: windows-2022
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: model-absent
+            script: run-model-absent.sh
+            timeout: 240
+          - suite: embeddings
+            script: run-embeddings.sh
+            timeout: 30
+    env:
+      PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+      RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+      PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+      GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Start local Docker service
+        shell: powershell
+        run: |
+          $service = Get-Service -Name docker -ErrorAction Stop
+          if ($service.Status -ne 'Running') { Start-Service -Name docker -ErrorAction Stop }
+          $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+      - name: Prove a cold local Windows container store
+        shell: powershell
+        run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
+      - name: Build the pinned test image
+        shell: powershell
+        run: |
+          docker build --isolation process --no-cache -t zmem-ci:${{ github.run_id }}-${{ matrix.suite }} -f scripts/ci/windows-container/Dockerfile .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run the documented suite in the container
+        shell: powershell
+        run: |
+          $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence\windows-container\${{ matrix.suite }}'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          $mount = "type=bind,source=$evidence,target=C:\evidence"
+          $args = @(
+            'run', '--rm', '--isolation', 'process', '--mount', $mount,
+            '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
+            '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
+            'zmem-ci:${{ github.run_id }}-${{ matrix.suite }}',
+            'bash', 'scripts/ci/windows-container/${{ matrix.script }}'
+          )
+          & docker @args 2>&1 | Tee-Object -FilePath (Join-Path $evidence 'container-output.log')
+          $code = $LASTEXITCODE
+          @{
+            suite = '${{ matrix.suite }}'
+            commit = '${{ github.sha }}'
+            run_id = '${{ github.run_id }}'
+            run_attempt = '${{ github.run_attempt }}'
+            native_exit_code = $code
+            status = $(if ($code -eq 0) { 'passed' } else { 'failed' })
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidence 'native-exit.json')
+          if ($code -ne 0) { exit $code }
+      - name: Publish native receipts and eval reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zmem-windows-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/windows-container/${{ matrix.suite }}
+          if-no-files-found: error
