@@ -149,7 +149,9 @@ jobs:
         if: matrix.contract == 'gateway'
         run: |
           python -m pip install --disable-pip-version-check --no-cache-dir "pytest>=8"
-          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q tests/test_product_receipts.py
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_resolve
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_unknown
+          python -X utf8 -m pytest -q tests/test_product_receipts.py::test_bound
       - name: Verify capture outcome checks reject broken behavior
         if: matrix.contract == 'gateway' && github.event_name == 'workflow_dispatch'
         run: |
