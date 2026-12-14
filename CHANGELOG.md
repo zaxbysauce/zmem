@@ -11,6 +11,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- Add managed SQLite setup status and explicit empty-store enrollment through
+  `store.py init --json` and `store.py init --enroll` (#610).
 - Add revision-checked corrections for local SQLite memories. A correction replaces the observed revision, preserves its predecessor, and returns the same successor when retried with the original operation ID (#612).
 - Expose opt-in `add_outcome` for CLI JSON, MCP, and Hermes. It distinguishes stored, folded, replayed, and unconfirmed writes while preserving the default response (#611).
 - Publish the active MCP operation map and report broker delivery and authority acknowledgements through bounded doctor diagnostics. Hermes checks advertised support before an explicit remote acknowledgement (#613, #615).
