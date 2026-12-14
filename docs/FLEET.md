@@ -902,13 +902,13 @@ SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 Explicit correction is opt-in. Ordinary `get` and `update` calls keep their existing behavior.
 
-For a local store, read the current fact and its opaque revision:
+Read the current fact from the local store. Eligible facts include an opaque `revision` field in the JSON response:
 
 ```sh
 python skills/memory/scripts/store.py get --id <memory-id> --with-revision
 ```
 
-Submit a correction only with the revision you just observed and a unique operation ID:
+If the response has no `revision` field, the returned row cannot be corrected. Re-read the current fact before trying to correct it. Submit a correction only with the revision you just observed and a unique operation ID:
 
 ```sh
 python skills/memory/scripts/store.py update --id <memory-id> --content "<corrected fact>" \

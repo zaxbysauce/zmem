@@ -99,10 +99,14 @@ def _replay(conn: sqlite3.Connection, key: str, fingerprint: str) -> write.Write
     if record is None:
         return None
     try:
-        existing, successor = json.loads(record[0])
-        if not isinstance(existing, str) or not isinstance(successor, str) or not successor:
+        receipt = json.loads(record[0])
+        if not isinstance(receipt, list) or len(receipt) != 2:
             raise ValueError
-    except (TypeError, ValueError) as exc:
+        existing, successor = receipt
+        if (not isinstance(existing, str) or re.fullmatch(r"[0-9a-f]{64}", existing) is None
+                or not isinstance(successor, str) or not successor):
+            raise ValueError
+    except (TypeError, ValueError, RecursionError) as exc:
         raise CorrectionConflict("receipt_unavailable", "The correction receipt is unreadable.") from exc
     if existing != fingerprint:
         raise CorrectionConflict("operation_conflict", "Operation ID already belongs to a different correction.")

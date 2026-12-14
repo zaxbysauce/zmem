@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "247d5b5f300c9f5938af089448bfc7b539b246b70b3a16036f70c632a2d04b0d",
+  "digest": "32c5e81adc8e186ccca1858c559ffb2c33ed2a9dfb6f8b2e7930febc0123d80f",
   "files": {
     ".agents/plugins/marketplace.json": "7d0ce70b14994f2704faa4afec55ffcfb2cb5119fd57d8a8ac9b0f3e6e30c2aa",
     ".claude-plugin/marketplace.json": "066bd4e6fb9dbe8aa1960a278c0c936f8de0a8f0558830528c717d1cc02b8538",
@@ -160,7 +160,7 @@
     "skills/memory/scripts/storelib/cli.py": "df6f07419aa28741770db84c99f71f5d039624db2738fe79c81d4cd3d0804f11",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
-    "skills/memory/scripts/storelib/correction.py": "da2cc898e4f9ad55087912c3cdb027f409cbe79173ebce7455f72acb082d527c",
+    "skills/memory/scripts/storelib/correction.py": "1e59dbb4c4baeb5530bc4820e40dfb285b2e297af0163ac15e93308a98721ec8",
     "skills/memory/scripts/storelib/cross_encoder.py": "127d680202791388090dd4bd5b35bb10b8eb541ff2037de963d1cb3d7adba8d0",
     "skills/memory/scripts/storelib/dataset.py": "3f93f2167e9ee3c1aca45e6048b7b778fd1c2336d421478b357aa67bbfd9f2c4",
     "skills/memory/scripts/storelib/decision_report.py": "453107144d11e8a41f68e0cdb2db9bd9cf78a231fb001ded42d62d562af9c2e1",

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import importlib
+import json
 import os
 import sqlite3
 import sys
@@ -155,6 +156,38 @@ def test_receipt_failure_rolls_back_correction(database):
     rows, receipts = snapshot(conn)
     assert len(receipts) == 1
     assert [row[0] for row in rows if row[2] == parent and row[3] is None] == [str(result)]
+
+
+@pytest.mark.parametrize("shape", ["object", "short_list", "non_string", "invalid_digest", "deep_json"])
+def test_malformed_receipt_refuses_replay_without_writing(database, shape):
+    conn, _, write, correction = database
+    parent = add(conn, write)
+    request = {
+        "mid": parent,
+        "content": "The release port is 8674.",
+        "expected_revision": correction.read_revision(conn, parent),
+        "operation_id": str(uuid.uuid4()),
+    }
+    result, replayed = correction.correct(conn, **request)
+    assert replayed is False
+    _, [(key, encoded)] = snapshot(conn)
+    fingerprint, successor = json.loads(encoded)
+    assert successor == str(result)
+    invalid = {
+        "object": json.dumps({fingerprint: None, successor: None}),
+        "short_list": json.dumps([fingerprint]),
+        "non_string": json.dumps([fingerprint, 1]),
+        "invalid_digest": json.dumps(["invalid", successor]),
+        "deep_json": "[" * (sys.getrecursionlimit() + 50) + "]" * (sys.getrecursionlimit() + 50),
+    }[shape]
+    conn.execute("UPDATE meta SET value=? WHERE key=?", (invalid, key))
+    conn.commit()
+    before = snapshot(conn)
+    with pytest.raises(correction.CorrectionConflict) as exc:
+        correction.correct(conn, **request)
+    assert exc.value.code == "receipt_unavailable"
+    assert not conn.in_transaction
+    assert snapshot(conn) == before
 
 
 def test_identical_rows_in_separate_stores_have_distinct_revisions(database, tmp_path):
