@@ -202,6 +202,27 @@ jobs:
           fi
           echo "mcp suites green; skipped=0"
 
+      # Issue #620: the product-budget cases exercise the real SDK result
+      # envelope on both native CI platforms. Keep this opt-in contract
+      # skip-free; pytest's junit summary gives a machine-readable skip count.
+      - name: Issue #620 product-budget MCP contract (no skips)
+        shell: bash
+        run: |
+          set -euo pipefail
+          junit_xml="$RUNNER_TEMP/issue-620-product-budget.xml"
+          trap 'rm -f "$junit_xml"' EXIT
+          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short --junitxml="$junit_xml" tests/test_product_budget.py tests/test_product_budget_rollout.py
+          python - "$junit_xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(sys.argv[1]).getroot()
+          skipped = sum(int(suite.get("skipped", "0")) for suite in root.iter("testsuite"))
+          print(f"skipped={skipped}")
+          if skipped:
+              raise SystemExit("issue #620 suite must not skip")
+          PY
+
       # Issue #285 (Workstream T PR 6): the hello-handshake checks are
       # module-level pytest functions with a __main__ runner, so they run in
       # the direct-execution python lane — but that lane's skip path exits 0

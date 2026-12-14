@@ -166,11 +166,14 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
         if wants_reservation:
             raise RuntimeError("hub-reservation-unsupported")
         raise UnsupportedPrefetchBounds("hub-bounds-unsupported")
+    preview_tool = tool in ("recall_preview", "list_memories_preview")
     if getattr(result, "isError", False):
         errs = " | ".join(
             getattr(b, "text", "") for b in (result.content or [])
             if getattr(b, "text", None)
         ).strip()
+        if preview_tool and errs == f"Unknown tool: {tool}":
+            return {"ok": False, "reason": "bounded-page-unsupported"}
         raise RuntimeError(f"tool returned isError=True: {errs[:200]}")
     parts = []
     for block in (result.content or []):
@@ -188,7 +191,7 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
         except ValueError:
             raise ValueError("prefetch response is not valid JSON")
         if isinstance(obj, dict):
-            if obj.get("error"):
+            if obj.get("error") and not preview_tool:
                 err_text = str(obj["error"])[:200]
                 # A whitelisted refusal code becomes the typed error (the
                 # knowledge transport classifies it without string-guessing);
