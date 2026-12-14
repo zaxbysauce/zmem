@@ -32,12 +32,5 @@
     "node": ">=20 (verified on v24.16.0, Windows x64)",
     "runtime": "@deepseek-ai/* 0.2.1-rc.2 (cordis 4.0.5)"
   },
-  "tested_checkout_provenance": {
-    "base_git_sha": "6ccb61e841909cc1a9452c7f8a04e23b92c61a95",
-    "checkout_git_sha": "060b218ddefb3a76ea41b625e7b92191989ac838",
-    "relationship": "prepared-working-tree",
-    "run_url": "https://github.com/zaxbysauce/zmem/actions/runs/48984453787",
-    "zmem_version": "0.169.1"
-  },
   "zmem_version": "0.170.0"
 }
