@@ -255,6 +255,42 @@ class ScorecardEdges(unittest.TestCase):
         self.assertIn("standalone SQLite snapshot", self.diagnostic)
         self.assertIsNone(report)
 
+    def test_snapshot_stays_consistent_if_writer_starts_during_backup(self):
+        from contextlib import closing
+        from unittest.mock import patch
+
+        sys.path.insert(0, str(ROOT))
+        try:
+            from scripts import eval_scorecard
+        finally:
+            sys.path.pop(0)
+        source = self.directory / "stable-source.sqlite"
+        target = self.directory / "stable-snapshot.sqlite"
+        connect = sqlite3.connect
+        with closing(connect(source)) as writer:
+            writer.execute("CREATE TABLE example(value TEXT)")
+            writer.execute("INSERT INTO example VALUES ('before')")
+            writer.commit()
+
+            class SourceConnection(sqlite3.Connection):
+                def backup(self, destination, **kwargs):
+                    writer.execute("BEGIN IMMEDIATE")
+                    writer.execute("UPDATE example SET value = 'after'")
+                    return super().backup(destination, **kwargs)
+
+            def instrumented_connect(path, **kwargs):
+                if kwargs.get("uri"):
+                    kwargs["factory"] = SourceConnection
+                return connect(path, **kwargs)
+
+            with patch.object(eval_scorecard.sqlite3, "connect", instrumented_connect):
+                digest = eval_scorecard.stage_store(source, target)
+            writer.commit()
+            self.assertEqual(writer.execute("SELECT value FROM example").fetchone(), ("after",))
+        with closing(connect(target)) as snapshot:
+            self.assertEqual(snapshot.execute("SELECT value FROM example").fetchone(), ("before",))
+        self.assertEqual(digest, hashlib.sha256(target.read_bytes()).hexdigest())
+
     @unittest.skipUnless((ROOT / ".git").exists(), "legacy runner needs Git metadata")
     def test_legacy_report_has_no_scorecard(self):
         code, report = self.run_eval([self.positive()])
