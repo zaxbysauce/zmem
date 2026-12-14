@@ -2736,6 +2736,10 @@ def _remove_scratch(data_dir):
                 os.lstat(data_dir)
             except FileNotFoundError:
                 return
+            except OSError:
+                # The directory cannot be stat'ed: not evidence of
+                # absence, so the removal is retried like any other error.
+                pass
             last = exc
             continue
         return

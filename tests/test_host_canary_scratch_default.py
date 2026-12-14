@@ -346,10 +346,55 @@ class CanaryScratchDefaultTest(unittest.TestCase):
     def test_unstatable_scratch_is_not_treated_as_removed(self):
         # Review R7: a path that cannot be stat'ed is not an absent one.
         # Only the scratch directory itself being missing counts as removed.
-        code, stderr, data_dir = self._persistent_failure(
-            lstat_error=PermissionError("denied"))
+        # Review R8: an error from the stat itself is neither; it is retried
+        # through every wait and then reported, not allowed to end them.
+        module, stderr, attempts = self._stat_error_run(
+            stat_error=PermissionError("denied"), fail_times=99)
         self.assertTrue(any("unable to remove scratch directory" in line.lower()
                             for line in stderr))
+        self.assertEqual(len(attempts), 3)
+
+    def test_a_transient_stat_error_is_retried(self):
+        # The removal fails once and the stat then errors once; the next
+        # attempt removes the scratch and nothing is reported.
+        module, stderr, attempts = self._stat_error_run(
+            stat_error=PermissionError("denied"), fail_times=1)
+        self.assertEqual(stderr, [])
+        self.assertEqual(len(attempts), 2)
+
+    def _stat_error_run(self, stat_error, fail_times):
+        module = _load_canary()
+        data_dir = self.temp_root / "stat-error"
+        data_dir.mkdir()
+        real_rmtree, real_lstat = shutil.rmtree, os.lstat
+        attempts, stats = [], []
+
+        def flaky_rmtree(path, *args, **kwargs):
+            attempts.append(path)
+            if len(attempts) <= fail_times:
+                raise PermissionError(32, "The process cannot access the file")
+            real_rmtree(path, *args, **kwargs)
+
+        def flaky_lstat(path, *dir_fd, **kwargs):
+            stats.append(path)
+            if len(stats) <= fail_times:
+                raise stat_error
+            return real_lstat(path, *dir_fd, **kwargs)
+
+        def registered(argv):
+            module._DEFAULT_DATA_DIR = data_dir
+            return 0
+
+        stderr = []
+        with mock.patch.object(module, "_run_main", side_effect=registered), \
+                mock.patch.object(module, "_SCRATCH_RETRY_WAITS", (0.0, 0.0)), \
+                mock.patch.object(module.shutil, "rmtree",
+                                  side_effect=flaky_rmtree), \
+                mock.patch.object(module.os, "lstat", side_effect=flaky_lstat), \
+                mock.patch.object(module.sys, "stderr") as err:
+            err.write.side_effect = lambda text: stderr.append(text)
+            module.main([])
+        return module, stderr, attempts
 
     def test_a_vanished_child_is_not_a_removed_scratch(self):
         # shutil.rmtree raises FileNotFoundError from an inner unlink or
