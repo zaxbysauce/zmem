@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "dc66b8beaa72baf3f4f8643f4550b9ee35e517ff07e60ec1c995437598211c07",
+  "digest": "33c449d139ec7aeab3c5ea68203e4ad7f0d709e8c6fe81bde7658f3b212d363c",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -209,7 +209,7 @@
     "skills/memory/scripts/storelib/recall.py": "11d2e7f2f89e9e501a38fbc53d936d56c5ef29298ba44b412f6507ba962dda88",
     "skills/memory/scripts/storelib/recall_diagnostics.py": "7f7fd027c4ebb59e4408256f9c339481b6dc54cc2cd691061a928a8a28f54e87",
     "skills/memory/scripts/storelib/recall_reuse.py": "f954188f15b9e0e055afef674fbaecefaac096a4541b7a486cc8ac61fdcce011",
-    "skills/memory/scripts/storelib/rekey.py": "92dba853629955468861065231697d0a582a4b33876027bda1a32f7f874eb5c2",
+    "skills/memory/scripts/storelib/rekey.py": "0cdd5d6acd981f7c1938977f05ed43cc26c6c21cb1f4b71b4f5c2594412b27ba",
     "skills/memory/scripts/storelib/remote_gate.py": "a79f16793c5f00e58b975858cdbc956ed4d13fa2df7e91b6203f43238dcddf77",
     "skills/memory/scripts/storelib/reservation_receipt.py": "7cc280a63dfc787859b84cb93d35e7340206826b76db19f8497ebf29f4af86bb",
     "skills/memory/scripts/storelib/response_budget.py": "123af9fe35848c5fe92297ac477aad8f36384a73f106eda562137673de0b1145",
