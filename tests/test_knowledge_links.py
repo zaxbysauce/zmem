@@ -556,6 +556,27 @@ class LinkPointerCasTest(_StoreTestCase):
 
             knn.return_value = [(pointers[0], 0.1), (fact, 0.1)]
             self.assertEqual(result(2, False), [fact, pointers[0]])
+
+            def verdicts(target=None):
+                import contextlib
+                import io
+                import json
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    recall.explain_recall(
+                        self.conn, query="shipping checklist", namespace=self.ns,
+                        limit=1, hybrid=True, no_mmr=True, no_bump=True,
+                        for_injection=True, link_hops=0, link_budget=0,
+                        target=target, as_json=True)
+                return {v["id"]: v for v in json.loads(output.getvalue())["explain"]["verdicts"]}
+
+            self.assertEqual(verdicts()[pointers[0]]["reason"], "below_limit")
+            knn.return_value = [(pointers[0], 0.7)]
+            for target in (None, pointers[0]):
+                rejected = verdicts(target)[pointers[0]]
+                self.assertEqual(rejected["reason"], "selective_rejected")
+                self.assertIsNone(rejected["rank"])
+                self.assertEqual(rejected["detail"]["stage"], "selective_gate")
             self.conn.execute("UPDATE memory SET confidence=0.25 WHERE id=?", (fact,))
             self.conn.commit()
             knn.return_value = [(fact, 0.50), (pointers[0], 0.51)]

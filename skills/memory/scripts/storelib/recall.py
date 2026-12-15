@@ -1558,6 +1558,7 @@ def _recall_one_tier(
     state_hazard_bump: bool = False,
     coverage_limit: int | None = None,
     coverage_for_injection: bool = False,
+    prelimit_rejections: dict | None = None,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
 
@@ -2173,9 +2174,16 @@ def _recall_one_tier(
     # Reject prompt-ineligible exceptions before MMR and the tier limit so
     # they cannot displace a deliverable fact. Keep the final gate in place.
     if coverage_for_injection and min_confidence is None:
-        scored = [(score, row) for score, row in scored
-                  if row["confidence"] >= floor or (not _classify_injection(row)
-                      and selective_inject_filter([row])[0])]
+        eligible = []
+        for score, row in scored:
+            if row["confidence"] < floor:
+                risk = _classify_injection(row)
+                if risk or not selective_inject_filter([row])[0]:
+                    if prelimit_rejections is not None:
+                        prelimit_rejections.setdefault(row["id"], (row, risk))
+                    continue
+            eligible.append((score, row))
+        scored = eligible
 
     # Issue #397: conditional-hazard rank bump — AFTER composite scoring,
     # BEFORE sort/MMR/limit, on both the sort score and `_score`. The caller
@@ -2565,6 +2573,7 @@ def _scoped_tier_pools(
     lane: str | None = None,
     prompt_timestamp: str | None = None,
     coverage_for_injection: bool = False,
+    prelimit_rejections: dict | None = None,
 ) -> tuple[dict[str, list[tuple[float, dict]]], list[str]]:
     """Score the independent scoped pools and apply tier provenance labels."""
     namespace_tiers, selected_namespaces = _scoped_namespaces(
@@ -2596,6 +2605,7 @@ def _scoped_tier_pools(
             stable_ties=True, moment=moment, lane=lane,
             prompt_timestamp=prompt_timestamp, coverage_limit=slots[tier],
             coverage_for_injection=coverage_for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
         for _score, item in scored:
             item["tier"] = tier
@@ -4979,7 +4989,9 @@ def _explain_run_pipeline(
     arm_stats: dict | None = None,
     scopes: dict[str, str] | None = None,
     scoped_slots: dict[str, int] | None = None,
-    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
+    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,
+    prelimit_rejections: dict | None = None,
+) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
            dict[str, list[tuple[float, dict]]], dict[str, int] | None]:
     """Run the SAME orchestration recall_memory runs (same helpers, same
     order, same real `limit`) and return (presented_pre_omit, project_deep,
@@ -5005,6 +5017,7 @@ def _explain_run_pipeline(
             weights=weights, arm_stats=arm_stats, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=coverage_for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
         # Issue #179: same suppression pass as recall_memory's scoped merge
         # so explain's presented set is the same fence.
@@ -5020,6 +5033,7 @@ def _explain_run_pipeline(
         arm_stats=arm_stats,
         prompt_timestamp=prompt_timestamp,
         coverage_for_injection=coverage_for_injection,
+        prelimit_rejections=prelimit_rejections,
     )
     global_scored: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -5030,6 +5044,7 @@ def _explain_run_pipeline(
             arm_stats=arm_stats,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=coverage_for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
     for _s, item in project_scored:
         item["prompt_injection_risk"] = _classify_injection(item)
@@ -5051,6 +5066,8 @@ def _explain_run_pipeline(
         min_confidence=min_confidence, hybrid=hybrid, now_epoch=now_epoch,
         as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
         prompt_timestamp=prompt_timestamp,
+        coverage_for_injection=coverage_for_injection,
+        prelimit_rejections=prelimit_rejections,
     )
     global_deep: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -5060,6 +5077,8 @@ def _explain_run_pipeline(
             min_confidence=min_confidence, hybrid=hybrid, now_epoch=now_epoch,
             as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
     # Issue #179 (PR #385 review F-5d): the same suppression pass over the
     # DEEP pools — the verdict stream must agree with the presented fence,
@@ -5405,6 +5424,7 @@ def explain_recall(
     margin_pruned_ids: list[str] = []
     margin_pruned_details: dict[str, dict] = {}
     margin_pruned_scores: dict[str, object] = {}
+    prelimit_rejections: dict = {}
     selective_rejected_details: dict[str, dict] = {}
     selective_rejected_scores: dict[str, object] = {}
     budget_rejected_details: dict[str, dict] = {}
@@ -5428,6 +5448,7 @@ def explain_recall(
             arm_stats=explain_arms, scopes=scopes, scoped_slots=scoped_slots,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
         # Keep test and extension seams that stubbed the pre-#167 three-value
         # helper compatible while the scoped path carries its tier pools.
@@ -5514,7 +5535,18 @@ def explain_recall(
                     "attribute_rule": label,
                 }
             selected_ids = {r["id"] for r in selected_rows}
-            for row in pa_survivors:
+            # Both tier depths apply the same gate. Explain rows it removed
+            # without reintroducing them to scoring, rescue or the token budget.
+            prelimit_rows = []
+            seen_ids = {r["id"] for r in injection_candidate_rows}
+            for mid, (row, risk) in prelimit_rejections.items():
+                if mid in seen_ids:
+                    continue
+                if risk:
+                    omitted.append((row, "omitted_injection"))
+                else:
+                    prelimit_rows.append(row)
+            for row in pa_survivors + prelimit_rows:
                 if row["id"] in selected_ids:
                     continue
                 if row["id"] in pa_drops:
