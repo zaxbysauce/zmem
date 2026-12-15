@@ -1416,12 +1416,16 @@ def _run_store(
                                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
                                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
                                   "ZMEM_RESPONSE_BUDGET_SCOPE",
-                                  "ZMEM_RESPONSE_BUDGET_WIRE"}}
+                                   "ZMEM_RESPONSE_BUDGET_WIRE",
+                                   "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
     if budget_scope is not None:
         hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
         hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
     if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
+    if args and args[0] == "recall" and "--diagnostics" in args:
+        # Keep hub filesystem checks and unscoped search observations private.
+        hub_child_env["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()
@@ -2011,6 +2015,8 @@ def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
         }
         if isinstance(parsed.get("arms"), dict):
             envelope["arms"] = parsed["arms"]
+        if isinstance(parsed.get("diagnostics"), dict):
+            envelope["diagnostics"] = parsed["diagnostics"]
         if "excluded" in parsed:
             envelope["excluded"] = parsed.get("excluded")
         return envelope
@@ -3030,6 +3036,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         max_render_tokens: object = None,
         ids_only: object = None,
         cursor: object = None,
+        diagnostics: bool = False,
     ) -> dict[str, Any]:
         """Recall memories relevant to a query (semantic + full-text).
 
@@ -3063,7 +3070,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         Invalid values are ignored.
 
         Opt into a non-delivery preview page with max_response_bytes,
-        max_total_rows, max_render_tokens, ids_only, or cursor.
+        max_total_rows, max_render_tokens, ids_only, or cursor. Pass
+        diagnostics=true to include retrieval and evidence diagnostics.
 
         Issue #285: ``client_protocol`` (optional, your protocol major —
         see the ``hello`` tool) is refused with the stable
@@ -3100,6 +3108,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--global-limit", "3",
             "--json",
         ]
+        if diagnostics:
+            args.append("--diagnostics")
         if _include_global_allowed(caller=caller):
             args.insert(3, "--include-global")
         args += _namespace_flag(namespace)

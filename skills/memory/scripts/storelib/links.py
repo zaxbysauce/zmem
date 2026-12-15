@@ -544,6 +544,7 @@ def generate_links_on_write(
 def graph_seed_ids(
     conn: sqlite3.Connection, seed_ids: list[str], *,
     cap: int, ns_list: list[str] | None, as_of: str | None = None,
+    on_error=None,
 ) -> tuple[list[str], dict[str, float]]:
     """The graph-seed arm of recall (issue #136): one bounded hop from
     entity-anchored seed nodes over ``GRAPH_SEED_RELATIONS`` edges, emitted as
@@ -599,6 +600,8 @@ def graph_seed_ids(
             [*GRAPH_SEED_RELATIONS, *seeds, *seeds],
         ).fetchall()
     except sqlite3.OperationalError:
+        if on_error is not None:
+            on_error()
         return [], {}  # pre-v11 store edge (table absent) — fail open
     if not edges:
         return [], {}

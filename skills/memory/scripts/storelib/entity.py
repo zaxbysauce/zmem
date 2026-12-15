@@ -1154,6 +1154,7 @@ def entity_match_ids(
     limit: int = 5,
     matched_kinds: dict[str, set[str]] | None = None,
     prefer_cards: bool = True,
+    on_error=None,
 ) -> tuple[list[str], dict[str, float]]:
     """The entity lane of recall (issue #60, 5.3): match the QUERY against
     stored aliases and return live memory ids ranked for RRF fusion.
@@ -1211,6 +1212,8 @@ def entity_match_ids(
             ).fetchall()
         ]
     except sqlite3.OperationalError:
+        if on_error is not None:
+            on_error()
         if matched_kinds is not None:
             matched_kinds.clear()  # fail-open leaves the fill dict empty
         return [], {}  # pre-v10 store edge (tables absent) — fail open
@@ -1241,6 +1244,8 @@ def entity_match_ids(
             params,
         ).fetchall()
     except sqlite3.OperationalError:
+        if on_error is not None:
+            on_error()
         if matched_kinds is not None:
             matched_kinds.clear()  # fail-open leaves the fill dict empty
         return [], {}
@@ -1263,7 +1268,8 @@ def entity_match_ids(
         # because the card lives in user:global while its sources live in
         # project fences.
         card_ids = _live_card_ids_for_entities(
-            conn, eids, ns_list=ns_list, as_of=as_of)
+            conn, eids, ns_list=ns_list, as_of=as_of,
+            **({"on_error": on_error} if on_error is not None else {}))
         if card_ids:
             card_set = set(card_ids)
             # The card enters with that entity's relevance: matched-entity
@@ -1281,6 +1287,8 @@ def entity_match_ids(
                     ).fetchall()
                 }
             except sqlite3.OperationalError:
+                if on_error is not None:
+                    on_error()
                 counts = {}
             for cid in card_ids:
                 rel_map[cid] = (
@@ -1295,6 +1303,7 @@ def _live_card_ids_for_entities(
     *,
     ns_list: list[str] | None,
     as_of: str | None,
+    on_error=None,
 ) -> list[str]:
     """Live card ids for the given entity ids under ns/as_of predicates
     (deterministic id ASC order). Fail-open to [] on a pre-v10 edge."""
@@ -1320,6 +1329,8 @@ def _live_card_ids_for_entities(
             ).fetchall()
         ]
     except sqlite3.OperationalError:
+        if on_error is not None:
+            on_error()
         return []  # fail open: no cards, the arm fuses unchanged
 
 
