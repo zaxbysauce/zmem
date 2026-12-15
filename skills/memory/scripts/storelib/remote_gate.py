@@ -303,6 +303,8 @@ def _remote_page_options(args: Any) -> dict[str, Any]:
 
 
 def _refuse_read_flags(cmd: str, args: Any) -> None:
+    if cmd == "recall" and getattr(args, "diagnostics", False):
+        _refuse("--diagnostics is not supported in remote mode")
     for dest, default in _READ_DEFAULTS[cmd].items():
         if _supplied(args, dest, default):
             flag = dest.replace("_", "-")

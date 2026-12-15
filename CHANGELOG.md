@@ -9,6 +9,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- Explicit JSON recall can report which retrieval lanes ran, whether a row has
+  direct support or only contextual support, and which sources or linked
+  evidence still need checking. The diagnostics are available through the local
+  CLI and SQLite Hermes recall tools.
+
 - Add opt-in evaluation scorecards with explicit evidence coverage, rendered
   support, comparable input fingerprints, and local score rows (#621).
 

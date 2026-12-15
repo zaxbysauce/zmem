@@ -191,7 +191,9 @@ def _row_text(row: Mapping[str, Any]) -> str:
     # Match the existing documented four-characters-per-token estimator. The
     # page renderer includes visible content and source provenance in its cost.
     pieces = (row.get("content"), row.get("preview"), row.get("source_ref"))
-    return "\n".join(part for part in pieces if isinstance(part, str) and part)
+    text = "\n".join(part for part in pieces if isinstance(part, str) and part)
+    diagnostics = {key: row[key] for key in ("support", "provenance") if key in row}
+    return text + ("\n" + json.dumps(diagnostics, ensure_ascii=False) if diagnostics else "")
 
 
 def _project(row: Mapping[str, Any], ids_only: bool) -> dict[str, Any]:
@@ -206,13 +208,15 @@ def _project(row: Mapping[str, Any], ids_only: bool) -> dict[str, Any]:
 def render_page(rows: Iterable[Mapping[str, Any]], options: BudgetOptions, *,
                 operation: str, scope: Any, identity: Any, now: float,
                 ranking_time: float | None = None,
-                measure: Callable[[Mapping[str, Any]], int | bytes] | None = None
+                measure: Callable[[Mapping[str, Any]], int | bytes] | None = None,
+                diagnostics: Mapping[str, Any] | None = None
                 ) -> dict[str, Any]:
     """Return a preview from an in-memory candidate window."""
     candidates = tuple(dict(row) for row in rows)
     return render_page_stream(
         lambda: iter(candidates), options, operation=operation, scope=scope,
         identity=identity, now=now, ranking_time=ranking_time, measure=measure,
+        diagnostics=diagnostics,
     )
 
 
@@ -222,6 +226,7 @@ def render_page_stream(
     now: float, ranking_time: float | None = None,
     measure: Callable[[Mapping[str, Any]], int | bytes] | None = None,
     seek_factory: Callable[[Mapping[str, Any] | None], Iterable[Mapping[str, Any]]] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Hash and page an authorized window under one consistent read snapshot.
 
@@ -319,16 +324,21 @@ def render_page_stream(
                 revision=revision, position=end, boundary=final_id,
                 ranking_time=pinned_time, issued_at=issued_at,
             )
-        return {
+        result = {
             "results": proposed,
             "revision": revision,
             "omitted_count": total - end,
             "next_cursor": next_cursor,
         }
+        if diagnostics is not None:
+            result["diagnostics"] = diagnostics
+        return result
 
     primary_count = 0
     proposed_accepted_size = 0
-    rendered_characters = 0
+    rendered_characters = (
+        len(json.dumps(diagnostics, ensure_ascii=False)) if diagnostics is not None else 0
+    )
     minimum = None
     minimum_tokens = None
     page_rows = seek_factory(boundary_row) if seek_factory is not None else rows_factory()
@@ -388,12 +398,15 @@ def render_page_stream(
                           minimum_required_bytes=minimum,
                           minimum_required_tokens=minimum_tokens)
     final_size = size(result)
+    if rendered_characters // 4 > options.max_render_tokens:
+        raise BudgetError("minimum_budget", action="increase_budget_or_use_ids_only",
+                          minimum_required_tokens=rendered_characters // 4)
     if additive_wire and selected and final_size != proposed_accepted_size:
         # If an SDK changes its list formatting, keep exact prefix semantics.
         return render_page_stream(
             rows_factory, options, operation=operation, scope=scope,
             identity=identity, now=now, ranking_time=ranking_time,
-            measure=size, seek_factory=seek_factory,
+            measure=size, seek_factory=seek_factory, diagnostics=diagnostics,
         )
     if final_size > options.max_response_bytes:
         raise BudgetError("minimum_budget", action="increase_budget_or_use_ids_only",
