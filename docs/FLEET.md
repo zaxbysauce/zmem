@@ -1073,10 +1073,12 @@ time with its own worker and PostgreSQL connection. Concurrent census requests
 receive an unavailable response without taking capacity from the gateway's
 delivery acknowledgment queue. The hub rechecks authority and grant before
 releasing a report. During failover,
-fence the old primary before promoting its standby. For automatic reconnect
-use a libpq service that can reach the promoted primary, with TLS identity
-verification for each endpoint. The tool checks primary status when reading
-and revalidating. The deployment owns fencing and recovery guarantees.
+fence the old primary before promoting its standby. For automatic reconnect,
+configure multi-host libpq services with `target_session_attrs=primary` and TLS
+identity verification (`sslmode=verify-full`) for each endpoint. Restart any
+gateway whose census pool retains a standby connection. The tool checks primary
+status when reading and revalidating. The deployment owns fencing and recovery
+guarantees.
 
 ## Correcting a memory safely
 
