@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 from threading import BoundedSemaphore, Event
+from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
@@ -41,7 +42,7 @@ def fake_authority(results):
 
     async def request(operation, budget_s, *, census):
         assert census
-        return operation(connection, 10)
+        return operation(connection, perf_counter() + 1)
 
     authority._request = request
     return authority, connection
@@ -148,7 +149,7 @@ def test_saturated_or_cancelled_census_cannot_block_ack():
                 await census
             with pytest.raises(AuthorityBusy):
                 await authority._request(blocked_census, None, census=True)
-            assert await authority.ack("alice", UUID(int=3), frozenset({NAMESPACE}), budget_s=None) == {
+            assert await authority.ack("alice", str(UUID(int=3)), frozenset({NAMESPACE}), budget_s=None) == {
                 "status": "committed",
             }
         finally:
