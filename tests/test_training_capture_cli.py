@@ -238,6 +238,32 @@ class TrainingCaptureCliTests(unittest.TestCase):
         self.assertIn("optional training exporter unavailable", stderr.getvalue())
         self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_export_sqlite_lock_failure_is_concise(self) -> None:
+        stderr = io.StringIO()
+        old_argv = sys.argv
+        sys.argv = [
+            str(STORE), "export-training", str(self.root / "training"),
+            "--snapshot-id", str(uuid.uuid4()), "--reviewer-confirmed",
+            "--namespace", "project:training-cli",
+        ]
+
+        def fail_export(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        try:
+            with patch.object(store_cli, "connect", return_value=sqlite3.connect(":memory:")), \
+                 patch.object(store_cli, "_prepare_store"), \
+                 patch.object(store_cli, "_wait_for_maintenance_clear"), \
+                 patch.object(store_cli, "_load_training_exporter", return_value=(RuntimeError, fail_export)), \
+                 redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    store_cli.main()
+        finally:
+            sys.argv = old_argv
+        self.assertEqual(raised.exception.code, 1, stderr.getvalue())
+        self.assertIn("database is locked", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
     def test_export_lease_precedes_connect_and_releases_on_setup_base_exception(self) -> None:
         """The restore barrier is held even when setup raises outside expected errors."""
         calls: list[str] = []

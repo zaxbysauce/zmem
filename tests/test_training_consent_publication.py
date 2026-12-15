@@ -1,8 +1,11 @@
 """Additional consent checks for publication after durable snapshot binding."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing
 from pathlib import Path
+import shutil
 import sqlite3
 import unittest
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import test_training_capture_cli as cli_fixtures
@@ -84,9 +87,118 @@ def test_revocation_after_snapshot_binding_preserves_previous_generation():
             assert [r["task_id"] for r in pq.read_table(destination / "sft-000.parquet").to_pylist()] == [retained]
 
 
+def test_old_quarantine_cleanup_does_not_hold_sqlite_writer_admission():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        case._seed_capture(capture_id=str(UUID(int=10)))
+        database = case._path_root / "writer-admission.sqlite"
+        with closing(sqlite3.connect(database)) as disk, disk:
+            case.conn.backup(disk)
+            disk.execute("PRAGMA journal_mode=WAL")
+        destination = case._path_root / "dataset"
+        destination.mkdir()
+        marker = b"previous-generation"
+
+        def write(store, snapshot_id):
+            return exporter.write_training_views(
+                store, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+            )
+
+        with closing(sqlite3.connect(database, timeout=2)) as store:
+            store.row_factory = sqlite3.Row
+            write(store, "previous")
+            (destination / "quarantine").mkdir(exist_ok=True)
+            (destination / "quarantine" / "prior-generation.marker").write_bytes(marker)
+
+        original_rmtree = shutil.rmtree
+        writer_admitted = []
+
+        def witnessed_rmtree(path, *args, **kwargs):
+            target = Path(path)
+            # The intake implementation cleans the public path directly.
+            # After detaching, the marker is in the owned staging tree instead.
+            if ((target / "prior-generation.marker").is_file()
+                    or (target / "prior-quarantine" / "prior-generation.marker").is_file()):
+                with closing(sqlite3.connect(database, timeout=0)) as other:
+                    try:
+                        other.execute("BEGIN IMMEDIATE")
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower():
+                            raise
+                        writer_admitted.append(False)
+                    else:
+                        other.rollback()
+                        writer_admitted.append(True)
+            return original_rmtree(path, *args, **kwargs)
+
+        with closing(sqlite3.connect(database, timeout=2)) as store:
+            store.row_factory = sqlite3.Row
+            with patch.object(exporter.shutil, "rmtree", side_effect=witnessed_rmtree):
+                write(store, "next")
+            assert not store.in_transaction
+
+        assert writer_admitted == [True], "second SQLite writer was not admitted during prior quarantine cleanup"
+        assert not (destination / "quarantine" / "prior-generation.marker").exists()
+        assert (destination / "manifest.json").exists()
+        assert list(case._path_root.glob(".training-staging-*")) == []
+
+
+def test_quarantine_detach_failure_keeps_prior_tree_and_releases_writer_lock():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        case._seed_capture(capture_id=str(UUID(int=20)))
+        database = case._path_root / "detach-failure.sqlite"
+        with closing(sqlite3.connect(database)) as disk, disk:
+            case.conn.backup(disk)
+            disk.execute("PRAGMA journal_mode=WAL")
+        destination = case._path_root / "dataset"
+
+        def write(store, snapshot_id):
+            return exporter.write_training_views(
+                store, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+            )
+
+        with closing(sqlite3.connect(database, timeout=2)) as store:
+            store.row_factory = sqlite3.Row
+            write(store, "previous")
+        marker_path = destination / "quarantine" / "prior-generation.marker"
+        marker_path.parent.mkdir(exist_ok=True)
+        marker_path.write_bytes(b"must-survive-detach-failure")
+        previous_files = {
+            path.relative_to(destination): path.read_bytes()
+            for path in destination.rglob("*")
+            if path.is_file() and path.name != "manifest.json"
+        }
+        original_replace = exporter.os.replace
+
+        def fail_prior_detach(source, target):
+            if Path(source) == destination / "quarantine" and Path(target).name == "prior-quarantine":
+                raise OSError("injected quarantine detach failure")
+            return original_replace(source, target)
+
+        with closing(sqlite3.connect(database, timeout=2)) as store:
+            store.row_factory = sqlite3.Row
+            with patch.object(exporter.os, "replace", side_effect=fail_prior_detach):
+                with unittest.TestCase().assertRaisesRegex(OSError, "injected quarantine detach failure"):
+                    write(store, "next")
+            assert not store.in_transaction
+            with closing(sqlite3.connect(database, timeout=1)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            assert not (destination / "manifest.json").exists()
+            assert {
+                path.relative_to(destination): path.read_bytes()
+                for path in destination.rglob("*")
+                if path.is_file() and path.name != "manifest.json"
+            } == previous_files
+            assert list(case._path_root.glob(".training-staging-*")) == []
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(unittest.FunctionTestCase(check) for check in (
         test_metadata_only_acknowledgement_does_not_confer_consent,
         test_revocation_after_snapshot_binding_preserves_previous_generation,
+        test_old_quarantine_cleanup_does_not_hold_sqlite_writer_admission,
+        test_quarantine_detach_failure_keeps_prior_tree_and_releases_writer_lock,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

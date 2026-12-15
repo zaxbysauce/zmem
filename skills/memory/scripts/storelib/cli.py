@@ -8043,7 +8043,7 @@ def main():
                     quarantine_raw=args.quarantine_raw,
                 )
                 print(json.dumps(result, sort_keys=True))
-            except (ImportError, TrainingExportError, ValueError, OSError) as exc:
+            except (ImportError, TrainingExportError, ValueError, OSError, sqlite3.OperationalError) as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(1)
         elif args.cmd == "hermes-convention":

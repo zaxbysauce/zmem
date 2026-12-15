@@ -1,4 +1,5 @@
 """Public contracts for consent and training acknowledgement replay."""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing, contextmanager
 import json
 from pathlib import Path

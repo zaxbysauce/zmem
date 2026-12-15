@@ -1467,17 +1467,18 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                 old_manifest = destination / "manifest.json"
                 if old_manifest.exists():
                     old_manifest.unlink()
-                shutil.rmtree(destination / "quarantine", ignore_errors=True)
+                qdest = destination / "quarantine"
+                if os.path.lexists(qdest):
+                    # Detach the prior tree with one rename. Recursive cleanup
+                    # in the outer finally runs after writer admission ends.
+                    os.replace(qdest, staging / "prior-quarantine")
                 stale_quarantine_manifest = destination / "quarantine-manifest.json"
                 if stale_quarantine_manifest.exists():
                     stale_quarantine_manifest.unlink()
                 for filename in ("sft-000.parquet", "preferences-000.parquet", "deletion-map.json"):
                     os.replace(staging / filename, destination / filename)
                 if quarantine_raw:
-                    qdest = destination / "quarantine"
-                    qdest.mkdir(parents=True, exist_ok=True)
-                    for path in sorted((staging / "quarantine").iterdir()):
-                        os.replace(path, qdest / path.name)
+                    os.replace(staging / "quarantine", qdest)
                     os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
                 os.replace(staging / "manifest.json", destination / "manifest.json")
             finally:
