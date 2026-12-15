@@ -1499,6 +1499,7 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             if destination.exists() and not destination.is_dir():
                 raise TrainingExportError("refusing to overwrite non-directory training output")
             existing_manifest = destination / "manifest.json"
+            existing = None
             if existing_manifest.is_file():
                 try:
                     existing = json.loads(existing_manifest.read_text(encoding="utf-8"))
@@ -1550,7 +1551,12 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                             except OSError as removal_error:
                                 raise detach_error from removal_error
                 except OSError:
-                    if had_manifest:
+                    # Retain a completed generation only when it still
+                    # describes the revalidated selection. If a revocation
+                    # made it stale, the prior data stays on disk without a
+                    # completion marker until repair or a successful retry.
+                    if (had_manifest and isinstance(existing, dict)
+                            and existing.get("selection_sha256") == source_fingerprint):
                         os.replace(prior_manifest, old_manifest)
                     raise
                 stale_quarantine_manifest = destination / "quarantine-manifest.json"

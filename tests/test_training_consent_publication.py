@@ -362,6 +362,58 @@ def test_persistent_retired_cleanup_does_not_block_new_generation():
         assert not case.conn.in_transaction
 
 
+def test_failed_live_quarantine_detach_cannot_restore_stale_completion():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        capture_id = str(UUID(int=25))
+        case._seed_capture(capture_id=capture_id)
+        destination = case._path_root / "dataset"
+
+        def write(snapshot_id, quarantine_raw=False):
+            return exporter.write_training_views(
+                case.conn, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+                quarantine_raw=quarantine_raw,
+            )
+
+        write("previous", quarantine_raw=True)
+        quarantine = destination / "quarantine"
+        (quarantine / "prior-generation.marker").write_bytes(b"previous quarantine")
+        manifest = destination / "manifest.json"
+        assert json.loads(manifest.read_text(encoding="utf-8"))["row_counts"]["sft"] == 1
+        previous_data = {
+            path.relative_to(destination): path.read_bytes()
+            for path in destination.rglob("*")
+            if path.is_file() and path != manifest
+        }
+        revoke_training_capture(case.conn, capture_id, reason="operator withdrawal")
+        original_replace = exporter.os.replace
+
+        def deny_detach(source, target):
+            if Path(source) == quarantine:
+                raise PermissionError("public quarantine cannot be detached")
+            return original_replace(source, target)
+
+        with patch.object(exporter.os, "replace", side_effect=deny_detach):
+            with unittest.TestCase().assertRaisesRegex(
+                PermissionError, "public quarantine cannot be detached"
+            ):
+                write("withdrawn")
+
+        assert not manifest.exists()
+        assert {
+            path.relative_to(destination): path.read_bytes()
+            for path in destination.rglob("*")
+            if path.is_file()
+        } == previous_data
+        assert not case.conn.in_transaction
+
+        write("withdrawn")
+        result = json.loads(manifest.read_text(encoding="utf-8"))
+        assert result["snapshot_id"] == "withdrawn"
+        assert result["row_counts"]["sft"] == 0
+        assert not quarantine.exists()
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(unittest.FunctionTestCase(check) for check in (
         test_metadata_only_acknowledgement_does_not_confer_consent,
@@ -372,5 +424,6 @@ if __name__ == "__main__":
         test_retired_quarantine_cleanup_failure_is_reported_and_retried,
         test_recovery_does_not_remove_an_unrelated_staging_directory,
         test_persistent_retired_cleanup_does_not_block_new_generation,
+        test_failed_live_quarantine_detach_cannot_restore_stale_completion,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

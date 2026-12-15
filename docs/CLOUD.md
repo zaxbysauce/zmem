@@ -382,6 +382,11 @@ If recursive deletion still fails, a newer export without `--quarantine-raw`
 can publish while the command continues to report pending cleanup. New
 quarantine dumps require the previous cleanup to finish. Doctor can still report
 staging residue when no export is retried.
+If the filesystem prevents detaching the public quarantine directory, export
+reports the error and keeps the previous data files. The previous manifest is
+restored only if its selection still matches the revalidated source. Otherwise,
+consumers see an incomplete export until the directory can be detached and the
+new generation published.
 The exporter bounds work at 10,000 source captures by default; operators can
 set ZMEM_TRAINING_MAX_ROWS to a lower positive limit. Exceeding the limit
 fails before publication and leaves no new manifest.
