@@ -7,6 +7,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Knowledge captures verify generated embeddings against an existing vector
+  index before commit. If that index cannot load, capture, advance and relink
+  roll back. Quarantine still works. Offline capture without an embedding
+  remains possible and needs re-embedding for semantic retrieval.
+- Default hybrid recall admits verified knowledge references below the normal
+  confidence floor at cosine similarity of at least 0.25. References keep
+  their untrusted label and use normal confidence and trust scoring. Explicit
+  confidence filters still apply. Prompt delivery also requires the configured
+  cosine floor (default 0.50) before references can take a result slot.
+- Managed embeddings use the screened summary and readable key. Back up
+  an existing managed store before refreshing older vectors with
+  `store.py reembed --all --profile managed --confirm`. Before switching
+  profiles, update all readers and writers and follow the
+  [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
+
 ### Features
 
 - Add opt-in evaluation scorecards with explicit evidence coverage, rendered
