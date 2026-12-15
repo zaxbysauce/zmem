@@ -17,12 +17,34 @@ recall may still record that a memory was surfaced (`surfaced_count` and
 <interpreter> <store.py> recall --query "current project architecture" --explain --target project
 <interpreter> <store.py> recall --query "recent deployment decision" --as-of 2026-12-02T12:00:00Z --min-confidence 0.7
 <interpreter> <store.py> recall --query "shared convention" --include-global --global-limit 3
+<interpreter> <store.py> recall --query "deployment decision" --json --diagnostics --max-response-bytes 8192
 ```
 
 `--explain` and `--target` belong to `store.py recall`; `--as-of`,
 `--min-confidence`, `--include-global`, and `--global-limit` are also recall
 options. The contract test validates these examples against the `recall`
 subparser and its inherited common options.
+
+With local `recall --json --diagnostics`, `diagnostics.lanes` describes
+lexical, vector, and graph retrieval. A lane can be `searched_with_results`,
+`searched_without_hits`, `disabled`, `deferred`, `unavailable`, or `failed`.
+For example, graph retrieval is deferred when it lacks eligible seeds. A failed
+scope takes precedence over successful scopes in the summary. The existing
+`--explain --json` debugger also includes the lane summary.
+
+Rows report `support.kind` as `direct`, `prior_only`, `linked_context`, or
+`unmeasured`. These annotations describe retrieval evidence. The
+`provenance` object separates a recorded source reference from observed source
+availability. An unchecked reference has `unknown` availability. It also reports
+live file integrity where observed, linked evidence limitations, and a next step.
+Even a matching live source hash does not verify the claim in a memory.
+
+SQLite Hermes `recall` and `recall_preview` accept `diagnostics: true`.
+Hermes omits observations from cross-project candidate searches and reports
+live source availability as unknown.
+Preview diagnostics count toward the response budget. An IDs-only preview
+keeps the lane summary and its usual narrow rows. The remote CLI and a
+PostgreSQL-only Hermes server do not expose these diagnostics.
 
 ## Automatic capture backlog
 
