@@ -210,7 +210,7 @@ def _parse_id_list(raw: str) -> list:
 
 
 def _safe_int(raw, default=None):
-    """int() that cannot raise on hostile log input.
+    r"""int() that cannot raise on hostile log input.
 
     Python 3.11+ caps decimal->int conversion at ``sys.get_int_max_str_digits()``
     (4300 by default) and raises ValueError beyond it. A ``\d+`` regex group

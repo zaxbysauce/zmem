@@ -239,22 +239,142 @@ def pending_candidates(client: GitHubClient, releases: list[tuple[str, str]]) ->
     return pending
 
 
-def verify_evidence(version: str, head: str = "HEAD", *, ancestor_of: str | None = None) -> None:
+def evidence_problems(version: str, head: str = "HEAD", *, ancestor_of: str | None = None,
+                      repo_root: Path | None = None, working_tree: bool = False) -> list[str]:
+    """Collect every release evidence mismatch for a working tree or commit."""
     evidence = "docs/host-gate-evidence/deepseek"
-    canary = read_json_at(head, f"{evidence}/canary-report.json")
-    support = read_json_at(head, f"{evidence}/support-report.json")
-    if any(report.get("zmem_version") != version for report in (canary, support)):
-        raise ReleaseError(f"dsh evidence must be regenerated for v{version}")
+    root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+    problems = []
+
+    def load(path: str) -> dict:
+        if not working_tree:
+            return read_json_at(head, path)
+        try:
+            value = json.loads((root / path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReleaseError(f"{path} is unreadable: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ReleaseError(f"{path} must contain a JSON object")
+        return value
+
+    def git_at(*args: str) -> str:
+        if repo_root is None:
+            return git(*args)
+        return subprocess.check_output(["git", *args], cwd=root, encoding="utf-8", timeout=45).strip()
+
+    try:
+        canary = load(f"{evidence}/canary-report.json")
+    except (ReleaseError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        canary = {}
+        problems.append(f"dsh canary report unavailable: {exc}")
+    try:
+        support = load(f"{evidence}/support-report.json")
+    except (ReleaseError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        support = {}
+        problems.append(f"dsh support report unavailable: {exc}")
+    if canary and canary.get("zmem_version") != version:
+        problems.append(f"dsh evidence must be regenerated for v{version} (canary report)")
+    if support and support.get("zmem_version") != version:
+        problems.append(f"dsh evidence must be regenerated for v{version} (support report)")
     recorded = canary.get("git_sha")
     if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{7,40}", recorded):
-        raise ReleaseError("dsh canary report has no valid Git SHA")
-    commit = git("rev-parse", "--verify", f"{recorded}^{{commit}}")
-    try:
-        git("merge-base", "--is-ancestor", commit, ancestor_of or head)
-    except subprocess.CalledProcessError as exc:
-        if exc.returncode != 1:
-            raise
-        raise ReleaseError("dsh canary commit is not an ancestor of the release base") from exc
+        problems.append("dsh canary report has no valid Git SHA")
+    else:
+        try:
+            commit = git_at("rev-parse", "--verify", f"{recorded}^{{commit}}")
+        except (subprocess.CalledProcessError, OSError, subprocess.SubprocessError) as exc:
+            problems.append(f"dsh canary Git SHA does not resolve: {exc}")
+        else:
+            try:
+                git_at("merge-base", "--is-ancestor", commit, ancestor_of or ("HEAD" if working_tree else head))
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode == 1:
+                    problems.append("dsh canary commit is not an ancestor of the release base")
+                else:
+                    problems.append(f"cannot verify dsh canary ancestry: {exc}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                problems.append(f"cannot verify dsh canary ancestry: {exc}")
+    notes = support.get("notes")
+    if working_tree and (not isinstance(notes, str) or not notes.strip()):
+        problems.append("dsh support report has no release notes/provenance segment")
+    elif isinstance(notes, str) and notes.strip():
+        current = None
+        if repo_root is not None and working_tree:
+            try:
+                manifest = json.loads((root / "release-manifest.json").read_text(encoding="utf-8"))
+                current = manifest.get("version") if isinstance(manifest, dict) else None
+            except (OSError, ValueError):
+                current = None
+        if current is None:
+            current = version
+        segments = notes.split(" | ")
+        labeled = [part for part in segments
+                   if re.match(r"\s*" + re.escape(str(current)) + r"\b", part)]
+        mentioning = [part for part in segments
+                      if re.search(r"\b" + re.escape(str(current)) + r"\b", part)
+                      and re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])", part)]
+        if not labeled and not mentioning:
+            problems.append(f"dsh support notes have no provenance segment for v{current}")
+    return problems
+
+
+def verify_evidence(version: str, head: str = "HEAD", *, ancestor_of: str | None = None) -> None:
+    problems = evidence_problems(version, head, ancestor_of=ancestor_of)
+    if problems:
+        raise ReleaseError(problems[0])
+
+
+def refresh_commit_problems(commits: list[dict], bot_id: int) -> list[str]:
+    """List prepared commits that are not provably authored by the release App."""
+    problems = []
+    for commit in commits:
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        author = commit.get("author") if isinstance(commit, dict) else None
+        login = author.get("login") if isinstance(author, dict) else None
+        author_id = author.get("id") if isinstance(author, dict) else None
+        author_type = author.get("type") if isinstance(author, dict) else None
+        if (not isinstance(sha, str) or not SHA.fullmatch(sha)
+                or not isinstance(login, str) or not login.strip()
+                or type(author_id) is not int or author_id < 1
+                or not isinstance(author_type, str) or not author_type):
+            problems.append(f"unresolvable commit author identity: {sha if isinstance(sha, str) else 'unknown SHA'}")
+            continue
+        bot_by_id = author_id == bot_id
+        bot_by_identity = author_type == "Bot" and login.endswith("[bot]")
+        if not (bot_by_id or bot_by_identity):
+            problems.append(f"prepared non-bot commit: {sha}")
+    return problems
+
+
+def check_refresh_safety(branch: str) -> int:
+    raw_id = os.environ.get("ZMEM_RELEASE_APP_BOT_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", raw_id):
+        raise ReleaseError("set ZMEM_RELEASE_APP_BOT_ID to the numeric release App user ID")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    client = GitHubClient(repo, os.environ.get("GH_TOKEN", ""))
+    pulls = client.request(f"/repos/{repo}/pulls?state=open&per_page=100")
+    if not isinstance(pulls, list) or len(pulls) >= 100:
+        raise ReleaseError("cannot resolve the complete pending release pull request listing")
+    matching = [pr for pr in pulls if isinstance(pr, dict)
+                and (pr.get("head") or {}).get("ref") == branch
+                and (pr.get("base") or {}).get("ref") == "main"]
+    if len(matching) > 1:
+        raise ReleaseError("multiple pending release pull requests resolve to the same branch")
+    if not matching:
+        return 0
+    number = matching[0].get("number")
+    if type(number) is not int or number < 1:
+        raise ReleaseError("pending release pull request has no resolvable number")
+    commits = client.request(f"/repos/{repo}/pulls/{number}/commits?per_page=100")
+    if not isinstance(commits, list) or len(commits) > 100:
+        raise ReleaseError("cannot resolve pending release pull request commits")
+    problems = refresh_commit_problems(commits, int(raw_id))
+    if problems:
+        print("release candidates: refresh refused; set the repository Actions variable ZMEM_RELEASE_PREP_PAUSED to true before preparing a release", file=sys.stderr)
+        for problem in problems:
+            print(f"release candidates: {problem}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def active_candidates(releases: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -290,11 +410,17 @@ def main() -> int:
             if not SHA.fullmatch(base):
                 raise ReleaseError("expected the full pull request base SHA")
             version = version_at("HEAD", MANAGED_MANIFEST, ".")
-            verify_evidence(version, ancestor_of=base)
+            problems = evidence_problems(version, ancestor_of=base)
+            if problems:
+                for problem in problems:
+                    print(f"release candidates: {problem}", file=sys.stderr)
+                return 1
             return 0
+        if len(sys.argv) == 3 and sys.argv[1] == "--check-refresh-safety":
+            return check_refresh_safety(sys.argv[2])
         if len(sys.argv) != 1:
             raise ReleaseError(
-                "usage: release_candidates [--verify-evidence VERSION SHA | --verify-pr-evidence BASE | --reconcile-labels SHA]"
+                "usage: release_candidates [--verify-evidence VERSION SHA | --verify-pr-evidence BASE | --check-refresh-safety BRANCH | --reconcile-labels SHA]"
             )
         releases = active_candidates(candidates())
         if not releases:

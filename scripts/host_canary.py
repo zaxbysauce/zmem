@@ -163,6 +163,24 @@ STRIP_VARS = (
     "ZMEM_CROSS_PROJECT",
     "ZMEM_TEST_REPO_STATE",
     "ZMEM_STATE_PROBE_TIMEOUT_S",
+    # Issue #654: prevent ambient release-evidence and store-reader settings
+    # from crossing this scratch-store child boundary (see listed readers).
+    "ZMEM_PROVIDER_CONFIG",
+    "ZMEM_MULTI_HOP_EVIDENCE",
+    "ZMEM_ALLOW_NEWER_SCHEMA",
+    "ZMEM_EMBEDDING_WORKER",
+    "ZMEM_WRITE_EMBEDDING_WORKER",
+    "ZMEM_CANARY_GIT_SHA",
+    "ZMEM_MODEL_URL",
+    "ZMEM_EMBEDDING_WORKER_DIR",
+    "ZMEM_EMBEDDING_WORKER_TRACE",
+    "ZMEM_HERMES_CORRECTIONS",
+    "ZMEM_UPDATE_FOLD_THRESHOLD",
+    "ZMEM_NS_MIGRATION_MAP",
+    "ZMEM_CORE_MD",
+    "ZMEM_SKILLS_DIRS",
+    "ZMEM_CAPTURE_MODE",
+    "ZMEM_AUTO_REKEY",
     # Issue #66/#351: OPENCODE_PLUGIN_ROOT is a launcher host-detection
     # marker — an ambient OpenCode session would hijack every host leg.
     "OPENCODE_PLUGIN_ROOT",

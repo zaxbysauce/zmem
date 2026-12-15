@@ -60,6 +60,19 @@ jobs:
           VERIFIED_SHA: ${{ inputs.verified_sha }}
         run: python -m scripts.release_candidates --reconcile-labels "$VERIFIED_SHA"
 
+      - name: Check pending release PR commits before refresh
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          ZMEM_RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
+          ZMEM_RELEASE_PREP_PAUSED: ${{ vars.ZMEM_RELEASE_PREP_PAUSED }}
+        run: |
+          python -m scripts.release_candidates --check-refresh-safety release-please--branches--main || {
+            echo "::error::release refresh refused; set ZMEM_RELEASE_PREP_PAUSED=true and finish release preparation"
+            exit 1
+          }
+
       - name: Open or update the manifest release PR only
         uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         with:
