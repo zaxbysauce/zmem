@@ -381,7 +381,8 @@ the output lock before reading source data, including after a process interrupti
 If recursive deletion still fails, a newer export without `--quarantine-raw`
 can publish while the command continues to report pending cleanup. New
 quarantine dumps require the previous cleanup to finish. Doctor can still report
-staging residue when no export is retried.
+staging residue when no export is retried. An unremovable cleanup marker
+whose recorded trees are all gone does not block a later export.
 If the filesystem prevents detaching the public quarantine directory, export
 reports the error and keeps the previous data files. The previous manifest is
 restored only if its selection still matches the revalidated source. Otherwise,

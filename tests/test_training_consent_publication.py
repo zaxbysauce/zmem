@@ -414,6 +414,53 @@ def test_failed_live_quarantine_detach_cannot_restore_stale_completion():
         assert not quarantine.exists()
 
 
+def test_unremovable_empty_cleanup_marker_allows_consent_refresh():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        capture_id = str(UUID(int=26))
+        case._seed_capture(capture_id=capture_id)
+        destination = case._path_root / "dataset"
+
+        def write(snapshot_id, quarantine_raw=False):
+            return exporter.write_training_views(
+                case.conn, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+                quarantine_raw=quarantine_raw,
+            )
+
+        write("previous", quarantine_raw=True)
+        original_unlink = Path.unlink
+        saved_markers = {}
+
+        def capture_marker_unlink(path, *args, **kwargs):
+            if path.name.startswith(".training-cleanup-") and path.suffix == ".pending":
+                saved_markers[path] = path.read_bytes()
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", new=capture_marker_unlink):
+            write("retired")
+        (marker, record), = saved_markers.items()
+        assert not list(case._path_root.glob(".training-staging-*"))
+        # Model interruption after the retired tree was removed.
+        marker.write_bytes(record)
+
+        def deny_marker_unlink(path, *args, **kwargs):
+            if path == marker:
+                raise PermissionError("cleanup marker cannot be removed")
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", new=deny_marker_unlink):
+            revoke_training_capture(case.conn, capture_id, reason="operator withdrawal")
+            write("withdrawn")
+            assert marker.is_file()
+            manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+            assert manifest["snapshot_id"] == "withdrawn"
+            assert manifest["row_counts"]["sft"] == 0
+            assert not case.conn.in_transaction
+
+        write("withdrawn")
+        assert not marker.exists()
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(unittest.FunctionTestCase(check) for check in (
         test_metadata_only_acknowledgement_does_not_confer_consent,
@@ -425,5 +472,6 @@ if __name__ == "__main__":
         test_recovery_does_not_remove_an_unrelated_staging_directory,
         test_persistent_retired_cleanup_does_not_block_new_generation,
         test_failed_live_quarantine_detach_cannot_restore_stale_completion,
+        test_unremovable_empty_cleanup_marker_allows_consent_refresh,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

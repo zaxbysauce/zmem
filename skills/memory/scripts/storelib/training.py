@@ -1325,7 +1325,12 @@ def _recover_training_cleanup(
         except OSError as exc:
             pending.append((staging, exc))
     if not pending:
-        marker.unlink()
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            # Every recorded tree is gone. An inert marker must not block
+            # consent refresh; the next export can retry removing it.
+            pass
     return pending
 
 
