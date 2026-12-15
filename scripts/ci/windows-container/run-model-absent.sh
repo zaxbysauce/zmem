@@ -459,7 +459,7 @@ python - <<'PY'
 import glob, hashlib, json, os
 files = sorted(glob.glob('tests/test_*.py') + glob.glob('tests/test_*.js') + glob.glob('tests/test_*.mjs'))
 receipt = {'suite': 'model-absent', 'status': 'passed', 'native_exit_code': 0, 'commit': os.environ.get('GITHUB_SHA', ''), 'tracked_test_inventory_count': len(files), 'tracked_test_inventory_sha256': hashlib.sha256('\n'.join(files).encode()).hexdigest(), 'delegated_to_other_documented_lanes': ['tests/test_embeddings_ci.py', 'tests/test_worker_client_footprint.py', 'tests/test_real_model_byte_parity.py', 'tests/test_subject_dedup_contract.py', 'tests/test_managed_provider_deadline_fallback.py']}
-with open('/c/evidence/model-absent-receipt.json', 'w', encoding='utf-8') as f:
+with open('C:/evidence/model-absent-receipt.json', 'w', encoding='utf-8') as f:
     json.dump(receipt, f, indent=2, sort_keys=True); f.write('\n')
 print(json.dumps(receipt, sort_keys=True))
 PY

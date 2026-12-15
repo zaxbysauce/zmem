@@ -34,7 +34,7 @@ mkdir -p /c/evidence
 python - <<'PY'
 import json, os
 receipt = {'suite': 'embeddings', 'status': 'passed', 'native_exit_code': 0, 'commit': os.environ.get('GITHUB_SHA', '')}
-with open('/c/evidence/embeddings-receipt.json', 'w', encoding='utf-8') as f:
+with open('C:/evidence/embeddings-receipt.json', 'w', encoding='utf-8') as f:
     json.dump(receipt, f, indent=2, sort_keys=True); f.write('\n')
 print(json.dumps(receipt, sort_keys=True))
 PY
