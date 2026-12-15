@@ -17,10 +17,19 @@ if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
   git fetch --no-tags --unshallow origin
 fi
 git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
-labels="$PR_LABELS_JSON"
+# Parse outside the conditional so invalid labels fail the guard closed.
+pending_label="$(python - <<'PY'
+import json
+import os
+
+labels = json.loads(os.environ["PR_LABELS_JSON"])
+if not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+    raise SystemExit("PR_LABELS_JSON must be a list of strings")
+print("true" if "autorelease: pending" in labels else "false")
+PY
+)"
 app_pending="false"
-if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" ]] && \
-   [[ "$(printf '%s' "$labels" | jq -r 'index("autorelease: pending") != null')" == "true" ]]; then
+if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" && "$pending_label" == "true" ]]; then
   app_pending="true"
 fi
 if [[ "$app_pending" == "true" ]]; then
@@ -59,12 +68,12 @@ fi
 echo "mcp suites green; skipped=0"
 )
 
-printf '\n=== Issue #620 product-budget MCP contract (no skips) ===\n'
+printf '\n=== Product recall and response-budget MCP contracts (no skips) ===\n'
 (
 set -euo pipefail
 junit_xml="$RUNNER_TEMP/issue-620-product-budget.xml"
 trap 'rm -f "$junit_xml"' EXIT
-python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short --junitxml="$junit_xml" tests/test_product_budget.py tests/test_product_budget_rollout.py
+python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short --junitxml="$junit_xml" tests/test_product_budget.py tests/test_product_budget_rollout.py tests/test_product_lanes.py
 python - "$junit_xml" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -73,7 +82,7 @@ root = ET.parse(sys.argv[1]).getroot()
 skipped = sum(int(suite.get("skipped", "0")) for suite in root.iter("testsuite"))
 print(f"skipped={skipped}")
 if skipped:
-    raise SystemExit("issue #620 suite must not skip")
+    raise SystemExit("product recall and response-budget suites must not skip")
 PY
 )
 
@@ -256,6 +265,10 @@ set -uo pipefail
 failed=0
 failed_list=""
 for f in tests/test_*.py; do
+  if [ "$f" = "tests/test_product_lanes.py" ]; then
+    echo "=== $f (runs in the skip-free product recall MCP step) ==="
+    continue
+  fi
   # Issue #77: the sqlite-vec smoke test has NO skip guard — it needs
   # the embedding requirements and is exercised by the dedicated
   # test-embeddings job, not this model-absent loop.

@@ -85,7 +85,7 @@ _READ_DEFAULTS: dict[str, dict[str, Any]] = {
         "no_bump": False, "for_injection": False, "prompt_timestamp": None,
         "as_of": None, "include_global": False, "global_limit": 3,
         "min_confidence": None, "link_hops": 1, "link_budget": 2,
-        "explain": False, "target": None, "no_unfold": False,
+        "explain": False, "diagnostics": False, "target": None, "no_unfold": False,
         "exclude": None, "moment": None, "lane": None, "session_id": None,
         "ops_token": [], "principal": None, "harness": None,
         "authorized_namespace": [], "include_cross_project": False,

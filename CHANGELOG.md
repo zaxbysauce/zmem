@@ -23,8 +23,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `store.py reembed --all --profile managed --confirm`. Before switching
   profiles, update all readers and writers and follow the
   [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
+- Preserve historical training acknowledgements on replay and report current
+  capture consent separately. Serialize export publication with revocation
+  and reject stale export inputs before replacing the previous generation (#622).
 
 ### Features
+
+- Explicit JSON recall can report which retrieval lanes ran, whether a row has
+  direct support or only contextual support, and which sources or linked
+  evidence still need checking. The diagnostics are available through the local
+  CLI and SQLite Hermes recall tools. The existing explicit `recall --explain`
+  output also includes diagnostics. In bounded recall, the diagnostics count
+  toward the requested response budgets. Hermes reports live source-file
+  availability as unknown when a reference is present.
 
 - Add opt-in evaluation scorecards with explicit evidence coverage, rendered
   support, comparable input fingerprints, and local score rows (#621).

@@ -52,7 +52,7 @@ jobs:
           $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence\windows-container\${{ matrix.suite }}'
           New-Item -ItemType Directory -Force $evidence | Out-Null
           $mount = "type=bind,source=$evidence,target=C:\evidence"
-          $args = @(
+          $dockerArgs = @(
             'run', '--rm', '--isolation', 'process', '--mount', $mount,
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
@@ -63,7 +63,7 @@ jobs:
           $outLog = Join-Path $evidence 'container-output.log'
           $errLog = Join-Path $evidence 'container-stderr.log'
           Write-Host "EAP-before=$ErrorActionPreference PID=$PID PSCommandPath=$PSCommandPath"
-          $proc = Start-Process -FilePath 'docker' -ArgumentList $args -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $proc = Start-Process -FilePath 'docker' -ArgumentList $dockerArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
           $code = $proc.ExitCode
           Write-Host "native_exit=$code out_bytes=$((Get-Item $outLog -ErrorAction SilentlyContinue).Length) err_bytes=$((Get-Item $errLog -ErrorAction SilentlyContinue).Length)"
           if (Test-Path $outLog) { Get-Content -LiteralPath $outLog }

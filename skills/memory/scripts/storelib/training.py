@@ -15,6 +15,7 @@ import math
 import os
 import shutil
 import sqlite3
+import stat
 import struct
 import tempfile
 import threading
@@ -1286,6 +1287,53 @@ def _bind_export_snapshot(conn: sqlite3.Connection, *, snapshot_id: str,
         raise
 
 
+def _recover_training_cleanup(
+    marker: Path, staging_prefix: str
+) -> list[tuple[Path, OSError]]:
+    """Retry recorded staging cleanup without confusing it with publication."""
+    try:
+        marker_info = marker.lstat()
+    except FileNotFoundError:
+        return []
+    if (not stat.S_ISREG(marker_info.st_mode)
+            or getattr(marker_info, "st_file_attributes", 0) & 0x400):
+        raise TrainingExportError("invalid training cleanup marker")
+    with marker.open("rb") as stream:
+        record = stream.read(256)
+    names = record.decode("ascii", errors="replace").splitlines()
+    if len(record) == 256 or not 1 <= len(names) <= 2 or len(set(names)) != len(names):
+        raise TrainingExportError("invalid training cleanup target")
+    staging_paths = []
+    for name in names:
+        suffix = name.removeprefix(staging_prefix)
+        if (suffix == name or not 1 <= len(suffix) <= 32 or not suffix.isascii()
+                or not all(ch.isalnum() or ch in "_-" for ch in suffix)):
+            raise TrainingExportError("invalid training cleanup target")
+        staging = marker.parent / name
+        try:
+            staging_info = staging.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISDIR(staging_info.st_mode)
+                or getattr(staging_info, "st_file_attributes", 0) & 0x400):
+            raise TrainingExportError("invalid training cleanup directory")
+        staging_paths.append(staging)
+    pending = []
+    for staging in staging_paths:
+        try:
+            shutil.rmtree(staging)
+        except OSError as exc:
+            pending.append((staging, exc))
+    if not pending:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            # Every recorded tree is gone. An inert marker must not block
+            # consent refresh; the next export can retry removing it.
+            pass
+    return pending
+
+
 def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                                    namespace: str | None, snapshot_id: str,
                                    reviewer_confirmed: bool = False,
@@ -1308,6 +1356,17 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
         raise TrainingExportError(
             "training export requires a connection without an active transaction"
         )
+    destination = Path(out_dir).resolve()
+    destination_key = hashlib.sha256(
+        os.fsencode(os.path.normcase(str(destination)))
+    ).hexdigest()[:24]
+    staging_prefix = f".training-staging-{destination_key}-"
+    pending_cleanup = destination.parent / f".training-cleanup-{destination_key}.pending"
+    pending = _recover_training_cleanup(pending_cleanup, staging_prefix)
+    if pending and quarantine_raw:
+        raise TrainingExportError(
+            "prior quarantine cleanup is pending; retry without --quarantine-raw to publish"
+        ) from pending[0][1]
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -1336,8 +1395,6 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             conn.commit()
             read_transaction_started = False
         sft_schema, preference_schema = _parquet_schemas(pa)
-        destination = Path(out_dir).resolve()
-        destination.parent.mkdir(parents=True, exist_ok=True)
         embedding_model, embedding_revision = _embedding_identity()
         binding_sha256 = hashlib.sha256(_json_bytes({
             "destination": os.path.normcase(str(destination)),
@@ -1355,8 +1412,15 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             "embedding_model": embedding_model,
             "embedding_revision": embedding_revision,
         })).hexdigest()
-        staging = Path(tempfile.mkdtemp(prefix=".training-staging-", dir=str(destination.parent)))
+        staging = Path(tempfile.mkdtemp(prefix=staging_prefix, dir=destination.parent))
+        cleanup_recorded = False
+        published = False
         try:
+            staged_cleanup = staging / "cleanup-pending"
+            staged_cleanup.write_text(
+                "\n".join([path.name for path, _ in pending] + [staging.name]),
+                encoding="ascii",
+            )
             _write_parquet(staging / "sft-000.parquet", sft_rows, sft_schema, pa, pq)
             _write_parquet(staging / "preferences-000.parquet", preference_rows,
                            preference_schema, pa, pq)
@@ -1440,6 +1504,7 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             if destination.exists() and not destination.is_dir():
                 raise TrainingExportError("refusing to overwrite non-directory training output")
             existing_manifest = destination / "manifest.json"
+            existing = None
             if existing_manifest.is_file():
                 try:
                     existing = json.loads(existing_manifest.read_text(encoding="utf-8"))
@@ -1450,28 +1515,85 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                         raise TrainingExportError(
                             "snapshot_id is already bound to a different selection"
                         )
-            destination.mkdir(parents=True, exist_ok=True)
-            # A prior manifest is a completion marker for the previous
-            # generation.  Remove it before replacing any data file so a
-            # failed rerun cannot leave old metadata advertising new files.
-            old_manifest = destination / "manifest.json"
-            if old_manifest.exists():
-                old_manifest.unlink()
-            shutil.rmtree(destination / "quarantine", ignore_errors=True)
-            stale_quarantine_manifest = destination / "quarantine-manifest.json"
-            if stale_quarantine_manifest.exists():
-                stale_quarantine_manifest.unlink()
-            for filename in ("sft-000.parquet", "preferences-000.parquet", "deletion-map.json"):
-                os.replace(staging / filename, destination / filename)
-            if quarantine_raw:
+            # The snapshot identity is already durable. Revalidate before any
+            # public change and keep write admission until the manifest marks
+            # publication complete, so revocation cannot commit in that gap.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                publication_rows = _load_snapshot_rows(conn, namespace, limit=_max_export_rows())
+                if _selection_fingerprint(conn, publication_rows, namespace) != source_fingerprint:
+                    raise TrainingExportError(
+                        "training source changed after snapshot binding; retry with a new snapshot_id"
+                    )
+                destination.mkdir(parents=True, exist_ok=True)
                 qdest = destination / "quarantine"
-                qdest.mkdir(parents=True, exist_ok=True)
-                for path in sorted((staging / "quarantine").iterdir()):
-                    os.replace(path, qdest / path.name)
-                os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
-            os.replace(staging / "manifest.json", destination / "manifest.json")
+                prior_quarantine_exists = os.path.lexists(qdest)
+                if prior_quarantine_exists and len(pending) >= 2:
+                    raise TrainingExportError("too many retired quarantine trees await cleanup")
+                # Hide the previous completion marker before changing public
+                # artifacts. Keep it available in case detaching quarantine fails
+                # before any public artifact changes.
+                old_manifest = destination / "manifest.json"
+                prior_manifest = staging / "prior-manifest.json"
+                had_manifest = old_manifest.exists()
+                if had_manifest:
+                    if old_manifest.is_dir() and not old_manifest.is_symlink():
+                        raise IsADirectoryError(old_manifest)
+                    os.replace(old_manifest, prior_manifest)
+                try:
+                    if prior_quarantine_exists:
+                        # Register the new staging tree independently of a
+                        # previous tree that might no longer be writable.
+                        os.replace(staged_cleanup, pending_cleanup)
+                        cleanup_recorded = True
+                        try:
+                            os.replace(qdest, staging / "prior-quarantine")
+                        except PermissionError as detach_error:
+                            # Cross-parent rename may require write access to
+                            # the directory. Removing an empty one does not.
+                            try:
+                                qdest.rmdir()
+                            except OSError as removal_error:
+                                raise detach_error from removal_error
+                except OSError:
+                    # Retain a completed generation only when it still
+                    # describes the revalidated selection. If a revocation
+                    # made it stale, the prior data stays on disk without a
+                    # completion marker until repair or a successful retry.
+                    if (had_manifest and isinstance(existing, dict)
+                            and existing.get("selection_sha256") == source_fingerprint):
+                        os.replace(prior_manifest, old_manifest)
+                    raise
+                stale_quarantine_manifest = destination / "quarantine-manifest.json"
+                if stale_quarantine_manifest.exists():
+                    stale_quarantine_manifest.unlink()
+                for filename in ("sft-000.parquet", "preferences-000.parquet", "deletion-map.json"):
+                    os.replace(staging / filename, destination / filename)
+                if quarantine_raw:
+                    os.replace(staging / "quarantine", qdest)
+                    os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
+                os.replace(staging / "manifest.json", destination / "manifest.json")
+                published = True
+            finally:
+                # The publication transaction makes no database changes.
+                conn.rollback()
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            if cleanup_recorded:
+                try:
+                    pending = _recover_training_cleanup(pending_cleanup, staging_prefix)
+                except (OSError, TrainingExportError) as exc:
+                    # Preserve an earlier publication failure. The durable
+                    # cleanup marker remains available for the next invocation.
+                    if published:
+                        raise TrainingExportError(
+                            "training export published but prior quarantine cleanup is pending"
+                        ) from exc
+            else:
+                shutil.rmtree(staging, ignore_errors=True)
+        if pending:
+            raise TrainingExportError(
+                "training export published but prior quarantine cleanup is pending"
+            ) from pending[0][1]
         return {
             "sft_count": len(sft_rows),
             "preference_count": len(preference_rows),

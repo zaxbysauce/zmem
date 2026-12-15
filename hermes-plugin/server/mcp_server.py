@@ -1416,12 +1416,16 @@ def _run_store(
                                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
                                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
                                   "ZMEM_RESPONSE_BUDGET_SCOPE",
-                                  "ZMEM_RESPONSE_BUDGET_WIRE"}}
+                                   "ZMEM_RESPONSE_BUDGET_WIRE",
+                                   "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
     if budget_scope is not None:
         hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
         hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
     if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
+    if args and args[0] == "recall" and "--diagnostics" in args:
+        # Keep hub filesystem checks and unscoped search observations private.
+        hub_child_env["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()
@@ -2011,6 +2015,8 @@ def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
         }
         if isinstance(parsed.get("arms"), dict):
             envelope["arms"] = parsed["arms"]
+        if isinstance(parsed.get("diagnostics"), dict):
+            envelope["diagnostics"] = parsed["diagnostics"]
         if "excluded" in parsed:
             envelope["excluded"] = parsed.get("excluded")
         return envelope
@@ -2588,6 +2594,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     )
     if capture_authority is not None:
         postgres_tools.add("resolve_add")
+    census_available = postgres is not None and getattr(postgres, "embedding_census_available", False)
+    if census_available:
+        postgres_tools.add("embedding_census")
 
     # This registry is populated by the same branch that registers the
     # callable tool.  It is intentionally per server instance: PostgreSQL
@@ -2610,7 +2619,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         read_only = {
             "hello", "snapshot", "evidence_for", "evidence_show",
             "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
-            "recall_preview", "list_memories_preview", "resolve_add",
+            "recall_preview", "list_memories_preview", "resolve_add", "embedding_census",
         }
         identity_retry = {"prefetch_ack", "apply_ops"}
         # These are response forms the operations actually return, not
@@ -2925,6 +2934,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if capture_authority is not None:
             capabilities.append("capture_outcome_v1")
             capture_descriptor["capture_authority_instance"] = str(capture_authority)
+        if census_available:
+            capabilities.append("embedding_census_v1")
         return {
             **capture_descriptor,
             "protocol": _PROTOCOL_MAJOR,
@@ -3025,6 +3036,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         max_render_tokens: object = None,
         ids_only: object = None,
         cursor: object = None,
+        diagnostics: bool = False,
     ) -> dict[str, Any]:
         """Recall memories relevant to a query (semantic + full-text).
 
@@ -3058,7 +3070,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         Invalid values are ignored.
 
         Opt into a non-delivery preview page with max_response_bytes,
-        max_total_rows, max_render_tokens, ids_only, or cursor.
+        max_total_rows, max_render_tokens, ids_only, or cursor. Pass
+        diagnostics=true to include retrieval and evidence diagnostics.
 
         Issue #285: ``client_protocol`` (optional, your protocol major —
         see the ``hello`` tool) is refused with the stable
@@ -3095,6 +3108,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--global-limit", "3",
             "--json",
         ]
+        if diagnostics:
+            args.append("--diagnostics")
         if _include_global_allowed(caller=caller):
             args.insert(3, "--include-global")
         args += _namespace_flag(namespace)
@@ -3558,6 +3573,43 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             if result_id is None or disposition not in ("stored", "deduped"):
                 return _unresolved_capture()
             return {"outcome": "committed", "id": str(result_id), "result": disposition}
+
+    if census_available:
+        @_register_tool
+        async def embedding_census(
+            namespace: str,
+            client_protocol: object = None,
+            deadline_ms: object = None,
+        ) -> dict[str, Any]:
+            """Count active PostgreSQL rows with and without stored embeddings in one namespace."""
+            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+
+            if not _protocol_allowed(client_protocol):
+                return _protocol_refusal(client_protocol)
+            deadline, bad_deadline = _deadline_gate(deadline_ms)
+            if bad_deadline is not None:
+                return bad_deadline
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            caller = current_principal()
+            if (caller.revoked or not caller.principal_id or caller.namespaces is None
+                    or namespace not in caller.namespaces or not _valid_mcp_namespace(namespace)
+                    or len(namespace.encode("utf-8")) > 256):
+                return {"status": "unavailable", "reason": "scope-denied"}
+            try:
+                report = await postgres.embedding_census(
+                    caller.principal_id, namespace,
+                    budget_s=deadline.remaining_s() if deadline is not None else None,
+                )
+            except AuthorityDeadline:
+                return {"status": "unavailable", "reason": "deadline-exceeded"}
+            except AuthorityUnavailable:
+                return {"status": "unavailable", "reason": "authority-unavailable"}
+            if current_principal() != caller:
+                return {"status": "unavailable", "reason": "scope-denied"}
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            return report
 
     @_register_tool
     async def search(
