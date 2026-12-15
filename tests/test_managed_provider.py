@@ -74,6 +74,7 @@ def test_directml_requires_active_gpu_provider(monkeypatch, active):
     calls = []
     session = SimpleNamespace(
         get_providers=lambda: [active],
+        get_outputs=lambda: [SimpleNamespace(name="last_hidden_state")],
         disable_fallback=lambda: calls.append("disabled"),
         run=lambda names, feed: [feed["input_ids"]],
     )
@@ -100,6 +101,7 @@ def test_directml_requires_active_gpu_provider(monkeypatch, active):
     else:
         compiled = directml.create_session(b"model", adapter_index=2, runtime_dir=None)
         assert calls == ["disabled"]
+        assert [output.name for output in compiled.get_outputs()] == ["last_hidden_state"]
         assert compiled.run(None, {"input_ids": [1, 2]}) == [[1, 2]]
 
 
@@ -290,7 +292,7 @@ def test_config_shares_isolated_runtime_across_onnx_roles(tmp_path, gpu_role):
             }
     path = tmp_path / "providers.json"
     path.write_text(json.dumps(config), encoding="utf-8")
-    embedding, reranking = provider._load_config_uncached(path)
+    embedding, reranking = provider._load_config_uncached(str(path))
     for loaded in (embedding, reranking):
         assert loaded.backend.runtime_dir == runtime_dir
         assert loaded.fallback.device == "cpu"
