@@ -42,7 +42,7 @@ python scripts/check_release_please_pr.py \
   --base "$BASE" \
   --author-id "$PR_AUTHOR_ID" \
   --app-bot-id "$RELEASE_APP_BOT_ID" \
-  --labels-json "$labels"
+  --labels-json "$PR_LABELS_JSON"
 if [[ "$app_pending" == "true" ]]; then
   if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
     git fetch --no-tags --unshallow origin

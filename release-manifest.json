@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "e0ef72568077e2fbb4418fde07ca4ffe0ee583bc1247eaf868117f392d65f797",
+  "digest": "0a29ecfac9775e862128f3af3aef0355ca1d95faf86611787a3870252c626612",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -75,7 +75,7 @@
     "scripts/ci/windows-container/Dockerfile": "a06f41b3c72f12d8316c6d3259116ad0cb793cb8a45c01339a84f1c2f9dc0161",
     "scripts/ci/windows-container/Initialize-ColdDocker.ps1": "1591ad9b2bbda1fc8d1e8eee90a15ac6cf123489715283cf6f1c53c8ed74a69f",
     "scripts/ci/windows-container/run-embeddings.sh": "cd5a17ed195f3831a76660e83f8107ff981af5be30c57c458787a629d2a015a2",
-    "scripts/ci/windows-container/run-model-absent.sh": "af42b1231402fdee34646130ba46b398634cbfdd48ef4adaba8a9ee356ab98ab",
+    "scripts/ci/windows-container/run-model-absent.sh": "213159abc84ba421a0412686da2454fae91eb25bd51fed5845fc4b9b8d2e3401",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "2f5c0efb4e7357b6a3c692ccde59ef712f8202bcc3f98a529b7a6f8f638f941e",
