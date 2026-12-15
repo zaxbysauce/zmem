@@ -67,7 +67,9 @@ class TrainingExporterTests(unittest.TestCase):
         schema.migrate(self.conn)
         self._path_fixture = tempfile.TemporaryDirectory(
             prefix="zmem-training-exporter-path-")
-        self._path_root = Path(self._path_fixture.name)
+        # The exporter resolves output paths before calling os.replace.
+        # Match that spelling when the runner uses a Windows short-path alias.
+        self._path_root = Path(self._path_fixture.name).resolve()
         self._old_profile = os.environ.get("ZMEM_EMBED_PROFILE")
         os.environ["ZMEM_EMBED_PROFILE"] = "fake"
 

@@ -209,15 +209,18 @@ def test_permission_denied_detach_can_replace_empty_quarantine():
         quarantine = destination / "quarantine"
         quarantine.mkdir()
         original_replace = exporter.os.replace
+        detach_attempts = []
 
         def deny_prior_detach(source, target):
             if Path(source) == quarantine:
+                detach_attempts.append(Path(source))
                 raise PermissionError("injected quarantine detach failure")
             return original_replace(source, target)
 
         with patch.object(exporter.os, "replace", side_effect=deny_prior_detach):
             write("next")
 
+        assert detach_attempts == [quarantine]
         assert not quarantine.exists()
         manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["snapshot_id"] == "next"
