@@ -5,6 +5,7 @@ import _store_guard  # noqa: F401  (import runs the guard)
 import hashlib
 import json
 import math
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pathlib
 import sys
@@ -644,7 +645,80 @@ def _write_pinned_artifacts(tmp_path):
             hashlib.sha256(tokenizer_path.read_bytes()).hexdigest())
 
 
+def test_pinned_artifact_reads_at_most_its_actual_size_plus_one(tmp_path, monkeypatch):
+    import io
+    import managed_provider_local as local
+
+    data = b"pinned model"
+    model = tmp_path / "model.onnx"
+    model.write_bytes(data)
+    open_path = pathlib.Path.open
+
+    class BoundedStream(io.BytesIO):
+        def read(self, size=-1):
+            assert size == len(data) + 1
+            return super().read(size)
+
+    def open_artifact(path, *args, **kwargs):
+        if path == model:
+            return BoundedStream(data)
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", open_artifact)
+    pin = hashlib.sha256(data).hexdigest()
+    assert local._read_pinned(model, pin, local._MODEL_MAX_BYTES)[0] == data
+
+
+def test_oversized_pinned_artifact_fails_without_opening_it(tmp_path, monkeypatch):
+    import managed_provider_local as local
+
+    data = b"pinned model"
+    model = tmp_path / "model.onnx"
+    model.write_bytes(data)
+    original_open = pathlib.Path.open
+
+    def reject_model_open(path, *args, **kwargs):
+        if path == model:
+            pytest.fail("oversized artifact was opened")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", reject_model_open)
+    with pytest.raises(local.LocalProviderError, match="artifact bounds"):
+        local._read_pinned(model, hashlib.sha256(data).hexdigest(), len(data) - 1)
+
+
+@pytest.mark.parametrize(
+    ("run_name", "existing", "expected"),
+    [("__main__", None, "1"), ("__main__", "4", "4"), ("store_probe", None, None)],
+)
+def test_managed_blas_default_is_standalone_only(monkeypatch, run_name, existing, expected):
+    import runpy
+
+    monkeypatch.setenv("ZMEM_EMBED_PROFILE", "managed")
+    if existing is None:
+        # Register restoration even when the real CLI sets an initially absent key.
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", "fixture-sentinel")
+        monkeypatch.delenv("OPENBLAS_NUM_THREADS")
+    else:
+        monkeypatch.setenv("OPENBLAS_NUM_THREADS", existing)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    host = SimpleNamespace(resolve_store_path=lambda: None, _SUPPRESS_LEGACY_WARNING=False)
+    launched = []
+    storelib = SimpleNamespace(
+        main=lambda: launched.append(os.environ.get("OPENBLAS_NUM_THREADS")),
+        _refresh_env_state=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "host", host)
+    monkeypatch.setitem(sys.modules, "storelib", storelib)
+
+    runpy.run_path(str(SCRIPT_DIR / "store.py"), run_name=run_name)
+
+    assert os.environ.get("OPENBLAS_NUM_THREADS") == expected
+    assert launched == ([expected] if run_name == "__main__" else [])
+
+
 def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
     local, ov, compiled_calls = _install_fake_openvino(monkeypatch)
     model_file, tokenizer_file, model_sha256, tokenizer_sha256 = _write_pinned_artifacts(tmp_path)
     default_session, _ = local._load(
@@ -654,6 +728,7 @@ def test_local_cache_separates_gpu_f32_and_default_and_checks_actual_identity(tm
         model_file, tokenizer_file, model_sha256, tokenizer_sha256, "gpu", precision="f32",
     )
     assert default_session is not precise_session
+    assert "OPENBLAS_NUM_THREADS" not in os.environ
     assert len(local._CACHE) == 2
     assert compiled_calls[0][2] is None
     assert compiled_calls[1][2] == {"INFERENCE_PRECISION_HINT": ov.Type.f32}
