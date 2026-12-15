@@ -1049,6 +1049,10 @@ compatible gateways out of service and revoke `EXECUTE` on
 `zmem_passive.embedding_census_v1(text,text,uuid,bigint,uuid,bigint)` from
 `zmem_passive_runtime` as the schema owner. To re-enable census, upgrade the
 gateways, restore that grant, restart them, and verify the capability.
+If the census worker or connection pool cannot initialize, the hub logs
+`PostgreSQL census initialization failed` and keeps serving its ordinary
+operations. After correcting the startup problem, restart the gateway and
+check `hello` again.
 
 Call the MCP tool `embedding_census` with an explicit namespace, for example
 `{"namespace":"project:example/repo"}`. The caller's token and its current

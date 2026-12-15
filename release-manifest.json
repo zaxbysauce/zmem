@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2d3719741eecc13f7aebfbdfe43d5a26aa978b6e82ea85ebcc5c19dec772cab9",
+  "digest": "df0a3f2d819fc6456c249b4be4d49ecfca5b763bd7a9cefe27fd6eb0c39ce2a4",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -31,7 +31,7 @@
     "hermes-plugin/server/mcp_client.py": "a2fdd6d1c852746c9564fdb04ade0edaaae64d21c0d78efcd967fa3631d6cebf",
     "hermes-plugin/server/mcp_server.py": "e8dda47decd5dc7112e6b96f2d49c929a68bdedaaee8435bb60e6d70a94e7a72",
     "hermes-plugin/server/postgres_add.py": "676170e603840cf8a6d0b359c261b0fe4b28be7b960cc7ea75366dbf415d556d",
-    "hermes-plugin/server/postgres_passive.py": "08e6eedb7fb68edb1ae8ddbb6a2d318cc294181c5f9bc071d1fafb2ad8fddfc0",
+    "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
     "hermes-plugin/server/requirements-postgres.txt": "f081e9f4618f6ea35af112ccdca70d68efcab6439192addc01f2e0c14bab6e8d",
     "hermes-plugin/server/requirements.txt": "799aad6ca2a111d8c21b746fae1a2770278b29554900f95b9241c686d7149189",

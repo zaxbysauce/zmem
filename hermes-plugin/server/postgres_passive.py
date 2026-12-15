@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from concurrent.futures import Future
 from queue import Empty, Full, Queue
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event, Lock, Thread
 from uuid import UUID
+
+
+logger = logging.getLogger(__name__)
 
 
 class AuthorityUnavailable(RuntimeError):
@@ -263,42 +267,49 @@ class PostgresPassiveAuthority:
         except (KeyError, TypeError, ValueError, AttributeError):
             raise AuthorityUnavailable("PostgreSQL authority identity is invalid") from None
         self._capture_outcome_available = optional is not None and probe.get("capture_outcome") is True
-        self._embedding_census_available = census_optional is not None and probe.get("embedding_census") is True
-        if self._embedding_census_available:
-            self._open_census_lane()
+        if census_optional is not None and probe.get("embedding_census") is True:
+            self._embedding_census_available = self._open_census_lane()
         return self._bound_instance
 
-    def _open_census_lane(self) -> None:
+    def _open_census_lane(self) -> bool:
         from psycopg_pool import ConnectionPool
 
         with self._census_lock:
             if self._closed:
                 raise AuthorityUnavailable("PostgreSQL passive authority is closed")
             if self._census_pool is not None:
-                return
-            pool = ConnectionPool(
-                self._conninfo,
-                kwargs={
-                    "user": self._role,
-                    "sslmode": "verify-full",
-                    "gssencmode": "disable",
-                    "connect_timeout": 2,
-                    "options": "-c statement_timeout=1000 -c idle_in_transaction_session_timeout=2000",
-                },
-                min_size=0, max_size=1, max_waiting=1,
-                timeout=self._MAX_OPERATION_SECONDS, num_workers=1,
-                name="zmem-census", open=False,
-            )
+                return True
+            pool = None
             executor = None
             try:
+                pool = ConnectionPool(
+                    self._conninfo,
+                    kwargs={
+                        "user": self._role,
+                        "sslmode": "verify-full",
+                        "gssencmode": "disable",
+                        "connect_timeout": 2,
+                        "options": "-c statement_timeout=1000 -c idle_in_transaction_session_timeout=2000",
+                    },
+                    min_size=0, max_size=1, max_waiting=1,
+                    timeout=self._MAX_OPERATION_SECONDS, num_workers=1,
+                    name="zmem-census", open=False,
+                )
                 executor = _DaemonWorkQueue(1, 1)
                 pool.open()
-            except BaseException:
-                if executor is not None:
-                    executor.shutdown(wait=False, cancel_futures=True)
-                pool.close(timeout=1.0)
+            except BaseException as exc:
+                try:
+                    if executor is not None:
+                        executor.shutdown(wait=False, cancel_futures=True)
+                finally:
+                    if pool is not None:
+                        pool.close(timeout=1.0)
+                if isinstance(exc, (OSError, RuntimeError, ValueError, *self._database_errors)):
+                    logger.warning("PostgreSQL census initialization failed")
+                    return False
                 raise
             self._census_executor, self._census_pool = executor, pool
+            return True
 
     async def embedding_census(
         self, principal: str, namespace: str, *, budget_s: float | None,

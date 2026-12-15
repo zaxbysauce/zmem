@@ -17,6 +17,7 @@ import _store_guard  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "hermes-plugin/server"))
+sys.path.insert(0, str(ROOT / "skills/memory/scripts"))
 from postgres_passive import AuthorityBusy, AuthorityUnavailable, PostgresPassiveAuthority, _DaemonWorkQueue
 
 NAMESPACE = "project:census-test"
@@ -163,6 +164,75 @@ def test_saturated_or_cancelled_census_cannot_block_ack():
     finally:
         authority._census_executor.shutdown(wait=True, cancel_futures=True)
         authority._executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.parametrize("failure", ["construct", "worker", "open"])
+def test_census_initialization_failure_preserves_shared_authority(failure, caplog):
+    class Pool:
+        def __init__(self, *, fail_open=False):
+            self.fail_open = fail_open
+            self.closed = False
+
+        def open(self):
+            if self.fail_open:
+                raise OSError("fixture private detail")
+
+        def close(self, *, timeout):
+            self.closed = True
+
+        @contextmanager
+        def connection(self, *, timeout):
+            assert not self.closed
+            yield self
+
+    shared_pool = Pool()
+    census_pool = Pool(fail_open=failure == "open")
+
+    def pool_factory(conninfo, *, name, **kwargs):
+        if name == "zmem-census":
+            if failure == "construct":
+                raise ValueError("fixture private detail")
+            return census_pool
+        assert name == "zmem-passive"
+        return shared_pool
+
+    def queue_factory(workers, capacity):
+        if failure == "worker" and workers == 1:
+            raise RuntimeError("fixture private detail")
+        return _DaemonWorkQueue(workers, capacity)
+
+    def fetch(connection, expiry, statement, params):
+        assert connection is shared_pool
+        if statement.startswith("SELECT zmem_passive.ack_v1"):
+            return {"status": "committed"}
+        return {
+            "authority": {"abi": 1, "instance": str(INSTANCE)},
+            "bound_role": True, "allowed": True, "restricted": True,
+            "embedding_census": True,
+        }
+
+    modules = {
+        "psycopg": SimpleNamespace(Error=OSError),
+        "psycopg.errors": SimpleNamespace(QueryCanceled=TimeoutError),
+        "psycopg_pool": SimpleNamespace(
+            ConnectionPool=pool_factory, PoolTimeout=TimeoutError, TooManyRequests=RuntimeError,
+        ),
+    }
+    with patch.dict(sys.modules, modules), patch("postgres_passive._DaemonWorkQueue", queue_factory):
+        authority = PostgresPassiveAuthority("fixture-connection")
+        authority._fetch_json = fetch
+        try:
+            assert asyncio.run(authority.bind_authority()) == INSTANCE
+            assert not authority.embedding_census_available
+            assert authority._census_pool is None and authority._census_executor is None
+            assert census_pool.closed is (failure != "construct")
+            assert "PostgreSQL census initialization failed" in caplog.text
+            assert "fixture private detail" not in caplog.text
+            assert not shared_pool.closed
+            ack = asyncio.run(authority.ack("alice", str(UUID(int=3)), frozenset({NAMESPACE}), budget_s=None))
+            assert ack == {"status": "committed"}
+        finally:
+            authority.close()
 
 
 if __name__ == "__main__":
