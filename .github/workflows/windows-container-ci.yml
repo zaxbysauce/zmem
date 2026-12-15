@@ -20,10 +20,10 @@ jobs:
           - suite: model-absent
             script: run-model-absent.sh
             timeout: 240
-            suite-timeout: 210
+            suite-timeout: 200
           - suite: embeddings
             script: run-embeddings.sh
-            timeout: 30
+            timeout: 40
             suite-timeout: 15
     env:
       PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
@@ -33,6 +33,8 @@ jobs:
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       TEST_CONTAINER: zmem-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
       TEST_IMAGE: zmem-ci:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+      DOCKER_LOG_MAX_SIZE: 4m
+      DOCKER_LOG_MAX_FILES: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,6 +46,7 @@ jobs:
           if ($service.Status -ne 'Running') { Start-Service -Name docker -ErrorAction Stop }
           $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
       - name: Prove a cold local Windows container store
+        timeout-minutes: 12
         shell: powershell
         run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
       - name: Build the pinned test image
@@ -55,6 +58,7 @@ jobs:
           docker build --isolation process --memory 4g --no-cache -t $env:TEST_IMAGE -f scripts/ci/windows-container/Dockerfile .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run the documented suite in the container
+        id: run-suite
         timeout-minutes: ${{ matrix.suite-timeout }}
         shell: powershell
         run: |
@@ -66,7 +70,7 @@ jobs:
           $dockerArgs = @(
             'run', '--detach', '--name', $env:TEST_CONTAINER,
             '--isolation', 'process', '--memory', '4g', '--cpu-count', '2',
-            '--log-driver', 'json-file', '--log-opt', 'max-size=4m', '--log-opt', 'max-file=2',
+            '--log-driver', 'json-file', '--log-opt', "max-size=$env:DOCKER_LOG_MAX_SIZE", '--log-opt', "max-file=$env:DOCKER_LOG_MAX_FILES",
             '--mount', $mount,
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
@@ -80,12 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $code = 0
           if (-not [int]::TryParse([string]$nativeExit, [ref]$code)) { throw 'Docker did not return a native exit code' }
-          $outLog = Join-Path $evidence 'container-output.log'
-          $errLog = Join-Path $evidence 'container-stderr.log'
-          $logArgs = @('logs', $env:TEST_CONTAINER)
-          $logs = Start-Process -FilePath 'docker' -ArgumentList $logArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
-          if ($logs.ExitCode -ne 0) { throw "Docker log collection failed ($($logs.ExitCode))" }
-          Write-Host "native_exit=$code out_bytes=$((Get-Item -LiteralPath $outLog).Length) err_bytes=$((Get-Item -LiteralPath $errLog).Length)"
+          Write-Host "native_exit=$code"
           @{
             suite = '${{ matrix.suite }}'
             commit = '${{ github.sha }}'
@@ -93,9 +92,47 @@ jobs:
             run_id = '${{ github.run_id }}'
             run_attempt = '${{ github.run_attempt }}'
             native_exit_code = $code
+            log_max_size = $env:DOCKER_LOG_MAX_SIZE
+            log_max_files = [int]$env:DOCKER_LOG_MAX_FILES
             status = $(if ($code -eq 0) { 'passed' } else { 'failed' })
           } | ConvertTo-Json -WarningAction Stop | Set-Content -Encoding UTF8 (Join-Path $evidence 'native-exit.json')
           if ($code -ne 0) { exit $code }
+      - name: Collect bounded container logs and interruption evidence
+        if: always()
+        timeout-minutes: 2
+        shell: powershell
+        env:
+          SUITE_OUTCOME: ${{ steps.run-suite.outcome }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence\windows-container\${{ matrix.suite }}'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $exitReceipt = Join-Path $evidence 'native-exit.json'
+          if (-not (Test-Path -LiteralPath $exitReceipt)) {
+            @{
+              suite = '${{ matrix.suite }}'
+              commit = '${{ github.sha }}'
+              pr_head = $env:PR_HEAD_SHA
+              run_id = '${{ github.run_id }}'
+              run_attempt = '${{ github.run_attempt }}'
+              native_exit_code = $null
+              status = 'no-native-exit'
+              step_outcome = $env:SUITE_OUTCOME
+              log_max_size = $env:DOCKER_LOG_MAX_SIZE
+              log_max_files = [int]$env:DOCKER_LOG_MAX_FILES
+            } | ConvertTo-Json -WarningAction Stop | Set-Content -Encoding UTF8 $exitReceipt
+          }
+          $names = docker ps -a --format '{{.Names}}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($names -contains $env:TEST_CONTAINER) {
+            $outLog = Join-Path $evidence 'container-output.log'
+            $errLog = Join-Path $evidence 'container-stderr.log'
+            $logArgs = @('logs', $env:TEST_CONTAINER)
+            $logs = Start-Process -FilePath 'docker' -ArgumentList $logArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+            if ($logs.ExitCode -ne 0) { throw "Docker log collection failed ($($logs.ExitCode))" }
+            Write-Host "out_bytes=$((Get-Item -LiteralPath $outLog).Length) err_bytes=$((Get-Item -LiteralPath $errLog).Length)"
+          }
       - name: Remove and verify the owned test container and image
         if: always()
         timeout-minutes: 2
