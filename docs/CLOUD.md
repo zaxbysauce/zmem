@@ -373,6 +373,12 @@ quarantine, deletion-map, and staging files are operator-owned disposable
 artifacts; canonical SQLite rows remain the retention authority. SQLite capture
 purge does not delete operator-owned published export folders. Consumers must
 reject a directory without a valid final manifest.
+The exporter records detached quarantine cleanup before publishing and removes
+the retired files after releasing SQLite writer admission. If cleanup fails after
+publication, the command reports an error and leaves the completed manifest in
+place. A subsequent confirmed export to the same directory retries cleanup under
+the output lock before reading source data, including after a process interruption.
+Doctor can still report staging residue when no export is retried.
 The exporter bounds work at 10,000 source captures by default; operators can
 set ZMEM_TRAINING_MAX_ROWS to a lower positive limit. Exceeding the limit
 fails before publication and leaves no new manifest.

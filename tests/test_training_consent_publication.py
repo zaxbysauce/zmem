@@ -223,6 +223,78 @@ def test_permission_denied_detach_can_replace_empty_quarantine():
         assert manifest["snapshot_id"] == "next"
 
 
+def test_retired_quarantine_cleanup_failure_is_reported_and_retried():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        case._seed_capture(capture_id=str(UUID(int=22)))
+        destination = case._path_root / "dataset"
+
+        def write(snapshot_id, output=destination):
+            return exporter.write_training_views(
+                case.conn, out_dir=str(output), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+            )
+
+        write("previous")
+        old_quarantine = destination / "quarantine"
+        old_quarantine.mkdir()
+        (old_quarantine / "prior-generation.marker").write_bytes(b"prior quarantine")
+        original_rmtree = shutil.rmtree
+
+        def deny_retired_cleanup(path, *args, **kwargs):
+            if (Path(path) / "prior-quarantine").is_dir():
+                assert not case.conn.in_transaction
+                if not kwargs.get("ignore_errors"):
+                    raise PermissionError("injected detached tree cleanup failure")
+                return
+            return original_rmtree(path, *args, **kwargs)
+
+        with patch.object(exporter.shutil, "rmtree", side_effect=deny_retired_cleanup):
+            with unittest.TestCase().assertRaisesRegex(
+                exporter.TrainingExportError, "published.*cleanup is pending"
+            ):
+                write("published")
+
+        manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["snapshot_id"] == "published"
+        assert not old_quarantine.exists()
+        (pending,) = case._path_root.glob(".training-cleanup-*.pending")
+        (retired,) = case._path_root.glob(".training-staging-*")
+        assert (retired / "prior-quarantine" / "prior-generation.marker").is_file()
+
+        write("other", case._path_root / "other")
+        assert retired.exists() and pending.exists()
+
+        write("published")
+        assert not retired.exists() and not pending.exists()
+        assert not case.conn.in_transaction
+
+
+def test_recovery_does_not_remove_an_unrelated_staging_directory():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        case._seed_capture(capture_id=str(UUID(int=23)))
+        destination = case._path_root / "dataset"
+        unrelated = case._path_root / ".training-staging-other"
+        unrelated.mkdir()
+        (unrelated / "keep").write_bytes(b"unrelated")
+        key = exporter.hashlib.sha256(
+            exporter.os.fsencode(exporter.os.path.normcase(str(destination.resolve())))
+        ).hexdigest()[:24]
+        pending = case._path_root / f".training-cleanup-{key}.pending"
+        pending.write_text(unrelated.name, encoding="ascii")
+
+        with unittest.TestCase().assertRaisesRegex(
+            exporter.TrainingExportError, "invalid training cleanup target"
+        ):
+            exporter.write_training_views(
+                case.conn, out_dir=str(destination), namespace="project:demo",
+                snapshot_id="never-published", reviewer_confirmed=True,
+            )
+        assert (unrelated / "keep").read_bytes() == b"unrelated"
+        assert pending.exists()
+        assert not destination.exists()
+        assert not case.conn.in_transaction
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(unittest.FunctionTestCase(check) for check in (
         test_metadata_only_acknowledgement_does_not_confer_consent,
@@ -230,5 +302,7 @@ if __name__ == "__main__":
         test_old_quarantine_cleanup_does_not_hold_sqlite_writer_admission,
         test_quarantine_detach_failure_preserves_previous_generation,
         test_permission_denied_detach_can_replace_empty_quarantine,
+        test_retired_quarantine_cleanup_failure_is_reported_and_retried,
+        test_recovery_does_not_remove_an_unrelated_staging_directory,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

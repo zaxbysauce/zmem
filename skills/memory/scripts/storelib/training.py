@@ -15,6 +15,7 @@ import math
 import os
 import shutil
 import sqlite3
+import stat
 import struct
 import tempfile
 import threading
@@ -1286,6 +1287,34 @@ def _bind_export_snapshot(conn: sqlite3.Connection, *, snapshot_id: str,
         raise
 
 
+def _recover_training_cleanup(marker: Path, staging_prefix: str) -> None:
+    """Remove the exact staged tree recorded under the output lock."""
+    try:
+        marker_info = marker.lstat()
+    except FileNotFoundError:
+        return
+    if (not stat.S_ISREG(marker_info.st_mode)
+            or getattr(marker_info, "st_file_attributes", 0) & 0x400):
+        raise TrainingExportError("invalid training cleanup marker")
+    with marker.open("rb") as stream:
+        name = stream.read(128).decode("ascii", errors="replace")
+    suffix = name.removeprefix(staging_prefix)
+    if (suffix == name or not 1 <= len(suffix) <= 32 or not suffix.isascii()
+            or not all(ch.isalnum() or ch in "_-" for ch in suffix)):
+        raise TrainingExportError("invalid training cleanup target")
+    staging = marker.parent / name
+    try:
+        staging_info = staging.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if (not stat.S_ISDIR(staging_info.st_mode)
+                or getattr(staging_info, "st_file_attributes", 0) & 0x400):
+            raise TrainingExportError("invalid training cleanup directory")
+        shutil.rmtree(staging)
+    marker.unlink()
+
+
 def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                                    namespace: str | None, snapshot_id: str,
                                    reviewer_confirmed: bool = False,
@@ -1308,6 +1337,13 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
         raise TrainingExportError(
             "training export requires a connection without an active transaction"
         )
+    destination = Path(out_dir).resolve()
+    destination_key = hashlib.sha256(
+        os.fsencode(os.path.normcase(str(destination)))
+    ).hexdigest()[:24]
+    staging_prefix = f".training-staging-{destination_key}-"
+    pending_cleanup = destination.parent / f".training-cleanup-{destination_key}.pending"
+    _recover_training_cleanup(pending_cleanup, staging_prefix)
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -1336,8 +1372,6 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             conn.commit()
             read_transaction_started = False
         sft_schema, preference_schema = _parquet_schemas(pa)
-        destination = Path(out_dir).resolve()
-        destination.parent.mkdir(parents=True, exist_ok=True)
         embedding_model, embedding_revision = _embedding_identity()
         binding_sha256 = hashlib.sha256(_json_bytes({
             "destination": os.path.normcase(str(destination)),
@@ -1355,8 +1389,12 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             "embedding_model": embedding_model,
             "embedding_revision": embedding_revision,
         })).hexdigest()
-        staging = Path(tempfile.mkdtemp(prefix=".training-staging-", dir=str(destination.parent)))
+        staging = Path(tempfile.mkdtemp(prefix=staging_prefix, dir=destination.parent))
+        cleanup_recorded = False
+        published = False
         try:
+            staged_cleanup = staging / "cleanup-pending"
+            staged_cleanup.write_text(staging.name, encoding="ascii")
             _write_parquet(staging / "sft-000.parquet", sft_rows, sft_schema, pa, pq)
             _write_parquet(staging / "preferences-000.parquet", preference_rows,
                            preference_schema, pa, pq)
@@ -1474,6 +1512,10 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                 qdest = destination / "quarantine"
                 try:
                     if os.path.lexists(qdest):
+                        # Record the exact detached tree before the rename so
+                        # the next export can recover after an interruption.
+                        os.replace(staged_cleanup, pending_cleanup)
+                        cleanup_recorded = True
                         # Recursive staging cleanup runs after writer admission.
                         try:
                             os.replace(qdest, staging / "prior-quarantine")
@@ -1497,11 +1539,23 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                     os.replace(staging / "quarantine", qdest)
                     os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
                 os.replace(staging / "manifest.json", destination / "manifest.json")
+                published = True
             finally:
                 # The publication transaction makes no database changes.
                 conn.rollback()
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            if cleanup_recorded:
+                try:
+                    _recover_training_cleanup(pending_cleanup, staging_prefix)
+                except (OSError, TrainingExportError) as exc:
+                    # Preserve an earlier publication failure. The durable
+                    # cleanup marker remains available for the next invocation.
+                    if published:
+                        raise TrainingExportError(
+                            "training export published but prior quarantine cleanup is pending"
+                        ) from exc
+            else:
+                shutil.rmtree(staging, ignore_errors=True)
         return {
             "sft_count": len(sft_rows),
             "preference_count": len(preference_rows),
