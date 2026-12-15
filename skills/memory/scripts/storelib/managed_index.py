@@ -206,6 +206,22 @@ def _digest(content: str) -> bytes:
     return hashlib.sha256(content.encode("utf-8")).digest()
 
 
+def _index_document(conn, ident, content):
+    """Bind the staged digest to both the raw row and its pointer identity."""
+    raw = _digest(content)
+    if (len(content) > 16384 or not content.startswith('{"date":')
+            or '"logical_id":"knowledge:' not in content):
+        return raw, content
+    from storelib.knowledge import pointer_document
+    ref = conn.execute(
+        "SELECT substr(source_ref,1,512) FROM memory WHERE id=?", (ident,)
+    ).fetchone()[0]
+    document = pointer_document(content, ref)
+    if document == content:
+        return raw, content
+    return hashlib.sha256(raw + _digest(document)).digest(), document
+
+
 def _source_row(conn: sqlite3.Connection, ident: str, vector_bytes: int, transfer_limit: int):
     # These checks and the read share one SQLite read transaction. In UTF-16,
     # the transfer is bounded to at most twice the limit in database bytes;
@@ -272,7 +288,8 @@ def _baseline(conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, c
                 if staged_rows and (staged_rows >= batch_limit or staged_bytes + used > MAX_STAGE_BYTES):
                     stage.commit()
                     staged_rows = staged_bytes = 0
-                stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, _digest(content)))
+                digest, _ = _index_document(conn, ident, content)
+                stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, digest))
                 staged_rows += 1
                 staged_bytes += used
         if stage is not None:
@@ -302,7 +319,7 @@ def _next_stage(stage, after):
         cursor.close()
 
 
-def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
+def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch, *, managed):
     """Commit each bounded inference batch privately, never in the live store."""
     utf16 = conn.execute("PRAGMA encoding").fetchone()[0].upper().startswith("UTF-16")
     transfer_limit = MAX_STAGE_BYTES * (2 if utf16 else 1)
@@ -321,9 +338,10 @@ def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
                 if batch and used_bytes + used > MAX_STAGE_BYTES:
                     del content
                     break
-                if _digest(content) != digest:
+                current, document = _index_document(conn, ident, content)
+                if current != digest:
                     raise ManagedIndexError("managed rebuild source changed; retry")
-                batch.append((ident, content))
+                batch.append((ident, document if managed else content))
                 used_bytes += used
                 after = ident
             conn.commit()
@@ -469,7 +487,7 @@ def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db
             if len(ident.encode("utf-8")) + len(content.encode("utf-8")) + vector_bytes > MAX_STAGE_BYTES:
                 raise ManagedIndexError("managed rebuild source changed; retry")
             saved = stage.execute("SELECT digest FROM staged WHERE id=?", (ident,)).fetchone()
-            if saved is None or _digest(content) != saved[0]:
+            if saved is None or _index_document(conn, ident, content)[0] != saved[0]:
                 raise ManagedIndexError("managed rebuild source changed; retry")
         native = _replace_space_layout(
             conn, target_dim=target_dim, marker=marker, managed=managed,
@@ -540,7 +558,7 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
                 stage_directory)
             if dry_run:
                 return count
-            _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch)
+            _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch, managed=managed)
             _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
                      target_dim, marker, managed, profile, vec_create_sql, bump_generation, cleanup_stage)
             return count

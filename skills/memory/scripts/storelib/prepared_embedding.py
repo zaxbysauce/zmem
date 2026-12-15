@@ -176,6 +176,7 @@ def prepare_nested_embedding(content: str, *, embeddings_module) -> PreparedEmbe
 
 def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER,
                       allow_worker: bool = True, allow_legacy_blank: bool = False,
+                      knowledge_ref: str | None = None,
                       inference_lease: _LocalInferenceLease | None = None) -> PreparedEmbedding:
     """Prepare a vector outside SQL; absent or checksum-rejected installs may degrade.
 
@@ -210,7 +211,11 @@ def prepare_embedding(conn, content: str, *, embeddings_module=_DEFAULT_EMBEDDER
                 local = (provider.backend.device != "remote" or
                          (provider.fallback is not None and provider.fallback.device != "remote"))
                 with _LocalInferenceLease() if local and inference_lease is None else nullcontext():
-                    vector = pack_vector(run(provider, "document", [content])[0])
+                    document = content
+                    if knowledge_ref:
+                        from storelib.knowledge import pointer_document
+                        document = pointer_document(content, knowledge_ref)
+                    vector = pack_vector(run(provider, "document", [document])[0])
             except VectorPreparationUnavailable:
                 status = {"available": False, "reason": "local_inference_lease_unavailable"}
             except ProviderError:
