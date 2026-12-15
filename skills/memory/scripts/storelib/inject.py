@@ -1958,13 +1958,11 @@ def selective_inject_filter(
 ) -> Any:
     """Store-side twin of the hook selective-inject gate (issue #58, 3.8; #114).
 
-    Issue spec: tighten ONLY ``signal=none`` (the agent's self-opinion) to
-    ``gate_none_floor`` (default 0.4). Every GROUNDED signal
-    (test/compile/lint/reviewer/user) passes at the prompt floor (default
-    0.25). Semantics are byte-identical to the hook body's
-    ``_selective_inject_filter`` so the ``--for-injection`` lane (issue #114)
-    applies the same decision the hook used to apply after the subprocess
-    returned — one gate, one source of truth, counted before the write.
+    Grounded signals use the prompt floor (default 0.25). Rows with
+    ``signal=none`` normally require ``gate_none_floor`` (default 0.4).
+    With both confidence floors at their implicit defaults, a verified
+    knowledge reference may also qualify through a positive cosine match
+    meeting the semantic floor. Its confidence and taint stay unchanged.
 
     Issue #113: rows may also carry per-lane relevance values
     (``_rel_lex`` / ``_rel_cos`` / ``_rel_ent``). The floors are DISJUNCTIVE
@@ -2002,6 +2000,15 @@ def selective_inject_filter(
     ``below-relevance`` ("nothing relevant") from ``below-bar`` ("nothing
     trusted"). The default branch stays a 2-tuple.
     """
+    # A verified reference can be useful without endorsing the note's claims.
+    # Respect operator and caller overrides, including explicit tighter floors.
+    allow_references = (
+        floor is None and gate_none_floor is None
+        and getattr(_schema_meta, "INJECT_FLOOR_PROMPT_ENV",
+                    "ZMEM_INJECT_FLOOR_PROMPT") not in os.environ
+        and getattr(_schema_meta, "INJECT_FLOOR_GATE_NONE_ENV",
+                    "ZMEM_INJECT_FLOOR_GATE_NONE") not in os.environ
+    )
     if floor is None or gate_none_floor is None or grounded_signals is None:
         c_floor, c_gate_none, c_grounded = _gate_constants()
         floor = c_floor if floor is None else floor
@@ -2036,6 +2043,17 @@ def selective_inject_filter(
         sig = (r.get("signal") or "none").lower()
         if sig == "none":
             trusted = conf >= gate_none_floor
+            if not trusted and allow_references and r.get("tags"):
+                # Require measured semantic relevance even when another lane
+                # passes. Missing or malformed metadata cannot grant admission.
+                cosine = r.get("_rel_cos")
+                if (type(cosine) in (int, float) and 0 < cosine <= 1
+                        and len(lane_floors) >= 2 and cosine >= lane_floors[1]
+                        and not r.get("prompt_injection_risk")
+                        and all(k in r for k in ("type", "source_ref", "content",
+                                                 "taint", "signal", "confidence"))):
+                    from storelib.recall import _verified_knowledge_hit
+                    trusted = _verified_knowledge_hit(r)
         elif sig in grounded_signals:
             trusted = conf >= floor
         else:

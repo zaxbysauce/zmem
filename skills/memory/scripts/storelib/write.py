@@ -1869,6 +1869,8 @@ def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode
         content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
     )
     options = {} if inference_lease is None else {"inference_lease": inference_lease}
+    if source_ref and source_ref.startswith("knowledge:"):
+        options["knowledge_ref"] = source_ref
     return prepare_embedding(conn, content, embeddings_module=_embeddings,
                              allow_worker=allow_worker, **options)
 
