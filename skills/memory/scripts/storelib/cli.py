@@ -3239,6 +3239,22 @@ def _append_hermes_query_ring(payload: dict[str, object]) -> None:
     except Exception:
         pass
 
+_STOP_REF_V1 = "session-stop:v1:"
+
+
+def _versioned_stop_session(source_ref: str) -> str:
+    """Extract the session from a canonical length-prefixed Stop reference."""
+    if not source_ref.startswith(_STOP_REF_V1):
+        return ""
+    length, _, remainder = source_ref[len(_STOP_REF_V1):].partition(":")
+    if not (1 <= len(length) <= 6 and length.isascii() and length.isdecimal()):
+        return ""
+    size = int(length)
+    if 0 < size < len(remainder) and str(size) == length and remainder[size] == ":":
+        return remainder[:size]
+    return ""
+
+
 def _session_write_marker(session_ref: str) -> None:
     """Best-effort `<sha256(sid)[:32]>.wrote` stamp for issue #398.
 
@@ -3257,6 +3273,8 @@ def _session_write_marker(session_ref: str) -> None:
     sid = ""
     if session_ref and session_ref.startswith("session:"):
         sid = session_ref[len("session:"):].split(":", 1)[0]
+    elif session_ref:
+        sid = _versioned_stop_session(session_ref)
     if not sid:
         sid = os.environ.get("ZMEM_SESSION", "")
     if not sid:
@@ -3379,17 +3397,20 @@ def _closeout_marker_ts(path: str) -> float:
         return 0.0
 
 
-_CLOSEOUT_SESSION_MATCH = "(source_ref COLLATE BINARY = ? OR instr(source_ref, ?) = 1)"
+_CLOSEOUT_SESSION_MATCH = (
+    "(source_ref COLLATE BINARY = ? OR instr(source_ref, ?) = 1"
+    " OR instr(source_ref, ?) = 1)"
+)
 
 
-def _closeout_session_refs(session_id: str) -> tuple[str, str]:
+def _closeout_session_refs(session_id: str) -> tuple[str, str, str]:
     ref = f"session:{session_id}"
-    return ref, ref + ":"
+    return ref, ref + ":", f"{_STOP_REF_V1}{len(session_id)}:{session_id}:"
 
 
 def _closeout_unreviewed_rows(session_id: str, since_ts: float) -> list:
-    """Live memory rows attributed to this session (source_ref shaped
-    `session:<sid>` or `session:<sid>:…`) ingested after ``since_ts`` and
+    """Live memory rows attributed to this session by a legacy or versioned
+    Stop source ref, ingested after ``since_ts`` and
     not superseded. Read-only against the store; a MISSING store file
     means no rows (a store that exists but cannot be read is reported as
     an error row — the gate fails closed on it)."""

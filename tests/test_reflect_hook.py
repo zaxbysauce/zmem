@@ -23,6 +23,7 @@ test FAILS rather than silently passing."""
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import ast
 import json
 import os
 import shutil
@@ -135,6 +136,44 @@ def _seed_reflection_wal(writer, source_ref):
     writer.commit()
 
 
+class TestStopSourceRefFraming(unittest.TestCase):
+    def test_local_key_formula_matches_hub(self):
+        hub = REPO_ROOT / "hermes-plugin" / "server" / "mcp_server.py"
+        tool = next(
+            node for node in ast.walk(ast.parse(hub.read_text(encoding="utf-8")))
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "stop_evidence"
+        )
+        ref_index = next(
+            index for index, node in enumerate(tool.body)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "source_ref"
+                    for target in node.targets)
+        )
+        hub_formula = [ast.dump(node) for node in tool.body[ref_index:ref_index + 2]]
+        for hook in ("zmem-reflect.sh", "zmem-subagent-reflect.sh"):
+            with self.subTest(hook=hook):
+                script = (REPO_ROOT / "hooks" / hook).read_text(encoding="utf-8")
+                start = script.index("def _stop_source_ref(sid, aid):")
+                end = script.index("\n\n", start)
+                local_formula = ast.parse(script[start:end]).body[0].body
+                self.assertEqual([ast.dump(node) for node in local_formula[:2]], hub_formula)
+
+                # The local hooks short-circuit on an empty session but their
+                # key helper still matches the remote representation.
+                local = {}
+                exec(compile(script[start:end], hook, "exec"), local)
+                for sid, aid, expected in (
+                    ("", "", "session:"),
+                    ("g", "", "session:g"),
+                    ("g:agent:a", "", "session-stop:v1:9:g:agent:a:"),
+                    ("g", "a", "session-stop:v1:1:g:a"),
+                    ("left:middle", "right", "session-stop:v1:11:left:middle:right"),
+                    ("left", "middle:right", "session-stop:v1:4:left:middle:right"),
+                    ("é:猫", "agent", "session-stop:v1:3:é:猫:agent"),
+                ):
+                    self.assertEqual(local["_stop_source_ref"](sid, aid), expected)
+
+
 class TestReflectHookMessaging(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -183,6 +222,48 @@ class TestReflectHookMessaging(unittest.TestCase):
             writer.execute(
                 "INSERT INTO memory VALUES (?, ?, ?, ?)",
                 ("project:hooktest", "lesson", "session:hooktest", None),
+            )
+            writer.commit()
+            code, output = self._run_rc("zmem-reflect.sh", env)
+            self.assertEqual(code, 0)
+            self.assertIn("<<<ZMEM_JSON>>>{}<<<END>>>", output)
+            self.assertEqual(_extract_ctx(output), {})
+
+    def test_colon_parent_lesson_key_ignores_legacy_collision(self):
+        if not _BASH:
+            self.skipTest("no bash")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        transcript = _write_transcript(_rejection("t1", "Edit", "preserve this parent"))
+        self.addCleanup(os.remove, transcript)
+        store = os.path.join(self.tmp, "store.sqlite")
+        session_id = "hooktest:agent:agent-1"
+        legacy_source = "session:" + session_id
+        parent_source = "session-stop:v1:22:hooktest:agent:agent-1:"
+        env = {
+            "ZMEM_STORE": store, "ZMEM_TRANSCRIPT": transcript,
+            "ZMEM_SESSION": session_id,
+        }
+        with closing(sqlite3.connect(store)) as writer:
+            _seed_reflection_wal(writer, parent_source)
+            writer.executemany(
+                "INSERT INTO memory VALUES (?, ?, ?, ?)",
+                [
+                    ("project:hooktest", "lesson", legacy_source, None),
+                    ("project:hooktest", "lesson",
+                     "session-stop:v1:8:hooktest:agent-1", None),
+                ],
+            )
+            writer.commit()
+            self.assertGreater(os.path.getsize(store + "-wal"), 32)
+
+            code, output = self._run_rc("zmem-reflect.sh", env)
+            self.assertEqual(code, 0)
+            message = _extract_ctx(output).get("additionalContext", "")
+            self.assertIn(parent_source, message, "legacy collision suppressed the parent")
+
+            writer.execute(
+                "INSERT INTO memory VALUES (?, ?, ?, ?)",
+                ("project:hooktest", "lesson", parent_source, None),
             )
             writer.commit()
             code, output = self._run_rc("zmem-reflect.sh", env)
@@ -410,12 +491,25 @@ class TestReflectHookMessaging(unittest.TestCase):
         }
         sidecar_path = ring / "deadbeef.json"
         sidecar_path.write_text(json.dumps(sidecar) + "\n", encoding="utf-8")
+        anonymous_path = ring / "missing-agent.json"
+        anonymous_path.write_text(json.dumps({
+            "session": "hooktest",
+            "source_ref": "session:hooktest:agent:unverifiable",
+            "count": 1,
+            "tool_summary": "1=Read",
+            "details": ["a pending anonymous failure"],
+            "created": _recent_sidecar_created(),
+        }) + "\n", encoding="utf-8")
         raw = self._run("zmem-reflect.sh", {})  # clean main-agent transcript
         ctx = _extract_ctx(raw)
         msg = ctx.get("additionalContext", "")
         self.assertIn("agent-777", msg, msg)
-        self.assertIn("session:hooktest:agent:agent-777", msg, msg)
+        self.assertIn("session-stop:v1:8:hooktest:agent-777", msg, msg)
         self.assertIn("2 failure(s)", msg, msg)
+        self.assertIn("a pending anonymous failure", msg, msg)
+        self.assertIn("session:hooktest>", msg, msg)
+        self.assertNotIn("unverifiable", msg, msg)
+        self.assertFalse(anonymous_path.exists(), "anonymous sidecar must be consumed")
         # PRR-001: the stored rejection reason surfaces in the parent prompt.
         self.assertIn("leave the schema alone", msg, msg)
         self.assertFalse(sidecar_path.exists(), "sidecar must be consumed")
@@ -619,13 +713,21 @@ class TestSubagentReflectMessaging(unittest.TestCase):
         self.addCleanup(os.remove, transcript)
         store = os.path.join(self.tmp, "store.sqlite")
         env = {"ZMEM_STORE": store, "ZMEM_AGENT_TRANSCRIPT": transcript}
-        source_ref = "session:hooktest:agent:agent-1"
+        source_ref = "session-stop:v1:8:hooktest:agent-1"
         with closing(sqlite3.connect(store)) as writer:
             _seed_reflection_wal(writer, source_ref)
+            writer.execute(
+                "INSERT INTO memory VALUES (?, ?, ?, ?)",
+                ("project:hooktest", "lesson", "session:hooktest:agent:agent-1", None),
+            )
+            writer.commit()
+            self.assertGreater(os.path.getsize(store + "-wal"), 32)
             code, raw, _ = self._run_checked(env)
             self.assertEqual(code, 0)
             self.assertIn("<<<ZMEM_JSON>>>{}<<<END>>>", raw)
-            [(sidecar, handoff)] = self._sidecars()
+            pending = self._sidecars()
+            self.assertEqual(len(pending), 1, "legacy collision suppressed the named handoff")
+            [(sidecar, handoff)] = pending
             self.assertEqual(handoff["source_ref"], source_ref)
             sidecar.unlink()
 
@@ -683,7 +785,7 @@ class TestSubagentReflectMessaging(unittest.TestCase):
             _, obj = cars[0]
             self.assertEqual(obj.get("session"), "hooktest")
             self.assertEqual(obj.get("agent_id"), "agent-1")
-            self.assertEqual(obj.get("source_ref"), "session:hooktest:agent:agent-1")
+            self.assertEqual(obj.get("source_ref"), "session-stop:v1:8:hooktest:agent-1")
             self.assertEqual(obj.get("count"), 0)
             self.assertIn("leave the schema alone", obj.get("rejections", ""))
         finally:

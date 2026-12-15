@@ -3443,6 +3443,9 @@ content/tags scanning is unchanged. The write result carries a structured
 `source_ref_allowlisted` warning so the relaxation is visible. The hub
 formats versioned Stop refs as `session-stop:v1:<session length>:<session>:<agent>`
 so the identifiers remain distinct and credential scanning sees their raw text.
+Local Stop and SubagentStop use the same format and derive pending handoff refs
+from session and agent metadata. Colon-free parent refs keep their session form.
+Previously ambiguous refs can result in one fresh capture.
 
 ### Capture policy and quarantine (issue #180)
 

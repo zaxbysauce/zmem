@@ -17,7 +17,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and Hermes proceeds without a confirmed prior lesson. Remote Stop capture
   preserves reports without a session ID and uses length-prefixed
   `session-stop:v1:` refs where legacy delimiters could confuse parent and
-  subagent reports.
+  subagent reports. Local Stop and SubagentStop use the same keys as the hub
+  and translate pending handoffs before rendering them. Historical ambiguous
+  references can lead to one fresh capture under the new key. Closeout
+  attributes versioned references to the full session ID.
 
 - Knowledge captures verify generated embeddings against an existing vector
   index before commit. If that index cannot load, capture, advance and relink
