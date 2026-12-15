@@ -6,6 +6,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PIP_DISABLE_PIP_VE
     NODE_SHA256=7c93e9d92bf68c07182b471aa187e35ee6cd08ef0f24ab060dfff605fcc1c57c `
     npm_config_cache=C:\npm-cache
 # The documented model-absent and embedding drivers require Bash, not BusyBox ash.
+# VC++ runtime (pinned): onnxruntime's pybind extension needs msvcp140/vcruntime140_1,
+# which the Server Core python image does not ship.
+RUN Invoke-WebRequest -UseBasicParsing 'https://download.visualstudio.microsoft.com/download/pr/3d45ef10-4d79-4d96-ba6f-3b0615ee9602/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe' -OutFile C:\Tools\vc_redist.exe; `
+    if ((Get-FileHash C:\Tools\vc_redist.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b') { throw 'VC redist digest mismatch' }; `
+    $p = Start-Process -FilePath C:\Tools\vc_redist.exe -ArgumentList '/install','/quiet','/norestart' -Wait -PassThru; `
+    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "VC redist install failed: $($p.ExitCode)" }; `
+    Remove-Item -LiteralPath C:\Tools\vc_redist.exe -Force
+
 RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\venv,C:\npm-cache,C:\evidence | Out-Null; `
     Invoke-WebRequest -UseBasicParsing $env:NODE_URL -OutFile C:\Tools\node.zip; `
     if ((Get-FileHash C:\Tools\node.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:NODE_SHA256) { throw 'Node digest mismatch' }; `
