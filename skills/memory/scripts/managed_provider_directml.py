@@ -22,6 +22,9 @@ class _SequentialSession:
     def get_inputs(self):
         return self._session.get_inputs()
 
+    def get_outputs(self):
+        return self._session.get_outputs()
+
     def run(self, output_names, feed):
         with self._run_lock:
             return self._session.run(output_names, feed)

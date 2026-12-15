@@ -103,6 +103,33 @@ def test_directml_requires_active_gpu_provider(monkeypatch, active):
         assert compiled.run(None, {"input_ids": [1, 2]}) == [[1, 2]]
 
 
+def test_directml_decoder_embedding_requests_hidden_state(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import managed_provider_local as local
+    from managed_provider_directml import _SequentialSession
+
+    def run(names, feed):
+        assert names == ["last_hidden_state"]
+        assert "past_key_values.0.key" in feed
+        return [[[3.0, 4.0]]]
+
+    session = _SequentialSession(SimpleNamespace(
+        get_outputs=lambda: [SimpleNamespace(name="last_hidden_state")],
+        run=run,
+    ))
+    monkeypatch.setattr(local, "_load", lambda *args, **kwargs: (session, None))
+    monkeypatch.setattr(local, "_build_feed", lambda *args, **kwargs: (
+        {"past_key_values.0.key": np.empty((1, 1, 0, 1))}, np.ones((1, 1)),
+    ))
+    vectors = local.run_local(
+        model_file="model.onnx", tokenizer_file="tokenizer.json",
+        model_sha256="a" * 64, tokenizer_sha256="b" * 64,
+        device="directml", max_tokens=16, pooling="last", dimensions=2,
+        kind="query", inputs=["find memory"],
+    )
+    assert vectors[0] == pytest.approx([0.6, 0.8])
+
+
 def test_embed_refuses_provider_replaced_after_space_check(monkeypatch):
     import embeddings
 

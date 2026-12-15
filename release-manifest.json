@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2d009fe5ba06184dcd5f859945428532549a769db69ac6fc177944f1961cfcf6",
+  "digest": "6417198733c303c916163ea47178bcc298af298aae890314b7119edd5857b140",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -145,7 +145,7 @@
     "skills/memory/scripts/knowledge/policy.py": "6e12b46f1459c11ce195d4f5585aa1b7db058f42031935b17e929cc199724364",
     "skills/memory/scripts/knowledge/workflow.py": "8f1bc9c22420680f1a6a9088a5515b5110257cff4a4d71f4c2227fc551bec261",
     "skills/memory/scripts/managed_provider.py": "944eb5ce2a352c2fe19a4e879439e703d98c69ca5572542452d3224a77c07836",
-    "skills/memory/scripts/managed_provider_directml.py": "62e736be58f762927334793de673a0f2878ca7428e1d6ffbb02c3fd15dfe0943",
+    "skills/memory/scripts/managed_provider_directml.py": "32b99c6dff9bb1787a7b39ade74ce18868c18e812c9934c1f0085bb15bf9d8f8",
     "skills/memory/scripts/managed_provider_http.py": "b61211b16e4a320f5ca52bb36d7fd28a74af38ab2218926e3742704e284ddbdf",
     "skills/memory/scripts/managed_provider_local.py": "f70220b999b9f7a65479674a1fd8222bc9c25254c9fe9af4500db988e6d1f8f8",
     "skills/memory/scripts/opencode_bridge.py": "b945c288d762b0a531e65a8897d46661284565f3195c545d46b64f3238a63f12",
