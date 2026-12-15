@@ -35,6 +35,7 @@ def test_directml_missing_isolated_runtime_does_not_import_ambient_ort(tmp_path,
     monkeypatch.syspath_prepend(str(ambient))
     monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
     try:
+        directory_times = selected.stat()
         with pytest.raises(directml.LocalProviderError):
             directml.load_onnxruntime(str(selected))
         assert "onnxruntime" not in sys.modules
@@ -42,6 +43,7 @@ def test_directml_missing_isolated_runtime_does_not_import_ambient_ort(tmp_path,
         package = selected / "onnxruntime"
         package.mkdir()
         (package / "__init__.py").write_text("device = 'directml'\n", encoding="utf-8")
+        os.utime(selected, ns=(directory_times.st_atime_ns, directory_times.st_mtime_ns))
         assert directml.load_onnxruntime(str(selected)).device == "directml"
     finally:
         sys.modules.pop("onnxruntime", None)
