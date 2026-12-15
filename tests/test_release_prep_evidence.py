@@ -246,11 +246,13 @@ def test_release_prep_check_only_help_and_working_tree_contract():
 
 def test_release_prep_standalone_invocation_without_pythonpath(tmp_path):
     """R4: the documented `python scripts/release_prep.py` invocation must
-    resolve repository modules without an ambient PYTHONPATH."""
+    resolve repository modules without an ambient PYTHONPATH.  `-I` (isolated
+    mode) removes both PYTHONPATH and the implicit script-root import path, so
+    the child proves the script inserts the repository root itself."""
     env = _scratch_env(tmp_path)
     env.pop("PYTHONPATH", None)
     prep = ROOT / "scripts" / "release_prep.py"
-    run = _run([sys.executable, "-X", "utf8", str(prep), "--check-only"],
+    run = _run([sys.executable, "-I", "-X", "utf8", str(prep), "--check-only"],
                cwd=ROOT, env=env, timeout=120)
     combined = (run.stdout or "") + (run.stderr or "")
     assert "ModuleNotFoundError" not in combined and "ImportError: cannot import name" not in combined, combined[-2000:]
