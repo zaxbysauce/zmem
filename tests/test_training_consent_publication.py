@@ -295,6 +295,73 @@ def test_recovery_does_not_remove_an_unrelated_staging_directory():
         assert not case.conn.in_transaction
 
 
+def test_persistent_retired_cleanup_does_not_block_new_generation():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        capture_id = str(UUID(int=24))
+        case._seed_capture(capture_id=capture_id)
+        destination = case._path_root / "dataset"
+
+        def write(snapshot_id, quarantine_raw=False):
+            return exporter.write_training_views(
+                case.conn, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+                quarantine_raw=quarantine_raw,
+            )
+
+        write("previous", quarantine_raw=True)
+        (destination / "quarantine" / "old-generation.marker").write_bytes(b"old")
+        original_rmtree = shutil.rmtree
+
+        def deny_retired_cleanup(path, *args, **kwargs):
+            if (Path(path) / "prior-quarantine").is_dir():
+                assert not case.conn.in_transaction
+                if not kwargs.get("ignore_errors"):
+                    raise PermissionError("persistent retired cleanup failure")
+                return
+            return original_rmtree(path, *args, **kwargs)
+
+        with patch.object(exporter.shutil, "rmtree", side_effect=deny_retired_cleanup):
+            with unittest.TestCase().assertRaisesRegex(
+                exporter.TrainingExportError, "published.*cleanup is pending"
+            ):
+                write("generation-a", quarantine_raw=True)
+
+            (failed_stage,) = case._path_root.glob(".training-staging-*")
+            (destination / "quarantine" / "new-generation.marker").write_bytes(b"new")
+            revoke_training_capture(case.conn, capture_id, reason="operator withdrawal")
+            original_replace = exporter.os.replace
+
+            def deny_reuse_of_failed_stage(source, target):
+                if Path(source) == destination / "quarantine" and Path(target).parent == failed_stage:
+                    raise PermissionError("recorded staging directory is not writable")
+                return original_replace(source, target)
+
+            with patch.object(exporter.os, "replace", side_effect=deny_reuse_of_failed_stage):
+                with unittest.TestCase().assertRaisesRegex(
+                    exporter.TrainingExportError, "published.*cleanup is pending"
+                ):
+                    write("generation-b", quarantine_raw=False)
+            with unittest.TestCase().assertRaisesRegex(
+                exporter.TrainingExportError, "retry without --quarantine-raw"
+            ):
+                write("unavailable-quarantine", quarantine_raw=True)
+
+        manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["snapshot_id"] == "generation-b"
+        assert manifest["row_counts"]["sft"] == 0
+        assert not (destination / "quarantine").exists()
+        (pending,) = case._path_root.glob(".training-cleanup-*.pending")
+        retired = [case._path_root / name for name in pending.read_text(encoding="ascii").splitlines()]
+        assert len(retired) == 2 and failed_stage in retired
+        assert (failed_stage / "prior-quarantine" / "old-generation.marker").is_file()
+        assert any((path / "prior-quarantine" / "new-generation.marker").is_file() for path in retired)
+
+        write("generation-c")
+        assert not pending.exists()
+        assert all(not path.exists() for path in retired)
+        assert not case.conn.in_transaction
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(unittest.FunctionTestCase(check) for check in (
         test_metadata_only_acknowledgement_does_not_confer_consent,
@@ -304,5 +371,6 @@ if __name__ == "__main__":
         test_permission_denied_detach_can_replace_empty_quarantine,
         test_retired_quarantine_cleanup_failure_is_reported_and_retried,
         test_recovery_does_not_remove_an_unrelated_staging_directory,
+        test_persistent_retired_cleanup_does_not_block_new_generation,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

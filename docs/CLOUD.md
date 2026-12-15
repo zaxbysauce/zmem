@@ -378,7 +378,10 @@ the retired files after releasing SQLite writer admission. If cleanup fails afte
 publication, the command reports an error and leaves the completed manifest in
 place. A subsequent confirmed export to the same directory retries cleanup under
 the output lock before reading source data, including after a process interruption.
-Doctor can still report staging residue when no export is retried.
+If recursive deletion still fails, a newer export without `--quarantine-raw`
+can publish while the command continues to report pending cleanup. New
+quarantine dumps require the previous cleanup to finish. Doctor can still report
+staging residue when no export is retried.
 The exporter bounds work at 10,000 source captures by default; operators can
 set ZMEM_TRAINING_MAX_ROWS to a lower positive limit. Exceeding the limit
 fails before publication and leaves no new manifest.

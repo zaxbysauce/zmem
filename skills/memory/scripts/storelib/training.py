@@ -1287,32 +1287,46 @@ def _bind_export_snapshot(conn: sqlite3.Connection, *, snapshot_id: str,
         raise
 
 
-def _recover_training_cleanup(marker: Path, staging_prefix: str) -> None:
-    """Remove the exact staged tree recorded under the output lock."""
+def _recover_training_cleanup(
+    marker: Path, staging_prefix: str
+) -> list[tuple[Path, OSError]]:
+    """Retry recorded staging cleanup without confusing it with publication."""
     try:
         marker_info = marker.lstat()
     except FileNotFoundError:
-        return
+        return []
     if (not stat.S_ISREG(marker_info.st_mode)
             or getattr(marker_info, "st_file_attributes", 0) & 0x400):
         raise TrainingExportError("invalid training cleanup marker")
     with marker.open("rb") as stream:
-        name = stream.read(128).decode("ascii", errors="replace")
-    suffix = name.removeprefix(staging_prefix)
-    if (suffix == name or not 1 <= len(suffix) <= 32 or not suffix.isascii()
-            or not all(ch.isalnum() or ch in "_-" for ch in suffix)):
+        record = stream.read(256)
+    names = record.decode("ascii", errors="replace").splitlines()
+    if len(record) == 256 or not 1 <= len(names) <= 2 or len(set(names)) != len(names):
         raise TrainingExportError("invalid training cleanup target")
-    staging = marker.parent / name
-    try:
-        staging_info = staging.lstat()
-    except FileNotFoundError:
-        pass
-    else:
+    staging_paths = []
+    for name in names:
+        suffix = name.removeprefix(staging_prefix)
+        if (suffix == name or not 1 <= len(suffix) <= 32 or not suffix.isascii()
+                or not all(ch.isalnum() or ch in "_-" for ch in suffix)):
+            raise TrainingExportError("invalid training cleanup target")
+        staging = marker.parent / name
+        try:
+            staging_info = staging.lstat()
+        except FileNotFoundError:
+            continue
         if (not stat.S_ISDIR(staging_info.st_mode)
                 or getattr(staging_info, "st_file_attributes", 0) & 0x400):
             raise TrainingExportError("invalid training cleanup directory")
-        shutil.rmtree(staging)
-    marker.unlink()
+        staging_paths.append(staging)
+    pending = []
+    for staging in staging_paths:
+        try:
+            shutil.rmtree(staging)
+        except OSError as exc:
+            pending.append((staging, exc))
+    if not pending:
+        marker.unlink()
+    return pending
 
 
 def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
@@ -1343,7 +1357,11 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
     ).hexdigest()[:24]
     staging_prefix = f".training-staging-{destination_key}-"
     pending_cleanup = destination.parent / f".training-cleanup-{destination_key}.pending"
-    _recover_training_cleanup(pending_cleanup, staging_prefix)
+    pending = _recover_training_cleanup(pending_cleanup, staging_prefix)
+    if pending and quarantine_raw:
+        raise TrainingExportError(
+            "prior quarantine cleanup is pending; retry without --quarantine-raw to publish"
+        ) from pending[0][1]
     try:
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -1394,7 +1412,10 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
         published = False
         try:
             staged_cleanup = staging / "cleanup-pending"
-            staged_cleanup.write_text(staging.name, encoding="ascii")
+            staged_cleanup.write_text(
+                "\n".join([path.name for path, _ in pending] + [staging.name]),
+                encoding="ascii",
+            )
             _write_parquet(staging / "sft-000.parquet", sft_rows, sft_schema, pa, pq)
             _write_parquet(staging / "preferences-000.parquet", preference_rows,
                            preference_schema, pa, pq)
@@ -1499,6 +1520,10 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                         "training source changed after snapshot binding; retry with a new snapshot_id"
                     )
                 destination.mkdir(parents=True, exist_ok=True)
+                qdest = destination / "quarantine"
+                prior_quarantine_exists = os.path.lexists(qdest)
+                if prior_quarantine_exists and len(pending) >= 2:
+                    raise TrainingExportError("too many retired quarantine trees await cleanup")
                 # Hide the previous completion marker before changing public
                 # artifacts. Keep it available in case detaching quarantine fails
                 # before any public artifact changes.
@@ -1509,14 +1534,12 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                     if old_manifest.is_dir() and not old_manifest.is_symlink():
                         raise IsADirectoryError(old_manifest)
                     os.replace(old_manifest, prior_manifest)
-                qdest = destination / "quarantine"
                 try:
-                    if os.path.lexists(qdest):
-                        # Record the exact detached tree before the rename so
-                        # the next export can recover after an interruption.
+                    if prior_quarantine_exists:
+                        # Register the new staging tree independently of a
+                        # previous tree that might no longer be writable.
                         os.replace(staged_cleanup, pending_cleanup)
                         cleanup_recorded = True
-                        # Recursive staging cleanup runs after writer admission.
                         try:
                             os.replace(qdest, staging / "prior-quarantine")
                         except PermissionError as detach_error:
@@ -1546,7 +1569,7 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
         finally:
             if cleanup_recorded:
                 try:
-                    _recover_training_cleanup(pending_cleanup, staging_prefix)
+                    pending = _recover_training_cleanup(pending_cleanup, staging_prefix)
                 except (OSError, TrainingExportError) as exc:
                     # Preserve an earlier publication failure. The durable
                     # cleanup marker remains available for the next invocation.
@@ -1556,6 +1579,10 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                         ) from exc
             else:
                 shutil.rmtree(staging, ignore_errors=True)
+        if pending:
+            raise TrainingExportError(
+                "training export published but prior quarantine cleanup is pending"
+            ) from pending[0][1]
         return {
             "sft_count": len(sft_rows),
             "preference_count": len(preference_rows),

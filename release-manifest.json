@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "ee1d32314da365e87dbc6a718e61d2406c46b5392500196e890f048eebe72959",
+  "digest": "28f544d915186a4a1b7716cc4e8e44e56288a3cfcc151414a5618d90a9e37ba1",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -222,7 +222,7 @@
     "skills/memory/scripts/storelib/subject.py": "7325182a1cc4b2d3549a500f1254ab889391573c2af79470ba56886c2b3f307a",
     "skills/memory/scripts/storelib/sync.py": "5ecb40024384e6d39e3315f9ae9c4baa8630a7c00315358d4234d728638bd2a4",
     "skills/memory/scripts/storelib/temporal.py": "d687472bdc4d11b83f8ca248b0fecd3f21316397ac706d6b6cb82fcbedeab70c",
-    "skills/memory/scripts/storelib/training.py": "2d693b6c1246e27ec568e177fbf97bd61dff346cf715e440b8cabdc5b3372ad2",
+    "skills/memory/scripts/storelib/training.py": "1c37d08b854ac366b6af9b60fddfb24e25ed169d14b0dcee3e26c4298cb59048",
     "skills/memory/scripts/storelib/training_capture.py": "633e8ec5f50a94b1f635774f4222ad2f026e73722b882883e07d2c109e612181",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
