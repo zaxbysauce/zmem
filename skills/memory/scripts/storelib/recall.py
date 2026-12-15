@@ -2790,13 +2790,16 @@ def cross_project_admissions(
     # PR #207 review: the grounded-signal filter runs AFTER scoring, so the
     # retrieval pool must be deep enough that non-grounded rows cannot crowd
     # every grounded row out of the window. 16x the cap keeps the bound
-    # generous while staying a single indexed pass.
+    # generous while staying a single indexed pass. This tier cannot deliver
+    # knowledge references. Keep their implicit exception out of the bounded
+    # pool before ranking, while honoring explicit caller floors.
     scored = _recall_one_tier(
         conn, query=query, ns_list=foreign,
         limit=CROSS_PROJECT_MAX * 16,
-        min_confidence=min_confidence, hybrid=hybrid,
+        min_confidence=CONFIDENCE_FLOOR if min_confidence is None else min_confidence,
+        hybrid=hybrid,
         now_epoch=now_epoch if now_epoch is not None else _now_epoch(),
-            prompt_timestamp=prompt_timestamp,
+        prompt_timestamp=prompt_timestamp,
         as_of=as_of, mmr=False, weights=weights,
     )
     excluded = set(exclude_ids or [])

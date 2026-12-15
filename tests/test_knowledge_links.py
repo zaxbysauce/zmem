@@ -588,6 +588,31 @@ class LinkPointerCasTest(_StoreTestCase):
                 self.assertNotIn(fact, result(limit, False))
                 self.assertEqual(result(limit, True), [fact])
 
+    def test_cross_project_preserves_grounded_candidate_window(self):
+        from storelib import recall
+        pointers = [self._link(key=f"runbooks/task-{i}")["row_id"]
+                    for i in range(recall.CROSS_PROJECT_MAX * 16)]
+        fact = str(_write.add_memory(self.conn, namespace=self.ns, type_="fact",
+                                    content="Recovery procedures exist", signal="test"))
+        self.conn.commit()
+        with mock.patch.dict(os.environ, ZMEM_CROSS_PROJECT="1"), \
+                mock.patch.object(_schema, "require_embedding_space", return_value=None), \
+                mock.patch.object(recall, "_embeddings") as model, \
+                mock.patch.object(recall, "_vec_knn_in_namespace") as knn:
+            model.is_available.return_value = True
+            model.embed_text.return_value = b"query"
+            knn.return_value = [(p, 0.01) for p in pointers] + [(fact, 0.5)]
+
+            def admitted(floor=None):
+                return [row["id"] for _, row in recall.cross_project_admissions(
+                    self.conn, query="shipping checklist", moment="pretool",
+                    current_namespace="project:elsewhere", ops_tokens=["push"],
+                    authorized_namespaces=frozenset({self.ns}), hybrid=True,
+                    min_confidence=floor)]
+
+            self.assertEqual(admitted(), [fact])
+            self.assertEqual(admitted(0.95), [])
+
     def test_native_reference_search_uses_persisted_vector(self):
         import struct
         from dataclasses import replace
