@@ -373,7 +373,9 @@ def check_refresh_safety(branch: str) -> int:
     if type(number) is not int or number < 1:
         raise ReleaseError("pending release pull request has no resolvable number")
     commits = client.request(f"/repos/{repo}/pulls/{number}/commits?per_page=100")
-    if not isinstance(commits, list) or len(commits) > 100:
+    # A full first page may hide a prepared non-bot commit on a later page;
+    # without a verified complete inventory the guard must fail closed.
+    if not isinstance(commits, list) or len(commits) >= 100:
         raise ReleaseError("cannot resolve pending release pull request commits")
     problems = refresh_commit_problems(commits, int(raw_id))
     if problems:

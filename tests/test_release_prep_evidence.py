@@ -436,5 +436,40 @@ def test_committed_state_evidence_rejects_empty_support_report(tmp_path, monkeyp
     assert any("support report" in problem for problem in problems), problems
 
 
+def test_refresh_safety_refuses_a_full_commits_page_and_accepts_a_short_bot_page(monkeypatch):
+    """R1 (fresh reviewer, round 6): a 100-entry commits page may be truncated.
+    The guard must fail closed on a full page instead of examining only page 1."""
+    spec = importlib.util.spec_from_file_location(
+        "release_candidates_full_page", ROOT / "scripts" / "release_candidates.py")
+    assert spec and spec.loader
+    candidates = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(candidates)
+    bot = {"sha": "a" * 40,
+           "author": {"id": 367012912, "login": "zaxbysauce-zmem-release[bot]", "type": "Bot"}}
+
+    class FakeClient:
+        def __init__(self, repo, token):
+            self.repo = repo
+
+        def request(self, path):
+            if "/pulls?" in path:
+                return [{"number": 7, "head": {"ref": "release-please--branches--main"},
+                         "base": {"ref": "main"}}]
+            if "/commits" in path:
+                return [dict(bot) for _ in range(FakeClient.page)]
+            raise AssertionError(path)
+
+    monkeypatch.setattr(candidates, "GitHubClient", FakeClient)
+    monkeypatch.setenv("ZMEM_RELEASE_APP_BOT_ID", "367012912")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "zaxbysauce/zmem")
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+
+    FakeClient.page = 100
+    with pytest.raises(candidates.ReleaseError):
+        candidates.check_refresh_safety("release-please--branches--main")
+    FakeClient.page = 2
+    assert candidates.check_refresh_safety("release-please--branches--main") == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
