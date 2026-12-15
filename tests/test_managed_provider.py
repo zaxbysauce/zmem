@@ -113,7 +113,7 @@ def test_directml_decoder_embedding_requests_hidden_state(monkeypatch):
     def run(names, feed):
         assert names == ["last_hidden_state"]
         assert "past_key_values.0.key" in feed
-        return [[[3.0, 4.0]]]
+        return [np.array([[[3.0, 4.0]]], dtype=np.float32)]
 
     session = _SequentialSession(SimpleNamespace(
         get_outputs=lambda: [SimpleNamespace(name="last_hidden_state")],
@@ -301,7 +301,7 @@ def test_config_shares_isolated_runtime_across_onnx_roles(tmp_path, gpu_role):
         config["reranking"]["backend"]["runtime_dir"] = str(tmp_path / "other-runtime")
         path.write_text(json.dumps(config), encoding="utf-8")
         with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
-            provider._load_config_uncached(path)
+            provider._load_config_uncached(str(path))
 
 
 def test_config_cache_reloads_after_same_size_same_mtime_replacement(tmp_path, monkeypatch):
