@@ -17,6 +17,12 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+# CI runs this file as `python tests/test_*.py`, so sys.path[0] is the tests
+# directory, not the repository root. Make the repo-root imports used below
+# (`scripts.*`, `tests.*`) importable exactly as they are under pytest.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 LEAK_VARS = {
     "ZMEM_PROVIDER_CONFIG", "ZMEM_MULTI_HOP_EVIDENCE",
     "ZMEM_ALLOW_NEWER_SCHEMA", "ZMEM_EMBEDDING_WORKER",
