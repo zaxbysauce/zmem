@@ -443,7 +443,16 @@ class PostgresPassiveAuthority:
         if not slots.acquire(blocking=False):
             raise AuthorityBusy("PostgreSQL passive authority queue is full")
         try:
-            future = executor.submit(self._execute, operation, expires_at, settle_commit=settle_commit, pool=pool)
+            if census:
+                future = executor.submit(
+                    self._execute, operation, expires_at,
+                    settle_commit=settle_commit, pool=pool,
+                )
+            else:
+                future = executor.submit(
+                    self._execute, operation, expires_at,
+                    settle_commit=settle_commit,
+                )
         except RuntimeError:
             slots.release()
             raise AuthorityUnavailable("PostgreSQL passive authority is closed") from None
