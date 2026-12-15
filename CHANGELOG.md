@@ -12,6 +12,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Add opt-in evaluation scorecards with explicit evidence coverage, rendered
   support, comparable input fingerprints, and local score rows (#621).
 
+## [0.171.1](https://github.com/zaxbysauce/zmem/compare/v0.171.0...v0.171.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **recall:** bound native vectors and managed GPU startup memory ([e354cc2](https://github.com/zaxbysauce/zmem/commit/e354cc294993b3692808b42dc09873d90dceab47))
+
+  Normal recall loads SQLite's native vector extension directly and reduces
+  managed GPU startup allocation. `rekey-namespace --map` refuses to apply
+  changes if an installed sqlite-vec package cannot load its extension.
+
 ## [0.171.0](https://github.com/zaxbysauce/zmem/compare/v0.170.0...v0.171.0) (2026-12-14)
 
 

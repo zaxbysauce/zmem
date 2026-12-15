@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 import test_product_scorecard
@@ -31,7 +33,7 @@ class ScorecardEdges(unittest.TestCase):
     def tearDownClass(cls):
         cls.scratch.cleanup()
 
-    def run_eval(self, items, *flags, report=True):
+    def run_eval(self, items, *flags, report=True, cwd=ROOT):
         self.gold.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
         self.output.unlink(missing_ok=True)
         args = [sys.executable, str(RUNNER), "--store", str(self.store), "--gold", str(self.gold)]
@@ -39,7 +41,7 @@ class ScorecardEdges(unittest.TestCase):
             args.extend(["--json-out", str(self.output)])
         args.extend(flags)
         with (self.directory / "stdout").open("wb") as out, (self.directory / "stderr").open("wb") as err:
-            result = subprocess.run(args, cwd=ROOT, stdout=out, stderr=err, timeout=180, check=False)
+            result = subprocess.run(args, cwd=cwd, stdout=out, stderr=err, timeout=180, check=False)
         with (self.directory / "stderr").open("rb") as err:
             self.diagnostic = err.read(4096).decode("utf-8", errors="replace")
         parsed = json.loads(self.output.read_text(encoding="utf-8")) if self.output.exists() else None
@@ -111,6 +113,48 @@ class ScorecardEdges(unittest.TestCase):
         self.assertIsNone(result)
         self.assertEqual(self.row.read_text(encoding="utf-8"), "existing row")
 
+    def test_admission_settings_change_baseline_compatibility(self):
+        with patch.dict(os.environ, {"ZMEM_INJECT_FLOOR_PROMPT": "0.25"}):
+            code, _ = self.run_eval([self.positive()], "--scorecard")
+        self.assertEqual(code, 0, self.diagnostic)
+        shutil.copyfile(self.output, self.baseline)
+        with patch.dict(os.environ, {"ZMEM_INJECT_FLOOR_PROMPT": "0.75"}):
+            code, _ = self.run_eval([self.positive()], "--scorecard", "--scorecard-baseline", str(self.baseline))
+        self.assertEqual(code, 2, self.diagnostic)
+        self.assertIn("settings differ", self.diagnostic)
+
+    def test_precision_gate_uses_only_eligible_positives(self):
+        items = [
+            {**self.positive("miss", [NEW]), "k": 1, "as_of": "2026-02-10T00:00:00Z",
+             "query": "caching release policy during the maintenance window"},
+            {**self.positive("unmeasured", [OLD, "absent-evidence"]), "k": 1},
+        ]
+        flags = ("--fail-under-precision", "0.25")
+        code, report = self.run_eval(items, "--scorecard", *flags)
+        self.assertEqual(code, 1, self.diagnostic)
+        self.assertEqual(report["metrics"]["precision_at_k"], 0.5)
+        self.assertEqual(report["scorecard"]["metrics"]["precision_at_k"], 0.0)
+        if (ROOT / ".git").exists():
+            code, _ = self.run_eval(items, *flags)
+            self.assertEqual(code, 0, self.diagnostic)
+
+    def test_outputs_use_expanded_home(self):
+        current = self.directory / "cwd"
+        home = self.directory / "home"
+        (current / "~").mkdir(parents=True)
+        home.mkdir()
+        row = current / "~" / "combined.json"
+        profile_row = current / "~" / "profile.json"
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            code, _ = self.run_eval([self.positive()], "--scorecard", "--json-out", "~/combined.json",
+                                    "--profile-json-out", "~/profile.json", "--scorecard-row-out",
+                                    str(row), report=False, cwd=current)
+        self.assertEqual(code, 0, self.diagnostic)
+        self.assertEqual(json.loads(row.read_text(encoding="utf-8"))["kind"], "injection")
+        self.assertIn("scorecard", json.loads((home / row.name).read_text(encoding="utf-8")))
+        self.assertTrue((home / profile_row.name).is_file())
+        self.assertFalse(profile_row.exists())
+
     def test_invalid_pairs_refused_before_outputs(self):
         pair = {"id": "positive", "baseline_passed": False, "candidate_passed": True}
         bad_docs = [
@@ -165,6 +209,43 @@ class ScorecardEdges(unittest.TestCase):
         self.assertGreater(card["reason_counts"]["observation_unavailable"], 0)
         self.assertEqual(card["cohort"]["eligible"], 0)
 
+    def test_replay_ratchet_refuses_unmeasured_legacy_baseline(self):
+        args = [sys.executable, str(ROOT / "scripts" / "eval_replay.py"), "--store",
+                str(REPLAY_FIXTURES / "store.sqlite"), "--log", str(REPLAY_FIXTURES / "decisions.log"),
+                "--days", "30", "--scorecard", "--compare-baseline", str(REPLAY_FIXTURES / "expected.json"),
+                "--fail-under", "precision_delta=0", "--json-out", str(self.output)]
+        self.output.unlink(missing_ok=True)
+        with (self.directory / "stdout").open("wb") as out, (self.directory / "stderr").open("wb") as err:
+            result = subprocess.run(args, cwd=ROOT, stdout=out, stderr=err, timeout=180, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"--fail-under requires --scorecard-baseline", (self.directory / "stderr").read_bytes())
+        self.assertFalse(self.output.exists())
+
+    def test_replay_default_value_error_remains_unhandled(self):
+        with patch.object(sys, "path", [str(ROOT), *sys.path]):
+            from scripts import eval_replay
+        argv = [str(ROOT / "scripts" / "eval_replay.py"), "--store", "unused",
+                "--log", "unused", "--days", "1"]
+        with patch.object(eval_replay, "_operator_store_candidates", side_effect=ValueError("sentinel")):
+            with patch.object(sys, "argv", argv), self.assertRaisesRegex(ValueError, "^sentinel$"):
+                eval_replay.main()
+
+    def test_replay_gate_uses_measured_deltas(self):
+        with patch.object(sys, "path", [str(ROOT), *sys.path]):
+            from scripts.eval_replay import _scorecard_gate
+        thresholds = {"precision_delta": -0.1, "miss_delta": 0.1}
+        card = {"status": "usable", "comparison": {"metric_deltas": {}}}
+        for precision, miss, expected in (
+            (-0.1, 0.1, (False, False)),
+            (-0.2, 0.0, (False, True)),
+            (0.0, 0.2, (False, True)),
+            (None, 0.0, (True, False)),
+            (0.0, None, (True, False)),
+        ):
+            with self.subTest(precision=precision, miss=miss):
+                card["comparison"]["metric_deltas"] = {"reference_precision": precision, "miss_rate": miss}
+                self.assertEqual(_scorecard_gate(card, thresholds, False), expected)
+
     def test_hard_link_alias(self):
         self.pairs.write_text('{"schema_version":1,"pairs":[]}', encoding="utf-8")
         alias = self.directory / "paired-alias.json"
@@ -202,11 +283,44 @@ class ScorecardEdges(unittest.TestCase):
                          "valid_until TEXT, namespace TEXT, superseded_at TEXT)")
             conn.execute("INSERT INTO memory VALUES (?, ?, ?, '', 'project:eval-asof', NULL)",
                          (NEW, "2026-01-15T00:00:00Z", "2026-01-01T00:00:00Z"))
-            from types import SimpleNamespace
             item = SimpleNamespace(must_include_ids=[NEW], namespace=None)
             row = {"rendered_ids": [NEW], "as_of": "2026-01-10T00:00:00Z"}
             with self.assertRaisesRegex(ScorecardError, "^future_evidence_leak$"):
                 _scorecard(conn, None, [item], [row], None, None)
+
+    def test_temporal_boundaries_and_incomplete_render(self):
+        scripts = ROOT / "skills" / "memory" / "scripts"
+        with patch.object(sys, "path", [str(ROOT), str(scripts), *sys.path]):
+            from scripts.eval_inject_runner import _scorecard
+            from scripts.eval_scorecard import ScorecardError
+            cutoff = "2026-01-10T00:00:00Z"
+            args = SimpleNamespace(k=1, moment_weights_neutral=False, scorecard_paired=None,
+                                   scorecard_baseline=None)
+            item = SimpleNamespace(id="case", must_include_ids=[OLD], must_exclude_ids=[],
+                                   namespace=None, expect="inject")
+            row = {"rendered_ids": [OLD], "incomplete_delivery_ids": [OLD], "as_of": cutoff,
+                   "tokens_used": 9, "tokens_budget": 9, "precision": 1.0}
+            with sqlite3.connect(":memory:") as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("CREATE TABLE memory(id TEXT, ingestion_ts TEXT, valid_from TEXT, "
+                             "valid_until TEXT, namespace TEXT, superseded_at TEXT)")
+                conn.execute("INSERT INTO memory VALUES (?, ?, ?, '', 'user:global', NULL)",
+                             (OLD, cutoff, cutoff))
+                card = _scorecard(conn, args, [item], [row], None, None)
+                self.assertEqual(card["cohort"]["eligible"], 1)
+                self.assertEqual(card["evidence"]["partial_hits"], 1)
+                self.assertEqual(card["evidence"]["full_support"], 0)
+                conn.execute("UPDATE memory SET valid_until = ?", (cutoff,))
+                card = _scorecard(conn, args, [item], [row], None, None)
+                self.assertEqual(card["reason_counts"]["expired_reference"], 1)
+                conn.execute("UPDATE memory SET ingestion_ts = 'invalid'")
+                with self.assertRaisesRegex(ScorecardError, "^unknown_rendered_evidence_time$"):
+                    _scorecard(conn, args, [item], [row], None, None)
+                with self.assertRaisesRegex(ScorecardError, "^unknown_decision_time$"):
+                    _scorecard(conn, args, [item], [{**row, "as_of": "invalid"}], None, None)
+                item.must_include_ids = []
+                card = _scorecard(conn, args, [item], [{**row, "rendered_ids": []}], None, None)
+                self.assertEqual(card["reason_counts"]["unlabeled"], 1)
 
     def test_out_of_scope_label_is_excluded(self):
         item = {**self.positive(), "namespace": "project:eval-injection"}

@@ -69,7 +69,12 @@ from tempfile import TemporaryDirectory
 if __package__:
     from . import eval_scorecard
 else:
-    import eval_scorecard
+    # File-based loaders do not add this script's directory to sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import eval_scorecard
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -291,6 +296,10 @@ def _temporal_evidence(reference, cutoff):
 
 
 def _scorecard(conn, args, items, rows, gold_sha, store_sha):
+    from storelib.inject import (
+        _gate_constants, _inject_abstain_enabled, _lane_floors, _trust_floor, _user_global_floor,
+        inject_recent_floor, inject_score_margin,
+    )
     from storelib.recall import _expand_namespace_aliases
     from storelib.schema import GLOBAL_NAMESPACE
     evidence = dict.fromkeys((
@@ -304,6 +313,7 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
     rendering = {"tokens_used": 0, "tokens_budget": 0}
     eligible = set()
     positive = negative = 0
+    precision_total = 0.0
     measured_budgets = []
     for item, row in zip(items, rows, strict=True):
         required = set(item.must_include_ids)
@@ -345,7 +355,9 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
                 positive += 1
                 hits = required & rendered
                 forbidden = bool(set(item.must_exclude_ids) & rendered)
-                full = hits == required and not forbidden
+                incomplete = bool(required.intersection(row["incomplete_delivery_ids"]))
+                full = hits == required and not forbidden and not incomplete
+                precision_total += row["precision"]
                 evidence["any_hits"] += bool(hits)
                 evidence["full_support"] += full
                 evidence["partial_hits"] += bool(hits) and not full
@@ -354,6 +366,7 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
     missing = reasons["missing_reference"] + reasons["unknown_reference_time"]
     metrics = {
         "hit_at_k": eval_scorecard.rate(evidence["any_hits"], positive),
+        "precision_at_k": eval_scorecard.rate(precision_total, positive),
         "full_support_rate": eval_scorecard.rate(evidence["full_support"], positive),
         "false_injection_rate": eval_scorecard.rate(evidence["false_injections"], negative),
     }
@@ -367,6 +380,8 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
         vector_engine = conn.execute("SELECT vec_version()").fetchone()[0]
     except sqlite3.OperationalError:
         vector_engine = None
+    prompt_floor, ungrounded_floor, _ = _gate_constants()
+    lexical_floor, cosine_floor, entity_floor, graph_floor = _lane_floors()
     card = eval_scorecard.receipt(
         kind="injection", provenance=provenance,
         cohort={
@@ -378,6 +393,14 @@ def _scorecard(conn, args, items, rows, gold_sha, store_sha):
         settings={
             "k": args.k, "clock": os.environ.get("ZMEM_TEST_NOW"), "vector_engine": vector_engine,
             "moment_weights": "neutral" if args.moment_weights_neutral else "configured",
+            "admission_floors": {
+                "prompt": prompt_floor, "ungrounded": ungrounded_floor,
+                "lexical": lexical_floor, "cosine": cosine_floor,
+                "entity": entity_floor, "graph": graph_floor,
+                "trust": _trust_floor(), "user_global": _user_global_floor(),
+                "recent": inject_recent_floor(), "score_margin": inject_score_margin(),
+                "abstain": _inject_abstain_enabled(),
+            },
             "render_budget_sha256": eval_scorecard.digest_json(sorted(measured_budgets)),
         },
     )
@@ -497,9 +520,12 @@ def main() -> int:
     if not args.scorecard:
         return _run(args)
     try:
+        args.store = str(Path(args.store).expanduser())
+        if args.compare_baseline:
+            args.compare_baseline = str(Path(args.compare_baseline).expanduser())
         eval_scorecard.validate_paths(
             args, (args.store, args.gold, args.compare_baseline, DEFAULT_BASELINE),
-            extra_outputs=(args.profile_json_out,),
+            extra_output_attrs=("profile_json_out",),
         )
         with TemporaryDirectory(prefix="zmem-injection-scorecard-") as raw:
             return _run(args, Path(raw))
@@ -688,23 +714,26 @@ def _run(args, scratch=None):
         except SystemExit as exc:
             return int(exc.code or 0)
         exit_code = max(exit_code, drift)
+    gate_metrics = card["metrics"] if card is not None else metrics
+    precision = gate_metrics["precision_at_k"]
+    false_injection = gate_metrics["false_injection_rate"]
     if (
         args.fail_under_precision is not None
-        and metrics["precision_at_k"] < args.fail_under_precision
+        and precision is not None and precision < args.fail_under_precision
     ):
         print(
-            f"[eval] FAIL: precision@k={metrics['precision_at_k']:.4f} "
+            f"[eval] FAIL: precision@k={precision:.4f} "
             f"below --fail-under-precision {args.fail_under_precision}",
             file=sys.stderr,
         )
         exit_code = 1
     if (
         args.fail_under_false_injection is not None
-        and metrics["false_injection_rate"] > args.fail_under_false_injection
+        and false_injection is not None and false_injection > args.fail_under_false_injection
     ):
         print(
             f"[eval] FAIL: false_injection_rate="
-            f"{metrics['false_injection_rate']:.4f} above "
+            f"{false_injection:.4f} above "
             f"--fail-under-false-injection "
             f"{args.fail_under_false_injection}",
             file=sys.stderr,

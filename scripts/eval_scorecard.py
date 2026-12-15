@@ -47,14 +47,18 @@ def _same_file(first, second):
         return False
 
 
-def validate_paths(args, inputs, *, extra_outputs=()):
+def validate_paths(args, inputs, *, extra_output_attrs=()):
     protected = [Path(path).expanduser() for path in inputs if path]
     protected.extend(Path(path).expanduser() for path in (args.scorecard_paired, args.scorecard_baseline) if path)
-    outputs = [Path(path).expanduser() for path in (args.json_out, args.scorecard_row_out, *extra_outputs) if path]
-    for output in outputs:
+    for attr in ("json_out", "scorecard_row_out", *extra_output_attrs):
+        raw = getattr(args, attr)
+        if not raw:
+            continue
+        output = Path(raw).expanduser()
         if any(_same_file(output, other) for other in protected):
             raise ScorecardError("scorecard output must be distinct from inputs and other outputs")
         protected.append(output)
+        setattr(args, attr, str(output))
 
 
 def read_limited(path, limit=MAX_JSON_BYTES):

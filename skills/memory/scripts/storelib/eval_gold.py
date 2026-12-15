@@ -946,6 +946,7 @@ def evaluate_injection_items(
                 "as_of": _normalize_as_of(item.as_of) if item.as_of else None,
                 "reason": reason,
                 "rendered_ids": rendered_ids,
+                "incomplete_delivery_ids": [r["id"] for r in rows if r.get("_incomplete_delivery")],
                 "candidate_ids": envelope.get("candidate_ids", []),
                 "tokens_used": envelope.get("tokens_used"),
                 "tokens_budget": envelope.get("tokens_budget"),

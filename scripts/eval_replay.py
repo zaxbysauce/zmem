@@ -28,7 +28,12 @@ from datetime import datetime, timezone
 if __package__:
     from . import eval_scorecard
 else:
-    import eval_scorecard
+    # File-based loaders do not add this script's directory to sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import eval_scorecard
+    finally:
+        sys.path.pop(0)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1182,6 +1187,23 @@ def _scorecard(args, report, coverage):
     return card
 
 
+def _scorecard_gate(card, thresholds, require_evidence):
+    unavailable = require_evidence and card["status"] == "insufficient_evidence"
+    if not thresholds:
+        return unavailable, False
+    deltas = card["comparison"]["metric_deltas"]
+    breached = False
+    if "precision_delta" in thresholds:
+        precision = deltas["reference_precision"]
+        unavailable = unavailable or precision is None
+        breached = precision is not None and precision < thresholds["precision_delta"]
+    if "miss_delta" in thresholds:
+        miss = deltas["miss_rate"]
+        unavailable = unavailable or miss is None
+        breached = breached or (miss is not None and miss > thresholds["miss_delta"])
+    return unavailable, breached
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eval_replay.py")
     parser.add_argument("--store", dest="store", type=str, required=True, help="read-only store snapshot")
@@ -1210,8 +1232,8 @@ def main() -> int:
         if args.days <= 0:
             raise ReplayError("replay: --days must be a positive integer\n")
         thresholds = _parse_thresholds(args.fail_under)
-        if args.scorecard and thresholds and not args.compare_baseline:
-            raise ReplayError("replay: --fail-under requires --compare-baseline with --scorecard")
+        if args.scorecard and thresholds and not args.scorecard_baseline:
+            raise ReplayError("replay: --fail-under requires --scorecard-baseline with --scorecard")
         candidates = _operator_store_candidates()
         try:
             store_candidate = Path(args.store).expanduser().resolve()
@@ -1345,18 +1367,17 @@ def main() -> int:
             if card is not None:
                 report["scorecard"] = card
             report_bytes = _json_bytes_sorted(report) if args.actions else _json_bytes(report)
-            breached = _check_baseline(report, baseline, thresholds) if baseline else False
+            legacy_thresholds = {} if card is not None else thresholds
+            breached = _check_baseline(report, baseline, legacy_thresholds) if baseline else False
+            unavailable_gate = False
+            if card is not None:
+                unavailable_gate, breached = _scorecard_gate(card, thresholds, args.require_evidence)
             if args.scorecard_row_out:
                 eval_scorecard.write_row(args.scorecard_row_out, card)
             if out is not None:
                 _write_atomic(out, report_bytes)
             if diagnostics:
                 sys.stderr.write("".join(diagnostics))
-            unavailable_gate = args.scorecard and (
-                (args.require_evidence and card["status"] == "insufficient_evidence")
-                or ("precision_delta" in thresholds and not card["denominators"]["reference_checks"])
-                or ("miss_delta" in thresholds and not card["denominators"]["miss_observations"])
-            )
             if unavailable_gate:
                 sys.stderr.write("replay: scorecard: insufficient_evidence\n")
                 return 1
@@ -1373,6 +1394,8 @@ def main() -> int:
         sys.stderr.write(f"replay: scorecard: {exc}\n")
         return 2
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ValueError) and not args.scorecard:
+            raise
         sys.stderr.write(f"replay: evaluation failed: {type(exc).__name__}\n")
         return 2
 

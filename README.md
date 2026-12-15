@@ -534,27 +534,36 @@ Use `--scorecard` with `scripts/eval_inject_runner.py` or
 evaluation report. The scorecard accounts for eligible, missing, and excluded
 samples. It reports a missing denominator as `null` and marks an entirely
 unscored run `insufficient_evidence`. `--require-evidence` returns exit 1
-for that status after writing the report. Opted-in metric ratchets also fail
-when their own denominator is unavailable. Input errors and incompatible
-comparisons return exit 2.
+for that status. To save replay's full report, supply `--json-out PATH`.
+Input errors and incompatible comparisons return exit 2. When requesting both
+the report and a standalone scorecard row, check the exit code before using
+the files together.
 
 Injection evaluates the actual rendered IDs at the lane's token budget. The
 scorecard distinguishes any hit, partial hits, complete evidence, misses,
-false injections and justified silence. Historical labels are checked against
-ingestion time and the labeled namespace (including the runner's global tier).
-`valid_from` (inclusive) and `valid_until` (exclusive). The reasons
+false injections and justified silence. Required rows clipped by the renderer
+and forbidden rows prevent complete support. The forbidden-evidence count is
+independent of hits and misses. With `as_of`, the scorecard checks ingestion
+time and the interval from inclusive `valid_from` to exclusive `valid_until`.
+Without a decision time, it excludes superseded labels without testing for
+historical leakage. It also checks the labeled namespace (including the
+runner's global tier). The reasons
 `missing_reference`, `future_reference`, `expired_reference`,
 `unknown_reference_time`, `out_of_scope` and `unlabeled` describe unscored cases. Replay counts lane/moment buckets and
 reports its measured reference and miss denominators, with
 `observation_unavailable` on populated buckets without observations and
 `empty_bucket` on empty buckets. Replay logs cannot supply labeled support
-or render-token measurements.
+or render-token measurements. In scorecard mode, injection thresholds use
+eligible cases, and a missing denominator fails the requested threshold.
+Replay's `--fail-under` uses `--scorecard-baseline` deltas and fails when the
+requested delta is unavailable.
 
 Supply a disposable, standalone SQLite snapshot. Injection fingerprints the
 exact SQLite backup it evaluated. `--scorecard-row-out PATH`
 writes the dated scorecard object as local JSON. `--scorecard-baseline PATH`
-returns deltas for matched input digests, eligibility, runtime and profile,
-while accepting a change in build. `--scorecard-paired PATH` takes an object
+returns deltas for matched input digests, eligibility, Python and SQLite
+versions, and profile. Injection also matches its effective admission floors.
+The build can change. `--scorecard-paired PATH` takes an object
 with `schema_version` set to 1 and a `pairs` list. Each row has an eligible
 `id` and two booleans, `baseline_passed` and `candidate_passed`. Injection
 uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
