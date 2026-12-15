@@ -23,7 +23,7 @@ jobs:
             suite-timeout: 200
           - suite: embeddings
             script: run-embeddings.sh
-            timeout: 40
+            timeout: 55
             suite-timeout: 15
     env:
       PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
@@ -37,9 +37,11 @@ jobs:
       DOCKER_LOG_MAX_FILES: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
         with:
           fetch-depth: 0
       - name: Start local Docker service
+        timeout-minutes: 2
         shell: powershell
         run: |
           $service = Get-Service -Name docker -ErrorAction Stop
@@ -160,6 +162,7 @@ jobs:
           if ($image) { throw 'Owned Docker image still exists after cleanup' }
       - name: Publish native receipts and eval reports
         if: always()
+        timeout-minutes: 3
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zmem-windows-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
