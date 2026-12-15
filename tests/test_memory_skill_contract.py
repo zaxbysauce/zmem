@@ -43,6 +43,25 @@ def _literal_long_options(tree: ast.AST, parser_name: str) -> set[str]:
     return options
 
 
+def _parser_long_options(tree: ast.AST, parser_name: str) -> set[str]:
+    """Collect literal options added directly or by shared helpers in its scope."""
+    options = _literal_long_options(tree, parser_name)
+    helper_name = "_add_response_budget_options"
+    if any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == helper_name
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == parser_name
+        for node in ast.walk(tree)
+    ):
+        helper = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == helper_name)
+        options |= _literal_long_options(helper, helper.args.args[0].arg)
+    return options
+
+
 def _store_long_options(subcommand: str, owner: str | None = None) -> set[str]:
     """Options on an individual store subparser and its shared parent flags."""
     tree = ast.parse(STORE_CLI.read_text(encoding="utf-8"), filename=str(STORE_CLI))
@@ -74,7 +93,7 @@ def _store_long_options(subcommand: str, owner: str | None = None) -> set[str]:
         raise AssertionError(f"store.py {subcommand} parser declaration was not found")
     return (
         {"--help"}
-        | _literal_long_options(tree, parser_name)
+        | _parser_long_options(tree, parser_name)
         | _literal_long_options(tree, "_auto_rekey_parent")
     )
 

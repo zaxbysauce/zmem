@@ -22,6 +22,7 @@ import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -29,8 +30,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import storelib.recall_reuse as rr  # noqa: E402
 
-# Env names that are READ on the recall path but provably do not affect
-# recall output/selection (each with its reason):
+# Env reads that do not require a separate key in the recall reuse fingerprint:
 #   ZMEM_TEST_NOW        — test clock injection (test-only; deterministic
 #                          offsets, not selection)
 #   ZMEM_DATA/ZMEM_STORE — store identity resolution (already a key
@@ -43,6 +43,8 @@ import storelib.recall_reuse as rr  # noqa: E402
 #   ZMEM_FENCE_OPEN/ZMEM_FENCE_CLOSE — render markers... NO: fence width
 #      changes output bytes, so they ARE keyed (kept in CONFIG_KNOBS).
 NO_EFFECT_DISPOSITIONS = {
+    # The reuse seam only handles requests that skip the diagnostics read.
+    "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS": "diagnostic recall bypasses reuse",
     "ZMEM_TEST_NOW": "test clock injection (deterministic offsets)",
     "ZMEM_DATA": "store identity resolution (keyed via store path)",
     "ZMEM_STORE": "store identity resolution (keyed via store path)",
@@ -187,6 +189,25 @@ class CensusGuardrails(unittest.TestCase):
                 "_store_generation.bump_mutation_generation(conn)", fn_body2,
                 "recall.py:%d writes inside %s but the function never "
                 "bumps the mutation generation" % (lineno, fname))
+
+    def test_diagnostic_recall_bypasses_reuse(self):
+        from storelib import recall
+
+        fresh_result = [{"id": "fresh"}]
+        reused_result = [{"id": "reused"}]
+        with (
+            mock.patch.object(recall, "_recall_memory_uncached", return_value=fresh_result) as fresh,
+            mock.patch.object(recall._reuse_mod, "recall_with_reuse", return_value=reused_result) as reuse,
+        ):
+            self.assertEqual(
+                recall.recall_memory(None, query="recall", as_json=True, diagnostics=True),
+                fresh_result,
+            )
+            reuse.assert_not_called()
+            self.assertIs(fresh.call_args.kwargs["diagnostics"], True)
+            self.assertEqual(recall.recall_memory(None, query="recall", as_json=True), reused_result)
+            reuse.assert_called_once()
+            fresh.assert_called_once()
 
     def test_p5_env_reads_covered_by_fingerprint_or_disposition(self):
         knobs = {name for name, _lane in rr.CONFIG_KNOBS}

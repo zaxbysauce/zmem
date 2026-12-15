@@ -726,6 +726,16 @@ class RecallExpansionTest(_Store):
                 for row in recall_first["results"]
             )
         )
+        self.assertEqual(
+            explain_first["diagnostics"],
+            {
+                "lanes": {
+                    "graph": "deferred",
+                    "lexical": "searched_with_results",
+                    "vector": "disabled",
+                }
+            },
+        )
         # v17 (issue #178): the plain recall --json envelope gained the
         # additive top-level `arms` map (five entries incl. temporal), so the
         # byte golden moved from b5536984... to the value below — verified
@@ -751,8 +761,18 @@ class RecallExpansionTest(_Store):
         # under DEFAULT weights — ZMEM_ENTITY_KIND_WEIGHTS changes it.
         # v17 (issue #178): explain.arms gained the additive `temporal` entry
         # (sole delta vs the previous golden), moving it to e8e66a58....
+        # Issue #667 appends top-level diagnostics to the existing explain
+        # wire shape. Strip that one trailing member at the byte level, so
+        # the historical golden still pins every result field and its source
+        # and link provenance.
+        diagnostics_marker = b',\n  "diagnostics": '
+        self.assertEqual(list(explain_first)[-1], "diagnostics")
+        self.assertEqual(explain_first_raw.count(diagnostics_marker), 1)
+        self.assertTrue(explain_first_raw.endswith(b"}\n"))
+        explain_prefix, _, _ = explain_first_raw.partition(diagnostics_marker)
+        explain_without_diagnostics_raw = explain_prefix + b"}\n"
         self.assertEqual(
-            hashlib.sha256(explain_first_raw).hexdigest(),
+            hashlib.sha256(explain_without_diagnostics_raw).hexdigest(),
         # Explain golden (issue #178 round-5): moved to 9d0d165d... by the
         # additive _temporal_arrival_only row key — head minus that key
         # equals the round-2 pin e8e66a58... byte-exactly (reviewer
