@@ -11,6 +11,12 @@ from pathlib import Path
 
 
 def _load_candidates():
+    # Running this file directly (`python scripts/release_prep.py`) puts
+    # scripts/ -- not the repository root -- first on sys.path.  Make the
+    # documented standalone invocation work without an ambient PYTHONPATH.
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from scripts import release_candidates
 
     return release_candidates
