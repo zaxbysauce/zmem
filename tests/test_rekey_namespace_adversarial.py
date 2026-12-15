@@ -326,5 +326,50 @@ class ReadonlyAndCensusGuardrail(unittest.TestCase):
         conn.close()
 
 
+@unittest.skipUnless(_sqlite_vec_available(), "sqlite-vec required for native census parity")
+class NativeVectorCensusParity(unittest.TestCase):
+    def test_plain_census_matches_legacy_membership(self):
+        import sqlite_vec
+
+        sys.path.insert(0, str(SCRIPTS))
+        from storelib.rekey import embedding_census
+
+        legacy = (
+            "SELECT COALESCE(SUM(CASE WHEN NOT EXISTS("
+            " SELECT 1 FROM memory_vec mv WHERE mv.memory_id=memory.id"
+            ") THEN 1 ELSE 0 END), 0), "
+            "(SELECT COUNT(*) FROM memory_vec mv WHERE NOT EXISTS("
+            " SELECT 1 FROM memory m WHERE m.id=mv.memory_id)), "
+            "COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding)<>8 "
+            "THEN 1 ELSE 0 END), 0) FROM memory WHERE superseded_at IS NULL"
+        )
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.execute("CREATE TABLE memory(id TEXT PRIMARY KEY, superseded_at TEXT, embedding BLOB)")
+        conn.execute("CREATE VIRTUAL TABLE memory_vec USING vec0(embedding float[2], memory_id TEXT)")
+
+        def assert_counts(counts):
+            self.assertEqual(tuple(conn.execute(legacy).fetchone()), counts)
+            self.assertEqual(embedding_census(conn, 2), counts)
+
+        assert_counts((0, 0, 0))
+        blob = struct.pack("<2f", 0.25, 0.5)
+        conn.executemany(
+            "INSERT INTO memory VALUES (?,?,?)",
+            [(10, None, blob), (b"10", None, blob), ("text-only", None, None),
+             ("bad-size", None, b"bad"), ("retired", "2026-01-01", blob),
+             (None, None, None), (None, None, b"")],
+        )
+        conn.executemany(
+            "INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)",
+            [(blob, key) for key in ("10", "10", "bad-size", "retired", "orphan", "orphan")],
+        )
+        assert_counts((4, 2, 2))
+        conn.execute("DELETE FROM memory_vec WHERE memory_id='10'")
+        assert_counts((5, 2, 2))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
