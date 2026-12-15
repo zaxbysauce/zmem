@@ -1450,26 +1450,39 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                         raise TrainingExportError(
                             "snapshot_id is already bound to a different selection"
                         )
-            destination.mkdir(parents=True, exist_ok=True)
-            # A prior manifest is a completion marker for the previous
-            # generation.  Remove it before replacing any data file so a
-            # failed rerun cannot leave old metadata advertising new files.
-            old_manifest = destination / "manifest.json"
-            if old_manifest.exists():
-                old_manifest.unlink()
-            shutil.rmtree(destination / "quarantine", ignore_errors=True)
-            stale_quarantine_manifest = destination / "quarantine-manifest.json"
-            if stale_quarantine_manifest.exists():
-                stale_quarantine_manifest.unlink()
-            for filename in ("sft-000.parquet", "preferences-000.parquet", "deletion-map.json"):
-                os.replace(staging / filename, destination / filename)
-            if quarantine_raw:
-                qdest = destination / "quarantine"
-                qdest.mkdir(parents=True, exist_ok=True)
-                for path in sorted((staging / "quarantine").iterdir()):
-                    os.replace(path, qdest / path.name)
-                os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
-            os.replace(staging / "manifest.json", destination / "manifest.json")
+            # The snapshot identity is already durable. Revalidate before any
+            # public change and keep write admission until the manifest marks
+            # publication complete, so revocation cannot commit in that gap.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                publication_rows = _load_snapshot_rows(conn, namespace, limit=_max_export_rows())
+                if _selection_fingerprint(conn, publication_rows, namespace) != source_fingerprint:
+                    raise TrainingExportError(
+                        "training source changed after snapshot binding; retry with a new snapshot_id"
+                    )
+                destination.mkdir(parents=True, exist_ok=True)
+                # A prior manifest is a completion marker for the previous
+                # generation.  Remove it before replacing any data file so a
+                # failed rerun cannot leave old metadata advertising new files.
+                old_manifest = destination / "manifest.json"
+                if old_manifest.exists():
+                    old_manifest.unlink()
+                shutil.rmtree(destination / "quarantine", ignore_errors=True)
+                stale_quarantine_manifest = destination / "quarantine-manifest.json"
+                if stale_quarantine_manifest.exists():
+                    stale_quarantine_manifest.unlink()
+                for filename in ("sft-000.parquet", "preferences-000.parquet", "deletion-map.json"):
+                    os.replace(staging / filename, destination / filename)
+                if quarantine_raw:
+                    qdest = destination / "quarantine"
+                    qdest.mkdir(parents=True, exist_ok=True)
+                    for path in sorted((staging / "quarantine").iterdir()):
+                        os.replace(path, qdest / path.name)
+                    os.replace(staging / "quarantine-manifest.json", destination / "quarantine-manifest.json")
+                os.replace(staging / "manifest.json", destination / "manifest.json")
+            finally:
+                # The publication transaction makes no database changes.
+                conn.rollback()
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         return {

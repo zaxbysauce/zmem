@@ -832,7 +832,7 @@ def record_training_delivery_snapshot(
     try:
         capture = _capture_row(conn, capture_id)
         if capture["revoked_at"] is not None:
-            raise ValueError("training capture cannot receive a delivery snapshot in its current state")
+            raise ValueError("revoked training capture cannot receive a delivery snapshot")
         if capture["redaction_status"] == "redacted":
             stored_rendered = _redacted_delivery_text(rendered)
             stored_ops = _redacted_ops(effective_ops)
@@ -954,6 +954,31 @@ def record_correlated_training_delivery_snapshot(
         raise
 
 
+def _acknowledgement_receipt(capture: sqlite3.Row, *, replayed: bool) -> dict[str, Any]:
+    """Project acknowledgement history and capture consent from the same row."""
+    reason = None
+    if capture["revoked_at"] is not None:
+        reason = "revoked"
+    elif capture["redaction_status"] != "redacted" or not all(
+        (capture[key] or "").strip() for key in (
+            "consent_scope", "content_license", "redaction_policy_version", "governance_source",
+        )
+    ):
+        reason = "governance_missing"
+    elif capture["quarantine_reason"] is not None:
+        reason = "quarantined"
+    return {
+        **_row_dict(capture),
+        "replayed": replayed,
+        "historical_acknowledgement": {"acknowledged_at": capture["acknowledged_at"]},
+        "current_consent": {
+            "eligible": reason is None,
+            "reason": reason,
+            "revoked_at": capture["revoked_at"],
+        },
+    }
+
+
 def acknowledge_training_delivery(
     conn: sqlite3.Connection, capture_id: str, *, attestation: Mapping[str, object],
     acknowledged_at: str | None = None,
@@ -967,8 +992,9 @@ def acknowledge_training_delivery(
         capture = _capture_row(conn, capture_id)
         if capture["state"] in {"acknowledged", "completed"}:
             if capture["acknowledgement_attestation"] == encoded_attestation:
+                receipt = _acknowledgement_receipt(capture, replayed=True)
                 _finish(conn, owns_tx)
-                return _row_dict(capture)
+                return receipt
             raise TrainingCaptureConflict("conflicting delivery acknowledgement replay")
         if capture["state"] != "emitted_to_host" or capture["revoked_at"] is not None:
             raise ValueError("training capture must be emitted before acknowledgement")
@@ -982,11 +1008,12 @@ def acknowledge_training_delivery(
             "acknowledgement_attestation=?, updated_at=? WHERE capture_id=?",
             (ts, encoded_attestation, ts, capture_id),
         )
+        receipt = _acknowledgement_receipt(_capture_row(conn, capture_id), replayed=False)
         _finish(conn, owns_tx)
     except Exception:
         _rollback(conn, owns_tx)
         raise
-    return _row_dict(_capture_row(conn, capture_id))
+    return receipt
 
 
 def _memory_ids(value: object) -> list[str]:

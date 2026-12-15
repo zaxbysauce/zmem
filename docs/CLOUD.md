@@ -280,6 +280,20 @@ completion fields can be reviewed before the write:
 The delivery command returns the store `capture_id` and an immutable
 `delivery_snapshot_id`; acknowledgement and completion resolve the capture
 through that snapshot id. Replaying identical trusted input is idempotent.
+
+The acknowledgement response retains `capture_id`, `delivery_snapshot_id`, and
+`state`. It also returns `replayed`, the original
+`historical_acknowledgement.acknowledged_at`, and `current_consent`.
+`current_consent.eligible` reports permission under capture-time governance.
+Its reason is `null` when eligible, or `revoked`, `governance_missing`, or
+`quarantined` in that order. A revoked replay reports the original receipt and
+the current `revoked_at` timestamp. Export still requires separately verified
+completion, evidence, and export governance.
+
+The exporter rechecks its input before replacing public files. If the source
+changes after the export snapshot ID was bound, the previous generation
+remains available and you can retry with a new snapshot ID.
+
 No host callback may supply `source_memory_ids` as export authority or infer a
 verified outcome from observations.
 

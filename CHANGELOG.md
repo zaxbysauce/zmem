@@ -7,6 +7,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+- Preserve historical training acknowledgements on replay and report current
+  capture consent separately. Serialize export publication with revocation
+  and reject stale export inputs before replacing the previous generation (#622).
+
 ### Features
 
 - Add opt-in evaluation scorecards with explicit evidence coverage, rendered

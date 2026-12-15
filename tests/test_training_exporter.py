@@ -83,7 +83,8 @@ class TrainingExporterTests(unittest.TestCase):
                       memory_id: str = "mem-1", evidence_id: str = "ev-1",
                       event_id: str = "event-1", applied: int = 3,
                       violated: int = 0, trust: float = 1.0,
-                      evidence_kind: str = "test_result") -> None:
+                      evidence_kind: str = "test_result",
+                      fixture_suffix: str = "") -> None:
         self.conn.execute(
             "INSERT INTO memory (id, namespace, type, content, ingestion_ts, "
             "trust_score, applied_count, violated_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -92,11 +93,11 @@ class TrainingExporterTests(unittest.TestCase):
         )
         self.conn.execute(
             "INSERT INTO episode (id, namespace, started_at) VALUES (?, ?, ?)",
-            ("episode-1", "project:demo", "2026-01-01T00:00:00Z"),
+            ("episode-1" + fixture_suffix, "project:demo", "2026-01-01T00:00:00Z"),
         )
         self.conn.execute(
             "INSERT INTO episode_memory (episode_id, memory_id) VALUES (?, ?)",
-            ("episode-1", memory_id),
+            ("episode-1" + fixture_suffix, memory_id),
         )
         self.conn.execute(
             "INSERT INTO evidence (id, session_id, lane, moment, kind, ts, hash, excerpt, ref_path) "
@@ -129,7 +130,7 @@ class TrainingExporterTests(unittest.TestCase):
         self.conn.execute(
             "INSERT INTO training_delivery_snapshot (delivery_snapshot_id, capture_id, rendered, "
             "effective_ops_json, rendered_hash, transform_version, emitted_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("delivery-1", capture_id, "<context>safe</context>",
+            ("delivery-1" + fixture_suffix, capture_id, "<context>safe</context>",
              json.dumps(["deploy --safe"]),
              hashlib.sha256(b"<context>safe</context>").hexdigest(),
              "transform-v1", "2026-01-01T00:00:00Z"),
@@ -147,7 +148,7 @@ class TrainingExporterTests(unittest.TestCase):
             "INSERT INTO training_capture_observation "
             "(observation_id, capture_id, observation_kind, payload, payload_sha256, observed_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            ("obs-1", capture_id, "event", observation_payload,
+            ("obs-1" + fixture_suffix, capture_id, "event", observation_payload,
              hashlib.sha256(observation_payload.encode("utf-8")).hexdigest(),
              "2026-01-01T00:00:00Z"),
         )
