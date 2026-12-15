@@ -267,20 +267,22 @@ async def exercise(primary_dsn, standby_dsn, ca, control):
                               instance, active=2, embedded=1)
                 await wait_for_replay(primary_dsn, standby_dsn)
                 await handoff(control, "ready-to-fence", "primary-fenced")
-                assert_fenced_unavailable(await call(session, "embedding_census", namespace=NAMESPACE))
+                report = await call(session, "embedding_census", namespace=NAMESPACE)
+                assert_fenced_unavailable(report)
                 await handoff(control, "ready-to-promote", "standby-promoted")
                 with connect(standby_dsn, autocommit=True, connect_timeout=3) as promoted:
                     assert promoted.execute("SELECT pg_is_in_recovery()").fetchone() == (False,)
                     assert promoted.execute("SELECT instance_id FROM zmem_passive.authority").fetchone() == (instance,)
                     seed(promoted, 6)
                 async with asyncio.timeout(20):
-                    while True:
+                    # Start recovery from the observed outage response, so
+                    # even immediate reconnection exercises the retry guard.
+                    while report.get("status") != "ready":
+                        assert_fenced_unavailable(report)
                         report = await call(session, "embedding_census", namespace=NAMESPACE)
-                        if report.get("status") == "ready":
-                            assert_counts(report, instance, active=3, embedded=2)
-                            break
-                        assert_unavailable(report)
-                        await asyncio.sleep(0.15)
+                        if report.get("status") != "ready":
+                            await asyncio.sleep(0.15)
+                    assert_counts(report, instance, active=3, embedded=2)
     finally:
         principal_map.unlink()
     assert not store.exists()
