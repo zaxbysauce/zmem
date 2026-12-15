@@ -543,6 +543,8 @@ class CrossEncoderProfileAndBudgetTests(unittest.TestCase):
                 "ZMEM_CROSS_ENCODER_SHADOW",
                 "ZMEM_CROSS_ENCODER_BUDGET_MS",
                 "ZMEM_EMBED_PROFILE",
+                # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+                "CLAUDE_CONFIG_DIR",
             )
         }
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
@@ -557,6 +559,7 @@ class CrossEncoderProfileAndBudgetTests(unittest.TestCase):
             "ZMEM_CROSS_ENCODER_PASSIVE",
             "ZMEM_CROSS_ENCODER_SHADOW",
             "ZMEM_CROSS_ENCODER_BUDGET_MS",
+            "CLAUDE_CONFIG_DIR",
         ):
             os.environ.pop(k, None)
         sys.path.insert(0, str(SCRIPTS))
@@ -1150,6 +1153,8 @@ class CrossEncoderShadowAndFinalSetTests(unittest.TestCase):
                 "ZMEM_CROSS_ENCODER_SHADOW",
                 "ZMEM_CROSS_ENCODER_BUDGET_MS",
                 "ZMEM_EMBED_PROFILE",
+                # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+                "CLAUDE_CONFIG_DIR",
             )
         }
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
@@ -1164,6 +1169,7 @@ class CrossEncoderShadowAndFinalSetTests(unittest.TestCase):
             "ZMEM_CROSS_ENCODER_PASSIVE",
             "ZMEM_CROSS_ENCODER_SHADOW",
             "ZMEM_CROSS_ENCODER_BUDGET_MS",
+            "CLAUDE_CONFIG_DIR",
         ):
             os.environ.pop(k, None)
         sys.path.insert(0, str(SCRIPTS))

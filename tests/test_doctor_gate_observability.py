@@ -68,6 +68,8 @@ class DoctorObservabilityBase(unittest.TestCase):
         for key in list(os.environ):
             if key.startswith("ZMEM_"):
                 os.environ.pop(key)
+        # In-process build_report follows CLAUDE_CONFIG_DIR (#392).
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
         os.environ.update({
             "ZMEM_STORE": str(self.store_path),
             "ZMEM_DATA": str(self.tmp),

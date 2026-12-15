@@ -1,6 +1,6 @@
 {
   "name": "@zaxbyhub/zmem-deepseek",
-  "version": "0.169.1",
+  "version": "0.171.1",
   "private": true,
   "type": "module",
   "main": "index.mjs",

@@ -14,7 +14,7 @@
       "hermes",
       "chat",
       "-q",
-      "canary provider prompt",
+      "canary provider prompt: recall the row marked zmem-canary-probe-row host canary marker",
       "--oneshot",
       "--accept-hooks"
     ],
@@ -22,7 +22,7 @@
       "hermes",
       "chat",
       "-q",
-      "canary compatibility prompt",
+      "canary compatibility prompt: recall the row marked zmem-canary-probe-row host canary marker",
       "--oneshot",
       "--accept-hooks"
     ]

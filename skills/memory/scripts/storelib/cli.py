@@ -1891,6 +1891,105 @@ def _end_delivery_with_optional_receipt(args, data_dir, scope):
             handle.close()
 
 
+def _setup_sqlite_reason(exc: Exception) -> str:
+    from storelib.schema import StoreLockTimeout
+
+    if isinstance(exc, StoreLockTimeout):
+        return "store_busy"
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return "store_busy"
+    return "storage_error"
+
+
+def _setup_result(*, storage: str, enrollment: str, inference: str, reason: str | None):
+    return {
+        "storage": storage,
+        "path": str(STORE_PATH),
+        "enrollment": enrollment,
+        "inference": inference,
+        "reason": reason,
+        "changed": False,
+        "next_command": None,
+        "diagnostic_command": None,
+    }
+
+
+def _setup_open_error(args, reason: str, *, storage: str = "unready") -> None:
+    if args.cmd == "init" and args.json:
+        print(json.dumps(_setup_result(
+            storage=storage, enrollment="unavailable", inference="not_checked", reason=reason,
+        )))
+
+
+def _managed_init(conn, args) -> int:
+    from embed_profiles import ProfileError, get_env_raw, resolve_active_profile
+    from managed_provider import ProviderError, selected_embedding
+    from storelib.managed_index import (
+        ManagedEnrollmentError, ManagedIndexError, enroll_empty, enrollment_state, require_space,
+    )
+
+    result = _setup_result(
+        storage="initialized", enrollment="not_applicable", inference="not_checked", reason=None,
+    )
+    failure = None
+    if (get_env_raw() or "").strip().lower() != "managed":
+        try:
+            resolve_active_profile()
+        except ProfileError:
+            result.update(enrollment="unavailable", reason="profile_invalid")
+        else:
+            try:
+                require_space(conn, None)
+            except ManagedIndexError:
+                result.update(enrollment="rebuild_required", reason="rebuild_required",
+                              next_command="reembed --all --dry-run")
+            except sqlite3.Error as exc:
+                result.update(enrollment="unavailable", reason=_setup_sqlite_reason(exc))
+                failure = str(exc)
+        if args.enroll:
+            if result["reason"] is None:
+                result["reason"] = "managed_profile_required"
+            failure = "set ZMEM_EMBED_PROFILE=managed before enrolling an empty store"
+    else:
+        result["diagnostic_command"] = "embedding-health --verify"
+        try:
+            provider = selected_embedding()
+        except ProviderError:
+            result.update(enrollment="unavailable", inference="unavailable", reason="provider_unavailable")
+            if args.enroll:
+                failure = "a valid managed embedding provider configuration is required"
+        else:
+            result["inference"] = "configured_unverified"
+            try:
+                if args.enroll:
+                    result["changed"] = enroll_empty(conn, provider)
+                    result["enrollment"] = "bound"
+                else:
+                    result["enrollment"] = enrollment_state(conn, provider.space)
+            except ManagedEnrollmentError as exc:
+                failure = str(exc)
+                result.update(
+                    enrollment="rebuild_required" if exc.reason == "rebuild_required" else "unavailable",
+                    reason=exc.reason,
+                )
+            except sqlite3.Error as exc:
+                failure = str(exc)
+                result.update(enrollment="unavailable", reason=_setup_sqlite_reason(exc))
+            if result["enrollment"] == "required":
+                result.update(reason="empty_store_unbound", next_command="init --enroll")
+            elif result["enrollment"] == "rebuild_required":
+                result.update(reason="rebuild_required", next_command="reembed --all --dry-run")
+    if args.json:
+        print(json.dumps(result))
+    if failure:
+        print(f"[zmem] init: {failure}", file=sys.stderr)
+        return 1
+    if not args.json:
+        print(f"[zmem] managed embedding space bound at {STORE_PATH}")
+    return 0
+
+
 def cmd_embedding_health(as_json: bool = False, verify: bool = False) -> int:
     """Store-side embedding lane health (issue #131).
 
@@ -3886,7 +3985,11 @@ def main():
                                   default=False,
                                   help="emit the sorted proposal as JSON")
 
-    _add_parser("init", help="create the store if absent (idempotent)")
+    p_init = _add_parser("init", help="create the store if absent (idempotent)")
+    p_init.add_argument("--json", action="store_true", help="report storage and managed embedding setup")
+    p_init.add_argument(
+        "--enroll", action="store_true", help="bind an empty store to the configured managed embedding space",
+    )
 
     p_add = _add_parser("add", help="add a memory")
     p_add.add_argument("--namespace", required=True)
@@ -4644,6 +4747,8 @@ def main():
                     "the update returns the OLD content; after returns the NEW.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p_upd.add_argument("--id", required=True, help="id of the live memory to update")
+    p_upd.add_argument("--expected-revision", help="opt in to local content correction against a get revision")
+    p_upd.add_argument("--operation-id", help="stable request ID for retrying a conditional correction")
     p_upd.add_argument("--no-dedup", dest="no_dedup", action="store_true",
                        help="skip the update dedup fold: the replacement row "
                             "always lands as its own live row even when its "
@@ -4707,6 +4812,8 @@ def main():
                     "traceback.")
     p_get.add_argument("--id", required=True,
                        help="id of the memory to show")
+    p_get.add_argument("--with-revision", action="store_true",
+                       help="include a local correction revision when the row is eligible")
 
     p_list = _add_parser("list", help="list memories")
     _add_response_budget_options(p_list)
@@ -6095,6 +6202,19 @@ def main():
                     ]
 
     args = ap.parse_args(parse_argv)
+    conditional_update = args.cmd == "update" and (
+        args.expected_revision is not None or args.operation_id is not None
+    )
+    if conditional_update:
+        if args.expected_revision is None or args.operation_id is None:
+            p_upd.error("--expected-revision and --operation-id must be supplied together")
+        metadata_options = (
+            "namespace", "expected_old_namespace", "type", "tags", "source_ref",
+            "source_ref_file", "confidence", "signal", "taint", "reason",
+            "evidence", "expiry_class", "inject_until",
+        )
+        if any(getattr(args, key) is not None for key in metadata_options):
+            p_upd.error("conditional correction updates content only")
     if args.cmd == "consolidate" and args.lexical_safe and not (args.namespace or "").strip():
         p_consolidate.error("--lexical-safe requires --namespace")
     if args.cmd == "prefetch":
@@ -6138,6 +6258,8 @@ def main():
     # ALLOW-LOCAL band, letting this local path continue unchanged.
     from storelib import remote_gate  # noqa: PLC0415 - lazy: local path free
     if remote_gate.is_remote_mode():
+        if conditional_update or (args.cmd == "get" and args.with_revision):
+            ap.error("revision-checked correction is not supported in fleet mode")
         if args.cmd == "add" and (args.capture_op_id is not None or args.capture_source_ts is not None):
             ap.error("local capture identity options are unavailable in fleet mode")
         remote_gate.handle_remote(args)
@@ -7454,6 +7576,7 @@ def main():
             _release_writer_lease(writer_lease)
             _release_writer_lease(open_lease)
 
+    init_setup = args.cmd == "init" and (args.json or args.enroll)
     try:
         open_lease = _acquire_open_lease(args.cmd)
         # Export snapshots need their writer lease before opening SQLite.
@@ -7477,7 +7600,7 @@ def main():
         else:
             conn = _connect_existing_store() if existing_only_evidence_write else connect()
         if not existing_only_evidence_write and not bounded_preview:
-            if defer_content_repair:
+            if defer_content_repair or init_setup:
                 _prepare_store(conn, track_content_norm=False)
             else:
                 _prepare_store(conn)
@@ -7486,6 +7609,8 @@ def main():
         # F-019 (swarm-pr-review round 2): the early lease/open failure
         # names the COMMAND that failed, so the operator knows what to
         # re-run; it is one line and exit 2, never a traceback.
+        if init_setup:
+            _setup_open_error(args, _setup_sqlite_reason(e))
         print(f"[zmem] {args.cmd}: {e}", file=sys.stderr)
         sys.exit(2)
     except BaseException:
@@ -7501,7 +7626,7 @@ def main():
     # their command targets — turning --dry-run into an empty preview and
     # --confirm into "no matching live rows found".
     if (args.cmd not in {"rekey-namespace", "rescan-secrets"}
-            and not existing_only_evidence_write and not defer_content_repair):
+            and not existing_only_evidence_write and not defer_content_repair and not init_setup):
         # rescan-secrets joins it (issue #181) as defense-in-depth: the
         # command early-dispatches above and never reaches this site, but if
         # that ever changes, a dry-run must not write and apply's write set
@@ -7564,6 +7689,7 @@ def main():
         # write. --dry-run is read-only by contract and must never block on —
         # or be blocked as — a writer.
         or (args.cmd == "reembed" and not args.dry_run)
+        or (args.cmd == "init" and args.enroll)
         # recall/recent/search DO write on the `--no-bump` path now that it records a
         # surface (issue #21), but they must NOT take a writer lease when passive:
         # the SubagentStart/UserPromptSubmit/prefetch hook fires at high fan-out, and
@@ -7603,6 +7729,8 @@ def main():
                 writer_lease = _acquire_writer_lease(args.cmd, open_lease=open_lease)
             except (RuntimeError, OSError) as e:
                 close_open_connection()
+                if init_setup:
+                    _setup_open_error(args, "writer_lease_unavailable", storage="initialized")
                 print(f"[zmem] {e}", file=sys.stderr)
                 sys.exit(2)
             except BaseException:
@@ -7611,6 +7739,8 @@ def main():
 
     try:
         if args.cmd == "init":
+            if init_setup:
+                sys.exit(_managed_init(conn, args))
             print(f"[zmem] store ready at {STORE_PATH}")
         elif args.cmd == "evidence":
             if args.evidence_cmd == "write":
@@ -8134,6 +8264,9 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "update":
+            from storelib import correction
+
+            replayed = False
             try:
                 # #517: resolve file channels before the shared validation path.
                 if args.content_file is not None:
@@ -8171,52 +8304,85 @@ def main():
                     _human_out = None
                 try:
                     _warn_reserved_source_ref(source_ref)
-                    res, created_new = update_memory(
-                        conn,
-                        mid=args.id,
-                        content=content,
-                        namespace=args.namespace,
-                        type_=args.type,
-                        tags=args.tags,
-                        source_ref=source_ref,
-                        confidence=args.confidence,
-                        signal=args.signal,
-                        taint=args.taint,
-                        capture_mode=(args.capture_mode if args.capture_mode
-                                else _intent_capture_mode()),
-                        expected_old_namespace=args.expected_old_namespace,
-                        # Issue #289: parser default None lets the remote
-                        # gate refuse an EXPLICIT --reason while the local
-                        # path keeps the historical "updated" default —
-                        # `is not None` preserves the "" refusal in
-                        # update_memory (write.py ValueError).
-                        supersede_reason=(args.reason if args.reason is not None
-                                          else "updated"),
-                        evidence_ids=args.evidence_ids,
-                        expiry_class=args.expiry_class,
-                        inject_until=args.inject_until,
-                        skip_dedup=getattr(args, "no_dedup", False),
-                    )
+                    if conditional_update:
+                        res, replayed = correction.correct(
+                            conn, mid=args.id, content=content,
+                            expected_revision=args.expected_revision, operation_id=args.operation_id,
+                            capture_mode=args.capture_mode,
+                            default_capture_mode=_intent_capture_mode(),
+                        )
+                        created_new = True
+                    else:
+                        res, created_new = update_memory(
+                            conn,
+                            mid=args.id,
+                            content=content,
+                            namespace=args.namespace,
+                            type_=args.type,
+                            tags=args.tags,
+                            source_ref=source_ref,
+                            confidence=args.confidence,
+                            signal=args.signal,
+                            taint=args.taint,
+                            capture_mode=(args.capture_mode if args.capture_mode
+                                    else _intent_capture_mode()),
+                            expected_old_namespace=args.expected_old_namespace,
+                            # Issue #289: parser default None lets the remote
+                            # gate refuse an EXPLICIT --reason while the local
+                            # path keeps the historical "updated" default —
+                            # `is not None` preserves the "" refusal in
+                            # update_memory (write.py ValueError).
+                            supersede_reason=(args.reason if args.reason is not None
+                                              else "updated"),
+                            evidence_ids=args.evidence_ids,
+                            expiry_class=args.expiry_class,
+                            inject_until=args.inject_until,
+                            skip_dedup=getattr(args, "no_dedup", False),
+                        )
                 finally:
                     if _human_out is not None:
                         sys.stdout = _human_out
                 # Issue #398: stamp ONLY after a successful update.
-                _session_write_marker(source_ref)
+                if not replayed:
+                    _session_write_marker(source_ref)
                 # #568 binds an installation to the substantive fields of its
                 # source rows. A dedup fold tombstones args.id and merges the
                 # change into a DIFFERENT live row (write.py: the keeper's
                 # confidence, signal, tags and taint are rewritten), so the
                 # keeper's installations must be reconciled as well.
+                # Reconciliation can have been interrupted after the memory
+                # transaction committed. The existing operation is idempotent.
                 procedure_cli.reconcile_after_source_change(conn, args.id)
                 if str(res) != args.id:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
                 if args.json:
-                    print(json.dumps({
+                    result = {
                         "id": str(res),
                         "result": "updated",
                         "created_new": created_new,
                         "warnings": res.warnings,
-                    }))
+                    }
+                    if conditional_update:
+                        result["replayed"] = replayed
+                        result["warning_status"] = "not_retained_on_replay" if replayed else "current_write"
+                    print(json.dumps(result))
+                elif replayed:
+                    print(f"[zmem] replayed correction {res}")
+            except correction.CorrectionConflict as exc:
+                if args.json:
+                    print(json.dumps({"error": exc.code, "message": str(exc)}))
+                else:
+                    print(f"[zmem] {exc.code}: {exc}", file=sys.stderr)
+                sys.exit(2)
+            except sqlite3.OperationalError as exc:
+                errcode = getattr(exc, "sqlite_errorcode", 0)
+                if not conditional_update or (errcode & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                if args.json:
+                    print(json.dumps({"error": "correction_busy", "message": "Store busy; retry the same operation."}))
+                else:
+                    print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
+                sys.exit(75)
             except (StalePreparedEmbedding, VectorPreparationUnavailable):
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
@@ -8575,6 +8741,8 @@ def main():
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
         elif args.cmd == "get":
+            if args.with_revision:
+                sys.exit(0 if get_memory(conn, args.id, with_revision=True) else 1)
             sys.exit(0 if get_memory(conn, args.id) else 1)
         elif args.cmd == "list":
             if bounded_preview:

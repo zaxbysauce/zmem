@@ -924,6 +924,7 @@ against the same database and in this order.
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
+7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
@@ -947,6 +948,62 @@ commit together. If a durable request reaches its deadline before the hub
 knows the commit result, the hub reports an unknown outcome. Its worker
 continues to own the operation until the database call exits. Authority close
 stops admitting operations without waiting for an in-flight database call.
+
+On a PostgreSQL hub that advertises `capture_outcome_v1` in `hello`, callers
+can resolve an uncertain ordinary `add` without issuing another write:
+
+1. Keep `hello.capture_authority_instance`, the exact capture namespace, and
+   a fresh client-generated UUID before submitting `add`.
+2. Pass the namespace, UUID as `operation_id`, and hub identity as
+   `authority_instance` to `add`. Both UUIDs must be canonical lowercase
+   strings. Omit both fields to use the legacy add contract.
+3. If the reply is lost or the outcome is unknown, call `resolve_add` with
+   those same three inputs and the original authorized principal. A committed
+   result returns `outcome: committed`, `result: stored` or `deduped`, and
+   the stable memory `id`.
+
+An unknown result includes `retry: resolve_add`. This covers pending or
+missing receipts, wrong scope or authority, and temporary lookup failure.
+Repeat the status query against the original authority. A missing receipt
+cannot establish rejection or justify sending another write. The query never
+returns request content or executes capture, embedding, or write replay.
+
+**Rollout, rollback, and re-enable**
+
+For a rolling deployment, upgrade all gateways that use the writer role
+before applying optional migration 7. After the grant is in place, restart each
+compatible gateway and verify that `hello` advertises `capture_outcome_v1` before
+routing opted-in captures to it. An older schema remains supported without
+receipt lookup.
+
+To return to a gateway that predates migration 7:
+
+1. Stop routing new opted-in `add` requests to every compatible gateway.
+   Let in-flight captures settle and resolve outstanding handles while the
+   resolver is still available. Keep any unresolved handle with its original
+   authority, namespace, operation ID, and caller identity. An unknown outcome
+   is never permission to resend the write.
+2. Take the compatible gateways out of service before changing the grant.
+   As schema owner, revoke `EXECUTE` on
+   `zmem_passive.resolve_add_v1(text,text,uuid,uuid)` from
+   `zmem_passive_writer`, then start the older gateways. Receipt lookup is
+   unavailable during rollback. Retain unresolved handles until it is restored
+   on the original authority.
+
+To re-enable lookup, upgrade all gateways that use the writer role before
+restoring the grant. As schema owner, grant access to the existing function:
+
+```sql
+GRANT EXECUTE ON FUNCTION zmem_passive.resolve_add_v1(text,text,uuid,uuid)
+    TO zmem_passive_writer;
+```
+
+Restart each compatible gateway after restoring the grant. Verify in `hello`
+that the capability is advertised and that `capture_authority_instance` matches
+the authority recorded on outstanding handles. Resume status queries for those
+handles using their original principal and namespace. The grant change leaves
+existing receipts intact.
+
 The PostgreSQL writer considers only candidates in the requested namespace.
 A normalized duplicate takes precedence over a semantic match. When the best
 semantic score is tied, the writer keeps the incoming memory as a separate
@@ -980,3 +1037,28 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+## Correcting a memory safely
+
+Explicit correction is opt-in. Ordinary `get` and `update` calls keep their existing behavior.
+
+Read the current fact from the local store. Eligible facts include an opaque `revision` field in the JSON response:
+
+```sh
+python skills/memory/scripts/store.py get --id <memory-id> --with-revision
+```
+
+If the response has no `revision` field, re-read the current fact. Proceed only after the response includes a revision. Submit a correction only with the revision you just observed and a unique operation ID:
+
+```sh
+python skills/memory/scripts/store.py update --id <memory-id> --content "<corrected fact>" \
+  --expected-revision <revision> --operation-id <operation-id> --json
+```
+
+A successful correction creates one successor and preserves the prior fact's lineage. Repeating the same operation ID with the same correction returns the original successor and the original creation outcome without writing another memory revision. The replay can finish interrupted procedure retirement. Capture and embedding warnings describe the live write. Replay returns `warning_status: "not_retained_on_replay"` because the receipt does not store those warnings. Reusing that ID with different correction data is refused. If the fact changed, expired, or was invalidated after it was read, the correction is refused as stale. Read the current fact again and decide whether to submit a new correction with a new operation ID.
+
+Conditional correction always skips deduplication. Passing `update --no-dedup` in this mode is redundant. To keep a separate fact instead of replacing the existing one, use `add --no-dedup`.
+
+Revision-checked correction is available on a local SQLite store. Fleet mode rejects the correction flags before opening a local store or queuing a write. The successful JSON response includes `replayed`. Keep the original revision, operation ID, submitted content, and any explicit `--capture-mode` when retrying. Changes to the environment's default capture mode do not affect replay. The default applies when the correction is first written. A fresh automatic correction whose content requires redaction returns `correction_requires_sanitized_content` without writing a receipt. Remove the sensitive material and submit the correction again. A retry with a committed receipt returns the original result under the policy used when it was written. An operation ID accepts 1–128 ASCII letters, digits, hyphens, and underscores. The store retains existing receipts and returns `receipt_capacity` if it cannot admit another correction. A receipt whose successor is unavailable returns `receipt_unavailable`.
+
+The revision identifies the observed row and its local store. Read a fresh revision after moving or restoring the store. A change to the row or a write that advances the store's mutation generation can require a fresh revision. Historical recall uses whole-second timestamps. A fractional validity start after the current whole-second timestamp becomes eligible at the next tick. A fact stamped exactly at the tick can be corrected immediately. If both writes share that timestamp, the predecessor has no distinct `--as-of` interval. Use its original memory ID to inspect it. Use it only for a correction the caller explicitly requested. This feature reuses the existing storage version and does not require a schema migration.

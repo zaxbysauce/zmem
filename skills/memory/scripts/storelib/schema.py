@@ -20,6 +20,7 @@ import uuid
 import glob
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from pathlib import Path
 
 import schema_meta  # single authority for ENTITY_KINDS (issue #356)
@@ -426,7 +427,7 @@ def connect_path(store_path: Path) -> sqlite3.Connection:
             _host.set_owner_only_perms(store_path)
     try:
         _load_vec(conn)
-        conn.execute(_vec0_create_sql(_active_vec0_dim()))
+        _ensure_vec0(conn)
     except Exception:
         pass
     return conn
@@ -459,13 +460,9 @@ def connect() -> sqlite3.Connection:
         _load_vec(conn)
         # Ensure the vec0 table exists whenever vec loads (handles the case
         # where sqlite_vec was absent during the v3 migration but installed later).
-        # Dimension follows the ACTIVE embedding profile (issue #63, 8.2) so a
-        # fresh store created under ZMEM_EMBED_PROFILE=fake is born 16-dim; an
-        # EXISTING table is untouched (IF NOT EXISTS), and existing stores keep
-        # their committed dim regardless of env — a mismatched profile is
-        # refused at dispatch by assert_embedding_compatible, never silently
-        # coerced here.
-        conn.execute(_vec0_create_sql(_active_vec0_dim()))
+        # Existing tables are untouched; a persisted managed binding takes
+        # precedence over the active profile when creating a missing table.
+        _ensure_vec0(conn)
     except Exception:
         pass
     return conn
@@ -492,6 +489,28 @@ def _vec0_create_sql(dim: int) -> str:
         f"embedding float[{dim}] distance_metric=cosine, memory_id TEXT"
         ")"
     )
+
+
+def _ensure_vec0(conn: sqlite3.Connection) -> None:
+    """Create a missing native index in the store's committed space."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+    ).fetchone():
+        return
+
+    from storelib.managed_index import persisted_space_dim
+
+    # Keep the metadata snapshot and DDL in the same transaction. A concurrent
+    # enrollment cannot publish between choosing the dimension and creation.
+    conn.execute("SAVEPOINT zmem_ensure_vec0")
+    try:
+        dim = persisted_space_dim(conn)
+        conn.execute(_vec0_create_sql(dim if dim is not None else _active_vec0_dim()))
+        conn.execute("RELEASE SAVEPOINT zmem_ensure_vec0")
+    except BaseException:
+        conn.execute("ROLLBACK TO SAVEPOINT zmem_ensure_vec0")
+        conn.execute("RELEASE SAVEPOINT zmem_ensure_vec0")
+        raise
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -924,6 +943,10 @@ def _acquire_maintenance_lock_with_liveness() -> str | None:
     )
 
 
+class StoreLockTimeout(RuntimeError):
+    """A schema or maintenance lock did not clear within its wait budget."""
+
+
 def _wait_for_maintenance_clear(op: str, *, wait_seconds: float | None = None) -> None:
     """Block briefly while restore owns maintenance, then fail clearly.
 
@@ -956,7 +979,7 @@ def _wait_for_maintenance_clear(op: str, *, wait_seconds: float | None = None) -
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise RuntimeError(
+            raise StoreLockTimeout(
                 f"zmem: maintenance is active; {op} timed out after "
                 f"{budget:.1f}s waiting for restore to finish"
             )
@@ -1197,7 +1220,7 @@ def _prepare_store(conn: sqlite3.Connection, *, track_content_norm: bool = True)
     )
     acquired = time.monotonic()
     if token is None:
-        raise RuntimeError(
+        raise StoreLockTimeout(
             "zmem: timed out waiting for another process to finish store "
             "initialization or migration"
         )
@@ -3490,11 +3513,7 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
         # the rest of the system continues to work (FTS5-only recall).
         try:
             _load_vec(conn)
-            # Same dynamic-dim rule as connect(): a store BORN under an
-            # active non-default profile (e.g. CI fake stores migrating
-            # v2->v3) gets its own dim; operator stores mid-profile-switch
-            # are gated by assert_embedding_compatible at dispatch instead.
-            conn.execute(_vec0_create_sql(_active_vec0_dim()))
+            _ensure_vec0(conn)
         except Exception:
             pass  # sqlite-vec not available — embeddings disabled
 
@@ -3931,10 +3950,20 @@ def migrate(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> tup
     return norm_timing
 
 def _load_vec(conn: sqlite3.Connection) -> None:
-    """Load the sqlite-vec extension. Raises if unavailable."""
-    import sqlite_vec
+    """Load the native extension from the optional sqlite-vec wheel."""
+    # The Python wrapper imports NumPy for array registration. SQLite can
+    # load the wheel's vec0 library directly without starting BLAS workers.
+    package = find_spec("sqlite_vec")
+    if package is None:
+        raise ImportError("the sqlite-vec package is not installed")
+    if package.origin is None or package.submodule_search_locations is None:
+        raise RuntimeError("the sqlite-vec package has no loadable wheel location")
+    extension = Path(package.origin).parent / "vec0"
     conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
+    try:
+        conn.load_extension(str(extension))
+    finally:
+        conn.enable_load_extension(False)
 
 def _normalize_content(s: str) -> str:
     """Alias of schema_meta.normalize_content — kept because every writer

@@ -191,7 +191,7 @@ class DoctorServedDriftCliTest(unittest.TestCase):
         env["ZMEM_BASH_PATH"] = str(self.bin / "Git" / "bin" / "bash.cmd")
         for key in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
                     "ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_OPTION_STOREDIRECTORY",
-                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "OneDrive",
+                    "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CONFIG_DIR", "OneDrive",
                     "OneDriveConsumer", "OneDriveCommercial"):
             env.pop(key, None)
         return env
