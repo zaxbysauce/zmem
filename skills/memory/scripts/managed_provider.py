@@ -251,7 +251,7 @@ def _load_config_uncached(path):
         raise ProviderError("unknown provider configuration version")
     providers = _provider("embedding", configuration["embedding"]), _provider("reranking", configuration["reranking"])
     runtime_dirs = {
-        entry.backend.runtime_dir
+        os.path.normcase(entry.backend.runtime_dir): entry.backend.runtime_dir
         for entry in providers if entry is not None and entry.backend.runtime_dir is not None
     }
     if len(runtime_dirs) > 1:
@@ -261,7 +261,7 @@ def _load_config_uncached(path):
 
     # CPU and DirectML share the native ONNX Runtime import. Route all local
     # ONNX roles, including CPU fallback, through the same distribution.
-    runtime_dir = runtime_dirs.pop()
+    runtime_dir = next(iter(runtime_dirs.values()))
 
     def bind(backend):
         if backend is not None and backend.device in ("cpu", "directml"):

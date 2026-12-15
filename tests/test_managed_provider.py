@@ -5,6 +5,7 @@ import _store_guard  # noqa: F401  (import runs the guard)
 import hashlib
 import json
 import math
+import ntpath
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pathlib
@@ -47,6 +48,59 @@ def test_directml_missing_isolated_runtime_does_not_import_ambient_ort(tmp_path,
         assert directml.load_onnxruntime(str(selected)).device == "directml"
     finally:
         sys.modules.pop("onnxruntime", None)
+
+
+def test_directml_rejects_onnxruntime_cached_outside_selected_root(tmp_path, monkeypatch):
+    from managed_provider_directml import LocalProviderError, load_onnxruntime
+
+    selected = tmp_path / "selected"
+    package = selected / "onnxruntime"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    ambient = SimpleNamespace(__file__=str(tmp_path / "ambient" / "onnxruntime.py"))
+    monkeypatch.setitem(sys.modules, "onnxruntime", ambient)
+
+    with pytest.raises(LocalProviderError, match="configured DirectML runtime was not loaded"):
+        load_onnxruntime(str(selected))
+    assert sys.modules["onnxruntime"] is ambient
+
+
+def test_managed_cpu_load_uses_shared_onnxruntime(tmp_path, monkeypatch):
+    import managed_provider_directml as directml
+    from managed_provider_local import _load
+
+    model = tmp_path / "model.onnx"
+    tokenizer = tmp_path / "tokenizer.json"
+    model.write_bytes(b"model")
+    tokenizer.write_bytes(b"tokenizer")
+    local_tokenizer = object()
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(
+        Tokenizer=SimpleNamespace(from_buffer=lambda data: local_tokenizer),
+    ))
+    selected = str(tmp_path / "isolated")
+    session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+    observed = []
+
+    def create(model_bytes, *, sess_options, providers):
+        assert model_bytes == b"model"
+        assert sess_options.execution_mode == "sequential"
+        assert providers == ["CPUExecutionProvider"]
+        return session
+
+    def load(directory):
+        observed.append(directory)
+        return SimpleNamespace(
+            SessionOptions=SimpleNamespace,
+            ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+            InferenceSession=create,
+        )
+
+    monkeypatch.setattr(directml, "load_onnxruntime", load)
+    assert _load(
+        str(model), str(tokenizer), hashlib.sha256(b"model").hexdigest(),
+        hashlib.sha256(b"tokenizer").hexdigest(), "cpu", runtime_dir=selected,
+    ) == (session, local_tokenizer)
+    assert observed == [selected]
 
 
 def test_directml_backend_options_are_local_to_directml(tmp_path):
@@ -302,6 +356,31 @@ def test_config_shares_isolated_runtime_across_onnx_roles(tmp_path, gpu_role):
         path.write_text(json.dumps(config), encoding="utf-8")
         with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
             provider._load_config_uncached(str(path))
+
+
+def test_config_shares_case_equivalent_windows_runtime_paths(tmp_path, monkeypatch):
+    config, _ = _provider_config(tmp_path)
+    directory = str(tmp_path / "Isolated-ONNX")
+    config["embedding"]["backend"] = {
+        **_cpu_backend(), "device": "directml", "runtime_dir": directory,
+    }
+    config["reranking"] = {
+        **config["embedding"],
+        "space": _space_config(dimensions=1, pooling="logit", normalization="none"),
+        "backend": {**config["embedding"]["backend"], "runtime_dir": directory.swapcase()},
+    }
+    path = tmp_path / "providers.json"
+    # Exercise Windows comparison semantics without replacing pathlib on POSIX.
+    monkeypatch.setattr(provider, "os", SimpleNamespace(path=ntpath))
+    path.write_text(json.dumps(config), encoding="utf-8")
+    embedding, reranking = provider._load_config_uncached(str(path))
+    assert embedding.backend.runtime_dir == reranking.backend.runtime_dir
+    assert ntpath.normcase(embedding.backend.runtime_dir) == ntpath.normcase(directory)
+
+    config["reranking"]["backend"]["runtime_dir"] = str(tmp_path / "Other-ORT")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
+        provider._load_config_uncached(str(path))
 
 
 def test_config_cache_reloads_after_same_size_same_mtime_replacement(tmp_path, monkeypatch):

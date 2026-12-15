@@ -12,6 +12,9 @@ from threading import Lock
 from managed_provider_local import LocalProviderError
 
 
+_RUNTIME_IMPORT_LOCK = Lock()
+
+
 class _SequentialSession:
     """DirectML permits only one concurrent Run per inference session."""
 
@@ -31,8 +34,16 @@ class _SequentialSession:
 
 
 def load_onnxruntime(runtime_dir: str | None):
+    # Legacy and managed consumers share sys.modules and this import lock.
+    with _RUNTIME_IMPORT_LOCK:
+        return _load_onnxruntime(runtime_dir)
+
+
+def _load_onnxruntime(runtime_dir: str | None):
     if runtime_dir is None:
-        return importlib.import_module("onnxruntime")
+        import onnxruntime
+
+        return onnxruntime
     root = Path(runtime_dir).resolve(strict=True)
     if not root.is_dir():
         raise LocalProviderError("DirectML runtime directory is unavailable")
@@ -50,6 +61,21 @@ def load_onnxruntime(runtime_dir: str | None):
     if not Path(runtime.__file__).resolve().is_relative_to(root):
         raise LocalProviderError("the configured DirectML runtime was not loaded")
     return runtime
+
+
+def load_configured_onnxruntime():
+    """Select the process-wide managed runtime for legacy ONNX consumers."""
+    from managed_provider import ProviderError, configured
+
+    try:
+        for family in ("embedding", "reranking"):
+            provider = configured(family)
+            if provider is not None and provider.backend.runtime_dir is not None:
+                return load_onnxruntime(provider.backend.runtime_dir)
+    except ProviderError:
+        # An invalid managed setup does not disable the legacy CPU profiles.
+        pass
+    return load_onnxruntime(None)
 
 
 def create_session(model_bytes: bytes, *, adapter_index: int, runtime_dir: str | None):

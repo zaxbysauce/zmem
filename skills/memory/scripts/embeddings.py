@@ -40,6 +40,8 @@ from pathlib import Path
 # Profile registry (issue #63). Same directory, stdlib-only, no circular
 # imports. All model identity constants below are now sourced from it.
 import embed_profiles as _profiles
+from managed_provider_directml import load_configured_onnxruntime
+from managed_provider_local import LocalProviderError
 
 # --- Lazy globals (populated on first use) ---
 _session = None
@@ -558,10 +560,10 @@ def _check_available() -> bool:
         _model_available = True
         return True
     try:
-        import onnxruntime  # noqa: F401
+        load_configured_onnxruntime()
         from tokenizers import Tokenizer  # noqa: F401
         import numpy  # noqa: F401
-    except ImportError:
+    except (ImportError, LocalProviderError, OSError):
         _profile_cache_key = prof
         _model_available = False
         return False
@@ -590,7 +592,12 @@ def _ensure_loaded(*, notice=True):
     if not _check_available():
         report_degraded()
         return
-    import onnxruntime as ort
+    try:
+        ort = load_configured_onnxruntime()
+    except (ImportError, LocalProviderError, OSError):
+        _model_available = False
+        report_degraded()
+        return
     from tokenizers import Tokenizer
 
     models_dir = _resolve_models_dir()
@@ -921,7 +928,10 @@ def _availability_status_impl() -> dict:
     missing: list[str] = []
     for mod in ("onnxruntime", "tokenizers", "numpy"):
         try:
-            __import__(mod)
+            if mod == "onnxruntime":
+                load_configured_onnxruntime()
+            else:
+                __import__(mod)
         except Exception:
             missing.append(mod)
     models_dir = _resolve_models_dir()

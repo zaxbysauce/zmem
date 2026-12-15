@@ -76,12 +76,16 @@ Install the optional `onnxruntime-directml` package in the hub's inference
 environment, or use an isolated installation and set `runtime_dir` to the
 absolute directory containing its `onnxruntime` package. Use an isolated
 directory when the existing environment has a different ONNX Runtime build.
-`runtime_dir` selects one ONNX Runtime installation for both managed roles
-and their local CPU fallbacks. If both stanzas specify it, the directories
-must match. Start inference in a process that has not already imported a
-different ONNX Runtime installation, and restart it when changing this setting.
-`adapter_index` selects the DXGI adapter and defaults to 0. On a multi-GPU
-host, confirm the DXGI adapter index before enabling the provider.
+`runtime_dir` selects one ONNX Runtime installation for the process, including
+managed roles and their CPU fallbacks, built-in MiniLM embeddings, and the
+legacy CPU reranker. MiniLM still uses the CPU execution provider. If both managed
+stanzas specify a directory, they must select the same installation. Use a
+dedicated, operator-controlled installation directory. Start inference in a
+process that has not already imported a different ONNX Runtime installation,
+and restart it when changing this setting. Consumers predating DirectML reject
+these backend options.
+`adapter_index` selects the DXGI adapter, accepts 0–63, and defaults to 0.
+On a multi-GPU host, confirm the DXGI adapter index before enabling the provider.
 
 Keep the existing `model_file`, `tokenizer_file`, `space`, and enrollment
 fixture. The OpenVINO-specific `precision` field does not apply. DirectML

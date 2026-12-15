@@ -349,9 +349,10 @@ def _local_scorer():
     try:
         import hashlib
 
-        import onnxruntime as ort
+        from managed_provider_directml import load_configured_onnxruntime
         from tokenizers import Tokenizer
 
+        ort = load_configured_onnxruntime()
         # Issue #473 AC3: the cross-encoder session applies the SAME bounded
         # resource policy as the embedding session — ONE resolver (in
         # embeddings.py) owns SessionOptions for both, so thread pools and
