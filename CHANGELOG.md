@@ -29,6 +29,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- Add an opt-in Windows DirectML backend for managed embeddings and
+  reranking, validated on NVIDIA RTX A1000 without changing model-space identity.
+
 - Explicit JSON recall can report which retrieval lanes ran, whether a row has
   direct support or only contextual support, and which sources or linked
   evidence still need checking. The diagnostics are available through the local

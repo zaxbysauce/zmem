@@ -24,6 +24,60 @@ import managed_provider as provider  # noqa: E402
 import managed_provider_http as provider_http  # noqa: E402
 
 
+def test_directml_backend_options_are_local_to_directml(tmp_path):
+    values = {
+        "device": "directml",
+        "model_file": str(tmp_path / "model.onnx"),
+        "tokenizer_file": str(tmp_path / "tokenizer.json"),
+        "runtime_dir": str(tmp_path / "runtime"),
+        "adapter_index": 2,
+    }
+    backend = provider._backend(values)
+    assert backend.adapter_index == 2
+    assert backend.runtime_dir == str(tmp_path / "runtime")
+    for change in ({"device": "cpu"}, {"adapter_index": True}, {"adapter_index": -1},
+                   {"precision": "f32"}):
+        with pytest.raises(provider.ProviderError):
+            provider._backend({**values, **change})
+
+
+@pytest.mark.parametrize("active", ["DmlExecutionProvider", "CPUExecutionProvider"])
+def test_directml_requires_active_gpu_provider(monkeypatch, active):
+    import managed_provider_directml as directml
+    from managed_provider_local import LocalProviderError
+
+    calls = []
+    session = SimpleNamespace(
+        get_providers=lambda: [active],
+        disable_fallback=lambda: calls.append("disabled"),
+        run=lambda names, feed: [feed["input_ids"]],
+    )
+
+    def create(model, *, sess_options, providers):
+        assert model == b"model"
+        assert sess_options.enable_mem_pattern is False
+        assert sess_options.execution_mode == "sequential"
+        assert providers == [("DmlExecutionProvider", {"device_id": 2})]
+        return session
+
+    runtime = SimpleNamespace(
+        get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+        SessionOptions=SimpleNamespace,
+        ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+        InferenceSession=create,
+    )
+    monkeypatch.setattr(directml, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(directml, "load_onnxruntime", lambda _path: runtime)
+    if active == "CPUExecutionProvider":
+        with pytest.raises(LocalProviderError, match="fell back to CPU"):
+            directml.create_session(b"model", adapter_index=2, runtime_dir=None)
+        assert not calls
+    else:
+        compiled = directml.create_session(b"model", adapter_index=2, runtime_dir=None)
+        assert calls == ["disabled"]
+        assert compiled.run(None, {"input_ids": [1, 2]}) == [[1, 2]]
+
+
 def test_embed_refuses_provider_replaced_after_space_check(monkeypatch):
     import embeddings
 
@@ -167,6 +221,33 @@ def _load_provider(tmp_path, monkeypatch, **kwargs):
     monkeypatch.setenv(provider.CONFIG_ENV, str(config_path))
     loaded = provider.configured("embedding")
     return loaded, config_path, fixture_path
+
+
+@pytest.mark.parametrize("gpu_role", ["embedding", "reranking", "both"])
+def test_config_shares_isolated_runtime_across_onnx_roles(tmp_path, gpu_role):
+    config, _ = _provider_config(tmp_path, fallback=_cpu_backend())
+    config["reranking"] = {
+        **config["embedding"],
+        "space": _space_config(dimensions=1, pooling="logit", normalization="none"),
+    }
+    runtime_dir = str(tmp_path / "isolated-onnx")
+    for role in ("embedding", "reranking"):
+        if gpu_role in (role, "both"):
+            config[role]["backend"] = {
+                **_cpu_backend(), "device": "directml", "runtime_dir": runtime_dir,
+            }
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    embedding, reranking = provider._load_config_uncached(path)
+    for loaded in (embedding, reranking):
+        assert loaded.backend.runtime_dir == runtime_dir
+        assert loaded.fallback.device == "cpu"
+        assert loaded.fallback.runtime_dir == runtime_dir
+    if gpu_role == "both":
+        config["reranking"]["backend"]["runtime_dir"] = str(tmp_path / "other-runtime")
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
+            provider._load_config_uncached(path)
 
 
 def test_config_cache_reloads_after_same_size_same_mtime_replacement(tmp_path, monkeypatch):
