@@ -751,12 +751,21 @@ class RecallExpansionTest(_Store):
         # under DEFAULT weights — ZMEM_ENTITY_KIND_WEIGHTS changes it.
         # v17 (issue #178): explain.arms gained the additive `temporal` entry
         # (sole delta vs the previous golden), moving it to e8e66a58....
+        # PR #667 adds a lane summary and per-row support and provenance.
+        # Pin the full response and the byte encoding of the previous fields.
         self.assertEqual(
             hashlib.sha256(explain_first_raw).hexdigest(),
-        # Explain golden (issue #178 round-5): moved to 9d0d165d... by the
-        # additive _temporal_arrival_only row key — head minus that key
-        # equals the round-2 pin e8e66a58... byte-exactly (reviewer
-        # strip-probe); arms.temporal minus-key equals pre-#178.
+            "574f767264b23fc388b18a05474c32b4f63623221ef84738f39c4b5f63b9f8fa",
+        )
+        legacy_explain = dict(explain_first)
+        del legacy_explain["diagnostics"]
+        legacy_explain["results"] = [
+            {key: value for key, value in row.items() if key not in {"support", "provenance"}}
+            for row in explain_first["results"]
+        ]
+        legacy_raw = (json.dumps(legacy_explain, indent=2) + "\n").encode("utf-8")
+        self.assertEqual(
+            hashlib.sha256(legacy_raw).hexdigest(),
             "9d0d165deb300978cf5557961d8f25c0bade286d66e8794408613cb033a7691d",
         )
         self.assertEqual(self._expansion_ids(recall_first), expected["present"])

@@ -72,11 +72,27 @@ def _store_long_options(subcommand: str, owner: str | None = None) -> set[str]:
             break
     if parser_name is None:
         raise AssertionError(f"store.py {subcommand} parser declaration was not found")
-    return (
+    options = (
         {"--help"}
         | _literal_long_options(tree, parser_name)
         | _literal_long_options(tree, "_auto_rekey_parent")
     )
+    budget_helper = "_add_response_budget_options"
+    if any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == budget_helper
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == parser_name
+        for node in ast.walk(tree)
+    ):
+        definition = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == budget_helper
+        )
+        options |= _literal_long_options(definition, definition.args.args[0].arg)
+    return options
 
 
 def _doctor_long_options() -> set[str]:
@@ -172,6 +188,7 @@ class MemorySkillContractTests(unittest.TestCase):
             "store.py recall": {
                 "--query", "--explain", "--target", "--as-of",
                 "--min-confidence", "--include-global", "--global-limit",
+                "--diagnostics", "--max-response-bytes",
             },
             "store.py add": {
                 "--namespace", "--type", "--content", "--capture-mode",
