@@ -85,7 +85,7 @@ _READ_DEFAULTS: dict[str, dict[str, Any]] = {
         "no_bump": False, "for_injection": False, "prompt_timestamp": None,
         "as_of": None, "include_global": False, "global_limit": 3,
         "min_confidence": None, "link_hops": 1, "link_budget": 2,
-        "explain": False, "target": None, "no_unfold": False,
+        "explain": False, "diagnostics": False, "target": None, "no_unfold": False,
         "exclude": None, "moment": None, "lane": None, "session_id": None,
         "ops_token": [], "principal": None, "harness": None,
         "authorized_namespace": [], "include_cross_project": False,
@@ -303,8 +303,6 @@ def _remote_page_options(args: Any) -> dict[str, Any]:
 
 
 def _refuse_read_flags(cmd: str, args: Any) -> None:
-    if cmd == "recall" and getattr(args, "diagnostics", False):
-        _refuse("--diagnostics is not supported in remote mode")
     for dest, default in _READ_DEFAULTS[cmd].items():
         if _supplied(args, dest, default):
             flag = dest.replace("_", "-")

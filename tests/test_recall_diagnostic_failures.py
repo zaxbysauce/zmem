@@ -13,43 +13,12 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
-_TMP_KEEPALIVE = tempfile.TemporaryDirectory(prefix="zmem-recall-diagnostics-")
-_TMP = Path(_TMP_KEEPALIVE.name)
-
-_MODULE_ENV_PRIOR = {
-    key: os.environ.get(key)
-    for key in (
-        "ZMEM_STORE", "ZMEM_DATA", "ZMEM_BACKUP_DIR", "ZMEM_MODELS_DIR",
-        "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_EMBED_PROFILE", "ZMEM_TEST_NOW",
-    )
-}
-os.environ.update({
-    "ZMEM_STORE": str(_TMP / "store.sqlite"),
-    "ZMEM_DATA": str(_TMP / "data"),
-    "ZMEM_BACKUP_DIR": str(_TMP / "backups"),
-    "ZMEM_MODELS_DIR": str(_TMP / "missing-models"),
-    "ZMEM_MODEL_AUTODOWNLOAD": "0",
-    "ZMEM_EMBED_PROFILE": "fake",
-    "ZMEM_TEST_NOW": "2026-06-01T00:00:00Z",
-})
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import _store_guard  # noqa: E402,F401
 from storelib.schema import _prepare_store, connect  # noqa: E402
 from storelib import recall as recall_mod  # noqa: E402
-from storelib import schema
-
-
-def _restore_module_env() -> None:
-    for key, value in _MODULE_ENV_PRIOR.items():
-        if value is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = value
-
-
-unittest.addModuleCleanup(_restore_module_env)
-unittest.addModuleCleanup(_TMP_KEEPALIVE.cleanup)
+from storelib import beliefs, schema  # noqa: E402
 
 
 class _FaultingConnection:
@@ -76,7 +45,23 @@ class _FaultingConnection:
 class RecallDiagnosticFailureTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with patch.object(schema, "STORE_PATH", _TMP / "store.sqlite"):
+        scratch = tempfile.TemporaryDirectory(prefix="zmem-recall-diagnostics-")
+        cls.addClassCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        store_path = root / "store.sqlite"
+        env = patch.dict(os.environ, {
+            **{key: value for key, value in os.environ.items() if not key.startswith("ZMEM_")},
+            "ZMEM_STORE": str(store_path),
+            "ZMEM_DATA": str(root / "data"),
+            "ZMEM_BACKUP_DIR": str(root / "backups"),
+            "ZMEM_MODELS_DIR": str(root / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+            "ZMEM_EMBED_PROFILE": "fake",
+            "ZMEM_TEST_NOW": "2026-06-01T00:00:00Z",
+        }, clear=True)
+        env.start()
+        cls.addClassCleanup(env.stop)
+        with patch.object(schema, "STORE_PATH", store_path):
             cls.connection = connect()
             cls.addClassCleanup(cls.connection.close)
             _prepare_store(cls.connection)
@@ -127,6 +112,23 @@ class RecallDiagnosticFailureTest(unittest.TestCase):
                               "alpha deployment", True)
         self.assertEqual(no_seed["diagnostics"]["lanes"]["graph"], "deferred")
         self.assertEqual(broken["diagnostics"]["lanes"]["graph"], "failed")
+
+    def test_virtual_belief_is_appended_without_measured_support(self):
+        head = beliefs._virtual_row(
+            {"id": "fixture-head", "namespace": "project:diag-test",
+             "content": "alpha deployment belief", "generator_revision": "fixture",
+             "head_state": "active", "support_count": 1, "refresh_watermark": ""},
+            [{"source_id": "a0000000-0000-4000-8000-000000000001",
+              "signal": "test", "taint": "trusted_internal", "confidence": 0.9,
+              "trust_score": 0.9}],
+            [],
+        )
+        with patch.object(beliefs, "belief_head_rows", return_value=[head]):
+            result = self._recall(self.connection, "alpha deployment", True)
+        row = next(row for row in result["results"] if row["id"] == head["id"])
+        self.assertEqual(row["support"], {
+            "kind": "unmeasured", "reason": "virtual_belief_head",
+        })
 
     def test_diagnostics_do_not_change_order_scores_or_existing_fields(self):
         plain = self._recall(self.connection, "alpha deployment", False)

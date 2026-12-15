@@ -3745,6 +3745,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
     from storelib import response_budget
     from storelib.recall_reuse import config_fingerprint
 
+    diagnostics = getattr(args, "diagnostics", False)
     options = response_budget.BudgetOptions(
         limit=args.limit,
         max_total_rows=args.max_total_rows if args.max_total_rows is not None else 100,
@@ -3801,7 +3802,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         scoped_arguments = {
             name: getattr(args, name, None) for name in option_names
         }
-        if getattr(args, "diagnostics", False):
+        if diagnostics:
             scoped_arguments["diagnostics"] = True
         if args.cmd == "recall":
             scoped_arguments["global_limit"] = min(
@@ -3848,7 +3849,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
             try:
                 recall_memory(
                     conn, query=args.query, namespace=args.namespace, scopes=scopes,
-                    **({"diagnostics": True} if args.diagnostics else {}),
+                    **({"diagnostics": True} if diagnostics else {}),
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)
                         if args.authorized_namespace else None),
@@ -3905,7 +3906,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                    else None)
         page_context = dict(operation=args.cmd, scope=scope, identity=identity,
                             now=now, ranking_time=ranking_time, measure=measure)
-        if args.cmd == "recall" and args.diagnostics:
+        if args.cmd == "recall" and diagnostics:
             page_context["diagnostics"] = capture["diagnostics"]
         if args.cmd == "list":
             result = response_budget.render_page_stream(

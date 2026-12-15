@@ -202,16 +202,16 @@ jobs:
           fi
           echo "mcp suites green; skipped=0"
 
-      # Issue #620: the product-budget cases exercise the real SDK result
+      # Issues #619 and #620: these cases exercise the real SDK result
       # envelope on both native CI platforms. Keep this opt-in contract
       # skip-free; pytest's junit summary gives a machine-readable skip count.
-      - name: Issue #620 product-budget MCP contract (no skips)
+      - name: Product recall and response-budget MCP contracts (no skips)
         shell: bash
         run: |
           set -euo pipefail
           junit_xml="$RUNNER_TEMP/issue-620-product-budget.xml"
           trap 'rm -f "$junit_xml"' EXIT
-          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short --junitxml="$junit_xml" tests/test_product_budget.py tests/test_product_budget_rollout.py
+          python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short --junitxml="$junit_xml" tests/test_product_budget.py tests/test_product_budget_rollout.py tests/test_product_lanes.py
           python - "$junit_xml" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
@@ -220,7 +220,7 @@ jobs:
           skipped = sum(int(suite.get("skipped", "0")) for suite in root.iter("testsuite"))
           print(f"skipped={skipped}")
           if skipped:
-              raise SystemExit("issue #620 suite must not skip")
+              raise SystemExit("product recall and response-budget suites must not skip")
           PY
 
       # Issue #285 (Workstream T PR 6): the hello-handshake checks are
@@ -444,6 +444,10 @@ jobs:
           failed=0
           failed_list=""
           for f in tests/test_*.py; do
+            if [ "$f" = "tests/test_product_lanes.py" ]; then
+              echo "=== $f (runs in the skip-free product recall MCP step) ==="
+              continue
+            fi
             # Issue #77: the sqlite-vec smoke test has NO skip guard — it needs
             # the embedding requirements and is exercised by the dedicated
             # test-embeddings job, not this model-absent loop.

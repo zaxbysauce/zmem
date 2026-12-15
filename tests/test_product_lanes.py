@@ -1,6 +1,8 @@
 """Public CLI acceptance checks for recall diagnostics (issue #619)."""
 
 import asyncio
+from contextlib import closing
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,7 @@ NAMESPACE = "project:product-lanes"
 
 @pytest.fixture
 def fixture(tmp_path):
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ZMEM_")}
     env.update({
         "ZMEM_STORE": str(tmp_path / "store.sqlite"),
         "ZMEM_DATA": str(tmp_path / "data"),
@@ -30,7 +32,7 @@ def fixture(tmp_path):
         "ZMEM_TEST_NOW": "2026-06-01T00:00:00Z",
     })
 
-    def run(*args, parse_json=True):
+    def run(*args, parse_json=True, exit_code=0):
         proc = subprocess.Popen([sys.executable, str(STORE), *args], env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
@@ -71,7 +73,7 @@ def fixture(tmp_path):
         assert all(not thread.is_alive() for thread in threads), "output drain did not stop"
         assert not exceeded.is_set(), "child output exceeded the bounded capture"
         stdout, stderr = (bytes(output) for output in outputs)
-        assert proc.returncode == 0, stderr.decode("utf-8", errors="replace")
+        assert proc.returncode == exit_code, stderr.decode("utf-8", errors="replace")
         return json.loads(stdout) if parse_json and stdout.strip() else None
 
     run("init", parse_json=False)
@@ -195,6 +197,40 @@ def test_provenance(fixture):
     assert "evidence_unlinked" not in row["provenance"]["reasons"]
 
 
+def test_empty_diagnostic_response_counts_toward_render_budget(fixture):
+    args = ("recall", "--query", "absentunicorn", "--namespace", NAMESPACE,
+            "--json", "--no-hybrid", "--ids-only", "--max-render-tokens", "1")
+    assert fixture.run(*args)["results"] == []
+    error = fixture.run(*args, "--diagnostics", exit_code=2)
+    assert error["code"] == "minimum_budget"
+    assert error["minimum_required_tokens"] > 1
+
+
+def _pin_file_source(fixture, *, namespace=NAMESPACE):
+    store = Path(fixture.env["ZMEM_STORE"])
+    source = store.with_name("source.md")
+    source.write_bytes(b"fixture source")
+    digest = sha256(source.read_bytes()).hexdigest()[:16]
+    with closing(sqlite3.connect(store)) as conn, conn:
+        conn.execute(
+            "UPDATE memory SET source_ref=?, source_hash=?, namespace=? WHERE content=?",
+            (f"file:{source}", digest, namespace, "cobalt archival memo"),
+        )
+    return source
+
+
+def test_foreign_only_recall_observes_cross_project_lane(fixture):
+    foreign = "project:foreign-lanes"
+    _pin_file_source(fixture, namespace=foreign)
+    common = ("--no-hybrid", "--include-cross-project", "--ops-token", "reset")
+    plain = fixture("cobalt archival memo", *common)
+    detailed = fixture("cobalt archival memo", *common, "--diagnostics")
+    assert [row["id"] for row in plain["results"]] == [row["id"] for row in detailed["results"]]
+    row = next(row for row in detailed["results"] if row["content"] == "cobalt archival memo")
+    assert detailed["diagnostics"]["lanes"]["lexical"] == "searched_with_results"
+    assert row["provenance"]["source_availability"] == "available"
+
+
 def test_mcp_parity(fixture):
     from product_budget_mcp_fixture import product_budget_mcp_fixture
 
@@ -227,3 +263,35 @@ def test_mcp_parity(fixture):
     }
     assert bounded["diagnostics"]["lanes"] == mcp["diagnostics"]["lanes"]
     assert len(bounded["results"]) <= 2
+
+
+def test_scoped_mcp_does_not_report_live_source_status(fixture):
+    from product_budget_mcp_fixture import product_budget_mcp_fixture
+
+    source = _pin_file_source(fixture)
+    environment = {key: None for key in os.environ if key.startswith("ZMEM_")}
+    environment.update({key: value for key, value in fixture.env.items() if key.startswith("ZMEM_")})
+    environment["ZMEM_HOME"] = str(STORE.parents[3])
+
+    def provenance(payload):
+        return next(row["provenance"] for row in payload["results"]
+                    if row["id"] == "a0000000-0000-4000-8000-000000000005")
+
+    async def exercise():
+        common = {"query": "cobalt archival memo", "namespace": NAMESPACE, "diagnostics": True}
+        async with product_budget_mcp_fixture(repo_root=STORE.parents[3],
+                                              environment=environment,
+                                              namespace=NAMESPACE) as client:
+            for availability in ("available", "unavailable"):
+                local = fixture("cobalt archival memo", "--no-hybrid", "--diagnostics")
+                assert provenance(local)["source_availability"] == availability
+                for budget in ({}, {"max_total_rows": 4, "max_response_bytes": 8192}):
+                    payload = (await client.call("recall", {**common, **budget}))["payload"]
+                    actual = provenance(payload)
+                    assert actual["source_reference_present"] is True
+                    assert actual["source_availability"] == "unknown"
+                    assert "source_unverified" in actual["reasons"]
+                if availability == "available":
+                    source.unlink()
+
+    asyncio.run(exercise())

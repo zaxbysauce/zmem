@@ -2015,7 +2015,7 @@ def _recall_one_tier(
         stale_note = ""
         if r["source_hash"] and r["source_ref"].startswith("file:"):
             current = _source_hash(r["source_ref"])
-            if diagnostics is not None and as_of is None:
+            if diagnostics is not None and diagnostics.disclose_source_status and as_of is None:
                 if not current:
                     diagnostics.source_checks[r["id"]] = "unavailable"
                 elif current != r["source_hash"]:
@@ -2732,6 +2732,7 @@ def cross_project_admissions(
     weights: dict | None = None,
     explicit: bool = False,
     authorized_namespaces: frozenset | None = None,
+    diagnostics: RecallDiagnostics | None = None,
 ) -> list:
     """Evaluate the cross-project hazard tier (issue #98).
 
@@ -2788,8 +2789,9 @@ def cross_project_admissions(
         limit=CROSS_PROJECT_MAX * 16,
         min_confidence=min_confidence, hybrid=hybrid,
         now_epoch=now_epoch if now_epoch is not None else _now_epoch(),
-            prompt_timestamp=prompt_timestamp,
+        prompt_timestamp=prompt_timestamp,
         as_of=as_of, mmr=False, weights=weights,
+        **({"diagnostics": diagnostics} if diagnostics is not None else {}),
     )
     excluded = set(exclude_ids or [])
     admitted: list = []
@@ -4151,7 +4153,13 @@ def _recall_memory_impl(
     # requested, fall back to lexical-only and emit a one-line note —
     # matches the no-op semantics of the old ``--hybrid`` flag.
     diagnostic_run = (
-        RecallDiagnostics(vector_disabled=hybrid is False)
+        RecallDiagnostics(
+            vector_disabled=hybrid is False,
+            disclose_source_status=(
+                _authorized_namespaces is None
+                and os.environ.get("ZMEM_MCP_HIDE_SOURCE_STATUS") != "1"
+            ),
+        )
         if diagnostics and as_json else None
     )
     if hybrid is None:
@@ -4328,6 +4336,7 @@ def _recall_memory_impl(
             prompt_timestamp=prompt_timestamp,
             weights=weights, explicit=_cross_explicit,
             authorized_namespaces=_authorized_namespaces,
+            **({"diagnostics": diagnostic_run} if diagnostic_run is not None else {}),
         )
         for _score, item in cross_scored:
             item["prompt_injection_risk"] = _classify_injection(item)

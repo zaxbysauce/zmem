@@ -15,8 +15,9 @@ _PRECEDENCE = (
 
 
 class RecallDiagnostics:
-    def __init__(self, *, vector_disabled: bool) -> None:
+    def __init__(self, *, vector_disabled: bool, disclose_source_status: bool = True) -> None:
         self.vector_disabled = vector_disabled
+        self.disclose_source_status = disclose_source_status
         self.states: dict[str, set[str]] = {lane: set() for lane in _LANES}
         self.lexical_measurement_failed: set[str] = set()
         self.source_checks: dict[str, str] = {}
@@ -49,6 +50,8 @@ class RecallDiagnostics:
             return {"kind": "direct"}
         if row["id"] in self.lexical_measurement_failed:
             return {"kind": "unmeasured", "reason": "lexical_measurement_failed"}
+        if row.get("type") == "belief_head":
+            return {"kind": "unmeasured", "reason": "virtual_belief_head"}
         return {"kind": "prior_only"}
 
     def _provenance(self, row: dict) -> dict:
