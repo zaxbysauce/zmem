@@ -423,6 +423,205 @@ def test_s11_evidence_redact_then_cap():
     assert "[REDACTED_SECRET]" in joined, joined[:160]
 
 
+
+def test_s12_stop_dedup_requires_a_lesson_in_the_same_namespace():
+    """A convention can share a Stop source ref without recording its lesson."""
+    from contextlib import closing, nullcontext
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-target"
+    source_ref = "session:s12"
+    args = {
+        "namespace": namespace, "session_id": "s12", "count": 1,
+        "details": [{"tool": "Bash", "error": "target command failed"}],
+    }
+    for retain_wal in (True, False):
+        with _pinned_server("stop-lesson-wal") as (server, hub, tmp):
+            def add(row_type, row_namespace, content, ref):
+                result = hub._run_store([
+                    "add", "--type", row_type, "--namespace", row_namespace,
+                    "--content", content, "--source-ref", ref, "--json",
+                ])
+                assert result["ok"], result
+
+            add("lesson", "project:stop-other", "Other project failure",
+                source_ref)
+            db = Path(tmp) / "store.sqlite"
+            wal = db.with_name(db.name + "-wal")
+            connection = (closing(sqlite3.connect(db)) if retain_wal
+                          else nullcontext())
+            with connection as keeper:
+                if keeper is not None:
+                    assert keeper.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+                    keeper.execute("PRAGMA wal_autocheckpoint=0")
+                    keeper.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+                add("convention", namespace, "Keep output in the build directory",
+                    source_ref)
+                # Confirm which lookup would see this fixture before the hub writes.
+                assert (wal.is_file() and wal.stat().st_size > 32) == retain_wal
+                lookup_args = ["--namespace", namespace, "--source-ref",
+                               source_ref, "--json"]
+                generic = hub._run_store(["source-exists", *lookup_args])
+                scoped = hub._run_store(["source-ref-exists", *lookup_args])
+                assert json.loads(generic["stdout"])["exists"] is True, generic
+                assert json.loads(scoped["stdout"])["exists"] is False, scoped
+
+                result = _call(server, "stop_evidence", args)
+                assert result == {"ok": True, "recorded": True, "dedup": "new"}, result
+                scoped = hub._run_store(["source-ref-exists", *lookup_args])
+                assert json.loads(scoped["stdout"])["exists"] is True, scoped
+                # New details must still be deduplicated by the source ref.
+                replay = _call(server, "stop_evidence", {
+                    **args, "details": [{"tool": "Edit", "error": "new failure details"}],
+                })
+                assert replay == {"ok": True, "recorded": True, "dedup": "known"}, replay
+                with closing(sqlite3.connect(db)) as reader:
+                    rows = reader.execute(
+                        "SELECT count(*) FROM memory WHERE type = 'lesson' "
+                        "AND namespace = ? AND source_ref = ? "
+                        "AND superseded_at IS NULL",
+                        (namespace, source_ref),
+                    ).fetchone()
+                assert rows == (1,), rows
+
+
+def test_s13_anonymous_subagent_stop_has_its_own_source_identity():
+    """An anonymous failure survives parent dedup and deduplicates its retries."""
+    import re
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-agents"
+    with _pinned_server("stop-agent-source") as (server, _hub, tmp):
+        from fleet import broker
+        from storelib import mine
+
+        class DirectHub:
+            def __init__(self):
+                self.calls = []
+
+            def stop_evidence(self, ns, **kwargs):
+                result = _call(server, "stop_evidence", {"namespace": ns, **kwargs})
+                self.calls.append((kwargs, result))
+                return result
+
+        http = DirectHub()
+        env = {"ZMEM_NAMESPACE": namespace, "ZMEM_HERMES_DEADLINE_S": "6.0"}
+
+        def submit(event, payload):
+            return broker._handle_stop(http, env, event, payload, time.monotonic())
+
+        paths_read = []
+        saved_mine = mine._failures_from_transcript
+
+        def fixture_evidence(path):
+            paths_read.append(path)
+            return [{"tool": "Bash", "error": f"{Path(path).stem} failed"}], []
+
+        mine._failures_from_transcript = fixture_evidence
+        try:
+            parent = {"session_id": "s13",
+                      "transcript_path": str(Path(tmp) / "parent.jsonl")}
+            assert "captured for reflection" in submit("Stop", parent)["additionalContext"]
+            assert http.calls[-1][0]["agent_id"] is None
+            assert http.calls[-1][1]["dedup"] == "new"
+
+            first_path = str(Path(tmp) / "agents" / "first.jsonl")
+            first = {"session_id": "s13", "agent_transcript_path": first_path}
+            assert submit("SubagentStop", first) == {"additionalContext": ""}
+            first_payload, first_result = http.calls[-1]
+            assert first_result == {"ok": True, "recorded": True,
+                                    "dedup": "new"}, first_result
+            identity = first_payload["agent_id"]
+            assert isinstance(identity, str), f"missing anonymous agent identity: {identity!r}"
+            assert re.fullmatch(r"anon-[0-9a-f]{32}", identity)
+            assert "first.jsonl" not in json.dumps(first_payload)
+
+            relocated = str(Path(tmp) / "relocated" / "first.jsonl")
+            submit("SubagentStop", {**first, "agent_transcript_path": relocated})
+            assert http.calls[-1][0]["agent_id"] == identity
+            assert http.calls[-1][1]["dedup"] == "known"
+
+            sibling = str(Path(tmp) / "agents" / "second.jsonl")
+            submit("SubagentStop", {**first, "agent_transcript_path": sibling})
+            assert http.calls[-1][0]["agent_id"] != identity
+            assert http.calls[-1][1]["dedup"] == "new"
+
+            # Distinct sessions do not share anonymous identity, even if the
+            # reported transcript basename matches.
+            submit("SubagentStop", {**first, "session_id": "", "sessionId": "s13-other"})
+            assert http.calls[-1][0]["session_id"] == "s13-other"
+            assert http.calls[-1][0]["agent_id"] != identity
+            submit("SubagentStop", {**first, "agent_id": "named-agent"})
+            assert http.calls[-1][0]["agent_id"] == "named-agent"
+
+            calls, reads = len(http.calls), len(paths_read)
+            assert submit("Stop", {**parent, "session_id": " "}) == {
+                "additionalContext": "",
+            }
+            assert submit("SubagentStop", {**first, "session_id": ""}) == {
+                "additionalContext": "",
+            }
+            assert len(http.calls) == calls
+            assert len(paths_read) == reads
+        finally:
+            mine._failures_from_transcript = saved_mine
+
+
+
+def test_s14_stop_dedup_handles_unavailable_lookup_and_missing_session():
+    """Invalid probe output permits a write; missing sessions never coalesce."""
+    from contextlib import closing
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-fallback"
+    with _pinned_server("stop-fallback") as (server, hub, tmp):
+        args = {"namespace": namespace, "count": 1}
+        for details in ("first unknown session", "second unknown session"):
+            result = _call(server, "stop_evidence", {
+                **args, "details": [{"tool": "Bash", "error": details}],
+            })
+            assert result == {"ok": True, "recorded": True, "dedup": "new"}, result
+        with closing(sqlite3.connect(Path(tmp) / "store.sqlite")) as reader:
+            rows = reader.execute(
+                "SELECT count(*) FROM memory WHERE type = 'lesson' "
+                "AND namespace = ? AND source_ref = 'session:'",
+                (namespace,),
+            ).fetchone()
+        assert rows == (2,), rows
+
+        attempts = []
+        original = hub._run_store_async
+
+        async def unavailable_lookup(store_args, **_kwargs):
+            attempts.append(store_args[0])
+            if store_args[0] == "add":
+                return {"ok": False}
+            return unavailable
+
+        hub._run_store_async = unavailable_lookup
+        try:
+            for unavailable in (
+                {"ok": False, "stdout": '{"exists": true}'},
+                {"ok": True, "stdout": "not JSON"},
+                {"ok": True, "stdout": "[]"},
+                {"ok": True, "stdout": '{"exists": "true"}'},
+                {"ok": False, "returncode": 504},
+            ):
+                attempts.clear()
+                failed = _call(server, "stop_evidence", {
+                    **args, "session_id": "s14-write-failed",
+                })
+                assert failed == {"ok": False, "error": "store-write-failed"}, failed
+                assert len(attempts) == 2 and attempts[-1] == "add", attempts
+        finally:
+            hub._run_store_async = original
+
+
 def main() -> int:
     if not MCP_AVAILABLE:
         print("SKIP: mcp package absent — tests/test_t08_broker_supp.py "
@@ -441,7 +640,10 @@ def main() -> int:
                    test_s8_okless_refusals_are_failures,
                    test_s9_shared_deadline_budget,
                    test_s10_query_parity_pretool_postbatch,
-                   test_s11_evidence_redact_then_cap):
+                   test_s11_evidence_redact_then_cap,
+                   test_s12_stop_dedup_requires_a_lesson_in_the_same_namespace,
+                   test_s13_anonymous_subagent_stop_has_its_own_source_identity,
+                   test_s14_stop_dedup_handles_unavailable_lookup_and_missing_session):
             try:
                 fn()
                 print(f"PASS {fn.__name__}")

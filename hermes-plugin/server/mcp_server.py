@@ -4940,12 +4940,20 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             total)
         if summary_parts:
             content += " Details: " + "; ".join(summary_parts)[:1000]
-        exists = await _run_store_async(
-            ["source-exists", "--namespace", ns,
-             "--source-ref", source_ref, "--json"],
-            deadline=deadline, pool="read")
+        source_match = None
+        # A report without a session cannot share a deduplication key.
+        if sid:
+            lookup = await _run_store_async(
+                ["source-ref-exists", "--namespace", ns,
+                 "--source-ref", source_ref, "--json"],
+                deadline=deadline, pool="read")
+            if isinstance(lookup, dict) and lookup.get("ok") is True:
+                try:
+                    source_match = json.loads(lookup.get("stdout", ""))
+                except (json.JSONDecodeError, TypeError):
+                    pass
         dedup = "new"
-        if isinstance(exists, dict) and exists.get("exists") is True:
+        if isinstance(source_match, dict) and source_match.get("exists") is True:
             dedup = "known"
         else:
             add_args = [
