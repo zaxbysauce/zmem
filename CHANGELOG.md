@@ -23,6 +23,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `store.py reembed --all --profile managed --confirm`. Before switching
   profiles, update all readers and writers and follow the
   [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
+- Preserve historical training acknowledgements on replay and report current
+  capture consent separately. Serialize export publication with revocation
+  and reject stale export inputs before replacing the previous generation (#622).
 
 ### Features
 

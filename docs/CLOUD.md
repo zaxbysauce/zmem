@@ -280,6 +280,20 @@ completion fields can be reviewed before the write:
 The delivery command returns the store `capture_id` and an immutable
 `delivery_snapshot_id`; acknowledgement and completion resolve the capture
 through that snapshot id. Replaying identical trusted input is idempotent.
+
+The acknowledgement response retains `capture_id`, `delivery_snapshot_id`, and
+`state`. It also returns `replayed`, the original
+`historical_acknowledgement.acknowledged_at`, and `current_consent`.
+`current_consent.eligible` reports permission under capture-time governance.
+Its reason is `null` when eligible, or `revoked`, `governance_missing`, or
+`quarantined` in that order. A revoked replay reports the original receipt and
+the current `revoked_at` timestamp. Export still requires separately verified
+completion, evidence, and export governance.
+
+The exporter rechecks its input before replacing public files. If the source
+changes after the export snapshot ID was bound, the previous generation
+remains available and you can retry with a new snapshot ID.
+
 No host callback may supply `source_memory_ids` as export authority or infer a
 verified outcome from observations.
 
@@ -359,6 +373,21 @@ quarantine, deletion-map, and staging files are operator-owned disposable
 artifacts; canonical SQLite rows remain the retention authority. SQLite capture
 purge does not delete operator-owned published export folders. Consumers must
 reject a directory without a valid final manifest.
+The exporter records detached quarantine cleanup before publishing and removes
+the retired files after releasing SQLite writer admission. If cleanup fails after
+publication, the command reports an error and leaves the completed manifest in
+place. A subsequent confirmed export to the same directory retries cleanup under
+the output lock before reading source data, including after a process interruption.
+If recursive deletion still fails, a newer export without `--quarantine-raw`
+can publish while the command continues to report pending cleanup. New
+quarantine dumps require the previous cleanup to finish. Doctor can still report
+staging residue when no export is retried. An unremovable cleanup marker
+whose recorded trees are all gone does not block a later export.
+If the filesystem prevents detaching the public quarantine directory, export
+reports the error and keeps the previous data files. The previous manifest is
+restored only if its selection still matches the revalidated source. Otherwise,
+consumers see an incomplete export until the directory can be detached and the
+new generation published.
 The exporter bounds work at 10,000 source captures by default; operators can
 set ZMEM_TRAINING_MAX_ROWS to a lower positive limit. Exceeding the limit
 fails before publication and leaves no new manifest.
