@@ -106,6 +106,17 @@ class RecallDiagnosticFailureTest(unittest.TestCase):
             "kind": "unmeasured", "reason": "lexical_measurement_failed",
         })
 
+    def test_positive_graph_score_reports_linked_support(self):
+        diagnostic = recall_mod.RecallDiagnostics(vector_disabled=True)
+        rows = [
+            {"id": "graph", "_rel_graph": 0.5, "_rel_lex": 0.0},
+            {"id": "direct", "_rel_graph": 0.5, "_rel_lex": 0.5},
+            {"id": "prior", "_rel_graph": 0.0},
+        ]
+        diagnostic.envelope(rows)
+        self.assertEqual([row["support"]["kind"] for row in rows],
+                         ["linked_context", "direct", "prior_only"])
+
     def test_graph_without_seeds_differs_from_failed_seed_lookup(self):
         no_seed = self._recall(self.connection, "alpha deployment", True)
         broken = self._recall(_FaultingConnection(self.connection, "graph_seed"),

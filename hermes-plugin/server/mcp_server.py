@@ -1417,15 +1417,15 @@ def _run_store(
                                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
                                   "ZMEM_RESPONSE_BUDGET_SCOPE",
                                    "ZMEM_RESPONSE_BUDGET_WIRE",
-                                   "ZMEM_MCP_HIDE_SOURCE_STATUS"}}
+                                   "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
     if budget_scope is not None:
         hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
         hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
     if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
     if args and args[0] == "recall" and "--diagnostics" in args:
-        # Access to a memory namespace does not grant access to the hub's files.
-        hub_child_env["ZMEM_MCP_HIDE_SOURCE_STATUS"] = "1"
+        # Keep hub filesystem checks and unscoped search observations private.
+        hub_child_env["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()

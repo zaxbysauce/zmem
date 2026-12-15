@@ -4218,12 +4218,15 @@ def _recall_memory_impl(
     # embeddings are unavailable AND ``hybrid=True`` was explicitly
     # requested, fall back to lexical-only and emit a one-line note —
     # matches the no-op semantics of the old ``--hybrid`` flag.
+    restrict_diagnostics = (
+        diagnostics and os.environ.get("ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS") == "1"
+    )
     diagnostic_run = (
         RecallDiagnostics(
             vector_disabled=hybrid is False,
             disclose_source_status=(
                 _authorized_namespaces is None
-                and os.environ.get("ZMEM_MCP_HIDE_SOURCE_STATUS") != "1"
+                and not restrict_diagnostics
             ),
         )
         if diagnostics and as_json else None
@@ -4402,7 +4405,8 @@ def _recall_memory_impl(
             prompt_timestamp=prompt_timestamp,
             weights=weights, explicit=_cross_explicit,
             authorized_namespaces=_authorized_namespaces,
-            **({"diagnostics": diagnostic_run} if diagnostic_run is not None else {}),
+            **({"diagnostics": diagnostic_run}
+               if diagnostic_run is not None and not restrict_diagnostics else {}),
         )
         for _score, item in cross_scored:
             item["prompt_injection_risk"] = _classify_injection(item)

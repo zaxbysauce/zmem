@@ -230,6 +230,11 @@ def test_foreign_only_recall_observes_cross_project_lane(fixture):
     assert detailed["diagnostics"]["lanes"]["lexical"] == "searched_with_results"
     assert row["provenance"]["source_availability"] == "available"
 
+    fixture.env["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "1"
+    restricted = fixture("cobalt archival memo", *common, "--diagnostics")
+    assert [row["id"] for row in restricted["results"]] == [row["id"] for row in plain["results"]]
+    assert restricted["diagnostics"]["lanes"]["lexical"] == "searched_without_hits"
+
 
 def test_mcp_parity(fixture):
     from product_budget_mcp_fixture import product_budget_mcp_fixture
@@ -272,6 +277,7 @@ def test_scoped_mcp_does_not_report_live_source_status(fixture):
     environment = {key: None for key in os.environ if key.startswith("ZMEM_")}
     environment.update({key: value for key, value in fixture.env.items() if key.startswith("ZMEM_")})
     environment["ZMEM_HOME"] = str(STORE.parents[3])
+    environment["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "0"
 
     def provenance(payload):
         return next(row["provenance"] for row in payload["results"]
@@ -285,8 +291,12 @@ def test_scoped_mcp_does_not_report_live_source_status(fixture):
             for availability in ("available", "unavailable"):
                 local = fixture("cobalt archival memo", "--no-hybrid", "--diagnostics")
                 assert provenance(local)["source_availability"] == availability
-                for budget in ({}, {"max_total_rows": 4, "max_response_bytes": 8192}):
-                    payload = (await client.call("recall", {**common, **budget}))["payload"]
+                for tool, budget in (
+                    ("recall", {}),
+                    ("recall", {"max_total_rows": 4, "max_response_bytes": 8192}),
+                    ("recall_preview", {"max_total_rows": 4, "max_response_bytes": 8192}),
+                ):
+                    payload = (await client.call(tool, {**common, **budget}))["payload"]
                     actual = provenance(payload)
                     assert actual["source_reference_present"] is True
                     assert actual["source_availability"] == "unknown"

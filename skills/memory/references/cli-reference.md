@@ -40,6 +40,8 @@ live file integrity where observed, linked evidence limitations, and a next step
 Even a matching live source hash does not verify the claim in a memory.
 
 SQLite Hermes `recall` and `recall_preview` accept `diagnostics: true`.
+Hermes omits observations from cross-project candidate searches and reports
+live source availability as unknown.
 Preview diagnostics count toward the response budget. An IDs-only preview
 keeps the lane summary and its usual narrow rows. The remote CLI and a
 PostgreSQL-only Hermes server do not expose these diagnostics.

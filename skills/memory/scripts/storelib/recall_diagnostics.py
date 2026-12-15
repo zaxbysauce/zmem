@@ -48,6 +48,8 @@ class RecallDiagnostics:
         if (row.get("_temporal_arrival_only")
                 or any((row.get(key) or 0) > 0 for key in ("_rel_lex", "_rel_cos", "_rel_ent"))):
             return {"kind": "direct"}
+        if (row.get("_rel_graph") or 0) > 0:
+            return {"kind": "linked_context"}
         if row["id"] in self.lexical_measurement_failed:
             return {"kind": "unmeasured", "reason": "lexical_measurement_failed"}
         if row.get("type") == "belief_head":
