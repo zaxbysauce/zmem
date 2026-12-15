@@ -61,11 +61,12 @@ jobs:
           )
           $outLog = Join-Path $evidence 'container-output.log'
           $errLog = Join-Path $evidence 'container-stderr.log'
-          $ErrorActionPreference = 'Continue'
-          & docker @args 1> $outLog 2> $errLog
-          $code = $LASTEXITCODE
-          $ErrorActionPreference = 'Stop'
-          Get-Content -LiteralPath $outLog, $errLog
+          Write-Host "EAP-before=$ErrorActionPreference PID=$PID PSCommandPath=$PSCommandPath"
+          $proc = Start-Process -FilePath 'docker' -ArgumentList $args -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $code = $proc.ExitCode
+          Write-Host "native_exit=$code out_bytes=$((Get-Item $outLog -ErrorAction SilentlyContinue).Length) err_bytes=$((Get-Item $errLog -ErrorAction SilentlyContinue).Length)"
+          if (Test-Path $outLog) { Get-Content -LiteralPath $outLog }
+          if (Test-Path $errLog) { Get-Content -LiteralPath $errLog }
           @{
             suite = '${{ matrix.suite }}'
             commit = '${{ github.sha }}'
