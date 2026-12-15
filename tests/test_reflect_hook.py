@@ -165,13 +165,20 @@ class TestReflectHookMessaging(unittest.TestCase):
         if not _BASH:
             self.skipTest("no bash")
         self.addCleanup(shutil.rmtree, self.tmp)
-        # Keep the writer open so these rows are still in the WAL.
+        # Rejections stay eligible on repeated Stops even without a signal
+        # change, so a later empty result proves that the lesson was found.
+        transcript = _write_transcript(_rejection("t1", "Edit", "keep the existing behavior"))
+        self.addCleanup(os.remove, transcript)
         store = os.path.join(self.tmp, "store.sqlite")
-        env = {"ZMEM_STORE": store}
+        env = {"ZMEM_STORE": store, "ZMEM_TRANSCRIPT": transcript}
         with closing(sqlite3.connect(store)) as writer:
             _seed_reflection_wal(writer, "session:hooktest")
             self.assertGreater(os.path.getsize(store + "-wal"), 32)
-            self.assertIn("additionalContext", _extract_ctx(self._run("zmem-reflect.sh", env)))
+            for _ in range(2):
+                code, output = self._run_rc("zmem-reflect.sh", env)
+                self.assertEqual(code, 0)
+                self.assertIn("tool rejections but no tool failures",
+                              _extract_ctx(output).get("additionalContext", ""))
 
             writer.execute(
                 "INSERT INTO memory VALUES (?, ?, ?, ?)",
@@ -180,6 +187,7 @@ class TestReflectHookMessaging(unittest.TestCase):
             writer.commit()
             code, output = self._run_rc("zmem-reflect.sh", env)
             self.assertEqual(code, 0)
+            self.assertIn("<<<ZMEM_JSON>>>{}<<<END>>>", output)
             self.assertEqual(_extract_ctx(output), {})
 
     def test_failures_plus_rejection_not_miscounted_and_reason_shown(self):
@@ -630,6 +638,34 @@ class TestSubagentReflectMessaging(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("<<<ZMEM_JSON>>>{}<<<END>>>", raw)
             self.assertEqual(self._sidecars(), [])
+
+    def test_parent_lesson_in_wal_does_not_skip_anonymous_subagent_handoff(self):
+        if not _BASH:
+            self.skipTest("no bash")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        transcript = _write_transcript(_rejection("t1", "Edit", "leave the schema alone"))
+        self.addCleanup(os.remove, transcript)
+        store = os.path.join(self.tmp, "store.sqlite")
+        env = {"ZMEM_STORE": store, "ZMEM_AGENT_TRANSCRIPT": transcript, "ZMEM_AGENT_ID": ""}
+        with closing(sqlite3.connect(store)) as writer:
+            _seed_reflection_wal(writer, "session:hooktest")
+            writer.execute(
+                "INSERT INTO memory VALUES (?, ?, ?, ?)",
+                ("project:hooktest", "lesson", "session:hooktest", None),
+            )
+            writer.commit()
+            self.assertGreater(os.path.getsize(store + "-wal"), 32)
+
+            code, raw, ctx = self._run_checked(env)
+            self.assertEqual(code, 0)
+            self.assertIn("<<<ZMEM_JSON>>>{}<<<END>>>", raw)
+            self.assertEqual(ctx, {})
+            handoffs = self._sidecars()
+            self.assertEqual(len(handoffs), 1, handoffs)
+            _, handoff = handoffs[0]
+            self.assertEqual(handoff["agent_id"], "")
+            self.assertEqual(handoff["session"], "hooktest")
+            self.assertIn("leave the schema alone", handoff["rejections"])
 
     def test_rejection_only_writes_sidecar_and_no_prompt(self):
         if not _BASH:

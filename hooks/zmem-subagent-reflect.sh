@@ -453,8 +453,9 @@ def captured_lesson_exists():
     except Exception:
         return False
 
-lesson_exists = captured_lesson_exists()
-if lesson_exists:
+# Without an agent ID, the source ref belongs to the parent session.
+# A parent lesson cannot establish that this subagent was reflected on.
+if agent_id and captured_lesson_exists():
     emit({})
 
 # 4. Build the parent-side hand-off sidecar (issue #204): the failure signal

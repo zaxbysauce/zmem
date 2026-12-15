@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "58bd8dbb884d5752d427a10f762e29ff04c95ee21726456f65b11c179384d810",
+  "digest": "860b979adf4bb5273020984504b0e816ec7aa53e4ac9ebd1981f2acf7d6c2f4d",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -62,7 +62,7 @@
     "hooks/zmem-session-end.sh": "19e3e99b639cdaee2e4ea88c7c5d20f9fe591add01826b5eb9f1988deb8dc830",
     "hooks/zmem-session-start.sh": "6b55bb35730f548561b9a2ea41935150983ca5e68bcc942269522bb0467e4fe2",
     "hooks/zmem-subagent-recall.sh": "6583c49f292b03b943e7501d7a000921fa8e99dce9a6958cfd2feae65fcb0474",
-    "hooks/zmem-subagent-reflect.sh": "1fa70720cbb94bd63acc60d5f2a379025d4b01dd896e584229761ced5b7839c2",
+    "hooks/zmem-subagent-reflect.sh": "af9720bc95810eeda73cf23eac908f7a41a4bf0b9f578356500cf226c7278310",
     "marketplace.json": "5b93dc8a87e5c72650b07af3ff4f8f62eef14e01e7f3cfad16025bf5dee784a7",
     "opencode-plugin/index.mjs": "67bba8b4fa50a284e270ea79378eccce4cedf2f8e28a8352183339d4ce8207c9",
     "opencode-plugin/package-lock.json": "672943d95c0c57cb064e7386560f592e3a1bebec7da265107030135e99d246e0",
