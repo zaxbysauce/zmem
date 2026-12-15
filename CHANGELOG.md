@@ -5,6 +5,13 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.171.1](https://github.com/zaxbysauce/zmem/compare/v0.171.0...v0.171.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **recall:** bound native vectors and managed GPU startup memory ([e354cc2](https://github.com/zaxbysauce/zmem/commit/e354cc294993b3692808b42dc09873d90dceab47))
+
 ## [Unreleased]
 
 ### Fixed
