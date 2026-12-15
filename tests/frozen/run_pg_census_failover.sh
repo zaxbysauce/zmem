@@ -244,7 +244,7 @@ wait_marker ready-to-promote 40
 timeout -k 5s 12s docker exec -u postgres "$standby_id" pg_ctl -D "$pgdata" promote -w -t 8
 promoted=false
 for _ in {1..60}; do
-    if [[ "$(docker exec -u postgres "$standby_id" psql -XqAt -h /var/run/postgresql -U zmem_ci -d postgres -c 'SELECT pg_is_in_recovery()')" == false ]]; then
+    if [[ "$(docker exec -u postgres "$standby_id" psql -XqAt -h /var/run/postgresql -U zmem_ci -d postgres -c 'SELECT pg_is_in_recovery()::text')" == false ]]; then
         promoted=true
         break
     fi
