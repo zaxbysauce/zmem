@@ -761,18 +761,28 @@ class RecallExpansionTest(_Store):
         # under DEFAULT weights — ZMEM_ENTITY_KIND_WEIGHTS changes it.
         # v17 (issue #178): explain.arms gained the additive `temporal` entry
         # (sole delta vs the previous golden), moving it to e8e66a58....
-        # Issue #667 appends top-level diagnostics to the existing explain
-        # wire shape. Strip that one trailing member at the byte level, so
-        # the historical golden still pins every result field and its source
-        # and link provenance.
-        diagnostics_marker = b',\n  "diagnostics": '
-        self.assertEqual(list(explain_first)[-1], "diagnostics")
-        self.assertEqual(explain_first_raw.count(diagnostics_marker), 1)
-        self.assertTrue(explain_first_raw.endswith(b"}\n"))
-        explain_prefix, _, _ = explain_first_raw.partition(diagnostics_marker)
-        explain_without_diagnostics_raw = explain_prefix + b"}\n"
+        # #667 adds diagnostics and annotates the direct result. Verify the
+        # actual serialization before projecting out the three added fields.
+        self.assertEqual((json.dumps(explain_first, indent=2) + "\n").encode("utf-8"),
+                         explain_first_raw)
+        legacy_explain = dict(explain_first)
+        del legacy_explain["diagnostics"]
+        legacy_explain["results"] = [dict(row) for row in explain_first["results"]]
+        direct = legacy_explain["results"][0]
+        self.assertEqual(direct.pop("support"), {"kind": "direct"})
         self.assertEqual(
-            hashlib.sha256(explain_without_diagnostics_raw).hexdigest(),
+            direct.pop("provenance"),
+            {
+                "source_reference_present": False,
+                "source_availability": "unavailable",
+                "source_integrity": "unchecked",
+                "reasons": ["missing_source", "evidence_unlinked"],
+                "next_step": "Check an independent source before relying on this row.",
+            },
+        )
+        legacy_explain_raw = (json.dumps(legacy_explain, indent=2) + "\n").encode("utf-8")
+        self.assertEqual(
+            hashlib.sha256(legacy_explain_raw).hexdigest(),
         # Explain golden (issue #178 round-5): moved to 9d0d165d... by the
         # additive _temporal_arrival_only row key — head minus that key
         # equals the round-2 pin e8e66a58... byte-exactly (reviewer

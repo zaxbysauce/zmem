@@ -56,8 +56,13 @@ def _parser_long_options(tree: ast.AST, parser_name: str) -> set[str]:
         and node.args[0].id == parser_name
         for node in ast.walk(tree)
     ):
-        helper = next(node for node in ast.walk(tree)
-                      if isinstance(node, ast.FunctionDef) and node.name == helper_name)
+        helper = next(
+            (node for node in ast.walk(tree)
+             if isinstance(node, ast.FunctionDef) and node.name == helper_name),
+            None,
+        )
+        if helper is None or not helper.args.args:
+            raise AssertionError(f"{helper_name} must declare a parser argument")
         options |= _literal_long_options(helper, helper.args.args[0].arg)
     return options
 
