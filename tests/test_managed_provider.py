@@ -24,6 +24,29 @@ import managed_provider as provider  # noqa: E402
 import managed_provider_http as provider_http  # noqa: E402
 
 
+def test_directml_missing_isolated_runtime_does_not_import_ambient_ort(tmp_path, monkeypatch):
+    import managed_provider_directml as directml
+
+    ambient = tmp_path / "ambient"
+    selected = tmp_path / "selected"
+    ambient.mkdir()
+    selected.mkdir()
+    (ambient / "onnxruntime.py").write_text("device = 'cpu'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(ambient))
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    try:
+        with pytest.raises(directml.LocalProviderError):
+            directml.load_onnxruntime(str(selected))
+        assert "onnxruntime" not in sys.modules
+
+        package = selected / "onnxruntime"
+        package.mkdir()
+        (package / "__init__.py").write_text("device = 'directml'\n", encoding="utf-8")
+        assert directml.load_onnxruntime(str(selected)).device == "directml"
+    finally:
+        sys.modules.pop("onnxruntime", None)
+
+
 def test_directml_backend_options_are_local_to_directml(tmp_path):
     values = {
         "device": "directml",

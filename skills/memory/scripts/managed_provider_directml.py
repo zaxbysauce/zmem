@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from importlib.machinery import PathFinder
 import os
 from pathlib import Path
 import sys
@@ -34,6 +35,9 @@ def load_onnxruntime(runtime_dir: str | None):
         raise LocalProviderError("DirectML runtime directory is unavailable")
     # The optional directory isolates the DirectML wheel from a system CPU
     # install. Never reload a native module already imported from elsewhere.
+    spec = PathFinder.find_spec("onnxruntime", [str(root)])
+    if spec is None or spec.origin is None or not Path(spec.origin).resolve().is_relative_to(root):
+        raise LocalProviderError("the configured DirectML runtime was not found")
     sys.path.insert(0, str(root))
     try:
         runtime = importlib.import_module("onnxruntime")
