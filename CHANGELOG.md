@@ -9,6 +9,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Source lookups used by capture and Hermes can read committed SQLite WAL
+  rows with a bounded wait (#669). Quiet stores stay sidecar-free.
+
 - Knowledge captures verify generated embeddings against an existing vector
   index before commit. If that index cannot load, capture, advance and relink
   roll back. Quarantine still works. Offline capture without an embedding

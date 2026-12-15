@@ -49,7 +49,8 @@ from storelib.evidence import (
     write_evidence,
 )
 from storelib.links import LINK_RELATIONS, cmd_contradict, cmd_links
-from storelib.mine import cmd_convention_drift, cmd_corrections, cmd_failures, cmd_mine_history, cmd_mine_history_adapters, cmd_ops_append, cmd_queue_add, cmd_queue_clear, cmd_queue_list, cmd_promote_store, cmd_signals, source_exists, source_ref_exists
+from storelib.mine import cmd_convention_drift, cmd_corrections, cmd_failures, cmd_mine_history, cmd_mine_history_adapters, cmd_ops_append, cmd_queue_add, cmd_queue_clear, cmd_queue_list, cmd_promote_store, cmd_signals
+from storelib.source_lookup import lookup_source
 from storelib.promote import promote_memory
 # _reembed: NOT called here (dispatch uses reembed_embeddings) but kept as
 # this module's re-export surface for `storelib/__init__.py` and legacy
@@ -7291,53 +7292,17 @@ def main():
             _retain_result(0, False)
         sys.exit(0)
 
-    # Capture adapters use this read through the public store boundary instead
-    # of opening SQLite in hook processes.  It is deliberately read-only and
-    # early: an absent, locked, or legacy store must not be created/migrated
-    # merely to answer "no lesson for this source yet".
-    if args.cmd == "source-exists":
+    if args.cmd in ("source-exists", "source-ref-exists"):
         try:
-            if not STORE_PATH.is_file():
-                print('{"exists":false}')
-                sys.exit(0)
-            if _schema_host is not None:
-                _schema_host.assert_local_fs(STORE_PATH.parent)
-            # Sidecar-free (issue #345 AC1) AND shallow: this probe runs on
-            # every prompt, so a residue store refuses (ReadOnlyStoreError)
-            # rather than staging a store-sized private copy; the existing
-            # fail-open handler below absorbs the refusal.
-            probe = _readonly_store.open_readonly(STORE_PATH, shallow=True)
-            try:
-                exists = source_exists(
-                    probe, namespace=args.namespace, source_ref=args.source_ref)
-            finally:
-                probe.close()
+            exists = False
+            if STORE_PATH.is_file():
+                if _schema_host is not None:
+                    _schema_host.assert_local_fs(STORE_PATH.parent)
+                namespace = args.namespace if args.cmd == "source-exists" else None
+                exists = lookup_source(
+                    STORE_PATH, source_ref=args.source_ref, namespace=namespace)
         except Exception:
-            print("[zmem] source-exists failed", file=sys.stderr)
-            sys.exit(1)
-        print('{"exists":%s}' % ("true" if exists else "false"))
-        sys.exit(0)
-
-    # Issue #163: lesson-only, namespace-agnostic source_ref probe for the
-    # provider pre_verify continue-nudge.  Same read-only pre-connect shape
-    # as source-exists: an absent, locked, or legacy store answers "no
-    # lesson" without being created or migrated.
-    if args.cmd == "source-ref-exists":
-        try:
-            if not STORE_PATH.is_file():
-                print('{"exists":false}')
-                sys.exit(0)
-            if _schema_host is not None:
-                _schema_host.assert_local_fs(STORE_PATH.parent)
-            # Sidecar-free (issue #345 AC1) AND shallow: per-prompt probe,
-            # same residue refusal contract as source-exists above.
-            probe = _readonly_store.open_readonly(STORE_PATH, shallow=True)
-            try:
-                exists = source_ref_exists(probe, source_ref=args.source_ref)
-            finally:
-                probe.close()
-        except Exception:
-            print("[zmem] source-ref-exists failed", file=sys.stderr)
+            print(f"[zmem] {args.cmd} failed", file=sys.stderr)
             sys.exit(1)
         print('{"exists":%s}' % ("true" if exists else "false"))
         sys.exit(0)
