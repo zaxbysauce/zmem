@@ -21,6 +21,14 @@ class ManagedIndexError(RuntimeError):
     """The requested managed index operation cannot safely proceed."""
 
 
+class ManagedEnrollmentError(ManagedIndexError):
+    """An explicit empty-store enrollment refused before publication."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 SPACE_KEY = "managed_embedding_space"
 BYTES_KEY = "managed_embedding_bytes"
 MAX_ROWS = 50_000
@@ -38,6 +46,30 @@ def space_marker(conn: sqlite3.Connection) -> str | None:
             return None
         raise
     return None if row is None else row[0]
+
+
+def persisted_space_dim(conn: sqlite3.Connection) -> int | None:
+    """Return a valid managed binding's width, or None for an unbound store."""
+    try:
+        rows = conn.execute("SELECT key, value FROM meta WHERE key IN (?, ?)",
+                            (SPACE_KEY, BYTES_KEY)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) == "no such table: meta":
+            return None
+        raise
+    values = dict(rows)
+    if not values:
+        return None
+    marker, width = values.get(SPACE_KEY), values.get(BYTES_KEY)
+    if (not isinstance(marker, str)
+            or re.fullmatch(re.escape(MANAGED_EMBEDDING_MARKER_PREFIX) + r"[0-9a-f]{64}", marker) is None
+            or not isinstance(width, str)
+            or re.fullmatch(r"[1-9][0-9]{0,4}", width) is None):
+        raise ManagedIndexError("invalid managed embedding metadata")
+    vector_bytes = int(width)
+    if vector_bytes % 4 or not 0 < vector_bytes <= MAX_DIM * 4:
+        raise ManagedIndexError("invalid managed embedding metadata")
+    return vector_bytes // 4
 
 
 def require_space(conn: sqlite3.Connection, expected: str | None) -> None:
@@ -174,6 +206,22 @@ def _digest(content: str) -> bytes:
     return hashlib.sha256(content.encode("utf-8")).digest()
 
 
+def _index_document(conn, ident, content):
+    """Bind the staged digest to both the raw row and its pointer identity."""
+    raw = _digest(content)
+    if (len(content) > 16384 or not content.startswith('{"date":')
+            or '"logical_id":"knowledge:' not in content):
+        return raw, content
+    from storelib.knowledge import pointer_document
+    ref = conn.execute(
+        "SELECT substr(source_ref,1,512) FROM memory WHERE id=?", (ident,)
+    ).fetchone()[0]
+    document = pointer_document(content, ref)
+    if document == content:
+        return raw, content
+    return hashlib.sha256(raw + _digest(document)).digest(), document
+
+
 def _source_row(conn: sqlite3.Connection, ident: str, vector_bytes: int, transfer_limit: int):
     # These checks and the read share one SQLite read transaction. In UTF-16,
     # the transfer is bounded to at most twice the limit in database bytes;
@@ -240,7 +288,8 @@ def _baseline(conn, vector_bytes, batch_limit, stage_parent, db_path, dry_run, c
                 if staged_rows and (staged_rows >= batch_limit or staged_bytes + used > MAX_STAGE_BYTES):
                     stage.commit()
                     staged_rows = staged_bytes = 0
-                stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, _digest(content)))
+                digest, _ = _index_document(conn, ident, content)
+                stage.execute("INSERT INTO staged(id, digest) VALUES (?, ?)", (ident, digest))
                 staged_rows += 1
                 staged_bytes += used
         if stage is not None:
@@ -270,7 +319,7 @@ def _next_stage(stage, after):
         cursor.close()
 
 
-def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
+def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch, *, managed):
     """Commit each bounded inference batch privately, never in the live store."""
     utf16 = conn.execute("PRAGMA encoding").fetchone()[0].upper().startswith("UTF-16")
     transfer_limit = MAX_STAGE_BYTES * (2 if utf16 else 1)
@@ -289,9 +338,10 @@ def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
                 if batch and used_bytes + used > MAX_STAGE_BYTES:
                     del content
                     break
-                if _digest(content) != digest:
+                current, document = _index_document(conn, ident, content)
+                if current != digest:
                     raise ManagedIndexError("managed rebuild source changed; retry")
-                batch.append((ident, content))
+                batch.append((ident, document if managed else content))
                 used_bytes += used
                 after = ident
             conn.commit()
@@ -311,6 +361,108 @@ def _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch):
         stage.executemany("UPDATE staged SET vector=? WHERE id=?",
                           ((vector, row[0]) for row, vector in zip(batch, vectors)))
         stage.commit()
+
+
+def _has_native_index(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+    ).fetchone() is not None
+
+
+def _enrollment_snapshot(conn, space):
+    marker, width, profile, occupied = conn.execute(
+        "SELECT (SELECT value FROM meta WHERE key=?), "
+        "(SELECT value FROM meta WHERE key=?), "
+        "(SELECT value FROM meta WHERE key='embedding_profile'), "
+        "EXISTS(SELECT 1 FROM memory)",
+        (SPACE_KEY, BYTES_KEY),
+    ).fetchone()
+    if (marker, width, profile) == (space.marker, str(space.dimensions * 4), "managed"):
+        return "bound", profile
+    if marker is not None or width is not None or occupied:
+        return "rebuild_required", profile
+    if _has_native_index(conn) and conn.execute("SELECT 1 FROM memory_vec LIMIT 1").fetchone():
+        return "rebuild_required", profile
+    return "required", profile
+
+
+def enrollment_state(conn, space) -> str:
+    """Describe store binding without activating the provider or writing metadata."""
+    if conn.in_transaction:
+        return _enrollment_snapshot(conn, space)[0]
+    conn.execute("BEGIN")
+    try:
+        return _enrollment_snapshot(conn, space)[0]
+    finally:
+        conn.rollback()
+
+
+def _replace_space_layout(conn, *, target_dim, marker, managed, profile, vec_create_sql):
+    """Install the shared schema and metadata inside the caller's transaction."""
+    native = _has_native_index(conn)
+    if native:
+        conn.execute("DROP TABLE memory_vec")
+        conn.execute(vec_create_sql(target_dim))
+    _install_guards(conn)
+    if managed:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (SPACE_KEY, marker))
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     (BYTES_KEY, str(target_dim * 4)))
+    else:
+        conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SPACE_KEY, BYTES_KEY))
+    if profile is not None:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                     ("embedding_profile", profile))
+    return native
+
+
+def _require_current_provider(provider) -> None:
+    from embed_profiles import get_env_raw
+    from managed_provider import ProviderError, selected_embedding
+
+    try:
+        current = selected_embedding() if (get_env_raw() or "").strip().lower() == "managed" else None
+    except ProviderError:
+        current = None
+    if current != provider:
+        raise ManagedEnrollmentError("profile_changed", "managed provider changed; retry")
+
+
+def enroll_empty(conn, provider) -> bool:
+    """Bind a verified empty store once, with no row staging or inference."""
+    from storelib.generation import bump_mutation_generation
+    from storelib.schema import _vec0_create_sql
+
+    if conn.in_transaction:
+        raise ManagedEnrollmentError("transaction_active", "enrollment requires a clean connection")
+    old_profile = conn.execute(
+        "SELECT value FROM meta WHERE key='embedding_profile'"
+    ).fetchone()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        state, profile = _enrollment_snapshot(conn, provider.space)
+        if state == "rebuild_required":
+            raise ManagedEnrollmentError(
+                state, "this store needs a model-space migration; preview with reembed --all --dry-run"
+            )
+        _require_current_provider(provider)
+        if state == "bound":
+            conn.rollback()
+            return False
+        if profile != (old_profile[0] if old_profile else None):
+            raise ManagedEnrollmentError("profile_changed", "store embedding profile changed; retry")
+        _replace_space_layout(
+            conn, target_dim=provider.space.dimensions, marker=provider.space.marker,
+            managed=True, profile="managed", vec_create_sql=_vec0_create_sql,
+        )
+        bump_mutation_generation(conn)
+        _require_current_provider(provider)
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return True
 
 
 def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
@@ -335,22 +487,12 @@ def _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db
             if len(ident.encode("utf-8")) + len(content.encode("utf-8")) + vector_bytes > MAX_STAGE_BYTES:
                 raise ManagedIndexError("managed rebuild source changed; retry")
             saved = stage.execute("SELECT digest FROM staged WHERE id=?", (ident,)).fetchone()
-            if saved is None or _digest(content) != saved[0]:
+            if saved is None or _index_document(conn, ident, content)[0] != saved[0]:
                 raise ManagedIndexError("managed rebuild source changed; retry")
-        native = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                              "AND name='memory_vec'").fetchone() is not None
-        if native:
-            conn.execute("DROP TABLE memory_vec")
-            conn.execute(vec_create_sql(target_dim))
-        _install_guards(conn)
-        if managed:
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (SPACE_KEY, marker))
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (BYTES_KEY, str(vector_bytes)))
-        else:
-            conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SPACE_KEY, BYTES_KEY))
-        if profile is not None:
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                         ("embedding_profile", profile))
+        native = _replace_space_layout(
+            conn, target_dim=target_dim, marker=marker, managed=managed,
+            profile=profile, vec_create_sql=vec_create_sql,
+        )
         conn.execute("UPDATE memory SET embedding=NULL, embedding_model=NULL, embedded_at=NULL WHERE "
                      + _RETIRED_DIRTY)
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -416,7 +558,7 @@ def rebuild(conn: sqlite3.Connection, *, target_dim: int, marker: str, managed: 
                 stage_directory)
             if dry_run:
                 return count
-            _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch)
+            _stage_vectors(conn, stage, vector_bytes, batch_limit, embed_batch, managed=managed)
             _publish(conn, stage, original_marker, count, vector_bytes, stage_parent, db_path,
                      target_dim, marker, managed, profile, vec_create_sql, bump_generation, cleanup_stage)
             return count

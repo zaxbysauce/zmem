@@ -1613,20 +1613,19 @@ class LoopBoundShapeTest(SuppBase, _SnapshotMixin):
 
     def test_client_without_sqlite_vec_accepts_vec_store(self):
         self._add("vec store row")
+        from support.sqlite_vec_absence import LOAD_ABSENCE_PROBE, block_sqlite_vec_discovery
+
         blocker = self.dir / "novec"
-        blocker.mkdir()
-        (blocker / "sqlite_vec.py").write_text(
-            "raise ImportError('sqlite-vec blocked for this leg')\n",
-            encoding="utf-8")
+        block_sqlite_vec_discovery(blocker)
         snap = self._snapshot(self.dir, self.store)
         # prove the block actually bites under this PYTHONPATH
         env_probe = _child_env(self.dir, self.store)
         env_probe["PYTHONPATH"] = str(blocker)
         probe = subprocess.run(
-            [PY, "-X", "utf8", "-c", "import sqlite_vec"],
+            [PY, "-X", "utf8", "-c", LOAD_ABSENCE_PROBE, str(STORE_PY.parent)],
             cwd=str(REPO_ROOT), capture_output=True, text=True,
             env=env_probe, timeout=60)
-        self.assertNotEqual(probe.returncode, 0, "blocker did not bite")
+        self.assertEqual(probe.returncode, 0, probe.stderr[-400:])
         for p in [self.store] + [Path(str(self.store) + s)
                                  for s in ("-wal", "-shm", "-journal")]:
             if p.exists():

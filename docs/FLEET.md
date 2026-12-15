@@ -924,6 +924,8 @@ against the same database and in this order.
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
+7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
+8. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
@@ -947,6 +949,62 @@ commit together. If a durable request reaches its deadline before the hub
 knows the commit result, the hub reports an unknown outcome. Its worker
 continues to own the operation until the database call exits. Authority close
 stops admitting operations without waiting for an in-flight database call.
+
+On a PostgreSQL hub that advertises `capture_outcome_v1` in `hello`, callers
+can resolve an uncertain ordinary `add` without issuing another write:
+
+1. Keep `hello.capture_authority_instance`, the exact capture namespace, and
+   a fresh client-generated UUID before submitting `add`.
+2. Pass the namespace, UUID as `operation_id`, and hub identity as
+   `authority_instance` to `add`. Both UUIDs must be canonical lowercase
+   strings. Omit both fields to use the legacy add contract.
+3. If the reply is lost or the outcome is unknown, call `resolve_add` with
+   those same three inputs and the original authorized principal. A committed
+   result returns `outcome: committed`, `result: stored` or `deduped`, and
+   the stable memory `id`.
+
+An unknown result includes `retry: resolve_add`. This covers pending or
+missing receipts, wrong scope or authority, and temporary lookup failure.
+Repeat the status query against the original authority. A missing receipt
+cannot establish rejection or justify sending another write. The query never
+returns request content or executes capture, embedding, or write replay.
+
+**Rollout, rollback, and re-enable**
+
+For a rolling deployment, upgrade all gateways that use the writer role
+before applying optional migration 7. After the grant is in place, restart each
+compatible gateway and verify that `hello` advertises `capture_outcome_v1` before
+routing opted-in captures to it. An older schema remains supported without
+receipt lookup.
+
+To return to a gateway that predates migration 7:
+
+1. Stop routing new opted-in `add` requests to every compatible gateway.
+   Let in-flight captures settle and resolve outstanding handles while the
+   resolver is still available. Keep any unresolved handle with its original
+   authority, namespace, operation ID, and caller identity. An unknown outcome
+   is never permission to resend the write.
+2. Take the compatible gateways out of service before changing the grant.
+   As schema owner, revoke `EXECUTE` on
+   `zmem_passive.resolve_add_v1(text,text,uuid,uuid)` from
+   `zmem_passive_writer`, then start the older gateways. Receipt lookup is
+   unavailable during rollback. Retain unresolved handles until it is restored
+   on the original authority.
+
+To re-enable lookup, upgrade all gateways that use the writer role before
+restoring the grant. As schema owner, grant access to the existing function:
+
+```sql
+GRANT EXECUTE ON FUNCTION zmem_passive.resolve_add_v1(text,text,uuid,uuid)
+    TO zmem_passive_writer;
+```
+
+Restart each compatible gateway after restoring the grant. Verify in `hello`
+that the capability is advertised and that `capture_authority_instance` matches
+the authority recorded on outstanding handles. Resume status queries for those
+handles using their original principal and namespace. The grant change leaves
+existing receipts intact.
+
 The PostgreSQL writer considers only candidates in the requested namespace.
 A normalized duplicate takes precedence over a semantic match. When the best
 semantic score is tied, the writer keeps the incoming memory as a separate
@@ -980,6 +1038,47 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+### Check stored embedding coverage on PostgreSQL
+
+Upgrade all gateways that use `zmem_passive_runtime` before applying migration
+8. Older gateways reject unexpected routine privileges. After applying the
+migration, restart the gateways and check that `hello` advertises
+`embedding_census_v1`. To roll back to an older gateway, first take the
+compatible gateways out of service and revoke `EXECUTE` on
+`zmem_passive.embedding_census_v1(text,text,uuid,bigint,uuid,bigint)` from
+`zmem_passive_runtime` as the schema owner. To re-enable census, upgrade the
+gateways, restore that grant, restart them, and verify the capability.
+If the census worker or connection pool cannot initialize, the hub logs
+`PostgreSQL census initialization failed` and keeps serving its ordinary
+operations. After correcting the startup problem, restart the gateway and
+check `hello` again.
+
+Call the MCP tool `embedding_census` with an explicit namespace, for example
+`{"namespace":"project:example/repo"}`. The caller's token and its current
+database grant must both allow that exact namespace.
+
+A `ready` result includes the authority instance and generation, the expiry
+cutoff, and the active rows with and without stored embedding bytes. Counts
+exclude superseded rows and rows expired at the cutoff. They come from a single
+read-only PostgreSQL snapshot. The expiry cutoff is the time used to classify
+rows. MVCC controls which committed rows the snapshot sees. The report marks
+vector index coverage as `unsupported` and embedding payload integrity as
+`unchecked`.
+
+The tool returns `unavailable` without counts if it cannot verify the scope
+or primary authority or finish within its one-second server budget. A caller
+deadline can shorten that budget. Each gateway runs at most one census at a
+time with its own worker and PostgreSQL connection. Concurrent census requests
+receive an unavailable response without taking capacity from the gateway's
+delivery acknowledgment queue. The hub rechecks authority and grant before
+releasing a report. During failover,
+fence the old primary before promoting its standby. For automatic reconnect,
+configure multi-host libpq services with `target_session_attrs=primary` and TLS
+identity verification (`sslmode=verify-full`) for each endpoint. Restart any
+gateway whose census pool retains a standby connection. The tool checks primary
+status when reading and revalidating. The deployment owns fencing and recovery
+guarantees.
 
 ## Correcting a memory safely
 

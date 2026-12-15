@@ -296,8 +296,10 @@ def export_empty_contract(temp_root: Path, snapshot_id: str) -> Path:
     import pyarrow.parquet as parquet
 
     for name in ("sft-000.parquet", "preferences-000.parquet"):
-        table = parquet.read_table(output / name)
-        assert table.num_rows == 0, (name, table.num_rows)
+        # Close the Parquet source before the validator removes its fixture directory.
+        with (output / name).open("rb") as source:
+            row_count = parquet.read_table(source).num_rows
+        assert row_count == 0, (name, row_count)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest.get("row_counts") == {"preferences": 0, "sft": 0}
     assert (output / "deletion-map.json").is_file()

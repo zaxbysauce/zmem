@@ -31,6 +31,7 @@ from storelib.entity import (
 )
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
+from storelib.recall_diagnostics import RecallDiagnostics
 from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
@@ -658,6 +659,7 @@ def _vec_knn_in_namespace(
     k: int,
     overfetch: int | None = None,
     k_cap: int = 500,
+    on_error=None,
 ) -> list[tuple[str, float]]:
     """Shared namespace-aware vec0 KNN for recall + dedup (issue #58, 3.1).
 
@@ -669,7 +671,8 @@ def _vec_knn_in_namespace(
     """
     from storelib.schema import _vec_knn_in_namespace as _helper
     return _helper(conn, embedding, namespaces=namespaces, k=k,
-                   overfetch=overfetch, k_cap=k_cap)
+                   overfetch=overfetch, k_cap=k_cap,
+                   **({"on_error": on_error} if on_error is not None else {}))
 
 def _temporal_window(query: str,
                      prompt_timestamp: str | None) -> tuple[str, str]:
@@ -935,9 +938,34 @@ def _expand_namespace_aliases(conn: sqlite3.Connection, namespace: str | None) -
                 aliases.add(old_ns)
     return list(aliases)
 
+# A semantic relevance threshold, independent of the confidence floor. Keep
+# moderate paraphrase matches while excluding distant top-k neighbors.
+_KNOWLEDGE_MIN_COSINE = 0.25
+
+
+def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
+    """Only the knowledge writer's live, verified reference can cross the default floor."""
+    from storelib import knowledge, schema, subject
+
+    if (row["type"] != knowledge.POINTER_TYPE
+            or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
+            or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
+            or not knowledge.is_pointer_ref(row["source_ref"])):
+        return False
+    payload = knowledge.parse_payload(row["content"])
+    if not (payload and payload["verified"] and payload["logical_id"] == row["source_ref"]):
+        return False
+    # Accept a plain structural tag or exactly what the writer inferred from
+    # this payload. Extra, mismatched and risk tags must not cross the floor.
+    return row["tags"] == knowledge.POINTER_TAG or row["tags"] == subject.derive_capture_identity(
+        knowledge.POINTER_TAG, row["content"]
+    )
+
+
 def _fetch_by_ids(
     conn: sqlite3.Connection, ids: list[str], namespaces: list[str] | None, floor: float,
     as_of: str | None = None,
+    *, knowledge_hits: set[str] | None = None,
 ) -> list:
     """Fetch full memory rows for a list of IDs, applying the same filters as recall.
 
@@ -964,6 +992,14 @@ def _fetch_by_ids(
     params.extend(as_of_params)
     live_clause = "" if as_of else "AND superseded_at IS NULL"
     params.append(floor)
+    # Only broaden the bounded fused-id lookup, never the FTS, graph or recent
+    # candidate generators. Validate the closed pointer payload before scoring.
+    pointer_clause = ""
+    if knowledge_hits:
+        from storelib import knowledge, schema
+        pointer_clause = "OR (superseded_at IS NULL AND (tags=? OR tags GLOB ?) AND confidence=?)"
+        params.extend((knowledge.POINTER_TAG, knowledge.POINTER_TAG + ",*",
+                       schema.SIGNAL_CONFIDENCE["none"]))
     sql = f"""
         SELECT id, namespace, type, content, tags, source_ref,
                source_hash, confidence, signal, valid_from,
@@ -976,11 +1012,15 @@ def _fetch_by_ids(
           {ns_clause}
           {as_of_clause}
           {live_clause}
-          AND confidence >= ?
+          AND (confidence >= ? {pointer_clause})
     """
     rows = conn.execute(sql, params).fetchall()
     # Preserve the fused order (IN clause does not guarantee order).
-    row_map = {r["id"]: r for r in rows}
+    row_map = {
+        r["id"]: r for r in rows
+        if r["confidence"] >= floor
+        or (knowledge_hits and r["id"] in knowledge_hits and _verified_knowledge_hit(r))
+    }
     return [row_map[mid] for mid in ids if mid in row_map]
 
 
@@ -1521,6 +1561,8 @@ def _recall_one_tier(
     state_hazard_bump: bool = False,
     coverage_limit: int | None = None,
     coverage_for_injection: bool = False,
+    diagnostics: RecallDiagnostics | None = None,
+    prelimit_rejections: dict | None = None,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
 
@@ -1645,13 +1687,25 @@ def _recall_one_tier(
                             seen.add(row["id"])
                             rows.append(row)
                 except sqlite3.OperationalError:
+                    if diagnostics is not None:
+                        diagnostics.observe("lexical", "failed")
                     continue
         else:
             try:
                 fts_executions += 1
                 rows = conn.execute(sql, params).fetchall()
             except sqlite3.OperationalError:
+                if diagnostics is not None:
+                    diagnostics.observe("lexical", "failed")
                 rows = []
+
+    if diagnostics is not None:
+        if not fts_query:
+            diagnostics.observe("lexical", "deferred")
+        elif not fts_executions:
+            diagnostics.observe("lexical", "disabled")
+        else:
+            diagnostics.searched("lexical", bool(rows))
 
     # --- Hybrid + entity RRF fusion ---
     vec_sim_map: dict[str, float] = {}  # memory_id -> cosine similarity (for hybrid scoring)
@@ -1664,6 +1718,7 @@ def _recall_one_tier(
     entity_rel_map: dict[str, float] = {}  # memory_id -> matched/total entities
     entity_weight_map: dict[str, float] = {}  # memory_id -> per-kind RRF weight
     query_emb: bytes | None = None
+    graph_seed_errors: list[bool] = []
     managed_profile = (os.environ.get("ZMEM_EMBED_PROFILE") or "").strip().lower() == "managed"
     vector_compatible = True
     expected_marker = None
@@ -1687,6 +1742,8 @@ def _recall_one_tier(
         entity_ids, entity_rel_map = entity_match_ids(
             conn, query, ns_list=ns_list, as_of=as_of, limit=limit,
             matched_kinds=matched_kinds,
+            **({"on_error": lambda: graph_seed_errors.append(True)}
+               if diagnostics is not None else {}),
         )
         if entity_ids:
             # Issue #176: per-kind entity-lane weights. Read the env knob per
@@ -1733,6 +1790,8 @@ def _recall_one_tier(
                 # this, future-dated live rows could crowd valid candidates
                 # out of the fixed KNN window.
                 k=(max(15, limit + 10) * 2) if as_of else max(15, limit + 10),
+                **({"on_error": lambda: diagnostics.observe("vector", "failed")}
+                   if diagnostics is not None else {}),
             )
             vec_ids = [mid for mid, _d in knn]
             if as_of and vec_ids:
@@ -1751,6 +1810,15 @@ def _recall_one_tier(
                 vec_ids = [mid for mid in vec_ids if mid in keep_ids]
             for mid, dist in knn:
                 vec_sim_map[mid] = max(0.0, 1.0 - dist)
+    if diagnostics is not None:
+        if diagnostics.vector_disabled:
+            diagnostics.observe("vector", "disabled")
+        elif not terms:
+            diagnostics.observe("vector", "deferred")
+        elif query_emb is None:
+            diagnostics.observe("vector", "unavailable")
+        else:
+            diagnostics.searched("vector", bool(vec_ids))
     # --- Issue #136: per-arm caps + the graph-seed arm ---------------------
     # Caps are applied BEFORE fusion (named defaults equal the pre-#136
     # windows, so default behavior is byte-identical; ZMEM_ARM_CAP_* override)
@@ -1832,11 +1900,23 @@ def _recall_one_tier(
         temporal_pre = 0
         temporal_ids = []
         temporal_occ = {}
-    if entity_ids and os.environ.get("ZMEM_GRAPH_SEED", "1").strip() != "0":
+    graph_enabled = os.environ.get("ZMEM_GRAPH_SEED", "1").strip() != "0"
+    if entity_ids and graph_enabled:
         graph_ids, graph_rel_map = graph_seed_ids(
             conn, entity_ids[:caps["entity"]],
-            cap=caps["graph"], ns_list=ns_list, as_of=as_of)
+            cap=caps["graph"], ns_list=ns_list, as_of=as_of,
+            **({"on_error": lambda: diagnostics.observe("graph", "failed")}
+               if diagnostics is not None else {}))
         graph_ids_set = set(graph_ids)
+    if diagnostics is not None:
+        if not graph_enabled or not caps["graph"] or not caps["entity"]:
+            diagnostics.observe("graph", "disabled")
+        elif graph_seed_errors:
+            diagnostics.observe("graph", "failed")
+        elif not entity_ids:
+            diagnostics.observe("graph", "deferred")
+        else:
+            diagnostics.searched("graph", bool(graph_ids))
     if arm_stats is not None:
         # Merge across tiers (recall_memory passes one shared dict): pre/post
         # accumulate, cap takes the max (tiers can differ on global_limit).
@@ -1894,7 +1974,15 @@ def _recall_one_tier(
                           - set(vec_fused) - set(ent_fused)
                           - set(temporal_fused))
         rrf_pos = {mid: i for i, mid in enumerate(fused_ids, 1)}
-        rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of)
+        # A verified note is useful as a reference, not as a trusted assertion.
+        # Preserve its signal, taint and the caller's explicit floor.
+        knowledge_hits = (
+            {mid for mid in vec_fused
+             if vec_sim_map.get(mid, 0.0) >= _KNOWLEDGE_MIN_COSINE}
+            if min_confidence is None else None
+        )
+        rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of,
+                             knowledge_hits=knowledge_hits)
     else:
         rrf_pos = {}
         graph_only_ids = set()
@@ -1925,6 +2013,9 @@ def _recall_one_tier(
                 term_hit_ids[t] = {x[0] for x in rows_t}
             except sqlite3.OperationalError:
                 term_hit_ids[t] = set()
+                if diagnostics is not None:
+                    diagnostics.observe("lexical", "failed")
+                    diagnostics.lexical_measurement_failed.update(pool_ids)
     # Issue #510: unscoreable rows must never abort the moment-bearing tier.
     # The drop runs BEFORE the best_rank normalization so a DROPPED row
     # can no longer depress the lexical relevance (rr = |fts_rank| /
@@ -1970,6 +2061,13 @@ def _recall_one_tier(
         stale_note = ""
         if r["source_hash"] and r["source_ref"].startswith("file:"):
             current = _source_hash(r["source_ref"])
+            if diagnostics is not None and diagnostics.disclose_source_status and as_of is None:
+                if not current:
+                    diagnostics.source_checks[r["id"]] = "unavailable"
+                elif current != r["source_hash"]:
+                    diagnostics.source_checks[r["id"]] = "changed"
+                else:
+                    diagnostics.source_checks[r["id"]] = "matched"
             if current and current != r["source_hash"]:
                 conf *= 0.5
                 stale_note = " [STALE SOURCE — source file changed since extraction]"
@@ -2123,6 +2221,21 @@ def _recall_one_tier(
                 "rel": rel,
                 "trust": trust,
             }
+
+    # Only verified references can cross the default confidence floor.
+    # Reject prompt-ineligible exceptions before MMR and the tier limit so
+    # they cannot displace a deliverable fact. Keep the final gate in place.
+    if coverage_for_injection and min_confidence is None:
+        eligible = []
+        for score, row in scored:
+            if row["confidence"] < floor:
+                risk = _classify_injection(row)
+                if risk or not selective_inject_filter([row])[0]:
+                    if prelimit_rejections is not None:
+                        prelimit_rejections.setdefault(row["id"], (row, risk))
+                    continue
+            eligible.append((score, row))
+        scored = eligible
 
     # Issue #397: conditional-hazard rank bump — AFTER composite scoring,
     # BEFORE sort/MMR/limit, on both the sort score and `_score`. The caller
@@ -2512,6 +2625,8 @@ def _scoped_tier_pools(
     lane: str | None = None,
     prompt_timestamp: str | None = None,
     coverage_for_injection: bool = False,
+    diagnostics: RecallDiagnostics | None = None,
+    prelimit_rejections: dict | None = None,
 ) -> tuple[dict[str, list[tuple[float, dict]]], list[str]]:
     """Score the independent scoped pools and apply tier provenance labels."""
     namespace_tiers, selected_namespaces = _scoped_namespaces(
@@ -2543,6 +2658,8 @@ def _scoped_tier_pools(
             stable_ties=True, moment=moment, lane=lane,
             prompt_timestamp=prompt_timestamp, coverage_limit=slots[tier],
             coverage_for_injection=coverage_for_injection,
+            diagnostics=diagnostics,
+            prelimit_rejections=prelimit_rejections,
         )
         for _score, item in scored:
             item["tier"] = tier
@@ -2559,6 +2676,7 @@ def _scoped_tier_pools(
             as_of=as_of, mmr=False, weights=weights, arm_stats=arm_stats,
             collect_lanes=collect_lanes, stable_ties=True, moment=moment,
             lane=lane, prompt_timestamp=prompt_timestamp,
+            diagnostics=diagnostics,
         )
         admitted: list[tuple[float, dict]] = []
         for score, item in candidates:
@@ -2677,6 +2795,7 @@ def cross_project_admissions(
     weights: dict | None = None,
     explicit: bool = False,
     authorized_namespaces: frozenset | None = None,
+    diagnostics: RecallDiagnostics | None = None,
 ) -> list:
     """Evaluate the cross-project hazard tier (issue #98).
 
@@ -2727,14 +2846,18 @@ def cross_project_admissions(
     # PR #207 review: the grounded-signal filter runs AFTER scoring, so the
     # retrieval pool must be deep enough that non-grounded rows cannot crowd
     # every grounded row out of the window. 16x the cap keeps the bound
-    # generous while staying a single indexed pass.
+    # generous while staying a single indexed pass. This tier cannot deliver
+    # knowledge references. Keep their implicit exception out of the bounded
+    # pool before ranking, while honoring explicit caller floors.
     scored = _recall_one_tier(
         conn, query=query, ns_list=foreign,
         limit=CROSS_PROJECT_MAX * 16,
-        min_confidence=min_confidence, hybrid=hybrid,
+        min_confidence=CONFIDENCE_FLOOR if min_confidence is None else min_confidence,
+        hybrid=hybrid,
         now_epoch=now_epoch if now_epoch is not None else _now_epoch(),
-            prompt_timestamp=prompt_timestamp,
+        prompt_timestamp=prompt_timestamp,
         as_of=as_of, mmr=False, weights=weights,
+        **({"diagnostics": diagnostics} if diagnostics is not None else {}),
     )
     excluded = set(exclude_ids or [])
     admitted: list = []
@@ -3940,6 +4063,7 @@ def _recall_memory_impl(
     _state_hazard_hint: str | None = None,
     _defer_ids: list[str] | None = None,
     _ranking_now_epoch: float | None = None,
+    diagnostics: bool = False,
 ) -> list[dict]:
     """FTS5 keyword recall with composite ranking + optional hybrid RRF fusion.
 
@@ -3975,8 +4099,8 @@ def _recall_memory_impl(
     no-op). ``--hybrid`` remains an alias of the auto default for back-compat
     with existing docs, scripts, and tests.
 
-    Confidence is still a hard floor (high-precision-first principle): memories
-    below CONFIDENCE_FLOOR (or min_confidence) are dropped before scoring.
+    Explicit min_confidence is a hard floor. The default also admits verified
+    knowledge references at cosine similarity >= 0.25, retaining their taint.
 
     ``weights`` (issue #64, 9.6): internal keyword for the tune-weights
     evaluator — an optional {"bm25","confidence","recency","popularity"}
@@ -4094,6 +4218,19 @@ def _recall_memory_impl(
     # embeddings are unavailable AND ``hybrid=True`` was explicitly
     # requested, fall back to lexical-only and emit a one-line note —
     # matches the no-op semantics of the old ``--hybrid`` flag.
+    restrict_diagnostics = (
+        diagnostics and os.environ.get("ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS") == "1"
+    )
+    diagnostic_run = (
+        RecallDiagnostics(
+            vector_disabled=hybrid is False,
+            disclose_source_status=(
+                _authorized_namespaces is None
+                and not restrict_diagnostics
+            ),
+        )
+        if diagnostics and as_json else None
+    )
     if hybrid is None:
         hybrid = _default_hybrid_enabled()
 
@@ -4138,6 +4275,7 @@ def _recall_memory_impl(
             weights=weights, arm_stats=arms, moment=effective_moment,
             lane=lane, prompt_timestamp=prompt_timestamp,
             coverage_for_injection=for_injection,
+            diagnostics=diagnostic_run,
         )
         # Expansion and belief surfaces must stay inside the selected scoped
         # namespace union; foreign candidates enter only through the explicit
@@ -4177,6 +4315,7 @@ def _recall_memory_impl(
                 expiry_lane=expiry_active, expiry_acc=expiry_acc,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
+                diagnostics=diagnostic_run,
             )
 
     global_scored: list[tuple[float, dict]] = []
@@ -4196,6 +4335,7 @@ def _recall_memory_impl(
                 prompt_timestamp=prompt_timestamp,
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
+                diagnostics=diagnostic_run,
             )
 
     # Issue #235: the user:global tier floor.  The selector threads the
@@ -4265,6 +4405,8 @@ def _recall_memory_impl(
             prompt_timestamp=prompt_timestamp,
             weights=weights, explicit=_cross_explicit,
             authorized_namespaces=_authorized_namespaces,
+            **({"diagnostics": diagnostic_run}
+               if diagnostic_run is not None and not restrict_diagnostics else {}),
         )
         for _score, item in cross_scored:
             item["prompt_injection_risk"] = _classify_injection(item)
@@ -4672,6 +4814,8 @@ def _recall_memory_impl(
             # temporal zero-filled when the arm is empty — which arm carried
             # a hit is observable on every JSON surface.
             envelope["arms"] = arms
+            if diagnostic_run is not None:
+                envelope["diagnostics"] = diagnostic_run.envelope(results)
         # Issue #117 (D-1): present ONLY when an exclusion list was supplied,
         # so every unused-path envelope stays byte-identical (C5 freeze).
         if exclude_ids:
@@ -4926,7 +5070,10 @@ def _explain_run_pipeline(
     arm_stats: dict | None = None,
     scopes: dict[str, str] | None = None,
     scoped_slots: dict[str, int] | None = None,
-    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
+    prompt_timestamp: str | None = None, coverage_for_injection: bool = False,
+    diagnostics: RecallDiagnostics | None = None,
+    prelimit_rejections: dict | None = None,
+) -> tuple[list[dict], list[tuple[float, dict]], list[tuple[float, dict]],
            dict[str, list[tuple[float, dict]]], dict[str, int] | None]:
     """Run the SAME orchestration recall_memory runs (same helpers, same
     order, same real `limit`) and return (presented_pre_omit, project_deep,
@@ -4952,6 +5099,8 @@ def _explain_run_pipeline(
             weights=weights, arm_stats=arm_stats, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=coverage_for_injection,
+            diagnostics=diagnostics,
+            prelimit_rejections=prelimit_rejections,
         )
         # Issue #179: same suppression pass as recall_memory's scoped merge
         # so explain's presented set is the same fence.
@@ -4967,6 +5116,8 @@ def _explain_run_pipeline(
         arm_stats=arm_stats,
         prompt_timestamp=prompt_timestamp,
         coverage_for_injection=coverage_for_injection,
+        diagnostics=diagnostics,
+        prelimit_rejections=prelimit_rejections,
     )
     global_scored: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -4977,6 +5128,8 @@ def _explain_run_pipeline(
             arm_stats=arm_stats,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=coverage_for_injection,
+            diagnostics=diagnostics,
+            prelimit_rejections=prelimit_rejections,
         )
     for _s, item in project_scored:
         item["prompt_injection_risk"] = _classify_injection(item)
@@ -4998,6 +5151,8 @@ def _explain_run_pipeline(
         min_confidence=min_confidence, hybrid=hybrid, now_epoch=now_epoch,
         as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
         prompt_timestamp=prompt_timestamp,
+        coverage_for_injection=coverage_for_injection,
+        prelimit_rejections=prelimit_rejections,
     )
     global_deep: list[tuple[float, dict]] = []
     if global_ns_list:
@@ -5007,6 +5162,8 @@ def _explain_run_pipeline(
             min_confidence=min_confidence, hybrid=hybrid, now_epoch=now_epoch,
             as_of=as_of, mmr=not no_mmr, weights=weights, collect_lanes=True,
             prompt_timestamp=prompt_timestamp,
+            coverage_for_injection=coverage_for_injection,
+            prelimit_rejections=prelimit_rejections,
         )
     # Issue #179 (PR #385 review F-5d): the same suppression pass over the
     # DEEP pools — the verdict stream must agree with the presented fence,
@@ -5097,7 +5254,15 @@ def _explain_verdict_for_target(
                 "detail": {"superseded_at": row["superseded_at"],
                            "successor_id": _successor_id(conn, mid)}}
     floor = min_confidence if min_confidence is not None else CONFIDENCE_FLOOR
-    if (row["confidence"] or 0.0) < floor:
+    if (row["confidence"] or 0.0) < floor and not (
+        min_confidence is None and (
+            scoped_tier_for_id or any(r["id"] == mid for r in presented)
+            or any(r["id"] == mid for r, _ in omitted)
+            or any(r["id"] == mid for _, r in project_deep + global_deep)
+            or mid in (selective_rejected or {}) or mid in (margin_pruned or {})
+            or mid in (budget_rejected or {})
+        )
+    ):
         return {"id": mid, "reason": "below_floor", "rank": None, "score": None,
                 "detail": {"confidence": row["confidence"], "floor": floor}}
     for rank, r in enumerate(presented, start=1):
@@ -5294,6 +5459,9 @@ def explain_recall(
         # Injection explain mirrors the passive lane and remains strictly
         # read-only; this also makes omit/filter semantics match recall.
         no_bump = True
+    diagnostic_run = (
+        None if for_injection else RecallDiagnostics(vector_disabled=hybrid is False)
+    )
     if hybrid is None:
         hybrid = _default_hybrid_enabled()
     as_of = _normalize_as_of(as_of)
@@ -5344,6 +5512,7 @@ def explain_recall(
     margin_pruned_ids: list[str] = []
     margin_pruned_details: dict[str, dict] = {}
     margin_pruned_scores: dict[str, object] = {}
+    prelimit_rejections: dict = {}
     selective_rejected_details: dict[str, dict] = {}
     selective_rejected_scores: dict[str, object] = {}
     budget_rejected_details: dict[str, dict] = {}
@@ -5367,6 +5536,8 @@ def explain_recall(
             arm_stats=explain_arms, scopes=scopes, scoped_slots=scoped_slots,
             prompt_timestamp=prompt_timestamp,
             coverage_for_injection=for_injection,
+            diagnostics=diagnostic_run,
+            prelimit_rejections=prelimit_rejections,
         )
         # Keep test and extension seams that stubbed the pre-#167 three-value
         # helper compatible while the scoped path carries its tier pools.
@@ -5453,7 +5624,18 @@ def explain_recall(
                     "attribute_rule": label,
                 }
             selected_ids = {r["id"] for r in selected_rows}
-            for row in pa_survivors:
+            # Both tier depths apply the same gate. Explain rows it removed
+            # without reintroducing them to scoring, rescue or the token budget.
+            prelimit_rows = []
+            seen_ids = {r["id"] for r in injection_candidate_rows}
+            for mid, (row, risk) in prelimit_rejections.items():
+                if mid in seen_ids:
+                    continue
+                if risk:
+                    omitted.append((row, "omitted_injection"))
+                else:
+                    prelimit_rows.append(row)
+            for row in pa_survivors + prelimit_rows:
                 if row["id"] in selected_ids:
                     continue
                 if row["id"] in pa_drops:
@@ -5733,6 +5915,8 @@ def explain_recall(
             "tokens_budget": inject_token_budget(),
             "explain": explain_obj,
         }
+        if diagnostic_run is not None:
+            envelope["diagnostics"] = diagnostic_run.envelope(results)
         if for_injection:
             # Keep the injection replay envelope aligned with recall_memory's
             # passive envelope. In particular, candidate_ids is the pre-gate
@@ -5777,6 +5961,9 @@ def explain_recall(
                 ),
                 legacy_injection_wire=for_injection,
             ))
+        if diagnostic_run is not None:
+            states = diagnostic_run.envelope([])["lanes"]
+            print("[zmem] retrieval lanes: " + ", ".join(f"{k}={v}" for k, v in states.items()))
         for v in verdicts:
             print(_format_explain_blameline(v))
     # Scoped explain is also a direct API for callers that need the per-row
@@ -6422,6 +6609,7 @@ def recall_memory(
     _defer_ids: list[str] | None = None,
     exact: bool = False,
     _ranking_now_epoch: float | None = None,
+    diagnostics: bool = False,
 ) -> list[dict]:
     """Public recall seam with the correctness-preserving reuse layer
     (issue #474). Signature and behavior are IDENTICAL to the uncached path
@@ -6479,6 +6667,11 @@ def recall_memory(
     def _impl():
         return _recall_memory_uncached(conn, **call_kwargs)
 
+    if diagnostics:
+        if not as_json or exact or for_injection:
+            raise ValueError("recall diagnostics require ranked, non-injection JSON recall")
+        call_kwargs["diagnostics"] = True
+        return _impl()
     return _reuse_mod.recall_with_reuse(
         conn, call_kwargs, _impl, _capture)
 
@@ -6522,6 +6715,7 @@ def _recall_memory_uncached(
     _defer_ids: list[str] | None = None,
     exact: bool = False,
     _ranking_now_epoch: float | None = None,
+    diagnostics: bool = False,
 ) -> list[dict]:
     """Explicit recall entry point (UserPromptSubmit, SubagentStart,
     and SessionStart hook surfaces share this path).
@@ -6585,6 +6779,7 @@ def _recall_memory_uncached(
             _authorized_namespaces=_authorized_namespaces,
             exact=exact,
             _ranking_now_epoch=_ranking_now_epoch,
+            diagnostics=diagnostics,
         )
 
     if scopes is not None:

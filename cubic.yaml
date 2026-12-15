@@ -8,14 +8,11 @@ version: 1
 reviews:
   ignore:
     files:
-      # Lockfiles (deepseek-plugin, opencode-plugin)
-      - '**/package-lock.json'
-      # Release-please output
-      - 'CHANGELOG.md'
+      # Generated plugin dependency locks
+      - 'deepseek-plugin/package-lock.json'
+      - 'opencode-plugin/package-lock.json'
+      # Generated manifest at the repository root
       - 'release-manifest.json'
       # Committed scratch/cache output
       - '.gate-scratch/**'
       - '.rev-scratch3/**'
-      # Byte-compiled Python
-      - '**/__pycache__/**'
-      - '**/*.pyc'

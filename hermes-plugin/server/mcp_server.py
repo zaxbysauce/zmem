@@ -42,6 +42,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
+from uuid import UUID, uuid4
 
 # Add this directory to sys.path so sibling modules import cleanly when the
 # server is run directly (``python mcp_server.py``) rather than as a package.
@@ -1415,12 +1416,16 @@ def _run_store(
                                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
                                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO",
                                   "ZMEM_RESPONSE_BUDGET_SCOPE",
-                                  "ZMEM_RESPONSE_BUDGET_WIRE"}}
+                                   "ZMEM_RESPONSE_BUDGET_WIRE",
+                                   "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"}}
     if budget_scope is not None:
         hub_child_env["ZMEM_RESPONSE_BUDGET_SCOPE"] = budget_scope
         hub_child_env["ZMEM_RESPONSE_BUDGET_WIRE"] = "mcp"
     if args and args[0] == "add" and os.environ.get("ZMEM_MCP_SCOPED_ADD") == "1":
         hub_child_env["ZMEM_MCP_SCOPED_ADD"] = "1"
+    if args and args[0] == "recall" and "--diagnostics" in args:
+        # Keep hub filesystem checks and unscoped search observations private.
+        hub_child_env["ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS"] = "1"
     # Start at the exact subprocess boundary.  Resolving paths and waiting for
     # the async semaphore happen outside this interval.
     started = time.perf_counter()
@@ -1771,6 +1776,20 @@ def _invalid_argument(field: str, value: Any) -> dict[str, Any]:
     }
 
 
+def _capture_uuid(value: object) -> UUID | None:
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return None
+    return parsed if parsed.int and str(parsed) == value else None
+
+
+def _unresolved_capture() -> dict[str, str]:
+    return {"outcome": "unknown", "retry": "resolve_add"}
+
+
 def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, Any]:
     # Direct SQLite server startup does not need the store on sys.path.
     # Load only the pure response contract, and keep a confirmed receipt
@@ -1996,6 +2015,8 @@ def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
         }
         if isinstance(parsed.get("arms"), dict):
             envelope["arms"] = parsed["arms"]
+        if isinstance(parsed.get("diagnostics"), dict):
+            envelope["diagnostics"] = parsed["diagnostics"]
         if "excluded" in parsed:
             envelope["excluded"] = parsed.get("excluded")
         return envelope
@@ -2566,6 +2587,17 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     if postgres is not None and postgres_writer is not None:
         postgres_tools.add("add")
 
+    capture_authority = (
+        postgres_writer.authority_instance
+        if postgres is not None and getattr(postgres_writer, "capture_outcome_available", False)
+        else None
+    )
+    if capture_authority is not None:
+        postgres_tools.add("resolve_add")
+    census_available = postgres is not None and getattr(postgres, "embedding_census_available", False)
+    if census_available:
+        postgres_tools.add("embedding_census")
+
     # This registry is populated by the same branch that registers the
     # callable tool.  It is intentionally per server instance: PostgreSQL
     # and SQLite expose different operations and writer availability.
@@ -2587,7 +2619,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         read_only = {
             "hello", "snapshot", "evidence_for", "evidence_show",
             "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
-            "recall_preview", "list_memories_preview",
+            "recall_preview", "list_memories_preview", "resolve_add", "embedding_census",
         }
         identity_retry = {"prefetch_ack", "apply_ops"}
         # These are response forms the operations actually return, not
@@ -2605,6 +2637,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "knowledge_pointer": ["knowledge_pointer"],
             "prefetch": ["selector_envelope", "rendered"],
             "session_start": ["selector_envelope", "rendered"],
+            "resolve_add": ["capture_receipt"],
             "tier0_get": ["tier0_content"],
         }
         # These outcome tokens describe the actual ACK booleans and
@@ -2618,6 +2651,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 "committed", "rejected", "duplicate", "blocked",
                 "protocol_incompatible", "deadline_exceeded",
             ],
+            "resolve_add": ["committed", "unknown", "protocol_incompatible", "deadline_exceeded"],
         }
         descriptors: dict[str, dict[str, Any]] = {}
         for name, parameters in registered_operations.items():
@@ -2647,8 +2681,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     name, ["operation_result", "refusal", "unknown"]
                 ),
                 "retry": retry,
-                # #616 owns the explicit operation-resolution surface.
-                "resolution_available": False,
+                "resolution_available": name == "add" and "resolve_add" in registered_operations,
             }
         return descriptors
 
@@ -2897,7 +2930,14 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 "knowledge_link_v1", "bounded-preview-v1",
             }]
             capabilities.append("authority:postgresql")
+        capture_descriptor = {}
+        if capture_authority is not None:
+            capabilities.append("capture_outcome_v1")
+            capture_descriptor["capture_authority_instance"] = str(capture_authority)
+        if census_available:
+            capabilities.append("embedding_census_v1")
         return {
+            **capture_descriptor,
             "protocol": _PROTOCOL_MAJOR,
             "event_schema": _EVENT_SCHEMA_VERSION,
             "capture_policy": _CAPTURE_POLICY_ID,
@@ -2996,6 +3036,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         max_render_tokens: object = None,
         ids_only: object = None,
         cursor: object = None,
+        diagnostics: bool = False,
     ) -> dict[str, Any]:
         """Recall memories relevant to a query (semantic + full-text).
 
@@ -3029,7 +3070,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         Invalid values are ignored.
 
         Opt into a non-delivery preview page with max_response_bytes,
-        max_total_rows, max_render_tokens, ids_only, or cursor.
+        max_total_rows, max_render_tokens, ids_only, or cursor. Pass
+        diagnostics=true to include retrieval and evidence diagnostics.
 
         Issue #285: ``client_protocol`` (optional, your protocol major —
         see the ``hello`` tool) is refused with the stable
@@ -3066,6 +3108,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--global-limit", "3",
             "--json",
         ]
+        if diagnostics:
+            args.append("--diagnostics")
         if _include_global_allowed(caller=caller):
             args.insert(3, "--include-global")
         args += _namespace_flag(namespace)
@@ -3281,10 +3325,15 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         client_protocol: object = None,
         deadline_ms: object = None,
         include_outcome: bool = False,
+        operation_id: Optional[str] = None,
+        authority_instance: Optional[str] = None,
     ) -> dict[str, Any]:
         """Capture a grounded memory to the shared store.
 
         Set include_outcome to request versioned write and fold details.
+        With capture_outcome_v1, pass an explicit namespace, client-generated
+        operation_id, and the capture_authority_instance from hello. Keep all
+        three before submitting. Reconcile a lost reply using resolve_add.
 
         type: fact | lesson | convention | preference | decision |
         constraint | state. For type=state, expiry_class (endpoint|setting|
@@ -3389,8 +3438,22 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 "taint must be one of: " + ", ".join(_ALLOWED_TAINTS)
             )
         effective_tags = _apply_add_attribution(tags, caller)
+        operation = None
+        capture_handle = {}
+        if operation_id is not None or authority_instance is not None:
+            if capture_authority is None:
+                return _error("capture outcome lookup unavailable")
+            operation = _capture_uuid(operation_id)
+            requested_authority = _capture_uuid(authority_instance)
+            if operation is None or requested_authority is None or not (namespace or "").strip():
+                return _error("capture requires a namespace and canonical operation and authority UUIDs")
+            if requested_authority != capture_authority:
+                return _error("capture outcome lookup unavailable for this authority")
+            capture_handle = {
+                "operation_id": str(operation),
+                "authority_instance": str(requested_authority),
+            }
         if postgres is not None:
-            from uuid import uuid4
             from postgres_add import CaptureValidationError
             from postgres_passive import AuthorityDeadline, AuthorityOutcomeUnknown, AuthorityUnavailable
             from storelib.write import CapturePolicyRefusal
@@ -3406,11 +3469,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 request["include_outcome"] = True
             try:
                 result = await postgres_writer.add_memory(
-                    caller.principal_id, uuid4(), ns, request,
+                    caller.principal_id, operation if operation is not None else uuid4(), ns, request,
                     budget_s=deadline.remaining_s() if deadline is not None else _STORE_TIMEOUT_S,
                 )
             except AuthorityOutcomeUnknown:
-                return {"error": "PostgreSQL add commit outcome unknown", "outcome": "unknown"}
+                error = {"error": "PostgreSQL add commit outcome unknown", "outcome": "unknown"}
+                return {**error, **_unresolved_capture(), **capture_handle} if capture_handle else error
             except AuthorityDeadline:
                 return _deadline_response(deadline) if deadline is not None else _error("deadline exceeded")
             except CapturePolicyRefusal as error:
@@ -3422,7 +3486,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             if result.get("status") == "committed":
                 response = result["response"]
                 if include_outcome:
-                    return _project_add_response(response, response)
+                    response = _project_add_response(response, response)
                 return response
             return _error("PostgreSQL add refused")
         args = [
@@ -3467,6 +3531,85 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             input_text = body
         r = await _run_store_async(args, input_text=input_text, deadline=deadline, pool="write")
         return _write_response(r, ok_result="stored", include_outcome=include_outcome)
+
+    if capture_authority is not None:
+        @_register_tool
+        async def resolve_add(
+            operation_id: str,
+            authority_instance: str,
+            namespace: str,
+            client_protocol: object = None,
+            deadline_ms: object = None,
+        ) -> dict[str, Any]:
+            """Read an ordinary PostgreSQL add receipt without writing or replaying."""
+            from postgres_passive import AuthorityUnavailable
+
+            if not _protocol_allowed(client_protocol):
+                return _protocol_refusal(client_protocol)
+            deadline, bad_deadline = _deadline_gate(deadline_ms)
+            if bad_deadline is not None:
+                return bad_deadline
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            operation = _capture_uuid(operation_id)
+            requested_authority = _capture_uuid(authority_instance)
+            ns = namespace.strip()
+            caller = current_principal()
+            if (operation is None or requested_authority != capture_authority
+                    or not _valid_mcp_namespace(ns) or caller.revoked or not caller.principal_id
+                    or caller.namespaces is None or ns not in caller.namespaces):
+                return _unresolved_capture()
+            try:
+                receipt = await postgres_writer.resolve_add(
+                    caller.principal_id, operation, ns,
+                    budget_s=deadline.remaining_s() if deadline is not None else None,
+                )
+            except AuthorityUnavailable:
+                return _unresolved_capture()
+            if current_principal() != caller or receipt.get("outcome") != "committed":
+                return _unresolved_capture()
+            result_id = _capture_uuid(receipt.get("id"))
+            disposition = receipt.get("result")
+            if result_id is None or disposition not in ("stored", "deduped"):
+                return _unresolved_capture()
+            return {"outcome": "committed", "id": str(result_id), "result": disposition}
+
+    if census_available:
+        @_register_tool
+        async def embedding_census(
+            namespace: str,
+            client_protocol: object = None,
+            deadline_ms: object = None,
+        ) -> dict[str, Any]:
+            """Count active PostgreSQL rows with and without stored embeddings in one namespace."""
+            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+
+            if not _protocol_allowed(client_protocol):
+                return _protocol_refusal(client_protocol)
+            deadline, bad_deadline = _deadline_gate(deadline_ms)
+            if bad_deadline is not None:
+                return bad_deadline
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            caller = current_principal()
+            if (caller.revoked or not caller.principal_id or caller.namespaces is None
+                    or namespace not in caller.namespaces or not _valid_mcp_namespace(namespace)
+                    or len(namespace.encode("utf-8")) > 256):
+                return {"status": "unavailable", "reason": "scope-denied"}
+            try:
+                report = await postgres.embedding_census(
+                    caller.principal_id, namespace,
+                    budget_s=deadline.remaining_s() if deadline is not None else None,
+                )
+            except AuthorityDeadline:
+                return {"status": "unavailable", "reason": "deadline-exceeded"}
+            except AuthorityUnavailable:
+                return {"status": "unavailable", "reason": "authority-unavailable"}
+            if current_principal() != caller:
+                return {"status": "unavailable", "reason": "scope-denied"}
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            return report
 
     @_register_tool
     async def search(

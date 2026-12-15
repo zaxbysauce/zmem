@@ -596,12 +596,69 @@ def quarantine_pointer_row(
     return n == 1
 
 
+def pointer_document(content: str, source_ref: str) -> str:
+    """Use only a verified pointer's screened summary and key for managed inference."""
+    if not is_pointer_ref(source_ref):
+        return content
+    pointer = parse_payload(content)
+    if not pointer or not pointer["verified"] or pointer["logical_id"] != source_ref:
+        return content
+    _, key = parse_ref(source_ref)
+    title = key.replace("/", " ").replace("-", " ")
+    summary = pointer["summary"]
+    return title if summary == f"knowledge note {key}" else f"{summary}\n{title}"
+
+
+def _pointer_index_available(conn: sqlite3.Connection) -> bool:
+    """Existing-only knowledge writers bypass schema.connect's vec0 setup."""
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_vec'"
+    ).fetchone() is None:
+        return False  # A store created without the optional native index.
+    try:
+        conn.execute("SELECT memory_id FROM memory_vec LIMIT 0")
+    except sqlite3.OperationalError as exc:
+        if "no such module: vec0" not in str(exc):
+            raise
+        from storelib import schema
+        try:
+            schema._load_vec(conn)
+        except (ImportError, AttributeError, OSError) as cause:
+            raise sqlite3.OperationalError("cannot load existing knowledge vector index") from cause
+        finally:
+            if hasattr(conn, "enable_load_extension"):
+                conn.enable_load_extension(False)
+        conn.execute("SELECT memory_id FROM memory_vec LIMIT 0")
+    return True
+
+
+def _verify_pointer_index(conn: sqlite3.Connection, mid: str) -> None:
+    """Reject a partial write before committing the pointer or releasing its savepoint."""
+    vector = conn.execute("SELECT embedding FROM memory WHERE id=?", (mid,)).fetchone()[0]
+    if vector is None:
+        return
+    rows = conn.execute(
+        "SELECT embedding FROM memory_vec WHERE memory_id=? LIMIT 2", (mid,)
+    ).fetchmany(2)
+    if len(rows) != 1 or rows[0][0] != vector:
+        raise sqlite3.OperationalError("knowledge vector index did not persist the embedding")
+
+
 def _tombstone_pointer_rows(
     conn: sqlite3.Connection, row_ids: list[str], *, reason: str, tx_now: str,
 ) -> int:
     """Tombstone pointer rows inside the caller's transaction. Returns the
     number actually tombstoned (an already-dead row counts zero; the CAS
     caller checks the count itself for the row it staked)."""
+    if not row_ids:
+        return 0
+    quarantine = reason.startswith(_SUPERSEDE_REASON_QUARANTINE)
+    try:
+        indexed = _pointer_index_available(conn)
+    except sqlite3.OperationalError:
+        if not quarantine:
+            raise
+        indexed = False
     n = 0
     for rid in row_ids:
         cur = conn.execute(
@@ -611,10 +668,13 @@ def _tombstone_pointer_rows(
         )
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
         n += cur.rowcount
-        try:
-            conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
-        except sqlite3.OperationalError:
-            pass  # vec0 table not available
+        if indexed:
+            try:
+                conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (rid,))
+            except sqlite3.OperationalError:
+                # Keep quarantine effective even if the index is unavailable.
+                if not quarantine:
+                    raise
     return n
 
 
@@ -889,6 +949,7 @@ def link_pointer(
             full_sha256=fields["full_sha256"], summary=fields["summary"],
             date=fields["date"], verified=True,
         )
+        indexed = _pointer_index_available(conn)
         try:
             result = _write.add_memory(
                 conn,
@@ -919,6 +980,8 @@ def link_pointer(
                 ) from exc
             raise
         new_id = str(result)
+        if indexed:
+            _verify_pointer_index(conn, new_id)
 
         if started_tx:
             _write._commit(conn)

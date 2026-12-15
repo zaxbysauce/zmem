@@ -128,6 +128,16 @@ pipeline; a crash mid-flight is recovered by re-running the SAME capture
 (idempotent for byte-identical content) or by `knowledge flush` — never by
 improvising a second, differently-keyed note.
 
+Write a descriptive, screened summary for semantic search. Managed embeddings use
+the summary and readable key. Without a summary the key is the only topic cue.
+The vault body stays in the vault. Default hybrid recall can return a verified
+pointer at cosine similarity of at least 0.25. It remains untrusted tool data
+and ranks with its original confidence and trust. Automatic prompt delivery
+also requires the configured cosine floor (default 0.50) and trust checks.
+Explicit confidence filters still apply. A capture without an embedding needs
+re-embedding before semantic recall can find it. Use knowledge read to check
+the referenced document before relying on it.
+
 ## Step 4 — Verify, then report honestly
 
 Readback verification is part of publication, not an optional extra, and

@@ -136,7 +136,7 @@ def _compose_gold_query(item: "GoldItem") -> str:
         item.query, " ".join(derive_ops_tokens(*events)))
 
 
-def load_gold(path: str) -> list[GoldItem]:
+def load_gold(path: str, *, allow_empty: bool = False) -> list[GoldItem]:
     """Parse + validate a gold JSONL file. Fail-closed: the first invalid item
     raises GoldError naming that item (and the line number)."""
     items: list[GoldItem] = []
@@ -170,7 +170,7 @@ def load_gold(path: str) -> list[GoldItem]:
         seen_ids.add(item.id)
         items.append(item)
 
-    if not items:
+    if not items and not allow_empty:
         raise GoldError(f"{path}: contains no gold items")
     return items
 
@@ -946,6 +946,7 @@ def evaluate_injection_items(
                 "as_of": _normalize_as_of(item.as_of) if item.as_of else None,
                 "reason": reason,
                 "rendered_ids": rendered_ids,
+                "incomplete_delivery_ids": [r["id"] for r in rows if r.get("_incomplete_delivery")],
                 "candidate_ids": envelope.get("candidate_ids", []),
                 "tokens_used": envelope.get("tokens_used"),
                 "tokens_budget": envelope.get("tokens_budget"),

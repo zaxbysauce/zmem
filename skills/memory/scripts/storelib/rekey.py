@@ -18,7 +18,7 @@ from schema_meta import is_valid_namespace
 from storelib.backup import (_ensure_backup_dir, _new_snapshot_path,
                              create_snapshot)
 from storelib.entity import relink_memory
-from storelib.schema import SCHEMA_VERSION_KEY, _commit, _schema_compat
+from storelib.schema import SCHEMA_VERSION_KEY, _commit, _load_vec, _schema_compat
 from storelib import generation as _store_generation
 
 
@@ -96,9 +96,7 @@ def open_readonly_store(store_path: Path, *, load_vec: bool = False) -> sqlite3.
 def load_vec_extension(conn: sqlite3.Connection) -> None:
     """Load sqlite-vec only after read-only schema admission succeeds."""
     try:
-        import sqlite_vec
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
+        _load_vec(conn)
     except Exception as exc:
         raise RuntimeError(f"cannot load sqlite-vec: {exc}") from exc
 
@@ -179,17 +177,14 @@ def embedding_census(conn: sqlite3.Connection, declared_dim: int) -> tuple[int, 
     three independent Python round trips over the store.
     """
     row = conn.execute(
-        "WITH live_memory AS ("
-        " SELECT id, embedding, EXISTS(SELECT 1 FROM memory_vec mv "
-        " WHERE mv.memory_id=memory.id) AS has_vector "
-        " FROM memory WHERE superseded_at IS NULL"
-        ") SELECT "
-        " COALESCE(SUM(CASE WHEN has_vector=0 THEN 1 ELSE 0 END), 0), "
+        " SELECT "
+        " COALESCE(SUM(CASE WHEN id IN (SELECT memory_id FROM memory_vec) "
+        "  THEN 0 ELSE 1 END), 0), "
         " (SELECT COUNT(*) FROM memory_vec mv WHERE NOT EXISTS "
         "  (SELECT 1 FROM memory m WHERE m.id=mv.memory_id)), "
         " COALESCE(SUM(CASE WHEN embedding IS NOT NULL "
         "  AND length(embedding)<>? THEN 1 ELSE 0 END), 0) "
-        "FROM live_memory",
+        "FROM memory WHERE superseded_at IS NULL",
         (4 * declared_dim,),
     ).fetchone()
     return tuple(int(value) for value in row)

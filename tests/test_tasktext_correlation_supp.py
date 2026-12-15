@@ -375,6 +375,7 @@ class RemoteBehaviorPinTest(unittest.TestCase):
             "hybrid": ["--hybrid"],
             "include_global": ["--include-global"],
             "explain": ["--explain"],
+            "diagnostics": ["--diagnostics"],
             "no_unfold": ["--no-unfold"],
             "include_cross_project": ["--include-cross-project"],
             "legacy_unscoped": ["--legacy-unscoped"],
