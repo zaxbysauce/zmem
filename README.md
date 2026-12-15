@@ -570,6 +570,16 @@ uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
 counts and build/input fingerprints. The existing detailed report can
 contain query text, so use the summary row when sharing only counts.
 
+Scorecard mode stages all requested output files before publishing them. If a
+write fails and recovery succeeds, the commands restore the previous files and
+remove any newly published files. An existing injection report that the caller
+cannot read exits 2 before publication because its prior bytes cannot be backed
+up. If recovery also fails, the command exits 2 and reports where any retained
+backup can be found. Stdout and created parent directories are outside the
+recovery guarantee. Readers may observe individual file updates during
+publication. Concurrent writes to the same destinations and interrupted
+processes are outside this guarantee.
+
 ### Operation feedback (issue #124)
 
 Passive recall alone can't tell a helpful memory from a harmful one, so the

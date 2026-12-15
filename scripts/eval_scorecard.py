@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import mkdtemp
 
 SCHEMA_VERSION = 1
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -234,16 +237,138 @@ def bind_optional_inputs(card, eligible, args):
         card["comparison"] = _compare(card, args.scorecard_baseline)
 
 
-def write_row(path, card):
-    destination = Path(path).expanduser()
-    temporary = None
+def row_bytes(card):
+    return (json.dumps(card, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class OutputFile:
+    path: Path
+    data: bytes
+    preserve_existing: bool = False
+
+
+@dataclass(frozen=True)
+class _StagedOutput:
+    destination: Path
+    scratch: Path
+    existed: bool
+    in_place: bool
+
+    @property
+    def payload(self) -> Path:
+        return self.scratch / "new"
+
+    @property
+    def backup(self) -> Path:
+        return self.scratch / "old"
+
+
+def _output_paths(outputs: list[OutputFile]) -> list[tuple[Path, bool]]:
+    paths = []
+    for output in outputs:
+        path = output.path
+        # Injection reports follow the final link. Row output replaces that
+        # entry, and replay resolves its report path before calling us.
+        destination = path.resolve() if output.preserve_existing else path.parent.resolve() / path.name
+        if (not output.preserve_existing or path.is_symlink()) and not destination.parent.is_dir():
+            raise ScorecardError(f"scorecard output parent directory does not exist: {destination.parent}")
+        try:
+            mode = destination.lstat().st_mode
+        except FileNotFoundError:
+            paths.append((destination, False))
+        else:
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ScorecardError(f"scorecard output is not a file: {destination}")
+            if output.preserve_existing:
+                # Verify read and write access before any output directory is created.
+                os.close(os.open(destination, os.O_RDWR))
+            elif os.name == "nt" and stat.S_ISREG(mode) and not (mode & stat.S_IWRITE):
+                raise ScorecardError(f"scorecard output is read-only: {destination}")
+            paths.append((destination, True))
+
+    destinations = {destination for destination, _ in paths}
+    if len(destinations) != len(paths) or any(
+        destinations.intersection(path.parents) for path in destinations
+    ):
+        raise ScorecardError("scorecard outputs must be distinct files with separate directory entries")
+    return paths
+
+
+def _overwrite(path: Path, payload: Path) -> None:
+    with payload.open("rb") as source, path.open("r+b") as destination:
+        shutil.copyfileobj(source, destination)
+        destination.truncate()
+
+
+def publish_outputs(outputs: list[OutputFile]) -> None:
+    """Publish the requested files together, recovering from handled write errors."""
+    paths = _output_paths(outputs)
+    staged: list[_StagedOutput] = []
+    changed: list[_StagedOutput] = []
+    retained: set[Path] = set()
+    recovery_errors = []
+    failure = None
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                dir=destination.parent, prefix=f".{destination.name}.", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(card, stream, indent=2, ensure_ascii=True, allow_nan=False)
-            stream.write("\n")
-        os.replace(temporary, destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        for output, (destination, existed) in zip(outputs, paths):
+            if output.preserve_existing:
+                output.path.parent.mkdir(parents=True, exist_ok=True)
+            in_place = output.preserve_existing and existed
+            # Overwriting an existing injection report does not require a
+            # writable parent. Only a replacement needs sibling scratch.
+            scratch = Path(mkdtemp(prefix=".scorecard-", dir=None if in_place else destination.parent))
+            item = _StagedOutput(destination, scratch, existed, in_place)
+            staged.append(item)
+            if in_place:
+                with destination.open("r+b") as source, item.backup.open("xb") as backup:
+                    shutil.copyfileobj(source, backup)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(item.payload, flags, 0o666 if output.preserve_existing else 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(output.data)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        for item in staged:
+            if item.in_place:
+                changed.append(item)
+                _overwrite(item.destination, item.payload)
+                continue
+            if item.existed:
+                os.replace(item.destination, item.backup)
+                changed.append(item)
+            os.replace(item.payload, item.destination)
+            if not item.existed:
+                changed.append(item)
+    except OSError as exc:
+        failure = exc
+        for item in reversed(changed):
+            try:
+                if item.in_place:
+                    _overwrite(item.destination, item.backup)
+                elif item.existed:
+                    os.replace(item.backup, item.destination)
+                else:
+                    item.destination.unlink(missing_ok=True)
+            except OSError as restore_error:
+                detail = f"could not restore {item.destination}: {restore_error}"
+                if item.existed:
+                    retained.add(item.scratch)
+                    detail += f" (recovery file: {item.backup})"
+                recovery_errors.append(detail)
+
+    for item in staged:
+        if item.scratch in retained:
+            continue
+        try:
+            item.payload.unlink(missing_ok=True)
+            item.backup.unlink(missing_ok=True)
+            item.scratch.rmdir()
+        except OSError as cleanup_error:
+            recovery_errors.append(f"could not clean {item.scratch}: {cleanup_error}")
+
+    if recovery_errors:
+        outcome = "scorecard outputs published" if failure is None else f"scorecard output write failed: {failure}"
+        raise ScorecardError(f"{outcome}. {'. '.join(recovery_errors)}") from failure
+    if failure is not None:
+        raise ScorecardError(f"could not write scorecard outputs: {failure}") from failure

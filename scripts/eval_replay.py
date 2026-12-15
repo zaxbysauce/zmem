@@ -1372,9 +1372,13 @@ def main() -> int:
             unavailable_gate = False
             if card is not None:
                 unavailable_gate, breached = _scorecard_gate(card, thresholds, args.require_evidence)
-            if args.scorecard_row_out:
-                eval_scorecard.write_row(args.scorecard_row_out, card)
-            if out is not None:
+                outputs = []
+                if args.scorecard_row_out:
+                    outputs.append(eval_scorecard.OutputFile(Path(args.scorecard_row_out), eval_scorecard.row_bytes(card)))
+                if out is not None:
+                    outputs.append(eval_scorecard.OutputFile(out, report_bytes))
+                eval_scorecard.publish_outputs(outputs)
+            elif out is not None:
                 _write_atomic(out, report_bytes)
             if diagnostics:
                 sys.stderr.write("".join(diagnostics))

@@ -26,6 +26,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Preserve historical training acknowledgements on replay and report current
   capture consent separately. Serialize export publication with revocation
   and reject stale export inputs before replacing the previous generation (#622).
+- Preserve the previous scorecard output files when injection or replay
+  encounters a recoverable write failure (#663).
 
 ### Features
 
