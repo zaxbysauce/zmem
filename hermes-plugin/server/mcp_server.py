@@ -2588,6 +2588,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     )
     if capture_authority is not None:
         postgres_tools.add("resolve_add")
+    census_available = postgres is not None and getattr(postgres, "embedding_census_available", False)
+    if census_available:
+        postgres_tools.add("embedding_census")
 
     # This registry is populated by the same branch that registers the
     # callable tool.  It is intentionally per server instance: PostgreSQL
@@ -2925,6 +2928,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if capture_authority is not None:
             capabilities.append("capture_outcome_v1")
             capture_descriptor["capture_authority_instance"] = str(capture_authority)
+        if census_available:
+            capabilities.append("embedding_census_v1")
         return {
             **capture_descriptor,
             "protocol": _PROTOCOL_MAJOR,
@@ -3558,6 +3563,43 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             if result_id is None or disposition not in ("stored", "deduped"):
                 return _unresolved_capture()
             return {"outcome": "committed", "id": str(result_id), "result": disposition}
+
+    if census_available:
+        @_register_tool
+        async def embedding_census(
+            namespace: str,
+            client_protocol: object = None,
+            deadline_ms: object = None,
+        ) -> dict[str, Any]:
+            """Count active PostgreSQL rows with and without stored embeddings in one namespace."""
+            from postgres_passive import AuthorityDeadline, AuthorityUnavailable
+
+            if not _protocol_allowed(client_protocol):
+                return _protocol_refusal(client_protocol)
+            deadline, bad_deadline = _deadline_gate(deadline_ms)
+            if bad_deadline is not None:
+                return bad_deadline
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            caller = current_principal()
+            if (caller.revoked or not caller.principal_id or caller.namespaces is None
+                    or namespace not in caller.namespaces or not _valid_mcp_namespace(namespace)
+                    or len(namespace.encode("utf-8")) > 256):
+                return {"status": "unavailable", "reason": "scope-denied"}
+            try:
+                report = await postgres.embedding_census(
+                    caller.principal_id, namespace,
+                    budget_s=deadline.remaining_s() if deadline is not None else None,
+                )
+            except AuthorityDeadline:
+                return {"status": "unavailable", "reason": "deadline-exceeded"}
+            except AuthorityUnavailable:
+                return {"status": "unavailable", "reason": "authority-unavailable"}
+            if current_principal() != caller:
+                return {"status": "unavailable", "reason": "scope-denied"}
+            if deadline is not None and deadline.expired():
+                return _deadline_response(deadline)
+            return report
 
     @_register_tool
     async def search(

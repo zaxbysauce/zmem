@@ -105,6 +105,7 @@ class PostgresPassiveAuthority:
     _MAX_OPERATION_SECONDS = 1.0
     _MAX_RECENT_SECONDS = 30.0
     _RESOLVE_ADD_ROUTINE = "zmem_passive.resolve_add_v1(text,text,uuid,uuid)"
+    _CENSUS_ROUTINE = "zmem_passive.embedding_census_v1(text,text,uuid,bigint,uuid,bigint)"
     _MANIFEST_PAGE_ROWS = 1024
     _MANIFEST_MAX_PAGES = 64
 
@@ -146,6 +147,7 @@ class PostgresPassiveAuthority:
         self._routines.append("zmem_passive.authority_identity_v1()")
         self._bound_instance = None
         self._capture_outcome_available = False
+        self._embedding_census_available = False
         self._database_errors = (Error, PoolTimeout, TooManyRequests)
         self._timeouts = (QueryCanceled, PoolTimeout)
         self._slots = BoundedSemaphore(self._WORKERS + self._QUEUED)
@@ -189,10 +191,17 @@ class PostgresPassiveAuthority:
     def capture_outcome_available(self) -> bool:
         return self._capture_outcome_available and self._bound_instance is not None
 
+    @property
+    def embedding_census_available(self) -> bool:
+        return self._embedding_census_available and self._bound_instance is not None
+
     async def bind_authority(self) -> UUID:
         self._capture_outcome_available = False
+        self._embedding_census_available = False
         optional = self._RESOLVE_ADD_ROUTINE if self._role == "zmem_passive_writer" else None
-        recognized = [*self._routines, optional] if optional else self._routines
+        census_optional = self._CENSUS_ROUTINE if self._role == "zmem_passive_runtime" else None
+        recognized = [*self._routines, *([optional] if optional else []),
+                      *([census_optional] if census_optional else [])]
         probe = await self._request(
             lambda conn, expiry: self._fetch_json(conn, expiry, """
                 SELECT jsonb_build_object(
@@ -203,6 +212,9 @@ class PostgresPassiveAuthority:
                         has_function_privilege(to_regprocedure(name), 'EXECUTE'), false
                     )) FROM unnest(%s::text[]) AS routine(name)),
                     'capture_outcome', coalesce(
+                        has_function_privilege(to_regprocedure(%s::text), 'EXECUTE'), false
+                    ),
+                    'embedding_census', coalesce(
                         has_function_privilege(to_regprocedure(%s::text), 'EXECUTE'), false
                     ),
                     'restricted', EXISTS (
@@ -223,7 +235,7 @@ class PostgresPassiveAuthority:
                             AND has_table_privilege(c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
                     )
                 )
-                """, (self._role, self._routines, optional, recognized)),
+                """, (self._role, self._routines, optional, census_optional, recognized)),
             None,
         )
         authority = probe.get("authority")
@@ -236,7 +248,44 @@ class PostgresPassiveAuthority:
         except (KeyError, TypeError, ValueError, AttributeError):
             raise AuthorityUnavailable("PostgreSQL authority identity is invalid") from None
         self._capture_outcome_available = optional is not None and probe.get("capture_outcome") is True
+        self._embedding_census_available = census_optional is not None and probe.get("embedding_census") is True
         return self._bound_instance
+
+    async def embedding_census(
+        self, principal: str, namespace: str, *, budget_s: float | None,
+    ) -> dict:
+        if not self.embedding_census_available:
+            raise AuthorityUnavailable("PostgreSQL embedding census is unavailable")
+
+        def census(conn, expiry):
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            query = "SELECT zmem_passive.embedding_census_v1(%s, %s, %s, %s, %s, %s)"
+            report = self._fetch_json(conn, expiry, query, (principal, namespace, None, None, None, None))
+            try:
+                if report["status"] != "ready" or report["namespace"] != namespace:
+                    raise ValueError
+                instance, generation, grant, epoch = self._projection_identity(report)
+                if instance != self._bound_instance:
+                    raise ValueError
+                counts = [report[name] for name in (
+                    "active_rows", "with_stored_embedding", "without_stored_embedding")]
+                if any(type(value) is not int or value < 0 for value in counts):
+                    raise ValueError
+                if counts[0] != counts[1] + counts[2]:
+                    raise ValueError
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise AuthorityUnavailable("PostgreSQL embedding census was refused") from None
+            conn.rollback()
+            check = self._fetch_json(conn, expiry, query,
+                                     (principal, namespace, instance, generation, grant, epoch))
+            if check.get("status") != "ready":
+                raise AuthorityUnavailable("PostgreSQL embedding census authority changed")
+            self._remaining(expiry)
+            report.pop("grant_id")
+            report.pop("grant_epoch")
+            return report
+
+        return await self._request(census, budget_s)
 
     async def create_memory(
         self, principal: str, operation: UUID, namespace: str, content: str,

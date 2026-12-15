@@ -1,0 +1,44 @@
+name: PostgreSQL embedding census
+
+on:
+  push:
+    branches: ['codex/postgres-embedding-census']
+  pull_request:
+    paths:
+      - '.github/workflows/postgres-census.yml'
+      - 'hermes-plugin/server/auth.py'
+      - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/server/postgres_passive.py'
+      - 'hermes-plugin/server/requirements*.txt'
+      - 'skills/memory/scripts/storelib/postgres*.sql'
+      - 'tests/frozen/run_557_pg_gateway.py'
+      - 'tests/frozen/run_pg_census*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-census:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install gateway test dependencies
+        shell: bash
+        env:
+          PIP_NO_CACHE_DIR: '1'
+        run: |
+          set -euo pipefail
+          ulimit -f 65536
+          timeout -k 5s 90s python -m pip install --disable-pip-version-check \
+            -r hermes-plugin/server/requirements.txt \
+            -r hermes-plugin/server/requirements-postgres.txt
+      - name: Exercise PostgreSQL census through fenced promotion
+        shell: bash
+        run: timeout -k 20s 300s bash tests/frozen/run_pg_census_failover.sh

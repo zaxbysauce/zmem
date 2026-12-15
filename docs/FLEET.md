@@ -925,6 +925,7 @@ against the same database and in this order.
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
 7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
+8. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
@@ -1037,6 +1038,37 @@ retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
 to see its supported tools. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
+
+### Check stored embedding coverage on PostgreSQL
+
+Upgrade all gateways that use `zmem_passive_runtime` before applying migration
+8. Older gateways reject unexpected routine privileges. After applying the
+migration, restart the gateways and check that `hello` advertises
+`embedding_census_v1`. To roll back to an older gateway, first take the
+compatible gateways out of service and revoke `EXECUTE` on
+`zmem_passive.embedding_census_v1(text,text,uuid,bigint,uuid,bigint)` from
+`zmem_passive_runtime` as the schema owner. To re-enable census, upgrade the
+gateways, restore that grant, restart them, and verify the capability.
+
+Call the MCP tool `embedding_census` with an explicit namespace, for example
+`{"namespace":"project:example/repo"}`. The caller's token and its current
+database grant must both allow that exact namespace.
+
+A `ready` result includes the authority instance and generation, the expiry
+cutoff, and the active rows with and without stored embedding bytes. Counts
+exclude superseded rows and rows expired at the cutoff. They come from a single
+read-only PostgreSQL snapshot. The expiry cutoff is the time used to classify
+rows. MVCC controls which committed rows the snapshot sees. The report marks
+vector index coverage as `unsupported` and embedding payload integrity as
+`unchecked`.
+
+The tool returns `unavailable` without counts if it cannot verify the scope
+or primary authority or finish within its normal server deadline. The hub
+rechecks authority and grant before releasing a report. During failover,
+fence the old primary before promoting its standby. For automatic reconnect
+use a libpq service that can reach the promoted primary, with TLS identity
+verification for each endpoint. The tool checks primary status when reading
+and revalidating. The deployment owns fencing and recovery guarantees.
 
 ## Correcting a memory safely
 
