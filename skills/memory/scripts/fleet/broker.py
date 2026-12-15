@@ -619,8 +619,6 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
     if not agent and (payload.get("agent_id") or payload.get("agent_transcript_path")):
         return {"additionalContext": ""}
     session_id = _event_text(payload, "session_id", "sessionId")
-    if not session_id:
-        return {"additionalContext": ""}
     evidence_pack = _extract_evidence(payload, agent=agent)
     if not evidence_pack:
         # No readable transcript or zero extracted failures: nothing to
@@ -632,7 +630,7 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
     evidence, true_total = evidence_pack
     ns = _namespace(payload, env)
     agent_id = payload.get("agent_id") if agent else None
-    if agent and not _event_text(payload, "agent_id"):
+    if agent and session_id and not _event_text(payload, "agent_id"):
         # Match the local hook's transcript identity without sending a path.
         basename = os.path.basename(payload["agent_transcript_path"])
         key = f"{session_id}\n{basename}".encode("utf-8")

@@ -5,7 +5,8 @@ because `source_ref` looked secret-like (32-hex db ids, hash-shaped file
 names). The generic hex/base64 SECRET_PATTERNS were written for free text but
 source_ref is STRUCTURED provenance. This pins the allowlist contract:
 
-- `db:` / `hindsight:` / `session:` / `zmem-queue:` / `file:<relative>` refs
+- `db:` / `hindsight:` / `session:` / `session-stop:v1:` / `zmem-queue:`
+  / `file:<relative>` refs
   are stored in auto mode even when they carry hex/base64-shaped text;
 - CREDENTIAL shapes (key=value, PEM headers, gh*_ tokens, AKIA) still refuse
   on allowlisted refs — defense in depth;
@@ -99,6 +100,10 @@ class AllowlistedSchemeStoredTest(unittest.TestCase):
     def test_session_scheme_with_uuid(self):
         self._stored("session:d3b07384d9ed4bd4b4e5c0e2f6a1b2c3d4e5f6a7")
 
+    def test_session_stop_v1_scheme_with_hashed_agent_id(self):
+        ref = "session-stop:v1:6:parent:anon-0123456789abcdef0123456789abcdef"
+        self._stored(ref)
+
     def test_zmem_queue_scheme(self):
         self._stored("zmem-queue:item-7f3a2b9c4d5e6f807172737475767778")
 
@@ -135,6 +140,15 @@ class CredentialShapeStillRefusedTest(unittest.TestCase):
     def test_session_ref_with_api_key_pair_refuses(self):
         with self.assertRaises(CapturePolicyRefusal):
             self._refused("session:config api_key=supersecretvalue123")
+
+    def test_session_stop_ref_with_credential_refuses(self):
+        for sid in ("ghp_" + "a" * 36, "token\t:\tabcdefgh12",
+                    "Bearer\nsyntheticvalue1234"):
+            with self.subTest(sid=sid):
+                ref = f"session-stop:v1:{len(sid)}:{sid}:worker"
+                with self.assertRaises(CapturePolicyRefusal) as ctx:
+                    self._refused(ref)
+                self.assertEqual(ctx.exception.reason, "source_ref_secret_like")
 
     def test_allowlisted_ref_with_github_fine_grained_pat_refuses(self):
         # PRR-001: github_pat_ is a distinct shape from ghp_/gho_/… and was

@@ -3434,13 +3434,15 @@ A quarantine write failure counts `quarantine_failed`, stores nothing for
 that row, and exits 1.
 
 Issue #71 F: in `auto` mode, `source_ref`s with a structured provenance
-scheme — `db:`, `hindsight:`, `session:`, `zmem-queue:`, and `file:` with a
-RELATIVE path (or a well-known stem like `codex-MEMORY.md`) — skip the
+scheme — `db:`, `hindsight:`, `session:`, `session-stop:v1:`, `zmem-queue:`,
+and `file:` with a RELATIVE path (or a well-known stem like `codex-MEMORY.md`) — skip the
 generic hash-shape refusal (a 32-hex db row id is legitimate provenance).
 Credential shapes (key=value pairs, PEM headers, `gh*_`/AKIA tokens) still
 refuse on allowlisted refs, `file:` absolute remainders still refuse, and
 content/tags scanning is unchanged. The write result carries a structured
-`source_ref_allowlisted` warning so the relaxation is visible.
+`source_ref_allowlisted` warning so the relaxation is visible. The hub
+formats versioned Stop refs as `session-stop:v1:<session length>:<session>:<agent>`
+so the identifiers remain distinct and credential scanning sees their raw text.
 
 ### Capture policy and quarantine (issue #180)
 

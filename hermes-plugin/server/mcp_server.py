@@ -4863,9 +4863,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         "field": <name>}``. Accepted evidence is namespace-guarded like
         every mutating tool and recorded as a capture-policy-``auto``
         lesson row (network writes force auto — the #288 AC6 intent
-        contract) with a ``session:<id>`` source-ref dedup, exactly the
-        write the local reflect hook performs for a directly-connected
-        harness.
+        contract). Parent reports with a colon-free session ID use the
+        local hook's session ref. Subagent reports and parent IDs containing
+        a colon use a distinct versioned ref. Reports without a session ID
+        always attempt the write.
         """
         if not _protocol_allowed(client_protocol):
             return _protocol_refusal(client_protocol)
@@ -4935,6 +4936,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 bounded.append({"tool": "?", "error": detail[:200]})
         total = count if isinstance(count, int) and count >= 0 else len(bounded)
         source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
+        if sid and (aid or ":" in sid):
+            # Legacy colon-separated pairs and colon-bearing parent IDs
+            # can share a key. Never deduplicate against those old refs.
+            # Prefix the session length so the scanner still sees the raw IDs.
+            source_ref = f"session-stop:v1:{len(sid)}:{sid}:{aid}"
         summary_parts = [f"{d['tool']}: {d['error']}" for d in bounded]
         content = "Remote session reported {} failed tool call(s).".format(
             total)
@@ -4968,12 +4974,17 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             ]
             add_result = await _run_store_async(
                 add_args, deadline=deadline, pool="write")
-            # A failed or overloaded store write must not be announced as
-            # recorded — the broker would inject "captured for reflection"
-            # while the hub holds nothing, and no log anywhere would say so.
+            # Exit zero also covers queued and quarantined captures.
+            failed_write = {"ok": False, "error": "store-write-failed"}
             if not (isinstance(add_result, dict)
-                    and add_result.get("ok") is True):
-                return {"ok": False, "error": "store-write-failed"}
+                    and add_result.get("ok") is True
+                    and isinstance(add_result.get("stdout"), str)):
+                return failed_write
+            write = _write_response(add_result, ok_result="")
+            memory_id = write.get("id")
+            if (write.get("result") not in ("stored", "deduped")
+                    or not isinstance(memory_id, str) or not memory_id.strip()):
+                return failed_write
         return {"ok": True, "recorded": True, "dedup": dedup}
 
     @_register_tool

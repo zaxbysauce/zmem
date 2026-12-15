@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "f47c7ab3d4d06532332f538b9c8445b6cd9f43294a5a9a7147edecb4744d23e9",
+  "digest": "8f5c3d625dc6473dc8c5eca477035717b2073ac70ea9fcea6131ac707710b16c",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -29,7 +29,7 @@
     "hermes-plugin/server/auth.py": "a19930bc442f97e87829bb0d08042ca552d24ffc630e8a3b4b0c99b09114ea11",
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "a2fdd6d1c852746c9564fdb04ade0edaaae64d21c0d78efcd967fa3631d6cebf",
-    "hermes-plugin/server/mcp_server.py": "aed5a9e440006978706e06eaf560ce3101853a351d0f9dcd1e6d2b0cd8e97458",
+    "hermes-plugin/server/mcp_server.py": "2641673f66c0ef376dd9f83c29c9782430b801157255465c6e2ba1d0401e7752",
     "hermes-plugin/server/postgres_add.py": "676170e603840cf8a6d0b359c261b0fe4b28be7b960cc7ea75366dbf415d556d",
     "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
@@ -108,7 +108,7 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "9c6938a6ea85120e84c9d615e8a0f9246f4edfab9773e18f4e590df3c1833916",
     "skills/memory/references/cli-reference.md": "1c3cb61adfea59edb77b069c8979f9e5cca3bde68d812cb98f00c7d4d92c0201",
-    "skills/memory/references/historical-overlay.md": "4d160b7f50151ed01919145c430948bbdba9c84c6f6feb9b8f57ebe9447b9770",
+    "skills/memory/references/historical-overlay.md": "708b089a727d55579d32b89e74dac75f26bfe129a08891ccfd85771afffaeb73",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "643b99aec9a261912c2a01c2b3037496b1507fd20ace6a7573bae541a929e496",
@@ -126,7 +126,7 @@
     "skills/memory/scripts/embedding_worker.py": "1e02e178c735c891d7fdf11c272a76f6e792ae6459c1bf0bec752110e794f92b",
     "skills/memory/scripts/embeddings.py": "4774bb3e94e4a79e2b582ee23d6ab09a97cf0fb43a5108f95f3584b94f59039b",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
-    "skills/memory/scripts/fleet/broker.py": "0a3fc84dc4585ce4b552c1d9d8495a14993b713de259cd570a63eb19f3d2d6f2",
+    "skills/memory/scripts/fleet/broker.py": "486ba570c14be0b5804d91ce376d4f72ca6712078af16f63a83ac612d68da61e",
     "skills/memory/scripts/fleet/broker_cli.py": "e58d6e41c8625b64d7a1b0b624a1f6d2fee7de53715a273721a0ff9a1cc056be",
     "skills/memory/scripts/fleet/delivery_status.py": "a36bef10bcb05dbeab5b0d774c0d306a1653b34b315adadfd89cf42b6ace7a44",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
@@ -229,7 +229,7 @@
     "skills/memory/scripts/storelib/training_capture.py": "633e8ec5f50a94b1f635774f4222ad2f026e73722b882883e07d2c109e612181",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
-    "skills/memory/scripts/storelib/write.py": "3fc318649ec56c6f6ce1044b3a2cddad7524f9a2eccce993feab4f3e7c7f4229",
+    "skills/memory/scripts/storelib/write.py": "447154f7f61ec75e86713c0ce8f8be7b3c21bf5d7c54811c2b531be89c54f085",
     "skills/swarm-pr-feedback/SKILL.md": "3eeb4c34dd21e000b701185c0feb630d35489f40e966b8cf162aa697ae83682d",
     "skills/swarm-pr-review/SKILL.md": "326b5c31a8ef3f37749fbce1fe10385a2e04acdf34afaf4d036db8f596bd007c"
   },

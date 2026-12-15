@@ -14,7 +14,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Reflection hooks only skip when a lesson exists in their own namespace.
   Lookups against an exclusively locked rollback-journal store exit 1 with
   no Boolean result. Reflection continues with its usual eligibility checks
-  and Hermes proceeds without a confirmed prior lesson.
+  and Hermes proceeds without a confirmed prior lesson. Remote Stop capture
+  preserves reports without a session ID and uses length-prefixed
+  `session-stop:v1:` refs where legacy delimiters could confuse parent and
+  subagent reports.
 
 - Knowledge captures verify generated embeddings against an existing vector
   index before commit. If that index cannot load, capture, advance and relink

@@ -624,7 +624,9 @@ def _has_prompt_injection_risk(*values: str) -> bool:
 # hex/base64 secret patterns — which otherwise refuse valid rows — while the
 # CREDENTIAL patterns (key=value, PEM headers, gh*_ tokens, AKIA keys) still
 # refuse, so an actual credential never rides in on an allowlisted scheme.
-_ALLOWED_SOURCE_SCHEMES = ("db:", "hindsight:", "session:", "zmem-queue:", "file:")
+_ALLOWED_SOURCE_SCHEMES = (
+    "db:", "hindsight:", "session:", "session-stop:v1:", "zmem-queue:", "file:",
+)
 
 # `file:` additionally refuses absolute remainders AND parent-traversal
 # segments (`../`, `..\` — PRR-008: a relative ref is otherwise accepted, and

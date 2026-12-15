@@ -513,11 +513,9 @@ def test_s13_anonymous_subagent_stop_has_its_own_source_identity():
         def submit(event, payload):
             return broker._handle_stop(http, env, event, payload, time.monotonic())
 
-        paths_read = []
         saved_mine = mine._failures_from_transcript
 
         def fixture_evidence(path):
-            paths_read.append(path)
             return [{"tool": "Bash", "error": f"{Path(path).stem} failed"}], []
 
         mine._failures_from_transcript = fixture_evidence
@@ -556,16 +554,6 @@ def test_s13_anonymous_subagent_stop_has_its_own_source_identity():
             assert http.calls[-1][0]["agent_id"] != identity
             submit("SubagentStop", {**first, "agent_id": "named-agent"})
             assert http.calls[-1][0]["agent_id"] == "named-agent"
-
-            calls, reads = len(http.calls), len(paths_read)
-            assert submit("Stop", {**parent, "session_id": " "}) == {
-                "additionalContext": "",
-            }
-            assert submit("SubagentStop", {**first, "session_id": ""}) == {
-                "additionalContext": "",
-            }
-            assert len(http.calls) == calls
-            assert len(paths_read) == reads
         finally:
             mine._failures_from_transcript = saved_mine
 
@@ -622,6 +610,237 @@ def test_s14_stop_dedup_handles_unavailable_lookup_and_missing_session():
             hub._run_store_async = original
 
 
+
+def test_s15_sessionless_broker_preserves_failure_evidence():
+    """An otherwise valid remote event may arrive before session attribution."""
+    from contextlib import closing
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-sessionless"
+    with _pinned_server("stop-sessionless-broker") as (server, hub, tmp):
+        from fleet import broker
+        from storelib import mine
+
+        class DirectHub:
+            def __init__(self):
+                self.results = []
+
+            def stop_evidence(self, ns, **kwargs):
+                result = _call(server, "stop_evidence", {"namespace": ns, **kwargs})
+                self.results.append((kwargs, result))
+                return result
+
+        http = DirectHub()
+        env = {"ZMEM_NAMESPACE": namespace, "ZMEM_HERMES_DEADLINE_S": "6.0"}
+        original = mine._failures_from_transcript
+        mine._failures_from_transcript = lambda p: (
+            [{"tool": "Bash", "error": f"{Path(p).stem} failed"}], [])
+        try:
+            parent = {"transcript_path": str(Path(tmp) / "parent.jsonl")}
+            envelope = broker._handle_stop(http, env, "Stop", parent, time.monotonic())
+            assert "captured for reflection" in envelope["additionalContext"], (
+                "sessionless parent evidence was dropped", envelope, http.results
+            )
+            agent = {"agent_transcript_path": str(Path(tmp) / "subagent.jsonl")}
+            envelope = broker._handle_stop(
+                http, env, "SubagentStop", agent, time.monotonic())
+            assert envelope == {"additionalContext": ""}, envelope
+
+            run_store = hub._run_store_async
+
+            async def failed_write(store_args, **kwargs):
+                if store_args[0] == "add":
+                    return {"ok": False}
+                return await run_store(store_args, **kwargs)
+
+            hub._run_store_async = failed_write
+            try:
+                envelope = broker._handle_stop(
+                    http, env, "Stop", parent, time.monotonic())
+                assert envelope == {"additionalContext": ""}, envelope
+                assert http.results[-1][1] == {
+                    "ok": False, "error": "store-write-failed",
+                }, http.results
+            finally:
+                hub._run_store_async = run_store
+        finally:
+            mine._failures_from_transcript = original
+
+        assert len(http.results) == 3, http.results
+        for arguments, result in http.results[:2]:
+            assert arguments["session_id"] == ""
+            assert arguments["agent_id"] is None
+            assert result == {"ok": True, "recorded": True, "dedup": "new"}, result
+        with closing(sqlite3.connect(Path(tmp) / "store.sqlite")) as reader:
+            rows = reader.execute(
+                "SELECT count(*) FROM memory WHERE type = 'lesson' "
+                "AND namespace = ? AND source_ref = 'session:'",
+                (namespace,),
+            ).fetchone()
+        assert rows == (2,), rows
+
+
+def test_s16_hub_dedup_distinguishes_parent_and_agent_identifiers():
+    """Legacy delimiter collisions cannot acknowledge a different capture."""
+    from contextlib import closing
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-delimiters"
+    with _pinned_server("stop-delimiters") as (server, hub, tmp):
+        for ref, content in (
+            ("session:root:worker", "Legacy ambiguous capture"),
+            ("session:stable-parent", "Legacy unambiguous parent capture"),
+        ):
+            result = hub._run_store([
+                "add", "--type", "lesson", "--namespace", namespace,
+                "--source-ref", ref, "--content", content, "--json",
+            ])
+            assert result["ok"], result
+
+        cases = (
+            ("root:worker", None, "colon-bearing parent failed"),
+            ("root", "worker", "named worker failed"),
+            ("left:middle", "right", "left process failed"),
+            ("left", "middle:right", "right process failed"),
+            ("ordinary", None, "ordinary parent failed"),
+        )
+        for session, agent, error in cases:
+            result = _call(server, "stop_evidence", {
+                "namespace": namespace, "session_id": session, "agent_id": agent,
+                "details": [{"tool": "Bash", "error": error}],
+            })
+            assert result == {"ok": True, "recorded": True, "dedup": "new"}, (
+                "ambiguous source suppressed a distinct capture", session, agent, result
+            )
+        for session, agent, error in cases:
+            result = _call(server, "stop_evidence", {
+                "namespace": namespace, "session_id": session, "agent_id": agent,
+                "details": [{"tool": "Edit", "error": error + " on replay"}],
+            })
+            assert result == {"ok": True, "recorded": True, "dedup": "known"}, result
+
+        known_parent = _call(server, "stop_evidence", {
+            "namespace": namespace, "session_id": "stable-parent", "count": 1,
+        })
+        assert known_parent == {"ok": True, "recorded": True, "dedup": "known"}, known_parent
+        with closing(sqlite3.connect(Path(tmp) / "store.sqlite")) as reader:
+            refs = reader.execute(
+                "SELECT source_ref FROM memory WHERE type = 'lesson' "
+                "AND namespace = ? AND superseded_at IS NULL",
+                (namespace,),
+            ).fetchall()
+        expected = {
+            ("session:root:worker",),
+            ("session:stable-parent",),
+            ("session:ordinary",),
+            ("session-stop:v1:11:root:worker:",),
+            ("session-stop:v1:4:root:worker",),
+            ("session-stop:v1:11:left:middle:right",),
+            ("session-stop:v1:4:left:middle:right",),
+        }
+        assert len(refs) == len(expected) and set(refs) == expected, refs
+
+
+
+def test_s17_versioned_hub_refs_preserve_credential_scanning():
+    """Source-key framing preserves both ordinary and credential-bearing whitespace."""
+    from contextlib import closing
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-whitespace"
+    with _pinned_server("stop-whitespace") as (server, _hub, tmp):
+        args = {"namespace": namespace, "agent_id": "worker", "count": 1}
+        for session in ("token\t:\tabcdefgh12", "Bearer\nsyntheticvalue1234"):
+            refused = _call(server, "stop_evidence", {**args, "session_id": session})
+            assert refused == {"ok": False, "error": "store-write-failed"}, (
+                "credential-bearing source was not refused", refused
+            )
+
+        from fleet import broker
+        from storelib import mine
+
+        class DirectHub:
+            def stop_evidence(self, ns, **kwargs):
+                return _call(server, "stop_evidence", {"namespace": ns, **kwargs})
+
+        original = mine._failures_from_transcript
+        mine._failures_from_transcript = lambda _path: (
+            [{"tool": "Bash", "error": "the recorded command failed"}], [])
+        try:
+            result = broker._handle_stop(
+                DirectHub(), {"ZMEM_NAMESPACE": namespace}, "Stop",
+                {"session_id": "token\t:\tabcdefgh12", "transcript_path": "probe"},
+                time.monotonic(),
+            )
+            assert result == {"additionalContext": ""}, result
+        finally:
+            mine._failures_from_transcript = original
+
+        quarantined = list((Path(tmp) / "quarantine").glob("*.jsonl"))
+        assert quarantined and all(path.is_file() for path in quarantined)
+        assert sum(path.read_text(encoding="utf-8").count("\n") for path in quarantined) == 3
+
+        args["session_id"] = "build\tlane"
+        result = _call(server, "stop_evidence", args)
+        assert result == {"ok": True, "recorded": True, "dedup": "new"}, result
+        replay = _call(server, "stop_evidence", {**args, "count": 2})
+        assert replay == {"ok": True, "recorded": True, "dedup": "known"}, replay
+        with closing(sqlite3.connect(Path(tmp) / "store.sqlite")) as reader:
+            refs = reader.execute(
+                "SELECT source_ref FROM memory WHERE namespace = ?",
+                (namespace,),
+            ).fetchall()
+        assert len(refs) == 1 and "build\tlane" in refs[0][0], refs
+
+
+
+def test_s18_hub_requires_a_committed_lesson_to_acknowledge_stop():
+    """A zero exit for queued or quarantined evidence is not a lesson write."""
+    from test_t08_broker_events import _call, _pinned_server
+
+    with _pinned_server("stop-write-outcome") as (server, hub, _tmp):
+        args = {"namespace": "project:stop-outcome", "count": 1}
+        original = hub._run_store_async
+
+        async def uncommitted_add(store_args, **_kwargs):
+            assert store_args[0] == "add", store_args
+            return envelope
+
+        hub._run_store_async = uncommitted_add
+        try:
+            for stdout in (
+                '{"ok":true,"result":"queued","op_id":"pending"}',
+                '{"id":null,"result":"quarantined"}',
+                '{"ok":true,"result":"stored","id":""}',
+                "not JSON",
+            ):
+                envelope = {"ok": True, "stdout": stdout, "stderr": "", "returncode": 0}
+                result = _call(server, "stop_evidence", args)
+                assert result == {"ok": False, "error": "store-write-failed"}, (
+                    "uncommitted capture was acknowledged", stdout, result
+                )
+
+            envelope = {"ok": False}
+            assert _call(server, "stop_evidence", args) == {
+                "ok": False, "error": "store-write-failed",
+            }
+            for write_result in ("stored", "deduped"):
+                envelope = {"ok": True, "stdout": json.dumps({
+                    "result": write_result, "id": "test-lesson",
+                })}
+                assert _call(server, "stop_evidence", args) == {
+                    "ok": True, "recorded": True, "dedup": "new",
+                }
+        finally:
+            hub._run_store_async = original
+
+
 def main() -> int:
     if not MCP_AVAILABLE:
         print("SKIP: mcp package absent — tests/test_t08_broker_supp.py "
@@ -643,7 +862,11 @@ def main() -> int:
                    test_s11_evidence_redact_then_cap,
                    test_s12_stop_dedup_requires_a_lesson_in_the_same_namespace,
                    test_s13_anonymous_subagent_stop_has_its_own_source_identity,
-                   test_s14_stop_dedup_handles_unavailable_lookup_and_missing_session):
+                   test_s14_stop_dedup_handles_unavailable_lookup_and_missing_session,
+                   test_s15_sessionless_broker_preserves_failure_evidence,
+                   test_s16_hub_dedup_distinguishes_parent_and_agent_identifiers,
+                   test_s17_versioned_hub_refs_preserve_credential_scanning,
+                   test_s18_hub_requires_a_committed_lesson_to_acknowledge_stop):
             try:
                 fn()
                 print(f"PASS {fn.__name__}")
