@@ -54,12 +54,48 @@ def _check_output_ancestry(path: Path, others) -> None:
     if not path.is_symlink() or not path.is_dir():
         return
     target = path.resolve()
+    entry = path.parent.resolve() / path.name
+    entry_stat = entry.lstat()
     for other in others:
         resolved = other.resolve()
         if resolved.is_relative_to(target) or any(
             parent.resolve() == target for parent in other.parents
-        ):
+        ) or _traverses_link(other, entry, (entry_stat.st_dev, entry_stat.st_ino)):
             raise ScorecardError(f"scorecard output directory link {path} contains another requested path: {other}")
+
+
+def _traverses_link(path: Path, link: Path, identity: tuple[int, int]) -> bool:
+    """Trace path components in filesystem order, including link targets."""
+    absolute = path.absolute()
+    current = Path(absolute.anchor)
+    remaining = list(absolute.parts[1:])
+    followed = 0
+    while remaining:
+        part = remaining.pop(0)
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        if os.path.normcase(str(candidate)) == os.path.normcase(str(link)):
+            return True
+        try:
+            candidate_stat = candidate.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            current = candidate
+            continue
+        if identity[1] and (candidate_stat.st_dev, candidate_stat.st_ino) == identity:
+            return True
+        if stat.S_ISLNK(candidate_stat.st_mode):
+            followed += 1
+            if followed > 40:
+                raise ScorecardError(f"too many links in scorecard path: {path}")
+            destination = candidate.readlink()
+            expanded = destination if destination.is_absolute() else current / destination
+            current = Path(expanded.anchor)
+            remaining = list(expanded.parts[1:]) + remaining
+        else:
+            current = candidate
+    return False
 
 
 def validate_paths(args, inputs, *, extra_output_attrs=()):
@@ -299,9 +335,9 @@ def _output_paths(outputs: list[OutputFile]) -> list[tuple[Path, os.stat_result 
                 raise ScorecardError(f"scorecard output is not a file: {destination}")
             if existing.st_nlink > 1:
                 raise ScorecardError(f"scorecard output has multiple hard links; choose a separate file: {destination}")
-            if output.create_parents:
-                os.close(os.open(destination, os.O_RDWR))
-            elif os.name == "nt" and stat.S_ISREG(mode) and not (mode & stat.S_IWRITE):
+            if output.create_parents and stat.S_ISREG(mode):
+                os.close(os.open(destination, os.O_WRONLY))
+            if not output.create_parents and os.name == "nt" and stat.S_ISREG(mode) and not (mode & stat.S_IWRITE):
                 raise ScorecardError(f"scorecard output is read-only: {destination}")
         paths.append((destination, existing))
 
@@ -321,7 +357,13 @@ def _backup_existing(item: _StagedOutput, existing: os.stat_result) -> None:
         try:
             item.backup.hardlink_to(item.destination)
         except OSError:
-            shutil.copy2(item.destination, item.backup)
+            try:
+                shutil.copy2(item.destination, item.backup)
+            except OSError as exc:
+                raise OSError(
+                    f"cannot back up existing scorecard output {item.destination}: "
+                    f"read permission or hard-link support is required ({exc})"
+                ) from exc
 
 
 def publish_outputs(outputs: list[OutputFile]) -> None:

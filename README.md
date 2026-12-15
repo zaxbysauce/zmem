@@ -576,8 +576,11 @@ symlink to a regular file remains a symlink, and the command replaces its
 target. Scorecard mode rejects nonregular targets, multiply linked files, and
 row directory links that would invalidate another requested path. Use a
 separate regular file in these cases. Existing regular files retain their
-permission bits. Replacement can change ownership, ACLs, extended attributes,
-and Windows file attributes. These restrictions apply to scorecard mode only.
+  permission bits. Replacement can change ownership, ACLs, extended attributes,
+  and Windows file attributes. Backing up an existing regular file requires a
+  successful hard link or permission to read it for a copy. Otherwise the command
+  exits 2 before publishing any requested output. These restrictions apply to
+  scorecard mode only.
 
 If an output operation fails and recovery succeeds, the commands restore the
 previous files and remove any newly published files. If recovery also fails,

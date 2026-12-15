@@ -77,6 +77,23 @@ runpy.run_path(script, run_name="__main__")
 '''
 
 
+HARDLINK_DENIED_DRIVER = r'''
+import runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+marker = Path(args[args.index("--json-out") + 1]).parent / "hardlink-denied.marker"
+real_hardlink = Path.hardlink_to
+def hardlink_to(path, target):
+    if path.name == "old" and path.parent.name.startswith(".scorecard-"):
+        marker.write_text("attempted\n", encoding="utf-8")
+        raise PermissionError("injected hardlink denial")
+    return real_hardlink(path, target)
+Path.hardlink_to = hardlink_to
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -204,6 +221,98 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 self.assertTrue(report.is_symlink())
                 self.assertEqual(json.loads(row.read_text(encoding="utf-8")),
                                  json.loads(report_target.read_text(encoding="utf-8"))["scorecard"])
+
+    def test_report_link_through_row_then_outside_is_rejected(self):
+        for kind in ("inject", "replay"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="zmem-chain-") as raw:
+                d = Path(raw)
+                directory, outside = d / "directory", d / "outside"
+                directory.mkdir()
+                outside.mkdir()
+                row, report = d / "row", d / "report"
+                escape = directory / "escape"
+                try:
+                    row.symlink_to(directory, target_is_directory=True)
+                    escape.symlink_to(outside, target_is_directory=True)
+                    report.symlink_to(row / "escape" / "report.json")
+                except OSError as exc:
+                    self.skipTest("directory or file symlinks unavailable: %s" % exc)
+                code, diagnostic = self.run_plain(kind, d, row, report)
+                self.assertEqual(code, 2, diagnostic)
+                self.assertIn("contains another requested path", diagnostic)
+                self.assertTrue(row.is_symlink())
+                self.assertTrue(report.is_symlink())
+                self.assertFalse((outside / "report.json").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission-bit fixture")
+    def test_write_only_existing_injection_report(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-writeonly-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "report"
+            report.write_bytes(b"previous report\n")
+            report.chmod(0o200)
+            try:
+                if os.access(report, os.R_OK) or not os.access(report, os.W_OK):
+                    self.skipTest("host cannot establish a write-only file")
+                code, diagnostic = self.run_plain("inject", d, row, report)
+                self.assertEqual(code, 0, diagnostic)
+                self.assertTrue(row.is_file())
+                self.assertEqual(report.stat().st_mode & 0o777, 0o200)
+            finally:
+                report.chmod(0o600)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission-bit fixture")
+    def test_write_only_report_without_hardlinks_fails_before_publication(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-writeonly-backup-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "report"
+            old = b"previous report\n"
+            report.write_bytes(old)
+            report.chmod(0o200)
+            try:
+                if os.access(report, os.R_OK) or not os.access(report, os.W_OK):
+                    self.skipTest("host cannot establish a write-only file")
+                code, diagnostic = self.run_plain("inject", d, row, report,
+                                                  driver=HARDLINK_DENIED_DRIVER)
+                self.assertEqual(code, 2, diagnostic)
+                self.assertIn(str(report.resolve()), diagnostic)
+                self.assertIn("read permission or hard-link support", diagnostic)
+                self.assertTrue((d / "hardlink-denied.marker").is_file())
+                self.assertEqual(report.stat().st_mode & 0o777, 0o200)
+                self.assertFalse(row.exists())
+                self.assertEqual(list(d.glob(".scorecard-*")), [])
+            finally:
+                report.chmod(0o600)
+            self.assertEqual(report.read_bytes(), old)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission-bit fixture")
+    def test_readable_report_without_hardlinks_uses_copy_backup(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-readable-backup-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "report"
+            report.write_bytes(b"previous report\n")
+            report.chmod(0o600)
+            code, diagnostic = self.run_plain("inject", d, row, report,
+                                              driver=HARDLINK_DENIED_DRIVER)
+            self.assertEqual(code, 0, diagnostic)
+            self.assertTrue((d / "hardlink-denied.marker").is_file())
+            self.assertTrue(row.is_file())
+            self.assertIn("scorecard", json.loads(report.read_text(encoding="utf-8")))
+            self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX replacement permission fixture")
+    def test_read_only_existing_row_can_be_replaced(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-row-mode-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "report"
+            row.write_bytes(b"previous row\n")
+            row.chmod(0o444)
+            code, diagnostic = self.run_plain("replay", d, row, report)
+            self.assertEqual(code, 0, diagnostic)
+            self.assertTrue(report.is_file())
+            self.assertNotEqual(row.read_bytes(), b"previous row\n")
+            self.assertEqual(row.stat().st_mode & 0o777, 0o444)
 
     def test_existing_injection_report_rejects_hardlinks_without_changes(self):
         with tempfile.TemporaryDirectory(prefix="zmem-hardlink-") as raw:

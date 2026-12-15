@@ -29,6 +29,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Preserve the previous scorecard output files when injection or replay
   encounters a recoverable write failure (#663). Scorecard outputs use atomic
   per-file replacement and require regular file targets in writable directories.
+  Backing up an existing output requires a hard link or read access for a copy;
+  if neither is available, publication fails before changing the requested files.
   A bad injection comparison baseline leaves requested scorecard files unchanged.
 
 ### Features
