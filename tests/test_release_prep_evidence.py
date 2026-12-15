@@ -54,6 +54,15 @@ def _run(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 90):
                           text=True, timeout=timeout, check=False)
 
 
+def _bash() -> str | None:
+    """Resolve a bash interpreter on both CI matrix OSes (and this host)."""
+    found = shutil.which("bash")
+    if found:
+        return found
+    fallback = r"C:\Program Files\Git\bin\bash.exe"
+    return fallback if Path(fallback).is_file() else None
+
+
 def _hash_tree(root: Path) -> dict[str, str]:
     return {
         path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -89,6 +98,12 @@ def test_provenance_mode_truth_table_and_real_full_clone(tmp_path):
     assert _select_provenance_mode(True, False)[0] == "skip"
     assert _select_provenance_mode(False, True)[0] == "skip"
     assert _select_provenance_mode(True, True)[0] == "skip"
+
+    probe = _run(["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT,
+                 env=_scratch_env(tmp_path), timeout=15)
+    if probe.stdout.strip() == "true":
+        pytest.skip("checkout is shallow (non-PR CI event); the PR lane unshallows "
+                    "and exercises the full-clone legs")
 
     clone = tmp_path / "full-clone"
     proc = _run(["git", "clone", "--no-hardlinks", str(ROOT), str(clone)],
@@ -133,9 +148,9 @@ def test_ci_guards_skip_handler_is_fail_closed_for_evidence_changes(tmp_path):
         harness.write_text(
             f"EVIDENCE_CHANGED={changed}\ncat '{log.as_posix()}' >/dev/null\n"
             + script + "\n", encoding="utf-8")
-        bash = r"C:\Program Files\Git\bin\bash.exe"
-        if not Path(bash).is_file():
-            pytest.skip("Git Bash is unavailable on this Windows host")
+        bash = _bash()
+        if not bash:
+            pytest.skip("bash is unavailable on this host")
         run = _run([bash, str(harness)], cwd=case, env=_scratch_env(case), timeout=15)
         assert run.returncode == expected, run.stdout + run.stderr
         assert annotation in run.stdout or annotation in run.stderr
@@ -144,8 +159,9 @@ def test_ci_guards_skip_handler_is_fail_closed_for_evidence_changes(tmp_path):
     (no_skip / "guards.log").write_text("all guards passed\n", encoding="utf-8")
     harness = no_skip / "harness.sh"
     harness.write_text("EVIDENCE_CHANGED=1\n" + script + "\n", encoding="utf-8")
-    if not Path(bash).is_file():
-        pytest.skip("Git Bash is unavailable on this Windows host")
+    bash = _bash()
+    if not bash:
+        pytest.skip("bash is unavailable on this host")
     run = _run([bash, str(harness)], cwd=no_skip, env=_scratch_env(no_skip), timeout=15)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "error" not in run.stdout.lower() and "warning" not in run.stdout.lower()
@@ -333,3 +349,75 @@ def test_real_canary_success_and_seed_failure_are_bounded_and_residue_free(tmp_p
                   env=failed_env, timeout=45)
     assert failed.returncode == 1
     assert not list(temp.glob("zmem-ds-canary-*"))
+
+
+def test_release_please_refresh_guard_fails_the_job_on_refusal(tmp_path):
+    """PC-8 behavioral discharge: an annotation without a nonzero exit is not
+    a refusal. The actual workflow guard shell block must exit nonzero when
+    the safety check refuses, and it must sit before the release-please
+    action inside the same proposal job."""
+    text = (ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    guard_line = next(i for i, line in enumerate(lines) if "--check-refresh-safety" in line)
+    run_line = next(i for i in range(guard_line, -1, -1) if lines[i].strip() == "run: |")
+    indent = len(lines[run_line]) - len(lines[run_line].lstrip())
+    body = []
+    for line in lines[run_line + 1:]:
+        if line.strip() and (len(line) - len(line.lstrip())) <= indent:
+            break
+        body.append(line[indent + 2:] if len(line) >= indent + 2 else "")
+    script = "\n".join(body).rstrip("\n") + "\n"
+    assert "--check-refresh-safety" in script
+    action_line = next(i for i, line in enumerate(lines)
+                       if "googleapis/release-please-action@" in line)
+    assert run_line < action_line, "the refresh guard must run before the release-please action"
+    bash = _bash()
+    if not bash:
+        pytest.skip("bash is unavailable on this host")
+    harness = tmp_path / "refresh-guard.sh"
+    harness.write_text(script, encoding="utf-8")
+    env = _scratch_env(tmp_path)
+    env.pop("ZMEM_RELEASE_APP_BOT_ID", None)
+    run = _run([bash, str(harness)], cwd=ROOT, env=env, timeout=60)
+    combined = (run.stdout or "") + (run.stderr or "")
+    assert run.returncode != 0, (
+        "the refresh guard let the job continue after the safety check refused; "
+        "an error annotation without a nonzero exit is not a refusal\n" + combined)
+    assert "::error::" in combined and "ZMEM_RELEASE_PREP_PAUSED" in combined
+
+
+def test_committed_state_evidence_rejects_empty_support_report(tmp_path, monkeypatch):
+    """R2: an empty support-report object must not skip the version check in
+    the committed-state evidence regime."""
+    spec = importlib.util.spec_from_file_location(
+        "release_candidates_empty_support", ROOT / "scripts/release_candidates.py")
+    assert spec and spec.loader
+    candidates = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(candidates)
+    repo = tmp_path / "committed-repo"
+    evidence = repo / "docs" / "host-gate-evidence" / "deepseek"
+    evidence.mkdir(parents=True)
+    env = _scratch_env(tmp_path)
+    commit_env = dict(env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                      GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+    init = _run(["git", "init", "-q", str(repo)], cwd=tmp_path, env=env, timeout=30)
+    assert init.returncode == 0, init.stderr
+    (evidence / "support-report.json").write_text("{}\n", encoding="utf-8")
+    (evidence / "canary-report.json").write_text(
+        json.dumps({"zmem_version": "9.9.9", "git_sha": "0" * 40}), encoding="utf-8")
+    for argv in (["git", "add", "."], ["git", "commit", "-q", "-m", "seed"]):
+        step = _run(argv, cwd=repo, env=commit_env, timeout=30)
+        assert step.returncode == 0, step.stderr
+    head = _run(["git", "rev-parse", "HEAD"], cwd=repo, env=env, timeout=15).stdout.strip()
+    (evidence / "canary-report.json").write_text(
+        json.dumps({"zmem_version": "9.9.9", "git_sha": head}), encoding="utf-8")
+    for argv in (["git", "add", "."], ["git", "commit", "-q", "-m", "canary"]):
+        step = _run(argv, cwd=repo, env=commit_env, timeout=30)
+        assert step.returncode == 0, step.stderr
+    monkeypatch.chdir(repo)
+    problems = candidates.evidence_problems("9.9.9", "HEAD", repo_root=repo, working_tree=False)
+    assert any("support report" in problem for problem in problems), problems
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))

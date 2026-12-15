@@ -264,17 +264,24 @@ def evidence_problems(version: str, head: str = "HEAD", *, ancestor_of: str | No
 
     try:
         canary = load(f"{evidence}/canary-report.json")
+        canary_loaded = True
     except (ReleaseError, OSError, ValueError, subprocess.SubprocessError) as exc:
         canary = {}
+        canary_loaded = False
         problems.append(f"dsh canary report unavailable: {exc}")
     try:
         support = load(f"{evidence}/support-report.json")
+        support_loaded = True
     except (ReleaseError, OSError, ValueError, subprocess.SubprocessError) as exc:
         support = {}
+        support_loaded = False
         problems.append(f"dsh support report unavailable: {exc}")
-    if canary and canary.get("zmem_version") != version:
+    # A report that loaded but carries no zmem_version (e.g. an empty object)
+    # is an invalid report, not an absent one: fail closed on the version
+    # check in BOTH the committed-state and working-tree regimes.
+    if canary_loaded and canary.get("zmem_version") != version:
         problems.append(f"dsh evidence must be regenerated for v{version} (canary report)")
-    if support and support.get("zmem_version") != version:
+    if support_loaded and support.get("zmem_version") != version:
         problems.append(f"dsh evidence must be regenerated for v{version} (support report)")
     recorded = canary.get("git_sha")
     if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{7,40}", recorded):
