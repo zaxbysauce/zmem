@@ -2,17 +2,21 @@ name: PostgreSQL embedding census
 
 on:
   push:
-    branches: ['codex/postgres-embedding-census']
+    branches: [main]
   pull_request:
     paths:
       - '.github/workflows/postgres-census.yml'
       - 'hermes-plugin/server/auth.py'
       - 'hermes-plugin/server/mcp_server.py'
+      - 'hermes-plugin/server/mcp_client.py'
+      - 'hermes-plugin/server/postgres_add.py'
       - 'hermes-plugin/server/postgres_passive.py'
       - 'hermes-plugin/server/requirements*.txt'
+      - 'skills/memory/scripts/storelib/passive_projection.py'
       - 'skills/memory/scripts/storelib/postgres*.sql'
       - 'tests/frozen/run_557_pg_gateway.py'
       - 'tests/frozen/run_pg_census*'
+      - 'tests/test_postgres_embedding_census.py'
   workflow_dispatch:
 
 permissions:
@@ -38,7 +42,15 @@ jobs:
           ulimit -f 65536
           timeout -k 5s 90s python -m pip install --disable-pip-version-check \
             -r hermes-plugin/server/requirements.txt \
-            -r hermes-plugin/server/requirements-postgres.txt
+            -r hermes-plugin/server/requirements-postgres.txt "pytest>=8"
       - name: Exercise PostgreSQL census through fenced promotion
         shell: bash
-        run: timeout -k 20s 300s bash tests/frozen/run_pg_census_failover.sh
+        run: |
+          set -euo pipefail
+          (
+            ulimit -f 4096
+            ulimit -v 3145728
+            export MALLOC_ARENA_MAX=2
+            timeout -k 5s 30s python -B -X utf8 tests/test_postgres_embedding_census.py
+          )
+          timeout -k 20s 300s bash tests/frozen/run_pg_census_failover.sh

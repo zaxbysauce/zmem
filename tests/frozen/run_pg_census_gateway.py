@@ -27,6 +27,7 @@ NEIGHBOR = "project:census-neighbor"
 PRINCIPAL = "census-fixture"
 RUNTIME = "zmem_passive_runtime"
 WRITER = "zmem_passive_writer"
+CENSUS_LOCK_ACQUIRE_OBSERVATION_SECONDS = 0.7
 
 
 def install(owner):
@@ -119,7 +120,7 @@ def assert_counts(report, instance, *, active, embedded):
     }, report
 
 
-def assert_unavailable(report):
+def assert_fenced_unavailable(report):
     assert report in (
         {"status": "unavailable", "reason": "authority-unavailable"},
         {"status": "unavailable", "reason": "deadline-exceeded"},
@@ -140,7 +141,7 @@ async def check_concurrent_revoke(session, dsn):
             owner.execute("LOCK TABLE zmem_passive.memory IN ACCESS EXCLUSIVE MODE")
             pending = asyncio.create_task(call(session, "embedding_census", namespace=NAMESPACE))
             try:
-                async with asyncio.timeout(0.7):
+                async with asyncio.timeout(CENSUS_LOCK_ACQUIRE_OBSERVATION_SECONDS):
                     while True:
                         owner.execute("SELECT pg_stat_clear_snapshot()")
                         blocked = owner.execute("""
@@ -221,11 +222,29 @@ async def exercise(primary_dsn, standby_dsn, ca, control):
             assert "embedding_census" not in {tool.name for tool in (await session.list_tools()).tools}
             assert "embedding_census_v1" not in (await call(session, "hello"))["capabilities"]
         apply_migration(owner, "postgres_embedding_census_v1.sql")
+
+        # A new hub instance must omit the operation when its database role
+        # loses EXECUTE, and restore the grant before the promotion scenario.
+        owner.execute("""
+            REVOKE EXECUTE ON FUNCTION
+                zmem_passive.embedding_census_v1(text, text, uuid, bigint, uuid, bigint)
+            FROM zmem_passive_runtime
+        """)
+        async with hub(primary_dsn) as (_, session):
+            assert "embedding_census" not in {tool.name for tool in (await session.list_tools()).tools}
+            assert "embedding_census_v1" not in (await call(session, "hello"))["capabilities"]
+        owner.execute("""
+            GRANT EXECUTE ON FUNCTION
+                zmem_passive.embedding_census_v1(text, text, uuid, bigint, uuid, bigint)
+            TO zmem_passive_runtime
+        """)
     await wait_for_replay(primary_dsn, standby_dsn)
 
     async with hub(standby_dsn) as (standby_instance, session):
         assert standby_instance == instance
-        assert_unavailable(await call(session, "embedding_census", namespace=NAMESPACE))
+        assert await call(session, "embedding_census", namespace=NAMESPACE) == {
+            "status": "unavailable", "reason": "authority-unavailable",
+        }
 
     try:
         async with hub(primary_dsn, standby_dsn) as (online_instance, session):
@@ -240,13 +259,15 @@ async def exercise(primary_dsn, standby_dsn, ca, control):
                 assert await call(session, "embedding_census", namespace="user:global") == {
                     "status": "unavailable", "reason": "scope-denied",
                 }
-                assert_unavailable(await call(session, "embedding_census", namespace=NEIGHBOR))
+                assert await call(session, "embedding_census", namespace=NEIGHBOR) == {
+                    "status": "unavailable", "reason": "authority-unavailable",
+                }
                 await check_concurrent_revoke(session, primary_dsn)
                 assert_counts(await call(session, "embedding_census", namespace=NAMESPACE),
                               instance, active=2, embedded=1)
                 await wait_for_replay(primary_dsn, standby_dsn)
                 await handoff(control, "ready-to-fence", "primary-fenced")
-                assert_unavailable(await call(session, "embedding_census", namespace=NAMESPACE))
+                assert_fenced_unavailable(await call(session, "embedding_census", namespace=NAMESPACE))
                 await handoff(control, "ready-to-promote", "standby-promoted")
                 with connect(standby_dsn, autocommit=True, connect_timeout=3) as promoted:
                     assert promoted.execute("SELECT pg_is_in_recovery()").fetchone() == (False,)

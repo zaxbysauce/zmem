@@ -2613,7 +2613,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         read_only = {
             "hello", "snapshot", "evidence_for", "evidence_show",
             "list_memories", "get_memory", "knowledge_pointer", "tier0_get",
-            "recall_preview", "list_memories_preview", "resolve_add",
+            "recall_preview", "list_memories_preview", "resolve_add", "embedding_census",
         }
         identity_retry = {"prefetch_ack", "apply_ops"}
         # These are response forms the operations actually return, not

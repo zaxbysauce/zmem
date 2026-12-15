@@ -1063,8 +1063,12 @@ vector index coverage as `unsupported` and embedding payload integrity as
 `unchecked`.
 
 The tool returns `unavailable` without counts if it cannot verify the scope
-or primary authority or finish within its normal server deadline. The hub
-rechecks authority and grant before releasing a report. During failover,
+or primary authority or finish within its one-second server budget. A caller
+deadline can shorten that budget. Each gateway runs at most one census at a
+time with its own worker and PostgreSQL connection. Concurrent census requests
+receive an unavailable response without taking capacity from the gateway's
+delivery acknowledgment queue. The hub rechecks authority and grant before
+releasing a report. During failover,
 fence the old primary before promoting its standby. For automatic reconnect
 use a libpq service that can reach the promoted primary, with TLS identity
 verification for each endpoint. The tool checks primary status when reading

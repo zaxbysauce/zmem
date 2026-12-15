@@ -148,6 +148,12 @@ class PostgresPassiveAuthority:
         self._bound_instance = None
         self._capture_outcome_available = False
         self._embedding_census_available = False
+        self._conninfo = conninfo
+        self._census_pool = None
+        self._census_executor = None
+        self._census_slots = BoundedSemaphore(1)
+        self._census_lock = Lock()
+        self._closed = False
         self._database_errors = (Error, PoolTimeout, TooManyRequests)
         self._timeouts = (QueryCanceled, PoolTimeout)
         self._slots = BoundedSemaphore(self._WORKERS + self._QUEUED)
@@ -178,10 +184,19 @@ class PostgresPassiveAuthority:
     def close(self) -> None:
         # The pool stops admission and closes returned connections. An
         # in-flight database call retains its worker and slot until it exits.
+        with self._census_lock:
+            self._closed = True
+            census_executor, census_pool = self._census_executor, self._census_pool
         try:
+            if census_executor is not None:
+                census_executor.shutdown(wait=False, cancel_futures=True)
             self._executor.shutdown(wait=False, cancel_futures=True)
         finally:
-            self._pool.close(timeout=1.0)
+            try:
+                if census_pool is not None:
+                    census_pool.close(timeout=1.0)
+            finally:
+                self._pool.close(timeout=1.0)
 
     @property
     def authority_instance(self) -> UUID | None:
@@ -249,7 +264,41 @@ class PostgresPassiveAuthority:
             raise AuthorityUnavailable("PostgreSQL authority identity is invalid") from None
         self._capture_outcome_available = optional is not None and probe.get("capture_outcome") is True
         self._embedding_census_available = census_optional is not None and probe.get("embedding_census") is True
+        if self._embedding_census_available:
+            self._open_census_lane()
         return self._bound_instance
+
+    def _open_census_lane(self) -> None:
+        from psycopg_pool import ConnectionPool
+
+        with self._census_lock:
+            if self._closed:
+                raise AuthorityUnavailable("PostgreSQL passive authority is closed")
+            if self._census_pool is not None:
+                return
+            pool = ConnectionPool(
+                self._conninfo,
+                kwargs={
+                    "user": self._role,
+                    "sslmode": "verify-full",
+                    "gssencmode": "disable",
+                    "connect_timeout": 2,
+                    "options": "-c statement_timeout=1000 -c idle_in_transaction_session_timeout=2000",
+                },
+                min_size=0, max_size=1, max_waiting=1,
+                timeout=self._MAX_OPERATION_SECONDS, num_workers=1,
+                name="zmem-census", open=False,
+            )
+            executor = None
+            try:
+                executor = _DaemonWorkQueue(1, 1)
+                pool.open()
+            except BaseException:
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                pool.close(timeout=1.0)
+                raise
+            self._census_executor, self._census_pool = executor, pool
 
     async def embedding_census(
         self, principal: str, namespace: str, *, budget_s: float | None,
@@ -285,7 +334,7 @@ class PostgresPassiveAuthority:
             report.pop("grant_epoch")
             return report
 
-        return await self._request(census, budget_s)
+        return await self._request(census, budget_s, census=True)
 
     async def create_memory(
         self, principal: str, operation: UUID, namespace: str, content: str,
@@ -359,10 +408,10 @@ class PostgresPassiveAuthority:
             raise AuthorityUnavailable("PostgreSQL passive authority returned an invalid result")
         return row[0]
 
-    def _execute(self, operation, expires_at: float, *, settle_commit: bool = False):
+    def _execute(self, operation, expires_at: float, *, settle_commit: bool = False, pool=None):
         committing = False
         try:
-            with self._pool.connection(timeout=self._remaining(expires_at)) as conn:
+            with (pool or self._pool).connection(timeout=self._remaining(expires_at)) as conn:
                 result = operation(conn, expires_at)
                 self._remaining(expires_at)
                 if isinstance(result, dict) and result.get("status") == "refused":
@@ -380,22 +429,27 @@ class PostgresPassiveAuthority:
             raise AuthorityUnavailable("PostgreSQL passive authority operation failed") from None
 
     async def _request(self, operation, budget_s: float | None, *, settle_commit: bool = False,
-                       max_seconds: float | None = None):
+                       max_seconds: float | None = None, census: bool = False):
         budget = self._MAX_OPERATION_SECONDS if max_seconds is None else max_seconds
         if budget_s is not None:
             budget = min(budget, budget_s)
         expires_at = time.perf_counter() + budget
         self._remaining(expires_at)
-        if not self._slots.acquire(blocking=False):
+        slots = self._census_slots if census else self._slots
+        executor = self._census_executor if census else self._executor
+        pool = self._census_pool if census else None
+        if executor is None or (census and pool is None):
+            raise AuthorityUnavailable("PostgreSQL census lane is unavailable")
+        if not slots.acquire(blocking=False):
             raise AuthorityBusy("PostgreSQL passive authority queue is full")
         try:
-            future = self._executor.submit(self._execute, operation, expires_at, settle_commit=settle_commit)
+            future = executor.submit(self._execute, operation, expires_at, settle_commit=settle_commit, pool=pool)
         except RuntimeError:
-            self._slots.release()
+            slots.release()
             raise AuthorityUnavailable("PostgreSQL passive authority is closed") from None
         # Keep the admission slot until the database operation actually stops,
         # even if the request task is cancelled or reaches its deadline first.
-        future.add_done_callback(lambda _: self._slots.release())
+        future.add_done_callback(lambda _: slots.release())
         if settle_commit:
             # The worker retains its admission slot until it stops. A caller
             # timeout cannot prove whether that worker may still commit.

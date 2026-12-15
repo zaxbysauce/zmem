@@ -56,11 +56,25 @@ zero code changes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+if __package__:
+    from . import eval_scorecard
+else:
+    # File-based loaders do not add this script's directory to sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import eval_scorecard
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -239,6 +253,161 @@ def _apply_baseline_deltas(per_moment: dict, baseline_path: str) -> dict:
     return per_moment
 
 
+def _validity(conn, identifiers):
+    """Reuse the validity interval from recall: [valid_from, valid_until)."""
+    ids = sorted(identifiers)
+    results = {}
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        marks = ", ".join("?" for _ in batch)
+        results.update({
+            row["id"]: row
+            for row in conn.execute(
+                f"SELECT id, namespace, ingestion_ts, valid_from, valid_until, superseded_at "
+                f"FROM memory WHERE id IN ({marks})", batch,
+            )
+        })
+    return results
+
+
+def _instant(value):
+    if not value:
+        return None
+    try:
+        raw = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def _temporal_evidence(reference, cutoff):
+    if cutoff is None:
+        return "expired_reference" if reference["superseded_at"] else None
+    ingestion = _instant(reference["ingestion_ts"])
+    lower = _instant(reference["valid_from"])
+    upper = _instant(reference["valid_until"])
+    if ingestion is None or (reference["valid_from"] and lower is None) or (reference["valid_until"] and upper is None):
+        return "unknown_reference_time"
+    if ingestion > cutoff or (lower is not None and lower > cutoff):
+        return "future_reference"
+    if upper is not None and upper <= cutoff:
+        return "expired_reference"
+    return None
+
+
+def _scorecard(conn, args, items, rows, gold_sha, store_sha):
+    from storelib.inject import (
+        _gate_constants, _inject_abstain_enabled, _lane_floors, _trust_floor, _user_global_floor,
+        inject_recent_floor, inject_score_margin,
+    )
+    from storelib.recall import _expand_namespace_aliases
+    from storelib.schema import GLOBAL_NAMESPACE
+    evidence = dict.fromkeys((
+        "any_hits", "partial_hits", "full_support", "misses", "false_injections",
+        "justified_silence", "forbidden_evidence",
+    ), 0)
+    reasons = dict.fromkeys((
+        "missing_reference", "future_reference", "expired_reference", "unknown_reference_time",
+        "out_of_scope", "unlabeled",
+    ), 0)
+    rendering = {"tokens_used": 0, "tokens_budget": 0}
+    eligible = set()
+    positive = negative = 0
+    precision_total = 0.0
+    measured_budgets = []
+    for item, row in zip(items, rows, strict=True):
+        required = set(item.must_include_ids)
+        rendered = set(row["rendered_ids"])
+        cutoff = _instant(row["as_of"])
+        if row["as_of"] and cutoff is None:
+            raise eval_scorecard.ScorecardError("unknown_decision_time")
+        validity = _validity(conn, required | rendered)
+        scoped = _expand_namespace_aliases(conn, item.namespace) if item.namespace else None
+        allowed = (set(scoped) | set(_expand_namespace_aliases(conn, GLOBAL_NAMESPACE))) if scoped else None
+        temporal = {mid: _temporal_evidence(reference, cutoff) for mid, reference in validity.items()}
+        if any(temporal.get(mid) == "future_reference" for mid in rendered):
+            raise eval_scorecard.ScorecardError("future_evidence_leak")
+        if cutoff is not None and any(temporal.get(mid) == "unknown_reference_time" for mid in rendered):
+            raise eval_scorecard.ScorecardError("unknown_rendered_evidence_time")
+        if required - validity.keys():
+            reason = "missing_reference"
+        elif allowed is not None and any(validity[mid]["namespace"] not in allowed for mid in required):
+            reason = "out_of_scope"
+        elif item.expect == "inject" and not required:
+            reason = "unlabeled"
+        else:
+            observed = {temporal[mid] for mid in required}
+            reason = next((key for key in (
+                "future_reference", "unknown_reference_time", "expired_reference",
+            ) if key in observed), None)
+        if reason is not None:
+            reasons[reason] += 1
+        else:
+            eligible.add(item.id)
+            rendering["tokens_used"] += row["tokens_used"]
+            rendering["tokens_budget"] += row["tokens_budget"]
+            measured_budgets.append((item.id, row["tokens_budget"]))
+            if item.expect == "silent":
+                negative += 1
+                evidence["false_injections"] += bool(rendered)
+                evidence["justified_silence"] += not rendered
+            else:
+                positive += 1
+                hits = required & rendered
+                forbidden = bool(set(item.must_exclude_ids) & rendered)
+                incomplete = bool(required.intersection(row["incomplete_delivery_ids"]))
+                full = hits == required and not forbidden and not incomplete
+                precision_total += row["precision"]
+                evidence["any_hits"] += bool(hits)
+                evidence["full_support"] += full
+                evidence["partial_hits"] += bool(hits) and not full
+                evidence["misses"] += not hits
+                evidence["forbidden_evidence"] += forbidden
+    missing = reasons["missing_reference"] + reasons["unknown_reference_time"]
+    metrics = {
+        "hit_at_k": eval_scorecard.rate(evidence["any_hits"], positive),
+        "precision_at_k": eval_scorecard.rate(precision_total, positive),
+        "full_support_rate": eval_scorecard.rate(evidence["full_support"], positive),
+        "false_injection_rate": eval_scorecard.rate(evidence["false_injections"], negative),
+    }
+    provenance = {
+        "corpus_sha256": gold_sha,
+        "source_sha256": store_sha,
+        "build": eval_scorecard.build_id(REPO_ROOT),
+        "profile": "fake (model-absent)",
+    }
+    try:
+        vector_engine = conn.execute("SELECT vec_version()").fetchone()[0]
+    except sqlite3.OperationalError:
+        vector_engine = None
+    prompt_floor, ungrounded_floor, _ = _gate_constants()
+    lexical_floor, cosine_floor, entity_floor, graph_floor = _lane_floors()
+    card = eval_scorecard.receipt(
+        kind="injection", provenance=provenance,
+        cohort={
+            "total": len(items), "eligible": len(eligible), "missing": missing,
+            "excluded": len(items) - len(eligible) - missing,
+        },
+        eligible=eligible, denominators={"positive": positive, "negative": negative},
+        metrics=metrics, reasons=reasons, evidence=evidence, rendering=rendering,
+        settings={
+            "k": args.k, "clock": os.environ.get("ZMEM_TEST_NOW"), "vector_engine": vector_engine,
+            "moment_weights": "neutral" if args.moment_weights_neutral else "configured",
+            "admission_floors": {
+                "prompt": prompt_floor, "ungrounded": ungrounded_floor,
+                "lexical": lexical_floor, "cosine": cosine_floor,
+                "entity": entity_floor, "graph": graph_floor,
+                "trust": _trust_floor(), "user_global": _user_global_floor(),
+                "recent": inject_recent_floor(), "score_margin": inject_score_margin(),
+                "abstain": _inject_abstain_enabled(),
+            },
+            "render_budget_sha256": eval_scorecard.digest_json(sorted(measured_budgets)),
+        },
+    )
+    eval_scorecard.bind_optional_inputs(card, eligible, args)
+    return card
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="eval_inject_runner.py",
@@ -317,7 +486,9 @@ def main() -> int:
         "fixture or serve as a scoring gate run; stamps the report "
         "moment_weights=neutral.",
     )
+    eval_scorecard.add_arguments(ap)
     args = ap.parse_args()
+    eval_scorecard.validate_flags(ap, args)
     if args.moment_weights_neutral:
         if args.profile_json_out:
             ap.error(
@@ -346,8 +517,49 @@ def main() -> int:
         except (AttributeError, OSError):
             pass
 
+    if not args.scorecard:
+        return _run(args)
+    try:
+        args.store = str(Path(args.store).expanduser())
+        if args.compare_baseline:
+            args.compare_baseline = str(Path(args.compare_baseline).expanduser())
+        eval_scorecard.validate_paths(
+            args, (args.store, args.gold, args.compare_baseline, DEFAULT_BASELINE),
+            extra_output_attrs=("profile_json_out",),
+        )
+        with TemporaryDirectory(prefix="zmem-injection-scorecard-") as raw:
+            return _run(args, Path(raw))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[eval] scorecard: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run(args, scratch=None):
     _bootstrap_env(args.store)
-    _ensure_store(args.store)
+    if scratch is None:
+        _ensure_store(args.store)
+    elif not Path(args.store).exists():
+        # Seeding imports storelib to verify its fixture. Keep that import
+        # out of this process so it cannot pin STORE_PATH to the original.
+        import subprocess
+
+        try:
+            subprocess.run(
+                [sys.executable, str(FIXTURES_DIR / "eval_store.py"), args.store],
+                stdout=subprocess.DEVNULL, timeout=150, check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            raise eval_scorecard.ScorecardError("cannot seed scorecard fixture") from exc
+    gold_path = args.gold
+    gold_sha = store_sha = None
+    if scratch is not None:
+        gold_bytes = eval_scorecard.read_limited(args.gold)
+        gold_sha = hashlib.sha256(gold_bytes).hexdigest()
+        gold_path = str(scratch / "gold.jsonl")
+        Path(gold_path).write_bytes(gold_bytes)
+        store = scratch / "store.sqlite"
+        store_sha = eval_scorecard.stage_store(args.store, store)
+        os.environ["ZMEM_STORE"] = str(store)
 
     sys.path.insert(0, str(SCRIPTS_DIR))
     from storelib.eval_gold import (  # noqa: E402
@@ -377,14 +589,18 @@ def main() -> int:
         )
 
     try:
-        items = load_gold(args.gold)
+        items = load_gold(gold_path, allow_empty=args.scorecard)
     except GoldError as exc:
         print(f"[eval] invalid gold set: {exc}", file=sys.stderr)
         return 2
 
     try:
         conn = connect()
-        per_item, metrics = evaluate_injection_items(conn, items, k_default=args.k)
+        try:
+            per_item, metrics = evaluate_injection_items(conn, items, k_default=args.k)
+            card = _scorecard(conn, args, items, per_item, gold_sha, store_sha) if args.scorecard else None
+        finally:
+            conn.close()
     except BypassError as exc:
         print(f"[eval] BYPASS INVARIANT FAILED: {exc}", file=sys.stderr)
         return 2
@@ -396,10 +612,9 @@ def main() -> int:
         injection_per_moment(per_item), str(DEFAULT_BASELINE)
     )
     try:
-        commit_sha = _git_commit_sha()
+        commit_sha = _git_commit_sha() if card is None or (REPO_ROOT / ".git").exists() else None
     except SystemExit as exc:
         return int(exc.code or 0)
-    import hashlib
     from storelib.eval_gold import GOLD_MOMENT_TO_RUNTIME
     from storelib.recall import PER_LANE_TYPE_WEIGHTS, PER_MOMENT_TYPE_WEIGHTS
 
@@ -411,7 +626,7 @@ def main() -> int:
         "profile": "fake (model-absent)",
         "clock": os.environ.get("ZMEM_TEST_NOW"),
         "lane": "for-injection",
-        "gold_sha256": hashlib.sha256(Path(args.gold).read_bytes()).hexdigest(),
+        "gold_sha256": gold_sha or hashlib.sha256(Path(args.gold).read_bytes()).hexdigest(),
         "commit": commit_sha,
         "profiles": {
             "per_moment": PER_MOMENT_TYPE_WEIGHTS,
@@ -428,6 +643,10 @@ def main() -> int:
         # reports keep the pre-#234 report key set (metrics values still
         # change with the reseed, as intended).
         report["moment_weights"] = "neutral"
+    if card is not None:
+        report["scorecard"] = card
+        if args.scorecard_row_out:
+            eval_scorecard.write_row(args.scorecard_row_out, card)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     # Same line-terminator escaping sync.py's export applies (U+2028/2029/0085
     # are not escaped by json.dumps but terminate lines for splitlines-based
@@ -481,29 +700,40 @@ def main() -> int:
             return 2
 
     exit_code = 0
+    unavailable_gate = args.scorecard and (
+        (args.require_evidence and card["status"] == "insufficient_evidence")
+        or (args.fail_under_precision is not None and not card["denominators"]["positive"])
+        or (args.fail_under_false_injection is not None and not card["denominators"]["negative"])
+    )
+    if unavailable_gate:
+        print("[eval] scorecard: insufficient_evidence", file=sys.stderr)
+        exit_code = 1
     if args.compare_baseline:
         try:
             drift = _compare_baseline(metrics, args.compare_baseline)
         except SystemExit as exc:
             return int(exc.code or 0)
         exit_code = max(exit_code, drift)
+    gate_metrics = card["metrics"] if card is not None else metrics
+    precision = gate_metrics["precision_at_k"]
+    false_injection = gate_metrics["false_injection_rate"]
     if (
         args.fail_under_precision is not None
-        and metrics["precision_at_k"] < args.fail_under_precision
+        and precision is not None and precision < args.fail_under_precision
     ):
         print(
-            f"[eval] FAIL: precision@k={metrics['precision_at_k']:.4f} "
+            f"[eval] FAIL: precision@k={precision:.4f} "
             f"below --fail-under-precision {args.fail_under_precision}",
             file=sys.stderr,
         )
         exit_code = 1
     if (
         args.fail_under_false_injection is not None
-        and metrics["false_injection_rate"] > args.fail_under_false_injection
+        and false_injection is not None and false_injection > args.fail_under_false_injection
     ):
         print(
             f"[eval] FAIL: false_injection_rate="
-            f"{metrics['false_injection_rate']:.4f} above "
+            f"{false_injection:.4f} above "
             f"--fail-under-false-injection "
             f"{args.fail_under_false_injection}",
             file=sys.stderr,
