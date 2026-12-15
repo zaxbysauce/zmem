@@ -5,6 +5,26 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.172.0](https://github.com/zaxbysauce/zmem/compare/v0.171.1...v0.172.0) (2026-12-15)
+
+
+### Features
+
+* **eval:** add versioned evidence scorecards ([#658](https://github.com/zaxbysauce/zmem/issues/658)) ([87a9b1d](https://github.com/zaxbysauce/zmem/commit/87a9b1d95b664766937763162bdec3000adb2f39))
+* **memory:** add a scoped PostgreSQL embedding census ([#660](https://github.com/zaxbysauce/zmem/issues/660)) ([51e1dd6](https://github.com/zaxbysauce/zmem/commit/51e1dd627b30297997ab3991cf96f9f185aaaf54))
+* **memory:** explain recall support and evidence ([#619](https://github.com/zaxbysauce/zmem/issues/619)) ([#667](https://github.com/zaxbysauce/zmem/issues/667)) ([4964195](https://github.com/zaxbysauce/zmem/commit/49641958f4240466ba7d4472c75b9b7a134abf49))
+
+
+### Bug Fixes
+
+* **knowledge:** index captures atomically and recall verified notes by default ([#638](https://github.com/zaxbysauce/zmem/issues/638)) ([a62a74a](https://github.com/zaxbysauce/zmem/commit/a62a74a5ad3b97b269a05a0335738ee599fd6bb6))
+* **training:** separate acknowledgement history from consent ([#664](https://github.com/zaxbysauce/zmem/issues/664)) ([27ac8f0](https://github.com/zaxbysauce/zmem/commit/27ac8f090a42144f5f806a7c24768d64aae342cf))
+
+
+### Performance Improvements
+
+* **memory:** speed up the plain SQLite embedding check ([#668](https://github.com/zaxbysauce/zmem/issues/668)) ([95366dc](https://github.com/zaxbysauce/zmem/commit/95366dce1d76ee6d78497bab8d21387a14dfef30))
+
 ## [Unreleased]
 
 ### Fixed
