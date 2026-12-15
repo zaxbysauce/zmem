@@ -20,52 +20,58 @@ FIXTURES = ROOT / "tests" / "fixtures" / "replay"
 DRIVER = r'''
 import os, runpy, sys
 from pathlib import Path
-script, marker, position, rollback, kind, *rest = sys.argv[1:]
+script, marker, position, rollback, *rest = sys.argv[1:]
 n = int(rest.pop(0))
-targets = [os.path.abspath(p) for p in rest[:n]]
+def entry_key(value):
+    path = Path(os.fsdecode(value))
+    return os.path.normcase(os.fspath(path.parent.resolve() / path.name))
+targets = {entry_key(p): p for p in rest[:n]}
 args = rest[n:]
-original = {p: open(p, "rb").read() for p in targets if os.path.isfile(p)}
+original = {key: Path(p).read_bytes() for key, p in targets.items() if os.path.isfile(p)}
 seen = set()
 failed = False
 rollback_failed = False
 real = os.replace
-real_open = Path.open
-open_counts = {}
 def attempt(dest):
     global failed
     if not failed and dest not in seen:
         seen.add(dest)
         if len(seen) == 1:
-            with open(marker + ".first", "w", encoding="utf-8") as f: f.write(dest)
+            with open(marker + ".first", "w", encoding="utf-8") as f: f.write(targets[dest])
         if len(seen) == int(position):
             failed = True
             with open(marker, "a", encoding="utf-8") as f: f.write("install\n")
             raise OSError("injected install failure")
-def path_open(self, mode="r", *a, **kw):
-    dest = os.path.abspath(os.fspath(self))
-    if kind == "inject" and dest in targets[1:] and dest in original and mode == "r+b":
-        open_counts[dest] = open_counts.get(dest, 0) + 1
-        if open_counts[dest] == 2:
-            attempt(dest)
-    return real_open(self, mode, *a, **kw)
-Path.open = path_open
 def replace(src, dst, *a, **kw):
     global failed, rollback_failed
-    dest = os.path.abspath(os.fsdecode(dst))
+    dest = entry_key(dst)
     if dest in targets:
-        source_bytes = None
-        try:
-            with open(src, "rb") as f:
-                source_bytes = f.read(1024 * 1024)
-        except OSError:
-            pass
-        if failed and rollback == "yes" and not rollback_failed and dest in seen and source_bytes == original.get(dest):
+        name = Path(src).name
+        if failed and rollback == "yes" and not rollback_failed and name == "old":
             rollback_failed = True
             with open(marker, "a", encoding="utf-8") as f: f.write("rollback\n")
             raise OSError("injected rollback failure")
-        attempt(dest)
+        if name == "new":
+            if dest in original:
+                assert Path(dst).read_bytes() == original[dest], "old output changed before atomic replacement"
+            attempt(dest)
     return real(src, dst, *a, **kw)
 os.replace = replace
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+CLEANUP_DRIVER = r'''
+import runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+real_rmdir = Path.rmdir
+def rmdir(path):
+    if path.name.startswith(".scorecard-"):
+        raise PermissionError("injected scratch cleanup failure")
+    return real_rmdir(path)
+Path.rmdir = rmdir
 sys.argv = [script, *args]
 runpy.run_path(script, run_name="__main__")
 '''
@@ -129,7 +135,7 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             for flag, path in zip(flags, targets):
                 args.extend([flag, str(path)])
             command = [sys.executable, "-c", DRIVER, str(script), str(marker), str(position),
-                       "yes" if double_fault else "no", kind, str(len(targets)), *map(str, targets),
+                       "yes" if double_fault else "no", str(len(targets)), *map(str, targets),
                        *args, "--scorecard"]
             with (d / "stdout").open("wb") as out, (d / "stderr").open("wb") as err:
                 proc = subprocess.run(command, cwd=ROOT, env=self.env, stdout=out, stderr=err,
@@ -155,13 +161,13 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 recovery = re.search(r"\(recovery file: ([^\r\n]+)\)", diagnostic)
                 self.assertIsNotNone(recovery, diagnostic)
                 backup = Path(recovery.group(1))
-                self.assertTrue(backup.resolve().is_relative_to(dirs[1].resolve()), diagnostic)
+                self.assertTrue(backup.resolve().is_relative_to(dirs[0].resolve()), diagnostic)
                 self.assertTrue(backup.is_file(), diagnostic)
-                self.assertEqual(backup.stat().st_size, len(old[1]), diagnostic)
-                self.assertEqual(backup.read_bytes(), old[1], diagnostic)
-                self.assertEqual(targets[0].read_bytes(), old[0])
+                self.assertEqual(backup.stat().st_size, len(old[0]), diagnostic)
+                self.assertEqual(backup.read_bytes(), old[0], diagnostic)
+                self.assertEqual(targets[1].read_bytes(), old[1])
 
-    def run_plain(self, kind, d, row, report):
+    def run_plain(self, kind, d, row, report, *extra_args, driver=None):
         if kind == "inject":
             script = ROOT / "scripts" / "eval_inject_runner.py"
             args = ["--store", str(self.store), "--gold", str(self.gold)]
@@ -170,8 +176,9 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             args = ["--store", str(FIXTURES / "store.sqlite"), "--log",
                     str(FIXTURES / "decisions.log"), "--days", "30"]
         args += ["--scorecard", "--scorecard-row-out", str(row), "--json-out", str(report)]
+        prefix = [sys.executable, "-c", driver] if driver else [sys.executable]
         with (d / "stdout").open("wb") as out, (d / "stderr").open("wb") as err:
-            proc = subprocess.run([sys.executable, str(script), *args], cwd=ROOT, env=self.env,
+            proc = subprocess.run([*prefix, str(script), *args, *extra_args], cwd=ROOT, env=self.env,
                                   stdout=out, stderr=err, timeout=180, check=False)
         with (d / "stderr").open("rb") as err:
             diagnostic = err.read(16384).decode("utf-8", errors="replace")
@@ -198,7 +205,7 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 self.assertEqual(json.loads(row.read_text(encoding="utf-8")),
                                  json.loads(report_target.read_text(encoding="utf-8"))["scorecard"])
 
-    def test_existing_injection_report_preserves_hardlink(self):
+    def test_existing_injection_report_rejects_hardlinks_without_changes(self):
         with tempfile.TemporaryDirectory(prefix="zmem-hardlink-") as raw:
             d = Path(raw)
             row, report, peer = d / "row", d / "report", d / "peer"
@@ -209,15 +216,16 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 self.skipTest("hardlinks unavailable: %s" % exc)
             before = report.stat()
             code, diagnostic = self.run_plain("inject", d, row, report)
-            self.assertEqual(code, 0, diagnostic)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("multiple hard links", diagnostic)
             self.assertEqual((report.stat().st_dev, report.stat().st_ino), (before.st_dev, before.st_ino))
             self.assertEqual((peer.stat().st_dev, peer.stat().st_ino), (before.st_dev, before.st_ino))
             self.assertEqual(report.stat().st_mode, before.st_mode)
             if hasattr(before, "st_uid"):
                 self.assertEqual(report.stat().st_uid, before.st_uid)
-            self.assertEqual(peer.read_bytes(), report.read_bytes())
-            self.assertEqual(json.loads(peer.read_text(encoding="utf-8"))["scorecard"],
-                             json.loads(row.read_text(encoding="utf-8")))
+            self.assertEqual(peer.read_bytes(), b"old report\n")
+            self.assertEqual(report.read_bytes(), b"old report\n")
+            self.assertFalse(row.exists())
 
     def test_unwritable_injection_report_refuses_without_changes(self):
         with tempfile.TemporaryDirectory(prefix="zmem-readonly-") as raw:
@@ -235,7 +243,7 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             finally:
                 report.chmod(0o600)
 
-    def test_writable_injection_report_in_nonwritable_parent(self):
+    def test_injection_report_in_nonwritable_parent_is_unchanged(self):
         with tempfile.TemporaryDirectory(prefix="zmem-locked-parent-") as raw:
             d = Path(raw)
             parent = d / "locked"
@@ -247,9 +255,10 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 if os.access(parent, os.W_OK) or not os.access(report, os.W_OK):
                     self.skipTest("host cannot establish writable file in non-writable parent")
                 code, diagnostic = self.run_plain("inject", d, row, report)
-                self.assertEqual(code, 0, diagnostic)
-                self.assertEqual(json.loads(row.read_text(encoding="utf-8")),
-                                 json.loads(report.read_text(encoding="utf-8"))["scorecard"])
+                self.assertEqual(code, 2, diagnostic)
+                self.assertIn("choose a writable directory", diagnostic)
+                self.assertEqual(report.read_bytes(), b"old report\n")
+                self.assertFalse(row.exists())
             finally:
                 parent.chmod(0o700)
 
@@ -266,7 +275,7 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             script = ROOT / "scripts" / "eval_replay.py"
             args = ["--store", str(FIXTURES / "store.sqlite"), "--log", str(FIXTURES / "decisions.log"),
                     "--days", "30", "--scorecard", "--scorecard-row-out", str(row), "--json-out", str(report)]
-            command = [sys.executable, "-c", DRIVER, str(script), str(marker), "2", "no", "replay", "2",
+            command = [sys.executable, "-c", DRIVER, str(script), str(marker), "2", "no", "2",
                        str(row), str(report), *args]
             with (d / "stdout").open("wb") as out, (d / "stderr").open("wb") as err:
                 proc = subprocess.run(command, cwd=ROOT, env=self.env, stdout=out, stderr=err,
@@ -312,6 +321,98 @@ class OutputRecoveryAcceptance(unittest.TestCase):
 
     def test_failed_rollback_retains_actionable_recovery(self):
         self.exercise("replay", 2, True, double_fault=True)
+
+    def test_directory_symlink_ancestry_is_rejected_by_both_clis(self):
+        for kind in ("inject", "replay"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="zmem-directory-link-") as raw:
+                d = Path(raw)
+                row, target, alias = d / "row", d / "target", d / "alias"
+                target.mkdir()
+                report = target / "report"
+                report.write_bytes(b"old report\n")
+                try:
+                    row.symlink_to(target, target_is_directory=True)
+                    alias.symlink_to(row, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest("directory symlinks unavailable: %s" % exc)
+                for parent in (row, alias):
+                    code, diagnostic = self.run_plain(kind, d, row, parent / report.name)
+                    self.assertEqual(code, 2, diagnostic)
+                    self.assertIn("directory link", diagnostic)
+                    self.assertTrue(row.is_symlink())
+                    self.assertEqual((parent / report.name).read_bytes(), b"old report\n")
+
+    def test_directory_symlink_ancestry_protects_injection_input(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            row, target, report = d / "row", d / "inputs", d / "report"
+            target.mkdir()
+            gold = target / "gold.jsonl"
+            gold.write_bytes(self.gold.read_bytes())
+            try:
+                row.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest("directory symlinks unavailable: %s" % exc)
+            code, diagnostic = self.run_plain("inject", d, row, report, "--gold", str(row / gold.name))
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("directory link", diagnostic)
+            self.assertTrue(row.is_symlink())
+            self.assertEqual((row / gold.name).read_bytes(), self.gold.read_bytes())
+            self.assertFalse(report.exists())
+
+    def test_cleanup_warning_preserves_success_and_gate_exit(self):
+        for kind in ("inject", "replay"):
+            for expected, flags in ((0, ()), (1, ("--require-evidence",))):
+                with self.subTest(kind=kind, expected=expected), tempfile.TemporaryDirectory() as raw:
+                    d = Path(raw)
+                    row, report = d / "row", d / "report"
+                    code, diagnostic = self.run_plain(kind, d, row, report, *flags, driver=CLEANUP_DRIVER)
+                    self.assertEqual(code, expected, diagnostic)
+                    self.assertIn("scorecard outputs published; warning:", diagnostic)
+                    self.assertIn("injected scratch cleanup failure", diagnostic)
+                    self.assertEqual(json.loads(row.read_text(encoding="utf-8")),
+                                     json.loads(report.read_text(encoding="utf-8"))["scorecard"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX output modes and umask")
+    def test_new_and_existing_file_modes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            row, report, profile = d / "row", d / "report", d / "profile"
+            report.write_bytes(b"old report\n")
+            report.chmod(0o664)
+            old_umask = os.umask(0o027)
+            try:
+                code, diagnostic = self.run_plain("inject", d, row, report, "--profile-json-out", str(profile))
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(code, 0, diagnostic)
+            self.assertEqual(row.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(report.stat().st_mode & 0o777, 0o664)
+
+    @unittest.skipIf(os.name == "nt", "POSIX non-regular sink")
+    def test_injection_rejects_special_report_sink(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            row = d / "row"
+            code, diagnostic = self.run_plain("inject", d, row, Path(os.devnull))
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("not a file", diagnostic)
+            self.assertFalse(row.exists())
+
+    def test_bad_injection_compare_baseline_leaves_outputs_unchanged(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            row, report, profile = d / "row", d / "report", d / "profile"
+            for path in (row, report, profile):
+                path.write_bytes(b"previous output\n")
+            baseline = d / "bad-baseline"
+            baseline.write_bytes(b"malformed JSON\n")
+            code, diagnostic = self.run_plain("inject", d, row, report, "--compare-baseline", str(baseline),
+                                              "--profile-json-out", str(profile))
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("baseline", diagnostic)
+            self.assertEqual([path.read_bytes() for path in (row, report, profile)], [b"previous output\n"] * 3)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "4d2fe82ec897a69900c02912a941b684ec9acb800b0aa4e4ba0bdd4bc83920ab",
+  "digest": "a5769edae1fdf0ad28f5b98a003e1f922e1adfe6b9f1880b33cc6d5bc6eb574b",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -74,12 +74,12 @@
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
-    "scripts/eval_inject_runner.py": "7f2dc3776d08882fab98b896e7a77ed1628df5685fa3a9d0eab2feb23b07f410",
+    "scripts/eval_inject_runner.py": "f54ea3d99a37b6ff1721bed72f4fb994725610e19b10937471b3b42b9d1b1b88",
     "scripts/eval_locomo.py": "04e1a6797eaf171747af2836c52d0ac19813b235275c5a049a9133b8c97dd13e",
     "scripts/eval_locomo_store.py": "1c803af0a378e73bfa86885a820287eb550928275c12aaa614a1449406e3e9b9",
     "scripts/eval_replay.py": "b9ad67dd5e6bfc7d1af16adbd7f58e8771d32bd45ad648c1e753edf3e8d61f5f",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
-    "scripts/eval_scorecard.py": "f12fe8391fdbdbe23577f5bccdd9d064042257d92ee3160753525af2b72c9206",
+    "scripts/eval_scorecard.py": "9cb552caa2e5887810d33ebee0ffd884d5a3e0caaff45aedbb6987f49ae71d50",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",
     "scripts/fleet/install-broker.ps1": "36f927878fe8ae4186b8890586cdc3fff050b3560a42dc1e967509b4369b96d2",
     "scripts/fleet/install-broker.sh": "2004815c587ad784b56ac4d0479b9eac11e34a3214e08102fdcf2dcdeb76efb4",

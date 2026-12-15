@@ -16,12 +16,16 @@ REPLAY = ROOT / "scripts" / "eval_replay.py"
 # staging. The same hook catches the old sequential row/report implementation.
 FAULT_DRIVER = r'''
 import os, runpy, sys
+from pathlib import Path
 script, marker, first, second, *args = sys.argv[1:]
-targets = {os.path.abspath(first), os.path.abspath(second)}
+def entry_key(value):
+    path = Path(os.fsdecode(value))
+    return os.path.normcase(os.fspath(path.parent.resolve() / path.name))
+targets = {entry_key(first), entry_key(second)}
 seen = set()
 real_replace = os.replace
 def replace(src, dst, *a, **kw):
-    dest = os.path.abspath(os.fsdecode(dst))
+    dest = entry_key(dst)
     if dest in targets and dest not in seen:
         seen.add(dest)
         if len(seen) == 2:

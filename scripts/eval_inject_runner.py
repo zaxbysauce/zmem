@@ -742,11 +742,11 @@ def _run(args, scratch=None):
             outputs.append(eval_scorecard.OutputFile(Path(args.scorecard_row_out), eval_scorecard.row_bytes(card)))
         if args.json_out:
             outputs.append(
-                eval_scorecard.OutputFile(Path(args.json_out), (text + "\n").encode("utf-8"), preserve_existing=True)
+                eval_scorecard.OutputFile(Path(args.json_out), (text + "\n").encode("utf-8"), create_parents=True)
             )
         if profile_text is not None:
             outputs.append(
-                eval_scorecard.OutputFile(Path(args.profile_json_out), profile_text.encode("utf-8"), preserve_existing=True)
+                eval_scorecard.OutputFile(Path(args.profile_json_out), profile_text.encode("utf-8"), create_parents=True)
             )
         eval_scorecard.publish_outputs(outputs)
     return exit_code

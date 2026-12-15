@@ -570,15 +570,23 @@ uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
 counts and build/input fingerprints. The existing detailed report can
 contain query text, so use the summary row when sharing only counts.
 
-Scorecard mode stages all requested output files before publishing them. If a
-write fails and recovery succeeds, the commands restore the previous files and
-remove any newly published files. An existing injection report that the caller
-cannot read exits 2 before publication because its prior bytes cannot be backed
-up. If recovery also fails, the command exits 2 and reports where any retained
-backup can be found. Stdout and created parent directories are outside the
-recovery guarantee. Readers may observe individual file updates during
-publication. Concurrent writes to the same destinations and interrupted
-processes are outside this guarantee.
+Scorecard mode stages all requested files before atomically replacing each
+destination. Use regular file destinations in writable directories. A report
+symlink to a regular file remains a symlink, and the command replaces its
+target. Scorecard mode rejects nonregular targets, multiply linked files, and
+row directory links that would invalidate another requested path. Use a
+separate regular file in these cases. Existing regular files retain their
+permission bits. Replacement can change ownership, ACLs, extended attributes,
+and Windows file attributes. These restrictions apply to scorecard mode only.
+
+If an output operation fails and recovery succeeds, the commands restore the
+previous files and remove any newly published files. If recovery also fails,
+the command exits 2 and reports where any retained backup can be found. A
+scratch cleanup failure after successful publication emits a warning and
+preserves the evaluation's exit status. Stdout and created parent directories
+are outside the recovery guarantee. Readers may observe different outputs
+update at different times. Concurrent writes and interruptions are outside
+this guarantee.
 
 ### Operation feedback (issue #124)
 

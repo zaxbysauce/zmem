@@ -27,7 +27,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   capture consent separately. Serialize export publication with revocation
   and reject stale export inputs before replacing the previous generation (#622).
 - Preserve the previous scorecard output files when injection or replay
-  encounters a recoverable write failure (#663).
+  encounters a recoverable write failure (#663). Scorecard outputs use atomic
+  per-file replacement and require regular file targets in writable directories.
+  A bad injection comparison baseline leaves requested scorecard files unchanged.
 
 ### Features
 
