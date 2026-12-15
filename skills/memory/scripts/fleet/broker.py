@@ -656,6 +656,9 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
         detail = str(result.get("error") or result.get("reason")
                      or "refused") if isinstance(result, dict) else "refused"
         return _fail_open(event, "hub-refused", detail, started)
+    # As in zmem-reflect.sh, an existing lesson satisfies this source.
+    if result.get("dedup") == "known":
+        return {"additionalContext": ""}
     summary = _clean_field(
         f"{true_total} failed tool call(s) captured for reflection.")
     if agent:

@@ -4865,8 +4865,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         lesson row (network writes force auto — the #288 AC6 intent
         contract). Parent reports with a colon-free session ID use the
         local hook's session ref. Subagent reports and parent IDs containing
-        a colon use a distinct versioned ref. Reports without a session ID
-        always attempt the write.
+        a colon use a distinct versioned ref. One live lesson satisfies each
+        scoped source. Later reports retain its original details and return
+        "known". Callers should suppress capture confirmation for that result.
+        Reports without a session ID always attempt the write.
         """
         if not _protocol_allowed(client_protocol):
             return _protocol_refusal(client_protocol)

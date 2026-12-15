@@ -841,6 +841,97 @@ def test_s18_hub_requires_a_committed_lesson_to_acknowledge_stop():
             hub._run_store_async = original
 
 
+
+def test_s19_broker_does_not_announce_capture_on_a_known_report():
+    """A known lesson does not certify that the current failure count was written."""
+    from contextlib import closing
+    import sqlite3
+
+    from test_t08_broker_events import _call, _pinned_server
+
+    namespace = "project:stop-replay"
+    with _pinned_server("stop-known-ack") as (server, _hub, tmp):
+        from fleet import broker
+        from storelib import mine
+
+        class DirectHub:
+            def __init__(self):
+                self.results = []
+
+            def stop_evidence(self, ns, **kwargs):
+                result = _call(server, "stop_evidence", {"namespace": ns, **kwargs})
+                self.results.append((kwargs, result))
+                return result
+
+        http = DirectHub()
+        env = {"ZMEM_NAMESPACE": namespace, "ZMEM_HERMES_DEADLINE_S": "6.0"}
+        transcript = {"session_id": "s19", "transcript_path": str(Path(tmp) / "stop.jsonl")}
+        failures = [{"tool": "Bash", "error": "first command failed"}]
+        original = mine._failures_from_transcript
+        mine._failures_from_transcript = lambda _path: (failures, [])
+        try:
+            first = broker._handle_stop(http, env, "Stop", transcript, time.monotonic())
+            assert "1 failed tool call(s) captured" in first["additionalContext"], first
+            failures.append({"tool": "Edit", "error": "a later command failed"})
+            repeat = broker._handle_stop(http, env, "Stop", transcript, time.monotonic())
+            assert repeat == {"additionalContext": ""}, (
+                "known report announced a new capture", repeat
+            )
+        finally:
+            mine._failures_from_transcript = original
+
+        assert [call["count"] for call, _ in http.results] == [1, 2]
+        assert [result["dedup"] for _, result in http.results] == ["new", "known"]
+        with closing(sqlite3.connect(Path(tmp) / "store.sqlite")) as reader:
+            rows = reader.execute(
+                "SELECT content FROM memory WHERE type = 'lesson' "
+                "AND namespace = ? AND source_ref = 'session:s19'",
+                (namespace,),
+            ).fetchall()
+        assert len(rows) == 1 and "first command failed" in rows[0][0], rows
+        assert "a later command failed" not in rows[0][0], rows
+
+
+def test_s20_broker_preserves_new_and_legacy_stop_envelopes():
+    """The known result is quiet; successful legacy hubs still work."""
+    from fleet import broker
+
+    class StopHub:
+        def __init__(self, result):
+            self.result = result
+
+        def stop_evidence(self, _namespace, **_kwargs):
+            return self.result
+
+    parent = {"session_id": "s20", "transcript_path": "parent.jsonl"}
+    agent = {"session_id": "s20", "agent_transcript_path": "agent.jsonl",
+             "agent_id": "a20"}
+    original = broker._extract_evidence
+    broker._extract_evidence = lambda _payload, **_kwargs: ([
+        {"tool": "Bash", "error": "one command failed"},
+    ], 1)
+    try:
+        env = {"ZMEM_NAMESPACE": "project:stop-replay"}
+        for outcome in ("new", None, "known"):
+            result = {"ok": True, "recorded": True}
+            if outcome is not None:
+                result["dedup"] = outcome
+            hub = StopHub(result)
+            actual = broker._handle_stop(hub, env, "Stop", parent, time.monotonic())
+            if outcome == "known":
+                assert actual == {"additionalContext": ""}, (
+                    "known result announced a capture", actual
+                )
+            else:
+                assert actual == {
+                    "additionalContext": "1 failed tool call(s) captured for reflection.",
+                }, actual
+            assert broker._handle_stop(hub, env, "SubagentStop", agent,
+                                       time.monotonic()) == {"additionalContext": ""}
+    finally:
+        broker._extract_evidence = original
+
+
 def main() -> int:
     if not MCP_AVAILABLE:
         print("SKIP: mcp package absent — tests/test_t08_broker_supp.py "
@@ -866,7 +957,9 @@ def main() -> int:
                    test_s15_sessionless_broker_preserves_failure_evidence,
                    test_s16_hub_dedup_distinguishes_parent_and_agent_identifiers,
                    test_s17_versioned_hub_refs_preserve_credential_scanning,
-                   test_s18_hub_requires_a_committed_lesson_to_acknowledge_stop):
+                   test_s18_hub_requires_a_committed_lesson_to_acknowledge_stop,
+                   test_s19_broker_does_not_announce_capture_on_a_known_report,
+                   test_s20_broker_preserves_new_and_legacy_stop_envelopes):
             try:
                 fn()
                 print(f"PASS {fn.__name__}")

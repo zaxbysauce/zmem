@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "8f5c3d625dc6473dc8c5eca477035717b2073ac70ea9fcea6131ac707710b16c",
+  "digest": "5eea4c48fca49eeabc964bde03c7e571583ee851764408573bf8676c385e166e",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -29,7 +29,7 @@
     "hermes-plugin/server/auth.py": "a19930bc442f97e87829bb0d08042ca552d24ffc630e8a3b4b0c99b09114ea11",
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "a2fdd6d1c852746c9564fdb04ade0edaaae64d21c0d78efcd967fa3631d6cebf",
-    "hermes-plugin/server/mcp_server.py": "2641673f66c0ef376dd9f83c29c9782430b801157255465c6e2ba1d0401e7752",
+    "hermes-plugin/server/mcp_server.py": "22cf18d7671833c9de2cd4d180a8db79e88e3d92f51faf1f886e5463b48bb539",
     "hermes-plugin/server/postgres_add.py": "676170e603840cf8a6d0b359c261b0fe4b28be7b960cc7ea75366dbf415d556d",
     "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
@@ -126,7 +126,7 @@
     "skills/memory/scripts/embedding_worker.py": "1e02e178c735c891d7fdf11c272a76f6e792ae6459c1bf0bec752110e794f92b",
     "skills/memory/scripts/embeddings.py": "4774bb3e94e4a79e2b582ee23d6ab09a97cf0fb43a5108f95f3584b94f59039b",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
-    "skills/memory/scripts/fleet/broker.py": "486ba570c14be0b5804d91ce376d4f72ca6712078af16f63a83ac612d68da61e",
+    "skills/memory/scripts/fleet/broker.py": "423b154127f8b71774fa52a0ab65091e435de84701200267d23b23b7e475ce5d",
     "skills/memory/scripts/fleet/broker_cli.py": "e58d6e41c8625b64d7a1b0b624a1f6d2fee7de53715a273721a0ff9a1cc056be",
     "skills/memory/scripts/fleet/delivery_status.py": "a36bef10bcb05dbeab5b0d774c0d306a1653b34b315adadfd89cf42b6ace7a44",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
