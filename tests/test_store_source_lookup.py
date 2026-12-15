@@ -1,6 +1,7 @@
 """Additional native regression cases for quiet and bounded live-WAL probes."""
 
 from contextlib import closing
+from itertools import chain, repeat
 import json
 import os
 from pathlib import Path
@@ -156,7 +157,7 @@ def worker_deadline(base, store, script):
         create_store(writer)
     from storelib import source_lookup
 
-    with patch.object(source_lookup, "monotonic", side_effect=(0.0, 0.251)):
+    with patch.object(source_lookup, "monotonic", side_effect=chain([0.0], repeat(0.251))):
         try:
             source_lookup._read_source(store, "source:present", NAMESPACE, immutable=True)
         except TimeoutError:
@@ -254,10 +255,25 @@ def live_latency(store, script):
     }), flush=True)
     assert worker_p95 <= 550 and max(worker_times) <= 650
 
+def protected_store_link(store, script):
+    protected = store.parent.parent / "protected"
+    protected.mkdir()
+    target = protected / store.name
+    store.symlink_to(target)
+    with closing(sqlite3.connect(target)) as writer:
+        create_store(writer)
+        assert Path(str(target) + "-wal").is_file()
+        main_before = fingerprint(target)[""]
+        with patch.dict(os.environ, {"OneDrive": str(protected)}):
+            assert_unavailable(script, "source:present", limit_s=3.0)
+        assert fingerprint(target)[""] == main_before
+
+
 def main(case):
     scenarios = {
         "quiet-wal": quiet_wal, "invalid-wal": invalid_wal,
         "held-wal": held_wal, "slow-wal": slow_wal,
+        "protected-store-link": protected_store_link,
     }
     root = Path(__file__).resolve().parents[1]
     store_script = root / "skills/memory/scripts/store.py"
@@ -288,7 +304,16 @@ if __name__ == "__main__":
     if selected != "all":
         main(selected)
     else:
-        for scenario in ("quiet-wal", "invalid-wal", "held-wal", "slow-wal", "worker-deadline"):
+        frozen = Path(__file__).parent / "frozen" / "run_669_source_lookup.py"
+        subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(frozen), "all"],
+            stdin=subprocess.DEVNULL, check=True, timeout=105,
+        )
+        scenarios = ["quiet-wal", "invalid-wal", "held-wal", "slow-wal", "worker-deadline"]
+        # Creating a file symlink on Windows may require an elevated token.
+        if sys.platform != "win32":
+            scenarios.append("protected-store-link")
+        for scenario in scenarios:
             subprocess.run(
                 [sys.executable, "-B", "-X", "utf8", __file__, scenario],
                 stdin=subprocess.DEVNULL, check=True, timeout=20,

@@ -366,10 +366,10 @@ except Exception:
 # 3. Skip if a lesson was already captured for this session (avoid nagging) —
 #    unless subagent hand-offs are pending. The query stays behind store.py so
 #    this hook never opens the memory database itself.
-def source_exists():
+def captured_lesson_exists():
     try:
         result = subprocess.run(
-            [sys.executable, store_py, "source-exists",
+            [sys.executable, store_py, "source-ref-exists",
              "--namespace", ns, "--source-ref", "session:" + session_id,
              "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -382,7 +382,7 @@ def source_exists():
     except Exception:
         return False
 
-lesson_exists = source_exists()
+lesson_exists = captured_lesson_exists()
 if lesson_exists and not pending_subagents:
     emit({})
 

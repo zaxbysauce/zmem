@@ -23,10 +23,8 @@ def source_exists(conn: sqlite3.Connection, *, namespace: str,
                   source_ref: str) -> bool:
     """Return whether a live memory has this source in ``namespace``.
 
-    The five capture adapters use this narrow read through ``store.py`` rather
-    than opening SQLite themselves.  Namespace is deliberately part of the
-    predicate: a lesson recorded in another project must not suppress a local
-    session reflection.
+    Capture adapters can check this through ``store.py`` without opening
+    SQLite themselves. Any live memory type counts in the requested namespace.
     """
     row = conn.execute(
         "SELECT 1 FROM memory WHERE namespace = ? AND source_ref = ? "
@@ -36,23 +34,23 @@ def source_exists(conn: sqlite3.Connection, *, namespace: str,
     return row is not None
 
 
-def source_ref_exists(conn: sqlite3.Connection, *, source_ref: str) -> bool:
-    """Return whether a live ``lesson`` row carries this source_ref (#163).
+def source_ref_exists(conn: sqlite3.Connection, *, source_ref: str,
+                      namespace: str | None = None) -> bool:
+    """Find live lessons, optionally restricted to a reflection namespace.
 
-    The provider-mode ``pre_verify`` callback probes this through
-    ``store.py source-ref-exists`` rather than opening SQLite itself.  Unlike
-    ``source_exists`` the check is deliberately namespace-agnostic (the
-    provider resolves its namespace for recall, but a captured lesson from
-    any namespace for the same session still proves the reflection happened)
-    and lesson-only: convention/observation rows must not suppress the
-    continue nudge.
+    Provider pre-verification accepts a lesson from any namespace. Stop
+    reflection supplies its own namespace so another project cannot silence
+    a local prompt. Non-lesson rows never count in either case.
     """
-    row = conn.execute(
+    query = (
         "SELECT 1 FROM memory WHERE type = 'lesson' AND source_ref = ? "
-        "AND superseded_at IS NULL LIMIT 1",
-        (source_ref,),
-    ).fetchone()
-    return row is not None
+        "AND superseded_at IS NULL"
+    )
+    params = (source_ref,)
+    if namespace is not None:
+        query += " AND namespace = ?"
+        params += (namespace,)
+    return conn.execute(query + " LIMIT 1", params).fetchone() is not None
 
 
 def _sidecar(store, suffix):
@@ -71,7 +69,7 @@ def _file_identity(store):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _read_source(store, source_ref, namespace, *, immutable):
+def _read_source(store, source_ref, namespace, *, immutable, lesson_only=False):
     deadline = monotonic() + _QUERY_SECONDS
     uri = store.as_uri() + "?mode=ro"
     if immutable:
@@ -79,8 +77,8 @@ def _read_source(store, source_ref, namespace, *, immutable):
     with closing(sqlite3.connect(uri, uri=True, timeout=_BUSY_SECONDS)) as conn:
         conn.set_progress_handler(lambda: int(monotonic() >= deadline), 1000)
         conn.execute("PRAGMA query_only=1")
-        if namespace is None:
-            exists = source_ref_exists(conn, source_ref=source_ref)
+        if lesson_only or namespace is None:
+            exists = source_ref_exists(conn, source_ref=source_ref, namespace=namespace)
         else:
             exists = source_exists(conn, namespace=namespace, source_ref=source_ref)
     if monotonic() >= deadline:
@@ -98,10 +96,11 @@ def _worker_interpreter():
     return interpreter
 
 
-def _live_wal_lookup(store, source_ref, namespace):
+def _live_wal_lookup(store, source_ref, namespace, *, lesson_only=False):
     deadline = monotonic() + _WORKER_SECONDS
     argv = [str(_worker_interpreter()), "-I", "-S", "-B",
-            str(Path(__file__).resolve()), str(store), source_ref]
+            str(Path(__file__).resolve()), str(store), source_ref,
+            "lesson" if lesson_only else "any"]
     if namespace is not None:
         argv.append(namespace)
     # The child never reads operator input or writes output. Closing this
@@ -130,11 +129,10 @@ def _live_wal_lookup(store, source_ref, namespace):
     return code == _PRESENT
 
 
-def lookup_source(store, *, source_ref, namespace=None):
-    """Read one source predicate without creating or modifying the database."""
+def lookup_source(store, *, source_ref, namespace=None, lesson_only=False):
+    """Read a source predicate from the caller's validated, resolved store."""
     from storelib.readonly import _is_wal_store
 
-    store = store.resolve(strict=True)
     wal = _sidecar(store, "-wal")
     journal = _sidecar(store, "-journal")
     if _sidecar_stat(journal) is not None:
@@ -143,7 +141,7 @@ def lookup_source(store, *, source_ref, namespace=None):
     if wal_info is not None:
         if not S_ISREG(wal_info.st_mode):
             raise OSError("Source lookup encountered an invalid WAL")
-        return _live_wal_lookup(store, source_ref, namespace)
+        return _live_wal_lookup(store, source_ref, namespace, lesson_only=lesson_only)
 
     identity = _file_identity(store)
     wal_mode = _is_wal_store(store)
@@ -152,7 +150,9 @@ def lookup_source(store, *, source_ref, namespace=None):
 
     # Open a quiet WAL store without materializing sidecars. With rollback
     # journaling, a normal read-only open also observes an exclusive lock.
-    exists = _read_source(store, source_ref, namespace, immutable=wal_mode)
+    exists = _read_source(
+        store, source_ref, namespace, immutable=wal_mode, lesson_only=lesson_only,
+    )
     if _sidecar_stat(wal) is not None or _sidecar_stat(journal) is not None:
         raise OSError("SQLite journal state changed during source lookup")
     if _file_identity(store) != identity:
@@ -172,7 +172,8 @@ def _worker_main():
     try:
         store = Path(sys.argv[1])
         source_ref = sys.argv[2]
-        namespace = sys.argv[3] if len(sys.argv) == 4 else None
+        lesson_only = sys.argv[3] == "lesson"
+        namespace = sys.argv[4] if len(sys.argv) == 5 else None
         journal = _sidecar(store, "-journal")
         if _sidecar_stat(journal) is not None:
             return _UNAVAILABLE
@@ -189,7 +190,9 @@ def _worker_main():
         # recovery, but a nonempty file needs to identify itself as a WAL.
         if header and (len(header) != 32 or int.from_bytes(header[:4], "big") not in (0x377F0682, 0x377F0683)):
             return _UNAVAILABLE
-        exists = _read_source(store, source_ref, namespace, immutable=False)
+        exists = _read_source(
+            store, source_ref, namespace, immutable=False, lesson_only=lesson_only,
+        )
         if _sidecar_stat(journal) is not None:
             return _UNAVAILABLE
     except (OSError, sqlite3.Error, ValueError):

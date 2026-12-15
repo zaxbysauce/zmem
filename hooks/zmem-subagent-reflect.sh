@@ -438,10 +438,10 @@ if count == 0 and not rej_msg:
 
 # 3. Skip if a lesson was already captured for THIS subagent (per-subagent key).
 #    The query stays behind store.py; this adapter never opens the memory DB.
-def source_exists():
+def captured_lesson_exists():
     try:
         result = subprocess.run(
-            [sys.executable, store_py, "source-exists",
+            [sys.executable, store_py, "source-ref-exists",
              "--namespace", ns, "--source-ref", source_ref, "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=10, check=False,
@@ -453,7 +453,7 @@ def source_exists():
     except Exception:
         return False
 
-lesson_exists = source_exists()
+lesson_exists = captured_lesson_exists()
 if lesson_exists:
     emit({})
 

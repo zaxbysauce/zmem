@@ -10,7 +10,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - Source lookups used by capture and Hermes can read committed SQLite WAL
-  rows with a bounded wait (#669). Quiet stores stay sidecar-free.
+  rows with a bounded wait (#669). Stable, quiet stores stay sidecar-free.
+  Reflection hooks only skip when a lesson exists in their own namespace.
+  Lookups against an exclusively locked rollback-journal store exit 1 with
+  no Boolean result. Reflection continues with its usual eligibility checks
+  and Hermes proceeds without a confirmed prior lesson.
 
 - Knowledge captures verify generated embeddings against an existing vector
   index before commit. If that index cannot load, capture, advance and relink

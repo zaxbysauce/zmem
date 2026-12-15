@@ -5803,6 +5803,7 @@ def main():
     p_source_ref_exists.add_argument("--source-ref", dest="source_ref",
                                      required=True,
                                      help="Exact source_ref to check")
+    p_source_ref_exists.add_argument("--namespace", help="restrict the lesson check to this namespace")
     p_source_ref_exists.add_argument("--json", dest="json", action="store_true",
                                      default=False,
                                      help="emit a machine-readable result")
@@ -7296,11 +7297,15 @@ def main():
         try:
             exists = False
             if STORE_PATH.is_file():
+                store = STORE_PATH.resolve(strict=True)
                 if _schema_host is not None:
                     _schema_host.assert_local_fs(STORE_PATH.parent)
-                namespace = args.namespace if args.cmd == "source-exists" else None
+                    if store.parent != STORE_PATH.parent:
+                        _schema_host.assert_local_fs(store.parent)
                 exists = lookup_source(
-                    STORE_PATH, source_ref=args.source_ref, namespace=namespace)
+                    store, source_ref=args.source_ref, namespace=args.namespace,
+                    lesson_only=args.cmd == "source-ref-exists",
+                )
         except Exception:
             print(f"[zmem] {args.cmd} failed", file=sys.stderr)
             sys.exit(1)
