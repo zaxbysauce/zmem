@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import CancelledError
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 from psycopg import sql
@@ -45,9 +46,6 @@ def check_settlement_deadline():
     finally:
         workers.shutdown(wait=True, cancel_futures=True)
 
-    authority = PostgresPassiveAuthority.__new__(PostgresPassiveAuthority)
-    authority._slots = threading.BoundedSemaphore(1)
-    authority._executor = _DaemonWorkQueue(workers=1, capacity=2)
     entered = threading.Event()
     release = threading.Event()
 
@@ -57,16 +55,26 @@ def check_settlement_deadline():
             raise RuntimeError("settlement test worker timed out")
         return {"status": "committed"}
 
-    authority._execute = slow_operation
-
     class Pool:
         def __init__(self):
+            self.opened = False
             self.closed_with_timeout = None
+
+        def open(self):
+            self.opened = True
 
         def close(self, timeout):
             self.closed_with_timeout = timeout
 
-    authority._pool = Pool()
+    pool = Pool()
+    executor = _DaemonWorkQueue(workers=1, capacity=2)
+    with patch("psycopg_pool.ConnectionPool", return_value=pool), patch(
+        "postgres_passive._DaemonWorkQueue", return_value=executor,
+    ):
+        authority = PostgresPassiveAuthority("dbname=fixture", writer=True)
+    assert pool.opened
+    authority._slots = threading.BoundedSemaphore(1)
+    authority._execute = slow_operation
 
     async def verify_durable_routing():
         calls = []
