@@ -20,14 +20,19 @@ jobs:
           - suite: model-absent
             script: run-model-absent.sh
             timeout: 240
+            suite-timeout: 210
           - suite: embeddings
             script: run-embeddings.sh
             timeout: 30
+            suite-timeout: 15
     env:
       PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
       RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
       PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
       GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      TEST_CONTAINER: zmem-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
+      TEST_IMAGE: zmem-ci:${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.suite }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,41 +47,80 @@ jobs:
         shell: powershell
         run: scripts/ci/windows-container/Initialize-ColdDocker.ps1 -BaseImage 'python:3.11-windowsservercore-ltsc2022@sha256:41bf6a86f0d715874bf32fa4aa1bebac02f49c999d29f6d74741a90c041ebb4f'
       - name: Build the pinned test image
+        timeout-minutes: 12
         shell: powershell
         run: |
-          docker build --isolation process --no-cache -t zmem-ci:${{ github.run_id }}-${{ matrix.suite }} -f scripts/ci/windows-container/Dockerfile .
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          docker build --isolation process --memory 4g --no-cache -t $env:TEST_IMAGE -f scripts/ci/windows-container/Dockerfile .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run the documented suite in the container
+        timeout-minutes: ${{ matrix.suite-timeout }}
         shell: powershell
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
           $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence\windows-container\${{ matrix.suite }}'
-          New-Item -ItemType Directory -Force $evidence | Out-Null
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
           $mount = "type=bind,source=$evidence,target=C:\evidence"
           $dockerArgs = @(
-            'run', '--rm', '--isolation', 'process', '--mount', $mount,
+            'run', '--detach', '--name', $env:TEST_CONTAINER,
+            '--isolation', 'process', '--memory', '4g', '--cpu-count', '2',
+            '--log-driver', 'json-file', '--log-opt', 'max-size=4m', '--log-opt', 'max-file=2',
+            '--mount', $mount,
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
             '-e', 'CI=true', '-e', 'GITHUB_ACTIONS=true',
-            'zmem-ci:${{ github.run_id }}-${{ matrix.suite }}',
+            $env:TEST_IMAGE,
             'C:\Tools\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
           )
+          docker @dockerArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $nativeExit = docker wait $env:TEST_CONTAINER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $code = 0
+          if (-not [int]::TryParse([string]$nativeExit, [ref]$code)) { throw 'Docker did not return a native exit code' }
           $outLog = Join-Path $evidence 'container-output.log'
           $errLog = Join-Path $evidence 'container-stderr.log'
-          Write-Host "EAP-before=$ErrorActionPreference PID=$PID PSCommandPath=$PSCommandPath"
-          $proc = Start-Process -FilePath 'docker' -ArgumentList $dockerArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
-          $code = $proc.ExitCode
-          Write-Host "native_exit=$code out_bytes=$((Get-Item $outLog -ErrorAction SilentlyContinue).Length) err_bytes=$((Get-Item $errLog -ErrorAction SilentlyContinue).Length)"
-          if (Test-Path $outLog) { Get-Content -LiteralPath $outLog }
-          if (Test-Path $errLog) { Get-Content -LiteralPath $errLog }
+          $logArgs = @('logs', $env:TEST_CONTAINER)
+          $logs = Start-Process -FilePath 'docker' -ArgumentList $logArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          if ($logs.ExitCode -ne 0) { throw "Docker log collection failed ($($logs.ExitCode))" }
+          Write-Host "native_exit=$code out_bytes=$((Get-Item -LiteralPath $outLog).Length) err_bytes=$((Get-Item -LiteralPath $errLog).Length)"
           @{
             suite = '${{ matrix.suite }}'
             commit = '${{ github.sha }}'
+            pr_head = $env:PR_HEAD_SHA
             run_id = '${{ github.run_id }}'
             run_attempt = '${{ github.run_attempt }}'
             native_exit_code = $code
             status = $(if ($code -eq 0) { 'passed' } else { 'failed' })
-          } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidence 'native-exit.json')
+          } | ConvertTo-Json -WarningAction Stop | Set-Content -Encoding UTF8 (Join-Path $evidence 'native-exit.json')
           if ($code -ne 0) { exit $code }
+      - name: Remove and verify the owned test container and image
+        if: always()
+        timeout-minutes: 2
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $names = docker ps -a --format '{{.Names}}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($names -contains $env:TEST_CONTAINER) {
+            docker rm -f $env:TEST_CONTAINER
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $names = docker ps -a --format '{{.Names}}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($names -contains $env:TEST_CONTAINER) { throw 'Owned Docker container still exists after cleanup' }
+          $image = docker image ls --quiet $env:TEST_IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($image) {
+            docker image rm $env:TEST_IMAGE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $image = docker image ls --quiet $env:TEST_IMAGE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($image) { throw 'Owned Docker image still exists after cleanup' }
       - name: Publish native receipts and eval reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
