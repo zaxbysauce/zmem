@@ -62,6 +62,7 @@ NO_EFFECT_DISPOSITIONS = {
     "ZMEM_RECALL_REUSE_OBSERVE": "reuse-layer self-control",
     "ZMEM_RECALL_REUSE_TTL_S": "reuse-layer self-control",
     "ZMEM_RECALL_REUSE_REFRESH": "reuse-layer self-control",
+    "ZMEM_MCP_RESTRICT_RECALL_DIAGNOSTICS": "diagnostic recall bypasses reuse",
     "ZMEM_SESSION": "session token feeds the keyed session component",
     "ZMEM_SESSION_ID": "session token feeds the keyed session component",
     "ZMEM_MODEL_URL": "download source only (autodownload off on reads)",
