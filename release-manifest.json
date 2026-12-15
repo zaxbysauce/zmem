@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "81254d7ba8ff016332a60de00d0c9bc526568b82b75d3905a38fa456eb43f901",
+  "digest": "33c449d139ec7aeab3c5ea68203e4ad7f0d709e8c6fe81bde7658f3b212d363c",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -160,7 +160,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "e8bb65f82a5b57bc9a5c0a36942380b1ab31a1192a449346b340ff05f982e253",
-    "skills/memory/scripts/storelib/cli.py": "9b1442e362919f4a25208c946b366baee1dc6299bdc0110b819fb71fafee8cda",
+    "skills/memory/scripts/storelib/cli.py": "b3954b09ca164f44303e62a7b6c4f0a65dcb7f5b0cf03e7a9334b6d2417d370f",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/correction.py": "78419fb8fe0a8b98803971da283f2454e4e3d026d68de60d37aaa45a2bdee18d",
@@ -224,8 +224,8 @@
     "skills/memory/scripts/storelib/subject.py": "7325182a1cc4b2d3549a500f1254ab889391573c2af79470ba56886c2b3f307a",
     "skills/memory/scripts/storelib/sync.py": "5ecb40024384e6d39e3315f9ae9c4baa8630a7c00315358d4234d728638bd2a4",
     "skills/memory/scripts/storelib/temporal.py": "d687472bdc4d11b83f8ca248b0fecd3f21316397ac706d6b6cb82fcbedeab70c",
-    "skills/memory/scripts/storelib/training.py": "5924f251bc41cf96098a7e9ff6f708c3188bfc649d9fd4b39cd9495955b2e5ff",
-    "skills/memory/scripts/storelib/training_capture.py": "8b5c744ceb4e9e64ff8b8edd05c14c4273f7ef4b2f2282bcf21de52af0293873",
+    "skills/memory/scripts/storelib/training.py": "16f5ecbe17d1a78e29763d9107408013943a1565ffb0c62a445ada4f64157c04",
+    "skills/memory/scripts/storelib/training_capture.py": "633e8ec5f50a94b1f635774f4222ad2f026e73722b882883e07d2c109e612181",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
     "skills/memory/scripts/storelib/write.py": "3fc318649ec56c6f6ce1044b3a2cddad7524f9a2eccce993feab4f3e7c7f4229",

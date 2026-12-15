@@ -4956,8 +4956,11 @@ def main():
         "--input", required=True,
         help="reviewed JSON delivery payload; host observations do not authorize export",
     )
-    p_capture_ack = _add_parser("capture-training-acknowledge",
-                                help="record a trusted local delivery acknowledgement")
+    p_capture_ack = _add_parser(
+        "capture-training-acknowledge",
+        help="record a trusted local delivery acknowledgement",
+        description="Record or replay an acknowledgement and report current capture consent.",
+    )
     p_capture_ack.add_argument(
         "--input", required=True,
         help="reviewed JSON acknowledgement payload for a delivery snapshot",
@@ -7949,6 +7952,9 @@ def main():
                     "capture_id": capture_id,
                     "delivery_snapshot_id": payload.get("delivery_snapshot_id"),
                     "state": capture["state"],
+                    "replayed": capture["replayed"],
+                    "historical_acknowledgement": capture["historical_acknowledgement"],
+                    "current_consent": capture["current_consent"],
                 }, sort_keys=True))
             except (ValueError, TrainingCaptureConflict, CaptureBusyError, OSError,
                     json.JSONDecodeError) as exc:
@@ -8050,7 +8056,7 @@ def main():
                     quarantine_raw=args.quarantine_raw,
                 )
                 print(json.dumps(result, sort_keys=True))
-            except (ImportError, TrainingExportError, ValueError, OSError) as exc:
+            except (ImportError, TrainingExportError, ValueError, OSError, sqlite3.OperationalError) as exc:
                 print(str(exc), file=sys.stderr)
                 sys.exit(1)
         elif args.cmd == "hermes-convention":
