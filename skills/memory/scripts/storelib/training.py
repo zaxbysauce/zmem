@@ -1461,17 +1461,33 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                         "training source changed after snapshot binding; retry with a new snapshot_id"
                     )
                 destination.mkdir(parents=True, exist_ok=True)
-                # A prior manifest is a completion marker for the previous
-                # generation.  Remove it before replacing any data file so a
-                # failed rerun cannot leave old metadata advertising new files.
+                # Hide the previous completion marker before changing public
+                # artifacts. Keep it available in case detaching quarantine fails
+                # before any public artifact changes.
                 old_manifest = destination / "manifest.json"
-                if old_manifest.exists():
-                    old_manifest.unlink()
+                prior_manifest = staging / "prior-manifest.json"
+                had_manifest = old_manifest.exists()
+                if had_manifest:
+                    if old_manifest.is_dir() and not old_manifest.is_symlink():
+                        raise IsADirectoryError(old_manifest)
+                    os.replace(old_manifest, prior_manifest)
                 qdest = destination / "quarantine"
-                if os.path.lexists(qdest):
-                    # Detach the prior tree with one rename. Recursive cleanup
-                    # in the outer finally runs after writer admission ends.
-                    os.replace(qdest, staging / "prior-quarantine")
+                try:
+                    if os.path.lexists(qdest):
+                        # Recursive staging cleanup runs after writer admission.
+                        try:
+                            os.replace(qdest, staging / "prior-quarantine")
+                        except PermissionError as detach_error:
+                            # Cross-parent rename may require write access to
+                            # the directory. Removing an empty one does not.
+                            try:
+                                qdest.rmdir()
+                            except OSError as removal_error:
+                                raise detach_error from removal_error
+                except OSError:
+                    if had_manifest:
+                        os.replace(prior_manifest, old_manifest)
+                    raise
                 stale_quarantine_manifest = destination / "quarantine-manifest.json"
                 if stale_quarantine_manifest.exists():
                     stale_quarantine_manifest.unlink()

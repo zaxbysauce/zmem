@@ -1,6 +1,7 @@
 """Additional consent checks for publication after durable snapshot binding."""
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from contextlib import closing
+import json
 from pathlib import Path
 import shutil
 import sqlite3
@@ -143,7 +144,7 @@ def test_old_quarantine_cleanup_does_not_hold_sqlite_writer_admission():
         assert list(case._path_root.glob(".training-staging-*")) == []
 
 
-def test_quarantine_detach_failure_keeps_prior_tree_and_releases_writer_lock():
+def test_quarantine_detach_failure_preserves_previous_generation():
     with _fixture(export_fixtures.TrainingExporterTests) as case:
         case._seed_capture(capture_id=str(UUID(int=20)))
         database = case._path_root / "detach-failure.sqlite"
@@ -167,31 +168,59 @@ def test_quarantine_detach_failure_keeps_prior_tree_and_releases_writer_lock():
         previous_files = {
             path.relative_to(destination): path.read_bytes()
             for path in destination.rglob("*")
-            if path.is_file() and path.name != "manifest.json"
+            if path.is_file()
         }
         original_replace = exporter.os.replace
 
         def fail_prior_detach(source, target):
             if Path(source) == destination / "quarantine" and Path(target).name == "prior-quarantine":
-                raise OSError("injected quarantine detach failure")
+                raise PermissionError("injected quarantine detach failure")
             return original_replace(source, target)
 
         with closing(sqlite3.connect(database, timeout=2)) as store:
             store.row_factory = sqlite3.Row
             with patch.object(exporter.os, "replace", side_effect=fail_prior_detach):
-                with unittest.TestCase().assertRaisesRegex(OSError, "injected quarantine detach failure"):
+                with unittest.TestCase().assertRaisesRegex(PermissionError, "injected quarantine detach failure"):
                     write(store, "next")
             assert not store.in_transaction
             with closing(sqlite3.connect(database, timeout=1)) as other:
                 other.execute("BEGIN IMMEDIATE")
                 other.rollback()
-            assert not (destination / "manifest.json").exists()
             assert {
                 path.relative_to(destination): path.read_bytes()
                 for path in destination.rglob("*")
-                if path.is_file() and path.name != "manifest.json"
+                if path.is_file()
             } == previous_files
             assert list(case._path_root.glob(".training-staging-*")) == []
+
+
+def test_permission_denied_detach_can_replace_empty_quarantine():
+    with _fixture(export_fixtures.TrainingExporterTests) as case:
+        case._seed_capture(capture_id=str(UUID(int=21)))
+        destination = case._path_root / "dataset"
+
+        def write(snapshot_id):
+            return exporter.write_training_views(
+                case.conn, out_dir=str(destination), namespace="project:demo",
+                snapshot_id=snapshot_id, reviewer_confirmed=True,
+            )
+
+        write("previous")
+        quarantine = destination / "quarantine"
+        quarantine.mkdir()
+        original_replace = exporter.os.replace
+
+        def deny_prior_detach(source, target):
+            if Path(source) == quarantine:
+                raise PermissionError("injected quarantine detach failure")
+            return original_replace(source, target)
+
+        with patch.object(exporter.os, "replace", side_effect=deny_prior_detach):
+            write("next")
+
+        assert not quarantine.exists()
+        manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["snapshot_id"] == "next"
 
 
 if __name__ == "__main__":
@@ -199,6 +228,7 @@ if __name__ == "__main__":
         test_metadata_only_acknowledgement_does_not_confer_consent,
         test_revocation_after_snapshot_binding_preserves_previous_generation,
         test_old_quarantine_cleanup_does_not_hold_sqlite_writer_admission,
-        test_quarantine_detach_failure_keeps_prior_tree_and_releases_writer_lock,
+        test_quarantine_detach_failure_preserves_previous_generation,
+        test_permission_denied_detach_can_replace_empty_quarantine,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
