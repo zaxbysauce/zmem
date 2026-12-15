@@ -703,6 +703,7 @@ def _vec_knn_in_namespace(
     k: int,
     overfetch: int | None = None,
     k_cap: int = 500,
+    on_error=None,
 ) -> list[tuple[str, float]]:
     """Shared namespace-aware vec0 KNN for recall + dedup (issue #58, 3.1).
 
@@ -781,6 +782,8 @@ def _vec_knn_in_namespace(
             [embedding, raw_k, *ns_params],
         ).fetchall()
     except sqlite3.OperationalError:
+        if on_error is not None:
+            on_error()
         return []
     return [(r["memory_id"], r["distance"]) for r in rows[:k]]
 

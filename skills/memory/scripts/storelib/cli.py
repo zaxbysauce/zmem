@@ -3735,7 +3735,7 @@ _BOUNDED_RECALL_FIELDS = (
     "evidence_ids", "evidence_ids_truncated", "evidence_available",
     "link_relation", "link_score", "link_of", "unfold_of", "unfold_hop",
     "contested_link", "tier",
-    "withheld_for_secret", "entities",
+    "withheld_for_secret", "entities", "support", "provenance",
 )
 
 
@@ -3745,6 +3745,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
     from storelib import response_budget
     from storelib.recall_reuse import config_fingerprint
 
+    diagnostics = getattr(args, "diagnostics", False)
     options = response_budget.BudgetOptions(
         limit=args.limit,
         max_total_rows=args.max_total_rows if args.max_total_rows is not None else 100,
@@ -3801,6 +3802,8 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         scoped_arguments = {
             name: getattr(args, name, None) for name in option_names
         }
+        if diagnostics:
+            scoped_arguments["diagnostics"] = True
         if args.cmd == "recall":
             scoped_arguments["global_limit"] = min(
                 scoped_arguments["global_limit"], _BOUNDED_GLOBAL_CANDIDATE_LIMIT
@@ -3846,6 +3849,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
             try:
                 recall_memory(
                     conn, query=args.query, namespace=args.namespace, scopes=scopes,
+                    **({"diagnostics": True} if diagnostics else {}),
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)
                         if args.authorized_namespace else None),
@@ -3902,6 +3906,8 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                    else None)
         page_context = dict(operation=args.cmd, scope=scope, identity=identity,
                             now=now, ranking_time=ranking_time, measure=measure)
+        if args.cmd == "recall" and diagnostics:
+            page_context["diagnostics"] = capture["diagnostics"]
         if args.cmd == "list":
             result = response_budget.render_page_stream(
                 candidates, options, seek_factory=seek_candidates, **page_context,
@@ -4099,6 +4105,8 @@ def main():
     )
     p_recall.add_argument("--limit", type=nonnegative_int, default=5)
     p_recall.add_argument("--json", action="store_true")
+    p_recall.add_argument("--diagnostics", action="store_true",
+                          help="include retrieval and evidence diagnostics in JSON")
     p_recall.add_argument("--hybrid", action="store_true",
                           help="explicit hybrid BM25+vector recall (alias; hybrid is the "
                                "default when embeddings are available — use --no-hybrid to "
@@ -6202,6 +6210,11 @@ def main():
                     ]
 
     args = ap.parse_args(parse_argv)
+    if args.cmd == "recall" and args.diagnostics:
+        if not args.json:
+            p_recall.error("--diagnostics requires --json")
+        if args.for_injection:
+            p_recall.error("--diagnostics is unavailable for injection recall")
     conditional_update = args.cmd == "update" and (
         args.expected_revision is not None or args.operation_id is not None
     )
@@ -8529,6 +8542,7 @@ def main():
             else:
                 _read_cli_or_report_value_error(
                     recall_memory, conn, query=args.query, namespace=args.namespace,
+                    **({"diagnostics": True} if args.diagnostics else {}),
                     scopes=scoped_cli_scopes,
                     _authorized_namespaces=(
                         frozenset(args.authorized_namespace)
