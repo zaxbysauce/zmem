@@ -109,7 +109,8 @@ def _check_link_target_parent(path: Path) -> None:
         if not parent.is_dir():
             raise ScorecardError(f"scorecard output link target parent is not a directory: {path}")
         current = parent / target_path.name
-    raise ScorecardError(f"too many links in scorecard path: {path}")
+    if current.is_symlink():
+        raise ScorecardError(f"too many links in scorecard path: {path}")
 
 
 def validate_paths(args, inputs, *, extra_output_attrs=()):
@@ -311,6 +312,7 @@ class OutputFile:
     path: Path
     data: bytes
     create_parents: bool = False
+    retain_mode: bool = False
 
 
 @dataclass(frozen=True)
@@ -423,7 +425,7 @@ def publish_outputs(outputs: list[OutputFile]) -> None:
                 stream.write(output.data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if existing is not None and stat.S_ISREG(existing.st_mode):
+            if output.retain_mode and existing is not None and stat.S_ISREG(existing.st_mode):
                 item.payload.chmod(stat.S_IMODE(existing.st_mode))
 
         installation_started = True

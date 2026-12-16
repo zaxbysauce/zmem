@@ -22,6 +22,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   references can lead to one fresh capture under the new key. Closeout
   attributes versioned references to the full session ID.
 
+- Scorecard output files use atomic per-file replacement. Recoverable injection
+  or replay write failures, and invalid comparison baselines, leave requested
+  output files unchanged (#663).
+
 ## [0.172.0](https://github.com/zaxbysauce/zmem/compare/v0.171.1...v0.172.0) (2026-12-15)
 
 
@@ -30,9 +34,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 * **eval:** add versioned evidence scorecards ([#658](https://github.com/zaxbysauce/zmem/issues/658)) ([87a9b1d](https://github.com/zaxbysauce/zmem/commit/87a9b1d95b664766937763162bdec3000adb2f39))
   Scorecards are opt-in and record explicit evidence coverage, rendered support,
   comparable input fingerprints, and local score rows (#621).
-  Scorecard outputs use atomic per-file replacement. Recoverable injection or
-  replay write failures, and invalid comparison baselines, leave the requested
-  output files unchanged (#663).
 * **memory:** add a scoped PostgreSQL embedding census ([#660](https://github.com/zaxbysauce/zmem/issues/660)) ([51e1dd6](https://github.com/zaxbysauce/zmem/commit/51e1dd627b30297997ab3991cf96f9f185aaaf54))
 * **memory:** explain recall support and evidence ([#619](https://github.com/zaxbysauce/zmem/issues/619)) ([#667](https://github.com/zaxbysauce/zmem/issues/667)) ([4964195](https://github.com/zaxbysauce/zmem/commit/49641958f4240466ba7d4472c75b9b7a134abf49))
   Explicit JSON recall can report which retrieval lanes ran, whether a row has

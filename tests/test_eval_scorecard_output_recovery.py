@@ -341,6 +341,32 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             self.assertEqual(target.read_bytes(), old)
             self.assertEqual(list(d.glob(".scorecard-*")), [])
 
+    @unittest.skipIf(os.name == "nt", "POSIX symlink chain boundary")
+    def test_injection_report_accepts_exactly_40_links(self):
+        for hops in (40, 41):
+            with self.subTest(hops=hops), tempfile.TemporaryDirectory(prefix="zmem-link-limit-") as raw:
+                d = Path(raw)
+                row, report, target = d / "row", d / "report", d / "target"
+                target.write_bytes(b"old report\n")
+                for n in reversed(range(hops)):
+                    link = report if n == 0 else d / ("hop-%d" % n)
+                    following = target if n == hops - 1 else d / ("hop-%d" % (n + 1))
+                    try:
+                        link.symlink_to(following.name)
+                    except OSError as exc:
+                        self.skipTest("file symlinks unavailable: %s" % exc)
+                code, diagnostic = self.run_plain("inject", d, row, report)
+                if hops == 40:
+                    self.assertEqual(code, 0, diagnostic)
+                    self.assertTrue(row.is_file())
+                    self.assertTrue(report.is_symlink())
+                    self.assertIn("scorecard", json.loads(target.read_text(encoding="utf-8")))
+                else:
+                    self.assertNotEqual(code, 0, diagnostic)
+                    self.assertFalse(row.exists())
+                    self.assertEqual(target.read_bytes(), b"old report\n")
+                self.assertEqual(list(d.glob(".scorecard-*")), [])
+
     def test_replay_raw_input_route_through_row_link_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="zmem-replay-input-chain-") as raw:
             d = Path(raw)
@@ -438,12 +464,16 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             row, report, profile = d / "row", d / "report", d / "profile"
             old = b"old report\n" + (b"complete-copy-check" * 8192)
             report.write_bytes(old)
+            if os.name != "nt":
+                report.chmod(0o640)
             code, diagnostic = self.run_plain("inject", d, row, report,
                                                "--profile-json-out", str(profile),
                                                driver=COPY_ROLLBACK_DRIVER)
             self.assertEqual(code, 2, diagnostic)
             self.assertIn("injected profile install failure", diagnostic)
             self.assertEqual(report.read_bytes(), old)
+            if os.name != "nt":
+                self.assertEqual(report.stat().st_mode & 0o777, 0o640)
             self.assertFalse(row.exists())
             self.assertFalse(profile.exists())
             self.assertEqual(list(d.glob(".scorecard-*")), [])
@@ -494,7 +524,8 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             self.assertEqual(code, 0, diagnostic)
             self.assertTrue(report.is_file())
             self.assertNotEqual(row.read_bytes(), b"previous row\n")
-            self.assertEqual(row.stat().st_mode & 0o777, 0o444)
+            # The prior row writer replaced with a private temporary file.
+            self.assertEqual(row.stat().st_mode & 0o777, 0o600)
 
     def test_existing_injection_report_rejects_hardlinks_without_changes(self):
         with tempfile.TemporaryDirectory(prefix="zmem-hardlink-") as raw:
@@ -680,6 +711,27 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             self.assertEqual(row.stat().st_mode & 0o777, 0o600)
             self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
             self.assertEqual(report.stat().st_mode & 0o777, 0o664)
+
+    @unittest.skipIf(os.name == "nt", "POSIX private writer modes")
+    def test_existing_row_and_replay_report_remain_private(self):
+        for kind in ("inject", "replay"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="zmem-private-mode-") as raw:
+                d = Path(raw)
+                row, report, profile = d / "row", d / "report", d / "profile"
+                for path in (row, report):
+                    path.write_bytes(b"old output\n")
+                    path.chmod(0o644)
+                extra = ()
+                if kind == "inject":
+                    profile.write_bytes(b"old profile\n")
+                    profile.chmod(0o640)
+                    extra = ("--profile-json-out", str(profile))
+                code, diagnostic = self.run_plain(kind, d, row, report, *extra)
+                self.assertEqual(code, 0, diagnostic)
+                self.assertEqual(row.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(report.stat().st_mode & 0o777, 0o644 if kind == "inject" else 0o600)
+                if kind == "inject":
+                    self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
 
     @unittest.skipIf(os.name == "nt", "POSIX non-regular sink")
     def test_injection_rejects_special_report_sink(self):
