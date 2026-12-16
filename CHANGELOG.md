@@ -7,18 +7,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Features
-
-- Add an opt-in Windows DirectML backend for managed embeddings and
-  reranking, validated on NVIDIA RTX A1000 without changing model-space identity.
-
 ### Fixed
 
-- The DirectML runtime selector no longer imports `managed_provider` at
-  call time. Callers that import `embeddings` and then drop the scripts
-  directory from `sys.path`, such as the host canary and the eval scripts,
-  kept reporting the vector lane as `imports_missing`.
-- Source lookups used by capture and Hermes can read committed SQLite WAL
+- Scorecard output files use atomic per-file replacement. Recoverable injection
+  or replay write failures, and invalid comparison baselines, leave requested
+  output files unchanged (#663).
+
+## [0.173.0](https://github.com/zaxbysauce/zmem/compare/v0.172.0...v0.173.0) (2026-12-16)
+
+
+### Features
+
+* **inference:** add Windows DirectML for managed providers ([#675](https://github.com/zaxbysauce/zmem/issues/675)) ([cf67b90](https://github.com/zaxbysauce/zmem/commit/cf67b9090025a8b2650281f2fdcbd4e7dd80224f))
+  Adds an opt-in Windows DirectML backend for managed embeddings and
+  reranking, validated on NVIDIA RTX A1000 without changing model-space identity.
+
+
+### Bug Fixes
+
+* **cli:** report prefetch acknowledgement failure stages ([#678](https://github.com/zaxbysauce/zmem/issues/678)) ([c6acbd8](https://github.com/zaxbysauce/zmem/commit/c6acbd815da876581ad3f7e6aee7c5c8660fd113))
+* **inference:** import managed_provider eagerly in the DirectML selector ([#681](https://github.com/zaxbysauce/zmem/issues/681)) ([2de5ea8](https://github.com/zaxbysauce/zmem/commit/2de5ea8b3ccc3f0da115f9510a1ff4cb28ba629a))
+  Callers that import `embeddings` and then drop the scripts directory from
+  `sys.path`, such as the host canary and the eval scripts, no longer report
+  the vector lane as `imports_missing`.
+* **sqlite:** read retained WAL in source lookups ([#673](https://github.com/zaxbysauce/zmem/issues/673)) ([20da64b](https://github.com/zaxbysauce/zmem/commit/20da64bd67cafe4d0b874696855fb7761edcb57d))
+  Source lookups used by capture and Hermes can read committed SQLite WAL
   rows with a bounded wait (#669). Stable, quiet stores stay sidecar-free.
   Reflection hooks only skip when a lesson exists in their own namespace.
   Lookups against an exclusively locked rollback-journal store exit 1 with
@@ -30,10 +43,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and translate pending handoffs before rendering them. Historical ambiguous
   references can lead to one fresh capture under the new key. Closeout
   attributes versioned references to the full session ID.
-
-- Scorecard output files use atomic per-file replacement. Recoverable injection
-  or replay write failures, and invalid comparison baselines, leave requested
-  output files unchanged (#663).
 
 ## [0.172.0](https://github.com/zaxbysauce/zmem/compare/v0.171.1...v0.172.0) (2026-12-15)
 
