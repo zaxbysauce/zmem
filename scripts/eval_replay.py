@@ -1261,7 +1261,10 @@ def main() -> int:
             raise ReplayError("replay: input files must be distinct\n")
         out = Path(args.json_out).expanduser().resolve() if args.json_out else None
         if args.scorecard:
-            eval_scorecard.validate_paths(args, [*all_inputs, args.compare_baseline])
+            eval_scorecard.validate_paths(args, [
+                args.store, args.log, *args.transcripts, args.actions_input,
+                *all_inputs, args.compare_baseline,
+            ])
             for extra in (args.scorecard_baseline, args.scorecard_paired, args.scorecard_row_out):
                 if extra and _is_operator_alias(Path(extra).expanduser().resolve(), candidates):
                     raise ReplayError("replay: scorecard path is inside the operator store")

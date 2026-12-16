@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "a6fd97a1456064b9b456e8163994bbd57974e8bca6f21fb8f0d07e8022327a35",
+  "digest": "e81632f78f72ae68b08c26acaed940618609928e0cadbbbead5cd1b1f04ea9fb",
   "files": {
     ".agents/plugins/marketplace.json": "66ffb1854f3079a2afc3070a914121714c08fc0c1c86a45eabf0feaaba7ccf2a",
     ".claude-plugin/marketplace.json": "79f5714964dc3e9fd56d3d073064043d0fab31f2dc382368972dec144d79c442",
@@ -77,9 +77,9 @@
     "scripts/eval_inject_runner.py": "f54ea3d99a37b6ff1721bed72f4fb994725610e19b10937471b3b42b9d1b1b88",
     "scripts/eval_locomo.py": "04e1a6797eaf171747af2836c52d0ac19813b235275c5a049a9133b8c97dd13e",
     "scripts/eval_locomo_store.py": "1c803af0a378e73bfa86885a820287eb550928275c12aaa614a1449406e3e9b9",
-    "scripts/eval_replay.py": "b9ad67dd5e6bfc7d1af16adbd7f58e8771d32bd45ad648c1e753edf3e8d61f5f",
+    "scripts/eval_replay.py": "aada83088435c434eff7d7828a505785135959af877a03320b766407de80aa86",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
-    "scripts/eval_scorecard.py": "5743f1c4700d6a88eef505041e8ea4f65f210f2417e8665f8788b13437c02391",
+    "scripts/eval_scorecard.py": "581b0fea5061bb448bbf9f9e7d9d34e9140b66c27a85d66faa6dbb6fd806bb41",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",
     "scripts/fleet/install-broker.ps1": "36f927878fe8ae4186b8890586cdc3fff050b3560a42dc1e967509b4369b96d2",
     "scripts/fleet/install-broker.sh": "2004815c587ad784b56ac4d0479b9eac11e34a3214e08102fdcf2dcdeb76efb4",

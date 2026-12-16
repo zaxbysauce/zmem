@@ -53,14 +53,10 @@ def _same_file(first, second):
 def _check_output_ancestry(path: Path, others) -> None:
     if not path.is_symlink() or not path.is_dir():
         return
-    target = path.resolve()
     entry = path.parent.resolve() / path.name
     entry_stat = entry.lstat()
     for other in others:
-        resolved = other.resolve()
-        if resolved.is_relative_to(target) or any(
-            parent.resolve() == target for parent in other.parents
-        ) or _traverses_link(other, entry, (entry_stat.st_dev, entry_stat.st_ino)):
+        if _traverses_link(other, entry, (entry_stat.st_dev, entry_stat.st_ino)):
             raise ScorecardError(f"scorecard output directory link {path} contains another requested path: {other}")
 
 
@@ -96,6 +92,24 @@ def _traverses_link(path: Path, link: Path, identity: tuple[int, int]) -> bool:
         else:
             current = candidate
     return False
+
+
+def _check_link_target_parent(path: Path) -> None:
+    """Allow a missing final target, but require every link target parent to exist."""
+    current = path
+    for _ in range(40):
+        if not current.is_symlink():
+            return
+        target = current.readlink()
+        target_path = target if target.is_absolute() else current.parent / target
+        try:
+            parent = target_path.parent.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ScorecardError(f"scorecard output link target parent is unreachable: {path}") from exc
+        if not parent.is_dir():
+            raise ScorecardError(f"scorecard output link target parent is not a directory: {path}")
+        current = parent / target_path.name
+    raise ScorecardError(f"too many links in scorecard path: {path}")
 
 
 def validate_paths(args, inputs, *, extra_output_attrs=()):
@@ -322,7 +336,16 @@ def _output_paths(outputs: list[OutputFile]) -> list[tuple[Path, os.stat_result 
         # entry, and replay resolves its report path before calling us.
         if not output.create_parents:
             _check_output_ancestry(path, (other.path for other in outputs if other is not output))
-        destination = path.resolve() if output.create_parents else path.parent.resolve() / path.name
+        if output.create_parents:
+            if path.is_symlink():
+                _check_link_target_parent(path)
+            destination = path.resolve()
+        else:
+            try:
+                parent = path.parent.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ScorecardError(f"scorecard output parent directory is unreachable: {path.parent}") from exc
+            destination = parent / path.name
         if (not output.create_parents or path.is_symlink()) and not destination.parent.is_dir():
             raise ScorecardError(f"scorecard output parent directory does not exist: {destination.parent}")
         try:
@@ -346,6 +369,11 @@ def _output_paths(outputs: list[OutputFile]) -> list[tuple[Path, os.stat_result 
         destinations.intersection(path.parents) for path in destinations
     ):
         raise ScorecardError("scorecard outputs must be distinct files with separate directory entries")
+    for output in outputs:
+        if output.create_parents:
+            parent = output.path.parent.absolute()
+            if any(ancestor.resolve() in destinations for ancestor in (parent, *parent.parents)):
+                raise ScorecardError("scorecard output parent would occupy another requested file path")
     return paths
 
 
@@ -374,6 +402,7 @@ def publish_outputs(outputs: list[OutputFile]) -> None:
     retained: set[Path] = set()
     recovery_errors = []
     failure = None
+    installation_started = False
     try:
         for output, (destination, existing) in zip(outputs, paths):
             try:
@@ -397,7 +426,15 @@ def publish_outputs(outputs: list[OutputFile]) -> None:
             if existing is not None and stat.S_ISREG(existing.st_mode):
                 item.payload.chmod(stat.S_IMODE(existing.st_mode))
 
+        installation_started = True
         for item in staged:
+            if not item.existed:
+                try:
+                    item.destination.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise OSError(f"scorecard output appeared after staging: {item.destination}")
             os.replace(item.payload, item.destination)
             changed.append(item)
     except OSError as exc:
@@ -414,6 +451,16 @@ def publish_outputs(outputs: list[OutputFile]) -> None:
                     retained.add(item.scratch)
                     detail += f" (recovery file: {item.backup})"
                 recovery_errors.append(detail)
+    except Exception:
+        if not installation_started:
+            for item in staged:
+                try:
+                    item.payload.unlink(missing_ok=True)
+                    item.backup.unlink(missing_ok=True)
+                    item.scratch.rmdir()
+                except OSError as cleanup_error:
+                    print(f"could not clean staged scorecard output {item.scratch}: {cleanup_error}", file=sys.stderr)
+        raise
 
     for item in staged:
         if item.scratch in retained:

@@ -94,6 +94,66 @@ runpy.run_path(script, run_name="__main__")
 '''
 
 
+COPY_ROLLBACK_DRIVER = r'''
+import os, runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+profile = Path(args[args.index("--profile-json-out") + 1])
+real_hardlink, real_replace = Path.hardlink_to, os.replace
+def entry_key(value):
+    path = Path(os.fsdecode(value))
+    return os.path.normcase(os.fspath(path.parent.resolve() / path.name))
+def hardlink_to(path, target):
+    if path.name == "old" and path.parent.name.startswith(".scorecard-"):
+        raise PermissionError("injected hardlink denial")
+    return real_hardlink(path, target)
+def replace(src, dst):
+    if Path(src).name == "new" and entry_key(dst) == entry_key(profile):
+        raise OSError("injected profile install failure")
+    return real_replace(src, dst)
+Path.hardlink_to, os.replace = hardlink_to, replace
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+FRESH_OUTPUT_DRIVER = r'''
+import os, runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+row = Path(args[args.index("--scorecard-row-out") + 1])
+report = Path(args[args.index("--json-out") + 1])
+real_replace = os.replace
+def entry_key(value):
+    path = Path(os.fsdecode(value))
+    return os.path.normcase(os.fspath(path.parent.resolve() / path.name))
+def replace(src, dst):
+    result = real_replace(src, dst)
+    if Path(src).name == "new" and entry_key(dst) == entry_key(row):
+        report.write_bytes(b"appeared during first install\n")
+    return result
+os.replace = replace
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
+RECURSION_DRIVER = r'''
+import runpy, sys
+from pathlib import Path
+script, *args = sys.argv[1:]
+report_parent = Path(args[args.index("--json-out") + 1]).parent
+real_mkdir = Path.mkdir
+def mkdir(path, *a, **kw):
+    if path == report_parent:
+        raise RecursionError("injected parent recursion")
+    return real_mkdir(path, *a, **kw)
+Path.mkdir = mkdir
+sys.argv = [script, *args]
+runpy.run_path(script, run_name="__main__")
+'''
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -244,6 +304,77 @@ class OutputRecoveryAcceptance(unittest.TestCase):
                 self.assertTrue(report.is_symlink())
                 self.assertFalse((outside / "report.json").exists())
 
+    @unittest.skipIf(os.name == "nt", "POSIX directory symlink replacement")
+    def test_report_below_row_link_target_without_traversal_is_allowed(self):
+        for kind in ("inject", "replay"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="zmem-independent-target-") as raw:
+                d = Path(raw)
+                target = d / "target"
+                target.mkdir()
+                row, report = d / "row", target / "report"
+                try:
+                    row.symlink_to(target, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest("directory symlinks unavailable: %s" % exc)
+                code, diagnostic = self.run_plain(kind, d, row, report)
+                self.assertEqual(code, 0, diagnostic)
+                self.assertFalse(row.is_symlink())
+                self.assertEqual(json.loads(row.read_text(encoding="utf-8")),
+                                 json.loads(report.read_text(encoding="utf-8"))["scorecard"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX missing-component symlink traversal")
+    def test_broken_injection_report_link_route_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-broken-report-route-") as raw:
+            d = Path(raw)
+            row, report, target = d / "row", d / "report-link", d / "target"
+            old = b"old target contents\n"
+            target.write_bytes(old)
+            try:
+                report.symlink_to(Path("missing") / ".." / target.name)
+            except OSError as exc:
+                self.skipTest("file symlinks unavailable: %s" % exc)
+            code, diagnostic = self.run_plain("inject", d, row, report)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("link target parent is unreachable", diagnostic)
+            self.assertFalse(row.exists())
+            self.assertTrue(report.is_symlink())
+            self.assertEqual(target.read_bytes(), old)
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    def test_replay_raw_input_route_through_row_link_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-replay-input-chain-") as raw:
+            d = Path(raw)
+            target, outside = d / "target", d / "outside"
+            target.mkdir()
+            outside.mkdir()
+            store = outside / "store.sqlite"
+            store.write_bytes((FIXTURES / "store.sqlite").read_bytes())
+            row, report = d / "row", d / "report"
+            try:
+                row.symlink_to(target, target_is_directory=True)
+                (target / "escape").symlink_to(outside, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest("directory symlinks unavailable: %s" % exc)
+            code, diagnostic = self.run_plain("replay", d, row, report, "--store",
+                                               str(row / "escape" / store.name))
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("contains another requested path", diagnostic)
+            self.assertTrue(row.is_symlink())
+            self.assertFalse(report.exists())
+            self.assertEqual(store.read_bytes(), (FIXTURES / "store.sqlite").read_bytes())
+
+    @unittest.skipIf(os.name == "nt", "POSIX missing-component traversal")
+    def test_missing_component_in_row_parent_is_rejected(self):
+        for kind in ("inject", "replay"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="zmem-row-route-") as raw:
+                d = Path(raw)
+                row, report = d / "missing" / ".." / "row.json", d / "report.json"
+                code, diagnostic = self.run_plain(kind, d, row, report)
+                self.assertEqual(code, 2, diagnostic)
+                self.assertIn("parent directory is unreachable", diagnostic)
+                self.assertFalse((d / "row.json").exists())
+                self.assertFalse(report.exists())
+
     @unittest.skipIf(os.name == "nt", "POSIX permission-bit fixture")
     def test_write_only_existing_injection_report(self):
         with tempfile.TemporaryDirectory(prefix="zmem-writeonly-") as raw:
@@ -299,6 +430,57 @@ class OutputRecoveryAcceptance(unittest.TestCase):
             self.assertTrue(row.is_file())
             self.assertIn("scorecard", json.loads(report.read_text(encoding="utf-8")))
             self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    def test_copy_backup_restores_full_report_after_later_install_failure(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-copy-rollback-") as raw:
+            d = Path(raw)
+            row, report, profile = d / "row", d / "report", d / "profile"
+            old = b"old report\n" + (b"complete-copy-check" * 8192)
+            report.write_bytes(old)
+            code, diagnostic = self.run_plain("inject", d, row, report,
+                                               "--profile-json-out", str(profile),
+                                               driver=COPY_ROLLBACK_DRIVER)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("injected profile install failure", diagnostic)
+            self.assertEqual(report.read_bytes(), old)
+            self.assertFalse(row.exists())
+            self.assertFalse(profile.exists())
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    def test_parent_creation_cannot_occupy_requested_row_path(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-parent-collision-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "row" / ".." / "report.json"
+            code, diagnostic = self.run_plain("inject", d, row, report)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("would occupy another requested file path", diagnostic)
+            self.assertFalse(row.exists())
+            self.assertFalse((d / "report.json").exists())
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    def test_fresh_output_appearing_after_first_install_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-fresh-output-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "report"
+            code, diagnostic = self.run_plain("inject", d, row, report,
+                                               driver=FRESH_OUTPUT_DRIVER)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("appeared after staging", diagnostic)
+            self.assertFalse(row.exists())
+            self.assertEqual(report.read_bytes(), b"appeared during first install\n")
+            self.assertEqual(list(d.glob(".scorecard-*")), [])
+
+    def test_non_os_staging_error_cleans_prior_scratch(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-stage-recursion-") as raw:
+            d = Path(raw)
+            row, report = d / "row", d / "new-parent" / "report"
+            code, diagnostic = self.run_plain("inject", d, row, report,
+                                               driver=RECURSION_DRIVER)
+            self.assertEqual(code, 2, diagnostic)
+            self.assertIn("injected parent recursion", diagnostic)
+            self.assertFalse(row.exists())
+            self.assertFalse(report.exists())
             self.assertEqual(list(d.glob(".scorecard-*")), [])
 
     @unittest.skipIf(os.name == "nt", "POSIX replacement permission fixture")
