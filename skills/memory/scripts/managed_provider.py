@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
@@ -134,6 +134,8 @@ class Backend:
     allow_private_http: bool = False
     timeout_ms: int = 2000
     precision: str | None = None
+    adapter_index: int = 0
+    runtime_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,9 +171,18 @@ def _backend(value):
     if not isinstance(value, dict):
         raise ProviderError("invalid provider backend")
     device = value.get("device")
-    if device in ("cpu", "gpu"):
+    if device in ("cpu", "gpu", "directml"):
         precision = value.get("precision")
         expected_fields = ("device", "model_file", "tokenizer_file")
+        adapter_index = 0
+        runtime_dir = None
+        if device == "directml":
+            if "adapter_index" in value:
+                expected_fields += ("adapter_index",)
+                adapter_index = _integer(value["adapter_index"], 0, 63)
+            if "runtime_dir" in value:
+                expected_fields += ("runtime_dir",)
+                runtime_dir = str(_path(value["runtime_dir"]))
         if precision is not None:
             if device != "gpu" or precision != "f32":
                 raise ProviderError("precision override requires GPU f32")
@@ -179,7 +190,7 @@ def _backend(value):
         _shape(value, expected_fields)
         return Backend(
             device, str(_path(value["model_file"])), str(_path(value["tokenizer_file"])),
-            precision=precision,
+            precision=precision, adapter_index=adapter_index, runtime_dir=runtime_dir,
         )
     if device != "remote":
         raise ProviderError("unknown provider device")
@@ -238,7 +249,30 @@ def _load_config_uncached(path):
     _shape(configuration, ("version", "embedding", "reranking"))
     if type(configuration["version"]) is not int or configuration["version"] != 1:
         raise ProviderError("unknown provider configuration version")
-    return _provider("embedding", configuration["embedding"]), _provider("reranking", configuration["reranking"])
+    providers = _provider("embedding", configuration["embedding"]), _provider("reranking", configuration["reranking"])
+    runtime_dirs = {
+        os.path.normcase(entry.backend.runtime_dir): entry.backend.runtime_dir
+        for entry in providers if entry is not None and entry.backend.runtime_dir is not None
+    }
+    if len(runtime_dirs) > 1:
+        raise ProviderError("DirectML requires a single ONNX Runtime directory per process")
+    if not runtime_dirs:
+        return providers
+
+    # CPU and DirectML share the native ONNX Runtime import. Route all local
+    # ONNX roles, including CPU fallback, through the same distribution.
+    runtime_dir = next(iter(runtime_dirs.values()))
+
+    def bind(backend):
+        if backend is not None and backend.device in ("cpu", "directml"):
+            return replace(backend, runtime_dir=runtime_dir)
+        return backend
+
+    return tuple(
+        replace(entry, backend=bind(entry.backend), fallback=bind(entry.fallback))
+        if entry is not None else None
+        for entry in providers
+    )
 
 
 def configured(family):
@@ -356,13 +390,17 @@ def _execute(space, backend, kind, items):
     else:
         from managed_provider_local import LocalProviderError, run_local
 
+        local_runtime_options = (
+            {"adapter_index": backend.adapter_index, "runtime_dir": backend.runtime_dir}
+            if backend.device == "directml" or backend.runtime_dir is not None else {}
+        )
         try:
             rows = run_local(
                 model_file=backend.model_file, tokenizer_file=backend.tokenizer_file,
                 model_sha256=space.model_sha256, tokenizer_sha256=space.tokenizer_sha256,
                 device=backend.device, max_tokens=space.max_tokens, pooling=space.pooling,
                 dimensions=space.dimensions, kind=kind, inputs=inputs,
-                precision=backend.precision,
+                precision=backend.precision, **local_runtime_options,
             )
         except LocalProviderError:
             raise ProviderError("local provider request failed") from None

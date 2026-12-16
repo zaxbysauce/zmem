@@ -65,6 +65,37 @@ the field keeps the provider's default compile. Consumers on trees without
 this change reject the whole configuration (strict field parsing), so share
 `precision`-carrying configs only with consumers that include it.
 
+### Windows DirectML
+
+Set `device` to `directml` in either or both provider stanzas for Windows
+GPU inference. This path was validated on the NVIDIA RTX A1000 for document
+and query embeddings and reranking. Other DirectML-capable NVIDIA, AMD, or
+Intel adapters must pass enrollment on their own model and driver combination.
+
+Install the optional `onnxruntime-directml` package in the hub's inference
+environment, or use an isolated installation and set `runtime_dir` to the
+absolute directory containing its `onnxruntime` package. Use an isolated
+directory when the existing environment has a different ONNX Runtime build.
+`runtime_dir` selects one ONNX Runtime installation for the process, including
+managed roles and their CPU fallbacks, built-in MiniLM embeddings, and the
+legacy CPU reranker. MiniLM still uses the CPU execution provider. If both managed
+stanzas specify a directory, they must select the same installation. Use a
+dedicated, operator-controlled installation directory. Start inference in a
+process that has not already imported a different ONNX Runtime installation,
+and restart it when changing this setting. Consumers predating DirectML reject
+these backend options.
+`adapter_index` selects the DXGI adapter, accepts 0–63, and defaults to 0.
+On a multi-GPU host, confirm the DXGI adapter index before enabling the provider.
+
+Keep the existing `model_file`, `tokenizer_file`, `space`, and enrollment
+fixture. The OpenVINO-specific `precision` field does not apply. DirectML
+requires an active GPU execution provider and refuses a CPU-only ONNX Runtime
+session. ONNX Runtime can still place individual operations on the CPU. The
+optional zmem CPU fallback remains an explicit, independently enrolled backend.
+Changing just the runtime and adapter preserves model-space identity.
+
+### Runtime-independent inference
+
 For remote inference, set `device` to `remote` and provide `url`,
 `token_env`, `ca_file`, `allow_private_http`, and `timeout_ms`. Use HTTPS
 with the system trust roots or an absolute custom `ca_file`. Keep
@@ -84,6 +115,15 @@ returns JSON with the same `space` and `request_id` and ordered `outputs`.
 Embedding outputs are finite unit-length vectors of the declared dimension.
 Reranking outputs are finite scalar scores. Remote provider telemetry should
 exclude request contents and credentials.
+
+The endpoint contract is independent of the model runtime. For NVIDIA CUDA,
+AMD ROCm, or other deployments, an operator can run a native inference service
+such as PyTorch if it implements this contract and passes the same pinned
+embedding and reranking enrollment fixtures. Select the service independently
+for the two roles. When a model or tokenizer changes, define a new space
+instead of reusing the old fingerprint. DirectML is the built-in Windows
+option; a particular external runtime or GPU is supported only after that
+deployment passes enrollment.
 
 ## Empty store setup
 
