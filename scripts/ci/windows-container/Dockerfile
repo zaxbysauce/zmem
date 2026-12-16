@@ -23,11 +23,12 @@ RUN New-Item -ItemType Directory -Force C:\Tools,C:\src,C:\npm-cache,C:\evidence
     if ((Get-FileHash C:\Tools\7zr.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'abcf64ae1cbafddb5395e4cdd3bdc7e3e0561d54a0c6380e3dd43bdbffe519a2') { throw '7-Zip digest mismatch' }; `
     Invoke-WebRequest -UseBasicParsing 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/PortableGit-2.56.1.2-64-bit.7z.exe' -OutFile C:\Tools\git.7z.exe; `
     if ((Get-FileHash C:\Tools\git.7z.exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne '61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391') { throw 'Portable Git digest mismatch' }; `
-    C:\Tools\7zr.exe x C:\Tools\git.7z.exe -oC:\Tools\Git -y -bd -bb0; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    C:\Tools\7zr.exe x C:\Tools\git.7z.exe '-oC:\Program Files\Git' -y -bd -bb0; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     Remove-Item -LiteralPath C:\Tools\git.7z.exe,C:\Tools\7zr.exe,C:\Tools\node.zip -Force; `
-    C:\Tools\Git\bin\bash.exe --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    & 'C:\Program Files\Git\bin\bash.exe' --version; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     C:\Python\python.exe -m pip install --no-cache-dir --upgrade pip
-RUN $containerPath = 'C:\Python;C:\Tools\node;C:\Tools\Git\cmd;C:\Tools\Git\bin;C:\Tools\Git\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
+# Use the normal Git for Windows path so launcher discovery works without PATH.
+RUN $containerPath = 'C:\Python;C:\Tools\node;C:\Program Files\Git\cmd;C:\Program Files\Git\bin;C:\Program Files\Git\usr\bin;' + $env:PATH; setx /M PATH $containerPath | Out-Null; `
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 WORKDIR C:\src
 COPY hermes-plugin/server/requirements.txt hermes-plugin/server/requirements-embeddings.txt hermes-plugin/server/
@@ -52,4 +53,4 @@ RUN git config --system --add safe.directory C:/src; `
 # user's access, without the broader read access inherited from the drive root.
 ENV TEMP=C:\t TMP=C:\t
 USER ContainerUser
-CMD ["C:\\Tools\\Git\\bin\\bash.exe", "scripts/ci/windows-container/run-model-absent.sh"]
+CMD ["C:\\Program Files\\Git\\bin\\bash.exe", "scripts/ci/windows-container/run-model-absent.sh"]

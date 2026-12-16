@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "1b64de10bcfd00524ec9f473e3393f5760debea5eda9de24d3ae989b7aea0b71",
+  "digest": "e8504219c6e8e13398311cb08a263c999c670cb7dd82140586c9056cef40f232",
   "files": {
     ".agents/plugins/marketplace.json": "fee9f6d12ed2b6ef4812f381723feb59ba79476d847a16615d8956b5de5a2ff5",
     ".claude-plugin/marketplace.json": "79f8859e84434d9e7f102928ff6cf17a96d35096b5d84c49451371610687aeea",
@@ -72,7 +72,7 @@
     "scripts/canary-schema.json": "8b634ff86023a94847be4c595623b03d23588140286f14c3c1933158a9d29fcd",
     "scripts/check_release_please_pr.py": "673ad5b10056471e223fa3a715141cec3328ba2fe1c72e50c6b1d49183b05f13",
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
-    "scripts/ci/windows-container/Dockerfile": "d3deadf839cde880a37532d634a2ef2d159eb91ab8edf337e7982c6c70a8e894",
+    "scripts/ci/windows-container/Dockerfile": "8ecc80dac2fb0759ed7c093943854c92540138ebc46a8b8c03fccc6c22395e9b",
     "scripts/ci/windows-container/Initialize-ColdDocker.ps1": "1591ad9b2bbda1fc8d1e8eee90a15ac6cf123489715283cf6f1c53c8ed74a69f",
     "scripts/ci/windows-container/run-embeddings.sh": "4e1b6c73ec5cf2b9d4ae49274415162973bd7c2c5e655d9a33af885b4f9b892c",
     "scripts/ci/windows-container/run-model-absent.sh": "c409a39969d5defc6c38d585bbd52cae00eb7ed7071133f77f32d53e6df3f41a",
