@@ -2032,6 +2032,11 @@ importing store internals:
 
 `source-exists` prints `{"exists":false}` and exits 0 when the store is absent;
 it opens an existing store read-only and never creates or migrates one.
+It can read committed rows in an existing WAL, including an empty retained
+WAL. SQLite may use its normal WAL and shared-memory coordination for this
+probe and the provider's lesson-only `source-ref-exists` probe. Quiet stores
+stay sidecar-free. If SQLite cannot answer within the lookup budget, the
+command exits 1 without an `exists` value.
 `ops-append` prints `{"ok":true}` after appending the bounded operation-ring
 record; an operation that derives no tokens is the declared successful no-op
 (the ring is keyed by session id; the namespace is carried for the provider

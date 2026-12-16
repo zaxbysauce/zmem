@@ -12,6 +12,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Add an opt-in Windows DirectML backend for managed embeddings and
   reranking, validated on NVIDIA RTX A1000 without changing model-space identity.
 
+### Fixed
+
+- Source lookups used by capture and Hermes can read committed SQLite WAL
+  rows with a bounded wait (#669). Stable, quiet stores stay sidecar-free.
+  Reflection hooks only skip when a lesson exists in their own namespace.
+  Lookups against an exclusively locked rollback-journal store exit 1 with
+  no Boolean result. Reflection continues with its usual eligibility checks
+  and Hermes proceeds without a confirmed prior lesson. Remote Stop capture
+  preserves reports without a session ID and uses length-prefixed
+  `session-stop:v1:` refs where legacy delimiters could confuse parent and
+  subagent reports. Local Stop and SubagentStop use the same keys as the hub
+  and translate pending handoffs before rendering them. Historical ambiguous
+  references can lead to one fresh capture under the new key. Closeout
+  attributes versioned references to the full session ID.
+
 ## [0.172.0](https://github.com/zaxbysauce/zmem/compare/v0.171.1...v0.172.0) (2026-12-15)
 
 
