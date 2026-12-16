@@ -1004,5 +1004,51 @@ def test_f32_load_refuses_mismatched_compiled_precision(tmp_path, monkeypatch):
         )
 
 
+_LEGACY_RUNTIME_PROBE = """
+import sys
+scripts = sys.argv[1]
+sys.path.insert(0, scripts)
+try:
+    import embeddings
+finally:
+    sys.path.remove(scripts)
+import managed_provider_directml
+try:
+    managed_provider_directml.load_configured_onnxruntime()
+except ModuleNotFoundError as exc:
+    print("MISSING", exc.name)
+except Exception as exc:
+    print("OTHER", type(exc).__name__)
+else:
+    print("LOADED")
+print("available", embeddings._check_available())
+"""
+
+
+def test_legacy_runtime_selection_survives_scripts_dir_leaving_sys_path(tmp_path):
+    """host_canary and the eval scripts import embeddings, then drop the scripts
+    directory from sys.path. Selecting the runtime must not need a call-time
+    sibling import, or the vector lane silently reads as imports_missing."""
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("ZMEM_") and k != "PYTHONPATH"}
+    env["ZMEM_DATA"] = str(tmp_path / "data")
+    env["ZMEM_STORE"] = str(tmp_path / "data" / "store.sqlite")
+    env["ZMEM_MODELS_DIR"] = str(tmp_path / "models")
+    result = subprocess.run(
+        [sys.executable, "-c", _LEGACY_RUNTIME_PROBE, str(SCRIPT_DIR)],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    # Only the sibling import is the regression; model-absent CI legs have no
+    # onnxruntime, so "MISSING onnxruntime" is the expected outcome there.
+    assert "MISSING managed_provider" not in result.stdout, result.stdout
+    import importlib.util
+    if importlib.util.find_spec("onnxruntime") is not None:
+        assert "LOADED" in result.stdout, result.stdout
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
