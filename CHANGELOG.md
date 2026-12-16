@@ -19,6 +19,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Bug Fixes
 
+* **cli:** report prefetch acknowledgement failure stages ([#678](https://github.com/zaxbysauce/zmem/issues/678)) ([c6acbd8](https://github.com/zaxbysauce/zmem/commit/c6acbd815da876581ad3f7e6aee7c5c8660fd113))
+* **inference:** import managed_provider eagerly in the DirectML selector ([#681](https://github.com/zaxbysauce/zmem/issues/681)) ([2de5ea8](https://github.com/zaxbysauce/zmem/commit/2de5ea8b3ccc3f0da115f9510a1ff4cb28ba629a))
+  Callers that import `embeddings` and then drop the scripts directory from
+  `sys.path`, such as the host canary and the eval scripts, no longer report
+  the vector lane as `imports_missing`.
 * **sqlite:** read retained WAL in source lookups ([#673](https://github.com/zaxbysauce/zmem/issues/673)) ([20da64b](https://github.com/zaxbysauce/zmem/commit/20da64bd67cafe4d0b874696855fb7761edcb57d))
   Source lookups used by capture and Hermes can read committed SQLite WAL
   rows with a bounded wait (#669). Stable, quiet stores stay sidecar-free.
