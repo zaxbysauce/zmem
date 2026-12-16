@@ -331,6 +331,115 @@ class CliRerankBehavior(unittest.TestCase):
         _, n, _ = self._drive(["--no-hybrid"])
         self.assertEqual(n, 0, "search alias must be unreachable")
 
+    def test_default_minilm_recall_uses_isolated_directml_reranker(self):
+        import embeddings
+        import managed_provider
+        import managed_provider_local
+        from managed_provider_directml import load_onnxruntime
+        from managed_provider_local import LocalProviderError
+        from storelib import cli, schema
+        from storelib.schema import _prepare_store, connect
+        from storelib.write import add_memory
+
+        root = Path(self.tmp)
+        ambient = root / "ambient"
+        runtime = root / "isolated"
+        ambient.mkdir()
+        runtime.mkdir()
+        (ambient / "onnxruntime.py").write_text("name = 'ambient'\n", encoding="utf-8")
+        selected = runtime / "onnxruntime"
+        selected.mkdir()
+        (selected / "__init__.py").write_text("name = 'isolated'\n", encoding="utf-8")
+        config = root / "providers.json"
+        configuration = {
+            "version": 1,
+            "embedding": None,
+            "reranking": {
+                "space": {
+                    "revision": "test", "model_sha256": "a" * 64,
+                    "tokenizer_sha256": "b" * 64, "dimensions": 1,
+                    "max_tokens": 64, "pooling": "logit", "normalization": "none",
+                    "query_instruction": "", "document_instruction": "",
+                },
+                "backend": {
+                    "device": "directml", "runtime_dir": str(runtime),
+                    "model_file": str(root / "reranker.onnx"),
+                    "tokenizer_file": str(root / "reranker.json"),
+                },
+                "fallback": None,
+                "fixture_path": str(root / "enrollment.json"),
+                "fixture_sha256": "c" * 64,
+            },
+        }
+        config.write_text(json.dumps(configuration), encoding="utf-8")
+        fail_directml = False
+
+        def score(*, device, runtime_dir, kind, inputs, **_options):
+            self.assertEqual((kind, runtime_dir), ("rerank", str(runtime)))
+            self.assertEqual(load_onnxruntime(runtime_dir).name, "isolated")
+            if fail_directml and device == "directml":
+                raise LocalProviderError("simulated GPU setup failure")
+            self.assertEqual(device, "cpu" if fail_directml else "directml")
+            return [float(needle in document) for _query, document in inputs]
+
+        with (
+            mock.patch.dict(os.environ, {
+                "ZMEM_CROSS_ENCODER_BUDGET_MS": "5000",
+                "ZMEM_STORE": str(root / "minilm.sqlite"),
+            }),
+            mock.patch.dict(sys.modules, {"tokenizers": mock.Mock()}),
+            mock.patch.object(sys, "path", [str(ambient), *sys.path]),
+            mock.patch.object(schema, "STORE_PATH", root / "minilm.sqlite"),
+            mock.patch.object(cli, "STORE_PATH", root / "minilm.sqlite"),
+            mock.patch.object(embeddings, "_resolve_models_dir", return_value=root),
+            mock.patch.object(embeddings, "_model_available", None),
+            mock.patch.object(embeddings, "_profile_cache_key", None),
+            mock.patch.object(managed_provider, "_enroll"),
+            mock.patch.object(managed_provider_local, "run_local", side_effect=score) as run,
+        ):
+            os.environ.pop("ZMEM_EMBED_PROFILE", None)
+            os.environ.pop("ZMEM_EMBEDDING_WORKER", None)
+            os.environ.pop(managed_provider.CONFIG_ENV, None)
+            sys.modules.pop("onnxruntime", None)
+            with mock.patch.object(embeddings, "embed_text", return_value=None):
+                conn = connect()
+                try:
+                    _prepare_store(conn)
+                    for content in (SEED_A_CONTENT, SEED_B_CONTENT):
+                        add_memory(
+                            conn, namespace="user:t", type_="fact",
+                            content=content, confidence=0.9,
+                        )
+                finally:
+                    conn.close()
+            embeddings._model_available = None
+            natural_ids, _, natural_json = self._drive([])
+            rows = json.loads(natural_json)["results"]
+            self.assertEqual(len(rows), 2)
+            needle = rows[1]["content"]
+
+            sys.modules.pop("onnxruntime", None)
+            embeddings._model_available = None
+            os.environ[managed_provider.CONFIG_ENV] = str(config)
+            reranked_ids, _, _ = self._drive([])
+
+            run.assert_called_once()
+            self.assertEqual(reranked_ids, list(reversed(natural_ids)))
+
+            fail_directml = True
+            configuration["reranking"]["fallback"] = {
+                "device": "cpu",
+                "model_file": str(root / "reranker.onnx"),
+                "tokenizer_file": str(root / "reranker.json"),
+            }
+            config.write_text(json.dumps(configuration), encoding="utf-8")
+            run.reset_mock()
+            fallback_ids, _, _ = self._drive([])
+
+            self.assertEqual([call.kwargs["device"] for call in run.call_args_list],
+                             ["directml", "cpu"])
+            self.assertEqual(fallback_ids, list(reversed(natural_ids)))
+
     def test_no_bump_never_invokes(self):
         _, n, _ = self._drive(["--no-bump"])
         self.assertEqual(n, 0, "passive surfaces must be unreachable")

@@ -997,7 +997,7 @@ console.log("\n[9] Phase 7: subagent-recall (SubagentStart) + subagent-reflect (
         ok("subagent-reflect: hand-off sidecar records the failed tool call",
             /agent777/.test(cars) && /Bash/.test(cars));
         ok("subagent-reflect: per-subagent source-ref (session+agent) in sidecar",
-            /session:p7-sess:agent:agent777/.test(cars));
+            /session-stop:v1:7:p7-sess:agent777/.test(cars));
     }
 
     // loop guard: stop_hook_active true → {} (never contribute to a subagent stop loop).
@@ -1021,7 +1021,7 @@ console.log("\n[9] Phase 7: subagent-recall (SubagentStart) + subagent-reflect (
     {
         const NS2 = resolveNs(PROJ);
         execFileSync(PYTHON, [STORE_PY, "add", "--namespace", NS2, "--type", "lesson",
-            "--content", "captured for agent777", "--source-ref", "session:p7-sess:agent:agent777"],
+            "--content", "captured for agent777", "--source-ref", "session-stop:v1:7:p7-sess:agent777"],
             { env: envWith({ ZMEM_DATA: SDATA }), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
         const before = readSidecars().join("\n");
         const r1 = runLauncher("subagent-reflect", stopPayload(), envWith({
@@ -1038,7 +1038,7 @@ console.log("\n[9] Phase 7: subagent-recall (SubagentStart) + subagent-reflect (
         eq("subagent-reflect: sibling output stays a bare no-op envelope",
             r2.stdout.trim(), "{}");
         ok("subagent-reflect: sibling agent still hands off (per-subagent dedup)",
-            /session:p7-sess:agent:agent999/.test(readSidecars().join("\n")));
+            /session-stop:v1:7:p7-sess:agent999/.test(readSidecars().join("\n")));
     }
 
     // #204 parent-side wire: the parent's own Stop (reflect) consumes the
@@ -1058,7 +1058,7 @@ console.log("\n[9] Phase 7: subagent-recall (SubagentStart) + subagent-reflect (
         ok("reflect/claude consumes subagent hand-off through the rewrap",
             /dispatched subagent/.test(ac) && /agent999/.test(ac), ac.slice(0, 200));
         ok("reflect/claude sidecar prompt carries the per-agent source-ref",
-            /session:p7-sess:agent:agent999/.test(ac));
+            /session-stop:v1:7:p7-sess:agent999/.test(ac));
         // The consumed sidecars are gone; a second stop has nothing pending.
         eq("reflect/claude consumed all pending sidecars",
             readSidecars().filter((s) => /p7-sess/.test(s)).length, 0);

@@ -49,7 +49,8 @@ from storelib.evidence import (
     write_evidence,
 )
 from storelib.links import LINK_RELATIONS, cmd_contradict, cmd_links
-from storelib.mine import cmd_convention_drift, cmd_corrections, cmd_failures, cmd_mine_history, cmd_mine_history_adapters, cmd_ops_append, cmd_queue_add, cmd_queue_clear, cmd_queue_list, cmd_promote_store, cmd_signals, source_exists, source_ref_exists
+from storelib.mine import cmd_convention_drift, cmd_corrections, cmd_failures, cmd_mine_history, cmd_mine_history_adapters, cmd_ops_append, cmd_queue_add, cmd_queue_clear, cmd_queue_list, cmd_promote_store, cmd_signals
+from storelib.source_lookup import lookup_source
 from storelib.promote import promote_memory
 # _reembed: NOT called here (dispatch uses reembed_embeddings) but kept as
 # this module's re-export surface for `storelib/__init__.py` and legacy
@@ -3261,6 +3262,22 @@ def _append_hermes_query_ring(payload: dict[str, object]) -> None:
     except Exception:
         pass
 
+_STOP_REF_V1 = "session-stop:v1:"
+
+
+def _versioned_stop_session(source_ref: str) -> str:
+    """Extract the session from a canonical length-prefixed Stop reference."""
+    if not source_ref.startswith(_STOP_REF_V1):
+        return ""
+    length, _, remainder = source_ref[len(_STOP_REF_V1):].partition(":")
+    if not (1 <= len(length) <= 6 and length.isascii() and length.isdecimal()):
+        return ""
+    size = int(length)
+    if 0 < size < len(remainder) and str(size) == length and remainder[size] == ":":
+        return remainder[:size]
+    return ""
+
+
 def _session_write_marker(session_ref: str) -> None:
     """Best-effort `<sha256(sid)[:32]>.wrote` stamp for issue #398.
 
@@ -3279,6 +3296,8 @@ def _session_write_marker(session_ref: str) -> None:
     sid = ""
     if session_ref and session_ref.startswith("session:"):
         sid = session_ref[len("session:"):].split(":", 1)[0]
+    elif session_ref:
+        sid = _versioned_stop_session(session_ref)
     if not sid:
         sid = os.environ.get("ZMEM_SESSION", "")
     if not sid:
@@ -3401,17 +3420,20 @@ def _closeout_marker_ts(path: str) -> float:
         return 0.0
 
 
-_CLOSEOUT_SESSION_MATCH = "(source_ref COLLATE BINARY = ? OR instr(source_ref, ?) = 1)"
+_CLOSEOUT_SESSION_MATCH = (
+    "(source_ref COLLATE BINARY = ? OR instr(source_ref, ?) = 1"
+    " OR instr(source_ref, ?) = 1)"
+)
 
 
-def _closeout_session_refs(session_id: str) -> tuple[str, str]:
+def _closeout_session_refs(session_id: str) -> tuple[str, str, str]:
     ref = f"session:{session_id}"
-    return ref, ref + ":"
+    return ref, ref + ":", f"{_STOP_REF_V1}{len(session_id)}:{session_id}:"
 
 
 def _closeout_unreviewed_rows(session_id: str, since_ts: float) -> list:
-    """Live memory rows attributed to this session (source_ref shaped
-    `session:<sid>` or `session:<sid>:…`) ingested after ``since_ts`` and
+    """Live memory rows attributed to this session by a legacy or versioned
+    Stop source ref, ingested after ``since_ts`` and
     not superseded. Read-only against the store; a MISSING store file
     means no rows (a store that exists but cannot be read is reported as
     an error row — the gate fails closed on it)."""
@@ -5825,6 +5847,7 @@ def main():
     p_source_ref_exists.add_argument("--source-ref", dest="source_ref",
                                      required=True,
                                      help="Exact source_ref to check")
+    p_source_ref_exists.add_argument("--namespace", help="restrict the lesson check to this namespace")
     p_source_ref_exists.add_argument("--json", dest="json", action="store_true",
                                      default=False,
                                      help="emit a machine-readable result")
@@ -7331,53 +7354,21 @@ def main():
             _retain_result(0, False)
         sys.exit(0)
 
-    # Capture adapters use this read through the public store boundary instead
-    # of opening SQLite in hook processes.  It is deliberately read-only and
-    # early: an absent, locked, or legacy store must not be created/migrated
-    # merely to answer "no lesson for this source yet".
-    if args.cmd == "source-exists":
+    if args.cmd in ("source-exists", "source-ref-exists"):
         try:
-            if not STORE_PATH.is_file():
-                print('{"exists":false}')
-                sys.exit(0)
-            if _schema_host is not None:
-                _schema_host.assert_local_fs(STORE_PATH.parent)
-            # Sidecar-free (issue #345 AC1) AND shallow: this probe runs on
-            # every prompt, so a residue store refuses (ReadOnlyStoreError)
-            # rather than staging a store-sized private copy; the existing
-            # fail-open handler below absorbs the refusal.
-            probe = _readonly_store.open_readonly(STORE_PATH, shallow=True)
-            try:
-                exists = source_exists(
-                    probe, namespace=args.namespace, source_ref=args.source_ref)
-            finally:
-                probe.close()
+            exists = False
+            if STORE_PATH.is_file():
+                store = STORE_PATH.resolve(strict=True)
+                if _schema_host is not None:
+                    _schema_host.assert_local_fs(STORE_PATH.parent)
+                    if store.parent != STORE_PATH.parent:
+                        _schema_host.assert_local_fs(store.parent)
+                exists = lookup_source(
+                    store, source_ref=args.source_ref, namespace=args.namespace,
+                    lesson_only=args.cmd == "source-ref-exists",
+                )
         except Exception:
-            print("[zmem] source-exists failed", file=sys.stderr)
-            sys.exit(1)
-        print('{"exists":%s}' % ("true" if exists else "false"))
-        sys.exit(0)
-
-    # Issue #163: lesson-only, namespace-agnostic source_ref probe for the
-    # provider pre_verify continue-nudge.  Same read-only pre-connect shape
-    # as source-exists: an absent, locked, or legacy store answers "no
-    # lesson" without being created or migrated.
-    if args.cmd == "source-ref-exists":
-        try:
-            if not STORE_PATH.is_file():
-                print('{"exists":false}')
-                sys.exit(0)
-            if _schema_host is not None:
-                _schema_host.assert_local_fs(STORE_PATH.parent)
-            # Sidecar-free (issue #345 AC1) AND shallow: per-prompt probe,
-            # same residue refusal contract as source-exists above.
-            probe = _readonly_store.open_readonly(STORE_PATH, shallow=True)
-            try:
-                exists = source_ref_exists(probe, source_ref=args.source_ref)
-            finally:
-                probe.close()
-        except Exception:
-            print("[zmem] source-ref-exists failed", file=sys.stderr)
+            print(f"[zmem] {args.cmd} failed", file=sys.stderr)
             sys.exit(1)
         print('{"exists":%s}' % ("true" if exists else "false"))
         sys.exit(0)

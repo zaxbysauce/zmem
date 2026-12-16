@@ -58,43 +58,9 @@ except Exception:
         MAX_COMMAND_CHARS = 240
 import storelib.schema as _schema
 from storelib.schema import _host
+from storelib.source_lookup import source_exists as source_exists
+from storelib.source_lookup import source_ref_exists as source_ref_exists
 from storelib.write import _normalize_capture_mode, redact_text
-
-
-def source_exists(conn: sqlite3.Connection, *, namespace: str,
-                  source_ref: str) -> bool:
-    """Return whether a live memory has this source in ``namespace``.
-
-    The five capture adapters use this narrow read through ``store.py`` rather
-    than opening SQLite themselves.  Namespace is deliberately part of the
-    predicate: a lesson recorded in another project must not suppress a local
-    session reflection.
-    """
-    row = conn.execute(
-        "SELECT 1 FROM memory WHERE namespace = ? AND source_ref = ? "
-        "AND superseded_at IS NULL LIMIT 1",
-        (namespace, source_ref),
-    ).fetchone()
-    return row is not None
-
-
-def source_ref_exists(conn: sqlite3.Connection, *, source_ref: str) -> bool:
-    """Return whether a live ``lesson`` row carries this source_ref (#163).
-
-    The provider-mode ``pre_verify`` callback probes this through
-    ``store.py source-ref-exists`` rather than opening SQLite itself.  Unlike
-    ``source_exists`` the check is deliberately namespace-agnostic (the
-    provider resolves its namespace for recall, but a captured lesson from
-    any namespace for the same session still proves the reflection happened)
-    and lesson-only: convention/observation rows must not suppress the
-    continue nudge.
-    """
-    row = conn.execute(
-        "SELECT 1 FROM memory WHERE type = 'lesson' AND source_ref = ? "
-        "AND superseded_at IS NULL LIMIT 1",
-        (source_ref,),
-    ).fetchone()
-    return row is not None
 
 
 def cmd_ops_append(*, data_dir: str, namespace: str, session: str, tool: str,

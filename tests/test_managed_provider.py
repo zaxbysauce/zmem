@@ -5,6 +5,7 @@ import _store_guard  # noqa: F401  (import runs the guard)
 import hashlib
 import json
 import math
+import ntpath
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pathlib
@@ -22,6 +23,167 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import managed_provider as provider  # noqa: E402
 import managed_provider_http as provider_http  # noqa: E402
+
+
+def test_directml_missing_isolated_runtime_does_not_import_ambient_ort(tmp_path, monkeypatch):
+    import managed_provider_directml as directml
+
+    ambient = tmp_path / "ambient"
+    selected = tmp_path / "selected"
+    ambient.mkdir()
+    selected.mkdir()
+    (ambient / "onnxruntime.py").write_text("device = 'cpu'\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(ambient))
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    try:
+        directory_times = selected.stat()
+        with pytest.raises(directml.LocalProviderError):
+            directml.load_onnxruntime(str(selected))
+        assert "onnxruntime" not in sys.modules
+
+        package = selected / "onnxruntime"
+        package.mkdir()
+        (package / "__init__.py").write_text("device = 'directml'\n", encoding="utf-8")
+        os.utime(selected, ns=(directory_times.st_atime_ns, directory_times.st_mtime_ns))
+        assert directml.load_onnxruntime(str(selected)).device == "directml"
+    finally:
+        sys.modules.pop("onnxruntime", None)
+
+
+def test_directml_rejects_onnxruntime_cached_outside_selected_root(tmp_path, monkeypatch):
+    from managed_provider_directml import LocalProviderError, load_onnxruntime
+
+    selected = tmp_path / "selected"
+    package = selected / "onnxruntime"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    ambient = SimpleNamespace(__file__=str(tmp_path / "ambient" / "onnxruntime.py"))
+    monkeypatch.setitem(sys.modules, "onnxruntime", ambient)
+
+    with pytest.raises(LocalProviderError, match="configured DirectML runtime was not loaded"):
+        load_onnxruntime(str(selected))
+    assert sys.modules["onnxruntime"] is ambient
+
+
+def test_managed_cpu_load_uses_shared_onnxruntime(tmp_path, monkeypatch):
+    import managed_provider_directml as directml
+    from managed_provider_local import _load
+
+    model = tmp_path / "model.onnx"
+    tokenizer = tmp_path / "tokenizer.json"
+    model.write_bytes(b"model")
+    tokenizer.write_bytes(b"tokenizer")
+    local_tokenizer = object()
+    monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(
+        Tokenizer=SimpleNamespace(from_buffer=lambda data: local_tokenizer),
+    ))
+    selected = str(tmp_path / "isolated")
+    session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+    observed = []
+
+    def create(model_bytes, *, sess_options, providers):
+        assert model_bytes == b"model"
+        assert sess_options.execution_mode == "sequential"
+        assert providers == ["CPUExecutionProvider"]
+        return session
+
+    def load(directory):
+        observed.append(directory)
+        return SimpleNamespace(
+            SessionOptions=SimpleNamespace,
+            ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+            InferenceSession=create,
+        )
+
+    monkeypatch.setattr(directml, "load_onnxruntime", load)
+    assert _load(
+        str(model), str(tokenizer), hashlib.sha256(b"model").hexdigest(),
+        hashlib.sha256(b"tokenizer").hexdigest(), "cpu", runtime_dir=selected,
+    ) == (session, local_tokenizer)
+    assert observed == [selected]
+
+
+def test_directml_backend_options_are_local_to_directml(tmp_path):
+    values = {
+        "device": "directml",
+        "model_file": str(tmp_path / "model.onnx"),
+        "tokenizer_file": str(tmp_path / "tokenizer.json"),
+        "runtime_dir": str(tmp_path / "runtime"),
+        "adapter_index": 2,
+    }
+    backend = provider._backend(values)
+    assert backend.adapter_index == 2
+    assert backend.runtime_dir == str(tmp_path / "runtime")
+    for change in ({"device": "cpu"}, {"adapter_index": True}, {"adapter_index": -1},
+                   {"precision": "f32"}):
+        with pytest.raises(provider.ProviderError):
+            provider._backend({**values, **change})
+
+
+@pytest.mark.parametrize("active", ["DmlExecutionProvider", "CPUExecutionProvider"])
+def test_directml_requires_active_gpu_provider(monkeypatch, active):
+    import managed_provider_directml as directml
+    from managed_provider_local import LocalProviderError
+
+    calls = []
+    session = SimpleNamespace(
+        get_providers=lambda: [active],
+        get_outputs=lambda: [SimpleNamespace(name="last_hidden_state")],
+        disable_fallback=lambda: calls.append("disabled"),
+        run=lambda names, feed: [feed["input_ids"]],
+    )
+
+    def create(model, *, sess_options, providers):
+        assert model == b"model"
+        assert sess_options.enable_mem_pattern is False
+        assert sess_options.execution_mode == "sequential"
+        assert providers == [("DmlExecutionProvider", {"device_id": 2})]
+        return session
+
+    runtime = SimpleNamespace(
+        get_available_providers=lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
+        SessionOptions=SimpleNamespace,
+        ExecutionMode=SimpleNamespace(ORT_SEQUENTIAL="sequential"),
+        InferenceSession=create,
+    )
+    monkeypatch.setattr(directml, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(directml, "load_onnxruntime", lambda _path: runtime)
+    if active == "CPUExecutionProvider":
+        with pytest.raises(LocalProviderError, match="fell back to CPU"):
+            directml.create_session(b"model", adapter_index=2, runtime_dir=None)
+        assert not calls
+    else:
+        compiled = directml.create_session(b"model", adapter_index=2, runtime_dir=None)
+        assert calls == ["disabled"]
+        assert [output.name for output in compiled.get_outputs()] == ["last_hidden_state"]
+        assert compiled.run(None, {"input_ids": [1, 2]}) == [[1, 2]]
+
+
+def test_directml_decoder_embedding_requests_hidden_state(monkeypatch):
+    np = pytest.importorskip("numpy")
+    import managed_provider_local as local
+    from managed_provider_directml import _SequentialSession
+
+    def run(names, feed):
+        assert names == ["last_hidden_state"]
+        assert "past_key_values.0.key" in feed
+        return [np.array([[[3.0, 4.0]]], dtype=np.float32)]
+
+    session = _SequentialSession(SimpleNamespace(
+        get_outputs=lambda: [SimpleNamespace(name="last_hidden_state")],
+        run=run,
+    ))
+    monkeypatch.setattr(local, "_load", lambda *args, **kwargs: (session, None))
+    monkeypatch.setattr(local, "_build_feed", lambda *args, **kwargs: (
+        {"past_key_values.0.key": np.empty((1, 1, 0, 1))}, np.ones((1, 1)),
+    ))
+    vectors = local.run_local(
+        model_file="model.onnx", tokenizer_file="tokenizer.json",
+        model_sha256="a" * 64, tokenizer_sha256="b" * 64,
+        device="directml", max_tokens=16, pooling="last", dimensions=2,
+        kind="query", inputs=["find memory"],
+    )
+    assert vectors[0] == pytest.approx([0.6, 0.8])
 
 
 def test_embed_refuses_provider_replaced_after_space_check(monkeypatch):
@@ -167,6 +329,58 @@ def _load_provider(tmp_path, monkeypatch, **kwargs):
     monkeypatch.setenv(provider.CONFIG_ENV, str(config_path))
     loaded = provider.configured("embedding")
     return loaded, config_path, fixture_path
+
+
+@pytest.mark.parametrize("gpu_role", ["embedding", "reranking", "both"])
+def test_config_shares_isolated_runtime_across_onnx_roles(tmp_path, gpu_role):
+    config, _ = _provider_config(tmp_path, fallback=_cpu_backend())
+    config["reranking"] = {
+        **config["embedding"],
+        "space": _space_config(dimensions=1, pooling="logit", normalization="none"),
+    }
+    runtime_dir = str(tmp_path / "isolated-onnx")
+    for role in ("embedding", "reranking"):
+        if gpu_role in (role, "both"):
+            config[role]["backend"] = {
+                **_cpu_backend(), "device": "directml", "runtime_dir": runtime_dir,
+            }
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    embedding, reranking = provider._load_config_uncached(str(path))
+    for loaded in (embedding, reranking):
+        assert loaded.backend.runtime_dir == runtime_dir
+        assert loaded.fallback.device == "cpu"
+        assert loaded.fallback.runtime_dir == runtime_dir
+    if gpu_role == "both":
+        config["reranking"]["backend"]["runtime_dir"] = str(tmp_path / "other-runtime")
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
+            provider._load_config_uncached(str(path))
+
+
+def test_config_shares_case_equivalent_windows_runtime_paths(tmp_path, monkeypatch):
+    config, _ = _provider_config(tmp_path)
+    directory = str(tmp_path / "Isolated-ONNX")
+    config["embedding"]["backend"] = {
+        **_cpu_backend(), "device": "directml", "runtime_dir": directory,
+    }
+    config["reranking"] = {
+        **config["embedding"],
+        "space": _space_config(dimensions=1, pooling="logit", normalization="none"),
+        "backend": {**config["embedding"]["backend"], "runtime_dir": directory.swapcase()},
+    }
+    path = tmp_path / "providers.json"
+    # Exercise Windows comparison semantics without replacing pathlib on POSIX.
+    monkeypatch.setattr(provider, "os", SimpleNamespace(path=ntpath))
+    path.write_text(json.dumps(config), encoding="utf-8")
+    embedding, reranking = provider._load_config_uncached(str(path))
+    assert embedding.backend.runtime_dir == reranking.backend.runtime_dir
+    assert ntpath.normcase(embedding.backend.runtime_dir) == ntpath.normcase(directory)
+
+    config["reranking"]["backend"]["runtime_dir"] = str(tmp_path / "Other-ORT")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(provider.ProviderError, match="single ONNX Runtime directory"):
+        provider._load_config_uncached(str(path))
 
 
 def test_config_cache_reloads_after_same_size_same_mtime_replacement(tmp_path, monkeypatch):
