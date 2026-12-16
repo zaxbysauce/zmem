@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "dc5544580060fe4f44f47d34d2deed4a9fdcdc55682da7de5e3fc06f4950df3f",
+  "digest": "20a47bfeb406808880e27b19d21149a33badb9888ec037a6ae1084a36dd6a2f0",
   "files": {
     ".agents/plugins/marketplace.json": "fee9f6d12ed2b6ef4812f381723feb59ba79476d847a16615d8956b5de5a2ff5",
     ".claude-plugin/marketplace.json": "79f8859e84434d9e7f102928ff6cf17a96d35096b5d84c49451371610687aeea",
@@ -75,7 +75,7 @@
     "scripts/ci/windows-container/Dockerfile": "069df69d25be70720438a95d19bb51aeab29a5b4a3e9548f9372fc55440c110d",
     "scripts/ci/windows-container/Initialize-ColdDocker.ps1": "1591ad9b2bbda1fc8d1e8eee90a15ac6cf123489715283cf6f1c53c8ed74a69f",
     "scripts/ci/windows-container/run-embeddings.sh": "4e1b6c73ec5cf2b9d4ae49274415162973bd7c2c5e655d9a33af885b4f9b892c",
-    "scripts/ci/windows-container/run-model-absent.sh": "ef744c1be538d544dbc4003f1b450efcb34c9979dca42b499b2a4659778bea68",
+    "scripts/ci/windows-container/run-model-absent.sh": "c409a39969d5defc6c38d585bbd52cae00eb7ed7071133f77f32d53e6df3f41a",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "2f5c0efb4e7357b6a3c692ccde59ef712f8202bcc3f98a529b7a6f8f638f941e",
