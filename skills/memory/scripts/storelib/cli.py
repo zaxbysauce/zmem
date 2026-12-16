@@ -1711,6 +1711,29 @@ def _connect_delivery_receipts() -> sqlite3.Connection:
     return conn
 
 
+def _prefetch_ack_failure_kind(exc: Exception) -> str:
+    """Classify an ACK failure without rendering exception text or paths."""
+    from storelib.delivery_ledger import DeliveryStateLockError
+
+    if isinstance(exc, DeliveryStateLockError):
+        return "delivery-lock"
+    if isinstance(exc, ValueError):
+        return "validation"
+    if isinstance(exc, sqlite3.Error):
+        kind = "sqlite"
+        codes = (("sqlite_code", getattr(exc, "sqlite_errorcode", None)),)
+    elif isinstance(exc, OSError):
+        kind = "filesystem"
+        codes = (("errno", exc.errno), ("winerror", getattr(exc, "winerror", None)))
+    else:
+        return "other"
+    details = [kind]
+    for name, code in codes:
+        if type(code) is int and 0 <= code <= 2_147_483_647:
+            details.append(f"{name}={code}")
+    return " ".join(details)
+
+
 def _connect_terminal_receipts_if_needed(data_dir: str, session_key: str):
     """Probe under the delivery lock, opening a writer only for live state."""
     from storelib import delivery_ledger
@@ -6732,19 +6755,36 @@ def main():
 
     if args.cmd == "prefetch-ack":
         from storelib import delivery_ledger
+        stage = "resolve-data-dir"
+        commit_error = None
         try:
             data_dir = _injection_data_dir(None)
+            stage = "open-receipts"
             conn = _connect_delivery_receipts()
+            stage = "commit-reservation"
             try:
                 result = delivery_ledger.commit_reservation(
                     data_dir, args.reservation, conn=conn)
+            except Exception as exc:
+                commit_error = exc
+                raise
             finally:
-                conn.close()
+                try:
+                    conn.close()
+                except Exception:
+                    stage = "close-receipts"
+                    raise
         except ValueError as exc:
             print(f"[zmem] {exc}", file=sys.stderr)
             sys.exit(2)
-        except Exception:
-            print("[zmem] prefetch-ack failed", file=sys.stderr)
+        except Exception as exc:
+            failure_kind = _prefetch_ack_failure_kind(exc)
+            if stage == "close-receipts" and commit_error is not None:
+                commit_kind = _prefetch_ack_failure_kind(commit_error)
+                detail = f"stage=commit-reservation kind={commit_kind} close={failure_kind}"
+            else:
+                detail = f"stage={stage} kind={failure_kind}"
+            print(f"[zmem] prefetch-ack failed: {detail}", file=sys.stderr)
             sys.exit(1)
         print(json.dumps(
             {"reservation": args.reservation,
