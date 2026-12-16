@@ -9,6 +9,10 @@ from pathlib import Path
 import sys
 from threading import Lock
 
+# Import the sibling eagerly: a caller may drop this directory from sys.path
+# after importing embeddings, so a call-time import would fail and read as a
+# missing runtime.
+from managed_provider import ProviderError, configured
 from managed_provider_local import LocalProviderError
 
 
@@ -65,8 +69,6 @@ def _load_onnxruntime(runtime_dir: str | None):
 
 def load_configured_onnxruntime():
     """Select the process-wide managed runtime for legacy ONNX consumers."""
-    from managed_provider import ProviderError, configured
-
     try:
         for family in ("embedding", "reranking"):
             provider = configured(family)

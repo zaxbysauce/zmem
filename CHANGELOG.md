@@ -14,6 +14,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- The DirectML runtime selector no longer imports `managed_provider` at
+  call time. Callers that import `embeddings` and then drop the scripts
+  directory from `sys.path`, such as the host canary and the eval scripts,
+  kept reporting the vector lane as `imports_missing`.
 - Source lookups used by capture and Hermes can read committed SQLite WAL
   rows with a bounded wait (#669). Stable, quiet stores stay sidecar-free.
   Reflection hooks only skip when a lesson exists in their own namespace.
