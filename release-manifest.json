@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "a90076c6998deb0621cb0110f3194163253fa125c05ba55596a7fb932423f2f7",
+  "digest": "641cf1dd354fcc300fcbaab734539ecc2f28c7e83d7a76689475c4c64576044d",
   "files": {
     ".agents/plugins/marketplace.json": "fee9f6d12ed2b6ef4812f381723feb59ba79476d847a16615d8956b5de5a2ff5",
     ".claude-plugin/marketplace.json": "79f8859e84434d9e7f102928ff6cf17a96d35096b5d84c49451371610687aeea",
@@ -165,7 +165,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "e8bb65f82a5b57bc9a5c0a36942380b1ab31a1192a449346b340ff05f982e253",
-    "skills/memory/scripts/storelib/cli.py": "46b9f0470760135e64ec021f6e98fc16acc70d176acc2099e93cf74b3428c88b",
+    "skills/memory/scripts/storelib/cli.py": "e21367a91a063ef29d314a32950d28c4ae52bb1443a855920aad5d5ab2d1d488",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/correction.py": "78419fb8fe0a8b98803971da283f2454e4e3d026d68de60d37aaa45a2bdee18d",
