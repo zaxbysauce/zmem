@@ -48,7 +48,7 @@ _ROUTE_READ = ("recall", "search", "recent", "list", "get")
 # Store-independent sidecars, transcript miners and read-only no-create
 # probes.  Verified at issue #289: failures/signals/corrections read
 # transcripts; queue-* are the correction-queue sidecar; source-exists /
-# source-ref-exists open mode=ro and answer exists:false on an absent
+# source-ref-exists query read-only and answer exists:false on an absent
 # store; ops-append writes the operation ring; retain/retain-adapt write
 # the correction-queue review sidecar; ledger-clear/delivery-clear touch
 # the delivery-ledger sidecar; hermes-reflect and hermes-context

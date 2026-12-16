@@ -31,6 +31,7 @@ rides the per-call ``client_protocol`` and the hub's own gates.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -617,6 +618,7 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
     # local reflect emits {} for it — zmem-reflect.sh:247-248).
     if not agent and (payload.get("agent_id") or payload.get("agent_transcript_path")):
         return {"additionalContext": ""}
+    session_id = _event_text(payload, "session_id", "sessionId")
     evidence_pack = _extract_evidence(payload, agent=agent)
     if not evidence_pack:
         # No readable transcript or zero extracted failures: nothing to
@@ -627,8 +629,12 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
         return {"additionalContext": ""}
     evidence, true_total = evidence_pack
     ns = _namespace(payload, env)
-    session_id = _event_text(payload, "session_id", "sessionId")
-    agent_id = (payload.get("agent_id") or "") if agent else ""
+    agent_id = payload.get("agent_id") if agent else None
+    if agent and session_id and not _event_text(payload, "agent_id"):
+        # Match the local hook's transcript identity without sending a path.
+        basename = os.path.basename(payload["agent_transcript_path"])
+        key = f"{session_id}\n{basename}".encode("utf-8")
+        agent_id = "anon-" + hashlib.sha256(key).hexdigest()[:32]
     try:
         result = http.stop_evidence(
             ns, session_id=session_id, agent_id=agent_id or None,
@@ -650,6 +656,9 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
         detail = str(result.get("error") or result.get("reason")
                      or "refused") if isinstance(result, dict) else "refused"
         return _fail_open(event, "hub-refused", detail, started)
+    # As in zmem-reflect.sh, an existing lesson satisfies this source.
+    if result.get("dedup") == "known":
+        return {"additionalContext": ""}
     summary = _clean_field(
         f"{true_total} failed tool call(s) captured for reflection.")
     if agent:

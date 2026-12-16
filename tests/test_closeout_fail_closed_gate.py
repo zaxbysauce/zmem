@@ -111,7 +111,8 @@ def _store(args: list, tmp: str, sid: str) -> subprocess.CompletedProcess:
 
 
 def _store_add(tmp: str, sid: str, content: str = "closeout gate probe row",
-               namespace: str = NS) -> subprocess.CompletedProcess:
+               namespace: str = NS,
+               source_ref: str | None = None) -> subprocess.CompletedProcess:
     env = _clean_env(tmp, sid)
     env.pop("ZMEM_SESSION", None)  # marker keys on the parsed source-ref
     return subprocess.run(
@@ -119,7 +120,7 @@ def _store_add(tmp: str, sid: str, content: str = "closeout gate probe row",
          "--namespace", namespace, "--type", "fact",
          "--content", content,
          "--signal", "test", "--confidence", "0.9",
-         "--source-ref", f"session:{sid}:probe"],
+         "--source-ref", source_ref if source_ref is not None else f"session:{sid}:probe"],
         capture_output=True, text=True, env=env, timeout=180,
     )
 
@@ -340,6 +341,72 @@ class CloseoutAckFailClosedTest(unittest.TestCase):
         p2 = _ack(self.tmp, self.sid)
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
         self.assertTrue(_marker(self.tmp, self.sid, ".closeout").is_file())
+
+    def test_versioned_stop_ref_is_attributed_without_ambient_session(self):
+        sid = "é:猫"
+        _all_required_receipts(self.tmp, sid)
+        before = _ack(self.tmp, sid)
+        self.assertEqual(before.returncode, 0, before.stdout + before.stderr)
+        nudged = _marker(self.tmp, sid, ".nudged")
+        nudged.write_text("nudged\n", encoding="utf-8")
+
+        added = _store_add(self.tmp, sid, content="versioned reflection source",
+                           source_ref="session-stop:v1:3:é:猫:worker")
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertTrue(_marker(self.tmp, sid, ".wrote").is_file(),
+                        "versioned lesson did not stamp its owning session")
+        self.assertFalse(nudged.exists())
+        status = _status(self.tmp, sid)
+        self.assertEqual(sorted(status["stale_steps"]), sorted(REQUIRED))
+        self.assertEqual(len(status["unreviewed_rows"]), 1)
+        row_id = status["unreviewed_rows"][0]["id"]
+
+        for other in ("é", "é:猫x"):
+            self.assertFalse(_marker(self.tmp, other, ".wrote").exists())
+            self.assertEqual(_status(self.tmp, other)["unreviewed_rows"], [])
+            rejected = _store(["closeout-review", "--session-id", other,
+                               "--memory-id", row_id, "--verdict", "keep"],
+                              self.tmp, other)
+            self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+
+        _all_required_receipts(self.tmp, sid)
+        reviewed = _store(["closeout-review", "--session-id", sid,
+                           "--memory-id", row_id, "--verdict", "keep"],
+                          self.tmp, sid)
+        self.assertEqual(reviewed.returncode, 0, reviewed.stdout + reviewed.stderr)
+        self.assertEqual(_status(self.tmp, sid)["unreviewed_rows"], [])
+        self.assertEqual(_ack(self.tmp, sid).returncode, 0)
+
+    def test_versioned_parent_ref_without_agent_stamps_full_session(self):
+        sid = "g:agent:a"
+        added = _store_add(self.tmp, sid, content="versioned parent lesson",
+                           source_ref="session-stop:v1:9:g:agent:a:")
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertTrue(_marker(self.tmp, sid, ".wrote").is_file())
+        self.assertFalse(_marker(self.tmp, "g", ".wrote").exists())
+        self.assertEqual(len(_status(self.tmp, sid)["unreviewed_rows"]), 1)
+
+    def test_malformed_versioned_refs_only_stamp_ambient_session(self):
+        claimed = "primary"
+        for ref in ("session-stop:v1:07:primary:agent",
+                    "session-stop:v1:0::agent",
+                    "session-stop:v1:seven:primary:agent",
+                    "session-stop:v1:9:primary:agent",
+                    "session-stop:v1:7:primary"):
+            with self.subTest(ref=ref):
+                added = _store_add(self.tmp, claimed, content=f"malformed {ref}",
+                                   source_ref=ref)
+                self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+                self.assertFalse(_marker(self.tmp, claimed, ".wrote").exists())
+
+        ambient = "ambient-owner"
+        added = _store(["add", "--namespace", NS, "--type", "fact",
+                       "--content", "ambient fallback",
+                       "--source-ref", "session-stop:v1:07:primary:agent"],
+                      self.tmp, ambient)
+        self.assertEqual(added.returncode, 0, added.stdout + added.stderr)
+        self.assertTrue(_marker(self.tmp, ambient, ".wrote").is_file())
+        self.assertFalse(_marker(self.tmp, claimed, ".wrote").exists())
 
     def test_skip_satisfies_a_step_for_the_ack(self):
         for step in REQUIRED:

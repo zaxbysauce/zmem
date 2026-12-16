@@ -418,10 +418,11 @@ class WalResidueTest(_ReportCase):
     """Guardrail 2: the residue path the frozen checks never reach."""
 
     def _make_residue(self):
-        """Leave -wal/-shm beside the store. PR #422 (issue #345): the
-        shipped `store.py source-exists` read is shallow now and creates
-        nothing by design, so the fixture writes the residue directly
-        instead of relying on the probe's old bare mode=ro side-effect."""
+        """Leave -wal/-shm beside the store to exercise the report guard.
+
+        A source lookup on this quiet fixture does not create sidecars.
+        Lookups against a retained WAL may use SQLite coordination files.
+        """
         r = self._run_cli("source-exists", "--namespace", "project:p01guard",
                           "--source-ref", "guard")
         self.assertEqual(r.returncode, 0, r.stderr)
