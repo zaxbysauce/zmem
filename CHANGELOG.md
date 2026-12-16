@@ -7,6 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Features
+
+- Add an opt-in Windows DirectML backend for managed embeddings and
+  reranking, validated on NVIDIA RTX A1000 without changing model-space identity.
+
 ### Fixed
 
 - Source lookups used by capture and Hermes can read committed SQLite WAL

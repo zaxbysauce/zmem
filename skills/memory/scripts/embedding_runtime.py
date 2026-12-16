@@ -18,7 +18,7 @@ def load_backend():
     # opt-ins from making the worker fetch an artifact at startup.
     os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
     import embeddings
-    import onnxruntime
+    from managed_provider_directml import load_configured_onnxruntime
 
     # A worker startup is a read-side probe, not evidence that the local
     # embedding path is degraded. Only local loads own the shared notice.
@@ -31,5 +31,5 @@ def load_backend():
     # the session and tokenizer. Only the CPU model space is admitted in v1.
     if session.get_providers() != [manifest["provider"]]:
         raise RuntimeError("unsupported embedding execution provider")
-    manifest["runtime"] = onnxruntime.__version__
+    manifest["runtime"] = load_configured_onnxruntime().__version__
     return manifest, embeddings.embed_text

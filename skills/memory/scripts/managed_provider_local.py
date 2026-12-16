@@ -29,7 +29,10 @@ _CACHE_MAX_ENTRIES = 2
 _HEX256 = re.compile(r"^[0-9a-f]{64}$")
 _PAST_INPUT = re.compile(r"past_key_values\.(0|[1-9][0-9]?)\.(key|value)")
 _CACHE_LOCK = threading.RLock()
-_CACHE: dict[tuple[str, str, str, str, str, str | None], tuple[Any, Any, tuple[tuple[int, ...], tuple[int, ...]]]] = {}
+_CACHE: dict[
+    tuple[str, str, str, str, str, str | None, int, str | None],
+    tuple[Any, Any, tuple[tuple[int, ...], tuple[int, ...]]],
+] = {}
 
 
 def _source_metadata(path: Path) -> tuple[int, ...]:
@@ -127,6 +130,7 @@ def _decoder_inputs(names: dict[str, Any], feed: dict[str, Any], batch: int) -> 
 def _load(
     model_file: str, tokenizer_file: str, model_sha256: str,
     tokenizer_sha256: str, device: str, *, precision: str | None = None,
+    adapter_index: int = 0, runtime_dir: str | None = None,
 ) -> tuple[Any, Any]:
     if not isinstance(model_file, str) or not model_file or not isinstance(tokenizer_file, str) or not tokenizer_file:
         raise LocalProviderError("invalid artifact")
@@ -141,7 +145,10 @@ def _load(
         tokenizer_path = Path(tokenizer_file).resolve(strict=True)
     except Exception as exc:
         raise LocalProviderError("artifact unavailable") from exc
-    key = (str(model_path), model_sha256, str(tokenizer_path), tokenizer_sha256, device, precision)
+    key = (
+        str(model_path), model_sha256, str(tokenizer_path), tokenizer_sha256,
+        device, precision, adapter_index, runtime_dir,
+    )
     with _CACHE_LOCK:
         current_meta = (_source_metadata(model_path), _source_metadata(tokenizer_path))
         cached = _CACHE.get(key)
@@ -156,7 +163,9 @@ def _load(
             from tokenizers import Tokenizer
             tokenizer = Tokenizer.from_buffer(tokenizer_data)
             if device == "cpu":
-                import onnxruntime as ort
+                from managed_provider_directml import load_onnxruntime
+
+                ort = load_onnxruntime(runtime_dir)
 
                 options = ort.SessionOptions()
                 options.intra_op_num_threads = min(2, max(1, os.cpu_count() or 1))
@@ -172,6 +181,10 @@ def _load(
                 )
                 if session.get_providers() != ["CPUExecutionProvider"]:
                     raise LocalProviderError("CPU provider unavailable")
+            elif device == "directml":
+                from managed_provider_directml import create_session
+
+                session = create_session(model_data, adapter_index=adapter_index, runtime_dir=runtime_dir)
             elif device == "gpu":
                 import openvino as ov
 
@@ -310,13 +323,20 @@ def run_local(
     *, model_file: str, tokenizer_file: str, model_sha256: str, tokenizer_sha256: str,
     device: str, max_tokens: int, pooling: str, dimensions: int, kind: str,
     inputs: list, precision: str | None = None,
+    adapter_index: int = 0, runtime_dir: str | None = None,
 ) -> list:
     """Run pinned local inference and return normalized vectors or scalar logits."""
     if (type(max_tokens) is not int or not 1 <= max_tokens <= _MAX_TOKENS
             or type(dimensions) is not int or not 1 <= dimensions <= 65_536):
         raise LocalProviderError("invalid model bounds")
-    if device not in ("cpu", "gpu"):
+    if device not in ("cpu", "gpu", "directml"):
         raise LocalProviderError("unsupported device")
+    if device != "directml" and adapter_index != 0:
+        raise LocalProviderError("adapter index requires the DirectML backend")
+    if device == "gpu" and runtime_dir is not None:
+        raise LocalProviderError("ONNX Runtime directory does not apply to OpenVINO")
+    if type(adapter_index) is not int or not 0 <= adapter_index <= 63:
+        raise LocalProviderError("invalid DirectML adapter index")
     if precision is not None and (device != "gpu" or precision != "f32"):
         raise LocalProviderError("unsupported precision override")
     if precision is not None and kind != "rerank":
@@ -328,8 +348,13 @@ def run_local(
     checked_inputs = _validate_inputs(kind, inputs, max_tokens)
     if not checked_inputs:
         return []
+    local_runtime_options = (
+        {"adapter_index": adapter_index, "runtime_dir": runtime_dir}
+        if device == "directml" or runtime_dir is not None else {}
+    )
     session, tokenizer = _load(
-        model_file, tokenizer_file, model_sha256, tokenizer_sha256, device, precision=precision,
+        model_file, tokenizer_file, model_sha256, tokenizer_sha256, device,
+        precision=precision, **local_runtime_options,
     )
     texts = ["" for _ in checked_inputs] if kind == "rerank" else checked_inputs
     try:
