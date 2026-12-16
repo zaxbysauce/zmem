@@ -1969,8 +1969,8 @@ class CanaryHermeticityTest(unittest.TestCase):
         checksum = mock.Mock(side_effect=[False, True])
         fake = types.SimpleNamespace(availability_status=probe, verify_checksum_cached=checksum)
         with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), \
-             mock.patch.dict(sys.modules, {"embeddings": fake,
-                                          "embed_profiles": types.SimpleNamespace(TOKENIZER_SHA256="pin")}):
+             _temporary_modules({"embeddings": fake,
+                                 "embed_profiles": types.SimpleNamespace(TOKENIZER_SHA256="pin")}):
             lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
         probe.assert_called_once_with(purpose="write")
         self.assertEqual(lanes["vector"]["reason"], "model_checksum_mismatch")
