@@ -363,14 +363,24 @@ except Exception:
     pending_subagents = []
     consumed_sidecars = []
 
+# Match the hub framing for local parent and named-subagent references.
+def _stop_source_ref(sid, aid):
+    source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
+    if sid and (aid or ":" in sid):
+        source_ref = f"session-stop:v1:{len(sid)}:{sid}:{aid}"
+    return source_ref
+
+
+own_ref = _stop_source_ref(session_id, "")
+
 # 3. Skip if a lesson was already captured for this session (avoid nagging) —
 #    unless subagent hand-offs are pending. The query stays behind store.py so
 #    this hook never opens the memory database itself.
-def source_exists():
+def captured_lesson_exists():
     try:
         result = subprocess.run(
-            [sys.executable, store_py, "source-exists",
-             "--namespace", ns, "--source-ref", "session:" + session_id,
+            [sys.executable, store_py, "source-ref-exists",
+             "--namespace", ns, "--source-ref", own_ref,
              "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=10, check=False,
@@ -382,7 +392,7 @@ def source_exists():
     except Exception:
         return False
 
-lesson_exists = source_exists()
+lesson_exists = captured_lesson_exists()
 if lesson_exists and not pending_subagents:
     emit({})
 
@@ -393,7 +403,7 @@ if lesson_exists and not pending_subagents:
 # $(...) / backticks).
 store_py_arg = shlex.quote(sys.executable) + " " + shlex.quote(store_py)
 ns_arg = shlex.quote(ns)
-source_ref_arg = shlex.quote("session:" + session_id)
+source_ref_arg = shlex.quote(own_ref)
 
 # 4a-pre. Build the user-rejection section once via the shared
 # render_rejection_section helper (empty string when there are no rejections).
@@ -471,14 +481,19 @@ def _subagent_lines():
         lines.append(line)
     return lines
 
+def _handoff_ref_arg(sidecar):
+    # Derive the key from scoped metadata even for a queued legacy sidecar.
+    aid = sidecar.get("agent_id")
+    ref = _stop_source_ref(session_id, aid) if isinstance(aid, str) and aid else own_ref
+    return shlex.quote(ref)
+
+
+handoff_refs = ", ".join(sorted({_handoff_ref_arg(s) for s in pending_subagents}))
+
 # 4a-pre-3. Subagent-only prompt: dispatched subagents reported failures the
 #     parent must reflect on, and either the parent transcript is clean
 #     or its lesson gate already closed — the hand-off alone is sufficient.
 if pending_subagents and (lesson_exists or (count == 0 and not rej_msg)):
-    refs = ", ".join(sorted({
-        shlex.quote(str(s.get("source_ref") or ("session:" + session_id)))
-        for s in pending_subagents
-    }))
     msg = (
         "ZMem reflection: %d dispatched subagent(s) reported failed tool "
         "calls or user rejections in this session:\n%s\n"
@@ -489,7 +504,7 @@ if pending_subagents and (lesson_exists or (count == 0 and not rej_msg)):
         "<test|compile|lint|reviewer|user|none> --source-ref <one of: %s>`. "
         "If no generalizable lesson applies, do nothing. "
         "Only capture lessons that would help a future session facing a similar situation."
-    ) % (len(pending_subagents), "\n".join(_subagent_lines()), store_py_arg, ns_arg, refs)
+    ) % (len(pending_subagents), "\n".join(_subagent_lines()), store_py_arg, ns_arg, handoff_refs)
     emit({"additionalContext": msg})
 
 # 4a. No failures -> lightweight nudge, gated on a signal CHANGE (#258).
@@ -518,8 +533,8 @@ if count == 0:
             msg = msg + (
                 "\n\nAlso, %d dispatched subagent(s) reported failed tool "
                 "calls or user rejections:\n%s (capture with the same command, "
-                "--source-ref <one of the subagent keys>)"
-            ) % (len(pending_subagents), "\n".join(_subagent_lines()))
+                "--source-ref <one of: %s>)"
+            ) % (len(pending_subagents), "\n".join(_subagent_lines()), handoff_refs)
         emit({"additionalContext": msg})
 
     # 4a-2. Signal-change gate (#258): the no-failure nudge fires only when
@@ -686,8 +701,9 @@ if rej_msg:
 if pending_subagents:
     msg = msg + (
         "\n\nAlso, %d dispatched subagent(s) reported failed tool calls or "
-        "user rejections:\n%s"
-    ) % (len(pending_subagents), "\n".join(_subagent_lines()))
+        "user rejections:\n%s\n"
+        "Use one of these source references for a subagent lesson: %s."
+    ) % (len(pending_subagents), "\n".join(_subagent_lines()), handoff_refs)
 
 emit({"additionalContext": msg})
 ' "$STORE_PY_PY" "$SESSION_ID" "$NS" "$DATA_DIR_PY" "$TRANSCRIPT_PY" "$DB_PATH_PY" 2>/dev/null || echo '{}')"

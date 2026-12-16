@@ -38,7 +38,7 @@
 # LESSON DEDUP PER-SUBAGENT: every subagent in one dispatch shares the parent
 # session_id, so a session-keyed "lesson exists" check would let the first
 # subagent's capture suppress reflection for every sibling that failed
-# differently. Dedup keys on session:<id>:agent:<agent_id> instead.
+# differently. Named reports use the same length-prefixed ref as the hub.
 #
 # Envelope: ALWAYS the bare {} wrapped in the <<<ZMEM_JSON>>>…<<<END>>>
 # sentinel (fail-open no-op for the host adapter); the hand-off sidecar is the
@@ -185,14 +185,6 @@ fi
 # CC agent_transcript_path is already a Windows path and passes through).
 AGENT_TRANSCRIPT_PY="$(to_py_path "$AGENT_TRANSCRIPT")"
 
-# Per-subagent lesson-dedup key: session + agent so sibling subagents that fail
-# differently each get their own reflection.
-if [ -n "$AGENT_ID" ]; then
-  SOURCE_REF="session:${SESSION_ID}:agent:${AGENT_ID}"
-else
-  SOURCE_REF="session:${SESSION_ID}"
-fi
-
 # Build the reflection payload.
 CTX_JSON="$(printf '%s' "$INPUT" | "$PYTHON_BIN" -c '
 import json, os, shlex, sys, subprocess
@@ -202,10 +194,19 @@ store_py = sys.argv[1]
 ns = sys.argv[2]
 data_dir = sys.argv[3]
 agent_transcript = sys.argv[4]
-source_ref = sys.argv[5]
 agent_type = sys.argv[6]
 session_id = sys.argv[7]
 agent_id = sys.argv[8]
+
+# Match the hub framing without invoking an extra process or import.
+def _stop_source_ref(sid, aid):
+    source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
+    if sid and (aid or ":" in sid):
+        source_ref = f"session-stop:v1:{len(sid)}:{sid}:{aid}"
+    return source_ref
+
+
+source_ref = _stop_source_ref(session_id, agent_id)
 
 # Rejection rendering lives once in corrections.py and is shared by both
 # reflect hooks so they stay in lockstep (drift guard). Fail open: if the
@@ -438,10 +439,10 @@ if count == 0 and not rej_msg:
 
 # 3. Skip if a lesson was already captured for THIS subagent (per-subagent key).
 #    The query stays behind store.py; this adapter never opens the memory DB.
-def source_exists():
+def captured_lesson_exists():
     try:
         result = subprocess.run(
-            [sys.executable, store_py, "source-exists",
+            [sys.executable, store_py, "source-ref-exists",
              "--namespace", ns, "--source-ref", source_ref, "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=10, check=False,
@@ -453,8 +454,9 @@ def source_exists():
     except Exception:
         return False
 
-lesson_exists = source_exists()
-if lesson_exists:
+# Without an agent ID, the source ref belongs to the parent session.
+# A parent lesson cannot establish that this subagent was reflected on.
+if agent_id and captured_lesson_exists():
     emit({})
 
 # 4. Build the parent-side hand-off sidecar (issue #204): the failure signal
@@ -547,7 +549,7 @@ except Exception:
 # 5. NEVER emit a prompt from a finishing subagent (issue #204): the empty
 #    envelope is the only output on every path.
 emit({})
-' "$STORE_PY_PY" "$NS" "$DATA_DIR_PY" "$AGENT_TRANSCRIPT_PY" "$SOURCE_REF" "$AGENT_TYPE" "$SESSION_ID" "$AGENT_ID" 2>/dev/null || echo '{}')"
+' "$STORE_PY_PY" "$NS" "$DATA_DIR_PY" "$AGENT_TRANSCRIPT_PY" "" "$AGENT_TYPE" "$SESSION_ID" "$AGENT_ID" 2>/dev/null || echo '{}')"
 
 if [ -z "$CTX_JSON" ]; then
   CTX_JSON='{}'
