@@ -7,38 +7,48 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Fixed
+## [0.172.0](https://github.com/zaxbysauce/zmem/compare/v0.171.1...v0.172.0) (2026-12-15)
 
-- Knowledge captures verify generated embeddings against an existing vector
-  index before commit. If that index cannot load, capture, advance and relink
-  roll back. Quarantine still works. Offline capture without an embedding
-  remains possible and needs re-embedding for semantic retrieval.
-- Default hybrid recall admits verified knowledge references below the normal
-  confidence floor at cosine similarity of at least 0.25. References keep
-  their untrusted label and use normal confidence and trust scoring. Explicit
-  confidence filters still apply. Prompt delivery also requires the configured
-  cosine floor (default 0.50) before references can take a result slot.
-- Managed embeddings use the screened summary and readable key. Back up
-  an existing managed store before refreshing older vectors with
-  `store.py reembed --all --profile managed --confirm`. Before switching
-  profiles, update all readers and writers and follow the
-  [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
-- Preserve historical training acknowledgements on replay and report current
-  capture consent separately. Serialize export publication with revocation
-  and reject stale export inputs before replacing the previous generation (#622).
 
 ### Features
 
-- Explicit JSON recall can report which retrieval lanes ran, whether a row has
-  direct support or only contextual support, and which sources or linked
-  evidence still need checking. The diagnostics are available through the local
-  CLI and SQLite Hermes recall tools. The existing explicit `recall --explain`
-  output also includes diagnostics. In bounded recall, the diagnostics count
-  toward the requested response budgets. Hermes reports live source-file
-  availability as unknown when a reference is present.
+* **eval:** add versioned evidence scorecards ([#658](https://github.com/zaxbysauce/zmem/issues/658)) ([87a9b1d](https://github.com/zaxbysauce/zmem/commit/87a9b1d95b664766937763162bdec3000adb2f39))
+  Scorecards are opt-in and record explicit evidence coverage, rendered support,
+  comparable input fingerprints, and local score rows (#621).
+* **memory:** add a scoped PostgreSQL embedding census ([#660](https://github.com/zaxbysauce/zmem/issues/660)) ([51e1dd6](https://github.com/zaxbysauce/zmem/commit/51e1dd627b30297997ab3991cf96f9f185aaaf54))
+* **memory:** explain recall support and evidence ([#619](https://github.com/zaxbysauce/zmem/issues/619)) ([#667](https://github.com/zaxbysauce/zmem/issues/667)) ([4964195](https://github.com/zaxbysauce/zmem/commit/49641958f4240466ba7d4472c75b9b7a134abf49))
+  Explicit JSON recall can report which retrieval lanes ran, whether a row has
+  direct or contextual support, and which sources or linked evidence still need
+  checking. Diagnostics are available in the local CLI and SQLite Hermes recall
+  tools, including `recall --explain`. They count toward bounded response budgets.
+  Hermes reports live source-file availability as unknown when a reference is present.
 
-- Add opt-in evaluation scorecards with explicit evidence coverage, rendered
-  support, comparable input fingerprints, and local score rows (#621).
+
+### Bug Fixes
+
+* **knowledge:** index captures atomically and recall verified notes by default ([#638](https://github.com/zaxbysauce/zmem/issues/638)) ([a62a74a](https://github.com/zaxbysauce/zmem/commit/a62a74a5ad3b97b269a05a0335738ee599fd6bb6))
+  Captures verify generated embeddings against an existing vector index before
+  commit. If the index cannot load, capture, advance, and relink roll back.
+  Quarantine still works. Offline captures without embeddings need re-embedding
+  for semantic retrieval. Default hybrid recall admits verified references
+  below the normal confidence floor at cosine similarity of at least 0.25.
+  References retain their untrusted label, normal confidence and trust scoring,
+  and explicit confidence filters. Prompt delivery also requires the configured
+  cosine floor, which defaults to 0.50.
+  Managed embeddings use the screened summary and readable key. Back up an
+  existing managed store before refreshing older vectors with
+  `store.py reembed --all --profile managed --confirm`. Update every reader
+  and writer before switching profiles and follow the
+  [managed provider guide](docs/MANAGED-VECTOR-PROVIDERS.md).
+* **training:** separate acknowledgement history from consent ([#664](https://github.com/zaxbysauce/zmem/issues/664)) ([27ac8f0](https://github.com/zaxbysauce/zmem/commit/27ac8f090a42144f5f806a7c24768d64aae342cf))
+  Acknowledgement replay preserves the original receipt and reports current
+  capture consent separately. Export publication serializes with revocation
+  and rejects stale inputs before replacing the previous generation (#622).
+
+
+### Performance Improvements
+
+* **memory:** speed up the plain SQLite embedding check ([#668](https://github.com/zaxbysauce/zmem/issues/668)) ([95366dc](https://github.com/zaxbysauce/zmem/commit/95366dce1d76ee6d78497bab8d21387a14dfef30))
 
 ## [0.171.1](https://github.com/zaxbysauce/zmem/compare/v0.171.0...v0.171.1) (2026-12-15)
 
