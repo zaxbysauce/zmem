@@ -1958,6 +1958,28 @@ class CanaryHermeticityTest(unittest.TestCase):
                 pass
         return out
 
+    def test_vector_availability_keeps_lazy_provider_importable(self):
+        from importlib.machinery import PathFinder
+        from unittest import mock
+
+        mod = load_canary_module()
+        scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+
+        def availability():
+            self.assertIsNotNone(PathFinder.find_spec("managed_provider", sys.path))
+            return {"available": False, "reason": "model_file_missing"}
+
+        probe = mock.Mock(side_effect=availability)
+        fake = types.SimpleNamespace(availability_status=probe)
+        ambient_path = [path for path in sys.path if path != scripts_dir]
+        with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "0"}), \
+             mock.patch.object(sys, "path", ambient_path), \
+             _temporary_modules({"embeddings": fake}):
+            lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
+
+        probe.assert_called_once_with()
+        self.assertEqual(lanes["vector"]["reason"], "model_file_missing")
+
     def test_worker_mode_canary_checks_local_model_checksum(self):
         from unittest import mock
         import types
