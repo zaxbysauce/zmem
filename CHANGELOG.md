@@ -5,6 +5,18 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.173.0](https://github.com/zaxbysauce/zmem/compare/v0.172.0...v0.173.0) (2026-12-16)
+
+
+### Features
+
+* **inference:** add Windows DirectML for managed providers ([#675](https://github.com/zaxbysauce/zmem/issues/675)) ([cf67b90](https://github.com/zaxbysauce/zmem/commit/cf67b9090025a8b2650281f2fdcbd4e7dd80224f))
+
+
+### Bug Fixes
+
+* **sqlite:** read retained WAL in source lookups ([#673](https://github.com/zaxbysauce/zmem/issues/673)) ([20da64b](https://github.com/zaxbysauce/zmem/commit/20da64bd67cafe4d0b874696855fb7761edcb57d))
+
 ## [Unreleased]
 
 ### Features
