@@ -8,6 +8,7 @@ fixture, which is exactly the AC4 never-touch-the-real-store contract.
 Runs standalone: python tests/test_host_canary.py
 """
 import atexit
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -92,6 +93,22 @@ def load_canary_module():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+@contextmanager
+def _temporary_modules(entries):
+    """Restore only the fake modules, preserving imports made by the test."""
+    absent = object()
+    original = {name: sys.modules.get(name, absent) for name in entries}
+    sys.modules.update(entries)
+    try:
+        yield
+    finally:
+        for name, value in original.items():
+            if value is absent:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
 
 
 def _embedding_deps_importable() -> bool:
@@ -1436,20 +1453,20 @@ class CanaryHelperUnitTest(unittest.TestCase):
             # exec-form kill switch is what made the lanes undeliverable.
             self.assertEqual(env.get("ZMEM_INJECT", "1") != "0",
                              expect_injection, env)
+            agent = types.ModuleType("agent")
+            runtime = types.ModuleType("agent.memory_provider")
+            runtime.MemoryProvider = type("MemoryProvider", (), {})
+            agent.memory_provider = runtime
             with unittest.mock.patch.dict(os.environ, env, clear=True), \
-                    unittest.mock.patch.dict(sys.modules, {
-                        "agent": types.ModuleType("agent")}), \
+                    _temporary_modules({
+                        "agent": agent,
+                        "agent.memory_provider": runtime,
+                    }), \
                     unittest.mock.patch.object(sys, "dont_write_bytecode", True):
                 # Hermes starts with the lane env, so it never writes
                 # bytecode into the copied source.
                 # The Hermes runtime places agent.memory_provider on the
                 # path; here a minimal stand-in stands in for it.
-                runtime = types.ModuleType("agent.memory_provider")
-                runtime.MemoryProvider = type("MemoryProvider", (), {})
-                sys.modules["agent"].memory_provider = runtime
-                sys.modules["agent.memory_provider"] = runtime
-                # Hermes starts with the lane env, so it never writes
-                # bytecode into the copied source.
                 adapter = (Path(cwd).parent / "hermes-home" / "plugins"
                            / "memory" / "zmem")
                 spec = importlib.util.spec_from_file_location(
