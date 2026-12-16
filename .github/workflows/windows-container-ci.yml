@@ -85,9 +85,10 @@ jobs:
           $evidence = Join-Path $env:GITHUB_WORKSPACE 'evidence\windows-container\${{ matrix.suite }}'
           New-Item -ItemType Directory -Force -Path $evidence | Out-Null
           $mount = "type=bind,source=$evidence,target=C:\evidence"
+          # Match the four-vCPU native Windows runner for concurrent latency checks.
           $dockerArgs = @(
             'run', '--detach', '--name', $env:TEST_CONTAINER,
-            '--isolation', 'process', '--memory', '4g', '--cpu-count', '2',
+            '--isolation', 'process', '--memory', '4g', '--cpu-count', '4',
             '--log-driver', 'json-file', '--log-opt', "max-size=$env:DOCKER_LOG_MAX_SIZE", '--log-opt', "max-file=$env:DOCKER_LOG_MAX_FILES",
             '--mount', $mount,
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
