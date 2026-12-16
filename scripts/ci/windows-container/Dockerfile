@@ -46,9 +46,10 @@ RUN git config --system --add safe.directory C:/src; `
     icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `
     icacls C:\npm-cache /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `
     icacls C:\evidence /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `
-    icacls C:\t /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    icacls C:\t /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-93-2-2:(OI)(CI)M' /Q | Out-Null; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     C:\Python\python.exe -c 'import mcp, numpy, pyarrow, pytest, sqlite_vec, tokenizers'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-# Keep the generated pytest and queue paths within the normal Windows limit.
+# Keep pytest and queue paths short. Private test files inherit the container
+# user's access, without the broader read access inherited from the drive root.
 ENV TEMP=C:\t TMP=C:\t
 USER ContainerUser
 CMD ["C:\\Tools\\Git\\bin\\bash.exe", "scripts/ci/windows-container/run-model-absent.sh"]
