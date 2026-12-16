@@ -2,11 +2,46 @@
 # Exact command inventory from the existing native Windows CI test job.
 # Model/embedding files delegated by that job run in their authoritative lanes.
 set -euo pipefail
-export ZMEM_MODEL_AUTODOWNLOAD=0 PYTHONUTF8=1 RUNNER_TEMP=/tmp
-export PATH="/c/venv/Scripts:/c/Tools/node:$PATH"
+export ZMEM_MODEL_AUTODOWNLOAD=0 PYTHONUTF8=1 RUNNER_TEMP=C:/t
+export PATH="/c/Python:/c/Tools/node:$PATH"
 cd /c/src
 
+if (( $# > 1 )); then
+  echo 'Expected one model-absent entrypoint' >&2
+  exit 2
+fi
+entrypoint="${1-all}"
+case "$entrypoint" in
+  all|pre-post) python_shard=-1 ;;
+  python-1) python_shard=0 ;;
+  python-2) python_shard=1 ;;
+  python-3) python_shard=2 ;;
+  *)
+    echo "Unknown model-absent entrypoint: $entrypoint" >&2
+    exit 2
+    ;;
+esac
 
+printf '\n=== Confirm model is absent (sanity check for the degraded-mode guarantee) ===\n'
+(
+if [ -f skills/memory/models/minilm.onnx ]; then
+  echo "::error::minilm.onnx should be gitignored and absent in a fresh checkout"
+  exit 1
+fi
+echo "minilm.onnx absent, as expected — suites must pass in degraded mode."
+)
+
+printf '\n=== Fetch pinned provenance base (knowledge policy hooks) ===\n'
+(
+# test_knowledge_policy_hooks.py pins BASE_REF 5bee7e69 (the PR1
+# base builder) and self-skips its provenance check when that git
+# object is unreachable on the shallow checkout (round-3 FB-026).
+# Fetch the exact commit so provenance RUNS in CI instead of
+# silently skipping.
+git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
+)
+
+if [[ "$entrypoint" == all || "$entrypoint" == pre-post ]]; then
 if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
 
 printf '\n=== Work-PR version and release automation guards ===\n'
@@ -225,25 +260,6 @@ done
 echo "t12 fleet operator checks green (frozen + supp)"
 )
 
-printf '\n=== Confirm model is absent (sanity check for the degraded-mode guarantee) ===\n'
-(
-if [ -f skills/memory/models/minilm.onnx ]; then
-  echo "::error::minilm.onnx should be gitignored and absent in a fresh checkout"
-  exit 1
-fi
-echo "minilm.onnx absent, as expected — suites must pass in degraded mode."
-)
-
-printf '\n=== Fetch pinned provenance base (knowledge policy hooks) ===\n'
-(
-# test_knowledge_policy_hooks.py pins BASE_REF 5bee7e69 (the PR1
-# base builder) and self-skips its provenance check when that git
-# object is unreachable on the shallow checkout (round-3 FB-026).
-# Fetch the exact commit so provenance RUNS in CI instead of
-# silently skipping.
-git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
-)
-
 printf '\n=== Verify vector preparation precedes SQLite writes ===\n'
 (
 export ZMEM_EMBEDDING_WORKER=0
@@ -255,7 +271,9 @@ printf '\n=== Product capability, delivery, and Hermes ACK contracts ===\n'
 (
 python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q --tb=short tests/test_product_capability.py::test_advertise tests/test_product_capability.py::test_retry tests/test_product_capability.py::test_compat tests/test_product_delivery.py::test_states tests/test_product_delivery.py::test_confirm tests/test_product_delivery.py::test_explain tests/test_product_delivery.py::test_delivery_cli_validation_and_missing_support tests/test_product_hermes.py::test_modes tests/test_product_hermes.py::test_local tests/test_product_hermes.py::test_remote
 )
+fi
 
+if [[ "$entrypoint" != pre-post ]]; then
 printf '\n=== Run Python test suites ===\n'
 (
 set -uo pipefail
@@ -264,7 +282,19 @@ set -uo pipefail
 # ALL suites, then fail once with the full list.
 failed=0
 failed_list=""
+python_file_index=0
+python_selected=0
 for f in tests/test_*.py; do
+  if [[ ! -f "$f" ]]; then
+    echo '::error::The Python test inventory is empty'
+    exit 1
+  fi
+  index=$python_file_index
+  python_file_index=$((python_file_index + 1))
+  if (( python_shard >= 0 && index % 3 != python_shard )); then
+    continue
+  fi
+  python_selected=$((python_selected + 1))
   if [ "$f" = "tests/test_product_lanes.py" ]; then
     echo "=== $f (runs in the skip-free product recall MCP step) ==="
     continue
@@ -355,12 +385,19 @@ for f in tests/test_*.py; do
   fi
   rm -f "$log"
 done
+if (( python_selected == 0 )); then
+  echo "::error::No Python test files assigned to $entrypoint"
+  exit 1
+fi
+printf '[coverage] %s selected %d of %d Python inventory files\n' "$entrypoint" "$python_selected" "$python_file_index"
 if [ "$failed" -ne 0 ]; then
   echo "::error::failing suites:$failed_list"
   exit 1
 fi
 )
+fi
 
+if [[ "$entrypoint" == all || "$entrypoint" == pre-post ]]; then
 printf '\n=== Host injection canary (self-test) ===\n'
 (
 set -e
@@ -476,3 +513,4 @@ with open('C:/evidence/model-absent-receipt.json', 'w', encoding='utf-8') as f:
     json.dump(receipt, f, indent=2, sort_keys=True); f.write('\n')
 print(json.dumps(receipt, sort_keys=True))
 PY
+fi

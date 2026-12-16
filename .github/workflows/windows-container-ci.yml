@@ -17,8 +17,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - suite: model-absent
+          - suite: model-absent-pre-post
             script: run-model-absent.sh
+            entrypoint: pre-post
+            timeout: 240
+            suite-timeout: 200
+          - suite: model-absent-python-1
+            script: run-model-absent.sh
+            entrypoint: python-1
+            timeout: 240
+            suite-timeout: 200
+          - suite: model-absent-python-2
+            script: run-model-absent.sh
+            entrypoint: python-2
+            timeout: 240
+            suite-timeout: 200
+          - suite: model-absent-python-3
+            script: run-model-absent.sh
+            entrypoint: python-3
             timeout: 240
             suite-timeout: 200
           - suite: embeddings
@@ -80,6 +96,11 @@ jobs:
             $env:TEST_IMAGE,
             'C:\Tools\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
           )
+          if ('${{ matrix.script }}' -eq 'run-model-absent.sh') {
+            $entrypoint = '${{ matrix.entrypoint }}'
+            if (-not $entrypoint) { throw 'Missing model-absent matrix entrypoint' }
+            $dockerArgs += $entrypoint
+          }
           docker @dockerArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $nativeExit = docker wait $env:TEST_CONTAINER
