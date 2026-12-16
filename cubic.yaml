@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://cubic.dev/schema/cubic-repository-config.schema.json
+
+# Cubic AI review config. Files matching reviews.ignore.files are skipped by
+# cubic during PR review, so they do not spend reviewed-line quota.
+# All other settings are left at their defaults.
+version: 1
+
+reviews:
+  ignore:
+    files:
+      # Generated plugin dependency locks
+      - 'deepseek-plugin/package-lock.json'
+      - 'opencode-plugin/package-lock.json'
+      # Generated manifest at the repository root
+      - 'release-manifest.json'
+      # Committed scratch/cache output
+      - '.gate-scratch/**'
+      - '.rev-scratch3/**'
