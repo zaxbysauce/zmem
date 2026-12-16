@@ -783,6 +783,7 @@ class ReembedCheckSurface(unittest.TestCase):
             self.store_path,
             Path(f"{self.store_path}-wal"),
             Path(f"{self.store_path}-shm"),
+            Path(f"{self.store_path}-journal"),
         ):
             h.update(path.name.encode())
             h.update(path.read_bytes() if path.exists() else b"<missing>")
@@ -795,6 +796,38 @@ class ReembedCheckSurface(unittest.TestCase):
         self.assertEqual(result.stdout, "reembed check: 0 inconsistencies\n")
         self.assertEqual(result.stderr, "")
         self.assertEqual(self._store_digest(), before)
+
+    def test_plain_check_preserves_source_probes_in_both_journal_modes(self):
+        commands = (
+            ("source-exists", "--namespace", "user:global"),
+            ("source-ref-exists", "--json"),
+        )
+        sidecars = ("-wal", "-shm", "-journal")
+        for mode in ("wal", "delete"):
+            with self.subTest(mode=mode):
+                conn = sqlite3.connect(self.store_path)
+                try:
+                    actual_mode = conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
+                    self.assertEqual(actual_mode, mode)
+                finally:
+                    conn.close()
+                for suffix in sidecars:
+                    self.assertFalse(Path(f"{self.store_path}{suffix}").exists())
+                before = self._store_digest()
+                check = self._run_check()
+                self.assertEqual((check.returncode, check.stdout, check.stderr),
+                                 (0, "reembed check: 0 inconsistencies\n", ""))
+                self.assertEqual(self._store_digest(), before)
+                for command in commands:
+                    probe = subprocess.run(
+                        [sys.executable, str(SCRIPTS / "store.py"), *command,
+                         "--source-ref", "db:spark-kb:lesson-01"],
+                        capture_output=True, text=True, env=self.env, cwd=str(SCRIPTS),
+                        timeout=30,
+                    )
+                    self.assertEqual((probe.returncode, probe.stdout, probe.stderr),
+                                     (0, '{"exists":true}\n', ""))
+                self.assertEqual(self._store_digest(), before)
 
     def test_inconsistent_check_reports_counts_without_mutation(self):
         conn = self._connect()
