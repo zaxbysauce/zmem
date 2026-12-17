@@ -88,6 +88,8 @@ class StatsSnapshotPinTest(unittest.TestCase):
         _os.environ["ZMEM_DATA"] = str(self.tmp)
         _os.environ["ZMEM_MODELS_DIR"] = str(self.tmp / "no-models")
         _os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
+        for _cached in [m for m in list(sys.modules) if m == "storelib" or m.startswith("storelib.")]:
+            del sys.modules[_cached]
         from storelib import schema
 
         conn = schema.connect()
@@ -156,6 +158,70 @@ class StatsSnapshotPinTest(unittest.TestCase):
                          "the wrap must end its owned read transaction")
         self.assertEqual(self._direct_count(), 3,
                          "sanity: the writer's row really committed")
+        reader.close()
+
+
+    def test_caller_owned_transaction_is_joined(self):
+        """P-begin leg 1: when the caller holds a transaction, stats joins
+        its snapshot, never commits it, and the caller still owns it."""
+        import sqlite_vec
+        from storelib.recall import stats
+
+        reader = sqlite3.connect(self.store, timeout=5.0)
+        reader.row_factory = sqlite3.Row
+        reader.enable_load_extension(True)
+        sqlite_vec.load(reader)
+        reader.enable_load_extension(False)
+        reader.execute("PRAGMA busy_timeout=5000")
+        reader.execute("BEGIN")  # caller-owned transaction
+        self.assertTrue(reader.in_transaction)
+        proxy = _CountingConn(reader, self.store, hook_after=None)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            stats(proxy)
+        out = buf.getvalue()
+        self.assertIn("total=2 live=2 superseded=0", out)
+        self.assertTrue(reader.in_transaction,
+                        "stats must not commit a caller-owned transaction")
+        self.assertEqual(self._direct_count(), 2,
+                         "the joined snapshot must see pre-call state")
+        reader.rollback()
+        reader.close()
+
+    def test_failed_begin_without_transaction_propagates(self):
+        """P-begin leg 2: a BEGIN failure with NO active transaction
+        propagates before any census SELECT runs (R8 fail-closed)."""
+        import sqlite_vec
+        from storelib.recall import stats
+
+        reader = sqlite3.connect(self.store, timeout=5.0)
+        reader.row_factory = sqlite3.Row
+        reader.enable_load_extension(True)
+        sqlite_vec.load(reader)
+        reader.enable_load_extension(False)
+
+        class _BrokenBeginConn:
+            def __init__(self, conn):
+                self._conn = conn
+                self.selects = 0
+
+            def execute(self, sql, *a, **kw):
+                text = str(sql)
+                if text.strip().upper().startswith("BEGIN"):
+                    raise sqlite3.OperationalError("injected begin failure")
+                if "SELECT" in text.upper():
+                    self.selects += 1
+                return self._conn.execute(sql, *a, **kw)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        proxy = _BrokenBeginConn(reader)
+        with self.assertRaises(sqlite3.OperationalError):
+            stats(proxy)
+        self.assertEqual(proxy.selects, 0,
+                         "no census SELECT may run after an unverifiable "
+                         "BEGIN failure (R8 fail-closed)")
         reader.close()
 
 

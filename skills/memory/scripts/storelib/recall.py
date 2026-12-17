@@ -7118,17 +7118,39 @@ def stats(conn):
     to ONE explicit read transaction, so a concurrent writer cannot produce
     mixed totals across the total/namespace/signal/coverage/revision sections
     (the class defined in the #609 trace's recurrence sweep: multi-query
-    census reads without a snapshot contract). sqlite errors roll the
-    snapshot back and propagate to the caller's typed handling."""
-    conn.execute("BEGIN DEFERRED")
+    census reads without a snapshot contract).
+
+    Caller-transaction contract: if the caller already holds a transaction
+    (verified via the connection's in_transaction state), the census joins
+    that transaction's snapshot and the CALLER owns commit/rollback. Any
+    other BEGIN failure propagates BEFORE any census read runs - a
+    multi-read census never executes without its pinned snapshot. sqlite
+    errors during the reads roll the owned snapshot back and propagate to
+    the caller's typed handling."""
+    owned = False
+    try:
+        conn.execute("BEGIN DEFERRED")
+        owned = True
+    except sqlite3.OperationalError:
+        if not conn.in_transaction:
+            # BEGIN failed while no transaction is active (broken/closed
+            # connection, busy admission, ...): propagate before any census
+            # read - joining an unverifiable "snapshot" would serve unpinned
+            # mixed results (issue #609 review round 7, R8).
+            raise
+        # Verified caller-owned transaction: join its snapshot; the caller
+        # owns commit/rollback.
+        owned = False
     try:
         _stats_unpinned(conn)
-        conn.commit()
+        if owned:
+            conn.commit()
     except sqlite3.Error:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
+        if owned:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
         raise
 
 
