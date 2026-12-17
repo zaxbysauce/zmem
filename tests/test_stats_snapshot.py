@@ -2,28 +2,32 @@
 """Issue #609 recurrence-class eradication: stats reads pin to ONE snapshot.
 
 Guardrail for the class defined in the #609 recurrence sweep (multi-query
-census reads without a snapshot contract): the wrapped stats() runs its
-whole census inside one explicit read transaction, so a writer committing
-BETWEEN stats' internal reads cannot produce mixed totals.
+census reads without a snapshot contract). Sensitive by construction:
+a PREDECLARED count oracle fixes every printed stats section from the
+PRE-WRITER state; a writer commits BETWEEN stats' internal reads (WAL lets
+the writer commit while the reader holds its snapshot); the printed
+sections must match the pre-writer oracle exactly. On an unpinned
+implementation the post-writer sections observe the committed row and the
+count assertions FAIL - the named negative control (mutant: remove the
+transaction wrapper) is expected RED at "total=" / "with_embedding=".
 
 Run: python tests/test_stats_snapshot.py  (house convention)
 """
 from __future__ import annotations
-import os as _os
-import sys as _sys
-from pathlib import Path
-
-_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
-import _store_guard  # noqa: F401  (issue #244 isolation guard)
-
 import io  # noqa: E402
-import sys  # noqa: E402
+import os as _os  # noqa: E402
+import re  # noqa: E402
 import sqlite3  # noqa: E402
 import struct  # noqa: E402
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 import shutil  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -31,11 +35,11 @@ sys.path.insert(0, str(SCRIPTS))
 
 
 class _CountingConn:
-    """Connection facade: counts census SELECTs and can fire a writer commit
+    """Connection facade: counts census SELECTs and fires one writer commit
     between the wrapped stats() call's internal reads (WAL lets the writer
-    commit while the reader holds its snapshot)."""
+    commit while the reader holds its pinned snapshot)."""
 
-    def __init__(self, conn, store, hook_after=None):
+    def __init__(self, conn, store, hook_after):
         self._conn = conn
         self._store = store
         self._hook_after = hook_after
@@ -44,8 +48,8 @@ class _CountingConn:
 
     def execute(self, sql, *a, **kw):
         text = str(sql)
-        if ("FROM memory" in text or "FROM memory_vec" in text or
-                "FROM sqlite_master" in text):
+        if ("FROM memory" in text or "FROM memory_vec" in text
+                or "FROM sqlite_master" in text):
             self.selects += 1
             if self._hook_after is not None and self.selects > self._hook_after:
                 self._hook_after = None
@@ -71,14 +75,15 @@ class _CountingConn:
 
 
 class StatsSnapshotPinTest(unittest.TestCase):
-    """RED at base (the unwrapped multi-SELECT read sequence can observe the
-    writer's committed row mid-call), GREEN after the one-transaction wrap
-    (the whole census answers from one pinned snapshot)."""
+    """Named negative control: with the transaction wrapper removed, the
+    post-writer sections observe the committed row and the predeclared
+    pre-writer count assertions FAIL (mixed totals). GREEN requires the
+    one-transaction wrap."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-stats-pin-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.store = Path(self.tmp) / "store.sqlite"
+        self.store = self.tmp / "store.sqlite"
         _os.environ["ZMEM_STORE"] = str(self.store)
         _os.environ["ZMEM_DATA"] = str(self.tmp)
         _os.environ["ZMEM_MODELS_DIR"] = str(self.tmp / "no-models")
@@ -100,6 +105,14 @@ class StatsSnapshotPinTest(unittest.TestCase):
         conn.commit()
         conn.execute("PRAGMA journal_mode=WAL").fetchone()
         conn.close()
+        # PREDECLARED PRE-WRITER ORACLE: every printed stats section is fixed
+        # from this state before the call runs.
+        self.oracle = {
+            "total_line": "total=2 live=2 superseded=0",
+            "namespace_line": "  user:census: 2",
+            "coverage_line": "  with_embedding=2 without_embedding=0",
+            "revision_live_line": "  revision fixture: 2 live rows",
+        }
 
     def _direct_count(self):
         conn = sqlite3.connect(self.store, timeout=5.0)
@@ -118,6 +131,9 @@ class StatsSnapshotPinTest(unittest.TestCase):
         sqlite_vec.load(reader)
         reader.enable_load_extension(False)
         reader.execute("PRAGMA busy_timeout=5000")
+        # The writer fires after the second census SELECT, i.e. BEFORE the
+        # coverage and revision sections are read - exactly the mixed-totals
+        # window the class describes.
         proxy = _CountingConn(reader, self.store, hook_after=2)
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -127,13 +143,19 @@ class StatsSnapshotPinTest(unittest.TestCase):
                                 "the census read sequence must have run")
         self.assertTrue(proxy.writer_fired,
                         "the writer must have committed between census reads")
-        self.assertNotIn("pin-c", out,
-                         "a writer committing between census reads must not leak "
-                         "into the same stats call's pinned snapshot")
+        # Predeclared oracle assertions (sensitive to mixed totals: an
+        # unpinned implementation observes the committed row in the coverage
+        # and revision sections and fails these exact lines).
+        self.assertIn(self.oracle["total_line"], out)
+        self.assertIn(self.oracle["namespace_line"], out)
+        self.assertIn(self.oracle["coverage_line"], out)
+        self.assertIn(self.oracle["revision_live_line"], out)
+        self.assertNotIn("with_embedding=3", out)
+        self.assertNotIn("total=3", out)
+        self.assertFalse(reader.in_transaction,
+                         "the wrap must end its owned read transaction")
         self.assertEqual(self._direct_count(), 3,
                          "sanity: the writer's row really committed")
-        self.assertFalse(reader.in_transaction,
-                         "the wrap must end its read transaction")
         reader.close()
 
 
