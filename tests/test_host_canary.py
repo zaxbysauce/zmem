@@ -8,6 +8,7 @@ fixture, which is exactly the AC4 never-touch-the-real-store contract.
 Runs standalone: python tests/test_host_canary.py
 """
 import atexit
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -92,6 +93,22 @@ def load_canary_module():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+@contextmanager
+def _temporary_modules(entries):
+    """Restore only the fake modules, preserving imports made by the test."""
+    absent = object()
+    original = {name: sys.modules.get(name, absent) for name in entries}
+    sys.modules.update(entries)
+    try:
+        yield
+    finally:
+        for name, value in original.items():
+            if value is absent:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = value
 
 
 def _embedding_deps_importable() -> bool:
@@ -1436,20 +1453,20 @@ class CanaryHelperUnitTest(unittest.TestCase):
             # exec-form kill switch is what made the lanes undeliverable.
             self.assertEqual(env.get("ZMEM_INJECT", "1") != "0",
                              expect_injection, env)
+            agent = types.ModuleType("agent")
+            runtime = types.ModuleType("agent.memory_provider")
+            runtime.MemoryProvider = type("MemoryProvider", (), {})
+            agent.memory_provider = runtime
             with unittest.mock.patch.dict(os.environ, env, clear=True), \
-                    unittest.mock.patch.dict(sys.modules, {
-                        "agent": types.ModuleType("agent")}), \
+                    _temporary_modules({
+                        "agent": agent,
+                        "agent.memory_provider": runtime,
+                    }), \
                     unittest.mock.patch.object(sys, "dont_write_bytecode", True):
                 # Hermes starts with the lane env, so it never writes
                 # bytecode into the copied source.
                 # The Hermes runtime places agent.memory_provider on the
                 # path; here a minimal stand-in stands in for it.
-                runtime = types.ModuleType("agent.memory_provider")
-                runtime.MemoryProvider = type("MemoryProvider", (), {})
-                sys.modules["agent"].memory_provider = runtime
-                sys.modules["agent.memory_provider"] = runtime
-                # Hermes starts with the lane env, so it never writes
-                # bytecode into the copied source.
                 adapter = (Path(cwd).parent / "hermes-home" / "plugins"
                            / "memory" / "zmem")
                 spec = importlib.util.spec_from_file_location(
@@ -1941,6 +1958,28 @@ class CanaryHermeticityTest(unittest.TestCase):
                 pass
         return out
 
+    def test_vector_availability_keeps_lazy_provider_importable(self):
+        from importlib.machinery import PathFinder
+        from unittest import mock
+
+        mod = load_canary_module()
+        scripts_dir = str(REPO_ROOT / "skills" / "memory" / "scripts")
+
+        def availability():
+            self.assertIsNotNone(PathFinder.find_spec("managed_provider", sys.path))
+            return {"available": False, "reason": "model_file_missing"}
+
+        probe = mock.Mock(side_effect=availability)
+        fake = types.SimpleNamespace(availability_status=probe)
+        ambient_path = [path for path in sys.path if path != scripts_dir]
+        with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "0"}), \
+             mock.patch.object(sys, "path", ambient_path), \
+             _temporary_modules({"embeddings": fake}):
+            lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
+
+        probe.assert_called_once_with()
+        self.assertEqual(lanes["vector"]["reason"], "model_file_missing")
+
     def test_worker_mode_canary_checks_local_model_checksum(self):
         from unittest import mock
         import types
@@ -1952,8 +1991,8 @@ class CanaryHermeticityTest(unittest.TestCase):
         checksum = mock.Mock(side_effect=[False, True])
         fake = types.SimpleNamespace(availability_status=probe, verify_checksum_cached=checksum)
         with mock.patch.dict(os.environ, {"ZMEM_EMBEDDING_WORKER": "1"}), \
-             mock.patch.dict(sys.modules, {"embeddings": fake,
-                                          "embed_profiles": types.SimpleNamespace(TOKENIZER_SHA256="pin")}):
+             _temporary_modules({"embeddings": fake,
+                                 "embed_profiles": types.SimpleNamespace(TOKENIZER_SHA256="pin")}):
             lanes = mod.lane_health(_TMP, Path(_TMP) / "absent.sqlite")
         probe.assert_called_once_with(purpose="write")
         self.assertEqual(lanes["vector"]["reason"], "model_checksum_mismatch")

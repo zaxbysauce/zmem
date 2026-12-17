@@ -7,6 +7,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Scorecard output files use atomic per-file replacement. Recoverable injection
+  or replay write failures, and invalid comparison baselines, leave requested
+  output files unchanged (#663).
+
 ## [0.173.0](https://github.com/zaxbysauce/zmem/compare/v0.172.0...v0.173.0) (2026-12-16)
 
 
