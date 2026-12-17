@@ -7,11 +7,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-### Fixed
+## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
-- Scorecard output files use atomic per-file replacement. Recoverable injection
-  or replay write failures, and invalid comparison baselines, leave requested
-  output files unchanged (#663).
+
+### Bug Fixes
+
+* **eval:** roll back grouped scorecard outputs ([#672](https://github.com/zaxbysauce/zmem/issues/672)) ([22caea7](https://github.com/zaxbysauce/zmem/commit/22caea7280158b7d28170a0abecd8be88ee60de0))
+  Recoverable injection or replay write failures, and invalid comparison
+  baselines, leave requested scorecard output files unchanged (#663).
+* **release:** make release preparation reproducible and fail-closed ([#676](https://github.com/zaxbysauce/zmem/issues/676)) ([8a6de14](https://github.com/zaxbysauce/zmem/commit/8a6de14f2725ea63eb376d9a7648618066fdca3b))
 
 ## [0.173.0](https://github.com/zaxbysauce/zmem/compare/v0.172.0...v0.173.0) (2026-12-16)
 
