@@ -7114,6 +7114,25 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
               f"conf={r['confidence']} sig={r['signal']}{marker} :: {preview}")
 
 def stats(conn):
+    """Issue #609 recurrence-class eradication: every census read below pins
+    to ONE explicit read transaction, so a concurrent writer cannot produce
+    mixed totals across the total/namespace/signal/coverage/revision sections
+    (the class defined in the #609 trace's recurrence sweep: multi-query
+    census reads without a snapshot contract). sqlite errors roll the
+    snapshot back and propagate to the caller's typed handling."""
+    conn.execute("BEGIN DEFERRED")
+    try:
+        _stats_unpinned(conn)
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def _stats_unpinned(conn):
     n_total = conn.execute("SELECT count(*) AS c FROM memory").fetchone()["c"]
     n_live = conn.execute("SELECT count(*) AS c FROM memory WHERE superseded_at IS NULL").fetchone()["c"]
     n_super = n_total - n_live
