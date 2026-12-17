@@ -251,6 +251,16 @@ When the table exists but its vec0 module cannot be loaded, `stats` still
 prints the revision, blob, and live counts and marks the native column
 unavailable.
 
+`reembed --check --json` (issue #609) answers the same census as one
+structured snapshot: per-category counts with up to ten sorted example IDs,
+the legacy totals alongside them (physical-row semantics vs distinct-ID
+categories), the store `generation` read on the same snapshot, an explicit
+`payload_integrity: "unchecked"` field, and the `revisions` blob census when
+the native index is absent. A failed snapshot read rolls back and reports
+`status: "unavailable"` (exit 2) rather than mixed-snapshot counts, and the
+JSON path reads WAL stores through the sidecar-free private-snapshot surface
+(the plain path keeps its WAL refusal).
+
 `eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
 comparison arm: each comparison arm in the report carries
 `embedding_profile` (the profile the worker actually pinned), `peak_rss_mb`,

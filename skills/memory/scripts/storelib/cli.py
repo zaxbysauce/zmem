@@ -70,7 +70,8 @@ from storelib.recall import _declared_vec0_dim, reembed_embeddings
 from storelib.rekey import (MapError, apply_namespace_map, assert_store_schema_compatible,
                             embedding_census, load_vec_extension,
                             load_vec_extension_if_available, open_readonly_store, parse_namespace_map,
-                            preview_namespace_map)
+                            preview_namespace_map, structured_embedding_census)
+from storelib.readonly import open_readonly as open_readonly_snapshot
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, CAPTURE_MODES, GLOBAL_NAMESPACE, STATE_EXPIRY_CLASSES, STORE_PATH, _acquire_open_lease, _acquire_writer_lease, assert_embedding_compatible, _prepare_store, _release_writer_lease, _wait_for_maintenance_clear, connect, _host as _schema_host, now_iso, SUPPORTED_SCHEMA_VERSION
 from storelib.sync import EXPORT_PACK_DEFAULT_GLOBAL_LIMIT, EXPORT_PACK_DEFAULT_MAX_BYTES, EXPORT_PACK_DEFAULT_MIN_CONFIDENCE, EXPORT_PACK_DEFAULT_PROJECT_LIMIT, cmd_export_jsonl, cmd_export_pack, cmd_ingest_jsonl, cmd_ingest_jsonl_strict
 from storelib.dataset import (
@@ -5132,6 +5133,8 @@ def main():
                               "(conversion overwrites them with placeholders)")
     p_reembed.add_argument("--check", action="store_true",
                            help="read-only embedding/vector consistency census")
+    p_reembed.add_argument("--json", action="store_true",
+                           help="structured census response (requires --check)")
 
 
     p_consolidate = _add_parser("consolidate", help="merge near-duplicate memories")
@@ -6345,6 +6348,8 @@ def main():
                            or args.profile is not None or args.batch_supplied):
             ap.error("reembed: --check is exclusive with --all, --dry-run, "
                      "--confirm, --profile, and --batch")
+        if getattr(args, "json", False) and not args.check:
+            ap.error("reembed: --json requires --check")
 
     if args.cmd == "rekey-namespace" and args.map_path is not None:
         if args.dry_run == args.confirm:
@@ -6553,13 +6558,30 @@ def main():
             _release_writer_lease(ra_lease)
 
     if args.cmd == "reembed" and args.check:
+        as_json = bool(getattr(args, "json", False))
         check_conn = None
+        check_handle = None
         try:
-            check_conn = open_readonly_store(STORE_PATH)
+            if as_json:
+                # Issue #609: the structured response reads WAL/residue stores
+                # through the sidecar-free snapshot surface; the plain path
+                # keeps its legacy opener (including the WAL refusal).
+                check_handle = open_readonly_snapshot(STORE_PATH)
+                check_conn = check_handle.conn
+            else:
+                check_conn = open_readonly_store(STORE_PATH)
             assert_store_schema_compatible(check_conn, STORE_PATH)
             load_vec_extension(check_conn)
             declared_dim = _declared_vec0_dim(check_conn)
             if declared_dim is None:
+                if as_json:
+                    # Issue #558 census contract: the native index being
+                    # absent is a structural answer, not a refusal — the
+                    # structured response mirrors the plain exit-0 contract.
+                    census = structured_embedding_census(check_conn, None)
+                    print(json.dumps(census, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False))
+                    sys.exit(0)
                 # Issue #558 (C5/plan surface 5): the native index being
                 # absent is the frozen audit's own state — a census must
                 # answer there instead of refusing. Report the blob census
@@ -6585,6 +6607,12 @@ def main():
                           f"{r['c']} live rows, {r['blobs']} with blob, "
                           f"{r['blobs']} missing native index entry")
                 sys.exit(0)
+            if as_json:
+                census = structured_embedding_census(check_conn, declared_dim)
+                total = int(census["legacy"]["inconsistencies"])
+                print(json.dumps(census, sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False))
+                sys.exit(1 if total else 0)
             missing, orphan, dimension = embedding_census(check_conn, declared_dim)
             total = missing + orphan + dimension
             if total:
@@ -6594,15 +6622,39 @@ def main():
             print("reembed check: 0 inconsistencies")
             sys.exit(0)
         except RuntimeError as exc:
+            if as_json:
+                print(json.dumps({"status": "unavailable", "reason": str(exc)},
+                                 sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False))
+                sys.exit(2)
             print(f"[zmem] reembed check: {exc}", file=sys.stderr)
             sys.exit(2)
         except sqlite3.Error as exc:
+            if as_json:
+                print(json.dumps(
+                    {"status": "unavailable",
+                     "reason": f"vector table/runtime unavailable: {exc}"},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+                sys.exit(2)
             print(f"[zmem] reembed check: vector table/runtime unavailable: {exc}",
                   file=sys.stderr)
             sys.exit(2)
+        except OSError as exc:
+            # Issue #609 (PC-9): the snapshot opener raises
+            # FileNotFoundError/OSError for a missing or unreadable store;
+            # the structured response answers typed unavailable instead of
+            # a traceback. The plain path never raises OSError here.
+            if as_json:
+                print(json.dumps({"status": "unavailable", "reason": str(exc)},
+                                 sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False))
+                sys.exit(2)
+            raise
         finally:
             if check_conn is not None:
                 check_conn.close()
+            if check_handle is not None:
+                check_handle.close()
 
     # Issue #137: --llm-local drives the maintenance action adapter and has no
     # meaning without --belief-heads; refused at parse time, before any

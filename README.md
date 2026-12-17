@@ -2299,6 +2299,22 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
    marked `native_index_absent` instead of refusing. The command never
    downloads a model or changes the store.
+
+   Add `--json` (issue #609) for a structured, machine-readable census from one
+   read-only snapshot: `status` (`ok` or `unavailable` with a non-empty
+   `reason`), the store `generation` read on that same snapshot, an explicit
+   `payload_integrity: "unchecked"` field, per-category `count`s plus up to ten
+   sorted example IDs each (`active`, `without_blob`, `embedded_missing_key`,
+   `orphan_key`, `dimension_mismatch`), the legacy `missing`/`orphan`/`dimension`
+   totals (physical-row semantics; category counts and examples are distinct
+   IDs), and `revisions` with the per-revision blob census when the native index
+   is absent. Inconsistent stores exit 1, clean or absent-index stores exit 0,
+   and a failed snapshot read rolls back and answers `status: "unavailable"`
+   with exit 2 instead of publishing mixed-snapshot counts. Unlike the plain
+   path, `--json` reads a WAL store through the sidecar-free private-snapshot
+   surface, so the plain WAL refusal is not triggered. `--json` requires
+   `--check`.
+
 Backfilling before fixing the root cause only treats the backlog — new captures
 keep landing unembedded until embeddings are available in the capturing
 environment. When embeddings are unavailable, ZMem prints a one-time-per-process
