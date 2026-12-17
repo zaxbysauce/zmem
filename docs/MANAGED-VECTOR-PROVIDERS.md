@@ -257,9 +257,11 @@ the legacy totals alongside them (physical-row semantics vs distinct-ID
 categories), the store `generation` read on the same snapshot, an explicit
 `payload_integrity: "unchecked"` field, and the `revisions` blob census when
 the native index is absent. A failed snapshot read rolls back and reports
-`status: "unavailable"` (exit 2) rather than mixed-snapshot counts, and the
-JSON path reads WAL stores through the sidecar-free private-snapshot surface
-(the plain path keeps its WAL refusal).
+`status: "unavailable"` (exit 2) rather than mixed-snapshot counts. A quiet
+WAL store uses lock-observable read-only pinning; SQLite may create empty
+reader-created `-wal`/`-shm` bootstrap sidecars, which the census removes on
+close. When real WAL or journal residue exists, the census reads a private
+snapshot. The plain path keeps its WAL refusal.
 
 `eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
 comparison arm: each comparison arm in the report carries

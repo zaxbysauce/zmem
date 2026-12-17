@@ -2310,9 +2310,11 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    IDs), and `revisions` with the per-revision blob census when the native index
    is absent. Inconsistent stores exit 1, clean or absent-index stores exit 0,
    and a failed snapshot read rolls back and answers `status: "unavailable"`
-   with exit 2 instead of publishing mixed-snapshot counts. Unlike the plain
-   path, `--json` reads a WAL store through the sidecar-free private-snapshot
-   surface, so the plain WAL refusal is not triggered. `--json` requires
+   with exit 2 instead of publishing mixed-snapshot counts. For a quiet WAL
+   store, `--json` uses lock-observable read-only pinning; SQLite may create
+   empty reader bootstrap `-wal`/`-shm` sidecars, which the census removes on
+   close. When real WAL or journal residue exists, `--json` reads a private
+   snapshot. The plain path retains its WAL refusal. `--json` requires
    `--check`.
 
 Backfilling before fixing the root cause only treats the backlog — new captures

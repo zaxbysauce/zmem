@@ -1351,6 +1351,46 @@ def test_duplicate_key_parity() -> None:
         assert _store_digest(store.path) == before
 
 
+def test_json_quiet_wal_leaves_plain_check_usable() -> None:
+    """JSON census cleanup keeps the subsequent plain check's quiet-WAL contract."""
+    _preflight_json_flag()
+    with ScratchStore() as store:
+        for index in range(3):
+            store.add_memory(f"quiet-wal-{index}", store.blob, indexed=True)
+        store.commit()
+        # Switch to WAL and truncate from a separate connection: checkpointing
+        # on store.conn itself right after the journal_mode switch self-locks.
+        mode_conn = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            assert mode_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            mode_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            mode_conn.close()
+        store.disconnect()
+
+        wal = Path(str(store.path) + "-wal")
+        shm = Path(str(store.path) + "-shm")
+        journal = Path(str(store.path) + "-journal")
+        assert not wal.exists() and not shm.exists() and not journal.exists(), (
+            "fixture must start as a quiet WAL store without sidecars"
+        )
+
+        json_result = _run_cli(store)
+        payload = _decode_json(json_result)
+        assert payload.get("status") == "ok"
+        assert json_result.returncode == 0
+
+        plain_result = _run_plain_check(store)
+        assert plain_result.returncode == 0, (
+            "JSON census must not leave reader-created WAL residue that makes "
+            f"plain reembed --check refuse: {plain_result.stderr!r}"
+        )
+        assert "reembed check: 0 inconsistencies" in plain_result.stdout
+        assert not wal.exists() and not shm.exists() and not journal.exists(), (
+            "JSON census must remove the empty WAL bootstrap sidecars it created"
+        )
+
+
 def test_plain_wal_preservation() -> None:
     """RED at base, GREEN after the fix: plain mode refuses WAL, JSON reads it."""
     _preflight_json_flag()
