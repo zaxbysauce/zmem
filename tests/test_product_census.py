@@ -1386,9 +1386,57 @@ def test_json_quiet_wal_leaves_plain_check_usable() -> None:
             f"plain reembed --check refuse: {plain_result.stderr!r}"
         )
         assert "reembed check: 0 inconsistencies" in plain_result.stdout
-        assert not wal.exists() and not shm.exists() and not journal.exists(), (
-            "JSON census must remove the empty WAL bootstrap sidecars it created"
+        # The census leaves its bootstrap sidecars in place (deleting a live
+        # -wal/-shm another connection holds corrupts the WAL on POSIX); they
+        # are tolerated as quiet because the -wal carries no frames.
+        assert not journal.exists(), "no rollback journal may appear"
+        assert not wal.exists() or wal.stat().st_size == 0, (
+            "a leftover -wal must be an empty bootstrap sidecar, never hot WAL"
         )
+
+
+def test_json_census_close_keeps_concurrent_writer_wal() -> None:
+    """A writer connected across the census close keeps its WAL; no corruption.
+
+    FC-3 regression: the census must not delete a live -wal/-shm another
+    connection holds. On POSIX, deleting it orphaned the writer's commit and
+    made the next connection fail with a disk I/O error.
+    """
+    _preflight_json_flag()
+    with ScratchStore() as store:
+        store.add_memory("cw-0", store.blob, indexed=True)
+        store.commit()
+        mode_conn = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            assert mode_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            mode_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            mode_conn.close()
+        store.disconnect()
+
+        # A writer stays connected across the census reader's open+close.
+        writer = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            json_result = _run_cli(store)
+            assert _decode_json(json_result).get("status") == "ok"
+            writer.execute(
+                "UPDATE memory SET superseded_at='2026-01-01T00:00:00Z' WHERE id=?",
+                ("cw-0",),
+            )
+            writer.commit()
+            # A fresh connection must see the commit without a disk I/O error.
+            reader = sqlite3.connect(store.path, timeout=5.0)
+            try:
+                row = reader.execute(
+                    "SELECT superseded_at FROM memory WHERE id='cw-0'"
+                ).fetchone()[0]
+                assert row == "2026-01-01T00:00:00Z", (
+                    "concurrent writer's commit must survive the census close"
+                )
+            finally:
+                reader.close()
+        finally:
+            writer.close()
 
 
 def test_plain_wal_preservation() -> None:

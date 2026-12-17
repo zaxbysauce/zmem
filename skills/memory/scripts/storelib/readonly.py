@@ -148,18 +148,12 @@ class ReadOnlyHandle:
     prefer ``try: handle... finally: handle.close()``.
     """
 
-    __slots__ = ("_conn", "_stage", "_closed", "_bootstrap_sidecars")
+    __slots__ = ("_conn", "_stage", "_closed")
 
-    def __init__(self, conn: sqlite3.Connection, stage: Path | None,
-                 bootstrap_sidecars: tuple[Path, ...] = ()):
+    def __init__(self, conn: sqlite3.Connection, stage: Path | None):
         self._conn = conn
         self._stage = stage
         self._closed = False
-        # Sidecars this handle's own mode=ro open materialized on a quiet WAL
-        # store (an empty -wal plus its -shm). close() removes them so the
-        # directory is left as found; anything that no longer matches the
-        # ownership predicate (a real writer's -wal, a -journal) is preserved.
-        self._bootstrap_sidecars = bootstrap_sidecars
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -190,25 +184,6 @@ class ReadOnlyHandle:
             self._conn.close()
         except sqlite3.Error:
             pass
-        # Remove the bootstrap sidecars this handle's mode=ro open created on
-        # a quiet WAL store, so a later plain --check / shallow / lock_aware
-        # reader still sees a quiet store. Only remove what still matches the
-        # ownership predicate: an empty -wal with no -journal, and the paired
-        # -shm. A real writer's sidecars are left untouched.
-        for sidecar in self._bootstrap_sidecars:
-            try:
-                if sidecar.name.endswith("-wal"):
-                    journal = Path(str(sidecar)[:-4] + "-journal")
-                    if journal.exists():
-                        continue
-                    if not sidecar.exists() or sidecar.stat().st_size != 0:
-                        continue
-                    sidecar.unlink()
-                elif sidecar.name.endswith("-shm"):
-                    if sidecar.exists():
-                        sidecar.unlink()
-            except OSError:
-                pass
         leftover = _discard_stage(self._stage)
         if leftover:
             print("[zmem] readonly: %s" % leftover, file=sys.stderr)
@@ -259,10 +234,18 @@ def open_readonly(store_path: Path | str,
         raise FileNotFoundError(store)
     wal = Path(str(store) + "-wal")
     journal = Path(str(store) + "-journal")
-    shm = Path(str(store) + "-shm")
 
     def _residue_exists() -> bool:
-        return wal.exists() or journal.exists()
+        # A 0-byte -wal is a reader bootstrap sidecar (no committed frames),
+        # not hot WAL residue; only a WAL that carries frames or a rollback
+        # journal counts as residue. This keeps a quiet-WAL store readable by
+        # shallow / lock_aware / ordinary callers after a snapshot-pinned read.
+        if journal.exists():
+            return True
+        try:
+            return wal.exists() and wal.stat().st_size > 0
+        except OSError:
+            return wal.exists()
 
     # Reclaim staging dirs abandoned by hard-killed readers before possibly
     # staging a new one (bounded sweep, see _sweep_stale_stages).
@@ -326,14 +309,6 @@ def open_readonly(store_path: Path | str,
                 raise ReadOnlyStoreError(
                     "store failed the read-only consistency check "
                     "(quick_check: %s)" % (check[0] if check else "no result"))
-            # A lock-observable mode=ro open on a quiet WAL store materializes
-            # an empty -wal plus its -shm. Remember them so close() can remove
-            # them and leave the directory as found; the immutable arm creates
-            # nothing, and a real writer's sidecars are caught by the residue
-            # re-check below and never reach this tuple.
-            bootstrap: tuple[Path, ...] = ()
-            if pin_snapshot and _is_wal_store(store):
-                bootstrap = tuple(p for p in (wal, shm) if p.exists())
             # After-open residue re-check (422R-005 residual, final-critic):
             # a writer that created -wal/-journal between the pre-open probe
             # and this connection would be invisible to the immutable read.
@@ -358,9 +333,9 @@ def open_readonly(store_path: Path | str,
                     has_residue = True
                     _refuse_on_residue()
                 else:
-                    return ReadOnlyHandle(conn, None, bootstrap)
+                    return ReadOnlyHandle(conn, None)
             else:
-                return ReadOnlyHandle(conn, None, bootstrap)
+                return ReadOnlyHandle(conn, None)
 
     # Arm B: read a private copy so the operator's directory is untouched.
     print("[zmem] readonly: store has WAL/journal residue; "

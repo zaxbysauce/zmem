@@ -79,8 +79,17 @@ def open_readonly_store(store_path: Path, *, load_vec: bool = False) -> sqlite3.
     resolved_store = store_path.resolve()
     # An immutable handle is the only SQLite mode that also promises not to
     # create a WAL shared-memory sidecar.  Refuse a hot WAL rather than report
-    # a stale census or recover it by writing to the operator's store.
-    if Path(f"{resolved_store}-wal").exists():
+    # a stale census or recover it by writing to the operator's store. A 0-byte
+    # -wal is a reader bootstrap sidecar (no committed frames), not hot WAL
+    # residue, so it is tolerated; only a WAL that actually carries frames or a
+    # rollback journal forces the refusal.
+    _wal = Path(f"{resolved_store}-wal")
+    _journal = Path(f"{resolved_store}-journal")
+    try:
+        _wal_hot = _wal.exists() and _wal.stat().st_size > 0
+    except OSError:
+        _wal_hot = _wal.exists()
+    if _wal_hot or _journal.exists():
         raise RuntimeError("store has a WAL sidecar; checkpoint it before a read-only check")
     try:
         conn = sqlite3.connect(resolved_store.as_uri() + "?mode=ro&immutable=1",

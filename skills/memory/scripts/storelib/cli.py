@@ -6566,10 +6566,11 @@ def main():
         try:
             if as_json:
                 # Issue #609: the structured response pins its census to one
-                # snapshot through a lock-observable read-only connection. Its
-                # handle removes any empty -wal/-shm bootstrap sidecars it
-                # created on close; real residue reads a private snapshot. The
-                # plain path keeps its legacy opener (WAL refusal).
+                # snapshot through a lock-observable read-only connection. The
+                # empty -wal/-shm bootstrap sidecars it leaves behind are
+                # treated as quiet by the residue checks (never deleted, so a
+                # concurrent writer's WAL is not orphaned); real residue reads
+                # a private snapshot. The plain path keeps its legacy opener.
                 check_handle = open_readonly_snapshot(STORE_PATH, pin_snapshot=True)
                 check_conn = check_handle.conn
             else:

@@ -259,9 +259,10 @@ categories), the store `generation` read on the same snapshot, an explicit
 the native index is absent. A failed snapshot read rolls back and reports
 `status: "unavailable"` (exit 2) rather than mixed-snapshot counts. A quiet
 WAL store uses lock-observable read-only pinning; SQLite may create empty
-reader-created `-wal`/`-shm` bootstrap sidecars, which the census removes on
-close. When real WAL or journal residue exists, the census reads a private
-snapshot. The plain path keeps its WAL refusal.
+reader-created `-wal`/`-shm` bootstrap sidecars, which readers treat as quiet
+(an empty `-wal` carries no frames) rather than deleting, so a concurrent
+writer's WAL is never orphaned. When real WAL or journal residue exists, the
+census reads a private snapshot. The plain path keeps its WAL refusal.
 
 `eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
 comparison arm: each comparison arm in the report carries
