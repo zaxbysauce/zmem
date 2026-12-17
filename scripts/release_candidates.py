@@ -346,10 +346,18 @@ def refresh_commit_problems(commits: list[dict], bot_id: int) -> list[str]:
                 or not isinstance(author_type, str) or not author_type):
             problems.append(f"unresolvable commit author identity: {sha if isinstance(sha, str) else 'unknown SHA'}")
             continue
-        bot_by_id = author_id == bot_id
-        bot_by_identity = author_type == "Bot" and login.endswith("[bot]")
-        if not (bot_by_id or bot_by_identity):
+        if author_id != bot_id or author_type != "Bot":
             problems.append(f"prepared non-bot commit: {sha}")
+            continue
+        # The App creates commits signed by GitHub's web-flow account.
+        # An author account resolved from Git metadata is insufficient.
+        committer = commit.get("committer")
+        metadata = commit.get("commit")
+        verification = metadata.get("verification") if isinstance(metadata, dict) else None
+        if (not isinstance(committer, dict) or committer.get("id") != 19864447
+                or committer.get("login") != "web-flow"
+                or not isinstance(verification, dict) or verification.get("verified") is not True):
+            problems.append(f"unverified release App commit: {sha}")
     return problems
 
 
@@ -359,16 +367,22 @@ def check_refresh_safety(branch: str) -> int:
         raise ReleaseError("set ZMEM_RELEASE_APP_BOT_ID to the numeric release App user ID")
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     client = GitHubClient(repo, os.environ.get("GH_TOKEN", ""))
-    pulls = client.request(f"/repos/{repo}/pulls?state=open&per_page=100")
+    owner = repo.split("/", 1)[0]
+    head = quote(f"{owner}:{branch}", safe="")
+    pulls = client.request(f"/repos/{repo}/pulls?state=open&base=main&head={head}&per_page=100")
     if not isinstance(pulls, list) or len(pulls) >= 100:
         raise ReleaseError("cannot resolve the complete pending release pull request listing")
     matching = [pr for pr in pulls if isinstance(pr, dict)
                 and (pr.get("head") or {}).get("ref") == branch
+                and ((pr.get("head") or {}).get("repo") or {}).get("full_name", "").casefold()
+                == repo.casefold()
                 and (pr.get("base") or {}).get("ref") == "main"]
     if len(matching) > 1:
         raise ReleaseError("multiple pending release pull requests resolve to the same branch")
     if not matching:
         return 0
+    if (matching[0].get("user") or {}).get("id") != int(raw_id):
+        raise ReleaseError("pending release pull request is not owned by the release App")
     number = matching[0].get("number")
     if type(number) is not int or number < 1:
         raise ReleaseError("pending release pull request has no resolvable number")

@@ -43,6 +43,7 @@ def _scratch_env(root: Path) -> dict[str, str]:
         if key.startswith("ZMEM_"):
             env.pop(key)
     env.update({
+        "GIT_LFS_SKIP_SMUDGE": "1",
         "ZMEM_STORE": str(scratch / "store.sqlite"),
         "ZMEM_DATA": str(scratch),
         "CI": "true",
@@ -333,7 +334,14 @@ def test_refresh_safety_author_classifier_covers_bot_human_and_unresolved_cases(
     module.loader.exec_module(candidates)
     classify = getattr(candidates, "refresh_commit_problems", None)
     assert callable(classify), "refresh-safety author classifier must be reusable and testable"
-    bot = {"sha": "a" * 40, "author": {"id": 367012912, "login": "zaxbysauce-zmem-release[bot]", "type": "Bot"}}
+    bot = {
+        "sha": "a" * 40,
+        "author": {"id": 367012912, "login": "zaxbysauce-zmem-release[bot]", "type": "Bot"},
+        "committer": {"id": 19864447, "login": "web-flow"},
+        "commit": {"verification": {"verified": True}},
+    }
+    other_bot = dict(bot, author={"id": 9, "login": "dependabot[bot]", "type": "Bot"})
+    unsigned = dict(bot, commit={"verification": {"verified": False}})
     human = {"sha": "b" * 40, "author": {"id": 9, "login": "maintainer", "type": "User"}}
     empty = {"sha": "c" * 40, "author": {"id": 9, "login": "", "type": "User"}}
     unresolved = {"sha": "d" * 40, "author": None}
@@ -341,6 +349,8 @@ def test_refresh_safety_author_classifier_covers_bot_human_and_unresolved_cases(
     assert classify([], 367012912) == []
     assert classify([human], 367012912)
     assert classify([bot, human], 367012912)
+    assert classify([other_bot], 367012912)
+    assert classify([unsigned], 367012912)
     assert classify([empty], 367012912)
     assert classify([unresolved], 367012912)
 
@@ -451,7 +461,9 @@ def test_refresh_safety_refuses_a_full_commits_page_and_accepts_a_short_bot_page
     candidates = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(candidates)
     bot = {"sha": "a" * 40,
-           "author": {"id": 367012912, "login": "zaxbysauce-zmem-release[bot]", "type": "Bot"}}
+           "author": {"id": 367012912, "login": "zaxbysauce-zmem-release[bot]", "type": "Bot"},
+           "committer": {"id": 19864447, "login": "web-flow"},
+           "commit": {"verification": {"verified": True}}}
 
     class FakeClient:
         def __init__(self, repo, token):
@@ -459,9 +471,17 @@ def test_refresh_safety_refuses_a_full_commits_page_and_accepts_a_short_bot_page
 
         def request(self, path):
             if "/pulls?" in path:
-                return [{"number": 7, "head": {"ref": "release-please--branches--main"},
-                         "base": {"ref": "main"}}]
+                assert "base=main&head=zaxbysauce%3Arelease-please--branches--main" in path
+                return [
+                    {"number": 8, "head": {"ref": "release-please--branches--main",
+                                           "repo": {"full_name": "another-owner/zmem"}},
+                     "base": {"ref": "main"}},
+                    {"number": 7, "head": {"ref": "release-please--branches--main",
+                                           "repo": {"full_name": self.repo}},
+                     "base": {"ref": "main"}, "user": {"id": 367012912}},
+                ]
             if "/commits" in path:
+                assert "/pulls/7/commits" in path
                 return [dict(bot) for _ in range(FakeClient.page)]
             raise AssertionError(path)
 

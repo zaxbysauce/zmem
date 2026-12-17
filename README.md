@@ -570,6 +570,30 @@ uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
 counts and build/input fingerprints. The existing detailed report can
 contain query text, so use the summary row when sharing only counts.
 
+Scorecard mode stages all requested files before atomically replacing each
+destination. Use regular file destinations in writable directories. A report
+symlink to a regular file remains a symlink, and the command replaces its
+target. Scorecard mode rejects nonregular targets, multiply linked files, and
+row directory links that would invalidate another requested path. Use a
+separate regular file in these cases. Existing injection reports and profiles
+retain their permission bits. Summary rows and replay reports are written
+private (0600 on POSIX), including when replacing an existing file. Replacement
+can change ownership, ACLs, extended attributes, and Windows file attributes.
+Backing up an existing regular file requires a successful hard link or permission
+to read it for a copy. Otherwise the command exits 2 before publishing any
+requested output. These restrictions apply to scorecard mode only.
+
+If an output operation fails and recovery succeeds, the commands restore the
+previous file contents and remove any newly published files. A copied backup
+restores contents and permission bits, but can change owner, group, and ACLs
+on rollback. If recovery also fails,
+the command exits 2 and reports where any retained backup can be found. A
+scratch cleanup failure after successful publication emits a warning and
+preserves the evaluation's exit status. Stdout and created parent directories
+are outside the recovery guarantee. Readers may observe different outputs
+update at different times. Concurrent writes and interruptions are outside
+this guarantee.
+
 ### Operation feedback (issue #124)
 
 Passive recall alone can't tell a helpful memory from a harmful one, so the

@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import mkdtemp
 
 SCHEMA_VERSION = 1
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -47,6 +50,69 @@ def _same_file(first, second):
         return False
 
 
+def _check_output_ancestry(path: Path, others) -> None:
+    if not path.is_symlink() or not path.is_dir():
+        return
+    entry = path.parent.resolve() / path.name
+    entry_stat = entry.lstat()
+    for other in others:
+        if _traverses_link(other, entry, (entry_stat.st_dev, entry_stat.st_ino)):
+            raise ScorecardError(f"scorecard output directory link {path} contains another requested path: {other}")
+
+
+def _traverses_link(path: Path, link: Path, identity: tuple[int, int]) -> bool:
+    """Trace path components in filesystem order, including link targets."""
+    absolute = path.absolute()
+    current = Path(absolute.anchor)
+    remaining = list(absolute.parts[1:])
+    followed = 0
+    while remaining:
+        part = remaining.pop(0)
+        if part == "..":
+            current = current.parent
+            continue
+        candidate = current / part
+        if os.path.normcase(str(candidate)) == os.path.normcase(str(link)):
+            return True
+        try:
+            candidate_stat = candidate.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            current = candidate
+            continue
+        if identity[1] and (candidate_stat.st_dev, candidate_stat.st_ino) == identity:
+            return True
+        if stat.S_ISLNK(candidate_stat.st_mode):
+            followed += 1
+            if followed > 40:
+                raise ScorecardError(f"too many links in scorecard path: {path}")
+            destination = candidate.readlink()
+            expanded = destination if destination.is_absolute() else current / destination
+            current = Path(expanded.anchor)
+            remaining = list(expanded.parts[1:]) + remaining
+        else:
+            current = candidate
+    return False
+
+
+def _check_link_target_parent(path: Path) -> None:
+    """Allow a missing final target, but require every link target parent to exist."""
+    current = path
+    for _ in range(40):
+        if not current.is_symlink():
+            return
+        target = current.readlink()
+        target_path = target if target.is_absolute() else current.parent / target
+        try:
+            parent = target_path.parent.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ScorecardError(f"scorecard output link target parent is unreachable: {path}") from exc
+        if not parent.is_dir():
+            raise ScorecardError(f"scorecard output link target parent is not a directory: {path}")
+        current = parent / target_path.name
+    if current.is_symlink():
+        raise ScorecardError(f"too many links in scorecard path: {path}")
+
+
 def validate_paths(args, inputs, *, extra_output_attrs=()):
     protected = [Path(path).expanduser() for path in inputs if path]
     protected.extend(Path(path).expanduser() for path in (args.scorecard_paired, args.scorecard_baseline) if path)
@@ -59,6 +125,9 @@ def validate_paths(args, inputs, *, extra_output_attrs=()):
             raise ScorecardError("scorecard output must be distinct from inputs and other outputs")
         protected.append(output)
         setattr(args, attr, str(output))
+    if args.scorecard_row_out:
+        row = Path(args.scorecard_row_out)
+        _check_output_ancestry(row, (path for path in protected if path != row))
 
 
 def read_limited(path, limit=MAX_JSON_BYTES):
@@ -234,16 +303,181 @@ def bind_optional_inputs(card, eligible, args):
         card["comparison"] = _compare(card, args.scorecard_baseline)
 
 
-def write_row(path, card):
-    destination = Path(path).expanduser()
-    temporary = None
+def row_bytes(card):
+    return (json.dumps(card, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class OutputFile:
+    path: Path
+    data: bytes
+    create_parents: bool = False
+    retain_mode: bool = False
+
+
+@dataclass(frozen=True)
+class _StagedOutput:
+    destination: Path
+    scratch: Path
+    existed: bool
+
+    @property
+    def payload(self) -> Path:
+        return self.scratch / "new"
+
+    @property
+    def backup(self) -> Path:
+        return self.scratch / "old"
+
+
+def _output_paths(outputs: list[OutputFile]) -> list[tuple[Path, os.stat_result | None]]:
+    paths = []
+    for output in outputs:
+        path = output.path
+        # Injection reports follow the final link. Row output replaces that
+        # entry, and replay resolves its report path before calling us.
+        if not output.create_parents:
+            _check_output_ancestry(path, (other.path for other in outputs if other is not output))
+        if output.create_parents:
+            if path.is_symlink():
+                _check_link_target_parent(path)
+            destination = path.resolve()
+        else:
+            try:
+                parent = path.parent.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ScorecardError(f"scorecard output parent directory is unreachable: {path.parent}") from exc
+            destination = parent / path.name
+        if (not output.create_parents or path.is_symlink()) and not destination.parent.is_dir():
+            raise ScorecardError(f"scorecard output parent directory does not exist: {destination.parent}")
+        try:
+            existing = destination.lstat()
+        except FileNotFoundError:
+            existing = None
+        else:
+            mode = existing.st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                raise ScorecardError(f"scorecard output is not a file: {destination}")
+            if existing.st_nlink > 1:
+                raise ScorecardError(f"scorecard output has multiple hard links; choose a separate file: {destination}")
+            if output.create_parents and stat.S_ISREG(mode):
+                os.close(os.open(destination, os.O_WRONLY))
+            if not output.create_parents and os.name == "nt" and stat.S_ISREG(mode) and not (mode & stat.S_IWRITE):
+                raise ScorecardError(f"scorecard output is read-only: {destination}")
+        paths.append((destination, existing))
+
+    destinations = {destination for destination, _ in paths}
+    if len(destinations) != len(paths) or any(
+        destinations.intersection(path.parents) for path in destinations
+    ):
+        raise ScorecardError("scorecard outputs must be distinct files with separate directory entries")
+    for output in outputs:
+        if output.create_parents:
+            parent = output.path.parent.absolute()
+            if any(ancestor.resolve() in destinations for ancestor in (parent, *parent.parents)):
+                raise ScorecardError("scorecard output parent would occupy another requested file path")
+    return paths
+
+
+def _backup_existing(item: _StagedOutput, existing: os.stat_result) -> None:
+    if stat.S_ISLNK(existing.st_mode):
+        directory_link = bool(getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY)
+        item.backup.symlink_to(item.destination.readlink(), target_is_directory=directory_link)
+    else:
+        try:
+            item.backup.hardlink_to(item.destination)
+        except OSError:
+            try:
+                shutil.copy2(item.destination, item.backup)
+            except OSError as exc:
+                raise OSError(
+                    f"cannot back up existing scorecard output {item.destination}: "
+                    f"read permission or hard-link support is required ({exc})"
+                ) from exc
+
+
+def publish_outputs(outputs: list[OutputFile]) -> None:
+    """Publish the requested files together, recovering from handled write errors."""
+    paths = _output_paths(outputs)
+    staged: list[_StagedOutput] = []
+    changed: list[_StagedOutput] = []
+    retained: set[Path] = set()
+    recovery_errors = []
+    failure = None
+    installation_started = False
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                dir=destination.parent, prefix=f".{destination.name}.", delete=False) as stream:
-            temporary = Path(stream.name)
-            json.dump(card, stream, indent=2, ensure_ascii=True, allow_nan=False)
-            stream.write("\n")
-        os.replace(temporary, destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        for output, (destination, existing) in zip(outputs, paths):
+            try:
+                if output.create_parents:
+                    output.path.parent.mkdir(parents=True, exist_ok=True)
+                scratch = Path(mkdtemp(prefix=".scorecard-", dir=destination.parent))
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"cannot stage scorecard output in {destination.parent}; choose a writable directory"
+                ) from exc
+            item = _StagedOutput(destination, scratch, existing is not None)
+            staged.append(item)
+            if existing is not None:
+                _backup_existing(item, existing)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(item.payload, flags, 0o666 if output.create_parents else 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(output.data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if output.retain_mode and existing is not None and stat.S_ISREG(existing.st_mode):
+                item.payload.chmod(stat.S_IMODE(existing.st_mode))
+
+        installation_started = True
+        for item in staged:
+            if not item.existed:
+                try:
+                    item.destination.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise OSError(f"scorecard output appeared after staging: {item.destination}")
+            os.replace(item.payload, item.destination)
+            changed.append(item)
+    except OSError as exc:
+        failure = exc
+        for item in reversed(changed):
+            try:
+                if item.existed:
+                    os.replace(item.backup, item.destination)
+                else:
+                    item.destination.unlink(missing_ok=True)
+            except OSError as restore_error:
+                detail = f"could not restore {item.destination}: {restore_error}"
+                if item.existed:
+                    retained.add(item.scratch)
+                    detail += f" (recovery file: {item.backup})"
+                recovery_errors.append(detail)
+    except Exception:
+        if not installation_started:
+            for item in staged:
+                try:
+                    item.payload.unlink(missing_ok=True)
+                    item.backup.unlink(missing_ok=True)
+                    item.scratch.rmdir()
+                except OSError as cleanup_error:
+                    print(f"could not clean staged scorecard output {item.scratch}: {cleanup_error}", file=sys.stderr)
+        raise
+
+    for item in staged:
+        if item.scratch in retained:
+            continue
+        try:
+            item.payload.unlink(missing_ok=True)
+            item.backup.unlink(missing_ok=True)
+            item.scratch.rmdir()
+        except OSError as cleanup_error:
+            recovery_errors.append(f"could not clean {item.scratch}: {cleanup_error}")
+
+    if failure is not None:
+        detail = f"could not write scorecard outputs: {failure}"
+        if recovery_errors:
+            detail += f". {'. '.join(recovery_errors)}"
+        raise ScorecardError(detail) from failure
+    for error in recovery_errors:
+        print(f"scorecard outputs published; warning: {error}", file=sys.stderr)

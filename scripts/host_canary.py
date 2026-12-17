@@ -344,42 +344,44 @@ def lane_health(data_dir, store_path):
         os.environ["ZMEM_EMBED_PROFILE"] = "minilm"
         try:
             scripts_dir = REPO_ROOT / "skills" / "memory" / "scripts"
+            # Availability can lazily import managed_provider through the
+            # configured ONNX loader, so keep this path for the full probe.
             sys.path.insert(0, str(scripts_dir))
             try:
                 import embeddings as _embeddings
+                availability = (_embeddings.availability_status(purpose="write")
+                                if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
+                                else _embeddings.availability_status()) or {}
+                # Same deep-checksum probe doctor uses: presence-only availability
+                # reports "ok" for a present-but-tampered model, which would let
+                # the lane say "active" while store.py embedding-health says
+                # model_checksum_mismatch for the same data dir. Mismatches are
+                # never memoized, so tampering stays visible.
+                if (availability.get("available")
+                        and availability.get("models_dir")):
+                    try:
+                        import embed_profiles as _ep_canary  # noqa: E402
+
+                        model_bad = _embeddings.verify_checksum_cached(
+                            Path(availability["models_dir"])
+                            / "minilm.onnx") is False
+                        # #418: the tokenizer pin gets the same probe so the
+                        # canary lane agrees with doctor and the load path on
+                        # either artifact's mismatch.
+                        tok_bad = _embeddings.verify_checksum_cached(
+                            Path(availability["models_dir"])
+                            / "tokenizer.json",
+                            expected=_ep_canary.TOKENIZER_SHA256) is False
+                        if model_bad or tok_bad:
+                            availability = dict(
+                                availability, available=False,
+                                reason="model_checksum_mismatch",
+                                checksum_artifact=(
+                                    "model" if model_bad else "tokenizer"))
+                    except Exception:
+                        pass
             finally:
                 sys.path.pop(0)
-            availability = (_embeddings.availability_status(purpose="write")
-                            if os.environ.get("ZMEM_EMBEDDING_WORKER") == "1"
-                            else _embeddings.availability_status()) or {}
-            # Same deep-checksum probe doctor uses: presence-only availability
-            # reports "ok" for a present-but-tampered model, which would let
-            # the lane say "active" while store.py embedding-health says
-            # model_checksum_mismatch for the same data dir. Mismatches are
-            # never memoized, so tampering stays visible.
-            if (availability.get("available")
-                    and availability.get("models_dir")):
-                try:
-                    import embed_profiles as _ep_canary  # noqa: E402
-
-                    model_bad = _embeddings.verify_checksum_cached(
-                        Path(availability["models_dir"])
-                        / "minilm.onnx") is False
-                    # #418: the tokenizer pin gets the same probe so the
-                    # canary lane agrees with doctor and the load path on
-                    # either artifact's mismatch.
-                    tok_bad = _embeddings.verify_checksum_cached(
-                        Path(availability["models_dir"])
-                        / "tokenizer.json",
-                        expected=_ep_canary.TOKENIZER_SHA256) is False
-                    if model_bad or tok_bad:
-                        availability = dict(
-                            availability, available=False,
-                            reason="model_checksum_mismatch",
-                            checksum_artifact=(
-                                "model" if model_bad else "tokenizer"))
-                except Exception:
-                    pass
         except Exception as exc:
             availability = {"available": False, "reason": "imports_missing",
                             "note": type(exc).__name__}

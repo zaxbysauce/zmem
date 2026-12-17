@@ -64,9 +64,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
           ZMEM_RELEASE_APP_BOT_ID: ${{ vars.ZMEM_RELEASE_APP_BOT_ID }}
-          ZMEM_RELEASE_PREP_PAUSED: ${{ vars.ZMEM_RELEASE_PREP_PAUSED }}
         run: |
           python -m scripts.release_candidates --check-refresh-safety release-please--branches--main || {
             echo "::error::release refresh refused; set ZMEM_RELEASE_PREP_PAUSED=true and finish release preparation"

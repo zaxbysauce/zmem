@@ -71,7 +71,9 @@ and manifest asset against its exact merge commit.
    `python tests/fixtures/decisions/generate_five_lanes.py`.
 3. Run `python scripts/release_prep.py` as the single release-preparation
    command to regenerate the five-lane fixtures and `release-manifest.json`,
-   and report current evidence problems. It deliberately does not run the
+   and report current evidence problems. The manifest hashes the current
+   working tree, including uncommitted edits. Review the working tree first
+   and keep only the changes intended for this release. The command does not run the
    canary or move curated notes. Regenerate the dsh canary and support reports
    for this version with the existing native evidence process. Use an isolated
    working tree based on a current main commit with the proposed runtime bytes

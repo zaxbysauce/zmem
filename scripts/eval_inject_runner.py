@@ -645,8 +645,6 @@ def _run(args, scratch=None):
         report["moment_weights"] = "neutral"
     if card is not None:
         report["scorecard"] = card
-        if args.scorecard_row_out:
-            eval_scorecard.write_row(args.scorecard_row_out, card)
     text = json.dumps(report, ensure_ascii=False, indent=2)
     # Same line-terminator escaping sync.py's export applies (U+2028/2029/0085
     # are not escaped by json.dumps but terminate lines for splitlines-based
@@ -657,7 +655,7 @@ def _run(args, scratch=None):
         .replace("\u0085", "\\u0085")
     )
     print(text)
-    if args.json_out:
+    if not args.scorecard and args.json_out:
         try:
             out = Path(args.json_out)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -668,6 +666,7 @@ def _run(args, scratch=None):
                 file=sys.stderr,
             )
             return 2
+    profile_text = None
     if args.profile_json_out:
         # Issue #126: the stable projection — exactly this key set, UTF-8,
         # two-space indent, one final LF. Deterministic content only (no
@@ -683,14 +682,12 @@ def _run(args, scratch=None):
             "metrics": report["metrics"],
             "per_moment": report["per_moment"],
         }
+        profile_text = json.dumps(projection, ensure_ascii=False, indent=2) + "\n"
+    if not args.scorecard and profile_text is not None:
         try:
             pout = Path(args.profile_json_out)
             pout.parent.mkdir(parents=True, exist_ok=True)
-            pout.write_text(
-                json.dumps(projection, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-                newline="\n",
-            )
+            pout.write_text(profile_text, encoding="utf-8", newline="\n")
         except OSError as exc:
             print(
                 f"[eval] cannot write --profile-json-out "
@@ -739,6 +736,19 @@ def _run(args, scratch=None):
             file=sys.stderr,
         )
         exit_code = 1
+    if card is not None:
+        outputs = []
+        if args.scorecard_row_out:
+            outputs.append(eval_scorecard.OutputFile(Path(args.scorecard_row_out), eval_scorecard.row_bytes(card)))
+        if args.json_out:
+            outputs.append(
+                eval_scorecard.OutputFile(Path(args.json_out), (text + "\n").encode("utf-8"), create_parents=True, retain_mode=True)
+            )
+        if profile_text is not None:
+            outputs.append(
+                eval_scorecard.OutputFile(Path(args.profile_json_out), profile_text.encode("utf-8"), create_parents=True, retain_mode=True)
+            )
+        eval_scorecard.publish_outputs(outputs)
     return exit_code
 
 
