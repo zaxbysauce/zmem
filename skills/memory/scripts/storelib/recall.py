@@ -7145,7 +7145,7 @@ def stats(conn):
         _stats_unpinned(conn)
         if owned:
             conn.commit()
-    except sqlite3.Error:
+    except BaseException:
         if owned:
             try:
                 conn.rollback()

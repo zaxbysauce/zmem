@@ -84,13 +84,16 @@ def _clear_storelib_modules() -> None:
             del sys.modules[name]
 
 
+_SCRATCH_ENV_KEYS = (
+    "ZMEM_STORE",
+    "ZMEM_DATA",
+    "ZMEM_MODELS_DIR",
+    "ZMEM_MODEL_AUTODOWNLOAD",
+)
+
+
 def _set_scratch_env(root: Path, store: Path) -> dict[str, str | None]:
-    keys = (
-        "ZMEM_STORE",
-        "ZMEM_DATA",
-        "ZMEM_MODELS_DIR",
-        "ZMEM_MODEL_AUTODOWNLOAD",
-    )
+    keys = _SCRATCH_ENV_KEYS
     saved = {key: os.environ.get(key) for key in keys}
     os.environ["ZMEM_STORE"] = str(store)
     os.environ["ZMEM_DATA"] = str(root)
@@ -317,55 +320,69 @@ class ScratchStore:
         )
         self.root = Path(self._temp.name)
         self.path = self.root / "store.sqlite"
-        self._saved_env = _set_scratch_env(self.root, self.path)
-        sys.path.insert(0, str(SCRIPT_DIR))
-        _clear_storelib_modules()
-        from storelib import schema
-
-        self.schema = schema
-        self.conn = schema.connect()
-        schema._prepare_store(self.conn)
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self.conn.execute("PRAGMA journal_mode=DELETE")
-        self.conn.execute(
-            "DELETE FROM memory WHERE id LIKE 'cost-%' OR id LIKE 'text-only-%' "
-            "OR id LIKE 'missing-key-%' OR id LIKE 'dim-mismatch-%' "
-            "OR id LIKE 'good-%' OR id LIKE 'superseded-%' "
-            "OR id LIKE 'orphan-%' OR id LIKE 'snapshot-%' "
-            "OR id LIKE 'clean-%' OR id LIKE 'absent-%'"
-        )
+        self._saved_env = {key: os.environ.get(key) for key in _SCRATCH_ENV_KEYS}
+        self.conn = None
         try:
-            self.conn.execute("DELETE FROM memory_vec")
-        except sqlite3.Error:
-            pass
-        self.conn.commit()
-        self.dim = int(schema._active_vec0_dim())
-        from storelib.recall import _declared_vec0_dim
+            _set_scratch_env(self.root, self.path)
+            sys.path.insert(0, str(SCRIPT_DIR))
+            _clear_storelib_modules()
+            from storelib import schema
 
-        declared_dim = _declared_vec0_dim(self.conn)
-        if declared_dim is None:
-            # Build the fixture even when sqlite-vec is unavailable: the
-            # public --json rejection must be the first pre-fix failure.
-            try:
-                from storelib.schema import _load_vec
-
-                _load_vec(self.conn)
-                self.conn.execute(schema._vec0_create_sql(self.dim))
-                self.conn.commit()
-            except Exception:
-                pass
-            declared_dim = _declared_vec0_dim(self.conn)
-        self.vector_available = declared_dim is not None
-        if self.vector_available and declared_dim != self.dim:
-            raise AssertionError(
-                "fixture dimension must come from schema metadata and vec0 DDL"
-            )
-        self.blob = struct.pack(f"<{self.dim}f", *([0.125] * self.dim))
-        if self.vector_available:
+            self.schema = schema
+            self.conn = schema.connect()
+            schema._prepare_store(self.conn)
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.conn.execute("PRAGMA journal_mode=DELETE")
             self.conn.execute(
-                "CREATE TEMP TABLE IF NOT EXISTS census_probe (value INTEGER)"
+                "DELETE FROM memory WHERE id LIKE 'cost-%' OR id LIKE 'text-only-%' "
+                "OR id LIKE 'missing-key-%' OR id LIKE 'dim-mismatch-%' "
+                "OR id LIKE 'good-%' OR id LIKE 'superseded-%' "
+                "OR id LIKE 'orphan-%' OR id LIKE 'snapshot-%' "
+                "OR id LIKE 'clean-%' OR id LIKE 'absent-%'"
             )
-            self.conn.execute("DROP TABLE census_probe")
+            try:
+                self.conn.execute("DELETE FROM memory_vec")
+            except sqlite3.Error:
+                pass
+            self.conn.commit()
+            self.dim = int(schema._active_vec0_dim())
+            from storelib.recall import _declared_vec0_dim
+
+            declared_dim = _declared_vec0_dim(self.conn)
+            if declared_dim is None:
+                # Build the fixture even when sqlite-vec is unavailable: the
+                # public --json rejection must be the first pre-fix failure.
+                try:
+                    from storelib.schema import _load_vec
+
+                    _load_vec(self.conn)
+                    self.conn.execute(schema._vec0_create_sql(self.dim))
+                    self.conn.commit()
+                except Exception:
+                    pass
+                declared_dim = _declared_vec0_dim(self.conn)
+            self.vector_available = declared_dim is not None
+            if self.vector_available and declared_dim != self.dim:
+                raise AssertionError(
+                    "fixture dimension must come from schema metadata and vec0 DDL"
+                )
+            self.blob = struct.pack(f"<{self.dim}f", *([0.125] * self.dim))
+            if self.vector_available:
+                self.conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS census_probe (value INTEGER)"
+                )
+                self.conn.execute("DROP TABLE census_probe")
+        except BaseException:
+            try:
+                if self.conn is not None:
+                    self.conn.close()
+            except sqlite3.Error:
+                pass
+            finally:
+                _clear_storelib_modules()
+                _restore_env(self._saved_env)
+                self._temp.cleanup()
+            raise
 
     def disconnect(self) -> None:
         if self.conn is not None:
@@ -496,8 +513,13 @@ def _seed_snapshot(store: ScratchStore) -> tuple[bytes, str, str, int]:
     store.add_memory("snapshot-a", None)
     store.add_memory("snapshot-b", store.blob)
     store.add_memory("snapshot-good", store.blob, indexed=True)
+    store.conn.execute(
+        "INSERT INTO meta(key,value) VALUES('mutation_generation','7') "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+    )
     store.commit()
     generation = _store_generation(store.conn)
+    assert generation == 7, "snapshot fixture must pin a non-zero literal generation"
     store.disconnect()
     return store.blob, "snapshot-a", "snapshot-b", generation
 
@@ -664,6 +686,8 @@ def _run_public_args(
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
+    for key in ("ZMEM_REMOTE_URL", "ZMEM_MCP_URL", "ZMEM_MCP_TOKEN"):
+        env.pop(key, None)
     env.update(
         {
             "ZMEM_STORE": str(store_path),
@@ -817,6 +841,12 @@ def _invoke_cli_with_census_fault(
     import storelib.cli as cli
 
     original_argv = sys.argv
+    saved_remote_env = {
+        key: os.environ.get(key)
+        for key in ("ZMEM_REMOTE_URL", "ZMEM_MCP_URL", "ZMEM_MCP_TOKEN")
+    }
+    for key in saved_remote_env:
+        os.environ.pop(key, None)
     fault = None
 
     def fail_inside_census(conn, *args, **kwargs):
@@ -852,6 +882,11 @@ def _invoke_cli_with_census_fault(
                 exit_code = int(exc.code or 0)
     finally:
         sys.argv = original_argv
+        for key, value in saved_remote_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         for name, value in patched:
             setattr(cli, name, value)
     result = subprocess.CompletedProcess(
@@ -1152,6 +1187,26 @@ def test_coverage() -> None:
         assert _store_digest(absent.path) == before
 
 
+def test_missing_store_returns_typed_unavailable_json() -> None:
+    """The public JSON CLI maps a missing-store OSError to one typed line."""
+    _preflight_json_flag()
+    with tempfile.TemporaryDirectory(
+        prefix="zmem-product-census-missing-store-", ignore_cleanup_errors=True
+    ) as temp:
+        root = Path(temp)
+        missing_store = root / "missing.sqlite"
+        assert not missing_store.exists()
+        result = _run_public_check(root, missing_store, timeout=10.0)
+        assert result.returncode == 2, (result.stdout, result.stderr)
+        lines = result.stdout.splitlines()
+        assert len(lines) == 1, f"expected one JSON output line, got {result.stdout!r}"
+        payload = json.loads(lines[0])
+        assert payload.get("status") == "unavailable"
+        reason = payload.get("reason")
+        assert isinstance(reason, str) and reason.strip(), payload
+        assert not missing_store.exists(), "missing-store census must not create the DB file"
+
+
 def test_unavailable_typed() -> None:
     """RED at base, GREEN after the fix: map failures to typed unavailable JSON."""
     _preflight_json_flag()
@@ -1232,6 +1287,40 @@ def test_json_requires_check() -> None:
         assert _store_digest(store.path) == before
 
 
+def test_null_embedding_with_vector_key_matches_legacy_census() -> None:
+    """A vector key suppresses legacy missing even when its blob is NULL."""
+    _preflight_json_flag()
+    with ScratchStore() as store:
+        assert store.vector_available, "legacy parity fixture needs memory_vec"
+        memory_id = "null-embedding-with-key"
+        store.add_memory(memory_id, None)
+        store.conn.execute(
+            "INSERT INTO memory_vec(embedding,memory_id) VALUES (?,?)",
+            (store.blob, memory_id),
+        )
+        store.commit()
+        from storelib.rekey import embedding_census
+
+        plain_counts = embedding_census(store.conn, store.dim)
+        assert plain_counts == (0, 0, 0)
+        structured_result = _run_cli(store)
+        payload = _decode_json(structured_result)
+        legacy = payload.get("legacy")
+        assert isinstance(legacy, dict)
+        assert legacy.get("missing") == plain_counts[0]
+        assert legacy.get("inconsistencies") == sum(plain_counts)
+        assert structured_result.returncode == sum(plain_counts) == 0
+        plain_result = _run_plain_check(store)
+        assert plain_result.returncode == sum(plain_counts) == 0
+        assert "reembed check: 0 inconsistencies" in plain_result.stdout
+        categories = payload.get("categories")
+        assert isinstance(categories, dict)
+        without_blob = categories.get("without_blob")
+        assert isinstance(without_blob, dict)
+        assert without_blob.get("count") == 1
+        assert without_blob.get("examples") == [memory_id]
+
+
 def test_duplicate_key_parity() -> None:
     """RED at base, GREEN after the fix: separate physical and distinct orphans."""
     _preflight_json_flag()
@@ -1308,6 +1397,7 @@ def test_snapshot() -> None:
     _preflight_json_flag()
     with ScratchStore() as store:
         blob, text_id, embedded_id, fixture_generation = _seed_snapshot(store)
+        assert fixture_generation == 7, "generation assertion must use a non-zero literal"
         pre = _materialize(store.path, store.dim)
         assert pre["generation"] == fixture_generation
         before = _store_digest(store.path)
@@ -1327,34 +1417,36 @@ def test_snapshot() -> None:
         finally:
             mode_conn.close()
         reader = _open_readonly(store.path)
-        reader.execute("BEGIN")
-        reader_pre = _read_census(reader, store.dim)
-        assert reader_pre == pre
-
-        # A second connection atomically swaps which ID is visible as text-only
-        # versus embedded-without-key while the read transaction stays open.
-        writer = sqlite3.connect(store.path, timeout=5.0)
         try:
-            _load_vec(writer)
-            writer.execute(
-                "UPDATE memory SET embedding=?, embedding_model='fixture', embedded_at=? "
-                "WHERE id=?",
-                (blob, "2026-01-01T00:00:00Z", text_id),
-            )
-            writer.execute(
-                "UPDATE memory SET embedding=NULL, embedding_model='', embedded_at=NULL "
-                "WHERE id=?",
-                (embedded_id,),
-            )
-            writer.commit()
+            reader.execute("BEGIN")
+            reader_pre = _read_census(reader, store.dim)
+            assert reader_pre == pre
+
+            # A second connection atomically swaps which ID is visible as text-only
+            # versus embedded-without-key while the read transaction stays open.
+            writer = sqlite3.connect(store.path, timeout=5.0)
+            try:
+                _load_vec(writer)
+                writer.execute(
+                    "UPDATE memory SET embedding=?, embedding_model='fixture', embedded_at=? "
+                    "WHERE id=?",
+                    (blob, "2026-01-01T00:00:00Z", text_id),
+                )
+                writer.execute(
+                    "UPDATE memory SET embedding=NULL, embedding_model='', embedded_at=NULL "
+                    "WHERE id=?",
+                    (embedded_id,),
+                )
+                writer.commit()
+            finally:
+                writer.close()
+            post = _materialize(store.path, store.dim)
+            assert reader_pre == pre, "held reader must retain its pre-commit snapshot"
+            assert pre["legacy"] == post["legacy"], "swapped IDs keep legacy totals constant"
+            assert pre["categories"] != post["categories"], "membership IDs must change"
+            during_digest = _store_digest(store.path)
         finally:
-            writer.close()
-        post = _materialize(store.path, store.dim)
-        assert reader_pre == pre, "held reader must retain its pre-commit snapshot"
-        assert pre["legacy"] == post["legacy"], "swapped IDs keep legacy totals constant"
-        assert pre["categories"] != post["categories"], "membership IDs must change"
-        during_digest = _store_digest(store.path)
-        reader.close()
+            reader.close()
         store.reconnect()
 
         post_result = _run_cli(store)
@@ -1440,6 +1532,128 @@ def test_snapshot() -> None:
         assert final_payload["generation"] == final_expected["generation"]
         assert final_result.returncode == 1
         assert _store_digest(store.path) == before
+
+
+def test_arm_a_census_pins_snapshot_across_writer_commit() -> None:
+    """Arm A keeps generation and category counts on one committed snapshot."""
+    _preflight_json_flag()
+    with ScratchStore() as store:
+        _, text_id, _, fixture_generation = _seed_snapshot(store)
+        pre = _materialize(store.path, store.dim)
+        assert pre["generation"] == fixture_generation == 7
+
+        mode_conn = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            assert mode_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            mode_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            mode_conn.close()
+        assert not Path(str(store.path) + "-wal").exists()
+        assert not Path(str(store.path) + "-journal").exists()
+
+        # Open arm A while the directory is quiet, then create the writer so
+        # its commit lands between generation and category queries.
+        writer = None
+        saved_env = {
+            key: os.environ.get(key)
+            for key in ("ZMEM_REMOTE_URL", "ZMEM_MCP_URL", "ZMEM_MCP_TOKEN")
+        }
+        original_argv = sys.argv
+        sys.path.insert(0, str(SCRIPT_DIR))
+        _clear_storelib_modules()
+        import storelib.cli as cli
+        import storelib.rekey as rekey
+
+        original_open = cli.open_readonly_snapshot
+        original_cli_main = cli.main
+        original_generation = rekey._census_generation
+        race = {"completed": False}
+        observed_pin_snapshot: list[bool] = []
+
+        def open_then_start_writer(path, **kwargs):
+            nonlocal writer
+            observed_pin_snapshot.append(kwargs.get("pin_snapshot", False))
+            handle = original_open(path, **kwargs)
+            # A lock-observable mode=ro open on a quiet WAL store may create
+            # its own empty -wal/-shm bootstrap sidecar; that is arm A's own
+            # sidecar, not writer residue, so allow an empty one.
+            _own_wal = Path(str(store.path) + "-wal")
+            assert not _own_wal.exists() or _own_wal.stat().st_size == 0
+            writer = sqlite3.connect(store.path, timeout=0.0)
+            return handle
+
+        def commit_between_census_reads(conn):
+            generation = original_generation(conn)
+            if not race["completed"]:
+                race["completed"] = True
+                writer.execute(
+                    "UPDATE memory SET superseded_at='2026-01-01T00:00:00Z' "
+                    "WHERE id=?",
+                    (text_id,),
+                )
+                writer.execute(
+                    "UPDATE meta SET value='8' WHERE key='mutation_generation'"
+                )
+                writer.commit()
+                # The lock-observable arm-A reader retains its WAL read mark;
+                # immutable mode has no read mark and observes the checkpoint.
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                # Drop any page-cache copy so an immutable connection must
+                # reread the changed main database before category queries.
+                conn.execute("PRAGMA shrink_memory")
+            return generation
+
+        cli.open_readonly_snapshot = open_then_start_writer
+        rekey._census_generation = commit_between_census_reads
+        for key in saved_env:
+            os.environ.pop(key, None)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        exit_code = 0
+        try:
+            sys.argv = [
+                str(REPO_ROOT / STORE_SCRIPT_ARG), "reembed", "--check", "--json"
+            ]
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    original_cli_main()
+                except SystemExit as exc:
+                    exit_code = int(exc.code or 0)
+
+            assert race["completed"], "census did not reach its generation read"
+            assert observed_pin_snapshot == [True], (
+                "JSON census must explicitly request snapshot-pinned arm A"
+            )
+            raced_result = subprocess.CompletedProcess(
+                args=sys.argv,
+                returncode=exit_code,
+                stdout=stdout.getvalue(),
+                stderr=stderr.getvalue(),
+            )
+            raced_payload = _decode_json(raced_result)
+            _assert_payload_matches(raced_payload, pre)
+
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            post = _materialize(store.path, store.dim)
+            assert post["generation"] == 8
+            assert post["categories"] != pre["categories"]
+            second_result = _run_cli(store)
+            second_payload = _decode_json(second_result)
+            _assert_payload_matches(second_payload, post)
+            assert second_result.returncode == 1
+        finally:
+            cli.open_readonly_snapshot = original_open
+            rekey._census_generation = original_generation
+            sys.argv = original_argv
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+            # Close the writer on every exit path (including an exceptional
+            # CLI call), so a failed assertion cannot leak the database handle.
+            if writer is not None:
+                writer.close()
 
 
 def test_cost() -> None:
@@ -1565,6 +1779,7 @@ if __name__ == "__main__":
 
     failed = False
     for _test in (
+        test_arm_a_census_pins_snapshot_across_writer_commit,
         test_coverage,
         test_snapshot,
         test_cost,

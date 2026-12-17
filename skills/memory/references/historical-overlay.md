@@ -1952,6 +1952,18 @@ auto-rekey, or changes the store. A store with an active `-wal` sidecar is refus
 with exit 2 so the census cannot recover or create shared-memory files; checkpoint
 the store first.
 
+`--check --json` returns one structured, machine-readable census from a
+read-only snapshot. It includes `status`, `native_index_absent`,
+`payload_integrity: "unchecked"`, the same-snapshot `generation`, per-category
+counts with up to ten sorted example IDs, legacy physical-row totals, and the
+per-revision blob census when the native index is absent. A failed snapshot
+read returns a single JSON object with `status: "unavailable"` and a non-empty
+`reason`, then exits 2; it does not publish mixed-snapshot counts. JSON pins
+its census to one snapshot with a lock-observable read-only connection (a
+quiet WAL store may grow a reader-created empty `-wal`/`-shm` bootstrap
+sidecar; real residue reads a private snapshot), while plain `--check`
+retains its output, exit contract, and WAL refusal.
+
 ### Embedding profiles — shipped registry (`embed_profiles.py`)
 
 | Profile | hf_id | dim | sha256 | Purpose |

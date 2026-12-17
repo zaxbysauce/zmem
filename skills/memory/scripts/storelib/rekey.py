@@ -226,6 +226,8 @@ def _structured_census_with_index(conn: sqlite3.Connection, declared_dim: int,
         " COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND id NOT IN"
         "  (SELECT memory_id FROM memory_vec)"
         "  THEN 1 ELSE 0 END), 0) AS embedded_missing_key,"
+        " COALESCE(SUM(CASE WHEN id NOT IN (SELECT memory_id FROM memory_vec)"
+        "  THEN 1 ELSE 0 END), 0) AS legacy_missing,"
         " COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) <> ?"
         "  THEN 1 ELSE 0 END), 0) AS dimension_mismatch,"
         " (SELECT COUNT(*) FROM memory_vec mv WHERE mv.memory_id NOT IN"
@@ -238,7 +240,7 @@ def _structured_census_with_index(conn: sqlite3.Connection, declared_dim: int,
     embedded_missing_key = int(counts["embedded_missing_key"])
     dimension_mismatch = int(counts["dimension_mismatch"])
     orphan_physical = int(counts["orphan_physical"])
-    missing = without_blob + embedded_missing_key
+    missing = int(counts["legacy_missing"])
     # Category counts and example IDs are DISTINCT IDs; the legacy totals
     # keep their historical physical-row semantics (legacy orphan is a
     # physical COUNT(*) over memory_vec). The duplicate-key parity contract

@@ -83,13 +83,35 @@ class StatsSnapshotPinTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-stats-pin-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        saved_env = {key: _os.environ.get(key) for key in _os.environ
+                     if key.startswith("ZMEM_")}
+
+        def restore_env():
+            for key in [name for name in _os.environ if name.startswith("ZMEM_")]:
+                _os.environ.pop(key, None)
+            for key, value in saved_env.items():
+                _os.environ[key] = value
+
+        self.addCleanup(restore_env)
         self.store = self.tmp / "store.sqlite"
         _os.environ["ZMEM_STORE"] = str(self.store)
         _os.environ["ZMEM_DATA"] = str(self.tmp)
         _os.environ["ZMEM_MODELS_DIR"] = str(self.tmp / "no-models")
         _os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
-        for _cached in [m for m in list(sys.modules) if m == "storelib" or m.startswith("storelib.")]:
+        self.saved_storelib_modules = {
+            name: module for name, module in sys.modules.items()
+            if name == "storelib" or name.startswith("storelib.")
+        }
+        for _cached in list(self.saved_storelib_modules):
             del sys.modules[_cached]
+
+        def restore_modules():
+            for name in [m for m in list(sys.modules)
+                         if m == "storelib" or m.startswith("storelib.")]:
+                del sys.modules[name]
+            sys.modules.update(self.saved_storelib_modules)
+
+        self.addCleanup(restore_modules)
         from storelib import schema
 
         conn = schema.connect()
@@ -187,6 +209,22 @@ class StatsSnapshotPinTest(unittest.TestCase):
                          "the joined snapshot must see pre-call state")
         reader.rollback()
         reader.close()
+
+    def test_non_sqlite_failure_rolls_back_owned_transaction(self):
+        from unittest.mock import patch
+        from storelib import recall
+
+        conn = sqlite3.connect(self.store, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        self.assertFalse(conn.in_transaction)
+        with patch.object(recall, "_stats_unpinned",
+                          side_effect=ValueError("injected non-sqlite failure")):
+            with self.assertRaisesRegex(ValueError, "injected non-sqlite failure"):
+                recall.stats(conn)
+        self.assertFalse(conn.in_transaction,
+                         "owned read transaction must roll back for BaseException")
+        conn.close()
 
     def test_failed_begin_without_transaction_propagates(self):
         """P-begin leg 2: a BEGIN failure with NO active transaction

@@ -5134,7 +5134,9 @@ def main():
     p_reembed.add_argument("--check", action="store_true",
                            help="read-only embedding/vector consistency census")
     p_reembed.add_argument("--json", action="store_true",
-                           help="structured census response (requires --check)")
+                           help="structured census with categories, examples, generation, and legacy totals; "
+                                "snapshot unavailable returns status unavailable and exit 2 "
+                                "(requires --check)")
 
 
     p_consolidate = _add_parser("consolidate", help="merge near-duplicate memories")
@@ -6563,10 +6565,12 @@ def main():
         check_handle = None
         try:
             if as_json:
-                # Issue #609: the structured response reads WAL/residue stores
-                # through the sidecar-free snapshot surface; the plain path
-                # keeps its legacy opener (including the WAL refusal).
-                check_handle = open_readonly_snapshot(STORE_PATH)
+                # Issue #609: the structured response pins its census to one
+                # snapshot through a lock-observable read-only connection (a
+                # quiet WAL store may grow a reader-created empty -wal/-shm
+                # bootstrap sidecar; real residue reads a private snapshot);
+                # the plain path keeps its legacy opener (WAL refusal).
+                check_handle = open_readonly_snapshot(STORE_PATH, pin_snapshot=True)
                 check_conn = check_handle.conn
             else:
                 check_conn = open_readonly_store(STORE_PATH)
