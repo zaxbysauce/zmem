@@ -236,16 +236,7 @@ def open_readonly(store_path: Path | str,
     journal = Path(str(store) + "-journal")
 
     def _residue_exists() -> bool:
-        # A 0-byte -wal is a reader bootstrap sidecar (no committed frames),
-        # not hot WAL residue; only a WAL that carries frames or a rollback
-        # journal counts as residue. This keeps a quiet-WAL store readable by
-        # shallow / lock_aware / ordinary callers after a snapshot-pinned read.
-        if journal.exists():
-            return True
-        try:
-            return wal.exists() and wal.stat().st_size > 0
-        except OSError:
-            return wal.exists()
+        return wal.exists() or journal.exists()
 
     # Reclaim staging dirs abandoned by hard-killed readers before possibly
     # staging a new one (bounded sweep, see _sweep_stale_stages).
