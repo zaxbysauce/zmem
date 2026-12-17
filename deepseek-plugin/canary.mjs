@@ -15,8 +15,13 @@ import { scrubHome } from "./report-scrub.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const RUNTIME = process.env.ZMEM_DEEPSEEK_RUNTIME
-  || path.join(HERE, "node_modules");
+const RUNTIME = path.resolve(process.env.ZMEM_DEEPSEEK_RUNTIME
+  || path.join(HERE, "node_modules"));
+const OWNED_ZMEM = new Set(["ZMEM_ROOT", "ZMEM_STORE", "ZMEM_DATA",
+  "ZMEM_MODELS_DIR", "ZMEM_MODEL_AUTODOWNLOAD", "ZMEM_DEEPSEEK_STATE",
+  "ZMEM_NAMESPACE"]);
+let activeTmp = null;
+let activeCleanup = null;
 
 // The doc-drift hygiene ratchet (tests/test_doc_drift.py HOME_PATH_RE)
 // forbids tracked files from embedding absolute user home paths: the
@@ -60,13 +65,17 @@ function readManifestVersion() {
   }
 }
 
-async function main() {
+async function run() {
   const { out } = parseArgs();
   if (!out) {
     console.error("canary: --out <path> is required");
-    process.exit(2);
+    return 2;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "zmem-ds-canary-"));
+  activeTmp = tmp;
+  const cleanupTemp = (tmpPath) => fs.rmSync(tmpPath, { recursive: true, force: true });
+  activeCleanup = cleanupTemp;
+
   const statePath = path.join(tmp, "state.json");
   const env = {
     ...process.env,
@@ -79,6 +88,18 @@ async function main() {
     ZMEM_NAMESPACE: "user:global",
     PYTHONIOENCODING: "utf-8",
   };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("ZMEM_") && !OWNED_ZMEM.has(key)) delete env[key];
+  }
+  env.ZMEM_ROOT = ROOT;
+  env.ZMEM_STORE = path.join(tmp, "store.sqlite");
+  env.ZMEM_DATA = tmp;
+  env.ZMEM_MODELS_DIR = path.join(tmp, "missing-models");
+  env.ZMEM_MODEL_AUTODOWNLOAD = "0";
+  env.ZMEM_DEEPSEEK_STATE = statePath;
+  env.ZMEM_NAMESPACE = "user:global";
+  env.ZMEM_DEEPSEEK_RUNTIME = RUNTIME;
+  env.ZMEM_DEEPSEEK_PLUGIN = path.join(ROOT, "deepseek-plugin", "index.mjs");
   // Seed one deterministic recallable row through the public CLI.
   const { execFileSync } = await import("node:child_process");
   const storePy = path.join(ROOT, "skills", "memory", "scripts", "store.py");
@@ -90,7 +111,7 @@ async function main() {
       "--source-ref", "session:ds-canary"], { env, cwd: ROOT, stdio: "ignore" });
   } catch (err) {
     console.error("canary: seed failed:", String(err).slice(0, 200));
-    process.exit(1);
+    return 1;
   }
   // Run the delivery + identity + capture scenarios through the frozen
   // driver (same surfaces the frozen checks exercise).
@@ -251,7 +272,7 @@ async function main() {
     captureQueue: corrections.state.captureQueue || [],
   };
   const gitSha = (await import("node:child_process")).execSync(
-    "git rev-parse --short=12 HEAD", { cwd: ROOT, encoding: "utf8" })
+    "git rev-parse HEAD", { cwd: ROOT, encoding: "utf8" })
     .trim();
   const report = {
     schema: "zmem-deepseek-canary-v1",
@@ -284,7 +305,7 @@ async function main() {
         legs: policy.legs },
     },
     corrections_leg: corrections,
-    git_sha: process.env.ZMEM_CANARY_GIT_SHA || gitSha,
+    git_sha: gitSha,
     environment: { host: "local-run", tmp: null },
   };
   fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
@@ -292,10 +313,35 @@ async function main() {
   const failed = Object.values(report.lanes)
     .filter((l) => l.status !== "pass").length;
   console.log(`canary: wrote ${out} (${failed} failing lane(s))`);
-  process.exit(failed ? 1 : 0);
+  return failed ? 1 : 0;
 }
 
-main().catch((err) => {
-  console.error("canary:", err);
-  process.exit(1);
-});
+async function runWithCleanup(runFn, cleanupFn, tmp = activeTmp) {
+  let code;
+  try {
+    code = await runFn();
+  } catch (err) {
+    console.error("canary:", err);
+    code = 1;
+  } finally {
+    try {
+      if (tmp !== null) cleanupFn(tmp);
+      else if (activeTmp !== null) cleanupFn(activeTmp);
+    } catch (cleanupErr) {
+      console.error("canary: temp cleanup failed:", cleanupErr.message);
+      code = code && code !== 0 ? code : 1;
+    }
+    activeTmp = null;
+    activeCleanup = null;
+  }
+  return code;
+}
+
+const entryPath = process.argv[1];
+if (entryPath && fs.existsSync(entryPath) &&
+    fs.realpathSync(entryPath) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  const code = await runWithCleanup(run, (tmp) => activeCleanup(tmp));
+  process.exit(code);
+}
+
+export { run, runWithCleanup };

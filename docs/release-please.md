@@ -69,13 +69,19 @@ and manifest asset against its exact merge commit.
    `[Unreleased]` above the released sections.
 2. Regenerate the five-lane fixtures with
    `python tests/fixtures/decisions/generate_five_lanes.py`.
-3. Regenerate the dsh canary and support reports for this version with the
-   existing native evidence process. Use an isolated working tree based on a
-   current main commit with the proposed runtime bytes applied. Record that
-   base and the actual tested working-tree state, including any version
-   difference between the base commit and the tested bytes. The recorded
-   `git_sha` must be reachable from the PR's main base commit. CI checks this
-   before merge to ensure the evidence survives a squash merge.
+3. Run `python scripts/release_prep.py` as the single release-preparation
+   command to regenerate the five-lane fixtures and `release-manifest.json`,
+   and report current evidence problems. The manifest hashes the current
+   working tree, including uncommitted edits. Review the working tree first
+   and keep only the changes intended for this release. The command does not run the
+   canary or move curated notes. Regenerate the dsh canary and support reports
+   for this version with the existing native evidence process. Use an isolated
+   working tree based on a current main commit with the proposed runtime bytes
+   applied. Record that base and the actual tested working-tree state,
+   including any version difference between the base commit and the tested
+   bytes. The recorded `git_sha` must be reachable from the PR's main base
+   commit. CI checks this before merge to ensure the evidence survives a squash
+   merge.
    When an Actions run tests a separate prepared checkout, record its full
    checkout SHA, reachable base SHA, release version, relationship, and run
    URL in the support report's `tested_checkout_provenance` and in its
@@ -96,6 +102,7 @@ python -m scripts.release_candidates --verify-evidence VERSION COMMIT_SHA
 python tests/test_decision_log.py DecisionLogAttributionTest.test_five_lane_fixture
 python tests/test_deepseek_evidence_version_parity.py
 python scripts/release_gate.py --verify-manifest
+python tests/test_deepseek_evidence_parity_guards.py
 ```
 
 ## Verify publication and installation
