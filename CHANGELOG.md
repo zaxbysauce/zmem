@@ -5,6 +5,14 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **eval:** roll back grouped scorecard outputs ([#672](https://github.com/zaxbysauce/zmem/issues/672)) ([22caea7](https://github.com/zaxbysauce/zmem/commit/22caea7280158b7d28170a0abecd8be88ee60de0))
+* **release:** make release preparation reproducible and fail-closed ([#676](https://github.com/zaxbysauce/zmem/issues/676)) ([8a6de14](https://github.com/zaxbysauce/zmem/commit/8a6de14f2725ea63eb376d9a7648618066fdca3b))
+
 ## [Unreleased]
 
 ### Fixed
