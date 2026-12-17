@@ -1439,6 +1439,45 @@ def test_json_census_close_keeps_concurrent_writer_wal() -> None:
             writer.close()
 
 
+def test_json_census_bootstrap_sidecars_are_transient_residue() -> None:
+    """FC-5: the census leaves empty bootstrap sidecars; plain --check
+    tolerates them, but shallow/lock_aware readers treat them as residue
+    until the next writer open/close clears them (transient, harmless)."""
+    _preflight_json_flag()
+    with ScratchStore() as store:
+        store.add_memory("tr-0", store.blob, indexed=True)
+        store.commit()
+        mode_conn = sqlite3.connect(store.path, timeout=5.0)
+        try:
+            assert mode_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            mode_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            mode_conn.close()
+        store.disconnect()
+
+        from storelib import readonly
+
+        # The census leaves the bootstrap sidecars in place.
+        assert _run_cli(store).returncode == 0
+        assert Path(str(store.path) + "-wal").exists()
+
+        # shallow + lock_aware refuse while the sidecars are present.
+        for flag in ("shallow", "lock_aware"):
+            try:
+                readonly.open_readonly(store.path, **{flag: True}).close()
+                refused = False
+            except readonly.ReadOnlyStoreError:
+                refused = True
+            assert refused, f"{flag} must treat the bootstrap sidecar as residue"
+
+        # A writer open/close clears them; shallow then succeeds.
+        writer = sqlite3.connect(store.path, timeout=5.0)
+        writer.execute("UPDATE memory SET superseded_at=NULL WHERE id='tr-0'")
+        writer.commit()
+        writer.close()
+        readonly.open_readonly(store.path, shallow=True).close()
+
+
 def test_plain_wal_preservation() -> None:
     """RED at base, GREEN after the fix: plain mode refuses WAL, JSON reads it."""
     _preflight_json_flag()
