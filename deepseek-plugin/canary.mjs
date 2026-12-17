@@ -337,7 +337,9 @@ async function runWithCleanup(runFn, cleanupFn, tmp = activeTmp) {
   return code;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const entryPath = process.argv[1];
+if (entryPath && fs.existsSync(entryPath) &&
+    fs.realpathSync(entryPath) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   const code = await runWithCleanup(run, (tmp) => activeCleanup(tmp));
   process.exit(code);
 }

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2f92a0141b52a68cc53ff006ec9e01dcb990c9bef7356420694a77fe992a3783",
+  "digest": "3f6efc9756de1b24be51b809e388c5e53b5504801277673774e68ca2b032b005",
   "files": {
     ".agents/plugins/marketplace.json": "48d16f16df3543598f6c95b7c25a6d89b483bcef991e5bc44a301aa0a2ebce56",
     ".claude-plugin/marketplace.json": "9f3a3840d81e6d8c55e901962bd68f443e169889c9f8c9ef8af0a0cdc3f18e2a",
@@ -8,7 +8,7 @@
     ".codex-plugin/plugin.json": "084799249b6830db17cf5bd258709ba9312bfe769089979ae7292b2499399d2e",
     ".zcode-plugin/plugin.json": "ba9e53d6965b81ca9d4ceeffe0ffb43009dc93d10db0e0e39f36893ac1bc18a2",
     "deepseek-plugin/.gitignore": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97",
-    "deepseek-plugin/canary.mjs": "ec96888057e4bbf63e3b5dcf0090cae099ffc5156bf9dc73a38fb9c9436ffaee",
+    "deepseek-plugin/canary.mjs": "9b3c88f5f26764074d1bcc2ba000266c3caf1f388f10840492891b17b1db2e26",
     "deepseek-plugin/capture.mjs": "b3a76ce362fa295952ef21886250f3ecadcaa26581da76f7514b8b7aae726d40",
     "deepseek-plugin/identity.mjs": "7b1a18e5133a2ba9c33183316ce81ed47b823f5be62e6ebedfc5a25475618a44",
     "deepseek-plugin/index.mjs": "7cf629f1042ceecd06d4ae678b24177d84cfac2a338c8947fc08b102b9c0a871",
