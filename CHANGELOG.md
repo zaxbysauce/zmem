@@ -5,6 +5,13 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.174.0](https://github.com/zaxbysauce/zmem/compare/v0.173.1...v0.174.0) (2026-12-18)
+
+
+### Features
+
+* **memory:** add the structured reembed --check --json census ([#609](https://github.com/zaxbysauce/zmem/issues/609)) ([#684](https://github.com/zaxbysauce/zmem/issues/684)) ([ec7f6db](https://github.com/zaxbysauce/zmem/commit/ec7f6db596ccdfcac4bd3df2c4bc666c7fd59585))
+
 ## [Unreleased]
 
 ### Features
