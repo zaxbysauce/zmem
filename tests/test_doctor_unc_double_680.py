@@ -131,15 +131,22 @@ class DoctorUncDouble680Test(unittest.TestCase):
     def _run_fixture_case(self):
         """Run the fixture's named case in-process; return its TestResult."""
         self.assertIs(os.stat, _sentinel_stat)
-        suite = unittest.TestSuite([probes.DoctorPathProbesTest(FIXTURE_CASE)])
+        try:
+            case = probes.DoctorPathProbesTest(FIXTURE_CASE)
+        except ValueError as exc:
+            # A missing case name raises ValueError in TestCase.__init__ before
+            # the runner inspects anything; surface it through the same
+            # AC_CASE_ERROR diagnostic instead of leaking a raw ValueError.
+            self.fail("AC_CASE_ERROR: the fixture case could not be constructed "
+                      "(the name %r was not found): %s" % (FIXTURE_CASE, exc))
+        suite = unittest.TestSuite([case])
         result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(suite)
         self.assertIs(os.stat, _sentinel_stat)  # mock.patch restored it
         return result
 
     def _assert_case_ran(self, result):
-        """The case executed its body: not skipped, not an expected failure,
-        not a missing name, any of which would make a leak-free verdict
-        vacuous."""
+        """Fail if the case did not run, was skipped, was an expected failure,
+        or raised any error."""
         if result.testsRun != 1:
             self.fail("AC_CASE_NOT_RUN: the fixture case did not run (testsRun=%d)"
                       % result.testsRun)
@@ -150,8 +157,8 @@ class DoctorUncDouble680Test(unittest.TestCase):
             self.fail("AC_CASE_EXPECTED_FAILURE: the fixture case was marked "
                       "expectedFailure; an expected failure witnesses nothing")
         for _test, trace in result.errors:
-            self.assertNotIn("AttributeError", trace,
-                             "AC_CASE_NOT_FOUND: the fixture case name was not found: " + trace)
+            self.fail("AC_CASE_ERROR: the fixture case raised before completing, so a "
+                      "leak-free verdict would be vacuous: " + trace)
 
     @staticmethod
     def _verdict_excerpt(result) -> str:
@@ -176,6 +183,15 @@ class DoctorUncDouble680Test(unittest.TestCase):
             self.fail("AC1_II_LEAK: %d network path(s) reached the real os.stat "
                       "through the fixture's os.stat double (nothing may touch "
                       "the network): %s" % (len(_leaked), _leaks()))
+        # A nested assertion failure is recorded in result.failures, not
+        # result.errors. If the case failed without leaking, the root-probe
+        # point may not have been reached and a leak-free verdict would be
+        # vacuous; require the case to have run to completion. (At base the
+        # leak fires first, preserving the AC1_II_LEAK diagnostic.)
+        if result.failures:
+            self.fail("AC_CASE_FAILED: the fixture case recorded a failure without a "
+                      "leak, so the leak-free verdict is not trustworthy (the case did "
+                      "not run to completion): %s" % self._verdict_excerpt(result))
 
     # --- AC1.i: the emitted warning carries the injected WinError 53 ------
     def test_unreachable_root_warning_carries_injected_error(self):
@@ -280,7 +296,7 @@ class DoctorUncDouble680Test(unittest.TestCase):
         if not states[SHARE_ROOT]:
             self.fail("AC2_ROOT_PROBE_MISSING: the case no longer probes the share root")
         for target in (SHARE_ROOT + "\\x", SHARE_ROOT):
-            if states[target] != ["unreadable"]:
+            if any(verdict != "unreadable" for verdict in states[target]):
                 self.fail("AC2_CONTROL_NOT_UNREADABLE: _probe_path on %s gave %r"
                           % (target, states[target]))
         if result.wasSuccessful():

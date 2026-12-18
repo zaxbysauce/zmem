@@ -47,10 +47,13 @@ class _Deny:
 
 
 class _Unreachable:
-    """Raise the injected error for denied UNC paths and fail closed on others.
+    """Raise the injected error for denied UNC paths; fail closed on other UNC paths.
 
-    Unrecognized network paths raise AssertionError. Local paths and integer
-    file descriptors pass through to the real stat; nothing touches the network.
+    On Windows, a path that is not denied but is a UNC (network) path raises
+    AssertionError instead of reaching the real os.stat. On POSIX, and on Windows
+    for non-UNC paths (including mapped drives), the path passes through to the
+    real stat; integer file descriptors always pass through. Nothing here touches
+    the network for a denied or UNC path.
     """
 
     def __init__(self, error, *targets):
@@ -79,8 +82,16 @@ class DoctorPathProbesTest(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
         # Hermetic: an ambient relocation must not change which root is probed.
-        self.addCleanup(os.environ.pop, "CLAUDE_CONFIG_DIR", None)
+        # Restore any ambient value afterwards so a nested in-process runner
+        # (test_doctor_unc_double_680.py) does not lose it.
+        _prior_config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        def _restore_config_dir():
+            if _prior_config_dir is None:
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                os.environ["CLAUDE_CONFIG_DIR"] = _prior_config_dir
+        self.addCleanup(_restore_config_dir)
         self.base = self.tmp / "healthy-release"
         for rel in drift.load_manifest(REPO_ROOT)["files"]:
             src = REPO_ROOT.joinpath(*Path(rel).parts)

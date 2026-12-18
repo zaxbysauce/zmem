@@ -4,11 +4,14 @@
 denied paths raise the injected error; on Windows any other network (UNC) path fails closed with
 ``AssertionError`` instead of reaching the real ``os.stat``; integer file descriptors and local paths pass
 through to the real stat. The frozen acceptance check (``test_doctor_unc_double_680.py``) proves the share
-root is intercepted and that unrecognized network paths fail closed *inside the fixture's own case*, where
-every probe is a denied path - so an overbroad guard that raised for LOCAL paths would not turn that check
-red. This file exercises the helper directly: an overbroad guard (raise for every path), a deny set that
-no longer folds the ``bytes``/``Path`` forms of the root, or a guard that lets an unrecognized network path
-through each turn a named case red.
+root is intercepted, and its ``probing_check`` wrapper stats unrecognized network paths around the
+production check (a seam outside the fixture's own case, where every probe made under the
+``_Unreachable`` double is a denied path - the case's missing-share control uses a different stat
+patch) - so an overbroad guard that raised for LOCAL paths would not turn that check red. This file
+exercises the helper
+directly: an overbroad guard (raise for every path), a deny set that no longer folds the
+``bytes``/``Path`` forms of the root, or a guard that lets an unrecognized network path through each turn
+a named case red.
 
 Platform contract (verified read-only with ``PurePosixPath``; see the plan-critic recheck PC-4/PC-5):
 - Denial of the EXACT root forms (``str``, ``Path``, ``bytes``) is platform-independent: deny-set membership
@@ -76,6 +79,9 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
         """RED under an overbroad guard that raises for local paths (str, Path and bytes forms)."""
         with tempfile.TemporaryDirectory(prefix="zmem-680-edges-") as tmp:
             local = Path(tmp) / "scratch.txt"
+            if WINDOWS and os.path.normpath(str(Path(tmp))).startswith("\\\\"):
+                self.skipTest("tempfile returned a UNC path; the local pass-through "
+                              "case needs a local scratch directory")
             local.write_text("edges", encoding="utf-8")
             double = self._double(ROOT)
             self.assertEqual(double(str(local)).st_size, 5)
@@ -141,6 +147,11 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
                 child(ROOT)
             with self.assertRaises(AssertionError):
                 root(ROOT + "\\x")
+        else:
+            # POSIX: the non-denied side is a controlled relative name that
+            # reaches the real stat and fails natively (no injected winerror).
+            self._assert_reaches_real_stat(child, ROOT)
+            self._assert_reaches_real_stat(root, ROOT + "\\x")
 
 
 if __name__ == "__main__":
