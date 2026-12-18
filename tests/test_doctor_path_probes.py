@@ -46,6 +46,32 @@ class _Deny:
         return self.real(path, *args, **kwargs)
 
 
+class _Unreachable:
+    """Raise the injected error for denied UNC paths and fail closed on others.
+
+    Unrecognized network paths raise AssertionError. Local paths and integer
+    file descriptors pass through to the real stat; nothing touches the network.
+    """
+
+    def __init__(self, error, *targets):
+        self.error = error
+        self.real = os.stat
+        self.denied = {
+            Path(os.fsdecode(os.fspath(target))) for target in targets
+        }
+
+    def __call__(self, path=".", *args, **kwargs):
+        if isinstance(path, int):
+            return self.real(path, *args, **kwargs)
+        text = os.fsdecode(os.fspath(path))
+        if Path(text) in self.denied:
+            raise self.error
+        if os.name == "nt" and os.path.normpath(text).startswith("\\\\"):
+            raise AssertionError(
+                "UNC fixture leak: %s would reach the real os.stat" % text)
+        return self.real(path, *args, **kwargs)
+
+
 class DoctorPathProbesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="zmem-392-path-probes-"))
@@ -159,27 +185,14 @@ class DoctorPathProbesTest(unittest.TestCase):
         error = FileNotFoundError(2, "The network path was not found")
         error.winerror = 53
 
-        def unreachable(*paths, error=error):
-            """os.stat that raises ``error`` for the named paths only; every
-            other path reaches the real stat, so nothing touches the network."""
-            denied = {_key(path) for path in paths}
-            real = os.stat
-
-            def stat(path=".", *args, **kwargs):
-                if not isinstance(path, int) and _key(path) in denied:
-                    raise error
-                return real(path, *args, **kwargs)
-
-            return stat
-
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": root}), \
-                mock.patch("os.stat", unreachable(root + "\\x")):
+                mock.patch("os.stat", _Unreachable(error, root + "\\x")):
             self.assertEqual(doctor._probe_path(root + "\\x"),
                              ("unreadable", "FileNotFoundError: " + str(error), False))
         # The check itself must read the unreachable root as unreadable,
         # never as "no Claude Code installation".
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": root}), \
-                mock.patch("os.stat", unreachable(root)):
+                mock.patch("os.stat", _Unreachable(error, root)):
             native = doctor._check_claude_native_memory(self.home)
         self.assertEqual(native["status"], "warn", native)
         self.assertIn(str(error), json.dumps(native), native)

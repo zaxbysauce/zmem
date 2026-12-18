@@ -32,6 +32,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- The Windows doctor UNC-path test fixture now fails closed instead of
+  letting an unrecognized share root reach the real `os.stat` (#680).
 - `stats` pins its multi-SELECT census read (totals, namespaces, signals,
   embedding coverage, per-revision membership) to one explicit read
   transaction so a concurrent writer cannot produce mixed totals (#609).
