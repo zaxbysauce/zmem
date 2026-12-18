@@ -7,6 +7,28 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Features
+
+- `reembed --check --json` answers a structured, machine-readable census from
+  one read-only snapshot (#609): per-category counts with up to ten sorted
+  example IDs (active rows, rows without blobs, embedded IDs missing index
+  keys, orphan keys, dimension mismatches) alongside the legacy
+  physical-row totals, the store `generation` read on the same snapshot, an
+  explicit `payload_integrity: "unchecked"` field, and the per-revision blob
+  census when the native index is absent. A failed snapshot read rolls back
+  and answers `status: "unavailable"` (exit 2) instead of publishing
+  mixed-snapshot counts. The JSON path pins its census to one snapshot with a
+  lock-observable read-only connection (a quiet WAL store may grow a
+  reader-created empty `-wal`/`-shm` bootstrap sidecar; real residue still
+  reads a private snapshot); the plain path keeps its legacy output, exit
+  contract, and WAL refusal.
+
+### Fixed
+
+- `stats` pins its multi-SELECT census read (totals, namespaces, signals,
+  embedding coverage, per-revision membership) to one explicit read
+  transaction so a concurrent writer cannot produce mixed totals (#609).
+
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
 

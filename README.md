@@ -2299,6 +2299,28 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
    marked `native_index_absent` instead of refusing. The command never
    downloads a model or changes the store.
+
+   Add `--json` (issue #609) for a structured, machine-readable census from one
+   read-only snapshot: `status` (`ok` or `unavailable` with a non-empty
+   `reason`), the store `generation` read on that same snapshot, an explicit
+   `payload_integrity: "unchecked"` field, per-category `count`s plus up to ten
+   sorted example IDs each (`active`, `without_blob`, `embedded_missing_key`,
+   `orphan_key`, `dimension_mismatch`), the legacy `missing`/`orphan`/`dimension`
+   totals (physical-row semantics; category counts and examples are distinct
+   IDs), and `revisions` with the per-revision blob census when the native index
+   is absent. Inconsistent stores exit 1, clean or absent-index stores exit 0,
+   and a failed snapshot read rolls back and answers `status: "unavailable"`
+   with exit 2 instead of publishing mixed-snapshot counts. For a quiet WAL
+   store, `--json` uses lock-observable read-only pinning; SQLite may create
+   empty reader bootstrap `-wal`/`-shm` sidecars, which the census never
+   deletes (so a concurrent writer's WAL is never orphaned). The plain
+   `--check` path tolerates them; doctor's lock-aware expiry scan and the
+   per-recall embedding-health probe treat them as residue until the next
+   writer opens and closes the store — a transient, harmless false alarm.
+   When real WAL or journal residue exists, `--json` reads a private
+   snapshot. The plain path retains its WAL refusal. `--json` requires
+   `--check`.
+
 Backfilling before fixing the root cause only treats the backlog — new captures
 keep landing unembedded until embeddings are available in the capturing
 environment. When embeddings are unavailable, ZMem prints a one-time-per-process

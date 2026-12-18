@@ -7114,6 +7114,47 @@ def list_memory(conn, *, namespace=None, limit=50, include_superseded=False,
               f"conf={r['confidence']} sig={r['signal']}{marker} :: {preview}")
 
 def stats(conn):
+    """Issue #609 recurrence-class eradication: every census read below pins
+    to ONE explicit read transaction, so a concurrent writer cannot produce
+    mixed totals across the total/namespace/signal/coverage/revision sections
+    (the class defined in the #609 trace's recurrence sweep: multi-query
+    census reads without a snapshot contract).
+
+    Caller-transaction contract: if the caller already holds a transaction
+    (verified via the connection's in_transaction state), the census joins
+    that transaction's snapshot and the CALLER owns commit/rollback. Any
+    other BEGIN failure propagates BEFORE any census read runs - a
+    multi-read census never executes without its pinned snapshot. sqlite
+    errors during the reads roll the owned snapshot back and propagate to
+    the caller's typed handling."""
+    owned = False
+    try:
+        conn.execute("BEGIN DEFERRED")
+        owned = True
+    except sqlite3.OperationalError:
+        if not conn.in_transaction:
+            # BEGIN failed while no transaction is active (broken/closed
+            # connection, busy admission, ...): propagate before any census
+            # read - joining an unverifiable "snapshot" would serve unpinned
+            # mixed results (issue #609 review round 7, R8).
+            raise
+        # Verified caller-owned transaction: join its snapshot; the caller
+        # owns commit/rollback.
+        owned = False
+    try:
+        _stats_unpinned(conn)
+        if owned:
+            conn.commit()
+    except BaseException:
+        if owned:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise
+
+
+def _stats_unpinned(conn):
     n_total = conn.execute("SELECT count(*) AS c FROM memory").fetchone()["c"]
     n_live = conn.execute("SELECT count(*) AS c FROM memory WHERE superseded_at IS NULL").fetchone()["c"]
     n_super = n_total - n_live

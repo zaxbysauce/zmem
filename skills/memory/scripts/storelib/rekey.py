@@ -79,8 +79,17 @@ def open_readonly_store(store_path: Path, *, load_vec: bool = False) -> sqlite3.
     resolved_store = store_path.resolve()
     # An immutable handle is the only SQLite mode that also promises not to
     # create a WAL shared-memory sidecar.  Refuse a hot WAL rather than report
-    # a stale census or recover it by writing to the operator's store.
-    if Path(f"{resolved_store}-wal").exists():
+    # a stale census or recover it by writing to the operator's store. A 0-byte
+    # -wal is a reader bootstrap sidecar (no committed frames), not hot WAL
+    # residue, so it is tolerated; only a WAL that actually carries frames or a
+    # rollback journal forces the refusal.
+    _wal = Path(f"{resolved_store}-wal")
+    _journal = Path(f"{resolved_store}-journal")
+    try:
+        _wal_hot = _wal.exists() and _wal.stat().st_size > 0
+    except OSError:
+        _wal_hot = _wal.exists()
+    if _wal_hot or _journal.exists():
         raise RuntimeError("store has a WAL sidecar; checkpoint it before a read-only check")
     try:
         conn = sqlite3.connect(resolved_store.as_uri() + "?mode=ro&immutable=1",
@@ -188,6 +197,203 @@ def embedding_census(conn: sqlite3.Connection, declared_dim: int) -> tuple[int, 
         (4 * declared_dim,),
     ).fetchone()
     return tuple(int(value) for value in row)
+
+
+_GENERATION_SELECT = "SELECT value FROM meta WHERE key = ?"
+_GENERATION_KEY = "mutation_generation"
+
+
+def _capped_ids(conn: sqlite3.Connection, sql: str, params: tuple,
+                cap: int) -> list[str]:
+    """Sorted, capped distinct example IDs for one census category."""
+    if cap <= 0:
+        return []
+    return [str(row[0]) for row in conn.execute(sql, params + (cap,)).fetchall()]
+
+
+def _census_generation(conn: sqlite3.Connection) -> int:
+    """Fail-closed generation read on the census snapshot (issue #609).
+
+    Unlike ``generation.read_mutation_generation`` (whose SELECT-only
+    contract swallows sqlite3.Error and degrades to ``"0"``), a census that
+    cannot read the generation must roll back and surface a typed failure:
+    a silently false zero would hand the M3 repair plan a stale marker.
+    """
+    row = conn.execute(_GENERATION_SELECT, (_GENERATION_KEY,)).fetchone()
+    if row is None or row[0] is None:
+        return 0
+    return int(str(row[0]))
+
+
+def _structured_census_with_index(conn: sqlite3.Connection, declared_dim: int,
+                                  cap: int) -> dict[str, object]:
+    counts = conn.execute(
+        " SELECT"
+        " COUNT(*) AS active,"
+        " COALESCE(SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END), 0)"
+        "  AS without_blob,"
+        " COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND id NOT IN"
+        "  (SELECT memory_id FROM memory_vec)"
+        "  THEN 1 ELSE 0 END), 0) AS embedded_missing_key,"
+        " COALESCE(SUM(CASE WHEN id NOT IN (SELECT memory_id FROM memory_vec)"
+        "  THEN 1 ELSE 0 END), 0) AS legacy_missing,"
+        " COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) <> ?"
+        "  THEN 1 ELSE 0 END), 0) AS dimension_mismatch,"
+        " (SELECT COUNT(*) FROM memory_vec mv WHERE mv.memory_id NOT IN"
+        "  (SELECT id FROM memory)) AS orphan_physical"
+        " FROM memory WHERE superseded_at IS NULL",
+        (4 * declared_dim,),
+    ).fetchone()
+    active = int(counts["active"])
+    without_blob = int(counts["without_blob"])
+    embedded_missing_key = int(counts["embedded_missing_key"])
+    dimension_mismatch = int(counts["dimension_mismatch"])
+    orphan_physical = int(counts["orphan_physical"])
+    missing = int(counts["legacy_missing"])
+    # Category counts and example IDs are DISTINCT IDs; the legacy totals
+    # keep their historical physical-row semantics (legacy orphan is a
+    # physical COUNT(*) over memory_vec). The duplicate-key parity contract
+    # pins both readings on one store.
+    categories = {
+        "active": {"count": active, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " ORDER BY id LIMIT ?", (), cap)},
+        "without_blob": {"count": without_blob, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " AND embedding IS NULL ORDER BY id LIMIT ?", (), cap)},
+        "embedded_missing_key": {"count": embedded_missing_key, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " AND embedding IS NOT NULL AND id NOT IN"
+            " (SELECT memory_id FROM memory_vec)"
+            " ORDER BY id LIMIT ?", (), cap)},
+        "orphan_key": {"count": int(conn.execute(
+            "SELECT COUNT(DISTINCT mv.memory_id) FROM memory_vec mv"
+            " WHERE mv.memory_id NOT IN (SELECT id FROM memory)"
+        ).fetchone()[0]), "examples": _capped_ids(
+            conn,
+            "SELECT DISTINCT mv.memory_id FROM memory_vec mv"
+            " WHERE mv.memory_id NOT IN (SELECT id FROM memory)"
+            " ORDER BY mv.memory_id LIMIT ?", (), cap)},
+        "dimension_mismatch": {"count": dimension_mismatch, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " AND embedding IS NOT NULL AND length(embedding) <> ?"
+            " ORDER BY id LIMIT ?", (4 * declared_dim,), cap)},
+    }
+    return {
+        "status": "ok",
+        "native_index_absent": False,
+        "categories": categories,
+        "legacy": {
+            "missing": missing,
+            "orphan": orphan_physical,
+            "dimension": dimension_mismatch,
+            "inconsistencies": missing + orphan_physical + dimension_mismatch,
+        },
+        "revisions": [],
+    }
+
+
+def _structured_census_without_index(conn: sqlite3.Connection,
+                                     cap: int) -> dict[str, object]:
+    """Structured answer for a store whose native vec0 index is absent.
+
+    Mirrors the plain blob census (issue #558): per-revision live rows,
+    with-blob and missing-native-entry counts, exit 0 contract, and the
+    absent-path legacy semantics (no keys exist, so legacy missing is every
+    live row; orphan and dimension are zero without an index or a declared
+    dimension to compare against).
+    """
+    counts = conn.execute(
+        " SELECT COUNT(*) AS active,"
+        " COALESCE(SUM(CASE WHEN embedding IS NULL THEN 1 ELSE 0 END), 0)"
+        "  AS without_blob,"
+        " COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END), 0)"
+        "  AS embedded_missing_key"
+        " FROM memory WHERE superseded_at IS NULL"
+    ).fetchone()
+    active = int(counts["active"])
+    without_blob = int(counts["without_blob"])
+    embedded_missing_key = int(counts["embedded_missing_key"])
+    revisions = [
+        {
+            "revision": str(row["revision"]) or "(none)",
+            "rows": int(row["rows"]),
+            "with_blob": int(row["with_blob"]),
+            "missing_native_entry": int(row["with_blob"]),
+        }
+        for row in conn.execute(
+            " SELECT COALESCE(embedding_model,'') AS revision, count(*) AS rows,"
+            " COALESCE(SUM(CASE WHEN embedding IS NOT NULL AND length(embedding) > 0"
+            "  THEN 1 ELSE 0 END), 0) AS with_blob"
+            " FROM memory WHERE superseded_at IS NULL"
+            " GROUP BY COALESCE(embedding_model,'') ORDER BY revision"
+        ).fetchall()
+    ]
+    categories = {
+        "active": {"count": active, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " ORDER BY id LIMIT ?", (), cap)},
+        "without_blob": {"count": without_blob, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " AND embedding IS NULL ORDER BY id LIMIT ?", (), cap)},
+        "embedded_missing_key": {"count": embedded_missing_key, "examples": _capped_ids(
+            conn,
+            "SELECT id FROM memory WHERE superseded_at IS NULL"
+            " AND embedding IS NOT NULL ORDER BY id LIMIT ?", (), cap)},
+        "orphan_key": {"count": 0, "examples": []},
+        "dimension_mismatch": {"count": 0, "examples": []},
+    }
+    return {
+        "status": "ok",
+        "native_index_absent": True,
+        "categories": categories,
+        "legacy": {
+            "missing": active,
+            "orphan": 0,
+            "dimension": 0,
+            "inconsistencies": active,
+        },
+        "revisions": revisions,
+    }
+
+
+def structured_embedding_census(conn: sqlite3.Connection,
+                                declared_dim: int | None,
+                                example_cap: int = 10) -> dict[str, object]:
+    """One-snapshot structured census for ``reembed --check --json`` (issue #609).
+
+    Every category count, every capped example list, and the store
+    generation come from ONE explicit read transaction on the provided
+    read-only connection; any sqlite error rolls the snapshot back and
+    propagates so the caller answers a typed unavailable response instead
+    of publishing mixed-snapshot counts. Read-only: never writes the store.
+    """
+    cap = max(0, int(example_cap))
+    conn.execute("BEGIN DEFERRED")
+    try:
+        generation = _census_generation(conn)
+        if declared_dim is None:
+            payload = _structured_census_without_index(conn, cap)
+        else:
+            payload = _structured_census_with_index(conn, declared_dim, cap)
+        payload["generation"] = generation
+        payload["payload_integrity"] = "unchecked"
+        conn.commit()
+        return payload
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        if isinstance(exc, sqlite3.Error):
+            raise
+        raise RuntimeError(f"census metadata unreadable: {exc}") from exc
 
 
 def _namespace_census(conn: sqlite3.Connection, *, entries: list[tuple[str, str]],

@@ -251,6 +251,22 @@ When the table exists but its vec0 module cannot be loaded, `stats` still
 prints the revision, blob, and live counts and marks the native column
 unavailable.
 
+`reembed --check --json` (issue #609) answers the same census as one
+structured snapshot: per-category counts with up to ten sorted example IDs,
+the legacy totals alongside them (physical-row semantics vs distinct-ID
+categories), the store `generation` read on the same snapshot, an explicit
+`payload_integrity: "unchecked"` field, and the `revisions` blob census when
+the native index is absent. A failed snapshot read rolls back and reports
+`status: "unavailable"` (exit 2) rather than mixed-snapshot counts. A quiet
+WAL store uses lock-observable read-only pinning; SQLite may create empty
+reader-created `-wal`/`-shm` bootstrap sidecars, which the census never
+deletes (so a concurrent writer's WAL is never orphaned). The plain `--check`
+path tolerates them; doctor's lock-aware expiry scan and the per-recall
+embedding-health probe treat them as residue until the next writer opens and
+closes the store — a transient, harmless false alarm. When real WAL or journal
+residue exists, the census reads a private snapshot. The plain path keeps its
+WAL refusal.
+
 `eval_locomo.py --embedding-profile <profile>` parameterizes the hybrid
 comparison arm: each comparison arm in the report carries
 `embedding_profile` (the profile the worker actually pinned), `peak_rss_mb`,

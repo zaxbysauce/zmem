@@ -14,8 +14,14 @@ different consistency contracts); unifying them is tracked as design
 follow-up, not silently claimed:
 
 * Arm A — the store is quiesced (no ``-wal`` AND no ``-journal`` file):
-  open ``?mode=ro&immutable=1``. Correct (nothing to recover or miss) and
-  creates nothing. The journal check is load-bearing: with a hot rollback
+  ordinary callers open ``?mode=ro&immutable=1`` (nothing to recover or miss;
+  creates nothing); ``pin_snapshot=True`` callers use lock-observable
+  ``?mode=ro`` for quiet stores (WAL and non-WAL) to pin explicit multi-read
+  transactions — a non-WAL reader holds a shared lock and a quiet WAL reader
+  retains a WAL read mark, so a writer committing between reads cannot mix the
+  snapshot. The trade-off is that a quiet WAL store may grow a reader-created
+  empty ``-wal``/``-shm`` bootstrap sidecar (not writer residue). The
+  journal check is load-bearing: with a hot rollback
   journal, ``immutable=1`` skips recovery and can read uncommitted pages
   already spilled into the main file.
 * Arm B — any residue (``-wal`` and/or ``-journal``, including a zero-length
@@ -185,8 +191,9 @@ class ReadOnlyHandle:
 
 def open_readonly(store_path: Path | str,
                   lock_aware: bool = False,
-                  shallow: bool = False) -> ReadOnlyHandle:
-    """Open an existing store strictly read-only, sidecar-free.
+                  shallow: bool = False,
+                  pin_snapshot: bool = False) -> ReadOnlyHandle:
+    """Open an existing store read-only, sidecar-free by default.
 
     Raises FileNotFoundError when the store does not exist, and
     ReadOnlyStoreError when the store cannot be served sidecar-free:
@@ -209,6 +216,18 @@ def open_readonly(store_path: Path | str,
     WAL-mode stores without residue still take the snapshot arms (readers
     do not block writers in WAL, and the arm-B notice discloses the
     snapshot).
+
+    ``pin_snapshot=True`` selects a lock-observable ``?mode=ro`` connection
+    for quiet arm-A stores (WAL and non-WAL), allowing an explicit
+    ``BEGIN DEFERRED`` to pin one consistent snapshot across multiple reads:
+    on a non-WAL store the reader holds a shared lock, and on a quiet WAL
+    store the reader retains a WAL read mark, so a writer committing between
+    reads cannot mix the snapshot. The trade-off is that a quiet WAL store
+    may grow a reader-created empty ``-wal``/``-shm`` bootstrap sidecar (not
+    writer residue); the after-open re-check treats that empty sidecar as
+    arm A's own and preserves the late-writer fall-through for real residue.
+    Any real residue still follows arm B unchanged; the flag does not refuse
+    or alter residue handling.
     """
     store = Path(store_path)
     if not store.is_file():
@@ -257,20 +276,21 @@ def open_readonly(store_path: Path | str,
         return ReadOnlyHandle(conn, None)
 
     if not has_residue:
-        # Arm A: nothing to recover, nothing to miss — immutable reads the
-        # same bytes a mode=ro open would, without materializing sidecars.
-        # The residue re-check is load-bearing: a writer that created
-        # -wal/-journal between the first probe and this open would make the
-        # immutable read silently miss committed rows, so fall through to
-        # arm B instead (issue-review 422R-005) — re-applying the shallow /
+        # Arm A: nothing to recover, nothing to miss. Ordinary callers use
+        # immutable reads to avoid sidecars; snapshot-pinning callers use
+        # lock-observable mode=ro so BEGIN can retain a read mark. The residue
+        # re-check is load-bearing: a writer that created -wal/-journal
+        # between the first probe and this open would make immutable reads
+        # silently miss committed rows, so fall through to arm B instead
+        # (issue-review 422R-005) — re-applying the shallow /
         # lock_aware refusals at the new state first (delta re-gate).
         if _residue_exists():
             has_residue = True
             _refuse_on_residue()
         else:
-            conn = sqlite3.connect(
-                store.resolve().as_uri() + "?mode=ro&immutable=1",
-                uri=True, timeout=5.0)
+            uri = store.resolve().as_uri() + (
+                "?mode=ro" if pin_snapshot else "?mode=ro&immutable=1")
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=1")
             conn.execute("PRAGMA busy_timeout=5000")
@@ -289,9 +309,22 @@ def open_readonly(store_path: Path | str,
             # fall-through without them would stage a store-sized copy on a
             # shallow per-prompt caller or let lock_aware serve a snapshot).
             if _residue_exists():
-                conn.close()
-                has_residue = True
-                _refuse_on_residue()
+                # A lock-observable mode=ro open on a quiet WAL database
+                # creates its own empty -wal file. That is not writer
+                # residue; treat it as arm A's bootstrap sidecar, while
+                # preserving the late-writer fall-through for real residue.
+                own_empty_wal = False
+                if pin_snapshot and _is_wal_store(store) and not journal.exists():
+                    try:
+                        own_empty_wal = wal.exists() and wal.stat().st_size == 0
+                    except OSError:
+                        own_empty_wal = False
+                if not own_empty_wal:
+                    conn.close()
+                    has_residue = True
+                    _refuse_on_residue()
+                else:
+                    return ReadOnlyHandle(conn, None)
             else:
                 return ReadOnlyHandle(conn, None)
 
