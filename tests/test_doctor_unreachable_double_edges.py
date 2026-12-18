@@ -7,10 +7,17 @@ through to the real stat. The frozen acceptance check (``test_doctor_unc_double_
 root is intercepted and that unrecognized network paths fail closed *inside the fixture's own case*, where
 every probe is a denied path - so an overbroad guard that raised for LOCAL paths would not turn that check
 red. This file exercises the helper directly: an overbroad guard (raise for every path), a deny set that
-no longer folds the ``Path``/``bytes``/case/slash forms of the root, or a guard that lets an unrecognized
-network path through each turn a named case red. On POSIX the UNC literals are ordinary relative paths:
-denial still applies to the exact root (deny-set membership is platform-independent), the fold cases and
-the fail-closed guard are Windows properties, and the POSIX expectations below state what happens there.
+no longer folds the ``bytes``/``Path`` forms of the root, or a guard that lets an unrecognized network path
+through each turn a named case red.
+
+Platform contract (verified read-only with ``PurePosixPath``; see the plan-critic recheck PC-4/PC-5):
+- Denial of the EXACT root forms (``str``, ``Path``, ``bytes``) is platform-independent: deny-set membership
+  is ``Path`` equality on the decoded text, and those three forms decode to the same text everywhere.
+- Folding of case, forward slashes and a trailing backslash is a WINDOWS ``Path`` property only. On POSIX a
+  backslash is an ordinary filename character, so ``ROOT + "\\\\"`` is a distinct CONTROLLED RELATIVE name
+  that misses the deny set, bypasses the Windows-only guard and reaches the real ``os.stat`` (native
+  ``FileNotFoundError`` without ``winerror``). The forward-slash spelling ``//host/share`` is ABSOLUTE on
+  POSIX, so it is probed on Windows only - this test never stats an ambient absolute path.
 """
 
 from __future__ import annotations
@@ -40,6 +47,19 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
     def _double(self, *targets):
         return _Unreachable(_injected(), *targets)
 
+    def _assert_injected(self, double, probe):
+        with self.assertRaises(FileNotFoundError) as caught:
+            double(probe)
+        self.assertEqual(getattr(caught.exception, "winerror", None), 53)
+
+    def _assert_reaches_real_stat(self, double, probe):
+        """POSIX: a controlled RELATIVE name that is not denied reaches the real os.stat and fails natively
+        (no such relative file exists in the checkout), carrying no injected winerror."""
+        self.assertFalse(os.path.isabs(os.fsdecode(os.fspath(probe))), "probe must stay relative on POSIX")
+        with self.assertRaises(FileNotFoundError) as caught:
+            double(probe)
+        self.assertIsNone(getattr(caught.exception, "winerror", None))
+
     def test_integer_fd_passes_through_to_the_real_stat(self):
         """RED if the helper decodes before handling fds (os.fspath(int) raises TypeError)."""
         with tempfile.TemporaryDirectory(prefix="zmem-680-edges-") as tmp:
@@ -53,7 +73,7 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
             self.assertEqual(st.st_size, 5)
 
     def test_local_paths_pass_through_to_the_real_stat(self):
-        """RED under an overbroad guard that raises for local paths (str and Path forms)."""
+        """RED under an overbroad guard that raises for local paths (str, Path and bytes forms)."""
         with tempfile.TemporaryDirectory(prefix="zmem-680-edges-") as tmp:
             local = Path(tmp) / "scratch.txt"
             local.write_text("edges", encoding="utf-8")
@@ -62,33 +82,44 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
             self.assertEqual(double(local).st_size, 5)
             self.assertEqual(double(os.fsencode(local)).st_size, 5)
 
-    def test_bytes_and_path_forms_of_the_root_raise_the_injected_error(self):
-        """RED if deny-set membership no longer folds the bytes/Path forms of the root."""
+    def test_exact_root_forms_raise_the_injected_error_on_every_platform(self):
+        """RED if deny-set membership no longer folds the exact str/Path/bytes forms of the root."""
         double = self._double(ROOT)
-        for probe in (ROOT, Path(ROOT), os.fsencode(ROOT), ROOT + "\\"):
+        for probe in (ROOT, Path(ROOT), os.fsencode(ROOT)):
             with self.subTest(probe=probe):
-                with self.assertRaises(FileNotFoundError) as caught:
-                    double(probe)
-                self.assertEqual(getattr(caught.exception, "winerror", None), 53)
+                self._assert_injected(double, probe)
 
-    def test_case_and_slash_variants_of_the_root(self):
-        """Windows: ``Path`` equality folds case and separators, so the variants are denied.
-        POSIX: the variants are distinct relative paths and reach the real stat."""
+    def test_trailing_separator_form(self):
+        """Windows: ``Path`` equality folds the UNC root's trailing backslash, so the form is denied
+        (the original #680 mismatch). POSIX: a backslash is an ordinary character, so the form is a
+        distinct controlled relative name that reaches the real stat."""
         double = self._double(ROOT)
-        for probe in (r"\\HOST\Share", "//host/share", Path("//host/share")):
-            with self.subTest(probe=probe):
-                if WINDOWS:
-                    with self.assertRaises(FileNotFoundError):
-                        double(probe)
-                else:
-                    with self.assertRaises(FileNotFoundError) as caught:
-                        double(probe)
-                    self.assertIsNone(getattr(caught.exception, "winerror", None),
-                                     "a POSIX relative path must reach the real stat, not the injected error")
+        if WINDOWS:
+            self._assert_injected(double, ROOT + "\\")
+        else:
+            self._assert_reaches_real_stat(double, ROOT + "\\")
 
-    def test_unrecognized_network_path_fails_closed_on_windows(self):
+    def test_case_variant_form(self):
+        """Windows: ``Path`` equality folds case, so ``\\\\HOST\\Share`` is denied. POSIX: a distinct
+        controlled relative name that reaches the real stat."""
+        double = self._double(ROOT)
+        if WINDOWS:
+            self._assert_injected(double, r"\\HOST\Share")
+        else:
+            self._assert_reaches_real_stat(double, r"\\HOST\Share")
+
+    @unittest.skipUnless(WINDOWS, "the forward-slash UNC spelling is absolute on POSIX; probed on Windows only")
+    def test_forward_slash_form_folds_on_windows(self):
+        """Windows: ``Path`` equality folds separators, so ``//host/share`` (str and Path) is denied."""
+        double = self._double(ROOT)
+        for probe in ("//host/share", Path("//host/share")):
+            with self.subTest(probe=probe):
+                self._assert_injected(double, probe)
+
+    def test_unrecognized_network_path(self):
         """Windows: an unrecognized UNC path raises AssertionError and never reaches the real stat
-        (RED if the guard forwards it). POSIX: it is a relative path and reaches the real stat."""
+        (RED if the guard forwards it). POSIX: the same backslash spellings are controlled relative
+        names that reach the real stat and fail natively (no injected winerror)."""
         double = self._double(ROOT)
         for probe in (ROOT + r"\other", r"\\host\other-share", os.fsencode(r"\\host\other-share")):
             with self.subTest(probe=probe):
@@ -97,21 +128,17 @@ class UnreachableDoubleEdgesTest(unittest.TestCase):
                         double(probe)
                     self.assertIn("real os.stat", str(caught.exception))
                 else:
-                    with self.assertRaises(FileNotFoundError):
-                        double(probe)
+                    self._assert_reaches_real_stat(double, probe)
 
     def test_denied_child_stays_distinct_from_the_root(self):
         """Denying the child ``root\\x`` must not deny the root itself, and vice versa."""
         child = self._double(ROOT + "\\x")
-        with self.assertRaises(FileNotFoundError):
-            child(ROOT + "\\x")
+        self._assert_injected(child, ROOT + "\\x")
+        root = self._double(ROOT)
+        self._assert_injected(root, ROOT)
         if WINDOWS:
             with self.assertRaises(AssertionError):
                 child(ROOT)
-        root = self._double(ROOT)
-        with self.assertRaises(FileNotFoundError):
-            root(ROOT)
-        if WINDOWS:
             with self.assertRaises(AssertionError):
                 root(ROOT + "\\x")
 
