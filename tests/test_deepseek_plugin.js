@@ -54,6 +54,18 @@ async function main() {
     errors.some((line) => line.includes("session identity registration failed")
       && line.includes("sid-ds-608-failure")), errors.join(" | "));
 
+  const hostile = [];
+  console.error = (...args) => { hostile.push(args.join(" ")); };
+  try {
+    mod.noteRegistryFailure("evil\n[zmem] forged", "x".repeat(500));
+  } finally {
+    console.error = originalError;
+  }
+  const hostileLine = hostile.join("\n");
+  ok("the diagnostic neutralizes newlines and bounds both fields",
+    !/[\r\n]/.test(hostileLine) && hostileLine.length < 260,
+    JSON.stringify(hostileLine).slice(0, 200));
+
   console.error = () => { throw new Error("console unavailable"); };
   let threw = false;
   try {

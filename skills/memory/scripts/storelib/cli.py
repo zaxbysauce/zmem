@@ -3397,17 +3397,23 @@ def _receipt_record(record) -> bool:
         if value is not None and not isinstance(value, str):
             return False
     ts = record.get("ts")
-    if ts is not None and (isinstance(ts, bool)
-                          or not isinstance(ts, (int, float))):
-        return False
+    if ts is not None:
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            return False
+        try:
+            if not math.isfinite(ts):
+                return False
+        except OverflowError:
+            return False
     return True
 
 
 def _receipt_ts(record: dict) -> float:
     try:
-        return float(record.get("ts") or 0.0)
+        value = float(record.get("ts") or 0.0)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+    return value if math.isfinite(value) else 0.0
 
 
 def _closeout_read_receipts(session_id: str) -> list:
@@ -3418,20 +3424,27 @@ def _closeout_read_receipts(session_id: str) -> list:
         with open(paths["receipts"], "r", encoding="utf-8") as fh:
             return list(_session_registry.iter_jsonl_records(
                 fh, _receipt_record))
-    except (OSError, ValueError, RecursionError):
-        # A non-UTF8 byte is a ValueError raised during iteration; a deeply
-        # nested line is RecursionError. Either way the sidecar is unreadable
-        # as a receipts log: fail closed (no receipts -> the ack refuses).
+    except FileNotFoundError:
         return []
+    except OSError:
+        # The file existed at the isfile check but cannot be opened: that is
+        # an unreadable sidecar, not an absent one.
+        raise _CloseoutSidecarUnreadable(
+            "closeout receipts sidecar is unreadable") from None
+    except (ValueError, RecursionError):
+        # A non-UTF8 byte is a ValueError raised during iteration. Fail closed
+        # AND name the cause so the refusal is actionable.
+        raise _CloseoutSidecarUnreadable(
+            "closeout receipts sidecar is not valid UTF-8") from None
 
 
 def _closeout_marker_ts(path: str) -> float:
     """The max epoch-seconds line in a marker file (0 when absent or
     unparsable). Falls back to the file mtime for legacy empty markers.
 
-    A marker that exists but cannot be decoded is a REFUSAL, not a zero: a
-    zero would make the stale check vacuous and could let an ack succeed on
-    stale receipts.
+    A marker that exists but cannot be decoded or read is a REFUSAL, not a
+    zero: a zero would make the stale check vacuous and could let an ack
+    succeed on stale receipts.
     """
     try:
         best = 0.0
@@ -3441,16 +3454,24 @@ def _closeout_marker_ts(path: str) -> float:
                 if not line:
                     continue
                 try:
-                    best = max(best, float(line))
+                    value = float(line)
                 except ValueError:
                     continue
+                if not math.isfinite(value):
+                    raise _CloseoutSidecarUnreadable(
+                        "closeout marker timestamp is not finite")
+                best = max(best, value)
         if best > 0.0:
             return best
         return os.path.getmtime(path)
-    except OSError:
+    except FileNotFoundError:
         return 0.0
-    except (UnicodeDecodeError, RecursionError) as exc:
-        raise _CloseoutSidecarUnreadable(str(exc)) from None
+    except OSError:
+        raise _CloseoutSidecarUnreadable(
+            "closeout marker is unreadable") from None
+    except (UnicodeDecodeError, RecursionError):
+        raise _CloseoutSidecarUnreadable(
+            "closeout marker is not valid UTF-8") from None
 
 
 _CLOSEOUT_SESSION_MATCH = (
@@ -3509,12 +3530,19 @@ def _closeout_gate_report(session_id: str) -> dict:
     try:
         last_write = _closeout_marker_ts(paths["wrote"])
         last_ack = _closeout_marker_ts(paths["closeout"])
-    except _CloseoutSidecarUnreadable:
+    except _CloseoutSidecarUnreadable as exc:
         # Never a zero: a zero would make the stale check vacuous and could
         # let an ack succeed on stale receipts.
-        sidecar_error = "closeout marker is not valid UTF-8"
+        sidecar_error = str(exc) or "closeout sidecar is not valid UTF-8"
         last_write = last_ack = 0.0
-    receipts = _closeout_read_receipts(session_id)
+    try:
+        receipts = _closeout_read_receipts(session_id)
+    except _CloseoutSidecarUnreadable as exc:
+        # A corrupt receipts file must not be mistaken for "no receipts",
+        # but it must not discard what the marker read established either.
+        sidecar_error = sidecar_error or (
+            str(exc) or "closeout sidecar is not valid UTF-8")
+        receipts = []
     missing: list[str] = []
     stale: list[str] = []
     for step in CLOSEOUT_REQUIRED_STEPS:
@@ -3534,7 +3562,7 @@ def _closeout_gate_report(session_id: str) -> dict:
         if rec.get("type") == "review"
         and isinstance(rec.get("memory_id"), str)
     }
-    unreviewed = [
+    unreviewed = [] if sidecar_error else [
         row for row in _closeout_unreviewed_rows(session_id, last_ack)
         if row["id"] is None or str(row["id"]) not in reviewed_ids
     ]
@@ -3757,6 +3785,12 @@ def _cmd_closeout_ack(args) -> None:
                     or report["unreviewed_rows"])
         hint = ("run the closeout skill steps with closeout-step receipts, "
                 "discharge session rows with closeout-review, then re-ack")
+        if report.get("sidecar_error"):
+            hint = ("the closeout sidecar is corrupt (%s). Repair or remove "
+                    "the corrupt marker/receipts file under the ops "
+                    "directory, then re-run the closeout steps and re-ack - "
+                    "re-running steps alone cannot clear a decode error."
+                    % report["sidecar_error"])
         if identity_blocked:
             hint = (hint + ". " if gaps else "") + (
                 "this session id is not in the session registry. Restart or "

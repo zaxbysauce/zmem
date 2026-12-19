@@ -84,13 +84,24 @@ def _record_failure(ops_dir: str, session_id: str, exc: BaseException) -> None:
     last non-silent channel. Never raises.
     """
     line = ("[%d] zmem-hook status=silent reason=registry-write-failed "
-            "registry=failed exc_type=%s sid=%s\n"
-            % (int(time.time()), _safe_token(type(exc).__name__),
-               _safe_token(session_id)))
+            "ids=[] all=[] exc=0 sid=%s moment=session_start\n"
+            % (int(time.time()), _safe_token(session_id)))
     try:
         parent = os.path.dirname(os.path.abspath(ops_dir))
-        with open(os.path.join(parent, _DECISIONS_LOG), "a",
-                  encoding="utf-8") as handle:
+        path = os.path.join(parent, _DECISIONS_LOG)
+        try:
+            if os.path.getsize(path) >= 262144:
+                # Shift the existing segments before rotating in the active
+                # log: a bare replace would clobber the hook rotator's
+                # newest segment.
+                for index in (2, 1):
+                    newer = path + ".%d" % index
+                    if os.path.exists(newer):
+                        os.replace(newer, path + ".%d" % (index + 1))
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with open(path, "a", encoding="utf-8") as handle:
             handle.write(line)
         return
     except Exception:  # noqa: BLE001 - diagnostics are best-effort
@@ -106,20 +117,73 @@ def registry_path(ops_dir: str) -> str:
     return os.path.join(ops_dir, MANIFEST_NAME)
 
 
+def _lock_handle(handle):
+    """Advisory whole-file lock for the append boundary; bounded, optional.
+
+    Returns an unlock callable, or None when no lock could be taken (the
+    append then proceeds best-effort exactly as before). Locking is not part
+    of the data format - it only serializes the read-repair-write window.
+    """
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        for _ in range(100):
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+                def _unlock():
+                    # The lock region starts at the position held at lock
+                    # time; writes move the offset, so rewind before unlock.
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                return _unlock
+            except OSError:
+                time.sleep(0.01)
+        return None
+    import fcntl
+    for _ in range(100):
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lambda: fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            time.sleep(0.01)
+    return None
+
+
 def append_line(path: str, data: bytes) -> None:
     """Append bytes to a line-oriented sidecar, repairing a torn boundary first.
 
     A torn tail without its trailing newline must not fuse with this line:
     insert the missing newline instead of truncating, so a complete
-    predecessor record is preserved. Callers own error handling.
+    predecessor record is preserved. The read-repair-write window is
+    serialized by an advisory lock where the platform provides one (bounded;
+    best-effort when it cannot be taken). Callers own error handling.
     """
-    with open(path, "a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell():
-            handle.seek(-1, os.SEEK_END)
-            if handle.read(1) != b"\n":
-                handle.write(b"\n")
-        handle.write(data)
+    try:
+        handle_ctx = open(path, "a+b")
+    except PermissionError:
+        # A write-only sidecar cannot be inspected; keep the base-level
+        # behaviour (plain append) instead of failing the write entirely.
+        # One leading newline separates a possibly torn predecessor without
+        # ever truncating data (an empty line is skipped by every reader).
+        with open(path, "ab") as handle:
+            handle.write(b"\n" + data)
+        return
+    with handle_ctx as handle:
+        unlock = _lock_handle(handle)
+        try:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    handle.write(b"\n")
+            handle.write(data)
+        finally:
+            if unlock is not None:
+                try:
+                    unlock()
+                except OSError:
+                    pass
 
 
 def append_jsonl_record(path: str, record: dict) -> None:

@@ -37,6 +37,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `stats` pins its multi-SELECT census read (totals, namespaces, signals,
   embedding coverage, per-revision membership) to one explicit read
   transaction so a concurrent writer cannot produce mixed totals (#609).
+- The session identity registry and closeout sidecars are hardened (#608):
+  every JSONL append repairs a torn line boundary before writing, the shared
+  reader recovers concatenated complete records, a failed registry write is
+  recorded on the decision log (or stderr), and a corrupt marker or receipts
+  file refuses with the documented rc 2 JSON report instead of a traceback.
 
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 

@@ -134,6 +134,10 @@ class DoctorCliTest(unittest.TestCase):
             "export default async function zmemPlugin() { return {}; }\n",
         )
         _write_text(
+            self.repo / "opencode-plugin" / "diagnostics.mjs",
+            "export function noteSessionRegistrationFailure() {}\n",
+        )
+        _write_text(
             self.repo / "skills" / "memory" / "scripts" / "opencode_bridge.py",
             "def run_request(request: dict) -> dict:\n    return {}\n",
         )

@@ -273,11 +273,11 @@ def _write_session_registry(session_id, host, anonymous, data_dir="",
             ops_dir = os.path.join(root, "ops")
             try:
                 if registry is not None:
-                    written = registry.register_session(
+                    # The shared writer records its own failure (decision
+                    # log, then stderr); do not duplicate that line here.
+                    registry.register_session(
                         ops_dir, session_id, host,
                         anonymous=bool(anonymous))
-                    if not written:
-                        _record_registry_failure(session_id, host, data_dir)
                     continue
                 os.makedirs(ops_dir, exist_ok=True)
                 path = os.path.join(ops_dir, "sessions.jsonl")
@@ -357,9 +357,8 @@ def _record_registry_failure(session_id, host, data_dir=""):
     session-start result.
     """
     line = ("[%d] zmem-hook status=silent reason=registry-write-failed "
-            "registry=failed sid=%s moment=session_start host=%s\n"
-            % (int(time.time()), _safe_sid(session_id),
-               _safe_label(host or "", 32)))
+            "ids=[] all=[] exc=0 sid=%s moment=session_start\n"
+            % (int(time.time()), _safe_sid(session_id)))
     if _write_decision_line(line, data_dir):
         return
     try:

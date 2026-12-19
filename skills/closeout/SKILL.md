@@ -335,14 +335,13 @@ Run `closeout-ack` once. If it refuses, it prints what is missing. If the
 store cannot be opened, stop and tell the user; do not retry in a loop.
 
 `closeout-status` reports the whole gate as JSON. `ack_valid` is false while
-`missing_steps`, `stale_steps` or `unreviewed_rows` is non-empty, and
-`session_verified` is the identity check on its own:
+`missing_steps`, `stale_steps`, `unreviewed_rows` or `sidecar_error` is
+non-empty, and `session_verified` is the identity check on its own:
 
-| `session_verified` | meaning |
+| field | meaning |
 |---|---|
-| `true` | this id was registered by a session start and is not anonymous |
-| `false` | refused: the id is absent, registered as anonymous, or the registry is unreadable |
-| `null` | there is no registry file on this box at all (a pre-upgrade install) |
+| `session_verified` | `true` = this id was registered by a session start and is not anonymous; `false` = refused (absent, anonymous, or unreadable registry); `null` = no registry file on this box (a pre-upgrade install) |
+| `sidecar_error` | non-null when a closeout marker or receipts sidecar exists but is corrupt or unreadable (for example a non-UTF8 byte). This is not closeout work: repair or remove the corrupt file under the ops directory, then re-run the steps and re-ack. Re-running steps cannot clear a decode error. |
 
 `false` can happen with every required receipt fresh and every row reviewed.
 That refusal is not closeout work: the remedy is to restart or resume the

@@ -52,6 +52,18 @@ async function main() {
     errors.some((line) => line.includes("session identity registration failed")
       && line.includes("sess-oc-608")), errors.join(" | "));
 
+  const hostile = [];
+  console.error = (...args) => { hostile.push(args.join(" ")); };
+  try {
+    mod.noteSessionRegistrationFailure("evil\n[zmem] forged", "y".repeat(500));
+  } finally {
+    console.error = originalError;
+  }
+  const hostileLine = hostile.join("\n");
+  ok("the diagnostic neutralizes newlines and bounds both fields",
+    !/[\r\n]/.test(hostileLine) && hostileLine.length < 260,
+    JSON.stringify(hostileLine).slice(0, 200));
+
   console.error = () => { throw new Error("console unavailable"); };
   let threw = false;
   try {
@@ -67,9 +79,12 @@ async function main() {
   ok("index.mjs imports the diagnostics module",
     /from "\.\/diagnostics\.mjs"/.test(source));
   ok("index.mjs reports the spawn-error branch",
-    /noteSessionRegistrationFailure\(sessionId, "spawn-error"\)/.test(source));
+    /noteOnce\("spawn-error"\)/.test(source));
   ok("index.mjs reports the failed-receipt branch",
-    /noteSessionRegistrationFailure\(sessionId,\s*\n?\s*"code="/.test(source));
+    /noteOnce\("code="/.test(source));
+  ok("index.mjs bounds retries and duplicate notes",
+    /REGISTRATION_FAILURE_CAP/.test(source)
+    && /if \(noted\) return;/.test(source));
 }
 
 main().then(() => {
