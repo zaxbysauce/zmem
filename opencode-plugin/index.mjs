@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { noteSessionRegistrationFailure } from "./diagnostics.mjs";
 import { pathToFileURL } from "node:url";
 import { tool } from "@opencode-ai/plugin";
 import { z } from "zod";
@@ -285,6 +286,7 @@ function registerSession(sessionId, spawnEnv) {
     child.on("error", () => {
       clearTimeout(deadline);
       registeredSessionIds.delete(sessionId);
+      noteSessionRegistrationFailure(sessionId, "spawn-error");
     });
     // `close` fires after the stdio streams drain; `exit` can fire first,
     // which would read an empty receipt and un-latch a good write.
@@ -294,7 +296,11 @@ function registerSession(sessionId, spawnEnv) {
       try {
         written = JSON.parse(stdout.trim()).registered === true;
       } catch { written = false; }
-      if (code !== 0 || !written) registeredSessionIds.delete(sessionId);
+      if (code !== 0 || !written) {
+        registeredSessionIds.delete(sessionId);
+        noteSessionRegistrationFailure(sessionId,
+          "code=" + String(code) + " registered=" + String(written));
+      }
       // Bound the latch: a long-lived host handles many sessions.
       if (registeredSessionIds.size > 512) registeredSessionIds.clear();
     });

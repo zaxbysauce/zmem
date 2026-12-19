@@ -26,14 +26,106 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 
 MANIFEST_NAME = "sessions.jsonl"
+
+_DECISIONS_LOG = "zmem-decisions.log"
+
+
+def _safe_token(value, limit: int = 128) -> str:
+    """A bounded, single-line form of an id for the decision log."""
+    text = "".join(ch if (ch.isalnum() or ch in "._:@-") else "_"
+                   for ch in str(value))
+    return text[:limit] or "-"
+
+
+def iter_jsonl_records(lines, accept=None):
+    """Yield complete JSON records from JSONL text, resynchronizing only over
+    CONCATENATED complete values.
+
+    A torn prefix is deliberately not guessed at: it is ambiguous with an
+    object nested inside it, and any tail heuristic that accepts the former
+    promotes the latter. The writer repairs the line boundary instead
+    (see ``register_session``).
+    """
+    decoder = json.JSONDecoder()
+    for line in lines:
+        text = line.strip()
+        if not text:
+            continue
+        index = 0
+        while index < len(text):
+            while index < len(text) and text[index].isspace():
+                index += 1
+            if index >= len(text):
+                break
+            try:
+                record, index = decoder.raw_decode(text, index)
+            except (TypeError, ValueError, RecursionError):
+                break
+            if accept is None or accept(record):
+                yield record
+
+
+def is_registry_record(record) -> bool:
+    """The on-disk contract's identity shape (see the module docstring)."""
+    return (isinstance(record, dict)
+            and isinstance(record.get("session_id"), str)
+            and isinstance(record.get("anonymous"), bool))
+
+
+def _record_failure(ops_dir: str, session_id: str, exc: BaseException) -> None:
+    """Record a failed registry append where an operator or agent can see it.
+
+    The decision log is the payloads' existing audit surface; when even that
+    cannot be written (unwritable/full/locked data directory), stderr is the
+    last non-silent channel. Never raises.
+    """
+    line = ("[%d] zmem-hook status=silent reason=registry-write-failed "
+            "registry=failed exc_type=%s sid=%s\n"
+            % (int(time.time()), _safe_token(type(exc).__name__),
+               _safe_token(session_id)))
+    try:
+        parent = os.path.dirname(os.path.abspath(ops_dir))
+        with open(os.path.join(parent, _DECISIONS_LOG), "a",
+                  encoding="utf-8") as handle:
+            handle.write(line)
+        return
+    except Exception:  # noqa: BLE001 - diagnostics are best-effort
+        pass
+    try:
+        sys.stderr.write(line)
+    except Exception:  # noqa: BLE001 - stderr may be closed
+        pass
 
 
 def registry_path(ops_dir: str) -> str:
     """The registry file living beside the per-session closeout markers."""
     return os.path.join(ops_dir, MANIFEST_NAME)
+
+
+def append_line(path: str, data: bytes) -> None:
+    """Append bytes to a line-oriented sidecar, repairing a torn boundary first.
+
+    A torn tail without its trailing newline must not fuse with this line:
+    insert the missing newline instead of truncating, so a complete
+    predecessor record is preserved. Callers own error handling.
+    """
+    with open(path, "a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell():
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+        handle.write(data)
+
+
+def append_jsonl_record(path: str, record: dict) -> None:
+    """Append one JSONL record with boundary repair (see ``append_line``)."""
+    append_line(path, (json.dumps(record, separators=(",", ":"))
+                       + "\n").encode("utf-8"))
 
 
 def register_session(ops_dir: str, session_id: str, host: str,
@@ -58,10 +150,11 @@ def register_session(ops_dir: str, session_id: str, host: str,
             "host": str(host or ""),
             "anonymous": bool(anonymous),
         }
-        with open(registry_path(ops_dir), "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+        path = registry_path(ops_dir)
+        append_jsonl_record(path, record)
         return True
-    except Exception:  # noqa: BLE001 - registry writes are best-effort
+    except Exception as exc:  # noqa: BLE001 - registry writes are best-effort
+        _record_failure(ops_dir, session_id, exc)
         return False
 
 
@@ -79,17 +172,8 @@ def session_verified(registry_file: str, session_id: str) -> bool | None:
         return None
     try:
         with open(registry_file, "r", encoding="utf-8") as handle:
-            for line in handle:
-                try:
-                    record = json.loads(line)
-                except (TypeError, ValueError, RecursionError):
-                    # RecursionError: json.loads on a deeply nested line.
-                    # It is not a ValueError, and this reader must never
-                    # crash the closeout gate (the sibling readers catch it
-                    # too).
-                    continue
-                if (isinstance(record, dict)
-                        and record.get("session_id") == session_id
+            for record in iter_jsonl_records(handle, is_registry_record):
+                if (record.get("session_id") == session_id
                         and record.get("anonymous") is False):
                     return True
     except (OSError, ValueError, RecursionError):

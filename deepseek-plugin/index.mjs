@@ -11,6 +11,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
+import { noteRegistryFailure } from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome } from "./capture.mjs";
 import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
 
@@ -170,7 +171,19 @@ export function plugin(ctx, config = {}) {
           && !(process.env.ZMEM_REMOTE_URL || "").trim()) {
         Promise.resolve(backend.runTool(["session-register",
           "--session-id", registryIdent.session, "--host", "deepseek"]))
-          .catch(() => { /* fail-open */ });
+          .then((raw) => {
+            // The launcher returns the child's output; a failed identity
+            // write would otherwise be discarded (this is fire-and-forget).
+            const registered = !!(raw && raw.result
+              && raw.result.registered === true);
+            if (!registered) {
+              noteRegistryFailure(registryIdent.session,
+                "code=" + String(raw && raw.code));
+            }
+          })
+          .catch(() => {
+            noteRegistryFailure(registryIdent.session);
+          });
       }
     } catch { /* fail-open */ }
     if (CAPTURE_OFF()) return;
