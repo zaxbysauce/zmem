@@ -179,6 +179,7 @@ class DoctorServedDriftCliTest(unittest.TestCase):
         # keeps testing served-drift alone.
         _write_text(self.repo / "opencode-plugin" / "package.json", "{}\n")
         _write_text(self.repo / "opencode-plugin" / "index.mjs", "\n")
+        _write_text(self.repo / "opencode-plugin" / "diagnostics.mjs", "\n")
         _write_text(
             self.repo / "skills" / "memory" / "scripts"
             / "opencode_bridge.py", "\n")
