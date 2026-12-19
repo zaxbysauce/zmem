@@ -4358,6 +4358,8 @@ def _check_opencode_adapter(repo_root: Path,
             repo_root / "opencode-plugin" / "package.json",
         "opencode-plugin/index.mjs":
             repo_root / "opencode-plugin" / "index.mjs",
+        "opencode-plugin/diagnostics.mjs":
+            repo_root / "opencode-plugin" / "diagnostics.mjs",
         "skills/memory/scripts/opencode_bridge.py":
             repo_root / "skills" / "memory" / "scripts" / "opencode_bridge.py",
     }

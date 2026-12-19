@@ -28,6 +28,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { noteSessionRegistrationFailure } from "./diagnostics.mjs";
 import { pathToFileURL } from "node:url";
 import { tool } from "@opencode-ai/plugin";
 import { z } from "zod";
@@ -245,6 +246,10 @@ const IDENTITY_WRITE_TIMEOUT_MS = 10000;
 // fires on every chat request, so a second write for the same id would grow
 // the registry without adding a verifiable fact.
 const registeredSessionIds = new Set();
+// A persistently broken environment must not spawn python on every chat
+// request: after this many failed attempts the id stays latched.
+const REGISTRATION_FAILURE_CAP = 3;
+const registrationFailures = new Map();
 
 function registerSession(sessionId, spawnEnv) {
   if (!sessionId || registeredSessionIds.has(sessionId)) return;
@@ -282,9 +287,23 @@ function registerSession(sessionId, spawnEnv) {
     // A failed write must not latch the dedupe: drop the id so a later
     // host hook can retry it, otherwise one transient failure suppresses
     // every later attempt for the session.
+    let noted = false;
+    const noteOnce = (detail) => {
+      if (noted) return;
+      noted = true;
+      const count = (registrationFailures.get(sessionId) || 0) + 1;
+      registrationFailures.set(sessionId, count);
+      if (count <= REGISTRATION_FAILURE_CAP) {
+        noteSessionRegistrationFailure(sessionId, detail);
+      }
+      // Stop retrying after the cap; a later success clears the count.
+      if (count < REGISTRATION_FAILURE_CAP) {
+        registeredSessionIds.delete(sessionId);
+      }
+    };
     child.on("error", () => {
       clearTimeout(deadline);
-      registeredSessionIds.delete(sessionId);
+      noteOnce("spawn-error");
     });
     // `close` fires after the stdio streams drain; `exit` can fire first,
     // which would read an empty receipt and un-latch a good write.
@@ -294,7 +313,11 @@ function registerSession(sessionId, spawnEnv) {
       try {
         written = JSON.parse(stdout.trim()).registered === true;
       } catch { written = false; }
-      if (code !== 0 || !written) registeredSessionIds.delete(sessionId);
+      if (code !== 0 || !written) {
+        noteOnce("code=" + String(code) + " registered=" + String(written));
+      } else {
+        registrationFailures.delete(sessionId);
+      }
       // Bound the latch: a long-lived host handles many sessions.
       if (registeredSessionIds.size > 512) registeredSessionIds.clear();
     });

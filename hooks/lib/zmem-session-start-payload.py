@@ -273,16 +273,29 @@ def _write_session_registry(session_id, host, anonymous, data_dir="",
             ops_dir = os.path.join(root, "ops")
             try:
                 if registry is not None:
+                    # The shared writer records its own failure (decision
+                    # log, then stderr); do not duplicate that line here.
                     registry.register_session(
                         ops_dir, session_id, host,
                         anonymous=bool(anonymous))
                     continue
                 os.makedirs(ops_dir, exist_ok=True)
-                with open(os.path.join(ops_dir, "sessions.jsonl"), "a",
-                          encoding="utf-8") as handle:
+                path = os.path.join(ops_dir, "sessions.jsonl")
+                with open(path, "a+b") as handle:
+                    # Boundary repair, shared with the storelib writer: a
+                    # torn predecessor without its newline must not fuse
+                    # with this record (never truncate - a complete
+                    # predecessor record would be lost).
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell():
+                        handle.seek(-1, os.SEEK_END)
+                        if handle.read(1) != b"\n":
+                            handle.write(b"\n")
                     handle.write(
-                        json.dumps(record, separators=(",", ":")) + "\n")
+                        (json.dumps(record, separators=(",", ":"))
+                         + "\n").encode("utf-8"))
             except Exception:
+                _record_registry_failure(session_id, host, data_dir)
                 continue
     except Exception:
         pass
@@ -332,6 +345,24 @@ def _write_decision_line(text, data_dir=""):
         _rotate_log(path)
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(text)
+        return True
+    except Exception:
+        return False
+
+
+def _record_registry_failure(session_id, host, data_dir=""):
+    """Record a failed registry append; stderr when the log is unwritable.
+
+    Best-effort by contract: never raises and never changes the host's
+    session-start result.
+    """
+    line = ("[%d] zmem-hook status=silent reason=registry-write-failed "
+            "ids=[] all=[] exc=0 sid=%s moment=session_start\n"
+            % (int(time.time()), _safe_sid(session_id)))
+    if _write_decision_line(line, data_dir):
+        return
+    try:
+        sys.stderr.write(line)
     except Exception:
         pass
 
