@@ -3376,8 +3376,9 @@ def _closeout_append_receipt(session_id: str, record: dict) -> None:
     os.makedirs(paths["ops"], exist_ok=True)
     record = dict(record)
     record["ts"] = time.time()
-    with open(paths["receipts"], "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, separators=(",", ":")) + "\n")
+    # Same boundary-repairing append as the session registry: a torn
+    # predecessor receipt must not fuse with (and lose) this one.
+    _session_registry.append_jsonl_record(paths["receipts"], record)
 
 
 class _CloseoutSidecarUnreadable(ValueError):

@@ -106,6 +106,23 @@ def registry_path(ops_dir: str) -> str:
     return os.path.join(ops_dir, MANIFEST_NAME)
 
 
+def append_jsonl_record(path: str, record: dict) -> None:
+    """Append one JSONL record, repairing a torn predecessor boundary first.
+
+    A torn tail without its trailing newline must not fuse with this record:
+    insert the missing newline instead of truncating, so a complete
+    predecessor record is preserved. Callers own error handling.
+    """
+    with open(path, "a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell():
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                handle.write(b"\n")
+        handle.write((json.dumps(record, separators=(",", ":"))
+                      + "\n").encode("utf-8"))
+
+
 def register_session(ops_dir: str, session_id: str, host: str,
                      *, anonymous: bool | None = None) -> bool:
     """Append ONE identity record; best-effort, never raises.
@@ -129,18 +146,7 @@ def register_session(ops_dir: str, session_id: str, host: str,
             "anonymous": bool(anonymous),
         }
         path = registry_path(ops_dir)
-        with open(path, "a+b") as handle:
-            # Boundary repair: a torn predecessor without its trailing
-            # newline must not fuse with this record. Insert the missing
-            # newline instead of truncating, so a complete predecessor
-            # record is preserved.
-            handle.seek(0, os.SEEK_END)
-            if handle.tell():
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":
-                    handle.write(b"\n")
-            handle.write((json.dumps(record, separators=(",", ":"))
-                          + "\n").encode("utf-8"))
+        append_jsonl_record(path, record)
         return True
     except Exception as exc:  # noqa: BLE001 - registry writes are best-effort
         _record_failure(ops_dir, session_id, exc)

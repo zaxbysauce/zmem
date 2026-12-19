@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -187,18 +188,22 @@ class RegistryFailureDiagnosticsTest(unittest.TestCase):
             self.assertIn("sid=sid-608-cli", log)
 
 
+def _run_payload(tmp, session_id):
+    (Path(tmp) / "core.md").write_text("X", encoding="utf-8")
+    (Path(tmp) / "store.py").write_text(_STUB_STORE, encoding="utf-8",
+                                       newline="\n")
+    argv = [sys.executable, str(PAYLOAD),
+            str(Path(tmp) / "core.md"), "", str(Path(tmp) / "store.py"),
+            tmp, tmp, tmp, "project:fixture/zmem", "25000", "zcode",
+            "", "", session_id, "", ""]
+    return subprocess.run(argv, capture_output=True, text=True,
+                          env=_clean_env(tmp), cwd=str(REPO_ROOT),
+                          timeout=180)
+
+
 class PayloadRegistryDiagnosticsTest(unittest.TestCase):
     def _run_payload(self, tmp, session_id):
-        (Path(tmp) / "core.md").write_text("X", encoding="utf-8")
-        (Path(tmp) / "store.py").write_text(_STUB_STORE, encoding="utf-8",
-                                           newline="\n")
-        argv = [sys.executable, str(PAYLOAD),
-                str(Path(tmp) / "core.md"), "", str(Path(tmp) / "store.py"),
-                tmp, tmp, tmp, "project:fixture/zmem", "25000", "zcode",
-                "", "", session_id, "", ""]
-        return subprocess.run(argv, capture_output=True, text=True,
-                              env=_clean_env(tmp), cwd=str(REPO_ROOT),
-                              timeout=180)
+        return _run_payload(tmp, session_id)
 
     def test_inline_fallback_repairs_the_boundary(self):
         session_id = "sid-608-inline"
@@ -229,6 +234,54 @@ class PayloadRegistryDiagnosticsTest(unittest.TestCase):
             self.assertIn("<<<ZMEM_JSON>>>", proc.stdout)
             self.assertIn("registry-write-failed", proc.stderr)
             self.assertIn("sid=" + session_id, proc.stderr)
+
+
+class TornBoundaryTest(unittest.TestCase):
+    """A genuinely truncated predecessor must not fuse with the next record.
+
+    The frozen AC1 fixture uses a COMPLETE record missing only its newline,
+    which the reader alone can recover. These legs use an unclosed prefix, so
+    they fail when the writer's boundary repair is disabled.
+    """
+
+    def test_shared_writer_repairs_a_truncated_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops"
+            ops.mkdir()
+            registry = ops / "sessions.jsonl"
+            registry.write_bytes(b'{"session_id":"torn","host":"x')
+            session_registry.register_session(str(ops), "sid-608-next", "claude")
+            self.assertIs(session_registry.session_verified(
+                str(registry), "sid-608-next"), True)
+
+    def test_inline_fallback_repairs_a_truncated_prefix(self):
+        session_id = "sid-608-inline-torn"
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops"
+            ops.mkdir()
+            registry = ops / "sessions.jsonl"
+            registry.write_bytes(b'{"session_id":"torn","host":"x')
+            proc = _run_payload(tmp, session_id)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIs(session_registry.session_verified(
+                str(registry), session_id), True)
+
+    def test_receipt_append_repairs_a_truncated_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops"
+            ops.mkdir()
+            receipts = ops / "s.closeout-steps.jsonl"
+            receipts.write_bytes(
+                b'{"type":"step","step":"promote","detail":"partial')
+            paths = {"ops": str(ops), "receipts": str(receipts)}
+            with mock.patch.object(cli, "_closeout_ops_paths",
+                                   return_value=paths):
+                cli._closeout_append_receipt(
+                    "sid-x", {"type": "step", "step": "capture"})
+            records = list(session_registry.iter_jsonl_records(
+                receipts.read_text(encoding="utf-8").splitlines(True),
+                cli._receipt_record))
+            self.assertIn("capture", [r.get("step") for r in records])
 
 
 if __name__ == "__main__":
