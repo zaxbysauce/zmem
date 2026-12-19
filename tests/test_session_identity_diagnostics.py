@@ -284,5 +284,22 @@ class TornBoundaryTest(unittest.TestCase):
             self.assertIn("capture", [r.get("step") for r in records])
 
 
+    def test_write_marker_append_repairs_a_truncated_prefix(self):
+        session_id = "sid-608-wrote-marker"
+        with tempfile.TemporaryDirectory() as tmp:
+            ops = Path(tmp) / "ops"
+            ops.mkdir()
+            marker = ops / (_stem(session_id) + ".wrote")
+            marker.write_bytes(b"200.0")
+            with mock.patch.object(cli, "_injection_data_dir",
+                                   return_value=str(tmp)):
+                cli._session_write_marker("session:" + session_id)
+            lines = marker.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertEqual(float(lines[0]), 200.0)
+            self.assertEqual(cli._closeout_marker_ts(str(marker)),
+                             float(lines[1]))
+
+
 if __name__ == "__main__":
     unittest.main()

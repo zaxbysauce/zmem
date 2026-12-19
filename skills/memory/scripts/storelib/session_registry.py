@@ -106,10 +106,10 @@ def registry_path(ops_dir: str) -> str:
     return os.path.join(ops_dir, MANIFEST_NAME)
 
 
-def append_jsonl_record(path: str, record: dict) -> None:
-    """Append one JSONL record, repairing a torn predecessor boundary first.
+def append_line(path: str, data: bytes) -> None:
+    """Append bytes to a line-oriented sidecar, repairing a torn boundary first.
 
-    A torn tail without its trailing newline must not fuse with this record:
+    A torn tail without its trailing newline must not fuse with this line:
     insert the missing newline instead of truncating, so a complete
     predecessor record is preserved. Callers own error handling.
     """
@@ -119,8 +119,13 @@ def append_jsonl_record(path: str, record: dict) -> None:
             handle.seek(-1, os.SEEK_END)
             if handle.read(1) != b"\n":
                 handle.write(b"\n")
-        handle.write((json.dumps(record, separators=(",", ":"))
-                      + "\n").encode("utf-8"))
+        handle.write(data)
+
+
+def append_jsonl_record(path: str, record: dict) -> None:
+    """Append one JSONL record with boundary repair (see ``append_line``)."""
+    append_line(path, (json.dumps(record, separators=(",", ":"))
+                       + "\n").encode("utf-8"))
 
 
 def register_session(ops_dir: str, session_id: str, host: str,

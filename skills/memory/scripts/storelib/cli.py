@@ -3310,8 +3310,11 @@ def _session_write_marker(session_ref: str) -> None:
         os.makedirs(ops, exist_ok=True)
         name = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32] + ".wrote"
         path = os.path.join(ops, name)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"{time.time():.6f}\n")
+        # Shared boundary-repairing append: a torn stamp must not fuse with
+        # this one (a fused line is skipped by the reader, understating
+        # last_write and letting stale receipts pass).
+        _session_registry.append_line(
+            path, ("%.6f\n" % time.time()).encode("ascii"))
         nudged = os.path.join(
             ops, hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
             + ".nudged")
@@ -3577,9 +3580,10 @@ def _cmd_session_register(args) -> None:
     still refuses at ``store.py``'s import-time preflight (issue #291) before
     any verb runs, and that is deliberate — the preflight protects every verb.
     No host treats the exit code as fatal (deepseek runs it fire-and-forget
-    with ``.catch``, opencode ignores stdio, hermes calls the module in
-    process), so in that state the registry line is simply absent, which is the
-    same outcome as the file being unwritable.
+    with ``.catch``, opencode parses only the ``registered`` receipt field,
+    hermes calls the module in process), so in that state the registry line
+    is simply absent, which is the same outcome as the file being
+    unwritable.
     """
     data_dir = (os.path.expanduser(args.data_dir) if args.data_dir
                 else _injection_data_dir(None))

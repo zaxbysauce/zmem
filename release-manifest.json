@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "7313f4924ead748329ee3e72400d863496820d2d57bcaba22ff6c54e3ec63e95",
+  "digest": "10173604318fc78ae64eead7680284143a29fd3eb807337ddf35ad36c0027f82",
   "files": {
     ".agents/plugins/marketplace.json": "4141b0deaa5806f5a79486b37700fc3968cea7ce87a3260e4ade677a6e385689",
     ".claude-plugin/marketplace.json": "eb38a77bcd945cea12fe3600c147ee2461592fcd94190f188bc464aed1ddc766",
@@ -168,7 +168,7 @@
     "skills/memory/scripts/storelib/beliefs.py": "b3ad20d6b3dd77725dabbe8f164902baff709741fe1742826434495d5f4080c5",
     "skills/memory/scripts/storelib/capture_backlog.py": "5471716c22b837a159b82c179168f7e8028f06b7f3c3d33ee720768a3bfeab64",
     "skills/memory/scripts/storelib/capture_write.py": "e8bb65f82a5b57bc9a5c0a36942380b1ab31a1192a449346b340ff05f982e253",
-    "skills/memory/scripts/storelib/cli.py": "cfa78fee10d078dd97923606c058f70801895a39c36e161b418d7489fa64da0e",
+    "skills/memory/scripts/storelib/cli.py": "0d8ca1e990b0671bed2fd751c2ba83dd67d33e864f463879edd0a55bf52c0c1c",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
     "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
     "skills/memory/scripts/storelib/correction.py": "78419fb8fe0a8b98803971da283f2454e4e3d026d68de60d37aaa45a2bdee18d",
@@ -225,7 +225,7 @@
     "skills/memory/scripts/storelib/schema.py": "d049319ac3ba6bf9c97ac9e156f44eb2689f242ef3156c691cad19a2ed25543f",
     "skills/memory/scripts/storelib/scoped_add.py": "969a8a401835f7f969d71d1911e55b2336c76f9f6783d14f699e95cbe1198dc7",
     "skills/memory/scripts/storelib/session_receipt.py": "fc488fa2c42cec610dc66b2ef2603c83aba5ff1919fd3b66f4017da40c907bd5",
-    "skills/memory/scripts/storelib/session_registry.py": "533e558443abe107c5ee30c4ecdfbce31db90d560bf65cfbc1ecad0284a8529d",
+    "skills/memory/scripts/storelib/session_registry.py": "335a32accd2adfe42fc635cfc6442e6b98b3f4e7ff4d4d696e235962df8e7180",
     "skills/memory/scripts/storelib/source.py": "2f582a9ad5883bf3356be2e3dc2d1f49cbe9f93bceac11dc1364b2bb304105f2",
     "skills/memory/scripts/storelib/source_lookup.py": "bf3d2c1bf144e756107ef756b0d8f94bd34eebaf83969c6b034acb9a3afb8754",
     "skills/memory/scripts/storelib/state.py": "f2236393c1b7a8f344a93b8ff1b89b6642db69d4aeb438b3000666f5c9595642",
