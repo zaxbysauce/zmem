@@ -1067,3 +1067,25 @@ jobs:
         run: |
           python tests/fixtures/source/repro/checks.py C6 --repo-root .
           python -m unittest -v tests/test_source_hermes_default.py
+
+  release-pr-guard:
+    name: release-pr-guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify the release manifest
+        run: python scripts/release_gate.py --verify-manifest
+
+      - name: Verify generated release artifacts and canary ancestry
+        run: python scripts/release_prep.py --check-only --pr-base "${{ github.event.pull_request.base.sha }}"
