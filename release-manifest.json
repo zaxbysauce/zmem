@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3598aadcf794cd3960ca934b2ea03536687dcf26640323ac02389cbe8fab3664",
+  "digest": "88596e07ff8310865ccd3af76457d95a423f552ce7730fde1136a1751e9aab6c",
   "files": {
     ".agents/plugins/marketplace.json": "8eb41bb6dad24225dbea5c09c390818f2d4184405e6f4cc90a84318710b20d9a",
     ".claude-plugin/marketplace.json": "4150b0cebc42f95a0b35a950cbd05fcda3683f11bd604c4f6142a39e5c1de5ce",
@@ -105,7 +105,7 @@
     "scripts/refresh-report-schema.json": "a2105db8ca57a6e860c35bf25a6e8f943b70c0f3abaf65fcf2803d9d99b01bea",
     "scripts/refresh_hosts.py": "217b07990b3b40481bc598647bbd4edcee557c5467f5c36a07999d77a777fc1c",
     "scripts/register_closeout_hooks.py": "3b5bead6371e470565b5c5de8870b20cb227dffd994eb066a204023c99015c95",
-    "scripts/release_candidates.py": "b822222125bd725e70a67cd373122d63685361547589302795600bcba8a9bea1",
+    "scripts/release_candidates.py": "ed5c525bdb09ad4cbbf860b5dbb9daa616ef07b24eaf9b9a680382b46c62cab7",
     "scripts/release_gate.py": "bdf6880ba6de1e5e549fe951f0c39ddc51fbc3609744e339fc1cc79de886b257",
     "scripts/release_prep.py": "28ab3618c3aa3cbf379c470a81841edd6279840290ec8790e72a81b7319d633d",
     "scripts/release_publish.py": "6406ab13c31a7caa970b4192286d589a0df115235cd702143496e0039dc36d77",
