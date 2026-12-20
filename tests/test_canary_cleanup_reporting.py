@@ -115,6 +115,7 @@ class CanaryCleanupReportingTest(unittest.TestCase):
         self.assertIn("unable to remove scratch directory", err.lower())
         self.assertIn(str(scratch), err)
         self.assertIn(LANE_NOTE, notes)
+        self.assertIn("default scratch directory was not removed", notes)
         self.assertRegex(notes, LEFTOVER_NOTE)
         self._assert_no_auto_scratch_path(scratch, raw)
         self.assertNotRegex(notes, PATH_TOKEN)

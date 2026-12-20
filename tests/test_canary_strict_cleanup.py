@@ -1,6 +1,7 @@
 """Exercise CLI cleanup policy through the real canary dispatcher."""
 
 import importlib.util
+import contextlib
 import io
 import sys
 import tempfile
@@ -131,7 +132,49 @@ class StrictCleanupTest(unittest.TestCase):
             with self.subTest(mode=mode):
                 result = self.run_canary(mode=mode, strict=True, cleanup_fails=True)
                 self.assertIsInstance(result, int)
-                self.assertNotEqual(result, 0)
+                self.assertEqual(result, 1)
+
+    def test_strict_flag_no_effect_outside_self_test(self):
+        # --fail-on-scratch-leftover must not change exit status for
+        # probe-store-path, live, or lane modes: strict_cleanup evaluates
+        # False there (host_canary.py:2924-2928). Inject a cleanup failure so
+        # the flag *can* change the status — it still must not.
+        for mode, prior in (("probe-store-path", 0), ("live", 0)):
+            with self.subTest(mode=mode):
+                result_strict = self.run_canary(
+                    mode=mode, strict=True, cleanup_fails=True, prior_status=prior)
+                result_default = self.run_canary(
+                    mode=mode, strict=False, cleanup_fails=True, prior_status=prior)
+                self.assertEqual(result_strict, result_default)
+                self.assertEqual(result_strict, prior)
+
+        # Lane: a completed lane (not an injected crash) with cleanup failure
+        # and the strict flag still exits 0, because strict_cleanup is False
+        # for lane mode.
+        module = self.canary
+        lane_result = {"lane": "codex-trust", "host": "codex", "verdict": "pass",
+                       "reason": "-"}
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(module, "run_codex_trust_lane", return_value=lane_result),
+            patch.object(module, "_remove_scratch", side_effect=OSError("leftover")),
+            patch.object(module, "_SCRATCH_RETRY_WAITS", ()),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code_strict = module.main(["--host", "codex", "--lane", "codex-trust",
+                                      "--fail-on-scratch-leftover"])
+        stdout2, stderr2 = io.StringIO(), io.StringIO()
+        with (
+            patch.object(module, "run_codex_trust_lane", return_value=lane_result),
+            patch.object(module, "_remove_scratch", side_effect=OSError("leftover")),
+            patch.object(module, "_SCRATCH_RETRY_WAITS", ()),
+            contextlib.redirect_stdout(stdout2),
+            contextlib.redirect_stderr(stderr2),
+        ):
+            code_default = module.main(["--host", "codex", "--lane", "codex-trust"])
+        self.assertEqual(code_strict, code_default)
+        self.assertEqual(code_strict, 0)
 
     def test_strict_cleanup_success_preserves_success(self):
         for mode in SELF_TEST_MODES:
@@ -169,6 +212,61 @@ class StrictCleanupTest(unittest.TestCase):
     def test_lane_cleanup_failure_preserves_crash_status(self):
         result = self.run_canary(mode="codex-trust", strict=False, cleanup_fails=True)
         self.assertEqual(result, 1)
+
+    def test_result_json_inside_owned_scratch_is_refused(self):
+        # --result-json inside the owned default scratch must be refused
+        # after the lane runs: exit 1, no artifact written, stderr diagnostic.
+        # A path outside the owned scratch fails at write time, not via this
+        # refusal (control case below).
+        module = self.canary
+
+        with tempfile.TemporaryDirectory(prefix="zmem-665-refusal-") as td:
+            scratch_root = Path(td)
+            known_scratch = scratch_root / "owned-scratch"
+            known_scratch.mkdir(parents=True)
+            result_path = known_scratch / "out.json"
+
+            result = {"lane": "codex-trust", "host": "codex", "verdict": "skip",
+                      "reason": "executable-absent",
+                      "notes": "codex binary not on PATH; skip per schema nullity"}
+
+            def fake_default_data_dir(prefix, host):
+                module._DEFAULT_DATA_DIR = known_scratch
+                return known_scratch
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch.object(module, "_default_data_dir", side_effect=fake_default_data_dir),
+                patch.object(module, "run_codex_trust_lane", return_value=result),
+                patch.object(module, "_remove_scratch"),
+                patch.object(module, "_SCRATCH_RETRY_WAITS", ()),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = module.main(["--host", "codex", "--lane", "codex-trust",
+                                   "--result-json", str(result_path)])
+
+            self.assertEqual(code, 1)
+            self.assertIn("requested result path is inside owned scratch", stderr.getvalue())
+            self.assertFalse(result_path.exists(), "refusal must not write the artifact")
+
+            # Control: result path outside the owned scratch fails at write time,
+            # not via the inside-scratch refusal.
+            outside_result = scratch_root / "outside" / "out.json"
+            stdout2, stderr2 = io.StringIO(), io.StringIO()
+            with (
+                patch.object(module, "_default_data_dir", side_effect=fake_default_data_dir),
+                patch.object(module, "run_codex_trust_lane", return_value=result),
+                patch.object(module, "_remove_scratch"),
+                patch.object(module, "_SCRATCH_RETRY_WAITS", ()),
+                contextlib.redirect_stdout(stdout2),
+                contextlib.redirect_stderr(stderr2),
+            ):
+                code2 = module.main(["--host", "codex", "--lane", "codex-trust",
+                                    "--result-json", str(outside_result)])
+
+            self.assertEqual(code2, 0)  # outside path writes successfully (parent created)
+            self.assertNotIn("requested result path is inside owned scratch", stderr2.getvalue())
 
 
 if __name__ == "__main__":
