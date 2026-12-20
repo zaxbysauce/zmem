@@ -723,7 +723,17 @@ codex-cli >= 0.153.0 would silently ignore. On Codex, an install whose hook
 trust has not been granted (interactive `/hooks` browser after a refresh)
 correctly reports `hook-not-fired` until you re-trust — that is the canary
 doing its job, not a canary bug. Hermes' `--self-test` exercises the shared hook machinery under
-hermes identity; hermes' adapter-based delivery lane is tracked in #122.
+hermes identity; hermes' adapter-based delivery lane is tracked in #122. The
+optional `--fail-on-scratch-leftover` flag applies only to `--self-test` and
+`--compact-self-test`: it returns nonzero when cleanup of the default scratch
+directory fails, but does not replace an existing nonzero result. Without the
+flag, cleanup failure remains a stderr warning and does not change the exit
+status. Caller-owned `--data-dir` paths are never removed or treated as a
+cleanup failure.
+
+```bash
+python scripts/host_canary.py --host claude --self-test --fail-on-scratch-leftover
+```
 
 ### Live host canary lanes (issue #96)
 

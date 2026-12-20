@@ -77,6 +77,7 @@ Runs standalone: python scripts/host_canary.py --host claude --self-test
 
 import argparse
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import os
@@ -2733,6 +2734,7 @@ def codex_manifest_precheck(host, plugin_root):
 
 
 _DEFAULT_DATA_DIR = None
+_CLI_CALL = contextvars.ContextVar("host_canary_cli_call", default=None)
 # Seconds to wait before each retry of the scratch removal. On Windows a
 # directory that was a child's working directory can stay locked for a
 # moment after the child exits (a sharing violation that clears by itself).
@@ -2772,27 +2774,84 @@ def _default_data_dir(prefix: str, host: str) -> Path:
         "%s-%s-%d-%s" % (prefix, host, os.getpid(), uuid.uuid4().hex[:8]))
     data_dir = data_dir.resolve()
     _DEFAULT_DATA_DIR = data_dir
+    cli_call = _CLI_CALL.get()
+    if cli_call is not None:
+        cli_call["scratch_dir"] = data_dir
     return data_dir
+
+
+def _portable_result(result, scratch_dir):
+    """Remove owned default-scratch paths from a portable result artifact."""
+    if scratch_dir is None:
+        return result
+    # Only replace full paths; a basename is not a path and may be part of
+    # an unrelated result token.
+    replacements = {str(scratch_dir), scratch_dir.as_posix()}
+
+    def clean(value):
+        if isinstance(value, str):
+            for path in replacements:
+                value = value.replace(path, "default-scratch")
+            return value
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        if isinstance(value, dict):
+            return {key: clean(item) for key, item in value.items()}
+        return value
+
+    return clean(result)
 
 
 def main(argv=None):
     global _DEFAULT_DATA_DIR
     _DEFAULT_DATA_DIR = None
+    cli_call = {"result_path": None, "result": None,
+                "stdout_store": None, "result_inside_scratch": False,
+                "scratch_dir": None, "strict_cleanup": False}
+    token = _CLI_CALL.set(cli_call)
+    status = 1
+    completed = False
+    cleanup_failed = False
     try:
-        # A failed removal reports the directory and leaves the exit code
-        # alone: the approved plan's edge case ("best effort, stderr note,
-        # exit code unchanged"). Whether that should change is the owner's
-        # decision (ASK-392-6), not this code's.
-        return _run_main(argv)
+        status = _run_main(argv)
+        completed = True
     finally:
-        data_dir = _DEFAULT_DATA_DIR
-        _DEFAULT_DATA_DIR = None
-        if data_dir is not None:
-            try:
-                _remove_scratch(data_dir)
-            except OSError as exc:
-                print("zmem-canary: unable to remove scratch directory %s: %s"
-                      % (data_dir, exc), file=sys.stderr)
+        try:
+            data_dir = _DEFAULT_DATA_DIR
+            _DEFAULT_DATA_DIR = None
+            if data_dir is not None:
+                try:
+                    _remove_scratch(data_dir)
+                except OSError as exc:
+                    cleanup_failed = True
+                    print("zmem-canary: unable to remove scratch directory %s: %s"
+                          % (data_dir, exc), file=sys.stderr)
+            if completed and cli_call["result"] is not None:
+                path = cli_call["result_path"]
+                scratch_dir = cli_call["scratch_dir"]
+                result = cli_call["result"]
+                if cleanup_failed:
+                    notes = result.get("notes", "")
+                    result["notes"] = (notes + "; " if notes else "") + \
+                        "default scratch directory was not removed"
+                portable = _portable_result(result, scratch_dir)
+                try:
+                    if cli_call["result_inside_scratch"]:
+                        raise OSError(
+                            "requested result path is inside owned scratch")
+                    write_result(path, portable)
+                except Exception as exc:  # persistence failure is a CLI failure
+                    print("zmem-canary: unable to write result artifact %s: %s"
+                          % (path, exc), file=sys.stderr)
+                    status = 1
+                else:
+                    result["store"] = cli_call["stdout_store"]
+                    _lane_verdict_line(result)
+            if cleanup_failed and cli_call["strict_cleanup"] and status == 0:
+                status = 1
+        finally:
+            _CLI_CALL.reset(token)
+    return status
 
 
 def _run_main(argv=None):
@@ -2815,6 +2874,10 @@ def _run_main(argv=None):
         help="deterministic compaction lane (issue #118): precompact -> "
              "postcompact -> session-start(source=compact) through the "
              "launcher; requires the query-aware compact branch",
+    )
+    parser.add_argument(
+        "--fail-on-scratch-leftover", action="store_true",
+        help="fail successful self-test runs when default scratch cleanup fails",
     )
     parser.add_argument(
         "--lane", default=None, choices=sorted(LANE_HOSTS),
@@ -2856,6 +2919,13 @@ def _run_main(argv=None):
         help="print the resolved store path and exit (isolation proof, AC4)",
     )
     args = parser.parse_args(argv)
+    cli_call = _CLI_CALL.get()
+    if cli_call is not None:
+        cli_call["strict_cleanup"] = bool(
+            args.fail_on_scratch_leftover
+            and (args.self_test or args.compact_self_test)
+            and not args.lane and not args.probe_store_path
+            and not args.validate_result and args.host)
 
     if args.validate_result:
         problems = validate_result(args.validate_result)
@@ -2885,34 +2955,45 @@ def _run_main(argv=None):
         data_dir.mkdir(parents=True, exist_ok=True)
         (data_dir / "workdir").mkdir(parents=True, exist_ok=True)
         plugin_root = Path(args.plugin_root).resolve()
+        result_path = args.result_json
+        if cli_call is not None and result_path:
+            resolved_result_path = Path(result_path).resolve()
+            if _DEFAULT_DATA_DIR is not None:
+                try:
+                    resolved_result_path.relative_to(_DEFAULT_DATA_DIR.resolve())
+                except ValueError:
+                    pass
+                else:
+                    cli_call["result_inside_scratch"] = True
+            result_path = None
         try:
             if args.lane == "hermes-gateway":
                 result = run_hermes_lane(
                     args.lane, Path(args.hermes_root), data_dir,
-                    args.hermes_sha, args.result_json,
+                    args.hermes_sha, result_path,
                     plugin_root=plugin_root)
             elif args.lane == "hermes-provider-mode":
                 result = run_hermes_lane(
                     args.lane, Path(args.hermes_root), data_dir,
-                    args.hermes_sha, args.result_json,
+                    args.hermes_sha, result_path,
                     plugin_root=plugin_root)
             elif args.lane == "hermes-compat-mode":
                 result = run_hermes_lane(
                     args.lane, Path(args.hermes_root), data_dir,
-                    args.hermes_sha, args.result_json,
+                    args.hermes_sha, result_path,
                     plugin_root=plugin_root)
             elif args.lane == "claude-compact":
                 result = run_claude_compact_lane(
-                    plugin_root, data_dir, args.result_json)
+                    plugin_root, data_dir, result_path)
             elif args.lane == "codex-trust":
                 result = run_codex_trust_lane(
-                    plugin_root, data_dir, args.result_json)
+                    plugin_root, data_dir, result_path)
             elif args.lane == "zcode-duplicate":
                 result = run_zcode_duplicate_lane(
-                    plugin_root, data_dir, args.result_json)
+                    plugin_root, data_dir, result_path)
             else:
                 result = run_exec_form_lane(
-                    expected_host, plugin_root, data_dir, args.result_json)
+                    expected_host, plugin_root, data_dir, result_path)
         except Exception as exc:  # noqa: BLE001 - usage stays crash-free
             print("zmem-canary: lane %s crashed: %s: %s"
                   % (args.lane, type(exc).__name__, exc), file=sys.stderr)
@@ -2920,9 +3001,16 @@ def _run_main(argv=None):
         if not args.result_json:
             # Artifact path withheld: persist nothing, but never mislead.
             result["store"] = "no-result-json"
-        result["store"] = result.get("store") or str(
-            Path(data_dir) / "store.sqlite")
-        _lane_verdict_line(result)
+            _lane_verdict_line(result)
+        elif cli_call is None:
+            result["store"] = result.get("store") or str(
+                Path(data_dir) / "store.sqlite")
+            _lane_verdict_line(result)
+        else:
+            cli_call["result_path"] = Path(args.result_json)
+            cli_call["result"] = result
+            cli_call["stdout_store"] = result.get("store") or str(
+                Path(data_dir) / "store.sqlite")
         return 0
 
     if not args.host:

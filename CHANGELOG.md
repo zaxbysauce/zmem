@@ -5,6 +5,15 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Host-canary lane artifacts are published after default scratch cleanup and
+  include a path-free note when cleanup fails. `--fail-on-scratch-leftover`
+  opts standard and compact self-tests into a nonzero status for that failure;
+  existing nonzero statuses and the default policy are unchanged (issue #665).
+
 ## [0.175.0](https://github.com/zaxbysauce/zmem/compare/v0.174.1...v0.175.0) (2026-12-20)
 
 
