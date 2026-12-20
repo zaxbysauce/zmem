@@ -22,6 +22,11 @@ RETIRED_CANDIDATES: tuple[tuple[str, str], ...] = (
     # PR #596 shipped mismatched DeepSeek evidence. The publisher verifies
     # that exact commit, and v0.167.2 was never tagged or released.
     ("f35535a755cbef759c74e15c655666b2b54ac51d", "0.167.2"),
+    # PR #688's candidate 5330fffc was merged but the Release publisher
+    # refused it: the canary report it carries records the release-branch head
+    # 56a4fede, which the squash merge left outside the candidate's ancestry.
+    # v0.174.1 was never tagged or released; the version stays consumed.
+    ("5330fffc641fb046db720da9341b90925319fa2c", "0.174.1"),
 )
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
