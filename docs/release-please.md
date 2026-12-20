@@ -5,6 +5,28 @@ The proposal job uses the repository's Release App to open or update that pull
 request, and runs only after the `Release` publisher successfully reconciles
 `main`. The publisher owns tags and GitHub release assets.
 
+## Generated artifacts on a release pull request
+
+Release Please only bumps version fields. Two generated artifacts embed the
+release version and must be regenerated on the release branch before it can be
+published:
+
+1. `release-manifest.json` - per-file sha256 hashes plus an aggregate digest.
+   The Release Please `extra-files` entry updates only `$.version`, so every
+   release pull request starts stale. Run
+   `python scripts/release_gate.py --emit-manifest --repo-root .`.
+2. `tests/fixtures/decisions/five-lanes.expected.json` - its generator reads the
+   version from `release-manifest.json`, so regenerate it AFTER the manifest:
+   `python tests/fixtures/decisions/generate_five_lanes.py`.
+
+The DeepSeek evidence under `docs/host-gate-evidence/deepseek/`
+(`canary-report.json`, `support-report.json`) comes from real DSH host runs. CI
+cannot regenerate it: run the native canary on a DSH host, then regenerate the
+support report with a notes provenance segment naming the release version and
+the 40-hex tested SHA. `python scripts/release_prep.py --check-only` reports
+every stale artifact with its exact regeneration command, and `Release` refuses
+a candidate whose evidence is stale.
+
 ## Configure the release App
 
 During migration, close or retarget open legacy release PRs. If a legacy release

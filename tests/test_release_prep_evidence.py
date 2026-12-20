@@ -499,3 +499,50 @@ def test_refresh_safety_refuses_a_full_commits_page_and_accepts_a_short_bot_page
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
+
+
+def test_five_lane_byte_parity_is_reported(tmp_path, monkeypatch):
+    """A stale generated fixture is a finding, and the check never writes the repo."""
+    from scripts import release_prep
+
+    root = tmp_path
+    fixture = root / release_prep.FIVE_LANES_FIXTURE
+    log = root / release_prep.FIVE_LANES_LOG
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("expected\n", encoding="utf-8")
+    log.write_text("log\n", encoding="utf-8")
+    fake = root / "fake_gen.py"
+    fake.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "a = sys.argv\n"
+        "Path(a[a.index('--expected') + 1]).write_text('different\\n')\n"
+        "Path(a[a.index('--log') + 1]).write_text('log\\n')\n",
+        encoding="utf-8")
+    monkeypatch.setattr(release_prep, "FIVE_LANES_GENERATOR", Path("fake_gen.py"))
+
+    problems = release_prep.five_lane_problems(root)
+    assert any("five-lanes.expected.json is stale" in p for p in problems)
+    assert fixture.read_text(encoding="utf-8") == "expected\n"
+
+
+def test_evidence_report_forwards_the_pr_base(tmp_path, monkeypatch):
+    """--pr-base reaches the publisher's canary-ancestry check."""
+    from scripts import release_prep
+
+    seen = {}
+
+    class _FakeCandidates:
+        @staticmethod
+        def evidence_problems(version, head="HEAD", *, ancestor_of=None,
+                              repo_root=None, working_tree=False):
+            seen["ancestor_of"] = ancestor_of
+            return []
+
+    (tmp_path / "release-manifest.json").write_text(
+        '{"version": "1.2.3"}', encoding="utf-8")
+    monkeypatch.setattr(release_prep, "_load_candidates", lambda: _FakeCandidates)
+    monkeypatch.setattr(release_prep, "five_lane_problems", lambda root: [])
+
+    assert release_prep.evidence_report(tmp_path, "abc123") == []
+    assert seen["ancestor_of"] == "abc123"
