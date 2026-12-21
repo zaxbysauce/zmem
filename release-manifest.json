@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "8dd03a66148e7dc8d4f0ade464f5bf4f110aedda92da20dd2901a05b47205222",
+  "digest": "6879815ed04522fb3a7f9f8a677c945b2b9a0daaf6b1f0d26dc46849430d4835",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -95,7 +95,7 @@
     "scripts/fleet/serve-status-classify.sh": "0529bbe8f947bf84b2018b189a4693bf661aa2f6e7f3e20d214ac1ddd969dc49",
     "scripts/fleet/serve-status-lib.ps1": "a3b2756754548a6673be830da7d8afd9b9e54cf92696decfa83175b0ef652f28",
     "scripts/generate_canary_fixtures.py": "382467197fdb868ae31f982980750c45103e8b873a897083388f5231427e1b22",
-    "scripts/host_canary.py": "ad23a49b40fe81e7172e48bbdd4e0a845c9c7f1aa4f2cdc3771ab96c9b230730",
+    "scripts/host_canary.py": "219bb99d556e19f0d17c04025ee87c61705a11e91a693a950988b9d9aeab8b10",
     "scripts/host_evidence_guard.py": "9fc902c385c5df1d41ada417eeb6049f45096585c43aa4661a22c6adae54d870",
     "scripts/host_registry.py": "f6beab143eeec65f7d16f0a3cac2bd2b6436656ab38e84175088e3051511dd8e",
     "scripts/ingest_harvest.py": "830666cf0aa033ac6bbb03fdb5ba53831b70079c7677251f823ab5239e8121d3",

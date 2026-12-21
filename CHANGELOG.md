@@ -405,6 +405,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   reader recovers concatenated complete records, a failed registry write is
   recorded on the decision log (or stderr), and a corrupt marker or receipts
   file refuses with the documented rc 2 JSON report instead of a traceback.
+- Host-canary lane artifacts are published after default scratch cleanup and
+  include a path-free note when cleanup fails. `--fail-on-scratch-leftover`
+  opts standard and compact self-tests into a nonzero status for that failure;
+  existing nonzero statuses and the default policy are unchanged (issue #665).
 
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
