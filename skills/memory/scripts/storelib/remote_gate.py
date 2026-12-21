@@ -516,7 +516,7 @@ def _route_prefetch(args: Any) -> None:
     deepseek = getattr(args, "lane", None) == "deepseek"
     headroom = min(2.0, deadline_s, max(0.0, 15.8 - 2 * deadline_s)) if deepseek else 0.0
     # Leave time for CLI startup, local receipt I/O, and launcher settlement.
-    overall_cutoff = started + 14.5
+    overall_cutoff = started + 13.75
     if headroom > 0.0:
         response_cutoff = min(deadline + headroom, overall_cutoff)
         http = _hub(transport, reconnect_cutoffs=(deadline, response_cutoff))

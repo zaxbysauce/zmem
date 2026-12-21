@@ -138,22 +138,24 @@ class ReconnectDeadlineTest(unittest.TestCase):
         )
 
     def test_only_successful_deepseek_flush_opens_second_window(self):
-        for outcome, completed_at, read_ms in (
-            ({"ok": True}, 8.5, 6000),
-            ({"ok": True}, 14.5, None),
-            (None, 7.4, 500),
-            ({"ok": False, "error": "store_failure"}, 7.4, 500),
+        for deadline_s, outcome, completed_at, read_ms in (
+            (7.9, {"ok": True}, 8.5, 5250),
+            (7.9, {"ok": True}, 13.75, None),
+            (6.0, {"ok": True}, 8.0, 5750),
+            (6.0, {"ok": True}, 13.75, None),
+            (7.9, None, 7.4, 500),
+            (7.9, {"ok": False, "error": "store_failure"}, 7.4, 500),
         ):
-            with self.subTest(outcome=outcome, completed_at=completed_at):
+            with self.subTest(deadline_s=deadline_s, outcome=outcome, completed_at=completed_at):
                 clock = [0.0]
 
                 def finish_flush(*args, **kwargs):
-                    self.assertEqual(kwargs["absolute_deadline"], 7.9)
+                    self.assertEqual(kwargs["absolute_deadline"], deadline_s)
                     clock[0] = completed_at
                     return outcome
 
                 with (
-                    patch.dict(os.environ, {"ZMEM_HERMES_DEADLINE_S": "7.9"}),
+                    patch.dict(os.environ, {"ZMEM_HERMES_DEADLINE_S": str(deadline_s)}),
                     patch.object(remote_gate.time, "monotonic", side_effect=lambda: clock[0]),
                     patch.object(remote_gate, "_prepare_mcp_client"),
                     patch.object(remote_gate, "_hub", return_value=Mock()),
@@ -167,7 +169,7 @@ class ReconnectDeadlineTest(unittest.TestCase):
 
                 self.assertEqual(result.exception.code, 0)
                 write.assert_called_once()
-                self.assertLessEqual(clock[0], 14.5)
+                self.assertLessEqual(clock[0], 13.75)
                 if read_ms is None:
                     read.assert_not_called()
                 else:
