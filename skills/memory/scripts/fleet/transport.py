@@ -13,7 +13,9 @@ broker imports it as ``fleet.transport``):
   spawns a process.
 - Deadline: :class:`DeadlineExecutor` runs every transport operation in a
   daemon worker under ``ZMEM_HERMES_DEADLINE_S`` (default 6.0; always below
-  the host manager's 8.0 s join).
+  the Hermes manager's 8.0 s join). A DeepSeek prefetch following a
+  successful queue flush can use a separate read window under the same
+  per-phase ceiling and the DeepSeek launcher's outer watchdog.
 - Transports: :class:`LocalSubprocess` and :class:`McpHttp` return the
   COMPLETE parsed #158/#159 selector envelope.  Failure classes split into
   two observably distinct reasons (issue #287 AC4): an unreachable hub or a

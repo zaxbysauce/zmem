@@ -425,7 +425,8 @@ def render_pending(overlay_text: str, principal: str, env=None) -> str:
 
 
 def flush(principal: str, http, env=None,
-          deadline_ms: Optional[int] = None) -> Optional[dict[str, Any]]:
+          deadline_ms: Optional[int] = None, *,
+          absolute_deadline: Optional[float] = None) -> Optional[dict[str, Any]]:
     """Send the pending batch to the hub apply_ops tool in 256-op chunks
     under the caller's REMAINING deadline; mark receipts per chunk.
 
@@ -433,7 +434,8 @@ def flush(principal: str, http, env=None,
     context (the machine's token) IS the identity — a synthetic client-
     chosen id like ``local`` is unroutable at the hub in every auth mode
     and deadlocked the whole queue (review B1). Returns the LAST hub
-    result, or None when nothing was pending."""
+    result, or None if no chunk was sent. The optional monotonic cutoff
+    limits the entire batch; otherwise the budget is applied per chunk."""
     all_entries = _read_entries(queue_path(principal, env))
     rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
@@ -492,8 +494,15 @@ def flush(principal: str, http, env=None,
         ops = [{k: row.get(k) for k in
                 ("op_id", "op", "args", "depends_on", "client_seq")}
                for row in chunk]
+        chunk_deadline_ms = deadline_ms
+        if absolute_deadline is not None:
+            remaining_ms = int((absolute_deadline - time.monotonic()) * 1000)
+            if remaining_ms < 1:
+                break
+            chunk_deadline_ms = (remaining_ms if deadline_ms is None
+                                 else min(deadline_ms, remaining_ms))
         result = http.apply_ops(ops, principal="",
-                                deadline_ms=deadline_ms)
+                                deadline_ms=chunk_deadline_ms)
         if isinstance(result, dict) and result.get("ok") is True:
             committed_this_flush.update(
                 receipt.get("op_id") for receipt in result.get("receipts") or []

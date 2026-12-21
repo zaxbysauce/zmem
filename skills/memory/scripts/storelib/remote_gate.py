@@ -510,24 +510,33 @@ def _route_prefetch(args: Any) -> None:
                 f"hub principal and the hub tool accepts no exclusions")
     http = _hub(transport)
     env = dict(os.environ)
-    deadline = time.monotonic() + transport.resolve_deadline_s(env)
-    # Unlike the regular read route, this passive hook charges SDK startup
-    # to the same deadline as the flush and prefetch. The per-command CLI
+    deadline_s = transport.resolve_deadline_s(env)
+    deadline = time.monotonic() + deadline_s
+    # Charge cold SDK startup to the first window. The per-command CLI
     # can exit while a slow import is still running in the daemon thread.
     preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
     preparation.start()
     preparation.join(max(0.0, deadline - time.monotonic()))
     remaining_ms = int((deadline - time.monotonic()) * 1000)
-    # Same bounded reconnect flush as _route_read (T-09/#374 C12): a
-    # prefetch after a reconnect commits queued ops under the shared
-    # remaining-deadline budget.
+    reconnect_result = None
     if remaining_ms > 1:
         try:
-            opqueue.flush("local", http, env=env,
-                          deadline_ms=max(1, min(2000, remaining_ms // 4)))
+            if getattr(args, "lane", None) == "deepseek":
+                reconnect_result = opqueue.flush(
+                    "local", http, env=env, absolute_deadline=deadline)
+            else:
+                opqueue.flush("local", http, env=env,
+                              deadline_ms=max(1, min(2000, remaining_ms // 4)))
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
             pass
     try:
+        if isinstance(reconnect_result, dict):
+            if reconnect_result.get("reason") == "hub-unreachable":
+                raise TimeoutError("reconnect flush could not reach the hub")
+            if reconnect_result.get("ok") is True:
+                # A successful DeepSeek write earns a separate read window.
+                # The two windows must still fit the launcher's watchdog.
+                deadline = min(deadline + deadline_s, time.monotonic() + deadline_s)
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms < 1:
             raise TimeoutError("prefetch deadline exceeded")
