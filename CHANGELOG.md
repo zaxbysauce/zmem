@@ -9,8 +9,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Give DeepSeek queued writes a bounded chance to commit after reconnect and
-  reserve a separate live-prefetch window after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+- Give dispatched DeepSeek reconnect writes a bounded response window and
+  preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
 
 ## [0.175.0](https://github.com/zaxbysauce/zmem/compare/v0.174.1...v0.175.0) (2026-12-20)
 

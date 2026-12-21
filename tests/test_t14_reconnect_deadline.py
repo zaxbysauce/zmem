@@ -117,8 +117,8 @@ class ReconnectDeadlineTest(unittest.TestCase):
 
     def test_only_successful_deepseek_flush_opens_second_window(self):
         for outcome, completed_at, read_ms in (
-            ({"ok": True}, 8.5, 7300),
-            ({"ok": True}, 15.8, None),
+            ({"ok": True}, 8.5, 6000),
+            ({"ok": True}, 14.5, None),
             (None, 7.4, 500),
             ({"ok": False, "error": "store_failure"}, 7.4, 500),
         ):
@@ -145,40 +145,49 @@ class ReconnectDeadlineTest(unittest.TestCase):
 
                 self.assertEqual(result.exception.code, 0)
                 write.assert_called_once()
-                self.assertLessEqual(clock[0], 15.8)
+                self.assertLessEqual(clock[0], 14.5)
                 if read_ms is None:
                     read.assert_not_called()
                 else:
                     read.assert_called_once()
                     self.assertEqual(read.call_args.args[-1], read_ms)
 
-    def test_unreachable_deepseek_flush_uses_only_first_window(self):
-        for failure in ("refused", "timeout"):
+    def test_failed_deepseek_flush_falls_back_without_another_hub_call(self):
+        for failure in ("refused", "timeout", "response-timeout"):
             with self.subTest(failure=failure):
                 self.check_unreachable_deepseek_flush(failure)
 
     def check_unreachable_deepseek_flush(self, failure):
         finished = threading.Event()
+        dispatched = []
 
-        async def unreachable(*args):
+        async def unreachable(*args, deadline_at_dispatch=None):
             try:
                 if failure == "refused":
                     raise ConnectionRefusedError
+                if failure == "response-timeout":
+                    self.assertIsNotNone(deadline_at_dispatch)
+                    dispatched.append(deadline_at_dispatch())
                 await asyncio.sleep(2)
                 self.fail("flush transport exceeded its deadline")
             finally:
                 finished.set()
 
-        http = transport.McpHttp(
-            url="http://localhost", token="test", deadline_s=0.2,
-            executor=transport.DeadlineExecutor(), call_fn=unreachable)
-        apply_ops = http.apply_ops
         responses = []
 
-        def observe_apply(*args, **kwargs):
-            result = apply_ops(*args, **kwargs)
-            responses.append(result)
-            return result
+        def hub(_transport, **options):
+            http = transport.McpHttp(
+                url="http://localhost", token="test", deadline_s=0.2,
+                executor=transport.DeadlineExecutor(), **options)
+            apply_ops = http.apply_ops
+
+            def observe_apply(*args, **kwargs):
+                result = apply_ops(*args, **kwargs)
+                responses.append(result)
+                return result
+
+            http.apply_ops = observe_apply
+            return http
 
         envelope = {"ok": True, "reason": "offline"}
         with tempfile.TemporaryDirectory(prefix="zmem-647-unreachable-") as scratch:
@@ -190,9 +199,9 @@ class ReconnectDeadlineTest(unittest.TestCase):
                 queued = opqueue.enqueue("local", "add", {"content": "reconnect"})
                 out = io.StringIO()
                 with (
-                    patch.object(http, "apply_ops", side_effect=observe_apply) as call,
-                    patch.object(remote_gate, "_prepare_mcp_client"),
-                    patch.object(remote_gate, "_hub", return_value=http),
+                    patch.object(transport, "_load_mcp_call", return_value=unreachable),
+                    patch.object(remote_gate, "_prepare_mcp_client", side_effect=lambda: time.sleep(0.06)),
+                    patch.object(remote_gate, "_hub", side_effect=hub),
                     patch.object(remote_gate, "_forward_prefetch") as read,
                     patch.object(remote_gate, "_offline_prefetch", return_value=(envelope, None)),
                     contextlib.redirect_stdout(out),
@@ -204,9 +213,9 @@ class ReconnectDeadlineTest(unittest.TestCase):
                 self.assertEqual(result.exception.code, 0)
                 self.assertEqual(json.loads(out.getvalue()), envelope)
                 read.assert_not_called()
-                call.assert_called_once()
                 self.assertTrue(finished.wait(1))
                 self.assertEqual(responses, [{"ok": False, "reason": "hub-unreachable"}])
+                self.assertEqual(len(dispatched), int(failure == "response-timeout"))
                 self.assertEqual(
                     [row["op_id"] for row in opqueue.pending("local")],
                     [queued["op_id"]],
@@ -234,6 +243,64 @@ class ReconnectDeadlineTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         http.apply_ops.assert_called_once()
         mark.assert_called_once()
+
+    def test_only_dispatched_apply_can_use_response_allowance(self):
+        for outcome in ("committed", "refused", "blackhole", "response-timeout"):
+            with self.subTest(outcome=outcome):
+                self.check_response_allowance(outcome)
+
+    def check_response_allowance(self, outcome):
+        dispatched = []
+        finished = threading.Event()
+
+        async def call(url, token, tool, arguments, *, deadline_at_dispatch):
+            try:
+                self.assertEqual(tool, "apply_ops")
+                if outcome == "refused":
+                    raise ConnectionRefusedError
+                if outcome != "blackhole":
+                    dispatched.append(deadline_at_dispatch())
+                await asyncio.sleep(0.25 if outcome == "committed" else 2)
+                return {"ok": True, "receipts": [{"status": "committed"}]}
+            finally:
+                finished.set()
+
+        started = time.monotonic()
+        http = transport.McpHttp(
+            url="http://localhost", token="test", deadline_s=0.6,
+            executor=transport.DeadlineExecutor(),
+            reconnect_cutoffs=(started + 0.2, started + 0.55),
+        )
+        with patch.object(transport, "_load_mcp_call", return_value=call):
+            result = http.apply_ops([], deadline_ms=180)
+        elapsed = time.monotonic() - started
+        self.assertTrue(finished.wait(1))
+        self.assertLess(elapsed, 0.9)
+        if outcome in {"committed", "response-timeout"}:
+            self.assertEqual(len(dispatched), 1)
+            self.assertGreater(dispatched[0], 180)
+            self.assertLessEqual(dispatched[0], 550)
+            self.assertGreater(elapsed, 0.18)
+        else:
+            self.assertEqual(dispatched, [])
+            self.assertLess(elapsed, 0.4)
+        if outcome == "committed":
+            self.assertTrue(result["ok"])
+        else:
+            self.assertEqual(result, {"ok": False, "reason": "hub-unreachable"})
+
+    def test_apply_cannot_claim_response_allowance_after_dispatch_cutoff(self):
+        for now, close_dispatch_first in ((1.0, False), (0.9, True)):
+            operation = transport._McpToolOperation(
+                url="http://localhost", explicit_token="test", call_fn=None,
+                tool="apply_ops", arguments={}, apply_deadlines=(1.0, 2.0),
+            )
+            if close_dispatch_first:
+                self.assertEqual(operation.remaining_response_s(), 0)
+            with patch.object(transport.time, "monotonic", return_value=now):
+                with self.assertRaises(TimeoutError):
+                    operation._deadline_at_dispatch(1.0, 2.0)
+                self.assertEqual(operation.remaining_response_s(), 0)
 
 
 if __name__ == "__main__":

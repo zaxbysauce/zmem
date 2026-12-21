@@ -38,6 +38,7 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 # The closed #158/#159 selector-envelope key set; every key must be present
@@ -113,7 +114,8 @@ class UnsupportedPrefetchBounds(RuntimeError):
 _MAX_PREFETCH_SCHEMA_PAGES = 8
 
 
-async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
+async def _call(url: str, token: str, tool: str, arguments: dict, *,
+                deadline_at_dispatch: Callable[[], int] | None = None) -> dict:
     """Call one MCP tool and return the parsed JSON object (the selector
     envelope for ``prefetch``). Raises on transport/tool errors; envelope
     key validation happens in ``main`` so its exit codes stay exact."""
@@ -161,6 +163,8 @@ async def _call(url: str, token: str, tool: str, arguments: dict) -> dict:
                     supported = False
                 supported = supported and found_prefetch and found_ack
             if supported:
+                if deadline_at_dispatch is not None:
+                    arguments = {**arguments, "deadline_ms": deadline_at_dispatch()}
                 result = await session.call_tool(tool, arguments)
     if not supported:
         if wants_reservation:

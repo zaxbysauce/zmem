@@ -410,12 +410,13 @@ def _read_error(reason: str, detail: str) -> None:
     sys.exit(1)
 
 
-def _hub(transport_module: Any) -> Any:
+def _hub(transport_module: Any, *, reconnect_cutoffs: tuple[float, float] | None = None) -> Any:
     env = dict(os.environ)
     return transport_module.McpHttp(
         url=env[REMOTE_URL_ENV].strip(),
         executor=transport_module.DeadlineExecutor(),
         deadline_s=transport_module.resolve_deadline_s(env),
+        reconnect_cutoffs=reconnect_cutoffs,
     )
 
 
@@ -508,10 +509,19 @@ def _route_prefetch(args: Any) -> None:
                 f"{flag} is not supported in remote mode (ZMEM_REMOTE_URL "
                 f"is set); remote prefetch identity is the authenticated "
                 f"hub principal and the hub tool accepts no exclusions")
-    http = _hub(transport)
     env = dict(os.environ)
     deadline_s = transport.resolve_deadline_s(env)
-    deadline = time.monotonic() + deadline_s
+    started = time.monotonic()
+    deadline = started + deadline_s
+    deepseek = getattr(args, "lane", None) == "deepseek"
+    headroom = min(2.0, deadline_s, max(0.0, 15.8 - 2 * deadline_s)) if deepseek else 0.0
+    # Leave time for CLI startup, local receipt I/O, and launcher settlement.
+    overall_cutoff = started + 14.5
+    if headroom > 0.0:
+        response_cutoff = min(deadline + headroom, overall_cutoff)
+        http = _hub(transport, reconnect_cutoffs=(deadline, response_cutoff))
+    else:
+        http = _hub(transport)
     # Charge cold SDK startup to the first window. The per-command CLI
     # can exit while a slow import is still running in the daemon thread.
     preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
@@ -521,7 +531,7 @@ def _route_prefetch(args: Any) -> None:
     reconnect_result = None
     if remaining_ms > 1:
         try:
-            if getattr(args, "lane", None) == "deepseek":
+            if deepseek:
                 reconnect_result = opqueue.flush(
                     "local", http, env=env, absolute_deadline=deadline)
             else:
@@ -536,7 +546,8 @@ def _route_prefetch(args: Any) -> None:
             if reconnect_result.get("ok") is True:
                 # A successful DeepSeek write earns a separate read window.
                 # The two windows must still fit the launcher's watchdog.
-                deadline = min(deadline + deadline_s, time.monotonic() + deadline_s)
+                deadline = min(deadline + deadline_s + headroom,
+                               time.monotonic() + deadline_s, overall_cutoff)
         remaining_ms = int((deadline - time.monotonic()) * 1000)
         if remaining_ms < 1:
             raise TimeoutError("prefetch deadline exceeded")
