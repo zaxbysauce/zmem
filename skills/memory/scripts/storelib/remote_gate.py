@@ -34,6 +34,7 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -459,6 +460,16 @@ def _forward_prefetch(args: Any, http: Any, remaining_ms: int) -> Any:
         **_custom_prefetch_bounds(args))
 
 
+def _prepare_mcp_client() -> None:
+    # Import the SDK before starting the short reconnect flush. A failed
+    # optional import leaves the transport's normal error handling in place.
+    try:
+        import mcp  # noqa: F401
+        import mcp.client.streamable_http  # noqa: F401
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _route_prefetch(args: Any) -> None:
     """Remote prefetch (issue #374): forwarded = query, namespace,
     optional nondefault row and token bounds,
@@ -499,10 +510,14 @@ def _route_prefetch(args: Any) -> None:
                 f"hub principal and the hub tool accepts no exclusions")
     http = _hub(transport)
     env = dict(os.environ)
-    started = time.monotonic()
-    deadline_s = transport.resolve_deadline_s(env)
-    remaining_ms = int(max(0.0, deadline_s - (time.monotonic() - started))
-                       * 1000)
+    deadline = time.monotonic() + transport.resolve_deadline_s(env)
+    # Unlike the regular read route, this passive hook charges SDK startup
+    # to the same deadline as the flush and prefetch. The per-command CLI
+    # can exit while a slow import is still running in the daemon thread.
+    preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
+    preparation.start()
+    preparation.join(max(0.0, deadline - time.monotonic()))
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
     # Same bounded reconnect flush as _route_read (T-09/#374 C12): a
     # prefetch after a reconnect commits queued ops under the shared
     # remaining-deadline budget.
@@ -513,6 +528,9 @@ def _route_prefetch(args: Any) -> None:
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
             pass
     try:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms < 1:
+            raise TimeoutError("prefetch deadline exceeded")
         result = _forward_prefetch(args, http, remaining_ms)
     except Exception as exc:  # noqa: BLE001 - offline leg
         if not _custom_prefetch_bounds(args):
@@ -697,19 +715,8 @@ def _route_read(cmd: str, args: Any) -> None:
     opqueue, transport = _import_fleet()
     if cmd in ("list", "recall") and (options := _remote_page_options(args)):
         _route_bounded_read(cmd, args, options, opqueue, transport)
-    # Pre-import the heavy MCP client stack in the MAIN thread, BEFORE the
-    # flush and the read: the transport worker's function-level imports
-    # (mcp_client.py `from mcp import ClientSession` /
-    # `streamablehttp_client`) resolve through sys.modules once warmed, so
-    # neither executor join ever pays the cold import (round-2/3 review:
-    # merely loading mcp_client's stdlib module body warms nothing — the
-    # heavy import must be imported HERE, by name).
-    try:
-        import mcp  # noqa: F401
-        import mcp.client.streamable_http  # noqa: F401
-    except Exception:  # noqa: BLE001 - a warm-up failure degrades to the
-        # executor's own timeout path; it never blocks the read attempt
-        pass
+    # Ordinary remote reads prepare the client before starting their clock.
+    _prepare_mcp_client()
     started = time.monotonic()
     # The overlay renders BEFORE the flush: it names the ops that were
     # pending when this command started (disclosed semantics — a flush
