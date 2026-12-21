@@ -82,6 +82,28 @@ class ReconnectDeadlineTest(unittest.TestCase):
                     release.set()
                     self.assertTrue(finished.wait(3))
 
+    def test_early_join_does_not_use_an_unprepared_client(self):
+        preparation = Mock()
+        preparation.is_alive.return_value = True
+        http = Mock()
+        envelope = {"ok": True, "reason": "offline"}
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"ZMEM_HERMES_DEADLINE_S": "6"}),
+            patch.object(remote_gate.threading, "Thread", return_value=preparation),
+            patch.object(remote_gate.time, "monotonic", return_value=0.0),
+            patch.object(remote_gate, "_hub", return_value=http),
+            patch.object(remote_gate, "_offline_prefetch", return_value=(envelope, None)),
+            contextlib.redirect_stdout(out),
+            self.assertRaises(SystemExit) as result,
+        ):
+            remote_gate._route_prefetch(SimpleNamespace())
+
+        self.assertEqual(result.exception.code, 0)
+        self.assertEqual(json.loads(out.getvalue()), envelope)
+        preparation.join.assert_called_once_with(6.0)
+        self.assertEqual(http.mock_calls, [])
+
     def test_live_prefetch_gets_only_time_remaining_after_startup_and_flush(self):
         clock = [0.0]
 

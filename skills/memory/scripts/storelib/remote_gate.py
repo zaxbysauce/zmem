@@ -527,9 +527,11 @@ def _route_prefetch(args: Any) -> None:
     preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
     preparation.start()
     preparation.join(max(0.0, deadline - time.monotonic()))
+    # A timed join can return while the SDK imports are still running.
+    prepared = not preparation.is_alive()
     remaining_ms = int((deadline - time.monotonic()) * 1000)
     reconnect_result = None
-    if remaining_ms > 1:
+    if prepared and remaining_ms > 1:
         try:
             if deepseek:
                 reconnect_result = opqueue.flush(
@@ -540,6 +542,8 @@ def _route_prefetch(args: Any) -> None:
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
             pass
     try:
+        if not prepared:
+            raise TimeoutError("MCP client preparation did not finish")
         if isinstance(reconnect_result, dict):
             if reconnect_result.get("reason") == "hub-unreachable":
                 raise TimeoutError("reconnect flush could not reach the hub")
