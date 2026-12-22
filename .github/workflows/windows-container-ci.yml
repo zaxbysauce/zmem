@@ -56,6 +56,13 @@ jobs:
         timeout-minutes: 3
         with:
           fetch-depth: 0
+      - name: Hydrate only the pinned tokenizer (keep MiniLM absent)
+        if: startsWith(matrix.entrypoint, 'python-')
+        shell: bash
+        run: |
+          git lfs pull --include=skills/memory/models/tokenizer.json --exclude=''
+          test ! -e skills/memory/models/minilm.onnx
+
       - name: Start local Docker service
         timeout-minutes: 2
         shell: powershell

@@ -81,6 +81,12 @@ jobs:
           # ci.yml-only.
           fetch-depth: 2
 
+      - name: Hydrate only the pinned tokenizer (keep MiniLM absent)
+        shell: bash
+        run: |
+          git lfs pull --include=skills/memory/models/tokenizer.json --exclude=''
+          test ! -e skills/memory/models/minilm.onnx
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -425,7 +431,8 @@ jobs:
           # object is unreachable on the shallow checkout (round-3 FB-026).
           # Fetch the exact commit so provenance RUNS in CI instead of
           # silently skipping.
-          git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
+          # --depth=1 would make a full checkout shallow again and skip the full-clone guard.
+          git fetch --no-tags origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 
       - name: Verify vector preparation precedes SQLite writes
         if: ${{ !cancelled() }}
@@ -513,10 +520,14 @@ jobs:
             echo "=== $f ==="
             log="$(mktemp)"
             command=(python "$f")
-            if [[ $RUNNER_OS == Linux && ${paired_inventory[$f]:-} && $f != tests/test_installer_e2e.py ]]; then
-              command+=(-v)
+            if [[ $RUNNER_OS == Linux && ${paired_inventory[$f]:-} ]]; then
+              command=(python scripts/ci/paired_run.py "$log.runner" "$f")
+              if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
             fi
             case "$f" in
+              tests/test_release_prep_evidence.py)
+                command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
+                ;;
               tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;

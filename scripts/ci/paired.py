@@ -68,9 +68,9 @@ def check(linux, windows, reviewed):
     for name, log in sorted(windows.items()):
         try:
             rows = parse(log)
-            if not any(rows.values()):
-                continue
             peer = parse(linux.get(name, ""))
+            if rows.keys() != peer.keys():
+                errors.append(f"{name}: differing identities: {sorted(rows.keys() ^ peer.keys())}")
             for identity, reason in rows.items():
                 if reason is None:
                     continue

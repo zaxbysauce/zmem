@@ -38,7 +38,8 @@ printf '\n=== Fetch pinned provenance base (knowledge policy hooks) ===\n'
 # object is unreachable on the shallow checkout (round-3 FB-026).
 # Fetch the exact commit so provenance RUNS in CI instead of
 # silently skipping.
-git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
+# --depth=1 would make a full checkout shallow again and skip the full-clone guard.
+git fetch --no-tags origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 )
 
 if [[ "$entrypoint" == all || "$entrypoint" == pre-post ]]; then
@@ -344,10 +345,14 @@ for f in tests/test_*.py; do
   echo "=== $f ==="
   log="$(mktemp)"
   command=(python "$f")
-  if [[ ${paired_inventory[$f]:-} && $f != tests/test_installer_e2e.py ]]; then
-    command+=(-v)
+  if [[ ${paired_inventory[$f]:-} ]]; then
+    command=(python scripts/ci/paired_run.py "$log.runner" "$f")
+    if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
   fi
   case "$f" in
+    tests/test_release_prep_evidence.py)
+      command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
+      ;;
     tests/test_source_hermes_default.py)
       # Match test-source-hermes. Keep provider bytes and deps outside the
       # project; expose the provider only to this file on its assigned shard.
@@ -360,7 +365,7 @@ for f in tests/test_*.py; do
       git -C "$provider" -c core.longpaths=true checkout --quiet FETCH_HEAD -- ':(top,glob)*.py' agent hermes_cli tools pm
       python -m pip install --disable-pip-version-check --no-cache-dir --target "$provider" 'ruamel.yaml==0.18.16'
       provider_native="$(python -c 'import os,sys; print(os.path.abspath(sys.argv[1]), end="")' "$provider")"
-      command=(env "ZMEM_TEST_HERMES_PROVIDER_ROOT=$provider_native" python "$f" -v)
+      command=(env "ZMEM_TEST_HERMES_PROVIDER_ROOT=$provider_native" "${command[@]}")
       ;;
     tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
       command=(python -X utf8 -m pytest -vv -rs "$f")
@@ -413,7 +418,7 @@ for f in tests/test_*.py; do
   fi
   # Keep complete verbose records (including multiline descriptions) outside
   # the rotating Docker log. No exclusion is authorized without Linux proof.
-  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([, =]|$)|\.\.\. skipped | SKIPPED( |$)' "$log"; then
+  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([,[:space:]]|=[1-9]|$)|\.\.\. skipped | SKIPPED( |$)' "$log"; then
     paired_save "$f" "$log" "$status" || exit 1
     echo "::error::$f reported skips; review IDs and reasons against Linux at ${GITHUB_SHA:-unknown}"
     unproven=1; failed_list="$failed_list $f(unproven-skips)"

@@ -15,7 +15,21 @@ paired_start() {
 
 paired_save() {
   local name=${1##*/}.log
-  cp "$2" "$paired_dir/$name" && printf '%s %s\n' "$name" "$3" >> "$paired_dir/manifest"
+  local receipt=$2
+  if [[ ${paired_inventory[$1]:-} ]]; then
+    # Keep raw diagnostics for investigation, never as positive proof.
+    mkdir -p "$paired_dir/raw" && cp "$2" "$paired_dir/raw/$name" || return 1
+    receipt=$2.runner
+    if [[ ! -s $receipt ]]; then
+      echo "::error::$1 missing runner evidence" >&2
+      failed=1; failed_list="$failed_list $1(missing-receipt)"
+      : > "$receipt" || return 1
+    fi
+    mv "$receipt" "$paired_dir/$name" || return 1
+  else
+    cp "$2" "$paired_dir/$name" || return 1
+  fi
+  printf '%s %s\n' "$name" "$3" >> "$paired_dir/manifest"
 }
 
 paired_end() {
