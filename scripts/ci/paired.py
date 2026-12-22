@@ -95,6 +95,10 @@ REVIEWED = frozenset({
     ('test_eval_scorecard_output_recovery.py.log',
      '__main__.OutputRecoveryAcceptance.test_injection_report_accepts_exactly_40_links',
      'POSIX symlink chain boundary'),
+    # chmod(0555) and os.access(directory, W_OK) require POSIX mode semantics.
+    ('test_eval_scorecard_output_recovery.py.log',
+     '__main__.OutputRecoveryAcceptance.test_injection_report_in_nonwritable_parent_is_unchanged',
+     'host cannot establish writable file in non-writable parent'),
     ('test_eval_scorecard_output_recovery.py.log',
      '__main__.OutputRecoveryAcceptance.test_missing_component_in_row_parent_is_rejected',
      'POSIX missing-component traversal'),

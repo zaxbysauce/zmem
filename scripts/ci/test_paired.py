@@ -45,6 +45,21 @@ class Controls(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     paired.pending(receipt)
 
+    def test_posix_parent_requires_real_counterpart(self):
+        name = 'test_eval_scorecard_output_recovery.py.log'
+        method = 'test_injection_report_in_nonwritable_parent_is_unchanged'
+        identity = '__main__.OutputRecoveryAcceptance.' + method
+        reason = 'host cannot establish writable file in non-writable parent'
+        passed = LOG.replace(ID, identity).replace('test_it (', method + ' (')
+        skipped = SKIP.replace(ID, identity).replace('test_it (', method + ' (').replace(
+            "'POSIX'", repr(reason))
+        windows = {name: skipped}
+        self.assertEqual(paired.check({name: passed}, windows, paired.REVIEWED), [])
+        for peer in ({}, windows, {name: passed.replace(method, 'test_other')}):
+            self.assertTrue(paired.check(peer, windows, paired.REVIEWED))
+        self.assertTrue(paired.check({name: passed}, {name: skipped.replace(reason, 'other')},
+                                     paired.REVIEWED))
+
     def test_multiline(self):
         self.assertEqual(paired.parse(LOG), {ID: None})
         self.assertEqual(paired.parse(SKIP.replace("\n", "\r\n")), {ID: "POSIX"})

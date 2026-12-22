@@ -39,8 +39,8 @@ Load-bearing pins (the fix plan item 7):
   write).
 - S13 test_prev_pair_restore_on_meta_failure — a meta-write failure after
   a successful sqlite replace restores the previous pair.
-- S14 test_owner_only_permissions — POSIX-only: the snapshot pair is
-  owner-only (0o600).
+- S14 test_owner_only_permissions — both snapshot files are private
+  (POSIX mode bits or Windows DACL).
 
 Env discipline and helpers are imported from the frozen module (same
 directory; works under pytest AND the CI direct-python loop, which puts
@@ -709,13 +709,26 @@ def test_prev_pair_restore_on_meta_failure():
             "the meta sidecar changed despite the failed write")
 
 
-# -- S14: owner-only permissions (POSIX-only leg) ----------------------------
+# -- S14: owner-only permissions --------------------------------------------
+
+def _assert_private_dacl(sddl, user_sid):
+    # The Windows fixture inherits C:\t's user, SYSTEM and Administrators
+    # grants. A missing/unparseable ACL must not count as a private file.
+    assert sddl and "D:" in sddl, sddl
+    aces = re.findall(r"\(([^()]*)\)", sddl)
+    allowed = {user_sid, "SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+    grants = set()
+    for ace in aces:
+        kind, flags, rights, _, _, sid = ace.split(";")
+        assert kind in ("A", "D") and rights, ace
+        if kind == "A":
+            assert sid in allowed, ace
+            if "IO" not in flags:
+                grants.add(sid)
+    assert user_sid in grants, sddl
+
 
 def test_owner_only_permissions():
-    if os.name == "nt":
-        print("SKIP S14 (Windows: os.stat mode bits are not a reliable "
-              "ACL proxy — the POSIX-only contract leg)")
-        return
     with t11._pinned_env("s14") as data_dir:
         snap = _load_snapshot_module()
         env = dict(os.environ)
@@ -724,6 +737,15 @@ def test_owner_only_permissions():
             [("user:global", f"t11s14 row {_marker()}")])
         out = snap.build_snapshot(source_store=src, env=env, revision=1)
         for path in (out, out.with_name("snapshot.meta.json")):
+            if os.name == "nt":
+                from fleet.map_perms import _probe_sddl
+                who = subprocess.check_output(
+                    ["whoami", "/user", "/fo", "csv", "/nh"], timeout=10)
+                sid = re.search(rb'"(S-1-[0-9-]+)"', who)
+                assert sid, who
+                _assert_private_dacl(_probe_sddl(str(path)), sid[1].decode("ascii"))
+                assert path.read_bytes(), path
+                continue
             mode = stat.S_IMODE(path.stat().st_mode)
             assert not (mode & 0o077), (
                 f"{path.name} exposes group/other bits: {oct(mode)}")
