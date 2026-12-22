@@ -285,10 +285,15 @@ failed=0
 failed_list=""
 source scripts/ci/paired.sh || exit 1
 paired_start /c/evidence/paired "$entrypoint" || exit 1
-unproven=0
+# Match paired.py sorting without changing the test processes' locale.
+paired_glob() {
+  local LC_ALL=C
+  python_files=(tests/test_*.py)
+}
+paired_glob
 python_file_index=0
 python_selected=0
-for f in tests/test_*.py; do
+for f in "${python_files[@]}"; do
   if [[ ! -f "$f" ]]; then
     echo '::error::The Python test inventory is empty'
     exit 1
@@ -350,6 +355,13 @@ for f in tests/test_*.py; do
     if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
   fi
   case "$f" in
+    tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
+      # Keep the original model-absent invocation in addition to the provisioned proof.
+      if ! python "$f" -v; then
+        failed=1; failed_list="$failed_list $f(model-absent)"
+      fi
+      command=(python scripts/ci/paired_models.py "$log.runner" "$f")
+      ;;
     tests/test_release_prep_evidence.py)
       command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
       ;;
@@ -418,18 +430,24 @@ for f in tests/test_*.py; do
   fi
   # Keep complete verbose records (including multiline descriptions) outside
   # the rotating Docker log. No exclusion is authorized without Linux proof.
-  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([,[:space:]]|=[1-9]|$)|\.\.\. skipped | SKIPPED( |$)' "$log"; then
+  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([,[:space:]]|=[1-9]|$)|\.\.\. skipped | SKIPPED( |$)|^SKIP(PED)?([:[:space:]]|$)' "$log"; then
     paired_save "$f" "$log" "$status" || exit 1
-    echo "::error::$f reported skips; review IDs and reasons against Linux at ${GITHUB_SHA:-unknown}"
-    unproven=1; failed_list="$failed_list $f(unproven-skips)"
+    # Only a reviewed, successful runner receipt may await the mandatory
+    # same-attempt comparison. Standalone runs retain the zero-skip gate.
+    if [[ $status == 0 && $python_shard -ge 0 && ${paired_inventory[$f]:-} &&
+          ${ZMEM_PAIRED_GATE:-} == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]] &&
+       python scripts/ci/paired.py --pending "$paired_dir/${f##*/}.log"; then
+      echo "$f: reviewed skips pending Linux proof"
+    else
+      echo "::error::$f reported unproven skips"
+      failed=1; failed_list="$failed_list $f(unproven-skips)"
+    fi
   elif [[ ${paired_inventory[$f]:-} ]]; then
     paired_save "$f" "$log" "$status" || exit 1
   fi
   rm -f "$log"
 done
-# Distinguish actual suite failures from the unconditional diagnostic skip gate.
 paired_end "$failed" || exit 1
-if (( unproven )); then failed=1; fi
 if (( python_selected == 0 )); then
   echo "::error::No Python test files assigned to $entrypoint"
   exit 1

@@ -1,11 +1,8 @@
 name: windows-container-ci
+# CI owns triggers and concurrency. Sharing the caller's concurrency group
+# here would cancel our own caller on pull requests.
 on:
-  push:
-    branches: [main]
-  pull_request:
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -56,6 +53,11 @@ jobs:
         timeout-minutes: 3
         with:
           fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify the tested checkout
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Hydrate only the pinned tokenizer (keep MiniLM absent)
         if: startsWith(matrix.entrypoint, 'python-')
         shell: bash
@@ -102,6 +104,7 @@ jobs:
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
             '-e', 'CI=true', '-e', 'GITHUB_ACTIONS=true',
+            '-e', 'ZMEM_PAIRED_GATE=${{ github.run_id }}:${{ github.run_attempt }}',
             $env:TEST_IMAGE,
             'C:\Program Files\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
           )

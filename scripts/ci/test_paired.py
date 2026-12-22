@@ -9,6 +9,42 @@ import paired
 
 
 class Controls(unittest.TestCase):
+    def test_unknown_linux_skip_is_not_proof(self):
+        self.assertTrue(paired.check({FILE: SKIP}, {FILE: LOG}, set()))
+
+    def test_ci_native_binding(self):
+        import json
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'native-exit.json'
+            sha = 'b' * 40
+            suite = 'model-absent-python-2'
+            good = dict(commit=sha, run_id='123', run_attempt='2', suite=suite,
+                        status='passed', native_exit_code=0)
+            with self.assertRaises(OSError):
+                paired.native(path, suite, sha, '123:2')
+            for change in [dict(commit='a' * 40), dict(run_id='456'), dict(run_attempt='1'),
+                           dict(suite='embeddings'), dict(status='failed'),
+                           *(dict(native_exit_code=x) for x in [None, False, 0.0, '0', 1, 137])]:
+                path.write_text(json.dumps(good | change), encoding='utf-8-sig')
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    paired.native(path, suite, sha, '123:2')
+            path.write_text(json.dumps(good), encoding='utf-8-sig')
+            paired.native(path, suite, sha, '123:2')
+
+    def test_shard_deferral(self):
+        name, identity, reason = next(iter(paired.REVIEWED))
+        method = identity.split('.')[-1]
+        skipped = SKIP.replace(ID, identity).replace('test_it (', method + ' (').replace(
+            "'POSIX'", repr(reason))
+        with TemporaryDirectory() as temp:
+            receipt = Path(temp) / name
+            receipt.write_text(skipped, encoding='utf-8')
+            paired.pending(receipt)
+            for bad in (LOG, SKIP, skipped[:-4], skipped.replace(repr(reason), repr(reason+'!'))):
+                receipt.write_text(bad, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    paired.pending(receipt)
+
     def test_multiline(self):
         self.assertEqual(paired.parse(LOG), {ID: None})
         self.assertEqual(paired.parse(SKIP.replace("\n", "\r\n")), {ID: "POSIX"})
@@ -29,6 +65,34 @@ class Controls(unittest.TestCase):
                               ({"other.py": LOG}, {key}), ({FILE: LOG}, {(FILE, ID, "other")})]:
             with self.subTest(linux=linux, review=review):
                 self.assertTrue(paired.check(linux, {FILE: SKIP}, review))
+
+    def test_review_requires_exact_platform_case_and_real_peer(self):
+        key = ('test_exec_bit.py.log', '__main__.ShebangLineGuardTest.test_store_py_direct_exec_posix',
+               'POSIX-only: shebang dispatch does not exist on Windows')
+        self.assertIn(key, paired.REVIEWED)
+        for name, identity, reason in paired.REVIEWED:
+            with self.subTest(identity=identity):
+                method = identity.split('.')[-1]
+                passed = LOG.replace(ID, identity).replace('test_it (', method + ' (')
+                skipped = passed.replace(' ... ok', ' ... skipped ' + repr(reason)).replace(
+                    'OK\n', 'OK (skipped=1)\n')
+                self.assertFalse(paired.check({name: passed}, {name: skipped}, paired.REVIEWED))
+                self.assertTrue(paired.check({name: skipped}, {name: skipped}, paired.REVIEWED))
+                self.assertTrue(paired.check({name: passed}, {name: skipped.replace(
+                    repr(reason), repr(reason + '!'))}, paired.REVIEWED))
+                self.assertNotIn((name, identity + '_new', reason), paired.REVIEWED)
+                self.assertNotIn(('other.log', identity, reason), paired.REVIEWED)
+
+    def test_chown_pair_requires_posix_pass_not_privilege_skip(self):
+        name = 'test_embedding_worker_runtime_dir.py.log'
+        identity = '__main__.RuntimeDirectoryTests.test_posix_wrong_owner_refused'
+        passed = LOG.replace(ID, identity).replace('test_it (', 'test_posix_wrong_owner_refused (')
+        absent = passed.replace(' ... ok', " ... skipped 'POSIX uid ownership'").replace(
+            'OK\n', 'OK (skipped=1)\n')
+        unprivileged = absent.replace('POSIX uid ownership', 'requires POSIX chown privilege')
+        self.assertFalse(paired.check({name: passed}, {name: absent}, paired.REVIEWED))
+        self.assertTrue(paired.check({name: unprivileged}, {name: absent}, paired.REVIEWED))
+        self.assertTrue(paired.check({name: passed}, {name: unprivileged}, paired.REVIEWED))
 
     def test_all_paired_identities_are_required(self):
         for peer in ("", LOG + "noise", LOG.replace("Case", "Other")):
@@ -74,10 +138,33 @@ if __name__ == '__main__': unittest.main()
         for text, rc in [('deduped=1 skipped=0 malformed=0', 1), ('14 passed, 1 skipped in 2s', 0),
                          ('OK (skipped=2)', 0), ('FAILED (errors=1, skipped=1)', 0),
                          ('test_it ... skipped "why"', 0), ('file::test_it SKIPPED', 0),
+                         ('SKIP: unknown', 0), ('SKIPPED [1] why', 0),
                          ('======= 1 skipped =======', 0), ('1 skipped, 4 errors', 0)]:
             with self.subTest(text=text):
                 self.assertEqual(subprocess.run(['grep', '-Eq', pattern], input=text+'\n',
                                                 text=True).returncode, rc)
+
+    def test_failed_loop_is_diagnostic_only(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / FILE).write_text(LOG)
+            sha = 'a' * 40
+            (root / 'manifest').write_text(f'python-3 {sha} 123 1\n{FILE} 0\nEND 1\n')
+            with self.assertRaises(ValueError):
+                paired.read(root, 'python-3', sha, '123:1')
+            errors = []
+            self.assertEqual(paired.read(root, 'python-3', sha, '123:1', errors=errors),
+                             {FILE: LOG})
+            self.assertEqual(len(errors), 1)
+            self.assertIn('END 1', errors[0])
+            with self.assertRaises(ValueError):
+                paired.read(root, 'python-3', sha, '123:2', errors=[])
+
+    def test_wrong_shard_rejected_even_if_union_matches(self):
+        inventory = ['tests/test_a.py', 'tests/test_b.py', 'tests/test_c.py', 'tests/test_d.py']
+        with self.assertRaisesRegex(ValueError, 'wrong shard'):
+            paired.verify_shard(1, {'test_b.py.log'}, inventory)
+        paired.verify_shard(1, {'test_a.py.log', 'test_d.py.log'}, inventory)
 
     def test_binding(self):
         with TemporaryDirectory() as temp:

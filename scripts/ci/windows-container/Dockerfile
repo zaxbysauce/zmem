@@ -43,7 +43,9 @@ COPY opencode-plugin/package.json opencode-plugin/package-lock.json opencode-plu
 RUN npm ci --prefix deepseek-plugin --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     npm ci --prefix opencode-plugin --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 COPY . .
-RUN git config --system --add safe.directory C:/src; `
+# Local clone checks the source gitdir separately from the worktree.
+RUN git config --system --add safe.directory C:/src; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
+    git config --system --add safe.directory C:/src/.git; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; `
     icacls C:\src /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `
     icacls C:\npm-cache /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `
     icacls C:\evidence /grant '*S-1-5-93-2-2:(OI)(CI)M' /T /C /Q | Out-Null; `

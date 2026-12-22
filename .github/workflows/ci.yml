@@ -31,6 +31,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  windows-container:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-container-ci.yml
+
+  paired-comparison:
+    needs: [test, windows-container]
+    # Diagnose failed producers and reject skipped ones. Partial reruns must
+    # not reuse an earlier attempt's artifacts: rerun all jobs instead.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the tested checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-linux-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/linux
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-windows-model-absent-python-1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/win1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-windows-model-absent-python-2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/win2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-windows-model-absent-python-3-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/win3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-windows-embeddings-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/embeddings
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zmem-windows-model-absent-pre-post-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/model-absent-pre-post
+      - name: Compare runner identities and native exits
+        id: compare
+        shell: bash
+        run: |
+          proof="$RUNNER_TEMP/proof"
+          attempt="$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
+          python3 scripts/ci/paired.py --ci "$GITHUB_SHA" "$attempt" "$attempt" \
+            "$proof/linux" "$proof/win1/paired" "$proof/win2/paired" "$proof/win3/paired"
+      - name: Require successful producers and proof
+        if: always()
+        env:
+          NATIVE: ${{ needs.test.result }}
+          CONTAINER: ${{ needs.windows-container.result }}
+          PROOF: ${{ steps.compare.outcome }}
+        run: test "$NATIVE:$CONTAINER:$PROOF" = success:success:success
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -472,6 +533,8 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             source scripts/ci/paired.sh || exit 1
             paired_start "$RUNNER_TEMP/paired" linux || exit 1
+            python -m venv "$RUNNER_TEMP/paired-ml" || exit 1
+            "$RUNNER_TEMP/paired-ml/bin/python" -m pip install -r hermes-plugin/server/requirements-embeddings.txt || exit 1
           fi
           for f in tests/test_*.py; do
             if [ "$f" = "tests/test_product_lanes.py" ]; then
@@ -523,6 +586,16 @@ jobs:
             if [[ $RUNNER_OS == Linux && ${paired_inventory[$f]:-} ]]; then
               command=(python scripts/ci/paired_run.py "$log.runner" "$f")
               if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
+              case "$f" in
+                tests/test_embedding_worker_runtime_dir.py)
+                  command=(bash scripts/ci/paired_owner.sh "$log.runner") ;;
+                tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
+                  # Keep the original model-absent invocation in addition to the provisioned proof.
+                  if ! python "$f" -v; then
+                    failed=1; failed_list="$failed_list $f(model-absent)"
+                  fi
+                  command=("$RUNNER_TEMP/paired-ml/bin/python" scripts/ci/paired_models.py "$log.runner" "$f") ;;
+              esac
             fi
             case "$f" in
               tests/test_release_prep_evidence.py)
