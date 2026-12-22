@@ -714,18 +714,65 @@ def test_prev_pair_restore_on_meta_failure():
 def _assert_private_dacl(sddl, user_sid):
     # The Windows fixture inherits C:\t's user, SYSTEM and Administrators
     # grants. A missing/unparseable ACL must not count as a private file.
-    assert sddl and "D:" in sddl, sddl
-    aces = re.findall(r"\(([^()]*)\)", sddl)
-    allowed = {user_sid, "SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+    assert sddl, sddl
+    records = sddl.splitlines()
+    assert len(records) == 2 and records[0], sddl
+    acl = records[1]
+    # Only the simple file grants emitted for this fixture. Consume the
+    # entire descriptor so a truncated or unsupported ACE cannot disappear.
+    ace = r"\(A;(?:ID)?;(FA|FR|0x[0-9a-fA-F]{1,8});;;([^;()]+)\)"
+    assert re.fullmatch(r"D:P?(?:AI)?(?:" + ace + r")+", acl), acl
+    aliases = {"SY": "S-1-5-18", "BA": "S-1-5-32-544"}
     grants = set()
-    for ace in aces:
-        kind, flags, rights, _, _, sid = ace.split(";")
-        assert kind in ("A", "D") and rights, ace
-        if kind == "A":
-            assert sid in allowed, ace
-            if "IO" not in flags:
-                grants.add(sid)
-    assert user_sid in grants, sddl
+    for rights, trustee in re.findall(ace, acl):
+        sid = aliases.get(trustee, trustee)
+        assert sid in {user_sid, *aliases.values()}, acl
+        # FILE_READ_DATA, not just attributes or a write-only mask.
+        if rights in ("FA", "FR") or int(rights, 16) & 1:
+            grants.add(sid)
+    assert user_sid in grants, acl
+
+
+def _windows_user_sid():
+    whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+    who = subprocess.check_output([str(whoami), "/user", "/fo", "csv", "/nh"], timeout=10)
+    sid = re.fullmatch(rb'"[^"\r\n]+","(S-1-[0-9]+(?:-[0-9]+)+)"', who.strip())
+    assert sid, who
+    return sid[1].decode("ascii")
+
+
+def test_snapshot_dacl_records():
+    # Exercise the real icacls /save decoder with single-file fixture bytes.
+    from unittest.mock import patch
+    _load_snapshot_module()
+    from fleet.map_perms import _probe_sddl
+    user = "S-1-5-93-2-2"
+    grant = f"(A;ID;0x1301bf;;;{user})"
+    private = "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)" + grant
+
+    def save(command, **kwargs):
+        assert command[:3] == ["icacls", "snapshot.sqlite", "/save"]
+        Path(command[3]).write_bytes(("snapshot.sqlite\r\n" + acl + "\r\n").encode("utf-16-le"))
+        return subprocess.CompletedProcess(command, 0)
+
+    with patch.dict(os.environ, {"SystemRoot": "C:/Windows"}), patch(
+            "subprocess.check_output", return_value=b'"host\\ContainerUser","S-1-5-93-2-2"\r\n') as who:
+        assert _windows_user_sid() == user
+        assert Path(who.call_args.args[0][0]) == Path("C:/Windows/System32/whoami.exe")
+
+    with patch("fleet.map_perms.subprocess.run", side_effect=save):
+        for acl in (private, private.replace("SY", "S-1-5-18").replace("BA", "S-1-5-32-544")):
+            _assert_private_dacl(_probe_sddl("snapshot.sqlite"), user)
+        for acl in (private + "(A;;FR;;;WD)", private + "(A;;FR;;;BU",
+                    private + "(A;;FR;;;S-1-5-11)", private + "(A;;FR;;;S-1-5-93-2-1)",
+                    private.replace("0x1301bf", "0x0"), private.replace("0x1301bf", "FW"),
+                    private.replace(grant, ""), private.replace(";ID;", ";IO;"),
+                    "D:NO_ACCESS_CONTROL", "D:" + grant + "\r\nother\r\nD:"):
+            try:
+                _assert_private_dacl(_probe_sddl("snapshot.sqlite"), user)
+            except AssertionError:
+                continue
+            raise AssertionError(f"accepted invalid snapshot ACL: {acl}")
 
 
 def test_owner_only_permissions():
@@ -739,11 +786,7 @@ def test_owner_only_permissions():
         for path in (out, out.with_name("snapshot.meta.json")):
             if os.name == "nt":
                 from fleet.map_perms import _probe_sddl
-                who = subprocess.check_output(
-                    ["whoami", "/user", "/fo", "csv", "/nh"], timeout=10)
-                sid = re.search(rb'"(S-1-[0-9-]+)"', who)
-                assert sid, who
-                _assert_private_dacl(_probe_sddl(str(path)), sid[1].decode("ascii"))
+                _assert_private_dacl(_probe_sddl(str(path)), _windows_user_sid())
                 assert path.read_bytes(), path
                 continue
             mode = stat.S_IMODE(path.stat().st_mode)

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "1de6289b87bb89506c8bad626f940fcfc75c3de982020b18cb8a1e1e8841d5c7",
+  "digest": "0513e3a81678d98d1e3baee1055e9ea910282329a51e86bbb0906b3f0c6b9c53",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -75,12 +75,12 @@
     "scripts/check_release_please_pr.py": "673ad5b10056471e223fa3a715141cec3328ba2fe1c72e50c6b1d49183b05f13",
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
     "scripts/ci/paired-files.txt": "567395100213e82ffc434ca96e2c74ca9cee9b233014b950f415ee27ac3bf8fb",
-    "scripts/ci/paired.py": "e91f50647aa6edf04cab1d6e84a4c82c9b125ad517ec5cb33325b8c2bc4838e9",
+    "scripts/ci/paired.py": "fa908dd0d41802c4f3b032b518ff6bdd8dd867d4ecb9cfe4cb869238c93ac347",
     "scripts/ci/paired.sh": "d240527211d76261fc15b283754b7c899c41a2874e8445377551b14da5b7e977",
     "scripts/ci/paired_models.py": "987f79c352262b46e2ef58d910d9132477da22ffb6f9e4f3bd1f9cab18333377",
     "scripts/ci/paired_owner.sh": "2277cb1e508b0f0cf65fb3bb618fe1555d1f90bcfdba2cdc4aaba961ff3a7a6e",
     "scripts/ci/paired_run.py": "8d6c1cb2a77774a2b72c5583559261f09d1e339d2fd0100ddf405abd82e803ea",
-    "scripts/ci/test_paired.py": "82ae5429625a394589669c9a9ba36a8455266a8937638239b4c31e0a11c1f90b",
+    "scripts/ci/test_paired.py": "4d60973eef9b18ae0f1125758a285262aa898c2e002749b9ab4000a2681958a0",
     "scripts/ci/windows-container/Dockerfile": "cb5a0cb82d92816847dc8dced439507e99204cf3161808ccef58a70106119634",
     "scripts/ci/windows-container/Initialize-ColdDocker.ps1": "1591ad9b2bbda1fc8d1e8eee90a15ac6cf123489715283cf6f1c53c8ed74a69f",
     "scripts/ci/windows-container/run-embeddings.sh": "4e1b6c73ec5cf2b9d4ae49274415162973bd7c2c5e655d9a33af885b4f9b892c",

@@ -24,6 +24,9 @@ import sys
 # This is not evidence: require a fresh ordinary Linux pass for each Windows skip.
 # Installer legs require Linux private mounts over /etc/systemd/system, not just sudo.
 # Privilege, dependency and dynamic capability gaps remain blockers.
+PARENT_CHMOD = ('test_eval_scorecard_output_recovery.py.log',
+                '__main__.OutputRecoveryAcceptance.test_injection_report_in_nonwritable_parent_is_unchanged',
+                'host cannot establish writable file in non-writable parent')
 REVIEWED = frozenset({
     ('test_audit_operator_channel.py.log',
      '__main__._ShellChannelCase.test_posix_shell_delivers_the_content',
@@ -96,9 +99,7 @@ REVIEWED = frozenset({
      '__main__.OutputRecoveryAcceptance.test_injection_report_accepts_exactly_40_links',
      'POSIX symlink chain boundary'),
     # chmod(0555) and os.access(directory, W_OK) require POSIX mode semantics.
-    ('test_eval_scorecard_output_recovery.py.log',
-     '__main__.OutputRecoveryAcceptance.test_injection_report_in_nonwritable_parent_is_unchanged',
-     'host cannot establish writable file in non-writable parent'),
+    PARENT_CHMOD,
     ('test_eval_scorecard_output_recovery.py.log',
      '__main__.OutputRecoveryAcceptance.test_missing_component_in_row_parent_is_rejected',
      'POSIX missing-component traversal'),
@@ -418,6 +419,11 @@ def main():
         raise ValueError(f"missing files or unclassified skips: Linux {linux.keys() ^ expected}, "
                          f"Windows {windows.keys() ^ expected}")
     errors.extend(check(linux, windows, REVIEWED))
+    # Equal per-file inventories cannot detect a case omitted by both sides.
+    if not errors:
+        name, identity, _ = PARENT_CHMOD
+        if parse(linux[name]).get(identity, 'missing') is not None:
+            errors.append(f'{name}: required ordinary Linux pass missing: {identity}')
     for error in errors:
         print(error, file=sys.stderr)
     print(f"{len(expected)} paired files; {len(errors)} blockers")

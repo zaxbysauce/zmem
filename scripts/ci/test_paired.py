@@ -60,6 +60,57 @@ class Controls(unittest.TestCase):
         self.assertTrue(paired.check({name: passed}, {name: skipped.replace(reason, 'other')},
                                      paired.REVIEWED))
 
+    def test_parent_chmod_ci_receipts(self):
+        import json
+        sha = 'b' * 40
+        script = Path(paired.__file__).resolve()
+        files = sorted((script.parents[2] / 'tests').glob('test_*.py'))
+        inventory = script.with_name('paired-files.txt').read_text().splitlines()
+        name = 'test_eval_scorecard_output_recovery.py.log'
+        method = 'test_injection_report_in_nonwritable_parent_is_unchanged'
+        identity = '__main__.OutputRecoveryAcceptance.' + method
+        passed = LOG.replace(ID, identity).replace('test_it (', method + ' (')
+        skipped = passed.replace(' ... ok', " ... skipped 'host cannot establish writable file "
+                                 "in non-writable parent'").replace('OK\n', 'OK (skipped=1)\n')
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            linux = root / 'linux'
+            shards = [root / f'model-absent-python-{i}' / 'paired' for i in range(1, 4)]
+            for suite in ['embeddings', 'model-absent-pre-post', *(d.parent.name for d in shards)]:
+                (root / suite).mkdir()
+                (root / suite / 'native-exit.json').write_text(json.dumps(dict(
+                    commit=sha, run_id='123', run_attempt='2', suite=suite,
+                    status='passed', native_exit_code=0)))
+            for index, directory in enumerate([linux, *shards]):
+                directory.mkdir()
+                lane = f'python-{index}' if index else 'linux'
+                manifest = [f'{lane} {sha} 123 2']
+                for path in inventory:
+                    if index and Path(path).name not in {f.name for f in files[index-1::3]}:
+                        continue
+                    log = Path(path).name + '.log'
+                    manifest.append(log + ' 0')
+                    (directory / log).write_text(LOG)
+                (directory / 'manifest').write_text('\n'.join([*manifest, 'END 0']))
+            win, = (d / name for d in shards if (d / name).exists())
+
+            def compare(attempt='123:2'):
+                return subprocess.run([sys.executable, script, '--ci', sha, attempt, '123:2',
+                                       linux, *shards], capture_output=True, text=True)
+
+            win.write_text(skipped)
+            (linux / name).write_text(passed)
+            good = compare()
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertNotEqual(compare('123:1').returncode, 0)
+            for peer in (skipped, LOG, ''):
+                (linux / name).write_text(peer)
+                self.assertNotEqual(compare().returncode, 0)
+            # Equal inventories are insufficient if both omit the required case.
+            win.write_text(LOG)
+            (linux / name).write_text(LOG)
+            self.assertNotEqual(compare().returncode, 0)
+
     def test_multiline(self):
         self.assertEqual(paired.parse(LOG), {ID: None})
         self.assertEqual(paired.parse(SKIP.replace("\n", "\r\n")), {ID: "POSIX"})
