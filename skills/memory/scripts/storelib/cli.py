@@ -5194,7 +5194,14 @@ def main():
                                    help="approximate page budget for one merge slice")
     p_fts_maintenance.add_argument("--json", action="store_true",
                                    help="emit a machine-readable result")
-    p_fts_maintenance.set_defaults(no_auto_rekey=True)
+    # PC-fix (CF-9, CI census): NO set_defaults(no_auto_rekey=True) here —
+    # argparse's set_defaults mutates the matched ACTION object's default,
+    # and the --no-auto-rekey action is SHARED across every subcommand via
+    # the rekey parent parser, so a set_defaults here flipped stats (and
+    # every other subcommand) to no_auto_rekey=True and silently disabled
+    # the near-miss auto-rekey (test_auto_rekey CI census failure). The
+    # fts-maintenance handler early-dispatches and exits before the
+    # auto-rekey site, so the exemption is unnecessary.
 
     # Issue #63, 8.3: reembed grew flags. Flagless remains the legacy backfill
     # with byte-identical behavior; --all is the operator-grade rebuild.
