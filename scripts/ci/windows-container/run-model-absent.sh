@@ -282,6 +282,9 @@ set -uo pipefail
 # ALL suites, then fail once with the full list.
 failed=0
 failed_list=""
+source scripts/ci/paired.sh || exit 1
+paired_start /c/evidence/paired "$entrypoint" || exit 1
+unproven=0
 python_file_index=0
 python_selected=0
 for f in tests/test_*.py; do
@@ -341,15 +344,34 @@ for f in tests/test_*.py; do
   echo "=== $f ==="
   log="$(mktemp)"
   command=(python "$f")
+  if [[ ${paired_inventory[$f]:-} && $f != tests/test_installer_e2e.py ]]; then
+    command+=(-v)
+  fi
   case "$f" in
+    tests/test_source_hermes_default.py)
+      # Match test-source-hermes. Keep provider bytes and deps outside the
+      # project; expose the provider only to this file on its assigned shard.
+      provider="$(mktemp -d)"
+      provider_ref=00373b537616c96e0ca604b831890a113df07ac0
+      git init -q "$provider"
+      GIT_TERMINAL_PROMPT=0 git -C "$provider" -c credential.helper= fetch --quiet --no-tags --depth=1 \
+        https://github.com/NousResearch/hermes-agent.git "$provider_ref"
+      test "$(git -C "$provider" rev-parse FETCH_HEAD)" = "$provider_ref"
+      git -C "$provider" -c core.longpaths=true checkout --quiet FETCH_HEAD -- ':(top,glob)*.py' agent hermes_cli tools pm
+      python -m pip install --disable-pip-version-check --no-cache-dir --target "$provider" 'ruamel.yaml==0.18.16'
+      provider_native="$(python -c 'import os,sys; print(os.path.abspath(sys.argv[1]), end="")' "$provider")"
+      command=(env "ZMEM_TEST_HERMES_PROVIDER_ROOT=$provider_native" python "$f" -v)
+      ;;
     tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
-      command=(python -X utf8 -m pytest -q "$f")
+      command=(python -X utf8 -m pytest -vv -rs "$f")
       ;;
     tests/test_product_fold.py|tests/test_add_outcome_compat.py|tests/test_add_outcome_adapters.py)
-      command=(python -X utf8 -m pytest -q "$f")
+      command=(python -X utf8 -m pytest -vv -rs "$f")
       ;;
   esac
-  if "${command[@]}" 2>&1 | tee "$log"; then
+  status=0
+  "${command[@]}" 2>&1 | tee "$log" || status=$?
+  if (( status == 0 )); then
     # Executed-count gate (fail-closed): a suite that reports
     # "Ran 0 tests" — a collection bomb, a silent no-op, or a
     # class-level SkipTest — is an ERROR, not a green run.
@@ -360,6 +382,12 @@ for f in tests/test_*.py; do
       failed=1; failed_list="$failed_list $f(zero-tests)"
     fi
     case "$f" in
+      tests/test_source_hermes_default.py)
+        if ! grep -Eq '^Ran ([5-9]|[1-9][0-9]+) tests in ' "$log" || ! grep -Eq '^OK[[:space:]]*$' "$log" || grep -Eq 'skipped=[1-9]' "$log"; then
+          echo "::error::$f requires at least five executed provider checks and zero skips"
+          failed=1; failed_list="$failed_list $f(provider-coverage)"
+        fi
+        ;;
       tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_product_fold.py|tests/test_add_outcome_compat.py|tests/test_add_outcome_adapters.py)
         if grep -Eq '[1-9][0-9]* skipped' "$log"; then
           echo "::error::$f skipped an acceptance check"
@@ -383,8 +411,20 @@ for f in tests/test_*.py; do
     echo "::error::$f failed"
     failed=1; failed_list="$failed_list $f"
   fi
+  # Keep complete verbose records (including multiline descriptions) outside
+  # the rotating Docker log. No exclusion is authorized without Linux proof.
+  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([, =]|$)|\.\.\. skipped | SKIPPED( |$)' "$log"; then
+    paired_save "$f" "$log" "$status" || exit 1
+    echo "::error::$f reported skips; review IDs and reasons against Linux at ${GITHUB_SHA:-unknown}"
+    unproven=1; failed_list="$failed_list $f(unproven-skips)"
+  elif [[ ${paired_inventory[$f]:-} ]]; then
+    paired_save "$f" "$log" "$status" || exit 1
+  fi
   rm -f "$log"
 done
+# Distinguish actual suite failures from the unconditional diagnostic skip gate.
+paired_end "$failed" || exit 1
+if (( unproven )); then failed=1; fi
 if (( python_selected == 0 )); then
   echo "::error::No Python test files assigned to $entrypoint"
   exit 1

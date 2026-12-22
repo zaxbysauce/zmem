@@ -462,6 +462,10 @@ jobs:
           # ALL suites, then fail once with the full list.
           failed=0
           failed_list=""
+          if [[ $RUNNER_OS == Linux ]]; then
+            source scripts/ci/paired.sh || exit 1
+            paired_start "$RUNNER_TEMP/paired" linux || exit 1
+          fi
           for f in tests/test_*.py; do
             if [ "$f" = "tests/test_product_lanes.py" ]; then
               echo "=== $f (runs in the skip-free product recall MCP step) ==="
@@ -509,6 +513,9 @@ jobs:
             echo "=== $f ==="
             log="$(mktemp)"
             command=(python "$f")
+            if [[ $RUNNER_OS == Linux && ${paired_inventory[$f]:-} && $f != tests/test_installer_e2e.py ]]; then
+              command+=(-v)
+            fi
             case "$f" in
               tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
                 command=(python -X utf8 -m pytest -q "$f")
@@ -517,7 +524,9 @@ jobs:
                 command=(python -X utf8 -m pytest -q "$f")
                 ;;
             esac
-            if "${command[@]}" 2>&1 | tee "$log"; then
+            status=0
+            "${command[@]}" 2>&1 | tee "$log" || status=$?
+            if (( status == 0 )); then
               # Executed-count gate (fail-closed): a suite that reports
               # "Ran 0 tests" — a collection bomb, a silent no-op, or a
               # class-level SkipTest — is an ERROR, not a green run.
@@ -551,12 +560,24 @@ jobs:
               echo "::error::$f failed"
               failed=1; failed_list="$failed_list $f"
             fi
+            if [[ $RUNNER_OS == Linux && ${paired_inventory[$f]:-} ]]; then
+              paired_save "$f" "$log" "$status" || exit 1
+            fi
             rm -f "$log"
           done
+          if [[ $RUNNER_OS == Linux ]]; then paired_end "$failed" || exit 1; fi
           if [ "$failed" -ne 0 ]; then
             echo "::error::failing suites:$failed_list"
             exit 1
           fi
+
+      - name: Publish Ubuntu model-absent unittest identities
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zmem-linux-paired-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/paired
+          if-no-files-found: error
 
       # Issue #108: post-install canary in deterministic --self-test mode —
       # seeds an isolated scratch store, drives the SessionStart hook chain,
