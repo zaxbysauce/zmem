@@ -1,5 +1,7 @@
 """The reconnect flush and live prefetch share the passive-hook deadline."""
 
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
 import asyncio
 import contextlib
 import io
@@ -93,6 +95,8 @@ class ReconnectDeadlineTest(unittest.TestCase):
             patch.object(remote_gate.threading, "Thread", return_value=preparation),
             patch.object(remote_gate.time, "monotonic", return_value=0.0),
             patch.object(remote_gate, "_hub", return_value=http),
+            patch.object(opqueue, "flush") as write,
+            patch.object(remote_gate, "_forward_prefetch", return_value=envelope) as read,
             patch.object(remote_gate, "_offline_prefetch", return_value=(envelope, None)),
             contextlib.redirect_stdout(out),
             self.assertRaises(SystemExit) as result,
@@ -102,6 +106,8 @@ class ReconnectDeadlineTest(unittest.TestCase):
         self.assertEqual(result.exception.code, 0)
         self.assertEqual(json.loads(out.getvalue()), envelope)
         preparation.join.assert_called_once_with(6.0)
+        write.assert_not_called()
+        read.assert_not_called()
         self.assertEqual(http.mock_calls, [])
 
     def test_live_prefetch_gets_only_time_remaining_after_startup_and_flush(self):
@@ -138,13 +144,13 @@ class ReconnectDeadlineTest(unittest.TestCase):
         )
 
     def test_only_successful_deepseek_flush_opens_second_window(self):
-        for deadline_s, outcome, completed_at, read_ms in (
-            (7.9, {"ok": True}, 8.5, 5250),
-            (7.9, {"ok": True}, 13.75, None),
-            (6.0, {"ok": True}, 8.0, 5750),
-            (6.0, {"ok": True}, 13.75, None),
-            (7.9, None, 7.4, 500),
-            (7.9, {"ok": False, "error": "store_failure"}, 7.4, 500),
+        for deadline_s, outcome, completed_at, read_ms, cutoffs in (
+            (7.9, {"ok": True}, 8.5, 5250, None),
+            (7.9, {"ok": True}, 13.75, None, None),
+            (6.0, {"ok": True}, 8.0, 5750, (6.0, 8.0)),
+            (6.0, {"ok": True}, 13.75, None, (6.0, 8.0)),
+            (7.9, None, 7.4, 500, None),
+            (7.9, {"ok": False, "error": "store_failure"}, 7.4, 500, None),
         ):
             with self.subTest(deadline_s=deadline_s, outcome=outcome, completed_at=completed_at):
                 clock = [0.0]
@@ -158,7 +164,7 @@ class ReconnectDeadlineTest(unittest.TestCase):
                     patch.dict(os.environ, {"ZMEM_HERMES_DEADLINE_S": str(deadline_s)}),
                     patch.object(remote_gate.time, "monotonic", side_effect=lambda: clock[0]),
                     patch.object(remote_gate, "_prepare_mcp_client"),
-                    patch.object(remote_gate, "_hub", return_value=Mock()),
+                    patch.object(remote_gate, "_hub", return_value=Mock()) as hub,
                     patch.object(opqueue, "flush", side_effect=finish_flush) as write,
                     patch.object(remote_gate, "_forward_prefetch", return_value={"ok": True}) as read,
                     patch.object(remote_gate, "_offline_prefetch", return_value=({"ok": True}, None)),
@@ -168,8 +174,9 @@ class ReconnectDeadlineTest(unittest.TestCase):
                     remote_gate._route_prefetch(SimpleNamespace(lane="deepseek"))
 
                 self.assertEqual(result.exception.code, 0)
+                options = {} if cutoffs is None else {"reconnect_cutoffs": cutoffs}
+                hub.assert_called_once_with(transport, **options)
                 write.assert_called_once()
-                self.assertLessEqual(clock[0], 13.75)
                 if read_ms is None:
                     read.assert_not_called()
                 else:

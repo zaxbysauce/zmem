@@ -1,4 +1,7 @@
 """Run from the repository root, with TEMP/TMP set to owned test scratch."""
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
 import asyncio
 import builtins
 import contextlib
