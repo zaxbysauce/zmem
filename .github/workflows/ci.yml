@@ -591,6 +591,11 @@ jobs:
               case "$f" in
                 tests/test_source_hermes_default.py)
                   command=(paired_provider "${command[@]}") ;;
+                tests/test_host_canary.py)
+                  if ! paired_absent "$f"; then
+                    failed=1; failed_list="$failed_list $f(model-absent)"
+                  fi
+                  command=("$RUNNER_TEMP/paired-ml/bin/python" scripts/ci/paired_run.py "$log.runner" "$f" -v) ;;
                 tests/test_embedding_worker_runtime_dir.py)
                   if ! paired_absent "$f"; then
                     failed=1; failed_list="$failed_list $f(unprivileged)"
