@@ -379,6 +379,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- Recall defaults to a narrow candidate projection with batched embedding reads
+  and request-scoped decode reuse. Set `ZMEM_RECALL_NARROW=0` to use the legacy
+  wide path.
+- `store.py fts-maintenance --preview|--confirm|--status --json` provides
+  read-only FTS state inspection and resumable, page-budgeted merge slices.
+
 - `reembed --check --json` answers a structured, machine-readable census from
   one read-only snapshot (#609): per-category counts with up to ten sorted
   example IDs (active rows, rows without blobs, embedded IDs missing index

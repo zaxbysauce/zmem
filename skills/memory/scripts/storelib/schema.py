@@ -1777,6 +1777,22 @@ def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> Non
     # executescript() does not accept parameter binding, so set created_at separately.
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)", (now_iso(),))
     conn.commit()
+    # Fresh-store direct callers may not run migrate() before inserting rows.
+    # Keep the embedding carrier aligned with the existing v3 migration.
+    if _au_stamp < 3:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memory)")}
+        if "embedding" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedding BLOB")
+        if "embedding_model" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedding_model TEXT DEFAULT ''")
+        if "embedded_at" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedded_at TEXT")
+        try:
+            _load_vec(conn)
+            _ensure_vec0(conn)
+        except Exception:
+            pass
+        conn.commit()
     # Ensure the content_norm column + its partial index exist (v8, #39 E4).
     # On a fresh store the CREATE TABLE above already added the column; on a
     # legacy pre-v8 store it is absent until migrate()'s v8 block runs. Probe
