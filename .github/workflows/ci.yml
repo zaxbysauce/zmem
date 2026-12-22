@@ -533,8 +533,10 @@ jobs:
           if [[ $RUNNER_OS == Linux ]]; then
             source scripts/ci/paired.sh || exit 1
             paired_start "$RUNNER_TEMP/paired" linux || exit 1
-            python -m venv "$RUNNER_TEMP/paired-ml" || exit 1
-            "$RUNNER_TEMP/paired-ml/bin/python" -m pip install -r hermes-plugin/server/requirements-embeddings.txt || exit 1
+            if ! python -m venv "$RUNNER_TEMP/paired-ml" ||
+               ! "$RUNNER_TEMP/paired-ml/bin/python" -m pip install -r hermes-plugin/server/requirements-embeddings.txt; then
+              failed=1; failed_list="$failed_list paired-ml-setup"
+            fi
           fi
           for f in tests/test_*.py; do
             if [ "$f" = "tests/test_product_lanes.py" ]; then
@@ -587,11 +589,16 @@ jobs:
               command=(python scripts/ci/paired_run.py "$log.runner" "$f")
               if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
               case "$f" in
+                tests/test_source_hermes_default.py)
+                  command=(paired_provider "${command[@]}") ;;
                 tests/test_embedding_worker_runtime_dir.py)
+                  if ! paired_absent "$f"; then
+                    failed=1; failed_list="$failed_list $f(unprivileged)"
+                  fi
                   command=(bash scripts/ci/paired_owner.sh "$log.runner") ;;
                 tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
                   # Keep the original model-absent invocation in addition to the provisioned proof.
-                  if ! python "$f" -v; then
+                  if ! paired_absent "$f"; then
                     failed=1; failed_list="$failed_list $f(model-absent)"
                   fi
                   command=("$RUNNER_TEMP/paired-ml/bin/python" scripts/ci/paired_models.py "$log.runner" "$f") ;;

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "93242fa52465216c464cd088454768d1e87e274400732e526582ecfe99925b1f",
+  "digest": "3428ba388f0f81cd792f7afe7db666b5bc5ffda0d7ac8d2e7710f2e543c025df",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -76,7 +76,7 @@
     "scripts/check_work_pr_no_bump.py": "20d57a4f6ad9dc86e4b2b83850be7e526bf4388ffecfce194131d8b73edc4933",
     "scripts/ci/paired-files.txt": "567395100213e82ffc434ca96e2c74ca9cee9b233014b950f415ee27ac3bf8fb",
     "scripts/ci/paired.py": "5e8c6b2c4d727e540005346705fb931fbda8d8513ba280d80b094ae98230e67a",
-    "scripts/ci/paired.sh": "d9e609e0fb3e4e2b1c5259b68433081c65bdb2b777ee9d46efd15a44570157af",
+    "scripts/ci/paired.sh": "d240527211d76261fc15b283754b7c899c41a2874e8445377551b14da5b7e977",
     "scripts/ci/paired_models.py": "987f79c352262b46e2ef58d910d9132477da22ffb6f9e4f3bd1f9cab18333377",
     "scripts/ci/paired_owner.sh": "2277cb1e508b0f0cf65fb3bb618fe1555d1f90bcfdba2cdc4aaba961ff3a7a6e",
     "scripts/ci/paired_run.py": "8d6c1cb2a77774a2b72c5583559261f09d1e339d2fd0100ddf405abd82e803ea",
@@ -84,7 +84,7 @@
     "scripts/ci/windows-container/Dockerfile": "cb5a0cb82d92816847dc8dced439507e99204cf3161808ccef58a70106119634",
     "scripts/ci/windows-container/Initialize-ColdDocker.ps1": "1591ad9b2bbda1fc8d1e8eee90a15ac6cf123489715283cf6f1c53c8ed74a69f",
     "scripts/ci/windows-container/run-embeddings.sh": "4e1b6c73ec5cf2b9d4ae49274415162973bd7c2c5e655d9a33af885b4f9b892c",
-    "scripts/ci/windows-container/run-model-absent.sh": "98c65b22f0ec320dbf1b620343c3b2242ae066112027e8fa8596abe7390ab27a",
+    "scripts/ci/windows-container/run-model-absent.sh": "a25b9067fab38cd09004cd6a074f36e75fef9e19730ddede113c9a4163914106",
     "scripts/eval_adapters.py": "56a6ce80eb09d90c7a79058ecc66be64793f57430559d7617b5d4d03ce161192",
     "scripts/eval_counterfactual.py": "8a3d30350c294c17cdc617efe40f390f39e8d213a665ff7aaeb88f67c3dd1860",
     "scripts/eval_inject_runner.py": "5570d301b727f45079f89d8931b786c994edee2ca155d7d01528b1ac23b8ffcc",

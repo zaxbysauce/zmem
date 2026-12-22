@@ -357,7 +357,7 @@ for f in "${python_files[@]}"; do
   case "$f" in
     tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
       # Keep the original model-absent invocation in addition to the provisioned proof.
-      if ! python "$f" -v; then
+      if ! paired_absent "$f"; then
         failed=1; failed_list="$failed_list $f(model-absent)"
       fi
       command=(python scripts/ci/paired_models.py "$log.runner" "$f")
@@ -366,18 +366,7 @@ for f in "${python_files[@]}"; do
       command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
       ;;
     tests/test_source_hermes_default.py)
-      # Match test-source-hermes. Keep provider bytes and deps outside the
-      # project; expose the provider only to this file on its assigned shard.
-      provider="$(mktemp -d)"
-      provider_ref=00373b537616c96e0ca604b831890a113df07ac0
-      git init -q "$provider"
-      GIT_TERMINAL_PROMPT=0 git -C "$provider" -c credential.helper= fetch --quiet --no-tags --depth=1 \
-        https://github.com/NousResearch/hermes-agent.git "$provider_ref"
-      test "$(git -C "$provider" rev-parse FETCH_HEAD)" = "$provider_ref"
-      git -C "$provider" -c core.longpaths=true checkout --quiet FETCH_HEAD -- ':(top,glob)*.py' agent hermes_cli tools pm
-      python -m pip install --disable-pip-version-check --no-cache-dir --target "$provider" 'ruamel.yaml==0.18.16'
-      provider_native="$(python -c 'import os,sys; print(os.path.abspath(sys.argv[1]), end="")' "$provider")"
-      command=(env "ZMEM_TEST_HERMES_PROVIDER_ROOT=$provider_native" "${command[@]}")
+      command=(paired_provider "${command[@]}")
       ;;
     tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
       command=(python -X utf8 -m pytest -vv -rs "$f")
