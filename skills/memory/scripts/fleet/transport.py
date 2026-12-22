@@ -13,7 +13,9 @@ broker imports it as ``fleet.transport``):
   spawns a process.
 - Deadline: :class:`DeadlineExecutor` runs every transport operation in a
   daemon worker under ``ZMEM_HERMES_DEADLINE_S`` (default 6.0; always below
-  the host manager's 8.0 s join).
+  the Hermes manager's 8.0 s join). A DeepSeek prefetch following a
+  successful queue flush can use a separate read window under the same
+  per-phase ceiling and the DeepSeek launcher's outer watchdog.
 - Transports: :class:`LocalSubprocess` and :class:`McpHttp` return the
   COMPLETE parsed #158/#159 selector envelope.  Failure classes split into
   two observably distinct reasons (issue #287 AC4): an unreachable hub or a
@@ -312,6 +314,10 @@ class DeadlineExecutor:
         worker.start()
         worker.join(deadline_s)
         if worker.is_alive():
+            remaining_response_s = getattr(fn, "remaining_response_s", None)
+            if remaining_response_s is not None and (remaining := remaining_response_s()) > 0:
+                worker.join(remaining)
+        if worker.is_alive():
             cancel = getattr(fn, "cancel", None)
             if cancel is not None:
                 try:
@@ -325,8 +331,7 @@ class DeadlineExecutor:
         return outcome.get("value")
 
 
-def _load_mcp_call() -> Callable[
-        [str, str, str, dict[str, Any]], Awaitable[dict[str, Any]]]:
+def _load_mcp_call() -> Callable[..., Awaitable[dict[str, Any]]]:
     """Load ``hermes-plugin/server/mcp_client.py`` (stdlib-only) and return
     its ``_call``.  Resolved from the shared repo root, not the sibling
     directory the pre-lift module used."""
@@ -392,7 +397,8 @@ class _McpToolOperation:
                  call_fn: Callable[
                      [str, str, str, dict[str, Any]],
                      Awaitable[dict[str, Any]]] | None,
-                 tool: str, arguments: dict[str, Any], cancel_grace_s: float = _POST_CANCEL_GRACE_S):
+                 tool: str, arguments: dict[str, Any], cancel_grace_s: float = _POST_CANCEL_GRACE_S,
+                 apply_deadlines: tuple[float, float] | None = None):
         self._url = url
         self.cancel_grace_s = cancel_grace_s
         self._explicit_token = explicit_token
@@ -402,6 +408,30 @@ class _McpToolOperation:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
         self._cancelled = threading.Event()
+        self._apply_deadlines = apply_deadlines
+        self._dispatch_lock = threading.Lock()
+        self._dispatch_window_closed = False
+        self._dispatched = False
+
+    def _deadline_at_dispatch(self, first_cutoff: float, response_cutoff: float) -> int:
+        with self._dispatch_lock:
+            now = time.monotonic()
+            if self._dispatch_window_closed or now >= first_cutoff or self._cancelled.is_set():
+                raise TimeoutError("MCP apply dispatch deadline exceeded")
+            remaining_ms = int((response_cutoff - now) * 1000)
+            if remaining_ms < 1:
+                raise TimeoutError("MCP apply response deadline exceeded")
+            self._dispatched = True
+            return remaining_ms
+
+    def remaining_response_s(self) -> float:
+        if self._apply_deadlines is None:
+            return 0.0
+        with self._dispatch_lock:
+            self._dispatch_window_closed = True
+            if not self._dispatched:
+                return 0.0
+            return max(0.0, self._apply_deadlines[1] - time.monotonic())
 
     def __call__(self) -> dict[str, Any]:
         token = _resolve_token(self._explicit_token, os.environ)
@@ -416,6 +446,11 @@ class _McpToolOperation:
             # first step, ahead of the queued task.cancel callback.
             if self._cancelled.is_set():
                 raise asyncio.CancelledError
+            if self._apply_deadlines is not None:
+                first_cutoff, response_cutoff = self._apply_deadlines
+                return await call(self._url, token, self._tool, self._arguments,
+                                  deadline_at_dispatch=lambda: self._deadline_at_dispatch(
+                                      first_cutoff, response_cutoff))
             return await call(self._url, token, self._tool, self._arguments)
 
         self._loop = asyncio.new_event_loop()
@@ -427,7 +462,8 @@ class _McpToolOperation:
             self._loop = None
 
     def cancel(self) -> None:
-        self._cancelled.set()
+        with self._dispatch_lock:
+            self._cancelled.set()
         task, loop = self._task, self._loop
         if task is not None and not task.done() and loop is not None:
             loop.call_soon_threadsafe(task.cancel)
@@ -539,12 +575,14 @@ class McpHttp:
                  call_fn: Callable[
                      [str, str, str, dict[str, Any]],
                      Awaitable[dict[str, Any]]] | None = None,
-                 deadline_s: float = 6.0) -> None:
+                 deadline_s: float = 6.0,
+                 reconnect_cutoffs: tuple[float, float] | None = None) -> None:
         self._url = url
         self._executor = executor
         self._token = token
         self._call_fn = call_fn
         self._deadline_s = deadline_s
+        self._reconnect_cutoffs = reconnect_cutoffs
 
     def _run_tool(self, tool: str, arguments: dict[str, Any]) -> Any:
         """One tool call under the deadline; raises on failure (callers
@@ -565,9 +603,21 @@ class McpHttp:
         if supplied is None:
             arguments["deadline_ms"] = _remaining_deadline_ms(
                 self._deadline_s, started)
+        apply_deadlines = None
+        if (tool == "apply_ops" and self._reconnect_cutoffs is not None
+                and self._call_fn is None):
+            first_cutoff, response_cutoff = self._reconnect_cutoffs
+            first_cutoff = min(started + deadline, first_cutoff)
+            if first_cutoff <= started:
+                raise TimeoutError("MCP apply dispatch deadline exceeded")
+            deadline = first_cutoff - started
+            response_cutoff = min(started + self._deadline_s, response_cutoff)
+            if response_cutoff > first_cutoff:
+                apply_deadlines = (first_cutoff, response_cutoff)
         operation = _McpToolOperation(
             url=self._url, explicit_token=self._token, call_fn=self._call_fn,
-            tool=tool, arguments=arguments, cancel_grace_s=cancel_grace)
+            tool=tool, arguments=arguments, cancel_grace_s=cancel_grace,
+            apply_deadlines=apply_deadlines)
         result = self._executor.run(operation, deadline)
         if result is None:
             raise TimeoutError("MCP request deadline exceeded")
