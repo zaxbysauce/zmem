@@ -472,7 +472,16 @@ def _absorb_into_keeper(
         )
         # Invalidate both vector representations in the append transaction.
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_vec'").fetchone():
-            conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (keeper_id,))
+            try:
+                conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (keeper_id,))
+            except sqlite3.OperationalError as exc:
+                # A connection without vec0 can still see the virtual table in
+                # sqlite_master. In that one case, the primary embedding is
+                # already NULL and shared KNN excludes the stale index row until
+                # reembed rebuilds it. Other operational failures must roll back
+                # the cluster instead of leaving the vector state ambiguous.
+                if str(exc).casefold() != "no such module: vec0":
+                    raise
         _clear_content_norm_dirty(conn, keeper_id)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
 
@@ -703,6 +712,9 @@ def _gather_neighbors(
                     "embedding, embedding_model, ingestion_ts, taint, "
                     f"source_ref{expiry_projection} FROM memory "
                     "WHERE id=? AND superseded_at IS NULL AND namespace=? "
+                    # A module-less append clears the primary embedding even
+                    # if it cannot remove the corresponding vec0 entry.
+                    "AND embedding IS NOT NULL "
                     # PR1 (knowledge companion): pointer rows are never
                     # NEIGHBORS either — the working set excludes them as
                     # seeds, but the vec0 KNN is prefix-blind and would
@@ -1417,12 +1429,13 @@ def consolidate(
                 (r["content"] or "") + " " + (r["tags"] or "")
             )
 
-    # Track which memories have been absorbed (to skip them as seeds).
-    absorbed = set()
+    # Exclude absorbed rows and rows from rolled-back clusters from later seed
+    # and neighbor selection during this run.
+    unavailable_ids = set()
     # Members of contested (mixed-polarity) clusters excluded from merging this
     # run (issue #49): they do not re-seed (no duplicate mirror report) but are
-    # deliberately NOT in `absorbed`, so they stay live and remain eligible as
-    # neighbors of later clusters formed around a fresh seed.
+    # deliberately NOT in `unavailable_ids`, so they stay live and remain
+    # eligible as neighbors of later clusters formed around a fresh seed.
     contested_ids = set()
     merged_count = 0
     pruned_count = 0
@@ -1448,7 +1461,7 @@ def consolidate(
     exact_groups = _lexical_safe_groups(rows) if lexical_safe else {}
     eligibility_now = _parse_iso_to_epoch(now_iso())
     for seed in rows:
-        if seed["id"] in absorbed or seed["id"] in contested_ids:
+        if seed["id"] in unavailable_ids or seed["id"] in contested_ids:
             continue
 
 
@@ -1459,7 +1472,7 @@ def consolidate(
         if lexical_safe:
             neighbors = [
                 (row, 1.0) for row in exact_groups.get(seed["id"], ())
-                if row["id"] != seed["id"] and row["id"] not in absorbed
+                if row["id"] != seed["id"] and row["id"] not in unavailable_ids
             ]
         else:
             neighbors, knn_local = _gather_neighbors(
@@ -1467,7 +1480,7 @@ def consolidate(
                 use_lexical=use_lexical,
                 lexical_tokens=lexical_tokens,
                 effective_threshold=effective_threshold,
-                absorbed=absorbed,
+                absorbed=unavailable_ids,
                 # Bound vec0 neighbors to the episode when a working set exists.
                 restrict_ids=working_ids,
                 include_expiry=True,
@@ -1588,11 +1601,20 @@ def consolidate(
                 # regardless of the override, because the override must never
                 # complete a merge whose contradiction check was never run.
                 _nli_unpark = _nli_judge_all_entail(member_pols, budget=nli_budget)
-                if _nli_unpark and admitted:
+                if _nli_unpark:
+                    if not admitted:
+                        # The polarity check resolved the heuristic conflict,
+                        # but no expiry-eligible, subject-admitted row can be
+                        # merged. Leave members available for later seeds.
+                        continue
                     print(f"[zmem] consolidate: NLI judge: entailment resolves the "
                           f"contested cluster around [{seed['id'][:8]}]")
                     contested_override = True
-                elif admitted and merge_contested and not nli_budget.exhausted():
+                elif merge_contested and not nli_budget.exhausted():
+                    if not admitted:
+                        # An empty eligible set is not a contested park and
+                        # must not suppress another member's valid later seed.
+                        continue
                     # Explicit override for a confirmed heuristic false positive:
                     # merge like any other cluster. The report entry is appended
                     # only AFTER the outcome is known (dry run → merged: False —
@@ -1696,7 +1718,7 @@ def consolidate(
                     print("        empty content; nothing to append (id recorded)")
                 else:
                     print("        already represented in keeper; nothing to append")
-                absorbed.add(nb_row["id"])  # track in dry-run too
+                unavailable_ids.add(nb_row["id"])  # track in dry-run too
             merged_count += len(admitted)
             if collect_run_ids and grew_preview:
                 consolidated_ids.append(seed["id"])
@@ -1726,10 +1748,11 @@ def consolidate(
         # write lock is taken BEFORE any in-transaction re-read, so the
         # compare-and-set below compares against rows no concurrent writer
         # can change between the read and the write.
+        cluster_attempted_ids: list[str] = []
+        cluster_committed = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             keeper_grew = False
-            cluster_absorbed_ids: list[str] = []
             # v15 (#173 PR-review F30): ONE clock for the whole cluster
             # transaction — every absorb tombstone/merge and the
             # consolidated_at stamp below share it (contract line 137/AC7).
@@ -1819,6 +1842,7 @@ def consolidate(
                 if not _mergeable_expiry(seed, _locked_nb, cluster_epoch):
                     continue
                 nb_row = _locked_nb
+                cluster_attempted_ids.append(nb_row["id"])
                 decision = _absorb_into_keeper(conn, seed, nb_row, now=cluster_now)
                 # Issue #62, 7.4 (c76 no-op-absorb blast radius): only a keeper
                 # whose content actually GREW this run is a valid compression
@@ -1827,8 +1851,7 @@ def consolidate(
                 # must not truncate a keeper this run did not touch (which
                 # would also churn the summary member ids for nothing).
                 keeper_grew = keeper_grew or decision["will_append"]
-                cluster_absorbed_ids.append(nb_row["id"])
-            cluster_absorbed = len(cluster_absorbed_ids)
+            cluster_absorbed = len(cluster_attempted_ids)
             # Issue #507: zero rows absorbed -> ROLLBACK: no consolidated_at,
             # no merge or restatement message, report["merged"] unchanged (a
             # cluster that refused every absorb is not a merge).
@@ -1861,7 +1884,8 @@ def consolidate(
             # writer must not turn this cluster's COMMIT into an immediate
             # rollback; the ROLLBACK path below stays the atomic backstop.
             _commit(conn)
-            absorbed.update(cluster_absorbed_ids)
+            cluster_committed = True
+            unavailable_ids.update(cluster_attempted_ids)
             # Issue #376 (final-critic round 1): count the ABSORBS THAT
             # LANDED, not the admitted neighbor count — the per-absorb
             # revalidation above can veto a neighbor (concurrent tag change),
@@ -1920,6 +1944,13 @@ def consolidate(
             # line below is what the operator sees.
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
+            if cluster_attempted_ids and not cluster_committed and not contested_override:
+                # SQLite may already have rolled back. Keep an ordinary failed
+                # cluster from retrying under a lower-ranked participant in
+                # this run. Contested parking below already prevents reseeding
+                # while preserving neighbor eligibility for independent seeds.
+                unavailable_ids.add(seed["id"])
+                unavailable_ids.update(cluster_attempted_ids)
             print(f"[zmem] consolidate: cluster around [{seed['id'][:8]}] failed "
                   f"({type(exc).__name__}: {exc}); rolled back, will retry next run",
                   file=sys.stderr)

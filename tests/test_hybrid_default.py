@@ -75,6 +75,7 @@ class _Base(unittest.TestCase):
         self._connect = schema_mod.connect
         conn = schema_mod.connect()
         schema_mod.init_db(conn)
+        schema_mod.migrate(conn)
         conn.execute(
             "INSERT INTO memory (id, namespace, type, content, tags, "
             "source_ref, source_hash, confidence, signal, valid_from, "
@@ -163,11 +164,11 @@ class ModelPresentAutoFuse(_Base):
         self.conn.execute(
             "INSERT INTO memory (id, namespace, type, content, tags, "
             "source_ref, source_hash, confidence, signal, valid_from, "
-            "ingestion_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "ingestion_ts, embedding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             ("vec-row", "project:hyb", "fact",
              "semantically proximate wumpus tiddlywinks zqxx",
              "", "", "", 0.9, "test",
-             "2026-02-03T04:05:06Z", "2026-02-03T04:05:06Z"),
+             "2026-02-03T04:05:06Z", "2026-02-03T04:05:06Z", self.VEC),
         )
         self.conn.execute(
             "INSERT INTO memory_vec (memory_id, embedding) VALUES (?, ?)",

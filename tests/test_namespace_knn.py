@@ -76,11 +76,13 @@ class NamespaceKnnTests(unittest.TestCase):
         from storelib.schema import (
             _vec_knn_in_namespace,
             init_db,
+            migrate,
             connect,
             ALLOWED_TYPES,
         )
         conn = connect()
         init_db(conn)
+        migrate(conn)
         # Belt-and-suspenders (sibling pattern): even when sqlite_vec
         # imports, a degraded build may not create the vec0 table.
         has_vec = conn.execute(
@@ -115,9 +117,9 @@ class NamespaceKnnTests(unittest.TestCase):
             cur = conn.execute(
                 "INSERT INTO memory (id, namespace, type, content, tags, "
                 "source_ref, source_hash, confidence, signal, valid_from, "
-                "ingestion_ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "ingestion_ts, embedding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (f"{ns}-id", ns, ALLOWED_TYPES[0], content, "", "", "", 0.9,
-                 "test", "2026-02-03T04:05:06Z", "2026-02-03T04:05:06Z"),
+                 "test", "2026-02-03T04:05:06Z", "2026-02-03T04:05:06Z", emb),
             )
             conn.execute(
                 "INSERT INTO memory_vec (memory_id, embedding) VALUES (?, ?)",
