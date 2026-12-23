@@ -2222,8 +2222,9 @@ def add_memory(
             from storelib.scoped_add import plan_add, sqlite_candidates
 
             emb = _prepared_embedding.vector_for(content, conn=conn)
-            scope_plan = plan_add(sqlite_candidates(conn, namespace), content=content, tags=tags,
-                                  type_=type_, confidence=confidence, taint=taint, signal=signal,
+            candidates = sqlite_candidates(conn, namespace, include_expiry=durable_keeper_only)
+            scope_plan = plan_add(candidates, content=content, tags=tags, type_=type_,
+                                  confidence=confidence, taint=taint, signal=signal,
                                   embedding=emb, durable_keeper_only=durable_keeper_only)
             warns.extend(scope_plan["warnings"])
             keeper_id = scope_plan["keeper_id"]

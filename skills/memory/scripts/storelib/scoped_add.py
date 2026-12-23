@@ -62,13 +62,15 @@ def neighbor_tags(tags, type_, row):
     return row["tags"]
 
 
-def sqlite_candidates(conn, namespace):
-    """Read the same transaction-local candidate shape on the standalone hub."""
+def sqlite_candidates(conn, namespace, *, include_expiry: bool = False):
+    """Read the transaction-local candidate shape on the standalone hub."""
+    expiry_projection = (
+        ", EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring"
+        if include_expiry else ""
+    )
     for row in conn.execute(
         "SELECT rowid AS ordinal, id, content, embedding, source_ref, tags, type, "
-        "confidence, signal, taint, trust_score, ingestion_ts, "
-        "EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring "
-        "FROM memory "
+        f"confidence, signal, taint, trust_score, ingestion_ts{expiry_projection} FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
