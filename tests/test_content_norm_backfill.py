@@ -409,6 +409,9 @@ class ImportStoreNullNormFoldTest(unittest.TestCase):
         src, snap, keeper_id = _dataset_roundtrip(tmp, ns, content)
         conn = sqlite3.connect(str(snap))
         conn.execute("DROP INDEX IF EXISTS idx_memory_content_norm")
+        # The post-v8 change tracker references OLD/NEW.content_norm, so it
+        # cannot exist in the legacy snapshot either.
+        conn.execute("DROP TRIGGER IF EXISTS memory_cnorm_au")
         try:
             conn.execute("ALTER TABLE memory DROP COLUMN content_norm")
             conn.commit()

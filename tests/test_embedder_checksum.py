@@ -238,6 +238,8 @@ class TamperedModelRefusal(unittest.TestCase):
         self.assertEqual(st["checksum_ok"], True)
         self.assertNotEqual(st["reason"], "model_checksum_mismatch")
 
+    doctor_flags = ()
+
     def test_doctor_json_note_and_recommendation(self):
         cleanup = _provision(
             self.tmp / "models",
@@ -252,7 +254,7 @@ class TamperedModelRefusal(unittest.TestCase):
         env["ZMEM_DATA"] = str(store_dir)
         env["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
         r = subprocess.run(
-            [sys.executable, str(SCRIPTS / "doctor.py"), "--format", "json"],
+            [sys.executable, *self.doctor_flags, str(SCRIPTS / "doctor.py"), "--format", "json"],
             capture_output=True, text=True, timeout=120, cwd=str(SCRIPTS),
             env=env,
         )
@@ -289,10 +291,7 @@ class TamperedModelRefusal(unittest.TestCase):
 
 
 class TamperedModelRefusalDeplessDoctorBranch(TamperedModelRefusal):
-    """Pins the dep-less CI branch of the doctor-subprocess expectations
-    deterministically on every host. CI itself is the real instance of this
-    variant; elsewhere the branch mapping is asserted as PURE LOGIC instead
-    of dishonestly pretending a numpy-equipped local child lacks it."""
+    """Exercise doctor in a dependency-free child on every host."""
 
     _host_has_runtime = False  # model the CI runner explicitly
 
@@ -307,11 +306,9 @@ class TamperedModelRefusalDeplessDoctorBranch(TamperedModelRefusal):
                          "imports_missing")
         self.assertEqual(self.doctor_expected_reason(), "imports_missing")
 
-    def test_doctor_json_note_and_recommendation(self):
-        # The parent's subprocess expectations are host-truth-dependent; this
-        # class covers the dep-less branch as pure logic above.
-        raise unittest.SkipTest("dep-less mapping covered by "
-                                "test_depless_mapping_is_pure_and_ci_faithful")
+    # Inherit and run the full doctor check with site packages and PYTHONPATH
+    # genuinely absent, even on an embedding-enabled runner.
+    doctor_flags = ("-E", "-S", "-X", "utf8")
 
 
 class TamperedTokenizerRefusal(unittest.TestCase):

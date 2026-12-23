@@ -38,7 +38,8 @@ printf '\n=== Fetch pinned provenance base (knowledge policy hooks) ===\n'
 # object is unreachable on the shallow checkout (round-3 FB-026).
 # Fetch the exact commit so provenance RUNS in CI instead of
 # silently skipping.
-git fetch --no-tags --depth=1 origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
+# --depth=1 would make a full checkout shallow again and skip the full-clone guard.
+git fetch --no-tags origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 )
 
 if [[ "$entrypoint" == all || "$entrypoint" == pre-post ]]; then
@@ -282,9 +283,17 @@ set -uo pipefail
 # ALL suites, then fail once with the full list.
 failed=0
 failed_list=""
+source scripts/ci/paired.sh || exit 1
+paired_start /c/evidence/paired "$entrypoint" || exit 1
+# Match paired.py sorting without changing the test processes' locale.
+paired_glob() {
+  local LC_ALL=C
+  python_files=(tests/test_*.py)
+}
+paired_glob
 python_file_index=0
 python_selected=0
-for f in tests/test_*.py; do
+for f in "${python_files[@]}"; do
   if [[ ! -f "$f" ]]; then
     echo '::error::The Python test inventory is empty'
     exit 1
@@ -341,15 +350,34 @@ for f in tests/test_*.py; do
   echo "=== $f ==="
   log="$(mktemp)"
   command=(python "$f")
+  if [[ ${paired_inventory[$f]:-} ]]; then
+    command=(python scripts/ci/paired_run.py "$log.runner" "$f")
+    if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
+  fi
   case "$f" in
+    tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
+      # Keep the original model-absent invocation in addition to the provisioned proof.
+      if ! paired_absent "$f"; then
+        failed=1; failed_list="$failed_list $f(model-absent)"
+      fi
+      command=(python scripts/ci/paired_models.py "$log.runner" "$f")
+      ;;
+    tests/test_release_prep_evidence.py)
+      command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
+      ;;
+    tests/test_source_hermes_default.py)
+      command=(paired_provider "${command[@]}")
+      ;;
     tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
-      command=(python -X utf8 -m pytest -q "$f")
+      command=(python -X utf8 -m pytest -vv -rs "$f")
       ;;
     tests/test_product_fold.py|tests/test_add_outcome_compat.py|tests/test_add_outcome_adapters.py)
-      command=(python -X utf8 -m pytest -q "$f")
+      command=(python -X utf8 -m pytest -vv -rs "$f")
       ;;
   esac
-  if "${command[@]}" 2>&1 | tee "$log"; then
+  status=0
+  "${command[@]}" 2>&1 | tee "$log" || status=$?
+  if (( status == 0 )); then
     # Executed-count gate (fail-closed): a suite that reports
     # "Ran 0 tests" — a collection bomb, a silent no-op, or a
     # class-level SkipTest — is an ERROR, not a green run.
@@ -360,6 +388,12 @@ for f in tests/test_*.py; do
       failed=1; failed_list="$failed_list $f(zero-tests)"
     fi
     case "$f" in
+      tests/test_source_hermes_default.py)
+        if ! grep -Eq '^Ran ([5-9]|[1-9][0-9]+) tests in ' "$log" || ! grep -Eq '^OK[[:space:]]*$' "$log" || grep -Eq 'skipped=[1-9]' "$log"; then
+          echo "::error::$f requires at least five executed provider checks and zero skips"
+          failed=1; failed_list="$failed_list $f(provider-coverage)"
+        fi
+        ;;
       tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_product_fold.py|tests/test_add_outcome_compat.py|tests/test_add_outcome_adapters.py)
         if grep -Eq '[1-9][0-9]* skipped' "$log"; then
           echo "::error::$f skipped an acceptance check"
@@ -383,8 +417,26 @@ for f in tests/test_*.py; do
     echo "::error::$f failed"
     failed=1; failed_list="$failed_list $f"
   fi
+  # Keep complete verbose records (including multiline descriptions) outside
+  # the rotating Docker log. No exclusion is authorized without Linux proof.
+  if grep -Eq '^(OK|FAILED) \(.*skipped=[1-9]|[1-9][0-9]* skipped([,[:space:]]|=[1-9]|$)|\.\.\. skipped | SKIPPED( |$)|^SKIP(PED)?([:[:space:]]|$)' "$log"; then
+    paired_save "$f" "$log" "$status" || exit 1
+    # Only a reviewed, successful runner receipt may await the mandatory
+    # same-attempt comparison. Standalone runs retain the zero-skip gate.
+    if [[ $status == 0 && $python_shard -ge 0 && ${paired_inventory[$f]:-} &&
+          ${ZMEM_PAIRED_GATE:-} == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]] &&
+       python scripts/ci/paired.py --pending "$paired_dir/${f##*/}.log"; then
+      echo "$f: reviewed skips pending Linux proof"
+    else
+      echo "::error::$f reported unproven skips"
+      failed=1; failed_list="$failed_list $f(unproven-skips)"
+    fi
+  elif [[ ${paired_inventory[$f]:-} ]]; then
+    paired_save "$f" "$log" "$status" || exit 1
+  fi
   rm -f "$log"
 done
+paired_end "$failed" || exit 1
 if (( python_selected == 0 )); then
   echo "::error::No Python test files assigned to $entrypoint"
   exit 1

@@ -1592,11 +1592,10 @@ class CanaryHelperUnitTest(unittest.TestCase):
         escape = self._data_dir("inv-escape")
         (escape / "operator-config").mkdir(parents=True)
         (escape / "host-roots").mkdir(parents=True)
-        if os.name == "nt":
-            self.skipTest("symlink creation needs privileges on Windows")
         target = Path(tempfile.mkdtemp(prefix="zmem-escape-"))
         atexit.register(shutil.rmtree, target, True)
-        os.symlink(str(target), str(escape / "host-roots" / "escaped"))
+        os.symlink(str(target), str(escape / "host-roots" / "escaped"),
+                   target_is_directory=True)
         result = mod.run_zcode_duplicate_lane(
             REPO_ROOT, escape, None, command_runner=self._fake_runner())
         notes = result["notes"]
