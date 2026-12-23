@@ -395,6 +395,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Preserve SQLite memory expiry boundaries during consolidation and durable adds, and mark embeddings for rebuild when a merge changes the keeper text. (#716)
+
 - The Windows doctor UNC-path test fixture now fails closed instead of
   letting an unrecognized share root reach the real `os.stat` (#680).
 - `stats` pins its multi-SELECT census read (totals, namespaces, signals,

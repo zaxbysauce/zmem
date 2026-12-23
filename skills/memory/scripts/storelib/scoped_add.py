@@ -66,7 +66,9 @@ def sqlite_candidates(conn, namespace):
     """Read the same transaction-local candidate shape on the standalone hub."""
     for row in conn.execute(
         "SELECT rowid AS ordinal, id, content, embedding, source_ref, tags, type, "
-        "confidence, signal, taint, trust_score, ingestion_ts FROM memory "
+        "confidence, signal, taint, trust_score, ingestion_ts, "
+        "EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring "
+        "FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
@@ -75,7 +77,8 @@ def sqlite_candidates(conn, namespace):
                "projection": record}
 
 
-def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, embedding=None):
+def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, embedding=None,
+             durable_keeper_only=False):
     """Plan against a stream of live rows from one authorized namespace."""
     from storelib import write
     from storelib.consolidate import (
@@ -109,7 +112,8 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
         previous_order = row["order"]
         if row["protected"]:
             continue
-        if keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
+        eligible_keeper = not durable_keeper_only or not candidate["projection"].get("expiring")
+        if eligible_keeper and keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
             if write._normalize_content(row["content"]) == normalized:
                 exact_count += 1
                 if admit_candidate(row, 1.0):
@@ -128,7 +132,7 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
                 del linked[_VECTOR_LINK_LIMIT:]
-            if score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
+            if eligible_keeper and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
                 best.append((row, score))
                 best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
                 del best[2:]

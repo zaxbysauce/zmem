@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "578e87583ab90ecbea2e37b8843c5df3cc27e08a0580da4b185323c0afd408f7",
+  "digest": "8ed2da36e9a4a650ed22201250a56d6738acec1f5f006066ce07fc134a9108bd",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -170,7 +170,7 @@
     "skills/memory/scripts/storelib/capture_write.py": "e8bb65f82a5b57bc9a5c0a36942380b1ab31a1192a449346b340ff05f982e253",
     "skills/memory/scripts/storelib/cli.py": "e58b3637f6bf24b0c49eed8181bb0ad2610ec265d7012ab63d10a703bd6bd4c8",
     "skills/memory/scripts/storelib/config.py": "36448a1f80cdfc60b5ddd101a679a166f1522ad1e2eb3555139bac351ec7fc38",
-    "skills/memory/scripts/storelib/consolidate.py": "0d74b628a72b32cc5f6a7ce79bbbf921ad13094dfaa18ae7acd892671bfbf1f4",
+    "skills/memory/scripts/storelib/consolidate.py": "4e6da42f05ea4bafb41914651330eb93ccbdd06e2af6546d41c628689f9a2ed5",
     "skills/memory/scripts/storelib/correction.py": "78419fb8fe0a8b98803971da283f2454e4e3d026d68de60d37aaa45a2bdee18d",
     "skills/memory/scripts/storelib/cross_encoder.py": "3f2162eb12b37f6ad6e002e07f08c8dc4dac3e2f13fed1eb01671faa45ccb122",
     "skills/memory/scripts/storelib/dataset.py": "3f93f2167e9ee3c1aca45e6048b7b778fd1c2336d421478b357aa67bbfd9f2c4",
@@ -223,7 +223,7 @@
     "skills/memory/scripts/storelib/response_budget.py": "123af9fe35848c5fe92297ac477aad8f36384a73f106eda562137673de0b1145",
     "skills/memory/scripts/storelib/retain.py": "e9321adfc452f6911dcb1d514c50c8aef642fbd907dcb371866e8b66db417311",
     "skills/memory/scripts/storelib/schema.py": "d049319ac3ba6bf9c97ac9e156f44eb2689f242ef3156c691cad19a2ed25543f",
-    "skills/memory/scripts/storelib/scoped_add.py": "969a8a401835f7f969d71d1911e55b2336c76f9f6783d14f699e95cbe1198dc7",
+    "skills/memory/scripts/storelib/scoped_add.py": "a6675e4a6258d0a3fde4eaf029d110b7ed6de7b7aae39efda7a580943f4cb685",
     "skills/memory/scripts/storelib/session_receipt.py": "fc488fa2c42cec610dc66b2ef2603c83aba5ff1919fd3b66f4017da40c907bd5",
     "skills/memory/scripts/storelib/session_registry.py": "0082995a80892d22594079d187320808b223b58bf8c075169594641544c7b84e",
     "skills/memory/scripts/storelib/source.py": "2f582a9ad5883bf3356be2e3dc2d1f49cbe9f93bceac11dc1364b2bb304105f2",
@@ -237,7 +237,7 @@
     "skills/memory/scripts/storelib/training_capture.py": "633e8ec5f50a94b1f635774f4222ad2f026e73722b882883e07d2c109e612181",
     "skills/memory/scripts/storelib/training_export.py": "400e80e6616166273c57eb7a3b6b07635f1a803217e1c373ac03ec6a60eebc83",
     "skills/memory/scripts/storelib/tune.py": "f12112f31d6be26e31bf56f61bfcfe5eba6c8123b352dcadda95c8518bdfcb00",
-    "skills/memory/scripts/storelib/write.py": "447154f7f61ec75e86713c0ce8f8be7b3c21bf5d7c54811c2b531be89c54f085",
+    "skills/memory/scripts/storelib/write.py": "09b5f61ae48b7b839734a85b1c0ffbee825783f3ceed17bc8b000929b935956d",
     "skills/swarm-pr-feedback/SKILL.md": "3eeb4c34dd21e000b701185c0feb630d35489f40e966b8cf162aa697ae83682d",
     "skills/swarm-pr-review/SKILL.md": "326b5c31a8ef3f37749fbce1fe10385a2e04acdf34afaf4d036db8f596bd007c"
   },

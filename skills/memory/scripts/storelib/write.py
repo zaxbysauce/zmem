@@ -1220,12 +1220,17 @@ def _append_embedding_unavailable(warnings: list[dict], prepared: PreparedEmbedd
     warnings.append({"type": "embedding_unavailable", "reason": reason, "message": message})
 
 
+_DURABLE_KEEPER_FILTER = (
+    "AND NOT EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) "
+)
+
+
 def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
     emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
-    prepared: PreparedEmbedding | None = None,
+    prepared: PreparedEmbedding | None = None, durable_keeper_only: bool = False,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1272,6 +1277,7 @@ def _detect_duplicate(
 
     existing = None
     dedup_sim = 0.0
+    keeper_filter = _DURABLE_KEEPER_FILTER if durable_keeper_only else ""
     if emb is not None:
         # Semantic dedup: query vec0 for the ranked above-threshold window in
         # the same namespace, then fall through any subject-vetoed candidate
@@ -1279,6 +1285,15 @@ def _detect_duplicate(
         # first window entry is the nearest — byte-identical to the old
         # single-nearest behavior.
         raw_ranked = _find_semantic_duplicate(conn, emb, namespace, window=True)
+        if keeper_filter and raw_ranked:
+            ids = [row["id"] for row, _ in raw_ranked]
+            expiring_ids = {
+                row[0] for row in conn.execute(
+                    f"SELECT memory_id FROM memory_expiry WHERE memory_id IN ({','.join('?' * len(ids))})",
+                    ids,
+                )
+            }
+            raw_ranked = [(row, sim) for row, sim in raw_ranked if row["id"] not in expiring_ids]
         ranked = _subject_admit(raw_ranked, tags, type_, emit=emit, content=content)
         if ranked:
             existing, dedup_sim = ranked[0]
@@ -1314,7 +1329,8 @@ def _detect_duplicate(
                     # PR1: pointer rows are excluded from every dedup lane
                     # (a normal fact must never fold into a pointer; the
                     # prefix test is structural, payload-independent).
-                    "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%')",
+                    "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
+                    f"{keeper_filter}",
                     tuple(ids),
                 ).fetchall() if ids else []
                 by_id = {r["id"]: r for r in rows}
@@ -1343,7 +1359,7 @@ def _detect_duplicate(
                     # PR1: pointer rows never serve as dedup keepers (see the
                     # cache-hit fetch above for the lane-wide rule).
                     "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
-                    "ORDER BY rowid LIMIT ?",
+                    f"{keeper_filter}ORDER BY rowid LIMIT ?",
                     (namespace, norm, SUBJECT_MAX_EXACT_CANDIDATES + 1),
                 ).fetchall()
                 admitted = _subject_admit(
@@ -1362,7 +1378,7 @@ def _detect_duplicate(
                     # PR1: pointer rows never serve as dedup keepers (see the
                     # cache-hit fetch above for the lane-wide rule).
                     "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
-                    "ORDER BY rowid",
+                    f"{keeper_filter}ORDER BY rowid",
                     (namespace,),
                 )
                 eq: list[tuple[sqlite3.Row, float]] = []
@@ -1899,22 +1915,29 @@ def prepare_update_embedding(conn, *, mid, content, tags=None, source_ref=None,
 class _SQLiteAddTransaction:
     """Apply add-side keeper reads and mutations in the caller's transaction."""
 
-    def __init__(self, conn: sqlite3.Connection, namespace: str):
+    def __init__(self, conn: sqlite3.Connection, namespace: str, *, durable_keeper_only: bool):
         self.conn = conn
         self.namespace = namespace
+        self.durable_keeper_only = durable_keeper_only
+
+    def eligible_keeper(self, memory_id: str) -> bool:
+        return not self.durable_keeper_only or self.conn.execute(
+            "SELECT 1 FROM memory_expiry WHERE memory_id=?", (memory_id,),
+        ).fetchone() is None
 
     def content(self, memory_id: str) -> str | None:
         row = self.conn.execute("SELECT content FROM memory WHERE id=?", (memory_id,)).fetchone()
         return None if row is None else row["content"] or ""
 
     def exact(self, normalized: str) -> list[sqlite3.Row]:
+        keeper_filter = _DURABLE_KEEPER_FILTER if self.durable_keeper_only else ""
         try:
             return self.conn.execute(
                 "SELECT id, content, tags, type FROM memory "
                 "WHERE namespace=? AND content_norm=? "
                 "AND superseded_at IS NULL "
                 "AND (source_ref IS NULL OR source_ref NOT LIKE 'knowledge:%') "
-                "ORDER BY rowid LIMIT ?",
+                f"{keeper_filter}ORDER BY rowid LIMIT ?",
                 (self.namespace, normalized, SUBJECT_MAX_EXACT_CANDIDATES),
             ).fetchall()
         except sqlite3.OperationalError:
@@ -2193,13 +2216,15 @@ def add_memory(
         _warn_fake_active_once()
         _bypass = force_append or skip_dedup
         scope_plan = None
-        transaction = _SQLiteAddTransaction(conn, namespace)
+        durable_keeper_only = inject_until_eff is None
+        transaction = _SQLiteAddTransaction(conn, namespace, durable_keeper_only=durable_keeper_only)
         if _scoped_add and not _bypass:
             from storelib.scoped_add import plan_add, sqlite_candidates
 
             emb = _prepared_embedding.vector_for(content, conn=conn)
             scope_plan = plan_add(sqlite_candidates(conn, namespace), content=content, tags=tags,
-                                  type_=type_, confidence=confidence, taint=taint, signal=signal, embedding=emb)
+                                  type_=type_, confidence=confidence, taint=taint, signal=signal,
+                                  embedding=emb, durable_keeper_only=durable_keeper_only)
             warns.extend(scope_plan["warnings"])
             keeper_id = scope_plan["keeper_id"]
             existing = {"id": keeper_id} if keeper_id is not None else None
@@ -2208,10 +2233,13 @@ def add_memory(
         else:
             existing, dedup_sim, emb, _legacy = call_detect_duplicate(
                 _detect_duplicate, conn, content, namespace, tags=tags,
-                type_=type_, emit=not _bypass, prepared=_prepared_embedding)
+                type_=type_, emit=not _bypass, prepared=_prepared_embedding,
+                durable_keeper_only=durable_keeper_only)
             if _bypass:
                 # A card refresh or an untrusted peer insert must append
                 # without mutating any already-established keeper.
+                existing = None
+            if existing is not None and not transaction.eligible_keeper(existing["id"]):
                 existing = None
             if existing:
                 existing, dedup_sim, add_fold_exact, exact_row_retargeted = resolve_add_keeper(
@@ -2531,7 +2559,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, emit=True, prepared_managed=None, prepared=None,
+    tags=None, type_=None, emit=True, prepared_managed=None, prepared=None, durable_keeper_only=False,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2558,6 +2586,8 @@ def call_detect_duplicate(
         out = detector(conn, content, namespace, dedup_cache=dedup_cache)
         return out[0], out[1], out[2], True
     options = dict(dedup_cache=dedup_cache, tags=tags, type_=type_, emit=emit)
+    if "durable_keeper_only" in signature.parameters:
+        options["durable_keeper_only"] = durable_keeper_only
     if prepared is not None and "prepared" in signature.parameters:
         options["prepared"] = prepared
     if prepared_managed is not None and "prepared_managed" in signature.parameters:
