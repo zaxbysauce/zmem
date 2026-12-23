@@ -725,12 +725,25 @@ def _assert_private_dacl(sddl, user_sid):
     aliases = {"SY": "S-1-5-18", "BA": "S-1-5-32-544"}
     grants = set()
     for rights, trustee in re.findall(ace, acl):
-        sid = aliases.get(trustee, trustee)
+        # LA is the machine's built-in Administrator, not any RID-500
+        # account. Resolve it separately; never add it to the allowlist.
+        sid = _windows_local_admin_sid() if trustee == "LA" else aliases.get(trustee, trustee)
         assert sid in {user_sid, *aliases.values()}, acl
         # FILE_READ_DATA, not just attributes or a write-only mask.
         if rights in ("FA", "FR") or int(rights, 16) & 1:
             grants.add(sid)
     assert user_sid in grants, acl
+
+
+def _windows_local_admin_sid():
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    output = subprocess.check_output([
+        str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+        "Get-LocalUser -ErrorAction Stop | ForEach-Object { $_.SID.Value } | "
+        "Where-Object { $_ -match '-500$' }"], timeout=10)
+    sid = output.strip().decode("ascii")
+    assert re.fullmatch(r"S-1-5-21-[0-9]+-[0-9]+-[0-9]+-500", sid), sid
+    return sid
 
 
 def _windows_user_sid():
@@ -763,6 +776,18 @@ def test_snapshot_dacl_records():
     with patch("fleet.map_perms.subprocess.run", side_effect=save):
         for acl in (private, private.replace("SY", "S-1-5-18").replace("BA", "S-1-5-32-544")):
             _assert_private_dacl(_probe_sddl("snapshot.sqlite"), user)
+        # Native windows-latest serializes its local Administrator as LA.
+        acl = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;LA)"
+        admin = "S-1-5-21-101-202-303-500"
+        with patch.dict(os.environ, {"SystemRoot": "C:/Windows"}), patch(
+                "subprocess.check_output", return_value=(admin + "\r\n").encode("ascii")):
+            _assert_private_dacl(_probe_sddl("snapshot.sqlite"), admin)
+            for other in (user, admin[:-3] + "1001", "S-1-5-21-404-505-606-500"):
+                try:
+                    _assert_private_dacl(_probe_sddl("snapshot.sqlite"), other)
+                except AssertionError:
+                    continue
+                raise AssertionError(f"accepted LA for another SID: {other}")
         for acl in (private + "(A;;FR;;;WD)", private + "(A;;FR;;;BU",
                     private + "(A;;FR;;;S-1-5-11)", private + "(A;;FR;;;S-1-5-93-2-1)",
                     private.replace("0x1301bf", "0x0"), private.replace("0x1301bf", "FW"),
