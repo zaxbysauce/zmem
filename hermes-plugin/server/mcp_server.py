@@ -1976,6 +1976,41 @@ def _valid_mcp_namespace(namespace: str) -> bool:
     return bool(_NAMESPACE_VALIDATOR and _NAMESPACE_VALIDATOR(ns))
 
 
+# Issue #699: absolute paths inside failure text. A regular expression
+# (``\d+\.``) or a relative path (``src\app\main.py``) must not match. A path
+# starts after a separator, or after an escaped line break (``\nC:\x``).
+_PATH_START = r"(?:(?<![\w.\\/)\]])|(?<=\\[nrt]))"
+_EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
+    r"^\s*[\\/]",
+    r"[A-Za-z]:\\",
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))[A-Za-z]:/",
+    r"(?i:file:/)",
+    # \\host\share, also with every backslash doubled.
+    _PATH_START + r"\\{2,}[^\s\\]+\\",
+    # \data\app without a drive: two segments, one longer than an escape.
+    _PATH_START + r"\\(?:[\w.$~-]{2,}\\|[\w.$~-]\\[\w.$~-]{2,})",
+    # The POSIX roots that the client redacts (redaction._POSIX_ROOTS).
+    _PATH_START + r"/(?:Users|home|private|tmp|var|workspaces?|mnt|opt|root)/",
+    # The client's redaction stops at a space, so "C:\data\J Doe\x" arrives
+    # as "[REDACTED_PATH] Doe\x".
+    r"\[REDACTED_PATH\][^\s\\]*(?:\s+[^\s\\]+)*\\",
+    r"^\.\.$|/\.\./|\\\.\.\\",
+))
+_EVIDENCE_SCAN_CHARS = 4000
+
+
+def _path_free_evidence(value: object) -> str:
+    """The text, or only a marker when it holds an absolute path.
+
+    The whole field goes, because the end of a path with spaces is unknown.
+    Call this before the length cap, which can cut a path in two.
+    """
+    text = str(value)[:_EVIDENCE_SCAN_CHARS]
+    if any(pattern.search(text) for pattern in _EVIDENCE_PATH_RES):
+        return "[REDACTED_PATH]"
+    return text
+
+
 def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
     """Parse store.py's ``--json`` stdout envelope (issue #65, 10.8).
 
@@ -4856,11 +4891,13 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
 
         The client (fleet broker) extracts failed tool calls from its OWN
         transcript, caps and redacts them (secrets AND paths), and sends
-        them here as DATA. The hub NEVER opens a client-supplied path: any
-        string in the payload that is path-shaped (drive root, absolute or
-        UNC root, a backslash, or a ``..`` segment) is refused BEFORE any
-        store write with ``{"ok": False, "error": "path-shaped-field",
-        "field": <name>}``. Accepted evidence is namespace-guarded like
+        them here as DATA. The hub NEVER opens a client-supplied path. A
+        path-shaped ``namespace``, ``session_id`` or ``agent_id`` (drive root,
+        absolute or UNC root, a backslash, or a ``..`` segment) is refused
+        BEFORE any store write with ``{"ok": False, "error":
+        "path-shaped-field", "field": <name>}``. A detail field that holds an
+        absolute path is replaced by a marker and the rest of the report is
+        kept (issue #699). Accepted evidence is namespace-guarded like
         every mutating tool and recorded as a capture-policy-``auto``
         lesson row (network writes force auto — the #288 AC6 intent
         contract). Parent reports with a colon-free session ID use the
@@ -4878,25 +4915,6 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
 
-        def _field_strings() -> list[tuple[str, str]]:
-            out = [("namespace", namespace or ""),
-                   ("session_id", session_id or ""),
-                   ("agent_id", agent_id or "")]
-            details_list = details or []
-            if not isinstance(details_list, list):
-                details_list = [str(details_list)]
-            for idx, detail in enumerate(details_list):
-                name = f"details[{idx}]"
-                if isinstance(detail, dict):
-                    for key, value in detail.items():
-                        if isinstance(key, str):
-                            out.append((f"{name}.{key}", key))
-                        if isinstance(value, str):
-                            out.append((f"{name}.{key}", value))
-                elif isinstance(detail, str):
-                    out.append((name, detail))
-            return out
-
         import re as _re
         _drive_root = _re.compile(r"^[A-Za-z]:[\\/]")
         _abs_root = _re.compile(r"^[\\/]")
@@ -4910,7 +4928,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return True
             return False
 
-        for field, value in _field_strings():
+        for field, value in (("namespace", namespace),
+                             ("session_id", session_id),
+                             ("agent_id", agent_id)):
             if value and _is_path_shaped(value):
                 return {
                     "ok": False,
@@ -4931,11 +4951,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         bounded: list[dict[str, str]] = []
         for detail in (details or [])[:5]:
             if isinstance(detail, dict):
-                tool = str(detail.get("tool", "?"))[:100]
-                error_text = str(detail.get("error", ""))[:200]
+                tool = _path_free_evidence(detail.get("tool", "?"))[:100]
+                error_text = _path_free_evidence(detail.get("error", ""))[:200]
                 bounded.append({"tool": tool, "error": error_text})
             elif isinstance(detail, str):
-                bounded.append({"tool": "?", "error": detail[:200]})
+                bounded.append({"tool": "?",
+                                "error": _path_free_evidence(detail)[:200]})
         total = count if isinstance(count, int) and count >= 0 else len(bounded)
         source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
         if sid and (aid or ":" in sid):

@@ -203,15 +203,17 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
         _v = (os.environ.get("ZMEM_CAPTURE_MODE", "") or "").strip().lower()
         _mode = (_v if _v in ("auto", "reviewed", "manual") else "manual") if _v else "auto"
         _msg, _cnt = _rt(item.get("message", ""))
+        # The hub admits memory types only, so the detector class is a tag.
         _oq.enqueue("local", "capture",
                     {"content": _msg, "capture_mode": _mode,
                      "namespace": sys.argv[3],
-                     "type": item_type,
+                     "type": "lesson",
+                     "tags": "correction-" + item_type,
                      "signal": "user",
                      "confidence": confidence,
                      "source_ref": "session:" + sys.argv[2]},
                      env=dict(os.environ), dedup_key=item.get("dedup_key"))
-        _ok = True
+        _ok = _sent = True
     except Exception as _exc:
         # The enqueue failed (overflow, a local-disk problem, an import
         # failure): fall back to the LOCAL correction-queue sidecar so the
@@ -242,7 +244,8 @@ if not _ok:
 elif locals().get("_result", {}).get("evicted_id") is not None:
     print(json.dumps({"additionalContext": "zmem: correction captured; evicted queue item " + str(_result["evicted_id"])}))
 elif os.environ.get("ZMEM_CAPTURE_FEEDBACK", "") == "1":
-    print(json.dumps({"additionalContext": "zmem: correction candidate captured (will be reviewed at closeout)."}))
+    _next = "queued for the hub" if locals().get("_sent") else "will be reviewed at closeout"
+    print(json.dumps({"additionalContext": "zmem: correction candidate captured (" + _next + ")."}))
 else:
     print("{}")
 ' "$SCRIPTS_DIR_PY" "$SESSION" "$NS" "$HOST" 2>/dev/null || echo '{}')"

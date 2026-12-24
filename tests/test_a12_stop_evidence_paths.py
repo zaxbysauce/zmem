@@ -125,6 +125,13 @@ def test_local_failure_keeps_its_reason():
         "ok": False, "reason": "empty-pool"}
 
 
+def _home_dirs(value):
+    """@U and @h keep home-shaped paths out of this file (test_doc_drift)."""
+    if isinstance(value, dict):
+        return {key: _home_dirs(item) for key, item in value.items()}
+    return value.replace("@U", "Users").replace("@h", "home")
+
+
 def test_evidence_text_table():
     kept = (
         REGEX_ERROR, RELATIVE_PATH,
@@ -137,23 +144,27 @@ def test_evidence_text_table():
         "HTTP 500 from https://api.example.test/v1/x",
         "GET /api/v1/users returned 500",
         "ratio 3/4 and a/b/c.py",
+        r"src\new\test\run.py:3",
+        "https://@h/bob/x is down",
     )
     dropped = (
         r"C:\data\x", "C:/data/x", r"open C:\Program Files\Foo\bar.exe",
-        r"cwd=C:\Users\bob", r'{"p": "C:\\Users\\bob"}', r"line\nC:\Users\bob",
+        r"cwd=C:\@U\bob", r'{"p": "C:\\@U\\bob"}', r"line\nC:\@U\bob",
         r"\\host\share\x", r"cannot open \\host\share\x",
         r"\\\\host\\share\\x", r"line\n\\host\share\x", r"\\?\C:\x",
-        r"\Users\bob\x", r"cannot open \Users\bob\x", r"at \x\secret.txt",
-        "/srv/app/x", "open /home/bob/x", "file:///srv/app/x",
+        r"\@U\bob\x", r"cannot open \@U\bob\x", r"at \x\secret.txt",
+        "/srv/app/x", "open /@h/bob/x", "file:///srv/app/x",
         r"[REDACTED_PATH] Doe\proj\x", r"[REDACTED_PATH] Files (x86)\Foo",
         r"'[REDACTED_PATH] Big Folder\x", r"a\..\b", "a/../b", "..",
-        "x" * 190 + r" C:\Users\bob\private",
+        "x" * 190 + r" C:\@U\bob\private",
+        r"line\n\\nas\share\x", r"line\n/@h/bob/x", r"line\nD:/work/x",
+        "cwd:/@h/bob/x", {"path": "C:\\@U\\bob"},
     )
     with _hub("table") as hub:
         clean = hub.module._path_free_evidence
-        for text in kept:
+        for text in map(_home_dirs, kept):
             assert clean(text) == text, text
-        for text in dropped:
+        for text in map(_home_dirs, dropped):
             assert clean(text) == "[REDACTED_PATH]", text
 
 

@@ -345,16 +345,21 @@ SubagentStop. Stop/SubagentStop send bounded, redacted failure EVIDENCE
 never opened) to the hub's `stop_evidence` tool as data: count plus at most
 5 details, each whitespace-collapsed and capped at 200 chars, with secrets
 AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
-rejects any path-shaped string in the payload before any store write — the
-hub never opens a client-supplied path.
+never opens a client-supplied path. It refuses the call when the namespace,
+session ID or agent ID is path-shaped. When a detail field still holds an
+absolute path, the hub stores `[REDACTED_PATH]` in place of that field and
+keeps the rest of the report. Regular expressions and relative paths stay as
+they are (issue #699).
 
 Disclosed divergences from the local path (all deliberate):
 
-- **Capture moments stay local.** `capture-correction`,
-  `capture-failure`, and `convention-capture` keep their local behavior in
-  remote mode (their queue writes land in the local correction queue);
-  routing those writes through the durable typed operation queue is T-09
-  (issue #288).
+- **Corrections go to the hub; other capture moments stay local.** In
+  remote mode `capture-correction` redacts the user's text and puts it in the
+  durable operation queue (issue #288). The hub stores it as an untrusted
+  `lesson` with a `correction-<class>` tag, for example `correction-explicit`
+  (issue #698). There is no closeout review before that write.
+  `ZMEM_CAPTURE=0` turns this capture off. `capture-failure` and
+  `convention-capture` keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
   precedence; hub-side ledger hygiene is owned by T-05 acks plus lazy
@@ -401,11 +406,14 @@ before the launcher watchdog — and reports the DISTINCT reason
 `hub-unreachable` in one JSON line appended to
 `<data_dir>/broker-log.jsonl` and in `zmem doctor`'s remote surface check
 (which reports the record's age), never the honest empty-store
-`empty-pool` (issue #287 claim 5). A structured hub refusal (path-shaped
-field, namespace guard, store-write failure) is logged as `hub-refused`;
-a LOCAL misconfiguration (missing `mcp` package, malformed token file)
-keeps the historical `empty-pool` — only a connect-level failure claims
-an outage.
+`empty-pool` (issue #287 claim 5). A structured hub refusal of a report
+(path-shaped identity field, namespace guard, store-write failure) is logged
+as `hub-refused`. HTTP 401 or 403 is `authorization_denied` (issue #700): the
+hook stays silent, the broker log and `doctor --fleet` name the rejected
+token, the offline snapshot is not served, and queued operations stay
+pending. The cached Tier 0 `core.md` is still injected, as before. A LOCAL
+misconfiguration (missing `mcp` package, malformed token file) keeps the
+historical `empty-pool` — only a connect-level failure claims an outage.
 
 Host-gate evidence (AC7, HOST_ONLY): CAPTURED 2026-10-24 — the operator
 ran the T-01 harnesses against the vsan hub (http://<hub-host>:<port>/mcp,
@@ -474,8 +482,10 @@ exactly when an operator needs to see their un-landed write) — and a
 fire-and-forget flush sends the batch in chunks under the remaining
 deadline. The local correction-queue feed reroutes to this queue in
 remote mode (capture intent = `auto`), carrying the candidate's
-namespace, type and confidence, and FALLS BACK to the local correction
-queue when the enqueue itself fails (never a silent drop).
+namespace, detector class (as a tag) and confidence, and FALLS BACK to the
+local correction queue when the enqueue itself fails (never a silent drop).
+A repeat of a pending or applied correction is not queued again. A repeat of
+a refused one is.
 
 Capture mode is chosen by INTENT, identically on both routes (issue AC6):
 explicit agent/user tool writes (`add`/`update` — CLI defaults included)
@@ -573,6 +583,7 @@ subcommand into four bands — no split-brain local store on a remote box:
   for get) is refused with exit 2.
   Failures print `{"ok": false, "reason": <r>}` and exit 1:
   `hub-unreachable` for connect-level failures ONLY,
+  `authorization_denied` when the hub rejects the token,
   `hub-response-invalid` for a reachable-but-degraded hub response, and
   (the `get` route only) `hub-refused` for hub-ANSWERED refusals
   (not found / namespace-guard denial) — the transport's reason is
@@ -618,6 +629,8 @@ note to the hub `add` tool. A transport failure returns a structured
 agent-visible error, never a silent success. Local-maintenance legs skip
 in MCP mode with a log line (session-end `organize`/`backup`; the native
 and delegation evidence writes — evidence rows live in the hub's store).
+The evidence writes skip whether MCP mode comes from the environment or from
+the provider's config file.
 The compat hooks (`zmem-hermes-reflect.py`, `zmem-hermes-convention.py`)
 carry per-call remote guards: only the memory-table calls skip
 (ack-failure, hermes-convention, the evidence writes, the MCP-url-less

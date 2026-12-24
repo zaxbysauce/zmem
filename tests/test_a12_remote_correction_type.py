@@ -204,6 +204,7 @@ def test_secret_never_reaches_disk_or_hub():
             opqueue.flush("local", http, env)
             assert _queued(env)[0]["status"] == "committed", _queued(env)
             assert "[REDACTED_SECRET]" in _rows(hub.store)[0][1], mode
+        assert "queued for the hub" in output, output
         assert sent and secret not in "".join(sent), mode
         assert secret not in output, mode
         for root in (client, hub_dir):

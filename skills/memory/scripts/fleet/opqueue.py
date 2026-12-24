@@ -265,7 +265,8 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
 
     ``dedup_key`` (issue #374 capture replay suppression): when a live
     entry already carries the same key the enqueue is a no-op that returns
-    the existing entry."""
+    the existing entry. A refused entry was never stored, so it does not
+    absorb a repeat (issue #698)."""
     path = queue_path(principal, env)
     path.parent.mkdir(parents=True, exist_ok=True)
     # A hardened directory must keep the owner +x bit: 0o600 on a POSIX
@@ -280,8 +281,10 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         seqs = [int(e.get("client_seq", 0)) for e in prior_entries
                 if isinstance(e.get("client_seq"), int)]
         entries = _unexpired_entries(prior_entries, _max_age_days(env))
+        live = [e for e in entries
+                if e.get("status") not in ("rejected", "blocked")]
         if dedup_key:
-            for e in entries:
+            for e in live:
                 if e.get("dedup_key") == dedup_key:
                     return e
         # Legacy capture keys were shared across all project namespaces in
@@ -291,7 +294,7 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         namespace = args.get("namespace")
         if (op == "capture" and legacy_dedup_key and isinstance(namespace, str)
                 and namespace):
-            for e in entries:
+            for e in live:
                 stored_args = e.get("args")
                 if (e.get("op") == "capture" and e.get("dedup_key") == legacy_dedup_key
                         and isinstance(stored_args, dict)

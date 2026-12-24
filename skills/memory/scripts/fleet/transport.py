@@ -74,6 +74,11 @@ _INVALID_TOKEN_FILE_WARNING = "transport: invalid token file\n"
 # the broker envelope and doctor, never in hub envelopes.
 REASON_HUB_UNREACHABLE = "hub-unreachable"
 REASON_EMPTY_POOL = "empty-pool"
+# Issue #700: the hub rejected the credentials (HTTP 401 or 403). Also a
+# client-side reason only, outside the closed vocabulary.
+REASON_AUTHORIZATION_DENIED = "authorization_denied"
+# Issue #699: the hub answered a report with a refusal.
+REASON_HUB_REFUSED = "hub-refused"
 # A client requested bounded prefetch overrides and the hub rejected the
 # versioned optional fields.  This is deliberately distinct from an empty
 # healthy pool: callers can ask operators to update the hub instead of
@@ -512,13 +517,28 @@ def _is_unreachable_exception(exc: BaseException, _depth: int = 0) -> bool:
 
 
 def _failure_reason(exc: BaseException) -> str:
-    """Classify a non-envelope tool-call failure honestly (the
-    _envelope_call rule): a connect-level failure is hub-unreachable; a
+    """Classify a tool-call failure honestly: rejected credentials are
+    authorization_denied; a connect-level failure is hub-unreachable; a
     LOCAL misconfiguration (missing mcp package, malformed token file)
     keeps the historical empty-pool reason instead of flagging a hub
     outage."""
+    if isinstance(exc, HubAuthorizationError):
+        return REASON_AUTHORIZATION_DENIED
     return (REASON_HUB_UNREACHABLE if _is_unreachable_exception(exc)
             else REASON_EMPTY_POOL)
+
+
+class HubAuthorizationError(Exception):
+    """The hub answered HTTP 401 or 403.
+
+    Raised in place of the SDK exception, which can carry the request headers.
+    The message is fixed, so a log line cannot print the token.
+    """
+
+    safe_code = REASON_AUTHORIZATION_DENIED
+
+    def __init__(self) -> None:
+        super().__init__("the hub rejected the client credentials")
 
 
 # The SAFE machine codes a hub-side refusal of a KNOWLEDGE call can carry:
@@ -532,9 +552,10 @@ KNOWLEDGE_REFUSAL_CODES = ("namespace_not_allowed", "authorization_denied",
 
 def _knowledge_refusal_code(exc: BaseException, _depth: int = 0) \
         -> str | None:
-    """The safe refusal code for a KNOWLEDGE call failure, or None.
+    """The safe refusal code for a failed hub call, or None.
 
-    Knowledge calls only (core wrappers unchanged): reads only the
+    Core calls use only its ``authorization_denied`` answer (``_run_tool``);
+    knowledge calls use every code. Reads only the
     whitelisted ``safe_code`` attribute minted by mcp_client's
     ToolRefusalError — never arbitrary tool error text — and walks the
     cause/context/ExceptionGroup chain for an HTTP 401/403 status error
@@ -618,14 +639,27 @@ class McpHttp:
             url=self._url, explicit_token=self._token, call_fn=self._call_fn,
             tool=tool, arguments=arguments, cancel_grace_s=cancel_grace,
             apply_deadlines=apply_deadlines)
-        result = self._executor.run(operation, deadline)
+        denied = False
+        try:
+            result = self._executor.run(operation, deadline)
+        except (Exception, asyncio.CancelledError) as exc:
+            # A rejected request can also close the stream, so this check
+            # comes before any hub-unreachable check.
+            denied = (_knowledge_refusal_code(exc)
+                      == REASON_AUTHORIZATION_DENIED)
+            if not denied:
+                raise
+        if denied:
+            # Outside the handler: the SDK exception must not become the
+            # context of this one.
+            raise HubAuthorizationError()
         if result is None:
             raise TimeoutError("MCP request deadline exceeded")
         return result
 
     def _envelope_call(self, tool: str, arguments: dict[str, Any], *,
                        custom_bounds: bool = False) -> dict[str, Any]:
-        """Envelope-tool call with the two-reason failure split."""
+        """Envelope-tool call with the failure reasons kept apart."""
         try:
             payload = self._run_tool(tool, arguments)
         except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - fail open
@@ -634,7 +668,7 @@ class McpHttp:
                 return _unreachable_envelope()
             if custom_bounds and getattr(exc, "prefetch_bounds_unsupported", False):
                 return _empty_envelope(REASON_HUB_BOUNDS_UNSUPPORTED)
-            return _empty_envelope()
+            return _empty_envelope(_failure_reason(exc))
         if payload is None or not isinstance(payload, dict):
             logger.debug("zmem transport: %s returned no envelope", tool)
             return _unreachable_envelope()
@@ -805,6 +839,8 @@ class McpHttp:
             payload = self._run_tool("stop_evidence", arguments)
         except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - fail open
             logger.debug("zmem transport: stop_evidence failed open: %s", exc)
+            if getattr(exc, "hub_answered", False):
+                return {"ok": False, "reason": REASON_HUB_REFUSED}
             return {"ok": False, "reason": _failure_reason(exc)}
         return payload if isinstance(payload, dict) else {
             "ok": False, "reason": REASON_EMPTY_POOL}
@@ -823,9 +859,7 @@ class McpHttp:
             payload = self._run_tool("apply_ops", arguments)
         except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001
             logger.debug("zmem transport: apply_ops failed open: %s", exc)
-            if _is_unreachable_exception(exc):
-                return {"ok": False, "reason": REASON_HUB_UNREACHABLE}
-            return {"ok": False, "reason": "empty-pool"}
+            return {"ok": False, "reason": _failure_reason(exc)}
         return payload if isinstance(payload, dict) else {
             "ok": False, "reason": REASON_HUB_UNREACHABLE}
 

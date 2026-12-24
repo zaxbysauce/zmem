@@ -482,6 +482,17 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     # compose — the overlay is what the operator queued and every line is
     # neutralized, so the hub being unreachable never suppresses it.
     overlay = pending_overlay("local", env)
+    if envelope.get("reason") == transport.REASON_AUTHORIZATION_DENIED:
+        # Issue #700: the hub is up and refused this client. The offline
+        # snapshot must not stand in for that answer, and a flush would be
+        # refused too.
+        if observation is not None:
+            observation["reason"] = "provider-unavailable"
+        denied = _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                            "the hub rejected the client token", started)
+        if overlay:
+            denied["additionalContext"] = _neutralize(overlay)
+        return denied
     if envelope.get("reason") == transport.REASON_HUB_UNREACHABLE:
         if observation is not None:
             observation["reason"] = "provider-unavailable"

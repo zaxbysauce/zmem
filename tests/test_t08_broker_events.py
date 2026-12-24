@@ -15,8 +15,9 @@ check names its standing at both ends:
   redacted; the raw path bytes never arrive — the scrubbed text carries
   the ``[REDACTED_PATH]`` placeholder (contract v2); NO string anywhere in
   the sent payload is path-shaped; and the hub-side ``stop_evidence`` tool
-  accepts a good payload (``ok``/``recorded`` True) while refusing a
-  path-carrying detail with ``{"ok": False, "error":
+  accepts a good payload (``ok``/``recorded`` True), drops a detail field
+  that carries a path but keeps the report (issue #699), and refuses a
+  path-shaped session ID with ``{"ok": False, "error":
   "path-shaped-field"}`` (issue #287 AC2: redact_secret_like_text-class
   secrets plus redact_training_text-class path/email scrubbing).
   RED at base (no ``skills/memory/scripts/fleet/`` package: the in-check
@@ -272,8 +273,9 @@ def test_stop_sends_extracted_failures_not_paths():
         fleet_broker, fleet_transport = _load_fleet()
 
         # Hub-side legs first leg of the contract: the new stop_evidence
-        # tool accepts a good payload and refuses a path-carrying detail
-        # with the stable refusal shape — and the refusal stores nothing.
+        # tool accepts a good payload, keeps a report whose detail carries a
+        # path (issue #699 drops the field, not the report), and refuses a
+        # path-shaped identity field with the stable refusal shape.
         good = _call(server, "stop_evidence", {
             "namespace": "user:global", "session_id": session,
             "count": 1,
@@ -282,13 +284,23 @@ def test_stop_sends_extracted_failures_not_paths():
         assert isinstance(good, dict) and good.get("ok") is True, (
             f"a good stop_evidence payload must be accepted: {good!r}")
         assert good.get("recorded") is True, good
-        refused = _call(server, "stop_evidence", {
-            "namespace": "user:global", "session_id": session,
+        kept = _call(server, "stop_evidence", {
+            "namespace": "user:global", "session_id": session + "-path",
             "count": 1,
             "details": [{"error": "C:\\data\\x\\secret.txt leaked"}],
         })
+        assert isinstance(kept, dict) and kept.get("ok") is True, (
+            f"a path in one detail must not refuse the report: {kept!r}")
+        hub_store = Path(os.environ["ZMEM_STORE"])
+        for stored in hub_store.parent.glob(hub_store.name + "*"):
+            assert b"secret.txt" not in stored.read_bytes(), stored.name
+        refused = _call(server, "stop_evidence", {
+            "namespace": "user:global", "session_id": "C:\\data\\session",
+            "count": 1,
+            "details": [{"error": "boom"}],
+        })
         assert isinstance(refused, dict) and refused.get("ok") is False, (
-            f"a path-shaped detail must be refused: {refused!r}")
+            f"a path-shaped session ID must be refused: {refused!r}")
         assert refused.get("error") == "path-shaped-field", refused
 
         # Client-side leg: the transcript with THREE failed calls (an
