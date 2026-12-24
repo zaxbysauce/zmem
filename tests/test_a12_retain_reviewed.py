@@ -1,0 +1,100 @@
+"""Issue #719: a reviewed auto-retain candidate is not offered again."""
+from __future__ import annotations
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
+NS = "project:a12-reviewed"
+
+
+def _scratch():
+    return Path(tempfile.mkdtemp(prefix="zmem-a12-reviewed-"))
+
+
+def _cli(scratch, args, stdin=""):
+    env = dict(os.environ)
+    env.pop("ZMEM_CAPTURE", None)
+    env.update(ZMEM_DATA=str(scratch), ZMEM_STORE=str(scratch / "store.sqlite"),
+               ZMEM_MODELS_DIR=str(scratch / "no-models"),
+               ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_RETAIN="1")
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(SCRIPTS / "store.py")] + args,
+        input=stdin, capture_output=True, text=True, encoding="utf-8",
+        env=env, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _row(n, text):
+    return json.dumps({
+        "evidence_id": "e-%d" % n, "text": text,
+        "timestamp": "2026-09-10T10:00:0%dZ" % n, "session": "s",
+        "namespace": NS, "host": "claude", "kind": "explicit"}) + "\n"
+
+
+def _retain(scratch, rows):
+    return json.loads(_cli(scratch, [
+        "retain", "--namespace", NS, "--session", "s", "--host", "claude"],
+        "".join(rows)))
+
+
+def _queue(scratch):
+    return json.loads(_cli(scratch, [
+        "queue-list", "--namespace", NS, "--json"]))["items"]
+
+
+FIRST = _row(1, "Remember: use staged deploys")
+SECOND = _row(2, "Remember: use staged deploys for the api")
+
+
+def test_cleared_candidate_stays_cleared():
+    for clear_args in (["--all"], ["--id"]):
+        scratch = _scratch()
+        assert _retain(scratch, [FIRST]) == {"count": 1, "ok": True}
+        queued = _queue(scratch)
+        counts = [len(queued)]
+        if clear_args == ["--id"]:
+            clear_args = ["--id", queued[0]["id"]]
+        _cli(scratch, ["queue-clear", "--namespace", NS] + clear_args)
+        counts.append(len(_queue(scratch)))
+        result = _retain(scratch, [FIRST])
+        counts.append(len(_queue(scratch)))
+        assert counts == [1, 0, 0], (clear_args, counts)
+        assert result == {"count": 0, "ok": True}, result
+
+
+def test_only_new_candidate():
+    scratch = _scratch()
+    _retain(scratch, [FIRST])
+    _cli(scratch, ["queue-clear", "--namespace", NS, "--all"])
+    assert _retain(scratch, [FIRST, SECOND]) == {"count": 1, "ok": True}
+    assert [i["evidence_ids"] for i in _queue(scratch)] == [["e-2"]]
+
+
+def test_handled_record_is_bounded():
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    import correction_queue as cq
+    directory = _scratch()
+    total = cq.HANDLED_IDS_MAX + 3
+    cq._record_handled(
+        NS, [{"id": "id-%d" % n, "retain_hash": "h"} for n in range(total)],
+        directory)
+    handled = cq.load_handled_ids(NS, directory)
+    assert len(handled) == cq.HANDLED_IDS_MAX
+    assert "id-2" not in handled and "id-%d" % (total - 1) in handled
+
+
+if __name__ == "__main__":
+    for _name, _test in list(globals().items()):
+        if _name.startswith("test_") and callable(_test):
+            _test()
+            print("ok", _name)
