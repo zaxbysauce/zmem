@@ -110,7 +110,15 @@ class PromoteExpiryTest(T._TwoStoreCase):
     def test_durable_row_survives_an_expiring_keeper_from_the_same_source(self):
         content = "setting pool size is 82"
         expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
-        durable_id = self.a.add(NS, content, type_="fact")
+        self.a.add(NS, content, type_="fact")
+        # Both rows can share an ingestion timestamp. Identify the durable row
+        # by type so the fixture also works when their timestamps tie.
+        durable_row = self.a.query_one(
+            "SELECT id FROM memory WHERE namespace=? AND content=? AND type='fact'",
+            (NS, content),
+        )
+        self.assertIsNotNone(durable_row, "source lost the durable fact")
+        (durable_id,) = durable_row
         original_expiry = _side_rows(self.a)
         self.assertNotEqual(expiring_id, durable_id)
 
@@ -124,6 +132,11 @@ class PromoteExpiryTest(T._TwoStoreCase):
         self.assertIn("memory_expiry=1", result.stdout)
         self.assertEqual(self._count(self.b, "memory"), 2)
         self.assertEqual(_side_rows(self.b), original_expiry)
+        saved_fact = self.b.query_one(
+            "SELECT id FROM memory WHERE namespace=? AND content=? AND type='fact'",
+            (NS, content),
+        )
+        self.assertEqual(saved_fact, (durable_id,))
 
     def test_durable_row_survives_repair_of_an_existing_expiring_keeper(self):
         content = "setting pool size is 83"
