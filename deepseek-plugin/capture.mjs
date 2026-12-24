@@ -17,6 +17,23 @@ export function classifyUserCorrection(message) {
   return { kind: "correction", text };
 }
 
+// Bound on the events handed to auto-retain per turn: the newest ones;
+// earlier turns already offered the older ones.
+const RETAIN_EVENT_LIMIT = 200;
+
+// stdin for the reflect hook's retention stage (issue #718): the session id
+// plus the events retain.py's deepseek adapter reads. ASCII-escaped so the
+// hook's locale-decoded stdin read cannot mangle the text.
+export function retainPayload(session, events) {
+  const messages = (events || []).filter((e) =>
+    (e?.type === "user/message" && e.data?.source?.kind === "user") ||
+    (e?.type === "tool/result" && e.data?.error))
+    .slice(-RETAIN_EVENT_LIMIT);
+  return JSON.stringify({ session_id: session || "", messages })
+    .replace(/[\u0080-\uffff]/g,
+      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+}
+
 export function classifyToolOutcome(exec, result) {
   // Only immutable FINAL failures/denials are evidence; success is not.
   if (!result || result.isError !== true) return null;

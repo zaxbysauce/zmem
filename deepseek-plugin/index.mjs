@@ -5,14 +5,15 @@
 // nudge, compaction serialization, dispose drain. Fail-open everywhere.
 import fs from "node:fs";
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 const pathJoin = (...a) => a.join(path.sep).split(/[\/]+/).join(path.sep);
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
 import { noteRegistryFailure } from "./diagnostics.mjs";
-import { classifyUserCorrection, classifyToolOutcome } from "./capture.mjs";
+import { classifyUserCorrection, classifyToolOutcome, retainPayload }
+  from "./capture.mjs";
 import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
@@ -111,10 +112,11 @@ export function plugin(ctx, config = {}) {
     if (env === "1") return true;
     if (env === "0" || env) return env === "1";
     try {
-      const dataDir = process.env.ZMEM_DATA
+      const dataDir = (process.env.ZMEM_STORE
+        && path.dirname(process.env.ZMEM_STORE))
+        || process.env.ZMEM_DATA
         || process.env.ZCODE_PLUGIN_DATA
-        || process.env.CLAUDE_PLUGIN_DATA || "";
-      if (!dataDir) return false;
+        || process.env.CLAUDE_PLUGIN_DATA || pathJoin(homedir(), ".zmem");
       const cfg = JSON.parse(fs.readFileSync(
         pathJoin(dataDir, "config.json"), "utf8"));
       return cfg.auto_retain === true;
@@ -470,6 +472,20 @@ export function plugin(ctx, config = {}) {
     // NEVER issues a self-triggered followup/inject (no recursion by
     // construction).
     if (CAPTURE_OFF()) return;
+    // Auto-retain (issue #718) runs on every turn when enabled, like the
+    // other hosts' Stop: the reflect hook's retention stage reads the
+    // session events from stdin.
+    let reflected = false;
+    if (state.autoRetainEffective) {
+      try {
+        const { ident } = sessionOf(payload.agent);
+        await backend.runReflect(ident.session, ident.namespace, {
+          stdin: retainPayload(ident.session,
+            payload.agent.session.snapshotEvents()),
+        });
+        reflected = true;
+      } catch { /* fail-open */ }
+    }
     if (state.nudgeCount >= state.nudgeBound) return;
     try {
       // Drain this process's in-flight captures first: eligibility must
@@ -494,7 +510,9 @@ export function plugin(ctx, config = {}) {
       // exit status is fail-open by contract and not part of the claim.
       state.reflectHookRan = true;
       try {
-        await backend.runReflect(ident.session, ident.namespace);
+        if (!reflected) {
+          await backend.runReflect(ident.session, ident.namespace);
+        }
       } catch { /* fail-open */ }
       let once = false;
       // Host-managed tmpdir, never the process CWD: with no plugin-data
