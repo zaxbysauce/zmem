@@ -456,13 +456,15 @@ class test_parity(_Base):
         scale_a = Path(self.tmp) / "scale-a.sqlite"
         scale_b = Path(self.tmp) / "scale-b.sqlite"
         self._build_store(scale_a, seed_scale, "scale")
-        # COLD FIRST (PC-7a round 2): one un-warmed CLI call per leg,
-        # timed and printed IMMEDIATELY after each store is built, BEFORE
-        # any other recall touches these stores (the _leg parity calls
-        # and the warm loop below would warm them).
-        cold_a = self._cold_run(scale_a, "0")
+        # Time the first CLI calls on separate copies. The parity stores
+        # must still have their original telemetry when _leg snapshots them.
+        cold_store_a = Path(self.tmp) / "scale-cold-a.sqlite"
+        shutil.copyfile(scale_a, cold_store_a)
+        cold_a = self._cold_run(cold_store_a, "0")
         self._build_store(scale_b, seed_scale, "scale")
-        cold_b = self._cold_run(scale_b, "1")
+        cold_store_b = Path(self.tmp) / "scale-cold-b.sqlite"
+        shutil.copyfile(scale_b, cold_store_b)
+        cold_b = self._cold_run(cold_store_b, "1")
         print(f"[AC1] scale cold legacy={cold_a:.4f}s "
               f"optimized={cold_b:.4f}s")
         env_sa, ids_sa, d_sa, g_sa = self._leg(scale_a, "0")
