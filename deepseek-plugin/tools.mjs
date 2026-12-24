@@ -33,7 +33,7 @@ export const TOOL_SPECS = {
     write: true, op: "update",
   },
   zmem_supersede: {
-    description: "Supersede a memory with a replacement.",
+    description: "Supersede a memory, optionally storing replacement content.",
     parameters: { ...ID_PARAMS, content: STRING, namespace: STRING },
     write: true, op: "supersede",
   },
@@ -45,17 +45,17 @@ export const TOOL_SPECS = {
   zmem_recall: {
     description: "Query-aware memory recall.",
     parameters: { query: { ...STRING, required: true } },
-    write: false, cli: (a) => ["recall", "--query", a.query, "--json"],
+    write: false, cli: (a) => ["recall", ...backend.textOptionArgs("--query", a.query), "--json"],
   },
   zmem_search: {
     description: "Keyword memory search.",
     parameters: { query: { ...STRING, required: true } },
-    write: false, cli: (a) => ["search", "--query", a.query, "--json"],
+    write: false, cli: (a) => ["search", ...backend.textOptionArgs("--text", a.query), "--json"],
   },
   zmem_get: {
     description: "Fetch one memory by id.",
     parameters: ID_PARAMS,
-    write: false, cli: (a) => ["get", "--id", a.id, "--json"],
+    write: false, cli: (a) => ["get", "--id", a.id],
   },
   zmem_list: {
     description: "List memories in a namespace.",
@@ -84,9 +84,10 @@ export function registerTools(ctx, hooks = {}) {
       async execute(args) {
         if (spec.write) {
           const cleaned = { ...(args || {}) };
-          // The namespace default rides the resolved session namespace
-          // (identity()), never an implicit per-tool choice.
-          if (!cleaned.namespace) {
+          const op = spec.op === "supersede" && Object.hasOwn(cleaned, "content")
+            ? "update" : spec.op;
+          // The update engine inherits the target namespace when omitted.
+          if (!cleaned.namespace && op !== "update") {
             cleaned.namespace = process.env.ZMEM_NAMESPACE
               || "user:global";
           }
@@ -97,8 +98,7 @@ export function registerTools(ctx, hooks = {}) {
             // invisible to the recall lanes by design.
             cleaned.signal = "user";
           }
-          const argsJson = cleaned;
-          const enq = await backend.enqueueOp(spec.op, argsJson);
+          const enq = await backend.enqueueOp(op, cleaned);
           if (enq.code !== 0 || !enq.receipt || enq.receipt.ok !== true) {
             return {
               isError: true,
@@ -120,8 +120,7 @@ export function registerTools(ctx, hooks = {}) {
           }
           const flush = await backend.flushLocal();
           const receipts = (flush.receipts && flush.receipts.receipts) || [];
-          const mine = receipts.find(
-            (x) => x.op_id === enq.receipt.op_id) || receipts[0] || null;
+          const mine = receipts.find((x) => x.op_id === enq.receipt.op_id);
           if (flush.code !== 0 || !mine) {
             return {
               isError: true,
@@ -134,6 +133,16 @@ export function registerTools(ctx, hooks = {}) {
             };
           }
           hooks.onReceipt && hooks.onReceipt(mine);
+          if (mine.status !== "committed" && mine.status !== "duplicate") {
+            return {
+              isError: true,
+              error: {
+                message: "zmem local apply failed: " + (mine.error || mine.status),
+                info: { name, code: mine.error || "apply_failed" },
+              },
+              content: render(args, mine),
+            };
+          }
           if (name === "zmem_add") hooks.onCloseout && hooks.onCloseout(mine);
           return { value: mine, content: render(args, mine) };
         }
