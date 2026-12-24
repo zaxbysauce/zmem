@@ -172,13 +172,30 @@ class PromoteExpiryTest(T._TwoStoreCase):
         self.assertEqual(self._count(self.b, "memory"), 2)
         self.assertTrue(_side_rows(self.b)[expiring_id].startswith("metric/"))
 
+    def test_repromote_does_not_insert_an_expiry_already_in_the_destination(self):
+        expiring_id = self.a.add(NS, "setting pool size is 85", type_="state",
+                                 expiry_class="setting")
+        initial = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        existing = _side_rows(self.b)[expiring_id]
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER refuse_unneeded_expiry_write "
+                "BEFORE INSERT ON memory_expiry BEGIN "
+                "SELECT RAISE(ABORT, 'unexpected expiry insert'); END"
+            )
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry_skipped_existing=1", result.stdout)
+        self.assertEqual(_side_rows(self.b), {expiring_id: existing})
+
     def test_destination_record_wins_on_conflict(self):
-        """PRR-004: the re-promote must hit the REAL INSERT OR IGNORE
-        conflict branch (same destination id, differing source record) and
-        keep the destination's record. Stage the collision directly: seed
-        the destination side row for the source id via SQL (same shape the
-        writer produces), so the source record collides on the primary key
-        instead of being orphan-skipped."""
+        """Re-promote keeps an existing, different destination expiry.
+
+        Seed the same destination ID with a differing record, so this
+        exercises the same-parent skip rather than an orphan skip.
+        """
         sid = self.a.add(NS, "endpoint api host is example.internal",
                          type_="state", expiry_class="endpoint")
         src_rec = _side_rows(self.a)[sid]
@@ -193,9 +210,7 @@ class PromoteExpiryTest(T._TwoStoreCase):
         conn.close()
         r = self.b.run("promote-store", "--from", self.a.path)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # The summary must show a real conflict outcome: the source record
-        # hit INSERT OR IGNORE against an existing row (counted as an
-        # existing-skip, not a write).
+        # The summary distinguishes a destination record from a fresh copy.
         self.assertIn("memory_expiry_skipped_existing=1", r.stdout, r.stdout)
         self.assertNotIn("memory_expiry=1,", r.stdout)
         sides = _side_rows(self.b)

@@ -2280,18 +2280,22 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     if has_expiry_table and paired_expiries:
         # Repair existing live parents before duplicate selection, in either
         # source order. An expiry already present in the destination wins.
+        repair = None
         for row in rows:
             mid = row["id"]
             if (mid not in paired_expiries or mid in excluded_ids
                     or row.get("type") != "state" or row.get("superseded_at")):
                 continue
+            # This read avoids taking a write lock for an existing expiry.
+            # The insert still checks liveness and handles a concurrent winner.
+            if conn.execute(
+                "SELECT 1 FROM memory WHERE id=? AND type='state' "
+                f"AND superseded_at IS NULL {_DURABLE_KEEPER_FILTER}",
+                (mid,),
+            ).fetchone() is None:
+                continue
             if dry_run:
-                if conn.execute(
-                    "SELECT 1 FROM memory WHERE id=? AND type='state' "
-                    f"AND superseded_at IS NULL {_DURABLE_KEEPER_FILTER}",
-                    (mid,),
-                ).fetchone() is not None:
-                    planned_existing_expiries.add(mid)
+                planned_existing_expiries.add(mid)
                 continue
             record = paired_expiries[mid]
             # The parent check and insert share one statement. If another
@@ -2305,7 +2309,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             if repair.rowcount:
                 _store_generation.bump_mutation_generation(conn)
                 inserted_expiries.add(mid)
-        if not dry_run:
+        if repair is not None:
             _commit(conn)
 
     tallies: dict[str, int] = {}
@@ -2637,7 +2641,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     tallies[key] = tallies.get(key, 0) + 1
                     continue
                 live = conn.execute(
-                    "SELECT 1 FROM memory WHERE id=? AND type='state' "
+                    "SELECT EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) "
+                    "FROM memory WHERE id=? AND type='state' "
                     "AND superseded_at IS NULL", (src_mid,)).fetchone()
                 if live is None:
                     tallies["memory_expiry_orphan_skipped"] = \
@@ -2646,6 +2651,10 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 if src_mid in inserted_expiries:
                     tallies["memory_expiry"] = tallies.get("memory_expiry", 0) + 1
                     continue
+                if live[0]:
+                    tallies["memory_expiry_skipped_existing"] = \
+                        tallies.get("memory_expiry_skipped_existing", 0) + 1
+                    continue
                 try:
                     _cur = conn.execute(
                         "INSERT OR IGNORE INTO memory_expiry ("
@@ -2653,11 +2662,8 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                         + ", ".join("?" * len(common_ecols)) + ")",
                         tuple(erow[e_idx[c]] for c in common_ecols))
                     _commit(conn)
-                    # Feedback FB-10/PRR-016: count only rows the INSERT
-                    # actually wrote (rowcount 0 = the destination already
-                    # held the record); the dry-run projection splits the
-                    # same outcome as memory_expiry_would_skip, so both
-                    # modes report identical shapes.
+                    # A concurrent destination expiry can win after the
+                    # read above. Count only rows this insert actually wrote.
                     if _cur.rowcount:
                         tallies["memory_expiry"] = \
                             tallies.get("memory_expiry", 0) + 1
