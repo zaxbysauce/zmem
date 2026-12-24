@@ -44,6 +44,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -677,6 +678,69 @@ class test_feedback_regressions(_Base):
         self.assertEqual(negative_error.get("mode"), "merge")
         self.assertIn("positive", negative_error.get("error", ""))
         self.assertEqual(negative.stderr, "")
+
+    def test_positive_noop_restarts_once_with_negative_budget(self):
+        from storelib import fts_maintenance
+
+        budget = 1_000_000
+        merge_calls = []
+        real_conn = sqlite3.connect(str(self.store_path))
+
+        class _OneNoopMergeProbe:
+            """Turn the positive continuation into a no-op, then use real FTS."""
+
+            def __init__(self, conn):
+                self.conn = conn
+
+            @property
+            def in_transaction(self):
+                return self.conn.in_transaction
+
+            @property
+            def total_changes(self):
+                return self.conn.total_changes
+
+            def execute(self, sql, params=()):
+                if "VALUES('merge', ?)" in sql:
+                    merge_calls.append(params[0])
+                    if len(merge_calls) == 1:
+                        # Exercise the real total_changes no-op branch without
+                        # depending on a SQLite build's usermerge thresholds.
+                        return self.conn.execute("SELECT 1")
+                return self.conn.execute(sql, params)
+
+            def commit(self):
+                return self.conn.commit()
+
+            def rollback(self):
+                return self.conn.rollback()
+
+        real_segment_state = fts_maintenance._segment_state
+        segment_calls = 0
+
+        def pinned_merge_in_progress(conn):
+            nonlocal segment_calls
+            segment_calls += 1
+            if segment_calls <= 2:
+                # The first observation makes merge_slice issue +N. The
+                # second keeps multiple segments after its forced no-op.
+                return (3, True)
+            return real_segment_state(conn)
+
+        probe = _OneNoopMergeProbe(real_conn)
+        try:
+            with mock.patch.object(
+                    fts_maintenance, "_segment_state",
+                    side_effect=pinned_merge_in_progress):
+                receipt = fts_maintenance.merge_slice(probe, budget)
+            current = fts_maintenance.status(real_conn)
+        finally:
+            real_conn.close()
+
+        self.assertEqual(merge_calls, [budget, -budget])
+        self.assertGreaterEqual(receipt.get("merge_changes", 0), 2)
+        self.assertEqual(receipt.get("work_remaining"), "converged")
+        self.assertTrue(current.get("converged"))
 
 
 if __name__ == "__main__":

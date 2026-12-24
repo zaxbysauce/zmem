@@ -432,7 +432,7 @@ class test_parity(_Base):
         self._build_store(rep_a, seed_representative, "rep")
         self._build_store(rep_b, seed_representative, "rep")
         env_a, ids_a, d_a, g_a = self._leg(rep_a, "0")
-        env_b, ids_b, d_b, g_b = self._leg(rep_b, None)
+        env_b, ids_b, d_b, g_b = self._leg(rep_b, "1")
         self.assertTrue(ids_a,
                         "[AC1] representative fixture must return results")
         self.assertEqual(
