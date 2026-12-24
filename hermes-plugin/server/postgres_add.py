@@ -115,12 +115,18 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                     row = {**row, "embedding": None}
                 if need_opposition_rows:
                     notices.append({"id": row["id"], "content": row["content"]})
+                if expires is None:
+                    # Older databases omit the marker. Such a row cannot prove
+                    # it can preserve durable content, so keep it out of the fold.
+                    row = {**row, "projection": {
+                        **row["projection"], "expiring": row.get("expiring") is not False,
+                    }}
                 yield row
             if len(rows) < 16:
                 break
 
     plan = plan_add(candidates(), content=content, tags=tags, type_=type_, confidence=confidence,
-                    taint=taint, signal=signal, embedding=embedding)
+                    taint=taint, signal=signal, embedding=embedding, durable_keeper_only=expires is None)
     warnings.extend(plan["warnings"])
     changes, pairs = [], []
     mid = plan["keeper_id"]

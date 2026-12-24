@@ -924,8 +924,14 @@ against the same database and in this order.
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
-7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
-8. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
+7. `skills/memory/scripts/storelib/postgres_passive_add_expiry_v1.sql`
+8. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
+9. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
+
+Existing deployments with passive add installed can apply just the expiry
+migration. Until it is applied, the gateway inserts durable adds separately
+when candidate expiry is unknown. The migration preserves existing records
+and grants.
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
