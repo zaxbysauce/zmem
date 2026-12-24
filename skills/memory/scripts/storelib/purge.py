@@ -1489,20 +1489,23 @@ def _verify_needle_variants(needle: str) -> list[bytes]:
     return out
 
 
-def _sidecar_values(raw: bytes) -> str | None:
-    """The folded values of a JSON or JSON Lines sidecar, without its field
-    names; None when the file is not such a document."""
-    def load(text: str):
-        # Pairs, not a dict: a repeated name must not hide the first value.
-        return json.loads(
-            text, object_pairs_hook=lambda pairs: [v for _, v in pairs])
+def _sidecar_text(raw: bytes) -> tuple[str, str] | None:
+    """The folded (field names, values) of a JSON or JSON Lines sidecar, or
+    None when the file is not such a document."""
+    names: list[str] = []
+
+    def pairs(items):
+        # Not a dict: a repeated name must not hide the first value.
+        names.extend(name for name, _ in items)
+        return [value for _, value in items]
 
     try:
         text = raw.decode("utf-8")
         try:
-            stack = [load(text)]
+            stack = [json.loads(text, object_pairs_hook=pairs)]
         except ValueError:
-            stack = [load(line) for line in text.splitlines() if line.strip()]
+            stack = [json.loads(line, object_pairs_hook=pairs)
+                     for line in text.splitlines() if line.strip()]
     except (ValueError, RecursionError):
         return None
     values: list[str] = []
@@ -1512,15 +1515,15 @@ def _sidecar_values(raw: bytes) -> str | None:
             stack.extend(item)
         else:
             values.append(str(item))
-    return _ascii_fold("\n".join(values))
+    return _ascii_fold("\n".join(names)), _ascii_fold("\n".join(values))
 
 
 def _verify_ledgers_clean(
         data_dir: Path, needles: list[str],
         shared_words: frozenset[str] = frozenset()) -> dict[str, int]:
-    """Count needle bytes per delivery-state file. A single word that is only
-    a FIELD NAME of the sidecar format ("operation", "memory_id") is the
-    client's own vocabulary, not purged text (issue #711)."""
+    """Count needle bytes per delivery-state file. A shared word that a FIELD
+    NAME of the sidecar holds ("citation" in "citations") and no value holds
+    is the client's own vocabulary, not purged text (issue #711)."""
     residue: dict[str, int] = {}
     ops = data_dir / "ops"
     if not ops.is_dir():
@@ -1536,13 +1539,14 @@ def _verify_ledgers_clean(
             data = raw.lower()
             hits = [(n, c) for n, v in variants
                     if (c := data.count(v.lower()))]
-            values = (_sidecar_values(raw)
-                      if any(n in shared_words for n, _ in hits) else None)
+            text = (_sidecar_text(raw)
+                    if any(n in shared_words for n, _ in hits) else None)
             for n, c in hits:
-                if (values is None or n not in shared_words
-                        or n.lower() in values or _ascii_fold(n) in values):
-                    residue[str(path.name)] = (
-                        residue.get(str(path.name), 0) + c)
+                word = _ascii_fold(n)
+                if (n in shared_words and text is not None
+                        and word in text[0] and word not in text[1]):
+                    continue
+                residue[str(path.name)] = residue.get(str(path.name), 0) + c
     return residue
 
 
@@ -1951,7 +1955,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             failures: list[tuple[int, str]] = []
             try:
                 needles = _needles(conn, applied)
-            except sqlite3.Error as e:
+            except (sqlite3.Error, ValueError) as e:
                 needles = sorted(contents)
                 failures.append((6, "could not list the words to search for "
                                  "(%s); only whole texts were searched"
@@ -1965,7 +1969,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         try:
             residue, residue_places, explaining = compact_and_verify(
                 STORE_PATH, needles, shared_words)
-        except (sqlite3.Error, OSError) as e:
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
             residue = {}
             failures.append((6, "compaction step failed (%s); the purge is "
                              "incomplete - do NOT assume the content is gone"
