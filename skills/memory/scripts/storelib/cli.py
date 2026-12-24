@@ -5467,6 +5467,8 @@ def main():
             "  5  residue detected after compaction (store or ledger)\n"
             "  6  compaction or backup-scrub step failed\n"
             "  7  strict scrub found restore recovery directories\n"
+            "After the deletion every clean-up step runs; the code is that of\n"
+            "the first failure. Fix it, then run the same command again.\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",

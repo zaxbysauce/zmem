@@ -2868,8 +2868,13 @@ What one purge does:
 - records the ids in the `purged_id` deny-list so `ingest-jsonl` will not
   re-insert them from a peer export (child records referencing a purged id
   are skipped or blanked, never fatal);
-- if a post-commit compaction, ledger scrub, or snapshot scrub fails, a later
-  `purge --id` for the deny-listed id resumes the cleanup phases. The retry
+- if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
+  residue is found, the other cleanup phases still run (every ledger file and
+  every snapshot is tried). All failures are printed together and the exit
+  code is that of the first one. A later `purge --id` for the deny-listed id
+  repeats the cleanup phases. In snapshots it also covers the older versions
+  that the same run removed, and it compacts a snapshot that an earlier run
+  left without its rows. The retry
   derives its scrub needles from each surviving snapshot row, so it does not
   require the original plaintext as a command-line argument. A scrub retry
   never re-verifies the live store (the purged rows are absent, so no live
@@ -2909,16 +2914,30 @@ replacements — they supersede both the removal and the deny-list, so **re-run
 purge after either** (a restore's `prerestore-*` safety
 copy of the pre-restore store preserves the deny-list rows recorded between
 snapshot and restore, so the ids to re-purge are recoverable by SQL from that
-copy). Purge is also honest about a structural carve-out in the byte
+copy). The superseded `update_of` predecessors of a row are purged with it,
+in whatever namespace they are: a row that was moved leaves its older versions
+in the old namespace. A purge that touches more than one namespace prints them
+before it deletes, and `--json` lists them as `namespaces`. A predecessor that
+is still live is refused.
+Purge is also honest about a structural carve-out in the byte
 verification: memory content that is a substring of SQLite's own schema DDL
 text (contrived single-word contents like `namespace`) cannot be
-distinguished from schema bytes, so no needle is scanned for it. Surviving
+distinguished from schema bytes, so no needle is scanned for it. A whole copy
+of the purged text (also whitespace-collapsed or inside a JSON string) is
+always residue. A single word of it is not residue when every place that holds
+it is the schema text or a row that purge keeps (memory, evidence, entity,
+alias, belief head): `database` inside `databases` is shared vocabulary. The
+same word in any other table, or in the search index without a memory row that
+has it, is residue. A word that the credential detector recognises is never
+excused as part of a longer word. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
 successor, kept by design) are listed as WARNINGs in the summary. Exit **5**
 has two shapes: (a) residue detected after deletion — the deny-list rows are
-already recorded while content may remain: clean the named surface, then
-delete those rows from `purged_id` (or re-purge the surviving carrier) so
-peer imports stay denied only while content exists; (b) the delivery-state
+already recorded while content may remain: clean the named surface, then run
+the same command again. Do NOT delete the rows from `purged_id`: without them
+the second run is refused as an unknown id (exit 3) and a peer import can
+bring the content back. The second run no longer has the text, so it does not
+search the live store again, and it says so; (b) the delivery-state
 skew refusal (issue #322) — `<data>/ops` held delivery-state files from a
 family this client does not support, and the purge refused BEFORE touching
 the store: nothing was deleted, no `purged_id` rows exist, and the named
