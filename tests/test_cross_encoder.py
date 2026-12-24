@@ -1871,5 +1871,228 @@ class ManagedRerankBounds(unittest.TestCase):
             mp._deadline.reset(token)
 
 
+class TestKnowledgePointerRerank(unittest.TestCase):
+    QUERY = "How do I retain disposable Windows qualification evidence when hosted logs expire?"
+    SUMMARY = (
+        "Preserve disposable Windows qualification evidence by verifying the actual "
+        "checkout, retaining raw job logs and their digests, and recording only the "
+        "cleanup the job checked."
+    )
+
+    def setUp(self):
+        budget = mock.patch.dict(os.environ, ZMEM_CROSS_ENCODER_BUDGET_MS="250")
+        budget.start()
+        self.addCleanup(budget.stop)
+
+    def pointer(self, *, target="kb-system", summary=SUMMARY):
+        from storelib import knowledge, schema
+
+        return {
+            "id": "qualification-evidence",
+            "content": knowledge.build_payload(
+                target=target, key="release/omsat-windows-evidence",
+                version=1, full_sha256="a" * 64, summary=summary,
+                date="2025-01-01T00:00:00Z", verified=True,
+            ),
+            "source_ref": knowledge.make_source_ref(target, "release/omsat-windows-evidence"),
+            "type": knowledge.POINTER_TYPE,
+            "taint": knowledge.POINTER_TAINT,
+            "signal": "none",
+            "confidence": schema.SIGNAL_CONFIDENCE["none"],
+            "tags": knowledge.POINTER_TAG,
+        }
+
+    def test_omsat_100_projection_with_fixed_scores_in_both_scorer_paths(self):
+        from storelib import cross_encoder
+        import managed_provider
+
+        first = {"id": "runner-memory", "content": "Windows runner commit exhaustion during qualification."}
+        second = {"id": "build-memory", "content": "OMSAT Git build validation on a disposable Windows VM."}
+        pointer = self.pointer()
+        rows = [first, second, pointer]
+        original = [row.copy() for row in rows]
+
+        captured = []
+        logits = {first["content"]: -3.385878, second["content"]: -7.071478,
+                  pointer["content"]: -8.287581, self.SUMMARY: 6.815103}
+
+        def score(query, texts):
+            captured.append((query, texts))
+            return [logits[text] for text in texts]
+
+        def run(provider, role, pairs, *, deadline):
+            self.assertEqual(role, "rerank")
+            self.assertTrue(all(query == self.QUERY for query, _ in pairs))
+            return score(self.QUERY, [text for _, text in pairs])
+
+        for managed in (False, True):
+            with self.subTest(managed=managed), \
+                 mock.patch.object(cross_encoder, "_scorer_fn", None), \
+                 mock.patch.object(cross_encoder, "_local_scorer", return_value=score), \
+                 mock.patch.object(cross_encoder, "emit_reason") as reason, \
+                 mock.patch.object(managed_provider, "configured", return_value=object() if managed else None), \
+                 mock.patch.object(managed_provider, "run", side_effect=run):
+                captured.clear()
+                ranked = cross_encoder.maybe_rerank(self.QUERY, rows, clock=lambda: 0.0)
+                reason.assert_called_once_with("applied")
+                self.assertEqual([row["id"] for row in ranked], [pointer["id"], first["id"], second["id"]])
+                self.assertEqual(captured, [(self.QUERY, [first["content"], second["content"], self.SUMMARY])])
+                self.assertIs(ranked[0], pointer)
+                self.assertEqual(rows, original)
+
+    def test_derived_writer_tag_and_summary_are_independent_of_key_order(self):
+        from storelib import cross_encoder, knowledge, subject
+
+        summary = ("PR #742 " + "Review the archived job logs. " * 25)[:knowledge.MAX_SUMMARY_CHARS - 1] + "."
+        pointer = self.pointer(target="kb-team", summary=summary)
+        payload = json.loads(pointer["content"])
+        ordinary = {"content": "Better result for this query"}
+        scorer = mock.Mock(return_value=[0.0, 1.0])
+        for fields in (payload, dict(reversed(tuple(payload.items())))):
+            raw = json.dumps(fields)
+            tags = subject.derive_capture_identity(knowledge.POINTER_TAG, raw)
+            self.assertNotEqual(tags, knowledge.POINTER_TAG)
+            candidate = dict(pointer, content=raw, tags=tags)
+            with self.subTest(first_field=next(iter(fields))), \
+                 mock.patch.object(cross_encoder, "_scorer_fn", scorer):
+                scorer.reset_mock()
+                ranked = cross_encoder.maybe_rerank(self.QUERY, [candidate, ordinary], clock=lambda: 0.0)
+                scorer.assert_called_once_with(self.QUERY, [summary, ordinary["content"]])
+                self.assertIs(ranked[0], ordinary)
+                self.assertIs(ranked[1], candidate)
+                self.assertEqual(candidate["content"], raw)
+
+    def test_untrusted_pointers_use_raw_content_on_scorer_failure(self):
+        from contextlib import closing
+        import sqlite3
+        from storelib import cross_encoder, recall
+
+        pointer = self.pointer()
+        payload = json.loads(pointer["content"])
+        missing_summary = payload.copy()
+        del missing_summary["summary"]
+        rows = [
+            {"content": "ordinary memory"},
+            {"source_ref": pointer["source_ref"], "content": pointer["content"]},
+            dict(pointer, source_ref="knowledge:kb-system:release/other"),
+            dict(pointer, source_ref=pointer["source_ref"].replace("knowledge:", "KNOWLEDGE:")),
+            dict(pointer, type="lesson"),
+            dict(pointer, taint="untrusted"),
+            dict(pointer, signal="verified"),
+            dict(pointer, tags="untrusted-writer"),
+            dict(pointer, tags=pointer["tags"] + ",security_risk"),
+            dict(pointer, confidence=0.125),
+            dict(pointer, content="malformed pointer"),
+            dict(pointer, content=json.dumps(dict(payload, extra=True))),
+            dict(pointer, content=json.dumps(missing_summary)),
+            dict(pointer, content=json.dumps(dict(payload, summary=""))),
+            dict(pointer, content=json.dumps(dict(payload, verified=False))),
+        ]
+        for row in rows:
+            self.assertFalse(recall._verified_knowledge_hit(row), row)
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            incomplete = conn.execute("SELECT ? AS source_ref", (pointer["source_ref"],)).fetchone()
+            self.assertFalse(recall._verified_knowledge_hit(incomplete))
+        scorer = mock.Mock(side_effect=RuntimeError("scorer unavailable"))
+        with mock.patch.object(cross_encoder, "_scorer_fn", scorer):
+            self.assertIs(cross_encoder.maybe_rerank(self.QUERY, rows, clock=lambda: 0.0), rows)
+        scorer.assert_called_once_with(self.QUERY, [row["content"] for row in rows])
+
+    def test_placeholder_and_projection_error_are_independent(self):
+        from storelib import cross_encoder, knowledge
+
+        placeholder = "knowledge note release/omsat-windows-evidence"
+        pointer = self.pointer()
+        pointer["content"] = knowledge.build_payload(
+            target="kb-system", key="release/omsat-windows-evidence",
+            version=1, full_sha256="a" * 64, summary=placeholder,
+        )
+        bad = dict(pointer, id="bad-pointer", content="malformed pointer")
+        also_bad = dict(bad, id="other-bad-pointer")
+        verify = knowledge.parse_payload
+        for error in (RecursionError, ImportError):
+            def parse(content):
+                if content == bad["content"]:
+                    raise error("projection failed")
+                return verify(content)
+
+            scorer = mock.Mock(return_value=[0.0, -1.0, 1.0])
+            with self.subTest(error=error), \
+                 mock.patch.object(knowledge, "parse_payload", side_effect=parse), \
+                 mock.patch.object(cross_encoder, "_scorer_fn", scorer), \
+                 mock.patch.object(cross_encoder, "_emit_stderr") as diagnostic, \
+                 mock.patch.object(cross_encoder, "emit_reason") as reason:
+                self.assertEqual(cross_encoder.maybe_rerank(self.QUERY, [bad, also_bad, pointer], clock=lambda: 0.0),
+                                 [pointer, bad, also_bad])
+            diagnostic.assert_called_once_with("[zmem] cross-encoder warning=knowledge-projection-failed")
+            reason.assert_called_once_with("applied")
+            scorer.assert_called_once_with(self.QUERY, [bad["content"], also_bad["content"], placeholder])
+
+    def test_projection_time_counts_toward_budget(self):
+        from storelib import cross_encoder, knowledge
+
+        pointer = self.pointer()
+        elapsed = [0.0]
+        verify = knowledge.parse_payload
+
+        def parse(content):
+            elapsed[0] = 1.0
+            return verify(content)
+
+        rows = [{"content": "ordinary memory"}, pointer]
+        with mock.patch.dict(os.environ, ZMEM_CROSS_ENCODER_BUDGET_MS="250"), \
+             mock.patch.object(knowledge, "parse_payload", side_effect=parse), \
+             mock.patch.object(cross_encoder, "_scorer_fn", return_value=[0.0, 1.0]) as scorer, \
+             mock.patch.object(cross_encoder, "emit_reason") as reason:
+            self.assertIs(cross_encoder.maybe_rerank(self.QUERY, rows, clock=lambda: elapsed[0]), rows)
+        scorer.assert_not_called()
+        reason.assert_called_once_with("budget-exhausted")
+
+    def test_written_pointer_reaches_explicit_and_shadow_reranking(self):
+        from contextlib import closing
+        from storelib import cross_encoder, knowledge, recall, schema, write
+
+        namespace = "project:github.com/example/qualification-fixture"
+        competitor = "Windows qualification runner logs."
+        query = "qualification"
+        scorer = mock.Mock(side_effect=lambda _, texts: [text == self.SUMMARY for text in texts])
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, ZMEM_DATA=tmp, ZMEM_CROSS_ENCODER_SHADOW="1",
+                             ZMEM_CROSS_ENCODER_BUDGET_MS="10000", ZMEM_EMBED_PROFILE="minilm"), \
+             mock.patch.object(write, "_embeddings") as embeddings, \
+             mock.patch.object(cross_encoder, "_scorer_fn", scorer), \
+             closing(schema.connect_path(Path(tmp) / "store.sqlite")) as conn:
+            embeddings.is_available.return_value = False
+            schema.init_db(conn)
+            schema.migrate(conn)
+            pointer = knowledge.link_pointer(
+                conn, namespace=namespace, target="kb-system", key="release/omsat-windows-evidence",
+                version=1, full_sha256="a" * 64, summary=self.SUMMARY, expected_row_id=None,
+            )
+            fact_id = str(write.add_memory(conn, namespace=namespace, type_="fact",
+                                           content=competitor, signal="test"))
+            with mock.patch.object(schema, "require_embedding_space", return_value=None), \
+                 mock.patch.object(recall, "_embeddings") as model, \
+                 mock.patch.object(recall, "_vec_knn_in_namespace",
+                                   return_value=[(pointer["row_id"], 0.1), (fact_id, 0.1)]):
+                model.is_available.return_value = True
+                model.embed_text.return_value = b"query"
+                rows = recall.recall_memory(conn, query=query, namespace=namespace, hybrid=True,
+                                            no_mmr=True, no_bump=True, no_telemetry=True, cross_rerank=True,
+                                            link_hops=0, link_budget=0)
+            self.assertEqual(rows[0]["id"], pointer["row_id"])
+            stored = conn.execute("SELECT * FROM memory WHERE id=?", (pointer["row_id"],)).fetchone()
+            self.assertTrue(recall._verified_knowledge_hit(stored))
+            self.assertEqual(rows[0]["content"], stored["content"])
+            self.assertEqual(scorer.call_count, 1)
+            self.assertCountEqual(scorer.call_args.args[1], [self.SUMMARY, competitor])
+
+            shadow_rows = rows[::-1]
+            self.assertIs(recall.rerank_final_injection_set(query, shadow_rows), shadow_rows)
+            self.assertEqual(scorer.call_count, 2)
+            scorer.assert_called_with(query, [competitor, self.SUMMARY])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
