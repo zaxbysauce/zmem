@@ -2931,7 +2931,8 @@ same word in any other table, or in the search index without a memory row that
 has it, is residue. A word that the credential detector recognises is never
 excused as part of a longer word. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
-successor, kept by design) are listed as WARNINGs in the summary. Exit **5**
+successor, kept by design) are listed as WARNINGs in the summary, also when a
+clean-up step failed. Exit **5**
 has two shapes: (a) residue detected after deletion — the deny-list rows are
 already recorded while content may remain: clean the named surface, then run
 the same command again. Do NOT delete the rows from `purged_id`: without them

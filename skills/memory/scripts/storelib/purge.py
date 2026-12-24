@@ -1736,6 +1736,16 @@ def _check_restore_artifacts(
     return status
 
 
+def _print_warnings(warnings: list[str], stream) -> None:
+    for w in warnings[:20]:
+        print("[zmem] purge: WARNING - surviving %s still quotes "
+              "purged-content tokens (kept by design; remove it too "
+              "if that is not intended)" % w, file=stream)
+    if len(warnings) > 20:
+        print("[zmem] purge: WARNING - %d more: %s" % (
+            len(warnings) - 20, ", ".join(warnings[20:])), file=stream)
+
+
 def _report_failures(failures: list[tuple[int, str]]) -> int:
     """Print every failure of one run together; return the first exit code."""
     for _, message in failures:
@@ -2095,9 +2105,6 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                       "store-*/prerestore-* snapshots in %s" % bdir,
                       file=sys.stderr)
 
-        if failures:
-            return _report_failures(failures)
-
         # AC2-vs-AC3 tension made visible: survivors that still carry
         # purged-content tokens (mid-chain successors) are by design kept.
         # Round-3: sanctioned survivors outside the memory table (kept
@@ -2105,6 +2112,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         # design (AC4/AC5 negative controls); say so instead of silence. So
         # may a row that explained a shared word, and any row that holds a
         # purged credential as a whole word (which is never a needle).
+        # A failed run prints them too: only this run still has the words.
         needle_tok = set()
         for n in needles:
             needle_tok |= _tokens(n)
@@ -2116,23 +2124,30 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 continue
             if _tokens(s.get("content") or "") & needle_tok:
                 warnings.append("row " + s["id"])
-        conn2 = schema_mod.connect()
         try:
-            if credential_tok:
-                for r in conn2.execute("SELECT id, content FROM memory"):
-                    if _tokens(r["content"] or "") & credential_tok:
-                        warnings.append("row " + r["id"])
-            for r in conn2.execute("SELECT id, excerpt FROM evidence"):
-                if _tokens(r["excerpt"] or "") & needle_tok:
-                    warnings.append("evidence " + r["id"])
-            for r in conn2.execute("SELECT id, canonical_name FROM entity"):
-                if _tokens(r["canonical_name"] or "") & needle_tok:
-                    warnings.append("entity " + r["id"])
-        except sqlite3.Error:
-            pass
-        finally:
-            conn2.close()
+            conn2 = schema_mod.connect()
+            try:
+                for table, column, label, words in (
+                        ("memory", "content", "row ", credential_tok),
+                        ("evidence", "excerpt", "evidence ",
+                         needle_tok | credential_tok),
+                        ("entity", "canonical_name", "entity ",
+                         needle_tok | credential_tok)):
+                    if not words or not _table_exists(conn2, table):
+                        continue
+                    for r in conn2.execute(
+                            "SELECT id, %s FROM %s" % (column, table)):
+                        if _tokens(r[1] or "") & words:
+                            warnings.append(label + r[0])
+            finally:
+                conn2.close()
+        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+            failures.append((5, "could not list the kept rows that still "
+                             "quote the purged words (%s)" % _esc(e)))
         warnings = list(dict.fromkeys(warnings))
+        if failures:
+            _print_warnings(warnings, sys.stderr)
+            return _report_failures(failures)
 
         # A scrub retry has no live rows, so no live needles can be derived
         # and the byte-verify below would be vacuous — report that honestly
@@ -2196,13 +2211,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             for s in snapshots:
                 print("[zmem] purge: %s %s (%s)" % (
                     s["status"], s["snapshot"], s["detail"]))
-            for w in warnings[:20]:
-                print("[zmem] purge: WARNING - surviving %s still quotes "
-                      "purged-content tokens (kept by design; remove it too "
-                      "if that is not intended)" % w)
-            if len(warnings) > 20:
-                print("[zmem] purge: WARNING - %d more; --json lists them all"
-                      % (len(warnings) - 20))
+            _print_warnings(warnings, sys.stdout)
         return artifact_status
     finally:
         if c_token is not None:
