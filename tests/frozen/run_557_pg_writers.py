@@ -39,7 +39,7 @@ def run(owner, connect):
     try:
         for name in ("postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
                      "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql",
-                     "postgres_passive_add_v1.sql"):
+                     "postgres_passive_add_v1.sql", "postgres_passive_add_expiry_v1.sql"):
             owner.execute((SQL / name).read_text(encoding="utf-8"))
     except Exception:
         owner.execute("ROLLBACK")
