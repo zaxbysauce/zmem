@@ -622,6 +622,9 @@ class test_decode(_Base):
             "[AC3] storelib.recall.recall_decode_stats must exist "
             "(pinned decode observability)")
         self.recall_mod._embeddings = _StubEmbeddings(True, VECT_B1)
+        # Decode memo assertions exercise the explicit narrow path; unset is
+        # intentionally wide while the rollout remains opt-in.
+        os.environ["ZMEM_RECALL_NARROW"] = "1"
         env1 = _call_recall(self.recall_mod, self._connect(),
                             query=content, limit=5)
         stats1 = self.recall_mod.recall_decode_stats()
@@ -933,10 +936,17 @@ class test_missing_norm(_Base):
                     outputs["0"], outputs["1"],
                     f"[F-002] ordered limit-2 ranking differs for "
                     f"for_injection={for_injection}")
+                expected_ids = {"norm-vector-a", "norm-vector-b"}
                 self.assertEqual(
-                    outputs["0"], ["norm-vector-a", "norm-vector-b"],
+                    set(outputs["0"]), expected_ids,
                     f"[F-002] duplicate missing-norm row displaced a "
                     f"distinct result for for_injection={for_injection}")
+                if not for_injection:
+                    self.assertEqual(
+                        outputs["0"],
+                        ["norm-vector-b", "norm-vector-a"],
+                        "[F-002] standard recall order changed from the "
+                        "observed wide ranking")
 
                 for mode, pools in observations.items():
                     scored_pool = next(

@@ -159,8 +159,8 @@ remotely.
 `store.py fts-maintenance --preview --json` reports FTS size, free-page,
 journal, and reader-lock information from a read-only snapshot.
 `store.py fts-maintenance --status --json` reports structural convergence.
-Both commands leave the store unchanged
-and clean up any transient WAL snapshot sidecars.
+On a WAL store, both commands inspect a temporary private copy and leave
+the live database and its sidecars untouched.
 
 Use `store.py fts-maintenance --confirm --budget-pages N --json` with a
 positive `N` to run one bounded merge slice. The response reports pending work

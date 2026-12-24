@@ -53,6 +53,10 @@ class RecallFeedbackTests(unittest.TestCase):
             self.assertIsNotNone(hybrid)
             profile.assert_called_once_with()
             self.assertNotEqual(lexical["embed"], hybrid["embed"])
+            profile.return_value = "replacement-profile"
+            changed = recall_reuse.key_components(None, {"query": "example", "hybrid": True})
+            self.assertIsNotNone(changed)
+            self.assertNotEqual(hybrid["embed"], changed["embed"])
 
 
 if __name__ == "__main__":

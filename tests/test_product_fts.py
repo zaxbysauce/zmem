@@ -485,8 +485,11 @@ class test_feedback_regressions(_Base):
         self.assertEqual(proc_status.returncode, 0, proc_status.stderr[:400])
         status = self._env(proc_status, "F006", ["--status"])
         self.assertIs(status.get("converged"), True)
-        self.assertEqual(status.get("segments"), 0)
         self.assertEqual(status.get("work_remaining"), "converged")
+        proc_preview = self.run_fts(["--preview"], store_path=empty_path)
+        self.assertEqual(proc_preview.returncode, 0, proc_preview.stderr[:400])
+        preview = self._env(proc_preview, "F006", ["--preview"])
+        self.assertEqual(preview["index"].get("segments"), 0)
 
         proc_confirm = self.run_fts(
             ["--confirm", "--budget-pages", "1"], store_path=empty_path)
@@ -525,7 +528,12 @@ class test_feedback_regressions(_Base):
         self.assertEqual(initial_proc.returncode, 0, initial_proc.stderr[:400])
         initial = self._env(initial_proc, "F004", ["--status"])
         self.assertEqual(initial.get("work_remaining"), "pending")
-        self.assertGreater(initial.get("segments", 0), 1)
+        initial_preview_proc = self.run_fts(["--preview"], store_path=small_path)
+        self.assertEqual(initial_preview_proc.returncode, 0,
+                         initial_preview_proc.stderr[:400])
+        initial_preview = self._env(
+            initial_preview_proc, "F004", ["--preview"])
+        self.assertGreater(initial_preview["index"].get("segments", 0), 1)
 
         small_proc = self.run_fts(
             ["--confirm", "--budget-pages", "1"], store_path=small_path)

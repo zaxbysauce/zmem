@@ -6791,7 +6791,8 @@ def main():
                 lease = _acquire_writer_lease("fts-maintenance")
                 conn_fts = _connect_existing_store()
             else:
-                handle = open_readonly_snapshot(STORE_PATH, pin_snapshot=True)
+                handle = open_readonly_snapshot(
+                    STORE_PATH, pin_snapshot=True, copy_quiet_wal=True)
                 conn_fts = handle.conn
                 # Pin one coherent WAL-aware view before schema compatibility
                 # and FTS accounting issue their separate read statements.
