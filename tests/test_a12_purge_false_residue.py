@@ -82,13 +82,12 @@ def test_similar_word_in_backup():
 
 def test_sidecar_field_name():
     with purge_store() as box:
-        target = box.add("The zebraquux operation checklist")
-        kept = box.add("an unrelated note")
-        rows = [{"memory_id": kept, "operation": "git rebase"}]
-        obligations = _ops_file(box, "s.obligations", rows)
+        target = box.add("The zebraquux citation checklist")
+        document = {"receipts": [{"cited_ids": [], "citations": []}]}
+        receipts = _ops_file(box, "s.session-receipts", document)
         result = box.purge(target)
         assert result.returncode == 0, result.stderr
-        assert json.loads(obligations.read_text(encoding="utf-8")) == rows
+        assert json.loads(receipts.read_text(encoding="utf-8")) == document
 
 
 # -- the verdict: real residue -----------------------------------------------
@@ -156,14 +155,12 @@ def test_json_encoded_copy():
 
 def test_sidecar_value_is_residue():
     with purge_store() as box:
-        target = box.add("The zebraquux operation checklist")
-        kept = box.add("an unrelated note")
-        _ops_file(box, "s.obligations", [
-            {"memory_id": kept, "operation": "git rebase",
-             "generation": "the zebraquux copy"}])
+        target = box.add("The zebraquux citation checklist")
+        _ops_file(box, "s.session-receipts", {
+            "receipts": [{"citations": [], "status": "one citation here"}]})
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "s.obligations" in result.stderr
+        assert "s.session-receipts" in result.stderr
 
 
 # -- every clean-up step runs ------------------------------------------------
