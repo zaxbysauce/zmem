@@ -3096,11 +3096,18 @@ declining, because the shell cannot read the store-side config without one.
 Both retention verbs answer with `{"count":N,"ok":bool}` on stdout. `ok` is
 false on a partial write, a classify failure or an invalid override, so a
 caller can tell a successful no-op from a failure even though every hook path
-still exits 0.
+still exits 0. When `retain` receives no readable evidence row it adds
+`"reason":"no_readable_records"`, so that case differs from "nothing to keep".
+
+Candidates that `queue-clear` removes are remembered (up to 1000 ids per
+namespace, in `queue/<namespace>.handled`) and are not queued again. A queue
+file that cannot be read is left unchanged and the write is refused
+(`queue_unreadable`); a corrupt one is kept as `<name>.corrupt-<hex>`.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex
-`id`/`timestamp`/`role`/`content` records, ZCode
+rollout `response_item` user messages or flat
+`id`/`timestamp`/`role`/`content` records, DeepSeek session events, ZCode
 `event_id`/`ts`/`role`/`text` records, or a Hermes payload) into evidence rows
 stamped with the CLI provenance triple. Timestamps are accepted with or
 without millisecond precision and canonicalized to `...THH:MM:SSZ`.
