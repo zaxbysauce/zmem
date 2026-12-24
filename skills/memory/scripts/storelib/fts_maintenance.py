@@ -43,7 +43,9 @@ def _segment_state(conn: sqlite3.Connection) -> tuple[int, bool]:
     if row is None or not isinstance(row[0], (bytes, bytearray)):
         raise sqlite3.OperationalError("FTS5 structure record is unreadable")
     data = bytes(row[0])
-    if len(data) < 8:
+    # The empty-index structure record contains the four-byte version header
+    # and one byte each for the (zero) level, segment, and level-0 counts.
+    if len(data) < 7:
         raise sqlite3.OperationalError("FTS5 structure record is truncated")
 
     def read_varint(offset: int) -> tuple[int, int]:
@@ -129,9 +131,9 @@ def preview(conn: sqlite3.Connection) -> dict:
 
 def merge_slice(conn: sqlite3.Connection, budget_pages: int) -> dict:
     """Run one FTS5 merge slice and report total_changes-based work."""
-    if type(budget_pages) is not int or budget_pages == 0:
-        raise ValueError("budget_pages must be a non-zero integer")
-    budget = abs(budget_pages)
+    if type(budget_pages) is not int or budget_pages <= 0:
+        raise ValueError("budget_pages must be a positive integer")
+    budget = budget_pages
     if budget > 1_000_000:
         raise ValueError("budget_pages exceeds the maximum of 1000000")
     started = time.perf_counter()
@@ -141,16 +143,50 @@ def merge_slice(conn: sqlite3.Connection, budget_pages: int) -> dict:
         conn.execute("BEGIN IMMEDIATE")
     changes_before = conn.total_changes
     try:
-        _segments, merge_started = _segment_state(conn)
-        command_budget = budget if merge_started else -budget
-        conn.execute(
-            "INSERT INTO memory_fts(memory_fts, rank) VALUES('merge', ?)",
-            (command_budget,),
-        )
-        merge_changes = conn.total_changes - changes_before
-        if merge_changes < 0:
-            raise sqlite3.DatabaseError("FTS5 merge change counter regressed")
-        if merge_changes >= 2:
+        segments_before, merge_started = _segment_state(conn)
+        if segments_before <= 1 and not merge_started:
+            # A converged index, including a truly empty one, needs no FTS5
+            # command. In particular, do not turn status confirmation into a
+            # write just to receive a no-op counter.
+            merge_changes = 0
+            did_merge = False
+            segments_after = segments_before
+            merge_started_after = False
+        else:
+            command_budget = budget if merge_started else -budget
+            conn.execute(
+                "INSERT INTO memory_fts(memory_fts, rank) VALUES('merge', ?)",
+                (command_budget,),
+            )
+            merge_changes = conn.total_changes - changes_before
+            if merge_changes < 0:
+                raise sqlite3.DatabaseError(
+                    "FTS5 merge change counter regressed")
+            did_merge = merge_changes >= 2
+            segments_after, merge_started_after = _segment_state(conn)
+            # A positive FTS5 merge is eligible only when usermerge criteria
+            # are met or a prior merge is in progress. If it reports no work
+            # while multiple segments remain, re-kick once with -N: per FTS5
+            # semantics, a total_changes delta below two means the positive
+            # command did not merge any b-trees, so the retry does not spend
+            # the page budget twice. Both operations stay in this transaction.
+            if (command_budget > 0 and merge_changes < 2
+                    and segments_after > 1):
+                retry_changes_before = conn.total_changes
+                conn.execute(
+                    "INSERT INTO memory_fts(memory_fts, rank) VALUES('merge', ?)",
+                    (-budget,),
+                )
+                retry_changes = conn.total_changes - retry_changes_before
+                if retry_changes < 0:
+                    raise sqlite3.DatabaseError(
+                        "FTS5 merge change counter regressed")
+                # Keep the receipt tied to a single merge statement. Two
+                # separate no-op counters must never add up to reported work.
+                merge_changes = retry_changes
+                did_merge = did_merge or retry_changes >= 2
+                segments_after, merge_started_after = _segment_state(conn)
+        if did_merge:
             from storelib import generation
             generation.bump_mutation_generation(conn)
         if own_transaction:
@@ -160,7 +196,8 @@ def merge_slice(conn: sqlite3.Connection, budget_pages: int) -> dict:
             conn.rollback()
         raise
     after_bytes = _index_bytes(conn)
-    work_remaining = "converged" if merge_changes < 2 else "pending"
+    work_remaining = ("converged" if segments_after <= 1
+                      and not merge_started_after else "pending")
     return {
         "ok": True,
         "mode": "merge",
@@ -184,11 +221,12 @@ def status(conn: sqlite3.Connection) -> dict:
     active_bytes = _index_bytes(conn)
     file_size = _file_size(conn)
     segments, _merge_started = _segment_state(conn)
-    work_remaining = "converged" if segments == 1 else "pending"
+    work_remaining = ("converged" if segments <= 1 and not _merge_started
+                      else "pending")
     return {
         "ok": True,
         "mode": "status",
-        "converged": segments == 1,
+        "converged": segments <= 1 and not _merge_started,
         "active_index_bytes": active_bytes,
         "free_pages": free_pages,
         "file_size": file_size,

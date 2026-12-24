@@ -421,6 +421,32 @@ def parse_payload(content: str | None) -> dict | None:
     return fields
 
 
+def verified_writer_payload(row: sqlite3.Row | dict) -> dict | None:
+    """Return the payload only if the row matches the knowledge writer's trust fields."""
+    from storelib import schema, subject
+
+    try:
+        source_ref = row["source_ref"]
+        if (row["type"] != POINTER_TYPE or row["taint"] != POINTER_TAINT
+                or row["signal"] != "none"
+                or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
+                or not is_pointer_ref(source_ref)):
+            return None
+        content = row["content"]
+        tags = row["tags"]
+    except (KeyError, IndexError):
+        return None
+
+    payload = parse_payload(content)
+    if not (payload and payload["verified"] and payload["logical_id"] == source_ref):
+        return None
+
+    # Extra, mismatched and risk tags must not confer writer trust.
+    if tags == POINTER_TAG or tags == subject.derive_capture_identity(POINTER_TAG, content):
+        return payload
+    return None
+
+
 def demote_imported_payload(content: str | None) -> str | None:
     """Re-emit a parsed pointer payload with ``verified`` forced to false.
 

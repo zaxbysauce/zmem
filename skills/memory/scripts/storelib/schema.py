@@ -708,13 +708,15 @@ def _vec_knn_in_namespace(
     """Shared namespace-aware vec0 KNN for recall + dedup (issue #58, 3.1).
 
     Over-fetches ``max(k * overfetch, k + 1)`` from vec0, joins to ``memory``
-    to filter by ``namespace IN (...)`` (skipped when ``namespaces is None``)
-    and ``superseded_at IS NULL`` (always applied), and truncates to k. Each
-    returned tuple is ``(memory_id, distance)``, ordered by vec0 ascending
-    distance (closest first).
+    to filter by ``namespace IN (...)`` (skipped when ``namespaces is None``),
+    ``superseded_at IS NULL``, and a non-NULL primary ``memory.embedding``
+    (always applied). Requiring the primary blob keeps stale vec0 rows out of
+    recall and dedup until reembed restores both copies. The result truncates
+    to k. Each returned tuple is ``(memory_id, distance)``, ordered by vec0
+    ascending distance (closest first).
 
-    ``namespaces=None`` is the unscoped path (no namespace filter, but
-    ``superseded_at IS NULL`` is still applied). The caller decides whether
+    ``namespaces=None`` is unscoped (no namespace filter); the live-row and
+    non-NULL primary embedding filters remain. The caller decides whether
     ``None`` is meaningful — recall passes the per-tier expanded alias set;
     dedup passes a single namespace.
 
@@ -772,12 +774,16 @@ def _vec_knn_in_namespace(
         # distance`` after a JOIN against the vec0 virtual table raises
         # ``OperationalError: near "BY": syntax error`` (vec0 syntax
         # restriction). The caller iterates by the returned order.
+        # A cleared primary embedding marks a stale vec0 entry (for example,
+        # after consolidation when vec0 is unavailable on the connection).
+        # Keep it out of recall and dedup until reembed restores both copies.
         rows = conn.execute(
             "SELECT mv.memory_id AS memory_id, mv.distance AS distance "
             "FROM memory_vec mv "
             "JOIN memory m ON m.id = mv.memory_id "
             "WHERE mv.embedding MATCH ? AND k = ? "
-            "  AND m.superseded_at IS NULL"
+            "  AND m.superseded_at IS NULL "
+            "  AND m.embedding IS NOT NULL"
             + ns_clause,
             [embedding, raw_k, *ns_params],
         ).fetchall()

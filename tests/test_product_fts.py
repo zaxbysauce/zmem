@@ -28,8 +28,8 @@ Pinned CLI surface (frozen; the implementer must honor these):
   DISTINCT fields.
 
 fixtures: per-instance TemporaryDirectory; ZMEM_MODEL_AUTODOWNLOAD=0;
-journal_mode forced DELETE after init so file-byte assertions are
-deterministic.
+journal_mode is forced DELETE after init for deterministic file-byte checks,
+with an explicit WAL snapshot regression case.
 """
 
 from __future__ import annotations
@@ -120,9 +120,9 @@ class _Base(unittest.TestCase):
         return (rid, NS, "fact", content, "", "", "",
                 0.9, "test", TS, TS)
 
-    def run_fts(self, args, timeout=60):
+    def run_fts(self, args, timeout=60, store_path=None):
         env = dict(os.environ)
-        env["ZMEM_STORE"] = str(self.store_path)
+        env["ZMEM_STORE"] = str(store_path or self.store_path)
         env["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
         env.pop("ZMEM_RECALL_NARROW", None)
         argv = [sys.executable, "-X", "utf8",
@@ -467,6 +467,208 @@ class test_done(_Base):
             before, self._sizes(),
             f"[AC6] no new writes on an already complete plan: "
             f"{before} -> {self._sizes()}")
+
+
+class test_feedback_regressions(_Base):
+    """Budget, convergence, empty-store, and read-only feedback regressions."""
+
+    def test_empty_index_is_converged_and_confirm_does_not_write(self):
+        empty_path = Path(self.tmp) / "empty.sqlite"
+        conn = sqlite3.connect(str(empty_path))
+        try:
+            self._schema.init_db(conn)
+        finally:
+            conn.close()
+        before = empty_path.read_bytes()
+
+        proc_status = self.run_fts(["--status"], store_path=empty_path)
+        self.assertEqual(proc_status.returncode, 0, proc_status.stderr[:400])
+        status = self._env(proc_status, "F006", ["--status"])
+        self.assertIs(status.get("converged"), True)
+        self.assertEqual(status.get("segments"), 0)
+        self.assertEqual(status.get("work_remaining"), "converged")
+
+        proc_confirm = self.run_fts(
+            ["--confirm", "--budget-pages", "1"], store_path=empty_path)
+        self.assertEqual(proc_confirm.returncode, 0, proc_confirm.stderr[:400])
+        confirm = self._env(
+            proc_confirm, "F006", ["--confirm", "--budget-pages", "1"])
+        self.assertEqual(confirm.get("merge_changes"), 0)
+        self.assertEqual(confirm.get("work_remaining"), "converged")
+        self.assertEqual(
+            empty_path.read_bytes(), before,
+            "[F006] confirming an already converged empty index must not write")
+
+    def test_budget_is_falsifiable_and_interleaved_receipts_match_status(self):
+        conn = sqlite3.connect(str(self.store_path))
+        try:
+            # Separate commits create many real FTS5 segments and enough
+            # postings for a one-page budget to differ from an unbounded one.
+            for start in range(0, 2000, 25):
+                rows = []
+                for rid in range(start, start + 25):
+                    content = (f"{MATCH_TERM} budget-{rid} " +
+                               " ".join(f"budgettoken{rid}_{j}"
+                                         for j in range(40)))
+                    rows.append(self._row(f"budget-{rid}", content))
+                conn.executemany(INSERT_SQL, rows)
+                conn.commit()
+        finally:
+            conn.close()
+
+        small_path = Path(self.tmp) / "small-budget.sqlite"
+        large_path = Path(self.tmp) / "large-budget.sqlite"
+        shutil.copy2(self.store_path, small_path)
+        shutil.copy2(self.store_path, large_path)
+
+        initial_proc = self.run_fts(["--status"], store_path=small_path)
+        self.assertEqual(initial_proc.returncode, 0, initial_proc.stderr[:400])
+        initial = self._env(initial_proc, "F004", ["--status"])
+        self.assertEqual(initial.get("work_remaining"), "pending")
+        self.assertGreater(initial.get("segments", 0), 1)
+
+        small_proc = self.run_fts(
+            ["--confirm", "--budget-pages", "1"], store_path=small_path)
+        large_proc = self.run_fts(
+            ["--confirm", "--budget-pages", "1000000"],
+            store_path=large_path)
+        self.assertEqual(small_proc.returncode, 0, small_proc.stderr[:400])
+        self.assertEqual(large_proc.returncode, 0, large_proc.stderr[:400])
+        small = self._env(
+            small_proc, "F004", ["--confirm", "--budget-pages", "1"])
+        large = self._env(
+            large_proc, "F004", ["--confirm", "--budget-pages", "1000000"])
+        self.assertLess(small.get("merge_changes", 0),
+                        large.get("merge_changes", 0))
+        self.assertEqual(small.get("work_remaining"), "pending")
+        small_status_proc = self.run_fts(["--status"], store_path=small_path)
+        small_status = self._env(small_status_proc, "F001", ["--status"])
+        self.assertEqual(small_status.get("work_remaining"), "pending")
+
+        # Ordinary writes between slices must not make a receipt claim
+        # convergence while the same committed snapshot still has segments.
+        for cycle in range(6):
+            with sqlite3.connect(str(small_path)) as writer:
+                rows = [
+                    self._row(
+                        f"interleaved-{cycle}-{rid}",
+                        f"{MATCH_TERM} interleaved-{cycle}-{rid} "
+                        + " ".join(f"writer{cycle}_{rid}_{j}"
+                                   for j in range(12)))
+                    for rid in range(25)
+                ]
+                writer.executemany(INSERT_SQL, rows)
+                writer.commit()
+            proc = self.run_fts(
+                ["--confirm", "--budget-pages", "1"], store_path=small_path)
+            self.assertEqual(proc.returncode, 0, proc.stderr[:400])
+            receipt = self._env(
+                proc, "F001", ["--confirm", "--budget-pages", "1"])
+            status_proc = self.run_fts(["--status"], store_path=small_path)
+            self.assertEqual(status_proc.returncode, 0, status_proc.stderr[:400])
+            current = self._env(status_proc, "F001", ["--status"])
+            self.assertEqual(receipt.get("work_remaining"),
+                             current.get("work_remaining"))
+            self.assertEqual(current.get("converged"),
+                             receipt.get("work_remaining") == "converged")
+
+    def test_deleted_rows_converge_with_bounded_slices(self):
+        deleted_path = Path(self.tmp) / "deleted.sqlite"
+        shutil.copy2(self.store_path, deleted_path)
+        with sqlite3.connect(str(deleted_path)) as conn:
+            conn.execute("DELETE FROM memory")
+            conn.commit()
+
+        converged = False
+        for index in range(10):
+            proc = self.run_fts(
+                ["--confirm", "--budget-pages", "200"],
+                store_path=deleted_path)
+            self.assertEqual(proc.returncode, 0, proc.stderr[:400])
+            receipt = self._env(
+                proc, "F001", ["--confirm", "--budget-pages", "200"])
+            status_proc = self.run_fts(["--status"], store_path=deleted_path)
+            self.assertEqual(status_proc.returncode, 0, status_proc.stderr[:400])
+            status = self._env(status_proc, "F001", ["--status"])
+            self.assertEqual(receipt.get("work_remaining"),
+                             status.get("work_remaining"))
+            if status.get("converged") is True:
+                converged = True
+                break
+        self.assertTrue(converged, "[F001] deleted-row segments must converge")
+
+    def test_wal_preview_is_snapshot_based_and_leaves_no_store_sidecars(self):
+        wal_path = Path(self.tmp) / "quiet-wal.sqlite"
+        shutil.copy2(self.store_path, wal_path)
+        conn = sqlite3.connect(str(wal_path))
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+        finally:
+            conn.close()
+
+        before_db = wal_path.read_bytes()
+        before_sidecars = {
+            path.name for path in wal_path.parent.glob(wal_path.name + "-*")
+        }
+        proc = self.run_fts(["--preview"], store_path=wal_path)
+        self.assertEqual(proc.returncode, 0, proc.stderr[:400])
+        preview = self._env(proc, "F010", ["--preview"])
+        self.assertEqual(preview["readers"].get("journal_mode"), "wal")
+        self.assertEqual(wal_path.read_bytes(), before_db)
+        self.assertEqual(
+            {path.name for path in wal_path.parent.glob(wal_path.name + "-*")},
+            before_sidecars,
+            "[F010] preview must not leave WAL or shared-memory sidecars")
+
+        # A pinned read must stay internally consistent when a writer commits
+        # after the first read but before preview/status finish their queries.
+        snapshot_path = Path(self.tmp) / "snapshot-wal.sqlite"
+        shutil.copy2(self.store_path, snapshot_path)
+        writer = sqlite3.connect(str(snapshot_path))
+        handle = None
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute(INSERT_SQL, self._row("wal-before", "wal before"))
+            writer.commit()
+            from storelib.readonly import open_readonly
+            from storelib import fts_maintenance
+            handle = open_readonly(snapshot_path, pin_snapshot=True)
+            read_conn = handle.conn
+            read_conn.execute("BEGIN DEFERRED")
+            before_count = read_conn.execute(
+                "SELECT count(*) FROM memory_fts_docsize").fetchone()[0]
+            writer.execute(INSERT_SQL, self._row("wal-after", "wal after"))
+            writer.commit()
+            after_count = read_conn.execute(
+                "SELECT count(*) FROM memory_fts_docsize").fetchone()[0]
+            self.assertEqual(before_count, after_count)
+            self.assertTrue(fts_maintenance.preview(read_conn)["ok"])
+            self.assertTrue(fts_maintenance.status(read_conn)["ok"])
+        finally:
+            if handle is not None:
+                handle.close()
+            writer.close()
+
+    def test_busy_path_and_invalid_budget_use_json_error_envelopes(self):
+        missing = Path(self.tmp) / "busy-missing.sqlite"
+        proc = self.run_fts(
+            ["--confirm", "--budget-pages", "1"], store_path=missing)
+        self.assertEqual(proc.returncode, 2)
+        error = self._env(proc, "F008", ["--confirm", "--budget-pages", "1"])
+        self.assertIs(error.get("ok"), False)
+        self.assertEqual(error.get("mode"), "merge")
+        self.assertNotIn("busy", error)
+        self.assertEqual(proc.stderr, "")
+
+        negative = self.run_fts(["--confirm", "--budget-pages", "-1"])
+        self.assertEqual(negative.returncode, 2)
+        negative_error = self._env(
+            negative, "F013", ["--confirm", "--budget-pages", "-1"])
+        self.assertIs(negative_error.get("ok"), False)
+        self.assertEqual(negative_error.get("mode"), "merge")
+        self.assertIn("positive", negative_error.get("error", ""))
+        self.assertEqual(negative.stderr, "")
 
 
 if __name__ == "__main__":

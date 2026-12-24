@@ -234,7 +234,8 @@ def key_components(conn, call_kwargs: dict) -> dict | None:
             # PC-fix (AC3): the active embeddings profile is an INPUT to the
             # result (vector ranking). A profile swap with an identical query
             # must MISS the cache, never serve the prior profile's envelope.
-            "embed": _sha(_embeddings_profile_identity()),
+            "embed": _sha("lexical" if call_kwargs.get("hybrid") is False
+                          else _embeddings_profile_identity()),
         }
     except Exception:
         return None

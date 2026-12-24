@@ -379,9 +379,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
-- Recall defaults to a narrow candidate projection with batched embedding reads
-  and request-scoped decode reuse. Set `ZMEM_RECALL_NARROW=0` to use the legacy
-  wide path.
+- Set `ZMEM_RECALL_NARROW=1` to try scoped recall with a narrow candidate
+  projection, batched embedding reads, and request-scoped decode reuse. Recall
+  uses the wide path by default.
 - `store.py fts-maintenance --preview|--confirm|--status --json` provides
   read-only FTS state inspection and resumable, page-budgeted merge slices.
 
@@ -400,6 +400,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- Preserve SQLite memory expiry boundaries during consolidation and durable adds.
+  When a merge grows the keeper text, mark its embedding for rebuild even if
+  the connection cannot load sqlite-vec. Keep eligible merges available after
+  an empty contested override, and prevent a failed cluster from immediately
+  retrying under a lower-ranked keeper. (#716)
 
 - The Windows doctor UNC-path test fixture now fails closed instead of
   letting an unrecognized share root reach the real `os.stat` (#680).

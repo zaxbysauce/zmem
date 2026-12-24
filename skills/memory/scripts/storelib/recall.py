@@ -804,7 +804,7 @@ def recall_decode_stats() -> dict[str, int]:
 
 def _decode_vector(blob: bytes) -> tuple[float, ...] | None:
     """Decode one embedding BLOB, reusing only the active recall's memo."""
-    if os.environ.get("ZMEM_RECALL_NARROW") == "0":
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
         if not blob or len(blob) % 4:
             return None
         try:
@@ -847,9 +847,7 @@ def _cosine_blob(a: bytes | None, b: bytes | None) -> float | None:
     """
     if not a or not b or len(a) != len(b) or len(a) % 4:
         return None
-    if os.environ.get("ZMEM_RECALL_NARROW") != "0" and len(a) != len(b):
-        return None
-    if os.environ.get("ZMEM_RECALL_NARROW") == "0":
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
         try:
             va = struct.unpack(f"{len(a) // 4}f", a)
             vb = struct.unpack(f"{len(b) // 4}f", b)
@@ -916,7 +914,7 @@ def _fetch_embeddings_for_ids(
     """
     if not ids:
         return {}
-    if os.environ.get("ZMEM_RECALL_NARROW") == "0":
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
         try:
             ph = ",".join("?" * len(ids))
             rows = conn.execute(
@@ -1011,10 +1009,10 @@ def _mmr_order(
     return selected
 
 def _hydrate_content(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
-    """Load content only for rows that have crossed the candidate cut."""
+    """Load candidate content, failing if it cannot be read completely."""
     if not ids:
         return {}
-    if os.environ.get("ZMEM_RECALL_NARROW") == "0":
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
         return {}
     memo = _RECALL_REQUEST_MEMO.get()
     cached: dict[str, str] = {}
@@ -1026,41 +1024,34 @@ def _hydrate_content(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]
             return cached
         ids = missing
     content: dict[str, str] = {}
-    try:
-        for start in range(0, len(ids), 500):
-            chunk = ids[start:start + 500]
-            placeholders = ",".join("?" for _ in chunk)
-            rows = conn.execute(
-                f"SELECT id, content FROM memory WHERE id IN ({placeholders})",
-                chunk,
-            ).fetchall()
-            content.update({row["id"]: row["content"] or "" for row in rows})
-    except sqlite3.Error:
-        out = dict(cached)
-        out.update({mid: content.get(mid, "") for mid in ids})
-        return out
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, content FROM memory WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        content.update({row["id"]: row["content"] or "" for row in rows})
+    # A row removed between candidate selection and hydration must not be
+    # treated as empty content and passed to content-based classification.
+    if any(mid not in content for mid in ids):
+        raise RuntimeError("recall content disappeared during hydration")
     if memo is not None:
         memo["contents"].update(content)
-        # PC-fix (AC1 parity): the returned map must cover EVERY requested
-        # id — cached entries included. Returning only the freshly fetched
-        # `missing` subset silently blanked rows whose content the request
-        # memo already held (the probe proved exactly one such row lost its
-        # content at the final hydration).
-        out = dict(cached)
-        for mid in ids:
-            out[mid] = memo["contents"].get(mid, "")
-        return out
+        cached.update(content)
+        return cached
     return content
 
 
 def _hydrate_scored_content(conn: sqlite3.Connection,
                             scored: list[tuple[float, dict]]) -> None:
-    """Hydrate content at the single choke point for materialized rows."""
-    if not scored or os.environ.get("ZMEM_RECALL_NARROW") == "0":
+    """Hydrate deferred content without rereading already materialized rows."""
+    if not scored or os.environ.get("ZMEM_RECALL_NARROW") != "1":
         return
-    content_by_id = _hydrate_content(conn, [item["id"] for _, item in scored])
-    for _, item in scored:
-        item["content"] = content_by_id.get(item["id"], "")
+    deferred = [item for _, item in scored if item.get("content") is None]
+    content_by_id = _hydrate_content(conn, [item["id"] for item in deferred])
+    for item in deferred:
+        item["content"] = content_by_id[item["id"]]
 
 
 def _embeddings_profile_identity() -> str:
@@ -1128,21 +1119,9 @@ _KNOWLEDGE_MIN_COSINE = 0.25
 
 def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
     """Only the knowledge writer's live, verified reference can cross the default floor."""
-    from storelib import knowledge, schema, subject
+    from storelib.knowledge import verified_writer_payload
 
-    if (row["type"] != knowledge.POINTER_TYPE
-            or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
-            or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
-            or not knowledge.is_pointer_ref(row["source_ref"])):
-        return False
-    payload = knowledge.parse_payload(row["content"])
-    if not (payload and payload["verified"] and payload["logical_id"] == row["source_ref"]):
-        return False
-    # Accept a plain structural tag or exactly what the writer inferred from
-    # this payload. Extra, mismatched and risk tags must not cross the floor.
-    return row["tags"] == knowledge.POINTER_TAG or row["tags"] == subject.derive_capture_identity(
-        knowledge.POINTER_TAG, row["content"]
-    )
+    return verified_writer_payload(row) is not None
 
 
 # RF-fix (byte golden): the expansion rows' dicts preserve the SELECT
@@ -1195,7 +1174,7 @@ def _fetch_by_ids(
     as_of_clause, as_of_params = _as_of_temporal_predicate(as_of)
     params.extend(as_of_params)
     live_clause = "" if as_of else "AND superseded_at IS NULL"
-    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") != "0"
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
     if narrow:
         projection = _NARROW_FETCH_COLUMNS
         content_projection = "NULL AS content"
@@ -1811,7 +1790,7 @@ def _recall_one_tier(
     additionally carries ``_lanes`` (per-lane diagnostic numbers). Default
     False keeps every production envelope free of the extra dict.
     """
-    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") != "0"
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
     terms = [t for t in re.split(r"\s+", query.strip()) if t]
     # Query hygiene (#112): the MATCH is built from the NORMALIZED term list
     # (stop words, dupes, degenerate prefix wildcards and unbounded term
@@ -2559,9 +2538,12 @@ def _recall_one_tier(
             conn, scored, limit=limit,
             now_iso=_epoch_to_inject_iso(now_epoch), acc=expiry_acc)
     if mmr and limit > 1 and len(scored) > 1:
-        fallback_rows = [pair for pair in scored[:limit]
-                         if not pair[1].get("content_norm")]
-        if not coverage_for_injection and not any(row_embedding_map.values()):
+        # MMR compares the whole candidate pool, including rows beyond the
+        # output limit. A missing norm needs content for Jaccard whenever a
+        # pair cannot use embeddings, regardless of recall lane or backend.
+        if narrow and MMR_LAMBDA < 1.0:
+            fallback_rows = [pair for pair in scored
+                             if not norm_map.get(pair[1]["id"])]
             _hydrate_scored_content(conn, fallback_rows)
         emb_map = _fetch_embeddings_for_ids(
             conn, [item["id"] for _score, item in scored]
@@ -4628,7 +4610,7 @@ def _recall_memory_impl(
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
                 diagnostics=diagnostic_run,
-                _narrow=(os.environ.get("ZMEM_RECALL_NARROW") != "0"),
+                _narrow=(os.environ.get("ZMEM_RECALL_NARROW") == "1"),
             )
 
     global_scored: list[tuple[float, dict]] = []
@@ -4649,7 +4631,8 @@ def _recall_memory_impl(
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
                 diagnostics=diagnostic_run,
-                _narrow=(os.environ.get("ZMEM_RECALL_NARROW") != "0" and not do_global),
+                # Global-tier recall deliberately keeps the wide reader.
+                _narrow=False,
             )
 
     # Issue #235: the user:global tier floor.  The selector threads the
@@ -4778,7 +4761,7 @@ def _recall_memory_impl(
                 omitted += 1
         results = kept_rows
 
-    if (os.environ.get("ZMEM_RECALL_NARROW") != "0" and not for_injection
+    if (os.environ.get("ZMEM_RECALL_NARROW") == "1" and not for_injection
             and scopes is None):
         # Candidate rows were hydrated at tier cuts; retain this final-chosen
         # hydration for cross-tier/merge arrivals only.
@@ -6364,7 +6347,7 @@ def _recent_one_tier(
         order_clause = "ingestion_ts DESC, id"
     else:
         order_clause = "ingestion_ts DESC, rowid DESC"
-    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") != "0"
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
     projection = _RECENT_NARROW_COLUMNS if narrow else (
         "rowid, id, namespace, type, content, tags, source_ref, source_hash, "
         "confidence, signal, valid_from, ingestion_ts, last_retrieved, "
@@ -6654,7 +6637,7 @@ def _recent_memory_impl(
                 project_rows.append(r)
                 seen.add(r["id"])
 
-    if os.environ.get("ZMEM_RECALL_NARROW") != "0":
+    if os.environ.get("ZMEM_RECALL_NARROW") == "1":
         _hydrate_scored_content(conn, [(0.0, row) for row in project_rows])
         # PC-fix (recent-path crash): the coder copied the recall impl's
         # hydration block verbatim, including its `cross_scored` reference —

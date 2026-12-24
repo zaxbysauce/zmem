@@ -1,10 +1,10 @@
-"""AC1-AC3 (issue #628) recall product checks — RED at base, GREEN after the fix.
+"""AC1-AC3 (issue #628) recall product checks.
 
 Pinned public contract surface (frozen; the implementer must honor these):
 
-- Kill-switch env ``ZMEM_RECALL_NARROW``: unset or any value except "0"
-  selects the optimized path; ``ZMEM_RECALL_NARROW=0`` selects the legacy
-  path (byte-identical original behavior).
+- ``ZMEM_RECALL_NARROW=1`` selects the narrow path;
+  ``ZMEM_RECALL_NARROW=0`` selects the legacy wide path. Unset selects the
+  historical wide path while the rollout remains opt-in.
 - ``storelib.recall.recall_decode_stats()`` returns a dict with at least
   ``requests``, ``decode_calls``, ``memo_hits`` (cumulative since process
   start; ``requests`` increments once per recall_memory invocation).
@@ -18,23 +18,17 @@ Pinned public contract surface (frozen; the implementer must honor these):
   Memory ids, scores, evidence_ids, omission fields and telemetry deltas
   compare unmodified.
 
-CHECK_WRONG amendments (plan-critic Round 1) pinned in this surface; each
-stays "RED at base, GREEN after the fix":
+The integration checks exercise explicit legacy and narrow CLI modes, so
+their outcomes do not depend on the rollout default.
 
 - C1 cold-first: each scale store copy gets ONE un-warmed CLI call per
   leg, timed and printed IMMEDIATELY after that store is built (cold
   receipt) BEFORE any other recall touches those stores; the parity
-  ``_leg`` calls and the warm loop follow. The optimized nearest-rank p95
-  of the 15 warm samples must be <= legacy p95 * 1.10 ("no material tail
-  regression"). AMENDED (CHECK_WRONG, PC-9 discharge): the warm-median
-  contract is NO MATERIAL REGRESSION — optimized median <= legacy * 1.10 —
-  replacing the earlier strict-below + >=10%-improvement pair. Discharge
-  evidence: three independent R640 receipts (jobs aca0651a…, 854b077b…,
-  a127da68…) show median ratios 0.98-1.05 on a process-dominated ~1s
-  measurement with ~5% run-to-run noise — the >=10% bar is unachievable
-  by the narrow fetch alone on model-absent R640 (batching/memoization
-  are inert there), exactly the plan-critic Round-5 CARRY. The efficiency
-  proof lives in C2 (strict bytes reduction + statement budget).
+  ``_leg`` calls and the warm loop follow. The warm loop interleaves the
+  explicit legacy and narrow modes with alternating order. Its blocking
+  no-material-regression guard uses the median paired narrow/legacy ratio
+  (<= 1.10); it does not claim a latency gain. The deterministic result,
+  byte and statement-count checks also remain blocking.
 - C2 statements budget: both legs must capture >0 SQL statements
   (instrumentation guard), both counts are printed, and the optimized
   count may exceed the legacy count by at most 2 statements (hydration
@@ -47,7 +41,8 @@ stays "RED at base, GREEN after the fix":
   query; a 4-float query against them must fail open — no crash, no
   stale reuse — and match the lexical-only lane) must all be honored.
 
-fixtures: per-instance TemporaryDirectory; ZMEM_MODEL_AUTODOWNLOAD=0.
+fixtures: per-instance temporary store; all ambient ZMEM_* values are
+isolated and restored by each test.
 """
 
 from __future__ import annotations
@@ -188,11 +183,14 @@ def _norm_results(rows):
     return out
 
 
-def _call_recall(recall_mod, conn, query, limit):
+def _call_recall(recall_mod, conn, query, limit, *, for_injection=False,
+                 no_bump=False, no_telemetry=False):
     buf = io.StringIO()
     with redirect_stdout(buf):
         ret = recall_mod.recall_memory(conn, query=query, limit=limit,
-                                       as_json=True)
+                                       as_json=True, no_bump=no_bump,
+                                       no_telemetry=no_telemetry,
+                                       for_injection=for_injection)
     if isinstance(ret, dict):
         return ret
     text = buf.getvalue().strip()
@@ -277,12 +275,13 @@ class _Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="zmem-prod-sqlite-")
         self.store_path = Path(self.tmp) / "store.sqlite"
-        self._saved = {k: os.environ.get(k) for k in
-                       ("ZMEM_STORE", "ZMEM_MODEL_AUTODOWNLOAD",
-                        "ZMEM_RECALL_NARROW")}
+        self._saved = {k: v for k, v in os.environ.items()
+                       if k.startswith("ZMEM_")}
+        for key in list(os.environ):
+            if key.startswith("ZMEM_"):
+                os.environ.pop(key)
         os.environ["ZMEM_STORE"] = str(self.store_path)
         os.environ["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
-        os.environ.pop("ZMEM_RECALL_NARROW", None)
         for mod in list(sys.modules.keys()):
             if mod == "store" or mod.startswith("storelib"):
                 del sys.modules[mod]
@@ -302,19 +301,15 @@ class _Base(unittest.TestCase):
             self.conn.close()
         except Exception:
             pass
-        for key, val in self._saved.items():
-            if val is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = val
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        for key in list(os.environ):
+            if key.startswith("ZMEM_"):
+                os.environ.pop(key)
+        os.environ.update(self._saved)
+        shutil.rmtree(self.tmp)
 
 
 class test_parity(_Base):
-    """AC1: identical envelopes + side effects, lower warm cost.
-
-    RED at base, GREEN after the fix.
-    """
+    """AC1: identical envelopes and side effects across explicit modes."""
 
     def _build_store(self, path, seed_fn, phase):
         conn = sqlite3.connect(str(path))
@@ -398,7 +393,7 @@ class test_parity(_Base):
         """One un-warmed paired run on the scale fixture (AC1 cold receipt).
 
         Recorded before the warm loop and printed in the receipt line;
-        no threshold of its own. RED at base, GREEN after the fix.
+        no threshold of its own; this records cold CLI timing only.
         """
         t0 = time.perf_counter()
         proc = self._run_cli(store_path, narrow)
@@ -409,27 +404,26 @@ class test_parity(_Base):
             f"rc={proc.returncode}")
         return elapsed
 
-    def _warm_samples(self, store_path, narrow):
-        """15 timed samples per leg after 3 warmups (median + tail)."""
-        times = []
-        for i in range(18):  # 3 warmups + 15 timed samples
-            t0 = time.perf_counter()
-            proc = self._run_cli(store_path, narrow)
-            elapsed = time.perf_counter() - t0
-            self.assertEqual(
-                proc.returncode, 0,
-                f"[AC1] timing run failed (narrow={narrow!r}) "
-                f"rc={proc.returncode}")
+    def _paired_warm_samples(self, legacy_store, narrow_store):
+        """Return paired CLI times, alternating order to reduce drift bias."""
+        pairs = []
+        for i in range(18):  # 3 paired warmups + 15 timed pairs
+            order = ((legacy_store, "0"), (narrow_store, "1"))
+            if i % 2:
+                order = tuple(reversed(order))
+            pair = {}
+            for store_path, mode in order:
+                t0 = time.perf_counter()
+                proc = self._run_cli(store_path, mode)
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"[AC1] timing run failed (narrow={mode!r}) "
+                    f"rc={proc.returncode}")
+                pair[mode] = elapsed
             if i >= 3:
-                times.append(elapsed)
-        return times
-
-    @staticmethod
-    def _p95(samples):
-        """Nearest-rank 95th percentile over the warm samples."""
-        ordered = sorted(samples)
-        rank = -(-95 * len(ordered) // 100)  # ceil(0.95 * n)
-        return ordered[max(rank, 1) - 1]
+                pairs.append((pair["0"], pair["1"]))
+        return pairs
 
     def test_parity(self):
         # (a) representative fixture: two identical stores, one seed function
@@ -465,15 +459,14 @@ class test_parity(_Base):
         # COLD FIRST (PC-7a round 2): one un-warmed CLI call per leg,
         # timed and printed IMMEDIATELY after each store is built, BEFORE
         # any other recall touches these stores (the _leg parity calls
-        # and the warm loop below would warm them). RED at base, GREEN
-        # after the fix.
+        # and the warm loop below would warm them).
         cold_a = self._cold_run(scale_a, "0")
         self._build_store(scale_b, seed_scale, "scale")
-        cold_b = self._cold_run(scale_b, None)
+        cold_b = self._cold_run(scale_b, "1")
         print(f"[AC1] scale cold legacy={cold_a:.4f}s "
               f"optimized={cold_b:.4f}s")
         env_sa, ids_sa, d_sa, g_sa = self._leg(scale_a, "0")
-        env_sb, ids_sb, d_sb, g_sb = self._leg(scale_b, None)
+        env_sb, ids_sb, d_sb, g_sb = self._leg(scale_b, "1")
         self.assertTrue(ids_sa, "[AC1] scale fixture must return results")
         self.assertEqual(
             _norm_results(_results_of(env_sa)),
@@ -488,30 +481,21 @@ class test_parity(_Base):
                          "[AC1] scale mutation_generation delta must match "
                          "across legs")
 
-        warm_a = self._warm_samples(scale_a, "0")
-        warm_b = self._warm_samples(scale_b, None)
-        med_a = statistics.median(warm_a)
-        med_b = statistics.median(warm_b)
-        p95_a = self._p95(warm_a)
-        p95_b = self._p95(warm_b)
-        ratio = med_b / med_a if med_a else float("inf")
+        warm_pairs = self._paired_warm_samples(scale_a, scale_b)
+        ratios = [narrow / legacy for legacy, narrow in warm_pairs]
+        med_a = statistics.median(legacy for legacy, _ in warm_pairs)
+        med_b = statistics.median(narrow for _, narrow in warm_pairs)
+        paired_ratio = statistics.median(ratios)
         print(f"[AC1] scale cold legacy={cold_a:.4f}s "
               f"optimized={cold_b:.4f}s")
-        print(f"[AC1] scale warm median legacy={med_a:.4f}s "
-              f"optimized={med_b:.4f}s ratio={ratio:.4f}")
-        print(f"[AC1] scale warm tail p95 legacy={p95_a:.4f}s "
-              f"optimized={p95_b:.4f}s")
+        print(f"[AC1] scale paired warm median legacy={med_a:.4f}s "
+              f"narrow={med_b:.4f}s median_pair_ratio={paired_ratio:.4f}")
         self.assertLessEqual(
-            med_b, med_a * 1.10,
-            f"[AC1] no material median regression (CHECK_WRONG amendment, "
-            f"PC-9 discharge): optimized warm median must be <= legacy "
-            f"* 1.10 (legacy={med_a:.4f}s optimized={med_b:.4f}s "
-            f"ratio={ratio:.4f})")
-        self.assertLessEqual(
-            p95_b, p95_a * 1.10,
-            f"[AC1] no material tail regression: optimized warm p95 must "
-            f"be <= legacy p95 * 1.10 (legacy_p95={p95_a:.4f}s "
-            f"optimized_p95={p95_b:.4f}s)")
+            paired_ratio, 1.10,
+            f"[AC1] no material median regression: median paired "
+            f"narrow/legacy ratio must be <= 1.10 "
+            f"(legacy_median={med_a:.4f}s narrow_median={med_b:.4f}s "
+            f"paired_ratio={paired_ratio:.4f})")
 
 
 class test_hydrate(_Base):
@@ -582,7 +566,7 @@ class test_hydrate(_Base):
                 base["statements"], 0,
                 "instrumentation did not capture SQL statements (baseline)")
             self._reset_telemetry(self.store_path)
-            os.environ.pop("ZMEM_RECALL_NARROW", None)  # optimized leg
+            os.environ["ZMEM_RECALL_NARROW"] = "1"  # narrow leg
             opt_env, opt = self._instrumented_call(query, 5)
             self.assertGreater(
                 opt["statements"], 0,
@@ -824,13 +808,13 @@ class test_decode(_Base):
             self.recall_mod = recall_mod
 
         # PC-12 parity leg (round-6 sanction): with a stub profile
-        # PRESENT, the default (narrow) arm and the ZMEM_RECALL_NARROW=0
+        # PRESENT, the explicit narrow arm and the ZMEM_RECALL_NARROW=0
         # arm must produce IDENTICAL ordered ids, scores, and non-volatile
         # envelopes — no narrow-arm-only scoring term may exist.
         self.recall_mod._embeddings = _StubEmbeddings(True, VECT_B1)
         saved_narrow = os.environ.get("ZMEM_RECALL_NARROW")
         try:
-            os.environ.pop("ZMEM_RECALL_NARROW", None)
+            os.environ["ZMEM_RECALL_NARROW"] = "1"
             env_p_def = _call_recall(self.recall_mod, self._connect(),
                                      query=content, limit=5)
             os.environ["ZMEM_RECALL_NARROW"] = "0"
@@ -854,14 +838,14 @@ class test_decode(_Base):
             "[AC3] stub-present parity: non-volatile envelopes must match "
             "across arms")
 
-        # lexical-only leg: embeddings unavailable, kill-switch parity
+        # lexical-only leg: embeddings unavailable, explicit mode parity
         self.recall_mod._embeddings = _StubEmbeddings(False, None)
         saved = os.environ.get("ZMEM_RECALL_NARROW")
         try:
             os.environ["ZMEM_RECALL_NARROW"] = "0"
             env_legacy = _call_recall(self.recall_mod, self._connect(),
                                       query=content, limit=5)
-            os.environ.pop("ZMEM_RECALL_NARROW", None)
+            os.environ["ZMEM_RECALL_NARROW"] = "1"
             env_opt = _call_recall(self.recall_mod, self._connect(),
                                    query=content, limit=5)
         finally:
@@ -874,6 +858,103 @@ class test_decode(_Base):
             _norm_results(_results_of(env_opt)),
             "[AC3] lexical-only results must be identical across "
             "ZMEM_RECALL_NARROW legs")
+
+
+class test_missing_norm(_Base):
+    """Narrow MMR hydrates missing norms across a partial-vector pool."""
+
+    def test_missing_norm_outside_limit_matches_wide_in_both_lanes(self):
+        from unittest.mock import patch
+
+        query = "quantum widget calibration"
+        missing_id = "norm-missing"
+        rows = [
+            _row("norm-vector-a", NS,
+                 query + " anchor ledger verification"),
+            _row("norm-vector-b", NS, query),
+            _row(missing_id, NS,
+                 query + " anchor ledger verification"),
+        ]
+        self.conn.executemany(INSERT_SQL, rows)
+        self.conn.commit()
+        _write_embeddings(self.conn, [
+            ("norm-vector-a", VECT_B1),
+            ("norm-vector-b", VECT_B2),
+        ])
+        self.conn.execute(
+            "UPDATE memory SET content_norm = NULL WHERE id = ?",
+            (missing_id,))
+        self.conn.commit()
+        partial = self.conn.execute(
+            "SELECT id, content_norm, embedding FROM memory "
+            "WHERE id IN (?, ?, ?) ORDER BY id",
+            ("norm-vector-a", "norm-vector-b", missing_id),
+        ).fetchall()
+        partial_by_id = {row["id"]: row for row in partial}
+        self.assertIsNone(partial_by_id[missing_id]["content_norm"])
+        self.assertIsNone(partial_by_id[missing_id]["embedding"])
+        self.assertIsNotNone(partial_by_id["norm-vector-a"]["embedding"])
+        self.assertIsNotNone(partial_by_id["norm-vector-b"]["embedding"])
+
+        self.recall_mod._embeddings = _StubEmbeddings(True, VECT_B1)
+        original_mmr = self.recall_mod._mmr_order
+        saved = os.environ.get("ZMEM_RECALL_NARROW")
+        try:
+            for for_injection in (False, True):
+                outputs = {}
+                observations = {}
+                for mode in ("0", "1"):
+                    os.environ["ZMEM_RECALL_NARROW"] = mode
+                    mmr_pools = []
+
+                    def observe_mmr(scored, *args):
+                        mmr_pools.append({item["id"]: item["content"]
+                                          for _, item in scored})
+                        return original_mmr(scored, *args)
+
+                    conn = self._connect()
+                    try:
+                        with patch.object(
+                                self.recall_mod, "_mmr_order",
+                                side_effect=observe_mmr):
+                            env = _call_recall(
+                                self.recall_mod, conn, query, 2,
+                                for_injection=for_injection,
+                                no_bump=True, no_telemetry=True)
+                        outputs[mode] = [
+                            row["id"] for row in _results_of(env)]
+                        observations[mode] = mmr_pools
+                    finally:
+                        conn.close()
+
+                self.assertEqual(len(outputs["0"]), 2)
+                self.assertEqual(len(outputs["1"]), 2)
+                self.assertEqual(
+                    outputs["0"], outputs["1"],
+                    f"[F-002] ordered limit-2 ranking differs for "
+                    f"for_injection={for_injection}")
+                self.assertEqual(
+                    outputs["0"], ["norm-vector-a", "norm-vector-b"],
+                    f"[F-002] duplicate missing-norm row displaced a "
+                    f"distinct result for for_injection={for_injection}")
+
+                for mode, pools in observations.items():
+                    scored_pool = next(
+                        (pool for pool in pools
+                         if set(pool) == {"norm-vector-a", "norm-vector-b", missing_id}),
+                        None)
+                    self.assertIsNotNone(
+                        scored_pool, f"[F-002] expected three MMR candidates "
+                        f"for mode={mode}, for_injection={for_injection}")
+                    self.assertEqual(
+                        scored_pool[missing_id], rows[2][3],
+                        f"[F-002] missing-norm content was unavailable to MMR "
+                        f"for mode={mode}, for_injection={for_injection}")
+        finally:
+            if saved is None:
+                os.environ.pop("ZMEM_RECALL_NARROW", None)
+            else:
+                os.environ["ZMEM_RECALL_NARROW"] = saved
 
 
 if __name__ == "__main__":

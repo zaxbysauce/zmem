@@ -6771,16 +6771,19 @@ def main():
     if args.cmd == "fts-maintenance":
         if not getattr(args, "json", False):
             ap.error("fts-maintenance requires --json")
-        if args.confirm and args.budget_pages is None:
-            ap.error("--confirm requires --budget-pages N")
-        if not args.confirm and args.budget_pages is not None:
-            ap.error("--budget-pages is only valid with --confirm")
-        if args.confirm and args.budget_pages == 0:
-            ap.error("--budget-pages must not be zero")
+        fts_mode_name = ("preview" if args.preview else
+                         "status" if args.status else "merge")
         lease = None
         handle = None
         conn_fts = None
         try:
+            if args.confirm:
+                if args.budget_pages is None:
+                    raise ValueError("--confirm requires --budget-pages N")
+                if args.budget_pages <= 0:
+                    raise ValueError("--budget-pages must be a positive integer")
+            elif args.budget_pages is not None:
+                raise ValueError("--budget-pages is only valid with --confirm")
             if _schema_host is not None:
                 _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
             if args.confirm:
@@ -6788,8 +6791,11 @@ def main():
                 lease = _acquire_writer_lease("fts-maintenance")
                 conn_fts = _connect_existing_store()
             else:
-                handle = _connect_existing_store_readonly()
+                handle = open_readonly_snapshot(STORE_PATH, pin_snapshot=True)
                 conn_fts = handle.conn
+                # Pin one coherent WAL-aware view before schema compatibility
+                # and FTS accounting issue their separate read statements.
+                conn_fts.execute("BEGIN DEFERRED")
             assert_store_schema_compatible(conn_fts, STORE_PATH)
             if args.preview:
                 payload = fts_maintenance.preview(conn_fts)
@@ -6802,8 +6808,7 @@ def main():
                              ensure_ascii=False))
             sys.exit(0)
         except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
-            if args.confirm and ("locked" in str(exc).lower()
-                                 or "busy" in str(exc).lower()):
+            if args.confirm and _setup_sqlite_reason(exc) == "store_busy":
                 print(json.dumps({
                     "ok": True, "mode": "merge", "budget_pages": args.budget_pages,
                     "elapsed_ms": 0, "active_index_bytes_before": 0,
@@ -6813,7 +6818,9 @@ def main():
                     "busy": True,
                 }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
                 sys.exit(0)
-            print(f"[zmem] fts-maintenance: {exc}", file=sys.stderr)
+            print(json.dumps({
+                "ok": False, "mode": fts_mode_name, "error": str(exc),
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
             sys.exit(2)
         finally:
             # RF-4 (reviewer): the readonly path's handle owns conn_fts
