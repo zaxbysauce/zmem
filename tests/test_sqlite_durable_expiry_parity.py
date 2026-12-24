@@ -71,10 +71,10 @@ class DurableExpiryParity(unittest.TestCase):
     def tearDown(self):
         self.write._embeddings = self.old_embeddings
         self.conn.close()
-        importlib.reload(self.schema)
-        self.tmp.cleanup()
         os.environ.clear()
         os.environ.update(self.old_env)
+        importlib.reload(self.schema)
+        self.tmp.cleanup()
 
     def add_memory(self, content, *, cutoff=None, conn=None):
         result = self.write.add_memory(
@@ -105,19 +105,17 @@ class DurableExpiryParity(unittest.TestCase):
             (NAMESPACE, content),
         ).fetchall()
 
-    def assert_durable_row_is_recall_eligible(self, content):
-        eligible = self.conn.execute(
-            "SELECT m.id FROM memory AS m "
-            "LEFT JOIN memory_expiry AS e ON e.memory_id=m.id "
-            "WHERE m.namespace=? AND m.type='fact' AND m.content=? "
-            "AND m.superseded_at IS NULL "
-            "AND (e.inject_until IS NULL OR e.inject_until > ?)",
-            (NAMESPACE, content, AFTER_CUTOFF),
-        ).fetchall()
-        self.assertTrue(
-            any(row[0] != self.expiring_keeper for row in eligible),
-            "durable content is not recall-eligible after the expiring keeper cutoff",
-        )
+    def assert_durable_row_is_recall_eligible(self, content, durable_id):
+        from storelib.recall import _annotate_expiry, _expiry_filter
+
+        rows = [dict(row) for row in self.conn.execute(
+            "SELECT id FROM memory WHERE namespace=? AND content=? AND superseded_at IS NULL",
+            (NAMESPACE, content),
+        )]
+        self.assertIn(self.expiring_keeper, {row["id"] for row in rows})
+        _annotate_expiry(self.conn, rows)
+        eligible, _ = _expiry_filter(rows, now_iso=AFTER_CUTOFF)
+        self.assertEqual({row["id"] for row in eligible}, {durable_id})
 
     def test_sqlite_update(self):
         self.expiring_keeper = self.add_memory(MATCHING_CONTENT, cutoff=CUTOFF)
@@ -140,12 +138,9 @@ class DurableExpiryParity(unittest.TestCase):
         self.assertEqual(len(durable_rows), 1, "durable update folded into the expiring keeper")
         self.assertIsNone(self.expiry(durable_rows[0]["id"]), "durable update copied the keeper expiry")
         self.assertEqual(self.expiry(self.expiring_keeper), original_cutoff)
-        self.assert_durable_row_is_recall_eligible(MATCHING_CONTENT)
+        self.assert_durable_row_is_recall_eligible(MATCHING_CONTENT, durable_rows[0]["id"])
 
-    def test_sqlite_ingest(self):
-        self.expiring_keeper = self.add_memory(MATCHING_CONTENT, cutoff=CUTOFF)
-        original_cutoff = self.expiry(self.expiring_keeper)
-
+    def ingest_matching_row(self):
         source = sqlite3.connect(self.root / "source.sqlite")
         source.row_factory = sqlite3.Row
         self.schema.init_db(source)
@@ -159,18 +154,36 @@ class DurableExpiryParity(unittest.TestCase):
             source.close()
 
         with contextlib.redirect_stdout(io.StringIO()):
-            self.sync._ingest_row(self.conn, imported_row, allow_tombstones=False)
+            return self.sync._ingest_row(self.conn, imported_row, allow_tombstones=False)
+
+    def test_sqlite_ingest(self):
+        self.expiring_keeper = self.add_memory(MATCHING_CONTENT, cutoff=CUTOFF)
+        original_cutoff = self.expiry(self.expiring_keeper)
+        self.ingest_matching_row()
 
         durable_rows = [
             row for row in self.active_rows(MATCHING_CONTENT)
             if self.expiry(row["id"]) is None
         ]
-        self.assertTrue(
-            durable_rows,
-            "ingest folded into the expiring keeper without creating a durable row",
-        )
+        self.assertEqual(len(durable_rows), 1, "ingest failed to store a single durable row")
         self.assertEqual(self.expiry(self.expiring_keeper), original_cutoff)
-        self.assert_durable_row_is_recall_eligible(MATCHING_CONTENT)
+        self.assert_durable_row_is_recall_eligible(MATCHING_CONTENT, durable_rows[0]["id"])
+
+    def test_mixed_keepers_update_and_ingest_reuse_the_durable_row(self):
+        self.expiring_keeper = self.add_memory(MATCHING_CONTENT, cutoff=CUTOFF)
+        durable_keeper = self.add_memory(MATCHING_CONTENT)
+        update_id = self.add_memory("the archive keeps an earlier durable note")
+        original_cutoff = self.expiry(self.expiring_keeper)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.write.update_memory(
+                self.conn, mid=update_id, content=MATCHING_CONTENT,
+                namespace=NAMESPACE, type_="fact", signal="test", now=NOW,
+            )
+        self.assertEqual([row["id"] for row in self.active_rows(MATCHING_CONTENT)], [durable_keeper])
+        self.assertEqual(self.ingest_matching_row(), "deduped")
+        self.assertEqual(self.expiry(self.expiring_keeper), original_cutoff)
+        self.assert_durable_row_is_recall_eligible(MATCHING_CONTENT, durable_keeper)
 
 
 if __name__ == "__main__":

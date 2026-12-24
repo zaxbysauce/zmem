@@ -15,6 +15,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
@@ -105,6 +106,48 @@ class PromoteExpiryTest(T._TwoStoreCase):
         self.assertIn(keeper, sides)
         self.assertEqual(set(sides), {keeper},
                          f"expected only the keeper's record: {sides}")
+
+    def test_durable_row_survives_an_expiring_keeper_from_the_same_source(self):
+        content = "setting pool size is 82"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        durable_id = self.a.add(NS, content, type_="fact")
+        original_expiry = _side_rows(self.a)
+        self.assertNotEqual(expiring_id, durable_id)
+
+        preview = self.b.run("promote-store", "--from", self.a.path, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("would_promote=2", preview.stdout)
+        self.assertIn("memory_expiry=1", preview.stdout)
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertEqual(_side_rows(self.b), original_expiry)
+
+    def test_durable_row_survives_repair_of_an_existing_expiring_keeper(self):
+        content = "setting pool size is 83"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        self.assertEqual(self.b.run("promote-store", "--from", self.a.path).returncode, 0)
+        # An older destination may have promoted the parent without the side record.
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute("DELETE FROM memory_expiry WHERE memory_id=?", (expiring_id,))
+        self.a.add(NS, content, type_="fact")
+        durable_id = self.a.query_one("SELECT id FROM memory WHERE type='fact' AND content=?", (content,))[0]
+        self.assertNotEqual(expiring_id, durable_id)
+
+        preview = self.b.run("promote-store", "--from", self.a.path, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("would_promote=1", preview.stdout)
+        self.assertEqual(_side_rows(self.b), {})
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertEqual(_side_rows(self.b), _side_rows(self.a))
+        saved = self.b.query_one("SELECT id FROM memory WHERE type='fact' AND content=?", (content,))
+        self.assertEqual(saved, (durable_id,))
 
     def test_destination_record_wins_on_conflict(self):
         """PRR-004: the re-promote must hit the REAL INSERT OR IGNORE

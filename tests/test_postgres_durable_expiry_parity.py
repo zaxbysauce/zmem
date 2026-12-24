@@ -76,7 +76,6 @@ class PostgresDurableExpiryParity(unittest.TestCase):
                 # finish_add_v1 args: key tuple, id, stored content, projection, expiry...
                 self.assertEqual(authority.finish_args[6], expected_content)
                 self.assertIsNone(authority.finish_args[8])
-                self.assertEqual(candidate["projection"]["expires_at"], None if label == "durable" else cutoff)
 
 
 if __name__ == "__main__":

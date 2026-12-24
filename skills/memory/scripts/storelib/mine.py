@@ -2259,8 +2259,43 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
 
     # Lazy import avoids a module-level cycle (sync imports write; mine is
     # imported by cli alongside both).
-    from storelib.schema import _normalize_content
-    from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
+    from storelib.schema import _commit, _normalize_content
+    from storelib.sync import _apply_expiry_record, _ingest_row, _validate_sync_row, _is_purged
+    from storelib.write import _DURABLE_KEEPER_FILTER
+
+    # Pair new state rows with their expiry so subsequent rows in this
+    # promotion see their real lifetime. The final pass still handles existing
+    # parents, unsupported shapes, and rows the memory pass remapped.
+    paired_expiries = {}
+    if set(expiry_cols) == {"memory_id", "inject_until", "expiry_class"}:
+        for expiry_row in expiry_rows:
+            record = dict(zip(expiry_cols, expiry_row))
+            paired_expiries[record["memory_id"]] = record
+    inserted_expiries: set[str] = set()
+    planned_existing_expiries: set[str] = set()
+    has_expiry_table = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_expiry'"
+    ).fetchone())
+    if has_expiry_table and paired_expiries:
+        # Repair existing live parents before duplicate selection, in either
+        # source order. An expiry already present in the destination wins.
+        for row in rows:
+            mid = row["id"]
+            if (mid not in paired_expiries or mid in excluded_ids
+                    or row.get("type") != "state" or row.get("superseded_at")):
+                continue
+            if conn.execute(
+                "SELECT 1 FROM memory WHERE id=? AND type='state' "
+                f"AND superseded_at IS NULL {_DURABLE_KEEPER_FILTER}",
+                (mid,),
+            ).fetchone() is None:
+                continue
+            if dry_run:
+                planned_existing_expiries.add(mid)
+            elif _apply_expiry_record(conn, paired_expiries[mid]) == "applied":
+                inserted_expiries.add(mid)
+        if inserted_expiries:
+            _commit(conn)
 
     tallies: dict[str, int] = {}
     defaulted: dict[str, int] = {}
@@ -2296,7 +2331,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
         except sqlite3.Error:
             dry_skip_ids = set(dry_live_model)
 
-        def _dry_exact_keeper(validated: dict, norm: str) -> str | None:
+        def _dry_exact_keeper(validated: dict, norm: str, *, durable_only: bool) -> str | None:
             """First compatible exact keeper, mirroring the real detector's
             order: destination-original rows (rowid-ascending, bounded by
             SUBJECT_MAX_EXACT_CANDIDATES, pointer-excluded, #376 subject
@@ -2306,28 +2341,38 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             from storelib.write import (SUBJECT_MAX_EXACT_CANDIDATES,
                                         _has_knowledge_prefix)
             try:
+                repair_count = len(planned_existing_expiries) if durable_only else 0
                 _rows = conn.execute(
                     "SELECT id, tags, type FROM memory "
                     "WHERE namespace=? AND content_norm=? "
                     "AND superseded_at IS NULL "
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                    "'knowledge:%') ORDER BY rowid LIMIT ?",
+                    "'knowledge:%') "
+                    f"{_DURABLE_KEEPER_FILTER if durable_only else ''}"
+                    " ORDER BY rowid LIMIT ?",
                     (validated["namespace"], norm,
-                     SUBJECT_MAX_EXACT_CANDIDATES)).fetchall()
+                     SUBJECT_MAX_EXACT_CANDIDATES + repair_count))
+                admitted_count = 0
+                for _r in _rows:
+                    if durable_only and _r["id"] in planned_existing_expiries:
+                        continue
+                    admitted_count += 1
+                    if admitted_count > SUBJECT_MAX_EXACT_CANDIDATES:
+                        break
+                    if _r["id"] in dry_tombstoned:
+                        continue
+                    if not _subject.incompatible(
+                            validated.get("tags"), validated.get("type"),
+                            _r["tags"], _r["type"]):
+                        return _r["id"]
             except sqlite3.Error:
-                _rows = []
-            for _r in _rows:
-                if _r["id"] in dry_tombstoned:
-                    continue  # projected tombstone removed this keeper
-                if not _subject.incompatible(
-                        validated.get("tags"), validated.get("type"),
-                        _r["tags"], _r["type"]):
-                    return _r["id"]
+                pass
             for _kid, _k in dry_live_model.items():
                 if not _k.get("simulated"):
                     continue
                 if (_k["namespace"] != validated["namespace"]
                         or _k["content_norm"] != norm
+                        or (durable_only and _k["expiring"])
                         or _has_knowledge_prefix(_k["source_ref"])):
                     continue
                 if not _subject.incompatible(
@@ -2355,6 +2400,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
         for key in ("taint", "valid_until", "update_of", "supersede_reason"):
             if key not in obj and validated.get(key):
                 defaulted[key] = defaulted.get(key, 0) + 1
+        pair = paired_expiries.get(validated["id"]) if validated["type"] == "state" else None
         if dry_run:
             _rid = validated["id"]
             if _rid in dry_skip_ids:
@@ -2393,7 +2439,9 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             _norm = _normalize_content(validated["content"])
             _fold = None
             if _norm and not _is_ptr:
-                _fold = _dry_exact_keeper(validated, _norm)
+                _fold = _dry_exact_keeper(
+                    validated, _norm, durable_only=has_expiry_table and pair is None,
+                )
             if _fold is not None:
                 tallies["would_dedup"] = \
                     tallies.get("would_dedup", 0) + 1
@@ -2406,16 +2454,21 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 "tags": validated.get("tags"),
                 "type": validated.get("type"),
                 "source_ref": validated.get("source_ref"),
+                "expiring": has_expiry_table and pair is not None,
                 "simulated": True}
             continue
+        pair_outcome: dict = {}
         try:
             outcome = _ingest_row(conn, validated, allow_tombstones=True,
-                                  capture_mode="manual")
+                                  capture_mode="manual", pair_expiry=pair,
+                                  pair_outcome=pair_outcome)
         except Exception as exc:
             print(f"[zmem] promote-store: row {validated.get('id', '?')[:8]} "
                   f"failed ({type(exc).__name__}: {exc}); skipped")
             tallies["failed"] = tallies.get("failed", 0) + 1
             continue
+        if outcome == "added" and pair_outcome.get("identical") is False:
+            inserted_expiries.add(validated["id"])
         tallies[outcome] = tallies.get(outcome, 0) + 1
 
     # PRR-015: memory rows alone are an incomplete merge — v11+ associative
@@ -2474,7 +2527,6 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                             "UPDATE episode SET summary_memory_id='' "
                             "WHERE id=? AND summary_memory_id=?",
                             (episode_id, excluded_summary_id))
-                        from storelib.schema import _commit
                         _commit(conn)
                 # Existing destination episodes retain all unrelated history.
             if table == "memory_link" and any(
@@ -2510,7 +2562,6 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 # _ingest_row's per-row commit — without an explicit commit
                 # they roll back at process exit (caught by the
                 # carries-associated-tables regression test).
-                from storelib.schema import _commit
                 _commit(conn)
                 tallies[f"{table}"] = tallies.get(f"{table}", 0) + 1
             except sqlite3.Error as exc:
@@ -2581,13 +2632,15 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                     tallies["memory_expiry_orphan_skipped"] = \
                         tallies.get("memory_expiry_orphan_skipped", 0) + 1
                     continue
+                if src_mid in inserted_expiries:
+                    tallies["memory_expiry"] = tallies.get("memory_expiry", 0) + 1
+                    continue
                 try:
                     _cur = conn.execute(
                         "INSERT OR IGNORE INTO memory_expiry ("
                         + ", ".join(common_ecols) + ") VALUES ("
                         + ", ".join("?" * len(common_ecols)) + ")",
                         tuple(erow[e_idx[c]] for c in common_ecols))
-                    from storelib.schema import _commit
                     _commit(conn)
                     # Feedback FB-10/PRR-016: count only rows the INSERT
                     # actually wrote (rowcount 0 = the destination already

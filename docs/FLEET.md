@@ -929,9 +929,11 @@ against the same database and in this order.
 9. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
 
 Existing deployments with passive add installed can apply just the expiry
-migration. Until it is applied, the gateway inserts durable adds separately
-when candidate expiry is unknown. The migration preserves existing records
-and grants.
+migration. Apply it before upgrading the gateway to preserve normal durable
+deduplication throughout the rollout. An older gateway ignores the new field.
+If the gateway is upgraded first, durable adds are stored separately even
+when a durable duplicate exists until the migration is applied. The migration
+preserves existing records and grants.
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,

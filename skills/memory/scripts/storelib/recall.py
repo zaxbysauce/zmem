@@ -945,21 +945,9 @@ _KNOWLEDGE_MIN_COSINE = 0.25
 
 def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
     """Only the knowledge writer's live, verified reference can cross the default floor."""
-    from storelib import knowledge, schema, subject
+    from storelib.knowledge import verified_writer_payload
 
-    if (row["type"] != knowledge.POINTER_TYPE
-            or row["taint"] != knowledge.POINTER_TAINT or row["signal"] != "none"
-            or row["confidence"] != schema.SIGNAL_CONFIDENCE["none"]
-            or not knowledge.is_pointer_ref(row["source_ref"])):
-        return False
-    payload = knowledge.parse_payload(row["content"])
-    if not (payload and payload["verified"] and payload["logical_id"] == row["source_ref"]):
-        return False
-    # Accept a plain structural tag or exactly what the writer inferred from
-    # this payload. Extra, mismatched and risk tags must not cross the floor.
-    return row["tags"] == knowledge.POINTER_TAG or row["tags"] == subject.derive_capture_identity(
-        knowledge.POINTER_TAG, row["content"]
-    )
+    return verified_writer_payload(row) is not None
 
 
 def _fetch_by_ids(
