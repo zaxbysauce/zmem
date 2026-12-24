@@ -27,6 +27,7 @@ from storelib.entity import link_memory_entities, relink_memory, split_tag_token
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
 from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
 from storelib.state_expiry import validate_inject_until
+from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
 from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
@@ -2047,9 +2048,17 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     "ingest dedup requires an embedding prepared before the "
                     "caller-owned transaction; retry with a prepared embedding"
                 )
+            # The side table is absent on pre-v15 stores, where there can be no expiry.
+            durable_keeper_only = pair_expiry is None and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_expiry'",
+            ).fetchone() is not None
+            keeper_policy = _SQLiteAddTransaction(
+                conn, namespace, durable_keeper_only=durable_keeper_only,
+            )
             existing, _sim, emb, _legacy_det = _detect_duplicate_subject(
                 conn, content, namespace, dedup_cache=dedup_cache,
                 tags=tags, type_=type_, prepared=prepared,
+                durable_keeper_only=durable_keeper_only,
             )
             if _legacy_det and existing is not None:
                 # Legacy 4-arg detector (patched stub): apply the issue #376
@@ -2092,6 +2101,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 "SELECT content FROM memory WHERE id=?", (existing["id"],)
             ).fetchone()
             if not (_ex_keeper is not None and
+                    keeper_policy.eligible_keeper(existing["id"]) and
                     _normalize_content(content) ==
                     _normalize_content(_ex_keeper["content"] or "")):
                 try:
@@ -2100,7 +2110,9 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         "WHERE namespace=? AND content_norm=? "
                         "AND superseded_at IS NULL "
                         "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                        "'knowledge:%') ORDER BY rowid LIMIT ?",
+                        "'knowledge:%') "
+                        f"{_DURABLE_KEEPER_FILTER if durable_keeper_only else ''}"
+                        "ORDER BY rowid LIMIT ?",
                         (namespace, _normalize_content(content), _EXACT_CAP),
                     ).fetchall()
                 except sqlite3.OperationalError as exc:
@@ -2128,6 +2140,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         if exact_row["id"] != existing["id"]:
                             existing = {"id": exact_row["id"]}
                             ingest_rerank_retargeted = True
+            if not keeper_policy.eligible_keeper(existing["id"]):
+                existing = None
         # v11 (issue #61, 6.2 — PR-review R1): the SAME write-time polarity
         # guard add_memory/update_memory apply. A remote row that contradicts
         # its dedup hit ("always X" vs "never X") must NOT be folded into the
@@ -2301,7 +2315,7 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
 
 def _detect_duplicate_subject(
     conn, content: str, namespace: str, *, dedup_cache=None,
-    tags=None, type_=None, prepared=None,
+    tags=None, type_=None, prepared=None, durable_keeper_only=False,
 ):
     """Issue #376: call the currently-installed ``_detect_duplicate`` with
     identity inputs when its signature accepts them.
@@ -2319,6 +2333,7 @@ def _detect_duplicate_subject(
     existing, sim, emb, legacy = call_detect_duplicate(
         _detect_duplicate, conn, content, namespace, dedup_cache=dedup_cache,
         tags=tags, type_=type_, emit=True, prepared=prepared,
+        durable_keeper_only=durable_keeper_only,
     )
     return existing, sim, emb, legacy
 

@@ -15,6 +15,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from contextlib import closing
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
@@ -106,13 +107,108 @@ class PromoteExpiryTest(T._TwoStoreCase):
         self.assertEqual(set(sides), {keeper},
                          f"expected only the keeper's record: {sides}")
 
+    def test_durable_row_survives_an_expiring_keeper_from_the_same_source(self):
+        content = "setting pool size is 82"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        self.a.add(NS, content, type_="fact")
+        # Both rows can share an ingestion timestamp. Identify the durable row
+        # by type so the fixture also works when their timestamps tie.
+        durable_row = self.a.query_one(
+            "SELECT id FROM memory WHERE namespace=? AND content=? AND type='fact'",
+            (NS, content),
+        )
+        self.assertIsNotNone(durable_row, "source lost the durable fact")
+        (durable_id,) = durable_row
+        original_expiry = _side_rows(self.a)
+        self.assertNotEqual(expiring_id, durable_id)
+
+        preview = self.b.run("promote-store", "--from", self.a.path, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("would_promote=2", preview.stdout)
+        self.assertIn("memory_expiry=1", preview.stdout)
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertEqual(_side_rows(self.b), original_expiry)
+        saved_fact = self.b.query_one(
+            "SELECT id FROM memory WHERE namespace=? AND content=? AND type='fact'",
+            (NS, content),
+        )
+        self.assertEqual(saved_fact, (durable_id,))
+
+    def test_durable_row_survives_repair_of_an_existing_expiring_keeper(self):
+        content = "setting pool size is 83"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        self.assertEqual(self.b.run("promote-store", "--from", self.a.path).returncode, 0)
+        # An older destination may have promoted the parent without the side record.
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute("DELETE FROM memory_expiry WHERE memory_id=?", (expiring_id,))
+        self.a.add(NS, content, type_="fact")
+        durable_id = self.a.query_one("SELECT id FROM memory WHERE type='fact' AND content=?", (content,))[0]
+        self.assertNotEqual(expiring_id, durable_id)
+
+        preview = self.b.run("promote-store", "--from", self.a.path, "--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("would_promote=1", preview.stdout)
+        self.assertEqual(_side_rows(self.b), {})
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertEqual(_side_rows(self.b), _side_rows(self.a))
+        saved = self.b.query_one("SELECT id FROM memory WHERE type='fact' AND content=?", (content,))
+        self.assertEqual(saved, (durable_id,))
+
+    def test_repair_conflict_keeps_the_destination_expiry_and_continues(self):
+        content = "setting pool size is 84"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        initial = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute("DELETE FROM memory_expiry WHERE memory_id=?", (expiring_id,))
+            # Install the winning expiry at the insert boundary so the
+            # conflict is reproducible without depending on thread timing.
+            conn.execute(
+                "CREATE TRIGGER repair_expiry_conflict BEFORE INSERT ON memory_expiry "
+                "WHEN NEW.expiry_class='setting' BEGIN "
+                "INSERT INTO memory_expiry VALUES (NEW.memory_id, NEW.inject_until, 'metric'); "
+                "END"
+            )
+        self.a.add(NS, content, type_="fact")
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry_skipped_existing=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertTrue(_side_rows(self.b)[expiring_id].startswith("metric/"))
+
+    def test_repromote_does_not_insert_an_expiry_already_in_the_destination(self):
+        expiring_id = self.a.add(NS, "setting pool size is 85", type_="state",
+                                 expiry_class="setting")
+        initial = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        existing = _side_rows(self.b)[expiring_id]
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute(
+                "CREATE TRIGGER refuse_unneeded_expiry_write "
+                "BEFORE INSERT ON memory_expiry BEGIN "
+                "SELECT RAISE(ABORT, 'unexpected expiry insert'); END"
+            )
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry_skipped_existing=1", result.stdout)
+        self.assertEqual(_side_rows(self.b), {expiring_id: existing})
+
     def test_destination_record_wins_on_conflict(self):
-        """PRR-004: the re-promote must hit the REAL INSERT OR IGNORE
-        conflict branch (same destination id, differing source record) and
-        keep the destination's record. Stage the collision directly: seed
-        the destination side row for the source id via SQL (same shape the
-        writer produces), so the source record collides on the primary key
-        instead of being orphan-skipped."""
+        """Re-promote keeps an existing, different destination expiry.
+
+        Seed the same destination ID with a differing record, so this
+        exercises the same-parent skip rather than an orphan skip.
+        """
         sid = self.a.add(NS, "endpoint api host is example.internal",
                          type_="state", expiry_class="endpoint")
         src_rec = _side_rows(self.a)[sid]
@@ -127,9 +223,7 @@ class PromoteExpiryTest(T._TwoStoreCase):
         conn.close()
         r = self.b.run("promote-store", "--from", self.a.path)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # The summary must show a real conflict outcome: the source record
-        # hit INSERT OR IGNORE against an existing row (counted as an
-        # existing-skip, not a write).
+        # The summary distinguishes a destination record from a fresh copy.
         self.assertIn("memory_expiry_skipped_existing=1", r.stdout, r.stdout)
         self.assertNotIn("memory_expiry=1,", r.stdout)
         sides = _side_rows(self.b)

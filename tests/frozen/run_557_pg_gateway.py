@@ -325,7 +325,7 @@ def run(owner, fixture):
         for name in (
             "postgres_passive_v1.sql", "postgres_passive_projection_v1.sql",
             "postgres_passive_session_v1.sql", "postgres_passive_write_v1.sql", "postgres_passive_recent_v1.sql",
-            "postgres_passive_add_v1.sql",
+            "postgres_passive_add_v1.sql", "postgres_passive_add_expiry_v1.sql",
         ):
             owner.execute((scripts / "storelib" / name).read_text(encoding="utf-8"))
     except Exception:
@@ -794,6 +794,14 @@ def run(owner, fixture):
             state = await postgres_call("add", inject_until=past, **state_inputs)
             refreshed = await postgres_call("add", inject_until="2027-01-02T03:04:05Z", **state_inputs)
             assert state.get("result") == "stored" and refreshed == {"result": "deduped", "id": state["id"]}, state
+            durable = await postgres_call("add", type="fact", content=state_inputs["content"],
+                                          namespace=ADD_NAMESPACE, signal="test")
+            assert durable.get("result") == "stored" and durable["id"] != state["id"], durable
+            durable_row = owner.execute(
+                "SELECT content, expires_at FROM zmem_passive.memory WHERE id=%s",
+                (UUID(durable["id"]),),
+            ).fetchone()
+            assert durable_row == (state_inputs["content"], None), durable_row
             stored_expiry = owner.execute(
                 "SELECT expires_at, projection->>'expiry_class' FROM zmem_passive.memory WHERE id=%s",
                 (UUID(state["id"]),),

@@ -3339,9 +3339,12 @@ def update_memory(
         # cleared before any guard or merge can act on it).
         _warn_fake_active_once()
         _bypass = skip_dedup
+        durable_keeper_only = inject_until_eff is None
+        keeper_policy = _SQLiteAddTransaction(conn, ns, durable_keeper_only=durable_keeper_only)
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content_eff, ns, tags=tags_eff,
-            type_=type_eff, emit=not _bypass, prepared=_prepared_embedding)
+            type_=type_eff, emit=not _bypass, prepared=_prepared_embedding,
+            durable_keeper_only=durable_keeper_only)
         if _bypass:
             existing = None
         # Issue #472 (PR #485 broad-review r2): the exact-keeper search runs
@@ -3375,6 +3378,7 @@ def update_memory(
             ).fetchone()
             fold_is_exact = bool(
                 keeper_row is not None
+                and keeper_policy.eligible_keeper(existing["id"])
                 and _normalize_content(content_eff)
                 == _normalize_content(keeper_row["content"])
             )
@@ -3397,7 +3401,9 @@ def update_memory(
                         "WHERE namespace=? AND content_norm=? "
                         "AND superseded_at IS NULL AND id<>? "
                         "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                        "'knowledge:%') ORDER BY rowid LIMIT ?",
+                        "'knowledge:%') "
+                        f"{_DURABLE_KEEPER_FILTER if durable_keeper_only else ''}"
+                        "ORDER BY rowid LIMIT ?",
                         (ns, _normalize_content(content_eff), mid,
                          SUBJECT_MAX_EXACT_CANDIDATES),
                     ).fetchall()
@@ -3432,6 +3438,8 @@ def update_memory(
             # signature strips only newline-free quoted spans while
             # normalize_content collapses whitespace, so `"not\nx"` and
             # `"not x"` are normalized-equal yet polarity-conflicting).
+            if existing is not None and not keeper_policy.eligible_keeper(existing["id"]):
+                existing = None
             if existing is not None and \
                     dedup_polarity_conflict(conn, existing["id"], content_eff):
                 print(
