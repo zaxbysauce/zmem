@@ -449,6 +449,18 @@ def _parse_budget_ms() -> int:
     return value
 
 
+def _verified_summary(row: dict) -> str | None:
+    """Project the verified summary for scoring without changing the result row."""
+    try:
+        from storelib.knowledge import verified_writer_payload
+
+        payload = verified_writer_payload(row)
+        return payload["summary"].strip() if payload is not None else None
+    except Exception:
+        # A malformed pointer must not disable scoring the other rows.
+        return None
+
+
 def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
     """Rerank `rows` (recall result dicts exposing 'content') by cross-encoder
     score. All-or-nothing: valid scores reorder descending (stable, ties keep
@@ -534,7 +546,16 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
             emit_reason(_last_load_failure or "missing-model")
             return rows
     try:
-        texts = [r.get("content") or "" for r in rows]
+        texts = []
+        for row in rows:
+            content = row.get("content") or ""
+            source_ref = row.get("source_ref")
+            if isinstance(source_ref, str) and source_ref.startswith("knowledge:"):
+                content = _verified_summary(row) or content
+                if expired():
+                    emit_reason("budget-exhausted")
+                    return rows
+            texts.append(content)
         raw = fn(query, texts)
         if expired():
             emit_reason("budget-exhausted")
