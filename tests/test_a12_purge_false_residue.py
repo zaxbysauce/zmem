@@ -98,19 +98,18 @@ def test_residue_beside_a_similar_word():
     with purge_store() as box:
         target = box.add(TARGET)
         box.add("two databases stay here")
-        box.sql("INSERT INTO procedure (id, namespace, title, trigger_text, "
-                "steps_json, verification_text, created_at) VALUES "
-                "('p', 'project:x', 't', 't', '[\"open the database now\"]', "
-                "'v', '2026-09-29T00:00:00Z')")
+        box.sql("CREATE TABLE copied_text (id TEXT, body TEXT)")
+        box.sql("INSERT INTO copied_text VALUES ('c1', 'open the database')")
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "procedure" in result.stderr
+        assert "copied_text c1" in result.stderr
 
 
 def test_index_term_without_a_live_row():
     """A schema word that the search index still holds is residue."""
     with purge_store() as box:
         target = box.add("The zebraquux internal checklist")
+        box.add("an unrelated note")  # its taint column holds the word
         box.sql("INSERT INTO memory_fts(rowid, content, tags, namespace) "
                 "VALUES (99999, 'internal', '', '')")
         result = box.purge(target)
@@ -127,6 +126,18 @@ def test_credential_inside_a_live_row():
         assert result.returncode == 5, result.stderr
         assert SECRET not in result.stderr
         assert "row " + kept in result.stderr
+
+
+def test_credential_as_a_whole_word_is_reported():
+    with purge_store() as box:
+        target = box.add("The zebraquux token %s note" % SECRET)
+        kept = box.add("an unrelated note")
+        box.sql("UPDATE memory SET content=? WHERE id=?",
+                ("old token %s still here" % SECRET, kept))
+        result = box.purge(target)
+        assert result.returncode == 0, result.stderr
+        assert "surviving row %s still quotes" % kept in result.stdout
+        assert SECRET not in result.stdout + result.stderr
 
 
 def test_json_encoded_copy():
