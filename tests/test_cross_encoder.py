@@ -1879,17 +1879,22 @@ class TestKnowledgePointerRerank(unittest.TestCase):
         "cleanup the job checked."
     )
 
-    def pointer(self):
+    def setUp(self):
+        budget = mock.patch.dict(os.environ, ZMEM_CROSS_ENCODER_BUDGET_MS="250")
+        budget.start()
+        self.addCleanup(budget.stop)
+
+    def pointer(self, *, target="kb-system", summary=SUMMARY):
         from storelib import knowledge, schema
 
         return {
             "id": "qualification-evidence",
             "content": knowledge.build_payload(
-                target="kb-system", key="release/omsat-windows-evidence",
-                version=1, full_sha256="a" * 64, summary=self.SUMMARY,
+                target=target, key="release/omsat-windows-evidence",
+                version=1, full_sha256="a" * 64, summary=summary,
                 date="2025-01-01T00:00:00Z", verified=True,
             ),
-            "source_ref": "knowledge:kb-system:release/omsat-windows-evidence",
+            "source_ref": knowledge.make_source_ref(target, "release/omsat-windows-evidence"),
             "type": knowledge.POINTER_TYPE,
             "taint": knowledge.POINTER_TAINT,
             "signal": "none",
@@ -1897,16 +1902,13 @@ class TestKnowledgePointerRerank(unittest.TestCase):
             "tags": knowledge.POINTER_TAG,
         }
 
-    def test_omsat_100_ranks_first_with_either_scorer(self):
-        from storelib import cross_encoder, subject
+    def test_omsat_100_projection_with_fixed_scores_in_both_scorer_paths(self):
+        from storelib import cross_encoder
         import managed_provider
 
         first = {"id": "runner-memory", "content": "Windows runner commit exhaustion during qualification."}
         second = {"id": "build-memory", "content": "OMSAT Git build validation on a disposable Windows VM."}
         pointer = self.pointer()
-        # Verify the derived writer tag against the stored bytes, whatever the JSON field order.
-        pointer["content"] = json.dumps(json.loads(pointer["content"]), sort_keys=True)
-        pointer["tags"] = subject.derive_capture_identity(pointer["tags"], pointer["content"])
         rows = [first, second, pointer]
         original = [row.copy() for row in rows]
 
@@ -1938,11 +1940,37 @@ class TestKnowledgePointerRerank(unittest.TestCase):
                 self.assertIs(ranked[0], pointer)
                 self.assertEqual(rows, original)
 
+    def test_derived_writer_tag_and_summary_are_independent_of_key_order(self):
+        from storelib import cross_encoder, knowledge, subject
+
+        summary = ("PR #742 " + "Review the archived job logs. " * 25)[:knowledge.MAX_SUMMARY_CHARS - 1] + "."
+        pointer = self.pointer(target="kb-team", summary=summary)
+        payload = json.loads(pointer["content"])
+        ordinary = {"content": "Better result for this query"}
+        scorer = mock.Mock(return_value=[0.0, 1.0])
+        for fields in (payload, dict(reversed(tuple(payload.items())))):
+            raw = json.dumps(fields)
+            tags = subject.derive_capture_identity(knowledge.POINTER_TAG, raw)
+            self.assertNotEqual(tags, knowledge.POINTER_TAG)
+            candidate = dict(pointer, content=raw, tags=tags)
+            with self.subTest(first_field=next(iter(fields))), \
+                 mock.patch.object(cross_encoder, "_scorer_fn", scorer):
+                scorer.reset_mock()
+                ranked = cross_encoder.maybe_rerank(self.QUERY, [candidate, ordinary], clock=lambda: 0.0)
+                scorer.assert_called_once_with(self.QUERY, [summary, ordinary["content"]])
+                self.assertIs(ranked[0], ordinary)
+                self.assertIs(ranked[1], candidate)
+                self.assertEqual(candidate["content"], raw)
+
     def test_untrusted_pointers_use_raw_content_on_scorer_failure(self):
+        from contextlib import closing
+        import sqlite3
         from storelib import cross_encoder, recall
 
         pointer = self.pointer()
         payload = json.loads(pointer["content"])
+        missing_summary = payload.copy()
+        del missing_summary["summary"]
         rows = [
             {"content": "ordinary memory"},
             {"source_ref": pointer["source_ref"], "content": pointer["content"]},
@@ -1956,12 +1984,16 @@ class TestKnowledgePointerRerank(unittest.TestCase):
             dict(pointer, confidence=0.125),
             dict(pointer, content="malformed pointer"),
             dict(pointer, content=json.dumps(dict(payload, extra=True))),
+            dict(pointer, content=json.dumps(missing_summary)),
             dict(pointer, content=json.dumps(dict(payload, summary=""))),
             dict(pointer, content=json.dumps(dict(payload, verified=False))),
         ]
         for row in rows:
-            if set(pointer) <= row.keys():
-                self.assertFalse(recall._verified_knowledge_hit(row), row)
+            self.assertFalse(recall._verified_knowledge_hit(row), row)
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            incomplete = conn.execute("SELECT ? AS source_ref", (pointer["source_ref"],)).fetchone()
+            self.assertFalse(recall._verified_knowledge_hit(incomplete))
         scorer = mock.Mock(side_effect=RuntimeError("scorer unavailable"))
         with mock.patch.object(cross_encoder, "_scorer_fn", scorer):
             self.assertIs(cross_encoder.maybe_rerank(self.QUERY, rows, clock=lambda: 0.0), rows)
@@ -1977,6 +2009,7 @@ class TestKnowledgePointerRerank(unittest.TestCase):
             version=1, full_sha256="a" * 64, summary=placeholder,
         )
         bad = dict(pointer, id="bad-pointer", content="malformed pointer")
+        also_bad = dict(bad, id="other-bad-pointer")
         verify = knowledge.parse_payload
         for error in (RecursionError, ImportError):
             def parse(content):
@@ -1984,15 +2017,17 @@ class TestKnowledgePointerRerank(unittest.TestCase):
                     raise error("projection failed")
                 return verify(content)
 
-            scorer = mock.Mock(return_value=[0.0, 1.0])
+            scorer = mock.Mock(return_value=[0.0, -1.0, 1.0])
             with self.subTest(error=error), \
                  mock.patch.object(knowledge, "parse_payload", side_effect=parse), \
                  mock.patch.object(cross_encoder, "_scorer_fn", scorer), \
+                 mock.patch.object(cross_encoder, "_emit_stderr") as diagnostic, \
                  mock.patch.object(cross_encoder, "emit_reason") as reason:
-                self.assertEqual(cross_encoder.maybe_rerank(self.QUERY, [bad, pointer], clock=lambda: 0.0),
-                                 [pointer, bad])
+                self.assertEqual(cross_encoder.maybe_rerank(self.QUERY, [bad, also_bad, pointer], clock=lambda: 0.0),
+                                 [pointer, bad, also_bad])
+            diagnostic.assert_called_once_with("[zmem] cross-encoder warning=knowledge-projection-failed")
             reason.assert_called_once_with("applied")
-            scorer.assert_called_once_with(self.QUERY, [bad["content"], placeholder])
+            scorer.assert_called_once_with(self.QUERY, [bad["content"], also_bad["content"], placeholder])
 
     def test_projection_time_counts_toward_budget(self):
         from storelib import cross_encoder, knowledge
