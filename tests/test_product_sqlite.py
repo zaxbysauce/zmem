@@ -60,7 +60,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -604,6 +604,10 @@ class test_decode(_Base):
     """
 
     def test_decode(self):
+        def recall_fresh(query, limit):
+            with closing(self._connect()) as conn:
+                return _call_recall(self.recall_mod, conn, query, limit)
+
         content = "quantum widget calibration mirror probe"
         rows = []
         for i in range(6):  # >=6 rows carry the SAME embedding blob
@@ -625,8 +629,7 @@ class test_decode(_Base):
         # Decode memo assertions exercise the explicit narrow path; unset is
         # intentionally wide while the rollout remains opt-in.
         os.environ["ZMEM_RECALL_NARROW"] = "1"
-        env1 = _call_recall(self.recall_mod, self._connect(),
-                            query=content, limit=5)
+        env1 = recall_fresh(query=content, limit=5)
         stats1 = self.recall_mod.recall_decode_stats()
         self.assertGreaterEqual(
             stats1.get("decode_calls", 0), 1,
@@ -638,8 +641,7 @@ class test_decode(_Base):
             "the request")
         top1 = _first_id(env1)
 
-        env2 = _call_recall(self.recall_mod, self._connect(),
-                            query=content, limit=5)
+        env2 = recall_fresh(query=content, limit=5)
         stats2 = self.recall_mod.recall_decode_stats()
         self.assertEqual(
             stats2.get("requests"), (stats1.get("requests") or 0) + 1,
@@ -657,8 +659,7 @@ class test_decode(_Base):
         # kept to exercise the fresh-input path; the decode/memo asserts
         # above carry the stale-reuse discrimination.
         self.recall_mod._embeddings = _StubEmbeddings(True, VECT_B2)
-        env3 = _call_recall(self.recall_mod, self._connect(),
-                            query=content, limit=5)
+        env3 = recall_fresh(query=content, limit=5)
         self.assertTrue(
             _results_of(env3),
             "[AC3] decode fixture must return results after the vector "
@@ -672,8 +673,7 @@ class test_decode(_Base):
             "UPDATE memory SET content = ?, content_norm = ? WHERE id = ?",
             (new_content, new_content.lower(), "dec-b1-0"))
         self.conn.commit()
-        env_row = _call_recall(self.recall_mod, self._connect(),
-                               query=new_content, limit=5)
+        env_row = recall_fresh(query=new_content, limit=5)
         self.assertTrue(
             _results_of(env_row),
             "[AC3] row-content fixture must return results")
@@ -681,8 +681,7 @@ class test_decode(_Base):
             _first_id(env_row), "dec-b1-0",
             f"[AC3] the rewritten row must be the top result for its new "
             f"content (stale reuse): {_first_id(env_row)!r}")
-        env_old = _call_recall(self.recall_mod, self._connect(),
-                               query=content, limit=5)
+        env_old = recall_fresh(query=content, limit=5)
         old_ids = [r.get("id") for r in _results_of(env_old)
                    if isinstance(r, dict)]
         self.assertTrue(
@@ -699,8 +698,7 @@ class test_decode(_Base):
         stats_id1 = self.recall_mod.recall_decode_stats()
         top_id1 = _first_id(env_old)
         self.recall_mod._embeddings = _StubEmbeddings(True, VECT_MODEL2)
-        env_id2 = _call_recall(self.recall_mod, self._connect(),
-                               query=content, limit=5)
+        env_id2 = recall_fresh(query=content, limit=5)
         stats_id2 = self.recall_mod.recall_decode_stats()
         top_id2 = _first_id(env_id2)
         self.assertTrue(
@@ -818,11 +816,9 @@ class test_decode(_Base):
         saved_narrow = os.environ.get("ZMEM_RECALL_NARROW")
         try:
             os.environ["ZMEM_RECALL_NARROW"] = "1"
-            env_p_def = _call_recall(self.recall_mod, self._connect(),
-                                     query=content, limit=5)
+            env_p_def = recall_fresh(query=content, limit=5)
             os.environ["ZMEM_RECALL_NARROW"] = "0"
-            env_p_leg = _call_recall(self.recall_mod, self._connect(),
-                                     query=content, limit=5)
+            env_p_leg = recall_fresh(query=content, limit=5)
         finally:
             if saved_narrow is None:
                 os.environ.pop("ZMEM_RECALL_NARROW", None)
@@ -846,11 +842,9 @@ class test_decode(_Base):
         saved = os.environ.get("ZMEM_RECALL_NARROW")
         try:
             os.environ["ZMEM_RECALL_NARROW"] = "0"
-            env_legacy = _call_recall(self.recall_mod, self._connect(),
-                                      query=content, limit=5)
+            env_legacy = recall_fresh(query=content, limit=5)
             os.environ["ZMEM_RECALL_NARROW"] = "1"
-            env_opt = _call_recall(self.recall_mod, self._connect(),
-                                   query=content, limit=5)
+            env_opt = recall_fresh(query=content, limit=5)
         finally:
             if saved is None:
                 os.environ.pop("ZMEM_RECALL_NARROW", None)
