@@ -149,6 +149,29 @@ class PromoteExpiryTest(T._TwoStoreCase):
         saved = self.b.query_one("SELECT id FROM memory WHERE type='fact' AND content=?", (content,))
         self.assertEqual(saved, (durable_id,))
 
+    def test_repair_conflict_keeps_the_destination_expiry_and_continues(self):
+        content = "setting pool size is 84"
+        expiring_id = self.a.add(NS, content, type_="state", expiry_class="setting")
+        initial = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        with closing(sqlite3.connect(self.b.path)) as conn, conn:
+            conn.execute("DELETE FROM memory_expiry WHERE memory_id=?", (expiring_id,))
+            # Install the winning expiry at the insert boundary so the
+            # conflict is reproducible without depending on thread timing.
+            conn.execute(
+                "CREATE TRIGGER repair_expiry_conflict BEFORE INSERT ON memory_expiry "
+                "WHEN NEW.expiry_class='setting' BEGIN "
+                "INSERT INTO memory_expiry VALUES (NEW.memory_id, NEW.inject_until, 'metric'); "
+                "END"
+            )
+        self.a.add(NS, content, type_="fact")
+
+        result = self.b.run("promote-store", "--from", self.a.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("memory_expiry_skipped_existing=1", result.stdout)
+        self.assertEqual(self._count(self.b, "memory"), 2)
+        self.assertTrue(_side_rows(self.b)[expiring_id].startswith("metric/"))
+
     def test_destination_record_wins_on_conflict(self):
         """PRR-004: the re-promote must hit the REAL INSERT OR IGNORE
         conflict branch (same destination id, differing source record) and

@@ -116,8 +116,9 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                 if need_opposition_rows:
                     notices.append({"id": row["id"], "content": row["content"]})
                 if expires is None:
-                    # Older databases omit the marker. Such a row cannot prove
-                    # it can preserve durable content, so keep it out of the fold.
+                    # A durable write can fold only into an explicitly durable
+                    # keeper. Older databases omit the marker, so their rows
+                    # are ineligible until the migration is applied.
                     row = {**row, "projection": {
                         **row["projection"], "expiring": row.get("expiring") is not False,
                     }}

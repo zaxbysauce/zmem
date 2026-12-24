@@ -2259,8 +2259,9 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
 
     # Lazy import avoids a module-level cycle (sync imports write; mine is
     # imported by cli alongside both).
+    from storelib import generation as _store_generation
     from storelib.schema import _commit, _normalize_content
-    from storelib.sync import _apply_expiry_record, _ingest_row, _validate_sync_row, _is_purged
+    from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
     from storelib.write import _DURABLE_KEEPER_FILTER
 
     # Pair new state rows with their expiry so subsequent rows in this
@@ -2284,17 +2285,27 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
             if (mid not in paired_expiries or mid in excluded_ids
                     or row.get("type") != "state" or row.get("superseded_at")):
                 continue
-            if conn.execute(
-                "SELECT 1 FROM memory WHERE id=? AND type='state' "
-                f"AND superseded_at IS NULL {_DURABLE_KEEPER_FILTER}",
-                (mid,),
-            ).fetchone() is None:
-                continue
             if dry_run:
-                planned_existing_expiries.add(mid)
-            elif _apply_expiry_record(conn, paired_expiries[mid]) == "applied":
+                if conn.execute(
+                    "SELECT 1 FROM memory WHERE id=? AND type='state' "
+                    f"AND superseded_at IS NULL {_DURABLE_KEEPER_FILTER}",
+                    (mid,),
+                ).fetchone() is not None:
+                    planned_existing_expiries.add(mid)
+                continue
+            record = paired_expiries[mid]
+            # The parent check and insert share one statement. If another
+            # writer supplied an expiry first, preserve that destination row.
+            repair = conn.execute(
+                "INSERT INTO memory_expiry (memory_id, inject_until, expiry_class) "
+                "SELECT id, ?, ? FROM memory WHERE id=? AND type='state' "
+                "AND superseded_at IS NULL ON CONFLICT(memory_id) DO NOTHING",
+                (record["inject_until"], record["expiry_class"], mid),
+            )
+            if repair.rowcount:
+                _store_generation.bump_mutation_generation(conn)
                 inserted_expiries.add(mid)
-        if inserted_expiries:
+        if not dry_run:
             _commit(conn)
 
     tallies: dict[str, int] = {}

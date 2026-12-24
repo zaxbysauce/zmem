@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "dbbddf088fa0e323767bc9b170642e42388e5f10be7ef94289a6bdaaa7b34814",
+  "digest": "2e2ff160a0cee57f1fda007e1784966160a2c2d9cc82e29f3e847eefdf5098bd",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -31,7 +31,7 @@
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "18a00fb42ab4b28a0611ba235e9e42104db8e0b2248e66a3e8a814467ccc315a",
     "hermes-plugin/server/mcp_server.py": "22cf18d7671833c9de2cd4d180a8db79e88e3d92f51faf1f886e5463b48bb539",
-    "hermes-plugin/server/postgres_add.py": "677c96eccf0d9e917db05cf7c4093a4466562d5c561b1a62ecf49aa11f334eb0",
+    "hermes-plugin/server/postgres_add.py": "e29a57b4103454bede22895eb9fc92c0793a92e00ddd4c3d2160eade2010ae41",
     "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
     "hermes-plugin/server/requirements-postgres.txt": "f081e9f4618f6ea35af112ccdca70d68efcab6439192addc01f2e0c14bab6e8d",
@@ -189,7 +189,7 @@
     "skills/memory/scripts/storelib/links.py": "4acae575706234366de89fb998acf5ab247b7618821b729098c96428b5190315",
     "skills/memory/scripts/storelib/log_rotate.py": "829c83b48f02018efe0780a3fda47bb1d578735818cafe481eb9b07920d65055",
     "skills/memory/scripts/storelib/managed_index.py": "08cbc182a8c3faf08e5c31a3fc9e602f8c862869db64c206c5e26188ff316120",
-    "skills/memory/scripts/storelib/mine.py": "36f68ada877e7ac2032507810e8a4bf67c221b2aa2a7426603931b02fdd00be2",
+    "skills/memory/scripts/storelib/mine.py": "96030968728f6ea46e35217d6fddebdc98648f493a02bc741ef8544208e40f18",
     "skills/memory/scripts/storelib/miss_rate.py": "e0e55afa828b0f526f5d2999fa8b8552569ddaaccfb5b3264df03ee9e0bfcc96",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/obligations.py": "3d261ed00625b578a4ce6d4583e49cfe936be8dee6a658505fc0829542b3f62f",
