@@ -419,6 +419,25 @@ def test_failed_run_still_prints_the_excuses_of_a_backup():
         assert len(lines) == 1 and "row " + shared in lines[0], lines
 
 
+def test_failed_backup_also_names_the_rows_that_keep_a_word():
+    with purge_store() as box:
+        text = "The staging login is Harbour99-Bluefin today"
+        target = box.add("placeholder text")
+        kept = box.add("an unrelated note")
+        copy = box.add("another note")
+        for row, content in ((target, text), (copy, "He said: " + text + "!"),
+                             (kept, "rotate Harbour99-Bluefin soon")):
+            box.sql("UPDATE memory SET content=? WHERE id=?", (content, row))
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (copy,))
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 6, result.stderr
+        lines = [line for line in result.stderr.splitlines()
+                 if "backup scrub failed" in line]
+        assert len(lines) == 1, result.stderr
+        assert "row " + copy in lines[0] and "row " + kept in lines[0], lines
+
+
 def test_retry_reaches_a_backup_older_than_the_update():
     with purge_store() as box:
         first = box.add(TARGET)

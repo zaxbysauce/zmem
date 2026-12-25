@@ -208,6 +208,16 @@ CASES = {
     "credential_in_other_quotes": (
         'password="correcthorse" is set', row("rotate correcthorse, soon"),
         0, 0, ""),
+    "part_in_row": (
+        "zebraquux marzipane gribblenock wobbleton flibberty snorkelwump",
+        row("note zebraquux marzipane gribblenock wobbleton"), 0, 0, ""),
+    "part_in_row_with_every_long_word": (
+        "zebraquux marzipane of it",
+        row("note zebraquux marzipane stays"), 0, 0, ""),
+    "part_in_row_with_backup": (
+        "zebraquux marzipane gribblenock wobbleton flibberty snorkelwump",
+        in_backup(row("note zebraquux marzipane gribblenock wobbleton"),
+                  live_too=True), 0, 0, ""),
     # -- known gap, before and now: no word of 8 letters is left whole
     "cut_copy_without_a_whole_word": (
         PHRASE, evidence('quux marzipane"}'), 0, 0, ""),
@@ -220,7 +230,9 @@ EXCUSED = {
     "entity_name", "namespace", "row_type", "schema_word", "meta_key",
     "sidecar_field", "date_in_text", "backup_word"}
 WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
-                    "credential_in_other_quotes"}
+                    "credential_in_other_quotes", "part_in_row",
+                    "part_in_row_with_every_long_word",
+                    "part_in_row_with_backup"}
 
 
 @contextlib.contextmanager
@@ -257,7 +269,7 @@ def test_every_verdict():
                 wrong.append((name, result.returncode, expected, output[-600:]))
             if name in WARNED and not (
                     "WARNING - surviving" in output
-                    or "WARNING - single words" in output):
+                    or "WARNING - words" in output):
                 wrong.append((name, "the excuse is not printed", output))
             clean = ("no residue" if "backup" in name
                      else "byte-verified clean")
