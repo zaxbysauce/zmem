@@ -191,9 +191,12 @@ def test_names_never_echo_the_text():
         target = box.add(TARGET)
         box.sql('CREATE TABLE "zebraquux" (id TEXT, body TEXT)')
         box.sql('INSERT INTO "zebraquux" VALUES (?, ?)', (TARGET, TARGET))
+        box.sql("CREATE TABLE copied_text (id TEXT, body TEXT)")
+        box.sql("INSERT INTO copied_text VALUES ('zebraqu', ?)", (TARGET,))
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "zebraquux" not in (result.stdout + result.stderr).lower()
+        assert "table copied_text" in result.stderr
+        assert "zebraqu" not in (result.stdout + result.stderr).lower()
 
 
 def test_every_row_with_residue_is_named():
@@ -411,9 +414,9 @@ def test_failed_run_still_prints_the_excuses_of_a_backup():
         box.share_evidence(EVIDENCE, TARGET, target, kept)  # live residue
         result = box.purge(target, extra=_backups(box))
         assert result.returncode == 5, result.stderr
-        (line,) = [line for line in result.stderr.splitlines()
-                   if "scrubbed store-1.sqlite" in line]
-        assert "row " + shared in line, line
+        lines = [line for line in result.stderr.splitlines()
+                 if "scrubbed store-1.sqlite" in line]
+        assert len(lines) == 1 and "row " + shared in lines[0], lines
 
 
 def test_retry_reaches_a_backup_older_than_the_update():

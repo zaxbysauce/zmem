@@ -43,6 +43,13 @@ def sql(*statements):
     return setup
 
 
+def both(*setups):
+    def setup(box, kept):
+        for part in setups:
+            part(box, kept)
+    return setup
+
+
 def sidecar(document):
     def setup(box, kept):
         box.ops.mkdir(exist_ok=True)
@@ -116,13 +123,15 @@ CASES = {
                       sidecar({"citations": []}), 5, 0,
                       "a field name of the delivery files"),
     "date_in_text": (
-        "The zebraquux database of 2026-01-05 checklist",
-        sql("UPDATE memory SET content='two databases', "
-            "ingestion_ts='2026-01-05T00:00:00Z'"), 5, 0,
+        "The zebraquux database of 2026-01 checklist",
+        both(row("two databases stay here"),
+             row("2026-01-05T00:00:00Z", "ingestion_ts")), 5, 0,
         "a longer word in a live row; a stored time is not a copy"),
     "backup_word": (SHARED, in_backup(row("two databases stay here")), 6, 0,
                     "a longer word in a row that a snapshot keeps"),
     # -- residue: not one plain word
+    "code_in_row": ("The staging code is hunter42x today",
+                    row("rotate hunter42x, soon"), 5, 5, ""),
     "name_in_evidence": (LOGIN, evidence('{"command":"login %s"}' % NAME),
                          5, 5, ""),
     "name_in_row": (LOGIN, row("rotate %s, soon" % NAME), 5, 5, ""),
@@ -133,12 +142,15 @@ CASES = {
     "name_in_backup_as_whole_word": (
         LOGIN, in_backup(row("rotate %s soon" % NAME)), 6, 6, ""),
     "one_word_memory": ("zebraquux", row("the zebraquuxes"), 5, 5, ""),
-    "no_word_spaces": ("数据库的密码是小猫咪", row("(数据库的密码是小猫咪)"), 5, 5, ""),
+    "no_word_spaces": ("数据库的密码是小猫咪 today",
+                       row("(数据库的密码是小猫咪)"), 5, 5, ""),
     # -- residue: a credential, also when it occurs twice
     "credential_twice": ("password: correcthorse and again correcthorse used",
                          row("rotate correcthorse, soon"), 5, 5, ""),
     # -- residue: a copy, in any encoding, whole or cut off
     "whole_copy": (PHRASE, row("He said: %s!" % PHRASE), 5, 5, ""),
+    "short_words_in_json": ('say "no" to it', evidence(
+        json.dumps({"c": 'say "no" to it'})), 0, 5, ""),
     "double_json": (PHRASE, evidence(json.dumps(
         {"a": json.dumps({"c": PHRASE})})), 5, 5, ""),
     "url_encoded": (PHRASE, evidence(
@@ -158,8 +170,9 @@ CASES = {
         row('zebraquuxes "8f3k 2j9d"'), 5, 5, ""),
     "copy_without_the_word": (
         "staging alice logs the database",
-        sql("UPDATE memory SET content='two databases'",
-            "INSERT INTO meta VALUES ('x', '(staging alice')"), 5, 5, ""),
+        both(row("two databases stay here"),
+             sql("INSERT INTO meta VALUES ('x', '(staging alice')")),
+        5, 5, ""),
     "long_copy": (LONG, row('He said: "%s"' % LONG), 5, 5, ""),
     "long_copy_of_common_words": (LONG, row("He said %s here" % LONG),
                                   0, 5, ""),
@@ -178,10 +191,9 @@ CASES = {
     "word_in_unknown_table": (SHARED, sql(
         "CREATE TABLE copied (body TEXT)",
         "INSERT INTO copied VALUES ('two databases')"), 5, 5, ""),
-    "stale_index_term": (SHARED, sql(
-        "UPDATE memory SET content='two databases'",
+    "stale_index_term": (SHARED, both(row("two databases stay here"), sql(
         "INSERT INTO memory_fts(rowid, content, tags, namespace) "
-        "VALUES (99999, 'database', '', '')"), 5, 5, ""),
+        "VALUES (99999, 'database', '', '')")), 5, 5, ""),
     "word_in_sidecar_value": (
         "The zebraquux citation checklist",
         sidecar({"citations": [], "status": "one citation"}), 5, 5, ""),
@@ -226,6 +238,8 @@ def _run(template, name):
         box = PurgeStore(root)
         box.sql("UPDATE memory SET content=? WHERE id=?", (text, target))
         setup(box, kept)
+        assert box.sql("SELECT content FROM memory WHERE id=?",
+                       (target,)) == [(text,)], "%s: the setup" % name
         extra = (["--scrub-backups", "--out-dir", str(box.backups)]
                  if box.backups.exists() else [])
         return box.purge(target, extra=extra)
@@ -251,7 +265,8 @@ def test_every_verdict():
                 wrong.append((name, "a clean claim beside an excuse", output))
             if expected == 5 and "byte-verified" in output:
                 wrong.append((name, "a clean claim beside residue", output))
-            for word in ("zebraquux", "harbour99", "correcthorse", "databas"):
+            for word in ("zebraquux", "harbour99", "hunter42x",
+                         "correcthorse", "databas"):
                 if word in output.lower():
                     wrong.append((name, "the output quotes the text", output))
     assert not wrong, "\n".join(map(repr, wrong))
