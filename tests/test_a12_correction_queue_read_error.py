@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import atexit
 import builtins
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,8 +30,14 @@ def _item(n):
         session="s", namespace=NS, host="claude")
 
 
+def _scratch():
+    scratch = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)
+    return scratch
+
+
 def _queue_with(count):
-    directory = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    directory = _scratch()
     for n in range(count):
         assert cq.append_queue(NS, _item(n), queue_dir=directory)
     return directory, cq.queue_path_for(NS, directory)
@@ -132,7 +140,7 @@ def _queue_clear(data, *args):
 
 
 def test_cli_clear_all_says_what_it_deleted():
-    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    data = _scratch()
     path = cq.queue_path_for(NS, data / "queue")
     path.parent.mkdir()
     path.write_bytes(b"not json")
@@ -143,7 +151,7 @@ def test_cli_clear_all_says_what_it_deleted():
 
 
 def test_cli_read_failure_is_named_and_not_a_clear():
-    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    data = _scratch()
     path = cq.queue_path_for(NS, data / "queue")
     path.mkdir(parents=True)  # a directory: open() fails with OSError
     for args in (["--all"], ["--id", "x"]):
@@ -155,7 +163,7 @@ def test_cli_read_failure_is_named_and_not_a_clear():
 
 
 def test_cli_unexpected_failure_is_not_exit_zero():
-    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    data = _scratch()
     result = _child(
         "import correction_queue as cq, sys\n"
         "def boom(*a, **k): raise RuntimeError('x')\n"
@@ -178,7 +186,7 @@ def _queue_list(data, as_json):
 
 
 def test_cli_list_names_kept_copies():
-    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    data = _scratch()
     path = cq.queue_path_for(NS, data / "queue")
     path.parent.mkdir()
     path.write_bytes(b"not json secret-content")
@@ -193,13 +201,14 @@ def test_cli_list_names_kept_copies():
                           queue_dir=path.parent) == 1
     text = _queue_list(data, False)
     assert "1 damaged" in text and kept.name in text, text
+    assert "offered again" not in text, text
     listed = json.loads(_queue_list(data, True))
     assert listed["kept_copies"] == {"count": 1, "files": [kept.name]}, listed
     assert "secret-content" not in text, text
 
 
 def test_retain_leaves_an_unreadable_queue_alone():
-    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    data = _scratch()
     path = cq.queue_path_for(NS, data / "queue")
     path.mkdir(parents=True)
     result = _child(
@@ -212,7 +221,7 @@ def test_retain_leaves_an_unreadable_queue_alone():
 
 
 def test_first_item():
-    directory = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-")) / "new"
+    directory = _scratch() / "new"
     assert cq.append_queue(NS, _item(1), queue_dir=directory)
     assert len(cq.load_queue(NS, directory)) == 1
 
@@ -280,6 +289,19 @@ def test_cli_partial_clear_names_what_is_gone():
         assert "no items were removed" in result.stdout, result.stdout
         assert kept.name in result.stdout, (
             "partial clear is not reported", result.stdout)
+
+
+def test_cli_list_says_reviewed_candidates_can_return():
+    data = _scratch()
+    handled = cq._handled_path_for(NS, data / "queue")
+    handled.parent.mkdir()
+    handled.write_bytes(b"not json")
+    assert cq.load_handled_ids(NS, handled.parent) == set()  # set aside
+    [kept] = handled.parent.glob("*.corrupt-*")
+    text = _queue_list(data, False)
+    assert kept.name in text, text
+    assert "already reviewed can be offered again" in text, (
+        "queue-list hides that reviewed candidates return", text)
 
 
 if __name__ == "__main__":

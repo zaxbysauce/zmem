@@ -161,6 +161,20 @@ def test_lost_outcome_refresh_is_not_a_success():
         "lost refresh reported as success", result.stdout, result.stderr)
 
 
+def test_busy_queue_is_named():
+    """Still ok:true: nothing is lost, the next run offers the same."""
+    sys.path.insert(0, str(SCRIPTS))
+    import correction_queue as cq
+    scratch = _scratch()
+    (scratch / "queue").mkdir()
+    with cq.queue_lock(NS, scratch / "queue") as acquired:
+        assert acquired
+        result = _retain(scratch, [FIRST])
+    assert result == {"count": 0, "ok": True, "reason": "queue_busy"}, (
+        "busy queue has no reason", result)
+    assert _retain(scratch, [FIRST]) == {"count": 1, "ok": True}
+
+
 if __name__ == "__main__":
     for _name, _test in list(globals().items()):
         if _name.startswith("test_") and callable(_test):

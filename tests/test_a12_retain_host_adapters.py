@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import atexit
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -43,6 +46,7 @@ def _cli(scratch, args, stdin):
 def _pipeline(host, payload):
     """retain-adapt | retain, as hooks/lib/zmem-retain-process.py runs it."""
     scratch = Path(tempfile.mkdtemp(prefix="zmem-a12-adapter-"))
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)
     common = ["--namespace", NS, "--session", "s", "--host", host]
     rows = _cli(scratch, ["retain-adapt", "--input", "-"] + common, payload)
     out = _cli(scratch, ["retain", "--input", "-"] + common, rows)
@@ -255,6 +259,9 @@ def test_launcher_marks_only_its_own_global_fallback():
         for cwd, extra, is_global, marker in (
                 (unknown, {}, True, "1"),
                 (unknown, {"ZMEM_NAMESPACE": "user:global"}, True, ""),
+                # Both come from an outer launcher: still a fallback.
+                (unknown, {"ZMEM_NAMESPACE": "user:global",
+                           "ZMEM_NAMESPACE_FALLBACK": "1"}, True, "1"),
                 (known, {"ZMEM_NAMESPACE_FALLBACK": "1"}, False, "")):
             result = subprocess.run(
                 [node, "-e", script, str(cwd)], capture_output=True,
@@ -285,32 +292,71 @@ def test_driver_files_a_configured_global_namespace():
                 "driver global namespace", extra, answer, queues)
 
 
-def test_hermes_compat_does_not_file_an_unknown_project():
-    spec = importlib.util.spec_from_file_location(
-        "zmem_compat_a12",
-        REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py")
+HERMES_HOOK = REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py"
+
+
+def test_hermes_hook_queues_nothing_for_an_unknown_project():
+    """The whole hook: retention AND the default-on correction capture."""
+    configured = {"ZMEM_NAMESPACE": "user:global"}
+    for extra, files in (
+            ({"ZMEM_AUTO_RETAIN": "0"}, []),
+            ({"ZMEM_AUTO_RETAIN": "1"}, []),
+            # Inherited from a launcher that did not know the project either.
+            (dict(configured, ZMEM_NAMESPACE_FALLBACK="1"), []),
+            (configured, ["user_cglobal.json"]),
+            ({"ZMEM_MCP_NAMESPACE": "user:global"}, ["user_cglobal.json"])):
+        with _temp_base() as tmp:
+            base = Path(tmp)
+            project = _unknown_project(base)
+            env = _host_env(base, **dict(
+                {"ZMEM_INJECT": "0", "ZMEM_MCP_TIMEOUT": "30"}, **extra))
+            result = subprocess.run(
+                [sys.executable, "-X", "utf8", str(HERMES_HOOK)],
+                input=json.dumps(
+                    {"session_id": "s", "user_message": CORRECTION}),
+                capture_output=True, text=True, encoding="utf-8", env=env,
+                cwd=str(project), timeout=120, check=False)
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == "{}", result.stdout
+            queued = [p.name for p in base.glob("data/queue/*.json")]
+            assert (queued, "namespace unresolved" in result.stderr) == (
+                files, not files), ("hermes hook unknown project", extra,
+                                    queued, result.stderr)
+
+
+def test_hermes_hook_still_delivers_for_an_unknown_project():
+    spec = importlib.util.spec_from_file_location("zmem_compat_a12",
+                                                  HERMES_HOOK)
     compat = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(compat)
-    calls = []
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ZMEM_")}
+    env["ZMEM_AUTO_RETAIN"] = "0"
+    prepared, queries = [], []
 
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 1, "", "stopped by the test")
+    def prepare(payload):
+        prepared.append(payload)
+        return {"failure_nudge": "NUDGE"}
 
-    for name, expected in ((None, 0), ("ZMEM_NAMESPACE", 1),
-                           ("ZMEM_MCP_NAMESPACE", 1)):
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("ZMEM_NAMESPACE", "ZMEM_MCP_NAMESPACE")}
-        env["ZMEM_AUTO_RETAIN"] = "1"
-        if name:
-            env[name] = "user:global"
-        calls.clear()
-        with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(compat.subprocess, "run", fake_run):
-            compat._retain_compatibility_payload(
-                {"user_message": CORRECTION}, session_id="s",
-                namespace="user:global")
-        assert len(calls) == expected, ("hermes compat global", name, calls)
+    def prefetch(query, *rest):
+        queries.append(query)
+        return {}
+
+    out = io.StringIO()
+    with mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.object(compat, "_read_payload", lambda: {
+                "session_id": "s", "user_message": CORRECTION}), \
+            mock.patch.object(compat, "_resolve_hook_namespace",
+                              lambda: "user:global"), \
+            mock.patch.object(compat, "_run_hermes_reflect", prepare), \
+            mock.patch.object(compat, "_run_hermes_context",
+                              lambda args: {}), \
+            mock.patch.object(compat, "_prefetch", prefetch), \
+            contextlib.redirect_stdout(out):
+        assert compat.main() == 0
+    assert json.loads(out.getvalue()) == {"context": "NUDGE"}, out.getvalue()
+    assert queries == [CORRECTION], queries
+    assert [p["user_message"] for p in prepared] == [""], (
+        "hermes hook offers the text for capture", prepared)
 
 
 if __name__ == "__main__":
