@@ -1872,15 +1872,18 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     correction_queue, never the ZMem store, so it is dispatched BEFORE
     connect() — a bad/locked/missing store can never block closeout review
     (same policy as `failures`/`corrections`/`sweep`). Fail-open: an unreadable
-    queue yields {"count": 0, "items": []} without raising.
+    queue yields no items without raising, and is named (`unreadable`), as are
+    damaged copies kept aside (`kept_copies`), so it never looks empty.
 
     The emitted `items[]` shape is a superset of cmd_corrections' item (it adds
     schema_version/id/timestamp/session/namespace/host/source), so the closeout
     Step 0.5 review rubric is identical to transcript mining.
     """
+    unreadable, kept = None, []
     try:
         import correction_queue as _cq
         items = _cq.load_queue(namespace)
+        unreadable, kept = _cq.queue_health(namespace)
     except Exception:
         items = []
     if items:
@@ -1904,10 +1907,21 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
             print("[zmem] queue-list: some messages could not be checked and were hidden",
                   file=sys.stderr)
     if as_json:
-        print(json.dumps({"count": len(items), "items": items}))
+        report = {"count": len(items), "items": items}
+        if unreadable:
+            report["unreadable"] = unreadable
+        if kept:
+            report["kept_copies"] = {"count": len(kept), "files": kept}
+        print(json.dumps(report))
         return 0
+    if unreadable:
+        print("[zmem] queue-list: the queue cannot be read: %s" % unreadable)
+    if kept:
+        print("[zmem] queue-list: %d damaged queue file(s) kept aside: %s; "
+              "queue-clear --all deletes them" % (len(kept), ", ".join(kept)))
     if not items:
-        print("(no correction candidates pending)")
+        if not unreadable:
+            print("(no correction candidates pending)")
         return 0
     for it in items:
         flag = "[stale] " if it.get("stale") else ""
@@ -1983,7 +1997,7 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
     this path (the hook derives them from a bounded detector), so they are
     redacted here before make_item sees them and flag secret_warning when
     redaction fired. A failed append is reported honestly with rc 1 —
-    unlike queue-clear's rc-0 fail-open (a destructive maintenance op), the
+    as queue-clear reports its own failures with rc 2; the
     caller RELIES on this write having landed.
     """
     if not (message or "").strip():

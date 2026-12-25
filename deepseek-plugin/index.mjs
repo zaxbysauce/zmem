@@ -11,7 +11,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
-import { noteRegistryFailure } from "./diagnostics.mjs";
+import { noteRegistryFailure, noteRetainFailure } from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome, ownSessionEvents,
   runRetention } from "./capture.mjs";
 import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
@@ -468,6 +468,7 @@ export function plugin(ctx, config = {}) {
     }).catch(() => { /* fail-open */ });
   });
 
+  const retainFailureNoted = new Set();
   ctx.on("agent/turn-stopping", async (payload) => {
     // Bounded reflection nudge (issue #375 AC3). Eligibility predicate =
     // THIS process captured eligible review evidence (a non-deduped
@@ -491,7 +492,21 @@ export function plugin(ctx, config = {}) {
           state.lastRetainResult = result;
           writeState();
         }
-      } catch { /* fail-open */ }
+      } catch (error) {
+        // Fail-open, but visible: a host API change would otherwise retain
+        // nothing in silence. Only the error's class is recorded.
+        try {
+          const reason = "retain_error:"
+            + String(error?.name || "Error").slice(0, 40);
+          state.lastRetainResult = { ok: false, count: 0, reason };
+          const sid = String(payload.agent?.id || "");
+          if (!retainFailureNoted.has(sid)) {
+            retainFailureNoted.add(sid);
+            noteRetainFailure(sid, reason);
+          }
+          writeState();
+        } catch { /* fail-open */ }
+      }
     }
     if (signal?.aborted) return;
     if (state.nudgeCount >= state.nudgeBound) return;

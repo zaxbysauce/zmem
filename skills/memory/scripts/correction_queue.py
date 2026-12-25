@@ -362,6 +362,23 @@ def load_queue(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:
     return _flag_stale(items)
 
 
+def queue_health(namespace: str, queue_dir: Optional[Path] = None) -> tuple:
+    """(name of the queue file if it cannot be read else None, names of the
+    damaged copies kept aside). Read-only; file names, never content."""
+    path = queue_path_for(namespace, queue_dir)
+    unreadable = None
+    try:
+        _read_list(path)
+    except (ValueError, RecursionError, OSError):
+        unreadable = path.name
+    try:
+        kept = sorted(p.name for p in _corrupt_copies(path)
+                      + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
+    except OSError:
+        kept = []
+    return unreadable, kept
+
+
 def load_queue_for_write(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:
     """load_queue for a caller that will write (holds queue_lock): raises
     OSError instead of reading an unreadable queue as empty."""
