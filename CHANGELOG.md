@@ -437,9 +437,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   failure now exits 2; Codex messages without an id are
   now read (auto-retain found nothing in real Codex rollouts before).
   When the project is unknown, auto-retain queues nothing (the Hermes provider
-  still files to its `user:global` default), and the Hermes compatibility hook
-  also stops live correction capture; set `ZMEM_NAMESPACE=user:global` to keep
-  it.
+  still files to its `user:global` default).
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if

@@ -532,6 +532,13 @@ def _retain_compatibility_payload(
     """
     if not _auto_retain_enabled():
         return
+    if _is_unknown_project(namespace):
+        # Auto-retain never files an unknown project as global (issue #718).
+        # The live correction capture in main() keeps its fallback.
+        sys.stderr.write(
+            "[zmem] retain: namespace unresolved; auto-retain skipped (live "
+            "correction capture is separate and files under user:global)\n")
+        return
     scripts = _scripts_dir()
     if scripts is None:
         return
@@ -588,22 +595,15 @@ def main() -> int:
 
     # Issue #177: one retention subprocess pair (retain-adapt -> retain, host
     # hermes-compat) before passive delivery; fail-open on every path.
-    # Never file an unknown project's text as global (issue #718): no
-    # retention, and no text for the correction capture below.
-    unknown_project = _is_unknown_project(namespace)
-    if unknown_project:
-        sys.stderr.write("zmem-reflect: namespace unresolved; the project is "
-                         "unknown, nothing queued\n")
-    else:
-        _retain_compatibility_payload(payload, session_id=session,
-                                      namespace=namespace)
+    _retain_compatibility_payload(payload, session_id=session,
+                                  namespace=namespace)
 
     # One store-owned capture/prepare call runs before the independent delivery
     # switch. ZMEM_INJECT=0 suppresses delivery but preserves this one capture.
     prep = _run_hermes_reflect({
         "namespace": namespace,
         "session_id": session,
-        "user_message": "" if unknown_project else user_message,
+        "user_message": user_message,
     })
 
     # Issue #110 (P0-5): passive-injection kill switch — capture above

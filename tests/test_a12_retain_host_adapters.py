@@ -224,27 +224,30 @@ def test_unknown_project_is_not_filed_as_global():
     for hook, root_var, record in (
             ("session-end", "CLAUDE_PLUGIN_ROOT", claude),
             ("reflect", "PLUGIN_ROOT", CODEX_RECORD)):
-        with _temp_base(launcher=True) as tmp:
-            base = Path(tmp)
-            project = _unknown_project(base)
-            transcript = base / "transcript.jsonl"
-            transcript.write_text(_jsonl([record]), encoding="utf-8")
-            result = subprocess.run(
-                [node, str(REPO_ROOT / "hooks" / "zmem-launch.js"), hook],
-                input=json.dumps({"session_id": "s", "cwd": str(project),
-                                  "transcript_path": str(transcript)}),
-                capture_output=True, text=True, encoding="utf-8",
-                env=_host_env(base, **{root_var: str(REPO_ROOT)}),
-                timeout=60, check=False)
-            assert result.returncode == 0, result.stderr
-            # The hooks stop this stage after 3 s, so an empty queue alone
-            # does not prove a refusal; the diagnostic does.
-            log = base / "data" / "zmem-retain.log"
-            text = log.read_text(encoding="utf-8") if log.is_file() else ""
-            queued = [p.name for p in base.glob("data/queue/*.json")]
-            assert (queued, "namespace unresolved" in text) == ([], True), (
-                "unknown project was not refused", hook, queued, text,
-                result.stderr)
+        # The hooks stop this stage after 3 s. No queue and no diagnostic
+        # means a slow machine stopped it early, so only that is run again.
+        for _attempt in range(3):
+            with _temp_base(launcher=True) as tmp:
+                base = Path(tmp)
+                project = _unknown_project(base)
+                transcript = base / "transcript.jsonl"
+                transcript.write_text(_jsonl([record]), encoding="utf-8")
+                result = subprocess.run(
+                    [node, str(REPO_ROOT / "hooks" / "zmem-launch.js"), hook],
+                    input=json.dumps({"session_id": "s", "cwd": str(project),
+                                      "transcript_path": str(transcript)}),
+                    capture_output=True, text=True, encoding="utf-8",
+                    env=_host_env(base, **{root_var: str(REPO_ROOT)}),
+                    timeout=60, check=False)
+                assert result.returncode == 0, result.stderr
+                log = base / "data" / "zmem-retain.log"
+                text = log.read_text(encoding="utf-8") if log.is_file() else ""
+                queued = [p.name for p in base.glob("data/queue/*.json")]
+            if queued or text:
+                break
+        assert (queued, "namespace unresolved" in text) == ([], True), (
+            "unknown project was not refused", hook, queued, text,
+            result.stderr)
 
 
 def test_launcher_marks_only_its_own_global_fallback():
@@ -303,16 +306,18 @@ def test_driver_files_a_configured_global_namespace():
 HERMES_HOOK = REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py"
 
 
-def test_hermes_hook_queues_nothing_for_an_unknown_project():
-    """The whole hook: retention AND the default-on correction capture."""
+def test_hermes_hook_skips_only_auto_retain_for_an_unknown_project():
+    """The whole hook. Its live correction capture is a separate, default-on
+    lane and keeps the user:global fallback; the message says both."""
     configured = {"ZMEM_NAMESPACE": "user:global"}
-    for extra, files in (
-            ({"ZMEM_AUTO_RETAIN": "0"}, []),
-            ({"ZMEM_AUTO_RETAIN": "1"}, []),
+    for extra, lanes, skipped in (
+            ({"ZMEM_AUTO_RETAIN": "0"}, {"live"}, False),
+            ({"ZMEM_AUTO_RETAIN": "1"}, {"live"}, True),
             # Inherited from a launcher that did not know the project either.
-            (dict(configured, ZMEM_NAMESPACE_FALLBACK="1"), []),
-            (configured, ["user_cglobal.json"]),
-            ({"ZMEM_MCP_NAMESPACE": "user:global"}, ["user_cglobal.json"])):
+            (dict(configured, ZMEM_NAMESPACE_FALLBACK="1"), {"live"}, True),
+            (configured, {"live", "retain"}, False),
+            ({"ZMEM_MCP_NAMESPACE": "user:global"},
+             {"live", "retain"}, False)):
         with _temp_base() as tmp:
             base = Path(tmp)
             project = _unknown_project(base)
@@ -326,13 +331,19 @@ def test_hermes_hook_queues_nothing_for_an_unknown_project():
                 cwd=str(project), timeout=120, check=False)
             assert result.returncode == 0, result.stderr
             assert result.stdout.strip() == "{}", result.stdout
-            queued = [p.name for p in base.glob("data/queue/*.json")]
-            assert (queued, "namespace unresolved" in result.stderr) == (
-                files, not files), ("hermes hook unknown project", extra,
-                                    queued, result.stderr)
+            queued = json.loads(_cli(base / "data", [
+                "queue-list", "--namespace", "user:global", "--json"],
+                ""))["items"]
+            got = {"retain" if "retain_hash" in item else "live"
+                   for item in queued}
+            note = ("auto-retain skipped (live correction capture is separate "
+                    "and files under user:global)" in result.stderr)
+            assert (got, note, "nothing queued" in result.stderr) == (
+                lanes, skipped, False), ("hermes hook unknown project", extra,
+                                         got, result.stderr)
 
 
-def test_hermes_hook_still_delivers_for_an_unknown_project():
+def test_hermes_hook_keeps_capture_and_delivery_for_an_unknown_project():
     spec = importlib.util.spec_from_file_location("zmem_compat_a12",
                                                   HERMES_HOOK)
     compat = importlib.util.module_from_spec(spec)
@@ -363,8 +374,8 @@ def test_hermes_hook_still_delivers_for_an_unknown_project():
         assert compat.main() == 0
     assert json.loads(out.getvalue()) == {"context": "NUDGE"}, out.getvalue()
     assert queries == [CORRECTION], queries
-    assert [p["user_message"] for p in prepared] == [""], (
-        "hermes hook offers the text for capture", prepared)
+    assert [p["user_message"] for p in prepared] == [CORRECTION], (
+        "hermes hook withholds the text from live capture", prepared)
 
 
 if __name__ == "__main__":

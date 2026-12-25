@@ -974,11 +974,10 @@ fact of the producing call), best-effort per ring CURSOR
 `(ts, event-count)` — same-second events still deliver; a transient store
 failure after the at-most-once marker skips that cursor's delivery. Hermes
 delivery's namespace follows the hook chain `ZMEM_MCP_NAMESPACE` →
-`ZMEM_NAMESPACE` → the project directory → `user:global` (issue #71 review: one
-chain for prefetch, recall, and correction capture — Hermes hook events
-themselves carry no namespace). The `user:global` fallback serves delivery only:
-corrections are not captured for an unknown project. Project-scoped
-operation context delivers on the coding-host PreToolUse surface. All query-context persistence
+`ZMEM_NAMESPACE` → `user:global` (issue #71 review: one chain for prefetch,
+recall, and correction capture — Hermes hook events themselves carry no
+namespace); project-scoped operation context delivers
+on the coding-host PreToolUse surface. All query-context persistence
 (rings, delivery markers, and the session delivery ledger) lives under `<data>/ops/`
 sidecars and never grows the store's tables. Codex pre-tool injection is
 WIRED (issue #95): `hooks.codex.json` registers `PreToolUse` with matcher
@@ -3118,13 +3117,14 @@ can carry `dropped` (records over 1 MiB), `trimmed` (records past the newest
 `retain_error:<class|no_result>`. `queue-list --json` adds `unreadable` (file
 name) and `kept_copies` (`count`, `files`) when they apply.
 
-A Stop, SessionEnd or Hermes hook run whose project is unknown queues nothing and
-logs `namespace unresolved`; for the Hermes hook this includes its live
-correction capture. The launcher marks that case with
+In a Stop, SessionEnd or Hermes hook run whose project is unknown, auto-retain
+queues nothing and logs `namespace unresolved`. The Hermes hook's live
+correction capture is separate: it still files under `user:global`. The launcher
+marks an unknown project with
 `ZMEM_NAMESPACE_FALLBACK=1`. On the launcher hosts (Claude Code, Codex, ZCode) a
 configured `ZMEM_NAMESPACE=user:global` files to the global queue only when the
 project is unknown, because a known project replaces it. The Hermes provider is
-different: it files to its documented `user:global` default.
+different: its auto-retain files to the documented `user:global` default.
 
 When a waiting outcome item cannot be updated, `retain` answers `"ok":false`. A
 required Hermes checkpoint then raises although the older item stays queued,
