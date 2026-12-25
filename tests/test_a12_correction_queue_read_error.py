@@ -4,6 +4,8 @@ from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import builtins
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -82,12 +84,99 @@ def test_corrupt_queue_is_kept_aside():
         assert len(cq.load_queue(NS, directory)) == 1
 
 
-def test_clear_all_keeps_corrupt_bytes():
-    directory, path = _queue_with(1)
+def test_clear_all_deletes_corrupt_bytes():
+    directory, path = _queue_with(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"first bad")
+    assert cq.append_queue(NS, _item(1), queue_dir=directory)  # sets it aside
+    path.write_bytes(b"second bad")
+    # Another namespace whose file name starts like a kept copy of this one.
+    other = path.with_name(path.name + ".corrupt-other.json")
+    other.write_text("[]", encoding="utf-8")
+    deleted = []
+    assert cq.clear_queue(NS, queue_dir=directory, deleted_corrupt=deleted) == 0
+    assert len(deleted) == 2, deleted
+    assert sorted(p.name for p in path.parent.iterdir()
+                  if not p.name.endswith(".lock")) == [other.name]
+
+
+def test_deeply_nested_queue_does_not_block_appends():
+    directory, path = _queue_with(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"[" * 200000)
+    assert cq.admit_queue(NS, _item(1), queue_dir=directory)["ok"]
+    assert len(list(path.parent.glob(path.name + ".corrupt-*"))) == 1
+
+
+def _child(code, data):
+    """Run `code` against the default queue dir under `data`."""
+    env = dict(os.environ)
+    env.pop("ZMEM_CAPTURE", None)
+    env.update(ZMEM_DATA=str(data), ZMEM_STORE=str(data / "store.sqlite"),
+               ZMEM_MODELS_DIR=str(data / "no-models"),
+               ZMEM_MODEL_AUTODOWNLOAD="0", PYTHONPATH=str(SCRIPTS))
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", code], capture_output=True,
+        text=True, encoding="utf-8", env=env, timeout=60, check=False)
+
+
+def _queue_clear(data, *args):
+    env = dict(os.environ, ZMEM_DATA=str(data),
+               ZMEM_STORE=str(data / "store.sqlite"))
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"),
+         "queue-clear", "--namespace", NS] + list(args),
+        capture_output=True, text=True, encoding="utf-8", env=env,
+        timeout=60, check=False)
+
+
+def test_cli_clear_all_says_what_it_deleted():
+    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    path = cq.queue_path_for(NS, data / "queue")
+    path.parent.mkdir()
     path.write_bytes(b"not json")
-    assert cq.clear_queue(NS, queue_dir=directory) == 0
-    kept = list(path.parent.glob(path.name + ".corrupt-*"))
-    assert [p.read_bytes() for p in kept] == [b"not json"]
+    result = _queue_clear(data, "--all")
+    assert result.returncode == 0, result.stdout
+    assert "deleted 1 corrupt queue file" in result.stdout, result.stdout
+    assert not path.exists()
+
+
+def test_cli_read_failure_is_named_and_not_a_clear():
+    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    path = cq.queue_path_for(NS, data / "queue")
+    path.mkdir(parents=True)  # a directory: open() fails with OSError
+    for args in (["--all"], ["--id", "x"]):
+        result = _queue_clear(data, *args)
+        assert result.returncode == 2, result.stdout
+        assert "read failed" in result.stdout, result.stdout
+        assert "cleared" not in result.stdout, result.stdout
+    assert path.is_dir()
+
+
+def test_cli_unexpected_failure_is_not_exit_zero():
+    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    result = _child(
+        "import correction_queue as cq, sys\n"
+        "def boom(*a, **k): raise RuntimeError('x')\n"
+        "cq.clear_queue = boom\n"
+        "from storelib.mine import cmd_queue_clear\n"
+        "sys.exit(cmd_queue_clear(namespace='project:x', ids=None, "
+        "clear_all=True, drop_stale=False))\n", data)
+    assert "failed" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 2, result.returncode
+
+
+def test_retain_leaves_an_unreadable_queue_alone():
+    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    path = cq.queue_path_for(NS, data / "queue")
+    path.mkdir(parents=True)
+    result = _child(
+        "from storelib.retain import write_candidates\n"
+        "item = {'id': 'a', 'namespace': %r, 'retain_hash': 'h'}\n"
+        "print(write_candidates([item], namespace=%r))\n" % (NS, NS), data)
+    assert result.stdout.strip() == "(0, 0, False, 0)", (
+        result.stdout + result.stderr)
+    assert path.is_dir() and list(path.iterdir()) == []
 
 
 def test_first_item():

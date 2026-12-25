@@ -68,8 +68,10 @@ def _codex_case(drop_block_kinds):
     records = _rollout()
     injected, typed = _user_records(records)
     if drop_block_kinds:
+        # The older shape: no block labels and no message id.
         for rec in (injected, typed):
             del rec["payload"]["internal_chat_message_metadata_passthrough"]
+            del rec["payload"]["id"]
     typed["payload"]["content"][0]["text"] = CORRECTION
     # Injected AGENTS.md text is a user-role message too; it is not the user.
     injected["payload"]["content"][0]["text"] = (

@@ -1,0 +1,233 @@
+"""Issue #718: the DeepSeek plugin's turn-stopping handler runs auto-retain.
+
+Drives the real deepseek-plugin/index.mjs under node. Only the pinned
+``@deepseek-ai/dsh-llm`` package is stubbed (the plugin is copied beside the
+stub), so the handler, launcher, retention driver and store CLI are real.
+"""
+from __future__ import annotations
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+STORE_PY = REPO_ROOT / "skills" / "memory" / "scripts" / "store.py"
+CORRECTION = "Remember: use staged deploys"
+PROJECT_NS = "project:github.com/example/a12-wiring"
+NODE = shutil.which("node")
+
+_DRIVER = """
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+let raw = ""; process.stdin.setEncoding("utf8");
+for await (const c of process.stdin) raw += c;
+const spec = JSON.parse(raw);
+const { plugin } = await import(pathToFileURL(
+  path.join(spec.plugin, "index.mjs")).href);
+const handlers = {};
+plugin({ on: (name, fn) => { handlers[name] = fn; } });
+const events = spec.events;
+const session = spec.mode === "fallback"
+  ? { header: { parentSession: "p" }, inheritedEventCount: spec.inherited,
+      snapshotEvents: (from = 0) => events.slice(from) }
+  : { header: {}, snapshotEvents: () => events,
+      ownEvents: () => events.slice(spec.inherited) };
+const abort = new AbortController();
+if (spec.abort) abort.abort();
+await handlers["agent/turn-stopping"]({
+  agent: { id: "s-wiring", session }, turn: 1, signal: abort.signal });
+process.exit(0);
+"""
+
+
+def _event(seq, text):
+    return {"type": "user/message", "seq": seq, "time": 1792852455208 + seq,
+            "data": {"source": {"kind": "user"},
+                     "content": [{"type": "text", "text": text}]}}
+
+
+def _scratch():
+    scratch = Path(tempfile.mkdtemp(prefix="zmem-a12-wiring-"))
+    plugin = scratch / "plugin"
+    plugin.mkdir()
+    for module in (REPO_ROOT / "deepseek-plugin").glob("*.mjs"):
+        shutil.copy(module, plugin / module.name)
+    stub = scratch / "node_modules" / "@deepseek-ai" / "dsh-llm"
+    stub.mkdir(parents=True)
+    (stub / "package.json").write_text(json.dumps({
+        "name": "@deepseek-ai/dsh-llm", "type": "module",
+        "exports": "./index.mjs"}), encoding="utf-8")
+    (stub / "index.mjs").write_text(
+        "export const createUserMessage = (m) => m;\n", encoding="utf-8")
+    project = scratch / "project"
+    project.mkdir()
+    for args in (["init", "-q"], ["remote", "add", "origin",
+                                  "https://github.com/example/a12-wiring.git"]):
+        subprocess.run(["git", "-C", str(project)] + args, check=True,
+                       capture_output=True, timeout=30)
+    return scratch
+
+
+def _env(scratch, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("ZMEM_", "CLAUDE_PLUGIN", "ZCODE_PLUGIN"))}
+    data = scratch / "data"
+    data.mkdir(exist_ok=True)
+    env.update(
+        ZMEM_DATA=str(data), ZMEM_STORE=str(data / "store.sqlite"),
+        ZMEM_MODELS_DIR=str(scratch / "no-models"),
+        ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_RETAIN="1",
+        ZMEM_ROOT=str(REPO_ROOT),
+        ZMEM_DEEPSEEK_STATE=str(scratch / "state.json"))
+    env.update(extra)
+    return env
+
+
+def _node(script, env, stdin=""):
+    return subprocess.run(
+        [NODE, "--input-type=module", "-e", script], input=stdin,
+        capture_output=True, text=True, encoding="utf-8", env=env,
+        timeout=60, check=False)
+
+
+def _stop_turn(scratch, env, events, *, inherited=0, mode="own", abort=False):
+    result = _node(_DRIVER, env, json.dumps({
+        "plugin": str(scratch / "plugin"), "events": events,
+        "inherited": inherited, "mode": mode, "abort": abort}))
+    assert result.returncode == 0, result.stderr
+
+
+def _queued(env, namespace):
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", str(STORE_PY), "queue-list",
+         "--namespace", namespace, "--json"],
+        capture_output=True, text=True, encoding="utf-8", env=env,
+        timeout=60, check=True)
+    return [i["message"] for i in json.loads(result.stdout)["items"]]
+
+
+def _skip():
+    if NODE is None:
+        print("SKIP: node is absent")
+    return NODE is None
+
+
+def test_project_cwd_decides_the_namespace():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _env(scratch, ZMEM_CWD=str(scratch / "project"))
+    _stop_turn(scratch, env, [_event(1, CORRECTION)])
+    assert _queued(env, PROJECT_NS) == [CORRECTION]
+    assert _queued(env, "user:global") == []
+
+
+def test_explicit_namespace_wins():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _env(scratch, ZMEM_NAMESPACE="project:explicit",
+               ZMEM_CWD=str(scratch / "project"))
+    _stop_turn(scratch, env, [_event(1, CORRECTION)])
+    assert _queued(env, "project:explicit") == [CORRECTION]
+
+
+def test_unresolved_namespace_skips_with_a_reason():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _env(scratch)
+    _stop_turn(scratch, env, [_event(1, CORRECTION)])
+    assert _queued(env, "user:global") == []
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["lastRetainResult"]["reason"] == "namespace_unresolved", state
+    assert list((scratch / "data").glob("queue/*.json")) == []
+
+
+def test_fork_offers_only_its_own_events():
+    if _skip():
+        return
+    events = [_event(1, "Remember: the parent rule"), _event(2, CORRECTION)]
+    for mode in ("own", "fallback"):
+        scratch = _scratch()
+        env = _env(scratch, ZMEM_NAMESPACE="project:fork")
+        _stop_turn(scratch, env, events, inherited=1, mode=mode)
+        assert _queued(env, "project:fork") == [CORRECTION], mode
+
+
+def test_gates_and_cancel_queue_nothing():
+    if _skip():
+        return
+    for extra, abort in (({"ZMEM_CAPTURE": " 0 "}, False),
+                         ({"ZMEM_REFLECT": "0"}, False),
+                         ({"ZMEM_AUTO_RETAIN": "0"}, False),
+                         ({}, True)):
+        scratch = _scratch()
+        env = _env(scratch, ZMEM_NAMESPACE="project:gated", **extra)
+        _stop_turn(scratch, env, [_event(1, CORRECTION)], abort=abort)
+        assert list((scratch / "data").glob("queue/*.json")) == [], (
+            extra, abort)
+
+
+def _module_script(name, body):
+    url = (REPO_ROOT / "deepseek-plugin" / name).as_uri()
+    return "const m = await import(%s);\n%s" % (json.dumps(url), body)
+
+
+def test_child_that_ignores_stdin_does_not_crash_the_host():
+    if _skip():
+        return
+    script = _module_script("launcher.mjs", (
+        "for (let i = 0; i < 3; i++) await m.run([%s, '-c', 'pass'], "
+        "{ stdin: 'x'.repeat(8 << 20) });\n"
+        "await new Promise((r) => setTimeout(r, 500));\n"
+        "process.stdout.write('alive');") % json.dumps(sys.executable))
+    result = _node(script, _env(_scratch()))
+    assert result.returncode == 0 and result.stdout == "alive", result.stderr
+
+
+def test_cancel_settles_a_running_child():
+    if _skip():
+        return
+    script = _module_script("launcher.mjs", (
+        "const a = new AbortController(); setTimeout(() => a.abort(), 200);\n"
+        "const t = Date.now();\n"
+        "await m.run([%s, '-c', 'import time; time.sleep(30)'], "
+        "{ signal: a.signal });\n"
+        "process.stdout.write(String(Date.now() - t)); process.exit(0);")
+        % json.dumps(sys.executable))
+    result = _node(script, _env(_scratch()))
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) < 8000, result.stdout
+
+
+def test_payload_is_capped_and_keeps_the_newest():
+    if _skip():
+        return
+    script = _module_script("capture.mjs", (
+        "const ev = (seq, n) => ({ type: 'user/message', seq, time: 1, data: "
+        "{ source: { kind: 'user' }, content: [{ type: 'text', "
+        "text: 'x'.repeat(n) }] } });\n"
+        "const events = [ev(1, 400000), ev(2, 400000), ev(3, 400000), "
+        "ev(4, 2000000), ev(5, 10)];\n"
+        "const out = m.retainPayload('s', events);\n"
+        "process.stdout.write(JSON.stringify([out.length <= "
+        "m.RETAIN_MAX_BYTES, JSON.parse(out).messages.map((e) => e.seq)]));\n"
+        "process.exit(0);"))
+    result = _node(script, _env(_scratch()))
+    assert result.returncode == 0, result.stderr
+    # 4 alone exceeds the cap and is skipped; 1 no longer fits.
+    assert json.loads(result.stdout) == [True, [2, 3, 5]], result.stdout
+
+
+if __name__ == "__main__":
+    for _name, _test in list(globals().items()):
+        if _name.startswith("test_") and callable(_test):
+            _test()
+            print("ok", _name)

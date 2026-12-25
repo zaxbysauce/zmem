@@ -79,6 +79,26 @@ def test_only_new_candidate():
     assert [i["evidence_ids"] for i in _queue(scratch)] == [["e-2"]]
 
 
+def _error_rows(numbers):
+    return [json.dumps({
+        "evidence_id": "err-%d" % n, "text": "connection refused by the api",
+        "runner_error": "connection refused by the api",
+        "timestamp": "2026-09-10T10:00:%02dZ" % n, "session": "s",
+        "namespace": NS, "host": "claude"}) + "\n" for n in numbers]
+
+
+def test_outcome_keeps_one_id_as_the_group_changes():
+    scratch = _scratch()
+    for size in range(2, 9):
+        _retain(scratch, _error_rows(range(1, size + 1)))
+    assert len(_queue(scratch)) == 1, _queue(scratch)
+    _cli(scratch, ["queue-clear", "--namespace", NS, "--all"])
+    grown = _retain(scratch, _error_rows(range(1, 10)))
+    shrunk = _retain(scratch, _error_rows(range(6, 10)))
+    assert grown == shrunk == {"count": 0, "ok": True}, (grown, shrunk)
+    assert _queue(scratch) == []
+
+
 def test_handled_record_is_bounded():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
