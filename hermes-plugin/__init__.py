@@ -999,6 +999,10 @@ def _decode_rendered_envelope(result: Dict[str, Any]) -> Optional[Dict[str, Any]
 _PROMPT_TS_MAX = 64
 
 
+def _query_args(query: str) -> List[str]:
+    return ["--query=" + query] if query.startswith("-") else ["--query", query]
+
+
 def _valid_prompt_timestamp(value: object) -> Optional[str]:
     if not isinstance(value, str):
         return None
@@ -1078,10 +1082,7 @@ def _passive_store_args(
     """
     args = [command]
     if command == "recall":
-        # argparse treats a leading-dash free-text value as another option;
-        # attach only that value to preserve ordinary argv shapes.
-        args.extend(["--query=" + query] if query.startswith("-")
-                    else ["--query", query])
+        args.extend(_query_args(query))
     prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
     if command == "recall" and isinstance(prompt_timestamp, str) \
             and not prompt_ts:
@@ -4405,7 +4406,7 @@ class ZmemMemoryProvider(MemoryProvider):
         ns_arg = (args.get("namespace") or "").strip()
         cli_args = [
             "recall",
-            "--query", query[:_MAX_QUERY_CHARS],
+            *_query_args(query[:_MAX_QUERY_CHARS]),
             "--limit", str(limit),
             # PRR-007 fix (issue #58 3.3): search is keyword/lexical BY
             # CONTRACT on every surface (CLI search pins --no-hybrid);

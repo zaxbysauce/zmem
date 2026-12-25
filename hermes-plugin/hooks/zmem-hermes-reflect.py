@@ -359,8 +359,10 @@ def _prefetch(user_message: str, namespace: str, session_id: str,
         if scripts is None:
             return {}
         base = [sys.executable, str(scripts / "store.py"), "prefetch"]
+    query_args = (["--query=" + user_message] if user_message.startswith("-")
+                  else ["--query", user_message])
     cmd = base + [
-        "--query", user_message,
+        *query_args,
         "--namespace", namespace,
         "--session-id", session_id,
         "--moment", "user_prompt",
