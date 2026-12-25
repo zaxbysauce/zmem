@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -215,8 +216,7 @@ def test_slow_payload_is_stored():
 def test_launcher_does_not_wait_for_the_download():
     node = shutil.which("node")
     if node is None:
-        print("SKIP test_launcher_does_not_wait_for_the_download (no node)")
-        return
+        raise unittest.SkipTest("no node")
     hub = Hub(snapshot=5)
     with client(hub) as c:
         output, _seconds = c.prompt([node, str(LAUNCHER), "recall"])
@@ -234,6 +234,22 @@ def test_next_prompt_starts_no_second_download():
         c.prompt()  # the snapshot is fresh now
         time.sleep(1)
         assert len(hub.snapshot_calls) == 1
+
+
+def test_connected_prompt_does_not_open_the_snapshot():
+    # Another process holds the file; the prompt must neither wait for it
+    # nor take the snapshot for a missing one and download it again.
+    hub = Hub()
+    with client(hub) as c:
+        write_pair(c)
+        with contextlib.closing(sqlite3.connect(
+                c.broker / "snapshot.sqlite", isolation_level=None)) as held:
+            held.execute("BEGIN EXCLUSIVE")
+            output, _seconds = c.prompt()
+            assert MEMORY in output, output
+            assert not c.marker.exists()
+            assert fsnap._load(c.env)[0] is None  # and readers fail open
+        assert hub.snapshot_calls == []
 
 
 def test_reconnect_refreshes_a_fresh_pair_and_clears_the_stamp():
