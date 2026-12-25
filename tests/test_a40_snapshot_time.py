@@ -21,6 +21,7 @@ import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import asyncio
 import contextlib
 import errno
+import gc
 import io
 import json
 import os
@@ -233,6 +234,9 @@ def client(hub=None):
             if "c" in locals() and c.workers():
                 time.sleep(0.1)
                 continue
+            # storelib.readonly leaves a corrupt file open until then, and
+            # Windows does not remove an open file.
+            gc.collect()
             shutil.rmtree(tmp, ignore_errors=True)
             time.sleep(0.1)
     assert not tmp.exists(), "a refresh process did not end"
