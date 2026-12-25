@@ -175,9 +175,10 @@ def _sweep_scratch(broker_dir: Path) -> None:
                 path.unlink()
 
 
-def _replace(src: Path, dst: Path) -> None:
+def _replace(src: Path, dst: Path, wait_s: float | None = None) -> None:
     """``os.replace`` that waits for readers which have ``dst`` open."""
-    deadline = time.monotonic() + REPLACE_WAIT_S
+    deadline = time.monotonic() + (
+        REPLACE_WAIT_S if wait_s is None else wait_s)
     while True:
         try:
             os.replace(src, dst)
@@ -875,7 +876,7 @@ _BACKOFF_KIND_TIME_LIMIT = "time-limit"
 # Written before the refresh process starts. It stays when that process
 # dies, so a crash is reported and not repeated at every prompt.
 _BACKOFF_KIND_UNFINISHED = "unfinished"
-# This machine could not run the refresh process, or not to its end.
+# This machine could not run the refresh, or could not store its result.
 _BACKOFF_KIND_WORKER = "worker"
 
 
@@ -887,12 +888,15 @@ def _write_backoff_marker(env: dict[str, str], kind: str,
     ``detail`` must come from ``_stored_detail`` or hold no memory text."""
     try:
         marker = _snapshot_paths(env)[1].parent / "refresh-backoff.json"
-        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with open(fd, "w", encoding="utf-8") as handle:
-            os.chmod(marker, 0o600)  # an older release wrote it by umask
-            json.dump({"failed_at": time.time(), "kind": kind,
-                       "reason": reason or kind,
-                       "detail": detail[:_REFUSAL_LINE_CHARS]}, handle)
+        # A write that fails half-way (a full disk) keeps the old marker.
+        with _scratch_dir(marker.parent) as scratch:
+            tmp = scratch / marker.name
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(fd, "w", encoding="utf-8") as handle:
+                json.dump({"failed_at": time.time(), "kind": kind,
+                           "reason": reason or kind,
+                           "detail": detail[:_REFUSAL_LINE_CHARS]}, handle)
+            _replace(tmp, marker, wait_s=1.0)  # the hook can be the caller
         return True
     except OSError:
         return False
@@ -1008,17 +1012,18 @@ def _refresh_locked(http: Any, env: dict[str, str],
         return True
     except (ValueError, OSError, sqlite3.Error) as exc:
         # The id-gate ValueError text already names the offending row
-        # index and id value (issue #437 AC6). A BUILD failure is a
+        # index and id value (issue #437 AC6). A BUILD failure can be a
         # transient LOCAL condition (torn scratch, locked db — PRR-010f):
-        # transport kind, so recovery is retried at the next moment
-        # instead of suppressing refresh for the whole interval.
-        refusal_class = (
-            "storage-error"
-            if _is_storage_error(exc) or _is_storage_error(exc.__cause__)
-            else "payload-invalid")
+        # beside a fresh pair it does not suppress refresh for the whole
+        # interval. A disk or database error waits as long as a failed
+        # process does: each attempt downloads the whole snapshot again.
+        storage = _is_storage_error(exc) or _is_storage_error(exc.__cause__)
+        refusal_class = "storage-error" if storage else "payload-invalid"
         _refuse_refresh(refusal_class, exc, env)
-        _write_backoff_marker(env, _BACKOFF_KIND_TRANSPORT, refusal_class,
-                              _stored_detail(exc))
+        _write_backoff_marker(
+            env,
+            _BACKOFF_KIND_WORKER if storage else _BACKOFF_KIND_TRANSPORT,
+            refusal_class, _stored_detail(exc))
         return False
 
 
@@ -1133,10 +1138,18 @@ def _start_refresh(env: dict[str, str]) -> subprocess.Popen | None:
     # directory, which Windows cannot replace while a process is in it.
     child_env = dict(env)
     for key in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
-                "ZCODE_PLUGIN_DATA", "ZMEM_MCP_TOKEN_FILE"):
+                "ZCODE_PLUGIN_DATA", "ZMEM_MCP_TOKEN_FILE",
+                "SSL_CERT_FILE"):
         value = (child_env.get(key) or "").strip()
         if value and not value.startswith("~"):
             child_env[key] = os.path.abspath(value)
+    # Lists. An empty entry means the current directory in PYTHONPATH only.
+    for key in ("SSL_CERT_DIR", "PYTHONPATH"):
+        if child_env.get(key):
+            child_env[key] = os.pathsep.join(
+                os.path.abspath(entry)
+                for entry in child_env[key].split(os.pathsep)
+                if entry or key == "PYTHONPATH")
     kwargs: dict[str, Any] = {"cwd": Path(sys.executable).anchor or None}
     if os.name == "nt":
         # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP

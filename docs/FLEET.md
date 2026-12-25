@@ -678,13 +678,15 @@ served offline may be re-delivered live after reconnect by design):
   latest. `refresh.lock` allows one refresh at a time per data directory.
   `refresh-backoff.json` (owner-only) holds the last failure, or
   `unfinished` while a refresh runs and after one died. `doctor --fleet`
-  shows it with a bounded detail, for example the index and the escaped id
-  of a refused row, but never memory text. A refresh that ran into its
+  shows it with a bounded detail. For a refused row this is its index and at
+  most the first 36 characters of its id, escaped. An id that is not a valid
+  UUID can hold any text the hub sent, so treat the detail as private; the
+  other columns of the row never appear in it. A refresh that ran into its
   limit is reported as `time-limit`, not as `hub-unreachable`, and is not
-  retried before the next interval. `unfinished`, `start-failed` and
-  `worker-error` block the next refresh for 300 s only, the longest time a
-  refresh can run. `storage-error` is a disk or database error on this
-  machine, not a bad payload.
+  retried before the next interval. `unfinished`, `start-failed`,
+  `worker-error` and `storage-error` block the next refresh for 300 s only,
+  the longest time a refresh can run. `storage-error` is a disk or database
+  error on this machine, not a bad payload.
   Refresh fires on none / stale (hourly cadence,
   `ZMEM_SNAPSHOT_REFRESH_S` override) / the persisted
   unreachable→reachable transition, and the stamp clears ONLY when a
