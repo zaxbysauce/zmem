@@ -327,12 +327,14 @@ def test_new_chunk_errors_are_not_skipped():
                  + b.user(CORRECTIONS[1], chunk_id="1")
                  + b.error("t1", chunk_id="1") + b.error("t2", chunk_id="1"))
         b.mine("--limit", "1")
+        first = b.queued()
         b.review()
         b.append(b.error("t3", chunk_id="2") + b.error("t4", chunk_id="2"))
         assert len(b.mine()["error_patterns"]) == 1
         # The correction cut in the old chunk is not skipped either.
-        assert CORRECTIONS[1] in b.queued(), b.queued()
-        assert CORRECTIONS[0] not in b.queued(), b.queued()
+        (other,) = set(CORRECTIONS[:2]) - set(first)
+        assert other in b.queued(), b.queued()
+        assert first[0] not in b.queued(), b.queued()
 
 
 def test_held_transcript_with_deleted_cwd_does_not_block_the_folder():
