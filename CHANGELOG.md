@@ -401,6 +401,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Four operator messages now name the real cause (#731, #732, #733, #734). A
+  write whose embedding lease folder is denied exits 77 with
+  `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
+  when capture receipts without a timestamp reach 80% of their limit. The
+  `untrusted-hook` check reads the per-handler approvals that Codex really
+  writes, reports disabled hooks, and no longer accepts the approval of another
+  repository. `rekey` closes its lock file after a fatal lock error.
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)
