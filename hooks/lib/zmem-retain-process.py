@@ -246,7 +246,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.buffer.write(b'{"count":0,"ok":true}\n')
             sys.stdout.buffer.flush()
             return 0
-        if not args.namespace.strip():
+        args.namespace = args.namespace.strip()
+        if not args.namespace:
             args.namespace = _project_namespace(args.cwd)
             if not args.namespace:
                 message = ("[zmem] retain: namespace unresolved; set ZMEM_CWD "

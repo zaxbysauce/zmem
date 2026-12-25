@@ -20,7 +20,7 @@ export function classifyUserCorrection(message) {
 
 // Bounds on what auto-retain gets per turn: the newest events, then the newest
 // bytes. Older records are dropped (earlier turns already offered them); a
-// single record larger than the byte cap is skipped.
+// single record larger than the byte cap can never be sent and is counted.
 const RETAIN_EVENT_LIMIT = 200;
 export const RETAIN_MAX_BYTES = 1024 * 1024;
 
@@ -30,7 +30,7 @@ const asciiJson = (value) => JSON.stringify(value)
 
 // stdin for the retention driver (issue #718): the session id plus the events
 // retain.py's deepseek adapter reads. ASCII, so length is the byte count.
-export function retainPayload(session, events) {
+export function retainPayload(session, events, stats = {}) {
   const wanted = (events || []).filter((e) =>
     (e?.type === "user/message" && e.data?.source?.kind === "user") ||
     (e?.type === "tool/result" && e.data?.error))
@@ -38,10 +38,16 @@ export function retainPayload(session, events) {
   const head = `{"session_id":${asciiJson(session || "")},"messages":[`;
   const kept = [];
   let size = head.length + 2;
+  let full = false;
+  stats.dropped = 0;
   for (let i = wanted.length - 1; i >= 0; i--) {
     const record = asciiJson(wanted[i]);
-    if (head.length + record.length + 2 > RETAIN_MAX_BYTES) continue;
-    if (size + record.length + 1 > RETAIN_MAX_BYTES) break;
+    if (head.length + record.length + 2 > RETAIN_MAX_BYTES) {
+      stats.dropped += 1;
+      continue;
+    }
+    full ||= size + record.length + 1 > RETAIN_MAX_BYTES;
+    if (full) continue;
     size += record.length + 1;
     kept.unshift(record);
   }
@@ -64,14 +70,22 @@ export function ownSessionEvents(session) {
 // the caller keeps the hook's ZMEM_REFLECT switch.
 export async function runRetention(session, events, { signal } = {}) {
   const cwd = process.env.ZMEM_CWD || "";
+  const stats = {};
   const r = await backend.run(["python", "-X", "utf8",
     path.join(backend.ROOT, "hooks", "lib", "zmem-retain-process.py"),
     "--host", "deepseek", "--session", session,
     "--namespace", process.env.ZMEM_NAMESPACE || "",
     "--cwd", path.isAbsolute(cwd) ? path.resolve(cwd) : "",
     "--transcript", "-"],
-  { timeoutMs: 12000, stdin: retainPayload(session, events), signal });
-  return backend.lastJson(r.out);
+  { timeoutMs: 12000, stdin: retainPayload(session, events, stats), signal });
+  const result = backend.lastJson(r.out);
+  if (result && stats.dropped) {
+    result.dropped = stats.dropped;
+    if (result.reason === "no_readable_records") {
+      result.reason = "records_too_large";
+    }
+  }
+  return result;
 }
 
 export function classifyToolOutcome(exec, result) {

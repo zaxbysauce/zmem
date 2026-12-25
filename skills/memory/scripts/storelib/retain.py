@@ -104,6 +104,8 @@ _DECISION_MARKERS = ("because", "so that", "therefore", "rationale:", "reason:")
 # that `clear_queue(drop_stale=True)` uses, so a low-signal outcome can age out
 # instead of being immortalized by an ordering weight.
 _OUTCOME_CONFIDENCE = 0.55
+# Newest evidence ids an outcome item carries.
+_OUTCOME_EVIDENCE_MAX = 20
 
 
 def _warn(message: str) -> None:
@@ -299,7 +301,9 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         members = [r for r in runners if r["error_type"] == error_type
                    and r["project_folder"] == group["project_folder"]]
         earliest = min(m["timestamp"] for m in members)
-        ids = sorted({m["evidence_id"] for m in members})
+        newest = sorted(members, key=lambda m: m["timestamp"])
+        ids = sorted({m["evidence_id"]
+                      for m in newest[-_OUTCOME_EVIDENCE_MAX:]})
         message = str(group.get("suggested_guideline") or error_type)
         item = _build_item(
             cls="outcome",
@@ -317,6 +321,7 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
             host=members[0]["host"],
         )
         item["review_priority"] = float(group["review_priority"])
+        item["occurrences"] = int(group["count"])
         staged.append(item)
 
     staged.sort(key=lambda item: (item["timestamp"], item["id"]))
@@ -662,7 +667,8 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
 
     An unreadable queue or reviewed-id record writes nothing and lands nothing.
     """
-    from correction_queue import load_handled_ids, load_queue_for_write  # type: ignore
+    from correction_queue import (load_handled_ids,  # type: ignore
+                                  load_queue_for_write, refresh_queued_locked)
 
     if not namespace or any(item.get("namespace") != namespace for item in candidates):
         return 0, 0, False, 0
@@ -680,6 +686,11 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
                       if item.get("id") in present
                       or item.get("id") not in handled]
         reviewed = total - len(candidates)
+        # A queued outcome group keeps its id while it grows.
+        grown = {item["id"]: item for item in candidates
+                 if item.get("class") == "outcome" and item.get("id") in present}
+        if grown and not refresh_queued_locked(namespace, grown):
+            _warn("queued outcome counts not updated")
         appended = 0
         for item in candidates:
             item_id = item.get("id")

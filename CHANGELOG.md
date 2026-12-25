@@ -401,6 +401,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A damaged or unreadable correction queue is no longer treated as empty and
+  overwritten, DeepSeek auto-retain now receives the turn's records, and
+  reviewed auto-retain candidates are not queued again (#717, #718, #719).
+  Visible changes: a repeated-error candidate has a stable id (one queued before
+  the upgrade can appear once more), `queue-clear --all` deletes a damaged queue
+  and its kept copies, and Codex messages without an id are now read.
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)

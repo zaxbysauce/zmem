@@ -369,6 +369,28 @@ def load_queue_for_write(namespace: str, queue_dir: Optional[Path] = None) -> Li
     return _flag_stale([it for it in items if isinstance(it, dict)])
 
 
+def refresh_queued_locked(namespace: str, newer: dict,
+                          queue_dir: Optional[Path] = None) -> bool:
+    """Bring queued group items up to date (caller holds queue_lock). Only
+    items still queued change, so a reviewed one stays gone, and a smaller
+    count (a shorter transcript window) never replaces a larger one."""
+    try:
+        items = load_queue_for_write(namespace, queue_dir)
+    except OSError:
+        return False
+    changed = False
+    for item in items:
+        update = newer.get(item.get("id"))
+        if not update or update["occurrences"] < item.get("occurrences", 0):
+            continue
+        for key in ("occurrences", "review_priority", "evidence_ids"):
+            if item.get(key) != update[key]:
+                item[key] = update[key]
+                changed = True
+    return not changed or _atomic_write(
+        queue_path_for(namespace, queue_dir), items)
+
+
 def _handled_path_for(namespace: str, queue_dir: Optional[Path] = None) -> Path:
     return queue_path_for(namespace, queue_dir).with_suffix(".handled")
 
