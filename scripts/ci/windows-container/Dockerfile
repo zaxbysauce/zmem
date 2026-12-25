@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONUTF8=1 PIP_DISABLE_PIP_VE
     npm_config_cache=C:\npm-cache
 # The documented model-absent and embedding drivers require Bash, not BusyBox ash.
 # VC++ runtime (pinned): onnxruntime's pybind extension needs msvcp140/vcruntime140_1,
-# which the Server Core python image does not ship. Some CDN nodes serve other bytes for
+# which the Server Core python image does not ship. Some runners receive other bytes for
 # this URL: log what arrived, then retry. Only a file that matches the pin is installed.
 RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
     $file = 'C:\Tools\vc_redist.exe'; `
@@ -16,7 +16,7 @@ RUN New-Item -ItemType Directory -Force C:\Tools | Out-Null; `
     foreach ($attempt in 1..4) { `
         $got = $null; `
         try { `
-            $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 'https://download.visualstudio.microsoft.com/download/pr/3d45ef10-4d79-4d96-ba6f-3b0615ee9602/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe'; `
+            $r = Invoke-WebRequest -UseBasicParsing -DisableKeepAlive -TimeoutSec 60 'https://download.visualstudio.microsoft.com/download/pr/3d45ef10-4d79-4d96-ba6f-3b0615ee9602/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe'; `
             $body = $r.RawContentStream.ToArray(); `
             [IO.File]::WriteAllBytes($file, $body); `
             $got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() `
