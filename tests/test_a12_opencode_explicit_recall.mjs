@@ -3,6 +3,7 @@
 // Run: node tests/test_a12_opencode_explicit_recall.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { check, finish, hubCalls, loadPlugin, scratch, setHub }
   from "./_a12_opencode_common.mjs";
 
@@ -67,7 +68,8 @@ await check("an unreachable hub is named", async () => {
   setHub("unreachable");
   const out = await recall({});
   assert.equal(out.reason, "hub-unreachable");
-  assert.match(out.message, /did not run/);
+  assert.match(out.message, /failed/);
+  assert.doesNotMatch(out.message, /did not run/);
 });
 
 await check("a PostgreSQL hub says recall is unsupported", async () => {
@@ -91,6 +93,62 @@ await check("large hub rows stay inside the token budget", async () => {
   assert.ok(out.tokens_used <= 200, "used " + out.tokens_used);
   assert.ok(out.omitted > 0 || out.budget_truncated > 0);
   assert.ok(JSON.stringify(out).length < 8000);
+});
+
+await check("the rendered fence stays inside the token budget", async () => {
+  setHub("sqlite");
+  for (const budget of [800, 900, 1000]) {
+    const out = await recall({ query: "many", limit: 48, budget_tokens: budget });
+    assert.ok(out.count >= 33, "rows " + out.count);
+    const rendered = Math.floor(out.rendered.length / 4);
+    assert.ok(rendered <= budget, rendered + " > " + budget);
+  }
+});
+
+await check("each failure has its own reason and an honest message",
+  async () => {
+    setHub("sqlite");
+    for (const [query, reason, certain] of [
+      ["   ", "empty-query", true],
+      ["nomcp", "mcp-package-missing", true],
+      ["protocol", "protocol_incompatible", true],
+      ["denied", "authorization_denied", true],
+      ["deadline", "deadline_exceeded", false],
+    ]) {
+      const out = await recall({ query });
+      assert.equal(out.reason, reason);
+      assert.equal(/did not run/.test(out.message), certain, out.message);
+    }
+    const bad = path.join(scratch, "bad-token");
+    fs.writeFileSync(bad, "{not json", "utf-8");
+    process.env.ZMEM_MCP_TOKEN_FILE = bad;
+    try {
+      const out = await recall({});
+      assert.equal(out.reason, "token-file-invalid");
+      assert.match(out.message, /did not run/);
+    } finally {
+      delete process.env.ZMEM_MCP_TOKEN_FILE;
+    }
+  });
+
+await check("unreadable rows are skipped and counted", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "junk" });
+  assert.deepEqual(out.results.map((r) => r.id), ["a12-row"]);
+  assert.equal(out.skipped_rows, 4);
+});
+
+await check("an injection-risk row is counted and marked", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "risk" });
+  assert.equal(out.injection_risk, 1);
+  assert.match(out.rendered, /INJECTION RISK/);
+});
+
+await check("a limit above the hub cap is reported", async () => {
+  setHub("sqlite");
+  assert.equal((await recall({ limit: 50 })).limit_applied, 48);
+  assert.equal((await recall({ limit: 48 })).limit_applied, undefined);
 });
 
 await check("the automatic hook still uses prefetch", async () => {

@@ -56,7 +56,27 @@ async def _call(url, token, tool, arguments, **_kwargs):
             raise RuntimeError("tool returned isError=True: Unknown tool")
         if not allowed:
             raise _Refusal("namespace_not_allowed")
-        rows = [] if arguments.get("query") == "nothing" else [dict(_ROW)]
+        query = arguments.get("query")
+        if query == "deadline":
+            raise RuntimeError("deadline_exceeded")
+        if query == "protocol":
+            raise RuntimeError("protocol_incompatible")
+        if query == "nomcp":
+            raise ModuleNotFoundError("No module named 'mcp'", name="mcp")
+        if query == "denied":
+            return {"ok": False, "reason": "authorization_denied"}
+        rows = [] if query == "nothing" else [dict(_ROW)]
+        if query == "many":
+            rows = [dict(_ROW, id="m%02d" % i, content="tiny") for i in range(48)]
+        if query == "junk":
+            no_confidence = dict(_ROW, id="no-conf")
+            del no_confidence["confidence"]
+            rows = [dict(_ROW), no_confidence, dict(_ROW, id="bad-tags", tags=5,
+                    source_ref=7), dict(_ROW, id="bad-conf", confidence="high"),
+                    "not-a-row"]
+        if query == "risk":
+            return {"results": [dict(_ROW, prompt_injection_risk=True)],
+                    "count": 1, "omitted": 0, "injection_risk": 1}
         if arguments.get("query") == "big":
             rows = [dict(_ROW, id="big-%d" % i, content="word " * 2000)
                     for i in range(3)]
