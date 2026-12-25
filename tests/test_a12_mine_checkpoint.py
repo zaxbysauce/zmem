@@ -6,12 +6,14 @@ Run: python tests/test_a12_mine_checkpoint.py
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -39,35 +41,36 @@ class Box:
                         ZMEM_CAPTURE_MODE="auto")
         self.env.pop("ZMEM_STORE", None)
 
-    def line(self, record: dict) -> bytes:
-        return (json.dumps(dict(record, cwd=str(self.project)),
+    def line(self, record: dict, cwd=None) -> bytes:
+        return (json.dumps(dict(record, cwd=str(cwd or self.project)),
                            ensure_ascii=False) + "\n").encode("utf-8")
 
-    def user(self, text: str) -> bytes:
-        return self.line({"type": "user", "message": {
-            "role": "user", "content": [{"type": "text", "text": text}]}})
+    def user(self, text: str, cwd=None, **extra) -> bytes:
+        return self.line(dict(extra, type="user", message={
+            "role": "user", "content": [{"type": "text", "text": text}]}), cwd)
 
-    def error(self, tid: str) -> bytes:
-        return self.line({"type": "assistant", "message": {
+    def error(self, tid: str, text: str = ERROR, cwd=None,
+              **extra) -> bytes:
+        return self.line(dict(extra, type="assistant", message={
             "role": "assistant", "content": [
-                {"type": "tool_use", "id": tid, "name": "Bash", "input": {}}]}}
-        ) + self.line({"type": "user", "message": {
+                {"type": "tool_use", "id": tid, "name": "Bash", "input": {}}]}
+        ), cwd) + self.line(dict(extra, type="user", message={
             "role": "user", "content": [
-                {"type": "tool_result", "content": ERROR, "is_error": True,
-                 "tool_use_id": tid}]}})
+                {"type": "tool_result", "content": text, "is_error": True,
+                 "tool_use_id": tid}]}), cwd)
 
     def append(self, data: bytes) -> None:
         with open(self.transcript, "ab") as handle:
             handle.write(data)
 
-    def mine(self, *extra: str) -> dict:
+    def mine(self, *extra: str, rc: int = 0) -> dict:
         result = subprocess.run(
             [sys.executable, str(SCRIPTS / "store.py"), "mine-history",
              "--transcript-dir", str(self.root), "--all-projects", "--queue",
              "--json", *extra],
             env=self.env, capture_output=True, text=True, encoding="utf-8",
             timeout=60)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == rc, (result.returncode, result.stderr)
         return json.loads(result.stdout)
 
     def queued(self) -> list:
@@ -193,7 +196,6 @@ def test_checkpoint_inside_a_line_is_repaired():
     with box() as b:
         first, second = b.user(CORRECTIONS[0]), b.user(CORRECTIONS[1])
         b.append(first + second[:20])
-        import hashlib
         _, _, name = hm._checkpoint_identity(b.transcript, "session")
         directory = b.data / "history-checkpoints"
         directory.mkdir()
@@ -246,6 +248,135 @@ def test_truncated_to_a_half_line_persists():
         b.transcript.write_bytes(short + short[:10])
         b.mine()
         assert b.checkpoint()["offset"] == len(short)
+
+
+def test_deleted_directory_of_stored_counts_does_not_block_the_folder():
+    with box() as b:
+        gone = b.project / "sub"
+        gone.mkdir()
+        b.append(b.error("t1", cwd=gone))
+        b.mine()
+        gone.rmdir()
+        other = b.transcript.with_name("new.jsonl")
+        other.write_bytes(b.error("t2") + b.user(CORRECTIONS[0]))
+        report = b.mine()
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
+        # The unattributable occurrence is left out, not filed elsewhere.
+        assert report["error_patterns"] == [], report
+        b.review()
+        b.mine()
+        assert b.queued() == [], b.queued()
+
+
+def test_stored_counts_alone_can_be_offered():
+    with box() as b:
+        b.append(b.error("t1"))
+        b.mine()
+        b.mine("--min-count", "1")
+        assert len(b.queued()) == 1, b.queued()
+        assert "pending" not in b.checkpoint()
+
+
+def test_full_queue_loses_nothing():
+    with box() as b:
+        texts = ["no, use tool%03dx not tool%03dy" % (i, i)
+                 for i in range(130)]
+        b.append(b"".join(b.user(t) for t in texts)
+                 + b.error("t1") + b.error("t2"))
+        seen = []
+        errors = 0
+        for rc in (2, 0, 0):
+            b.mine(rc=rc)
+            queued = b.queued()
+            seen += [m for m in queued if m in texts]
+            errors += sum(m not in texts for m in queued)
+            b.review()
+        assert sorted(seen) == sorted(texts), (len(seen), len(set(seen)))
+        assert errors == 1, errors
+        assert "offered" not in b.checkpoint()
+
+
+def test_held_transcript_skips_the_oldest_errors():
+    with box() as b:
+        b.append(b"".join(b.user(t) for t in CORRECTIONS[:3])
+                 + b.error("t1", ERROR + " OLD1")
+                 + b.error("t2", ERROR + " OLD2"))
+        b.mine("--limit", "1")
+        b.review()
+        b.append(b.error("t3", ERROR + " NEW3")
+                 + b.error("t4", ERROR + " NEW4"))
+        (pattern,) = b.mine("--limit", "1")["error_patterns"]
+        samples = "".join(pattern["sample_errors"])
+        assert "NEW3" in samples and "OLD" not in samples, samples
+
+
+def test_held_error_count_is_not_capped():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+                 + b"".join(b.error("t%d" % i)
+                            for i in range(hm.MAX_PENDING_COUNT + 2)))
+        b.mine("--limit", "1")
+        b.review()
+        assert b.mine("--limit", "1")["error_patterns"] == []
+
+
+def test_new_chunk_errors_are_not_skipped():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0], chunk_id="1")
+                 + b.user(CORRECTIONS[1], chunk_id="1")
+                 + b.error("t1", chunk_id="1") + b.error("t2", chunk_id="1"))
+        b.mine("--limit", "1")
+        b.review()
+        b.append(b.error("t3", chunk_id="2") + b.error("t4", chunk_id="2"))
+        assert len(b.mine()["error_patterns"]) == 1
+
+
+def test_unqueueable_folder_does_not_use_up_the_limit():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        os.utime(b.transcript, (time.time() - 1000,) * 2)
+        other = b.root / "gone"
+        other.mkdir()
+        (other / "s.jsonl").write_bytes(
+            b.user(CORRECTIONS[1], cwd=b.project / "never-existed"))
+        b.mine("--limit", "1")
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
+
+
+def test_stale_writer_cannot_move_progress_back():
+    with tempfile.TemporaryDirectory() as tmp:
+        transcript = Path(tmp) / "s.jsonl"
+        transcript.write_bytes(b'{"a":1}\n{"b":2}\n')
+        states = []
+        for size in (16, 8):
+            state = hm._empty_checkpoint(transcript, "s")
+            state.update(offset=size, prefix_sha256=hashlib.sha256(
+                transcript.read_bytes()[:size]).hexdigest())
+            states.append(state)
+        for state in states:
+            hm.write_suffix_checkpoint(Path(tmp), transcript, "s", state)
+        assert hm.read_suffix_checkpoint(
+            Path(tmp), transcript, "s")["offset"] == 16
+
+
+def test_line_separator_inside_a_tool_error():
+    with box() as b:
+        b.append(b.error("t1", ERROR + "\u2028x")
+                 + b.error("t2", ERROR + "\u2028y"))
+        assert len(b.mine()["error_patterns"]) == 1
+
+
+def test_deeply_nested_input_is_only_an_unreadable_line():
+    with box() as b:
+        deep = b"[" * 200000 + b"]" * 200000 + b"\n"
+        b.append(b.user(CORRECTIONS[0]) + deep + b.user(CORRECTIONS[1]))
+        b.mine()
+        assert sorted(b.queued()) == sorted(CORRECTIONS[:2]), b.queued()
+        b.review()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        path.write_bytes(b"[" * 200000)
+        b.mine()
+        assert sorted(b.queued()) == sorted(CORRECTIONS[:2]), b.queued()
 
 
 def test_bad_stored_counts_are_ignored():

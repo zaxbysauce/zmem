@@ -122,6 +122,94 @@ def test_warns_on_unreadable_source():
         assert "claude" in warning and SECRET_WORD not in adapted.stderr
 
 
+def test_invalid_timestamp_is_not_a_turn():
+    with tempfile.TemporaryDirectory() as tmp:
+        row = json.dumps({
+            "evidence_id": "e", "text": "Remember: use staged deploys",
+            "timestamp": "bad", "session": "s", "namespace": "project:a12",
+            "host": "claude"})
+        result = _run(tmp, ["retain"] + RETAIN, stdin=row + "\n")
+        assert _counts(json.loads(result.stdout)) == (1, 0, 1), result.stdout
+        assert len(_warnings(result.stderr)) == 1, result.stderr
+
+
+def test_adapter_counts():
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = {
+            "codex": ("MEMORY.md", [
+                "# User preferences", "- use uv always", "# Other", "- zz"],
+                (1, 1, 1)),
+            "hermes": ("s.jsonl", [
+                json.dumps({"role": "user", "content": "hello there"}),
+                "nope", json.dumps({"role": "user", "content": [1]})],
+                (1, 1, 2)),
+            "deepseek": ("s.jsonl", [
+                json.dumps({"format": "dsh-session-export", "version": 1}),
+                json.dumps({"type": "assistant/message", "data": {}})],
+                (1, 1, 0)),
+        }
+        for source, (name, lines, expected) in cases.items():
+            folder = Path(tmp) / source
+            _write(folder, name, lines)
+            target = folder / name if source == "codex" else folder
+            result = _run(tmp, ["mine-history", "--source", source,
+                                "--transcript-dir", str(target), "--json"])
+            counts = _counts(json.loads(result.stdout))
+            assert counts == expected, (source, result.stdout)
+
+
+def test_undecodable_transcript_has_no_turns():
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "t" / "proj"
+        folder.mkdir(parents=True)
+        (folder / "a.jsonl").write_bytes(
+            (_turn("user", "hello there") + "\n").encode("utf-8") + b"\xff\n")
+        result = _run(tmp, ["mine-history", "--transcript-dir",
+                            str(folder.parent), "--all-projects", "--json"])
+        assert _counts(json.loads(result.stdout)) == (1, 0, 2), result.stdout
+
+
+def test_hook_driver_counts_an_unreadable_transcript():
+    with tempfile.TemporaryDirectory() as tmp:
+        transcript = Path(tmp) / "t.jsonl"
+        transcript.write_text(
+            json.dumps({"tool": "x", "text": SECRET_WORD}) + "\n",
+            encoding="utf-8")
+        env = dict(os.environ, ZMEM_DATA=tmp, ZMEM_AUTO_RETAIN="1",
+                   ZMEM_CAPTURE="1")
+        env.pop("ZMEM_STORE", None)
+        result = subprocess.run(
+            [sys.executable, str(REPO / "hooks/lib/zmem-retain-process.py"),
+             "--transcript", str(transcript)] + RETAIN,
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            timeout=60)
+        assert _counts(json.loads(result.stdout)) == (1, 0, 1), (
+            result.stdout, result.stderr)
+        assert _warnings(result.stderr), result.stderr
+
+
+def test_hermes_hook_forwards_adapter_warning():
+    spec = importlib.util.spec_from_file_location(
+        "zmem_hermes_reflect_a12",
+        REPO / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    children = [
+        subprocess.CompletedProcess([], 0, "", (
+            "[zmem] retain: skipped payload record\n"
+            "[zmem] retain: warning: no turns read from 1 record(s)\n")),
+        subprocess.CompletedProcess([], 0, "", ""),
+    ]
+    err = io.StringIO()
+    with mock.patch.object(hook, "_auto_retain_enabled", lambda: True), \
+            mock.patch.object(hook, "_scripts_dir", lambda: STORE_PY.parent), \
+            mock.patch.object(hook.subprocess, "run", side_effect=children), \
+            mock.patch.object(hook.sys, "stderr", err):
+        hook._retain_compatibility_payload(
+            {"x": 1}, session_id="s", namespace="project:a12")
+    assert "warning: no turns read" in err.getvalue(), err.getvalue()
+
+
 def test_hook_driver_forwards_the_warning():
     spec = importlib.util.spec_from_file_location(
         "zmem_retain_process", REPO / "hooks" / "lib" / "zmem-retain-process.py")

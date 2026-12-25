@@ -8,9 +8,13 @@ import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import json
 import re
+import os
 import sys
 import tempfile
+import time
+import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent
                        / "skills" / "memory" / "scripts"))
@@ -94,7 +98,7 @@ def test_cwd_recorded_through_a_link():
         try:
             link.symlink_to(real, target_is_directory=True)
         except (OSError, NotImplementedError):
-            return  # no symlink right on this machine
+            raise unittest.SkipTest("no symlink right on this machine")
         root = Path(tmp) / "projects"
         folder = root / _claude_name(real / "a.b")
         _transcript(folder, "dotted.jsonl", link / "a.b")
@@ -102,9 +106,45 @@ def test_cwd_recorded_through_a_link():
         assert _found(root, real / "a.b") == {"dotted.jsonl"}
 
 
+def test_ownership_check_is_bounded():
+    """One realpath per recorded cwd; files outside --days are not opened."""
+    with tempfile.TemporaryDirectory() as tmp:
+        project, other = Path(tmp) / "a.b", Path(tmp) / "a-b"
+        project.mkdir()
+        other.mkdir()
+        root = Path(tmp) / "projects"
+        folder = root / _claude_name(project)
+        old = _transcript(folder, "old.jsonl", other)
+        os.utime(old, (time.time() - 10 * 86400,) * 2)
+        new = _transcript(folder, "new.jsonl", other)
+        new.write_text(new.read_text(encoding="utf-8") * 50, encoding="utf-8")
+        seen = []
+        real = os.path.realpath
+        check = hm._names_another_project
+        opened = []
+
+        def realpath(path, *args, **kwargs):
+            seen.append(str(path))
+            return real(path, *args, **kwargs)
+
+        def names(path, *args):
+            opened.append(path.name)
+            return check(path, *args)
+
+        with mock.patch.object(hm.os.path, "realpath", realpath), \
+                mock.patch.object(hm, "_names_another_project", names):
+            hm.discover_transcripts(root, project_dir=str(project), days=1)
+        assert opened == ["new.jsonl"], opened
+        assert seen.count(str(other)) == 1, seen.count(str(other))
+
+
 if __name__ == "__main__":
     test_non_alphanumeric_characters()
     test_plain_path()
     test_other_project_is_not_read()
-    test_cwd_recorded_through_a_link()
-    print("ok: 4 tests")
+    try:
+        test_cwd_recorded_through_a_link()
+    except unittest.SkipTest as exc:
+        print("SKIPPED test_cwd_recorded_through_a_link: %s" % exc)
+    test_ownership_check_is_bounded()
+    print("ok: 5 tests")
