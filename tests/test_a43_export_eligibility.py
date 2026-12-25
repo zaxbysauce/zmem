@@ -168,6 +168,82 @@ def test_change_of_reason_changes_the_hash():
             _export(case, "reason")
 
 
+def _make_preference_pair(case):
+    """Make mem-1 a reviewer-accepted correction of mem-0."""
+    case.conn.execute(
+        "INSERT INTO memory (id, namespace, type, content, ingestion_ts, supersede_reason) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("mem-0", "project:demo", "fact", "Use the old deploy command",
+         "2025-01-01T00:00:00Z", "explicit correction"),
+    )
+    case.conn.execute("UPDATE memory SET update_of='mem-0' WHERE id='mem-1'")
+    case.conn.execute(
+        "UPDATE training_capture_completion SET outcome_kind='reviewer_acceptance', "
+        "outcome_value='accepted', reviewer_id='reviewer-1', reviewer_confirmed=1, "
+        "correction_closeout=1 WHERE capture_id='cap-1'")
+    case.conn.execute(
+        "INSERT INTO training_capture_review "
+        "(capture_id, completion_evidence_id, reviewer_id, reviewed_at) "
+        "VALUES ('cap-1', 'ev-1', 'reviewer-1', '2026-01-01T00:00:01Z')")
+    case.conn.commit()
+
+
+@contextmanager
+def _expiry_passes_after_load(case):
+    """Let mem-1 expire after the captures load and before each is checked."""
+    original = exporter._load_snapshot_rows
+
+    def load_then_expire(*args, **kwargs):
+        result = original(*args, **kwargs)
+        _pass_expiry(case)
+        return result
+
+    with patch.object(exporter, "_load_snapshot_rows", side_effect=load_then_expire):
+        yield
+
+
+def _selected(rows):
+    return {memory_id for row in rows for memory_id in row["source_memory_ids"]}
+
+
+def test_standalone_builds_check_each_memory_with_the_live_clock():
+    for build in (exporter.build_sft_rows, exporter.build_preference_rows):
+        for expires in (False, True):
+            with _case() as case:
+                _make_preference_pair(case)
+                kwargs = {"namespace": "project:demo", "snapshot_id": "standalone",
+                          "reviewer_confirmed": True}
+                if expires:
+                    with _expiry_passes_after_load(case):
+                        rows = build(case.conn, **kwargs)
+                else:
+                    rows = build(case.conn, **kwargs)
+                assert ("mem-1" in _selected(rows)) is not expires, (build.__name__, rows)
+
+
+def test_export_uses_one_time_for_both_selection_passes():
+    built = {}
+
+    def record(name):
+        original = getattr(exporter, name)
+
+        def run(*args, **kwargs):
+            built[name] = original(*args, **kwargs)
+            return built[name]
+
+        return patch.object(exporter, name, side_effect=run)
+
+    with _case() as case:
+        _make_preference_pair(case)
+        with _expiry_passes_after_load(case), record("_build_rows"), \
+                record("_build_preference_rows"):
+            with unittest.TestCase().assertRaisesRegex(
+                    exporter.TrainingExportError, "changed during export"):
+                _export(case, "one-time")
+        assert "mem-1" in _selected(built["_build_rows"][0])
+        assert "mem-1" in _selected(built["_build_preference_rows"])
+
+
 def _stable_selection():
     """Export a fixture whose memories are all eligible, near every boundary."""
     with _case() as case:
@@ -199,6 +275,8 @@ if __name__ == "__main__":
         test_name_is_bound_to_eligibility,
         test_second_memory_of_a_capture_is_checked,
         test_change_of_reason_changes_the_hash,
+        test_standalone_builds_check_each_memory_with_the_live_clock,
+        test_export_uses_one_time_for_both_selection_passes,
         test_hash_is_stable,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())
