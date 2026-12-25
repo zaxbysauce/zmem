@@ -199,6 +199,22 @@ def test_read_only():
         assert not data.exists()
 
 
+def test_a_topic_summary_is_not_a_successor():
+    with _store() as data:
+        with contextlib.closing(_connect(data)) as conn:
+            _add(conn, "member", created="2026-03-08T00:00:00Z",
+                 superseded="2026-03-09T00:00:00Z")
+            # organize lists topic members (they stay live) in merged_from.
+            _add(conn, "summary", tags="summary,topic", created="2026-03-10T00:00:00Z",
+                 merged_from="member,absorbed")
+            conn.execute("UPDATE memory SET source_ref='organize:member' WHERE id='summary'")
+            conn.commit()
+        payload = json.loads(_query(data, "--json").stdout)
+        rows = {row["id"]: row for row in payload["rows"]}
+        assert rows["member"]["successor"] is None, rows["member"]
+        assert rows["absorbed"]["successor"] == "keeper", rows["absorbed"]
+
+
 def test_queued_writes_and_host_tags():
     """The two gaps the disclaimer names, through apply-ops as host b."""
     with _store() as data:

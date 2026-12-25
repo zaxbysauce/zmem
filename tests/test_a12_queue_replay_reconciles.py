@@ -231,11 +231,11 @@ def test_replay_finishes_an_interrupted_reconcile():
             with patch.object(procedures, "reconcile_for_memory", return_value=nothing):
                 _apply(store, op)
             assert store.installed.exists()
-            before = store.conn.total_changes, _is_superseded(store)
+            superseded = _is_superseded(store)
             [receipt] = _apply(store, op)
             assert receipt["status"] == "duplicate", receipt
             assert not store.installed.exists(), kind
-            assert before[1] == _is_superseded(store)
+            assert superseded == _is_superseded(store)
 
 
 def test_caller_transaction_is_left_to_the_caller():
@@ -289,6 +289,25 @@ def _stale_with_recorded_op(store, canonical_id):
         "VALUES (?,'','committed',?,'2026-02-01T00:00:00Z')", (op["op_id"], canonical_id))
     store.conn.commit()
     return op
+
+
+def test_an_edited_skill_is_kept_and_reported():
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        said = f"edited skill kept active: {store.installed.name}"
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            [receipt] = _apply(store, _op("invalidate"))
+        assert receipt["status"] == "committed", receipt
+        assert receipt["procedure_retirement_error"] == said, receipt
+        assert said in errors.getvalue()
+        assert store.installed.exists()
+        # The CLI route: the line is printed and "nothing failed" stays True.
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            done = procedure_cli.reconcile_after_source_change(store.conn, "success-one")
+        assert done is True
+        assert said in errors.getvalue()
 
 
 def test_replay_target_needs_capability_and_scope():
