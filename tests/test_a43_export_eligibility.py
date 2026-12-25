@@ -129,6 +129,42 @@ def test_name_is_bound_to_eligibility():
             assert {path.name: path.read_bytes() for path in destination.iterdir()} == published
 
 
+def test_second_memory_of_a_capture_is_checked():
+    with _case() as case:
+        case.conn.execute(
+            "INSERT INTO memory (id, namespace, type, content, ingestion_ts, "
+            "trust_score, applied_count, violated_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("mem-1b", "project:demo", "fact", "Check the target first",
+             "2026-01-01T00:00:00Z", 1.0, 3, 0),
+        )
+        case.conn.execute(
+            "INSERT INTO episode_memory (episode_id, memory_id) VALUES ('episode-1', 'mem-1b')")
+        case.conn.execute(
+            "UPDATE training_capture_completion SET associated_memory_ids_json=? "
+            "WHERE capture_id='cap-1'", (json.dumps(["mem-1", "mem-1b"]),))
+        case.conn.commit()
+        first = _export(case, "pair")
+        assert first["excluded_counts"].get("taint", 0) == 0, first
+        case.conn.execute("UPDATE memory SET taint='untrusted_web' WHERE id='mem-1b'")
+        case.conn.commit()
+        with unittest.TestCase().assertRaisesRegex(
+                exporter.TrainingExportError, "retry with a new snapshot_id"):
+            _export(case, "pair")
+        second = _export(case, "pair-2")
+        assert second["excluded_counts"].get("taint", 0) == 1, second
+
+
+def test_change_of_reason_changes_the_hash():
+    with _case() as case:
+        _add_label(case)
+        first = _export(case, "reason")
+        assert first["excluded_counts"].get("taint", 0) == 1, first
+        _pass_expiry(case)
+        with unittest.TestCase().assertRaisesRegex(
+                exporter.TrainingExportError, "already bound to different export inputs"):
+            _export(case, "reason")
+
+
 def _stable_selection():
     """Export a fixture whose memories are all eligible, near every boundary."""
     with _case() as case:
@@ -158,6 +194,8 @@ if __name__ == "__main__":
         test_expiry_passes_between_selection_and_fingerprint,
         test_change_after_snapshot_binding_stops_publication,
         test_name_is_bound_to_eligibility,
+        test_second_memory_of_a_capture_is_checked,
+        test_change_of_reason_changes_the_hash,
         test_hash_is_stable,
     ))
     raise SystemExit(not unittest.TextTestRunner().run(suite).wasSuccessful())

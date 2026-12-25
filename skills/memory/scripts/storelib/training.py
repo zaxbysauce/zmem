@@ -1298,7 +1298,8 @@ def _bind_export_snapshot(conn: sqlite3.Connection, *, snapshot_id: str,
             str(row["binding_sha256"]), binding_sha256
         ):
             raise TrainingExportError(
-                "snapshot_id is already bound to different export inputs"
+                "snapshot_id is already bound to different export inputs; "
+                "retry with a new snapshot_id"
             )
         if owns_tx:
             conn.commit()
