@@ -615,26 +615,44 @@ def test_deepseek_mask_is_linear_on_hostile_text():
     assert _mask(["://a:" * 1000 + "x@h"]) == ["://a:[REDACTED_SECRET]@h"]
 
 
-def test_launcher_timeout_log_hides_a_credential_in_the_namespace():
+def _timeout_line(launcher, client, namespace):
+    """The timeout record of a launcher file, and the line that it logs."""
     node = shutil.which("node")
     assert node, "no node available to run the launcher"
+    done = subprocess.run(
+        [node, "-e",
+         "const l = require(process.argv[1]);"
+         "const r = l.appendOuterTimeoutDecision(process.env,"
+         " 'capture-correction', 'launcher', {timeout_ms: 3000});"
+         "console.log(JSON.stringify(r));", str(launcher)],
+        capture_output=True, text=True, encoding="utf-8",
+        env=_client_env(client, ZMEM_NAMESPACE=namespace), timeout=60)
+    assert done.returncode == 0, done.stderr
+    log = (client / "zmem-decisions.log").read_text(encoding="utf-8")
+    return json.loads(done.stdout), log
+
+
+def test_launcher_timeout_log_hides_a_credential_in_the_namespace():
     token = "ghp_" + "a1B2c3D4e5" * 4
     for name, shown in (("project:" + token, "project:[REDACTED_SECRET]"),
                         ("project:c:/work/alpha", "project:c:/work/alpha")):
         client, _hub_dir = _case("timeout")
-        done = subprocess.run(
-            [node, "-e",
-             "const l = require(process.argv[1]);"
-             "const r = l.appendOuterTimeoutDecision(process.env,"
-             " 'capture-correction', 'launcher', {timeout_ms: 3000});"
-             "console.log(JSON.stringify(r));", str(LAUNCHER)],
-            capture_output=True, text=True, encoding="utf-8",
-            env=_client_env(client, ZMEM_NAMESPACE=name), timeout=60)
-        assert done.returncode == 0, done.stderr
-        log = (client / "zmem-decisions.log").read_text(encoding="utf-8")
+        record, log = _timeout_line(LAUNCHER, client, name)
         assert " hook=capture-correction ns=%s sid=" % shown in log, log
-        assert json.loads(done.stdout)["namespace"] == shown, done.stdout
-        assert token not in log + done.stdout
+        assert record["namespace"] == shown, record
+        assert token not in log + json.dumps(record)
+
+
+def test_launcher_timeout_log_hides_every_name_without_the_mask_file():
+    for name, shown in (("project:c:/work/alpha", "[REDACTED_SECRET]"),
+                        ("", "")):
+        client, _hub_dir = _case("nomask")
+        hooks = client.parent / "hooks"
+        hooks.mkdir()
+        shutil.copy(LAUNCHER, hooks)
+        record, log = _timeout_line(hooks / LAUNCHER.name, client, name)
+        assert " hook=capture-correction ns=%s sid=" % shown in log, log
+        assert record["namespace"] == shown, record
 
 
 def test_deepseek_state_file_masks_before_each_cut():

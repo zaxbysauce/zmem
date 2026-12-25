@@ -385,11 +385,12 @@ Disclosed divergences from the local path (all deliberate):
   When their namespace was masked, or `ZMEM_CAPTURE=0` or
   `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
   the hub refuses them as before. The hub stores the namespace exactly
-  as the client named it. A namespace that looks like a credential is refused:
-  nothing is queued or sent. The DeepSeek state file and the hook timeout line in
-  `zmem-decisions.log` show such a name masked. An ordinary name can have that
-  shape too (`sk-` and 20 or more characters). The hook shows a message, the CLI exits 2, and DeepSeek
-  writes one stderr line per session and sets `lastCaptureResult`. The way out is
+  as the client named it. When a namespace looks like a credential, the
+  write is refused: it is not queued or sent. The DeepSeek state file and the
+  hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
+  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  a message, the CLI exits 2, and DeepSeek writes one stderr line per session
+  and sets `lastCaptureResult`. The way out is
   another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
   git remote or folder name for the hook, which does not read a
   `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
