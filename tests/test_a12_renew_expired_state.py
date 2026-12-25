@@ -26,8 +26,8 @@ FACT = "The orchard gateway endpoint listens on port 8123"
 EXPIRED = "2026-01-02T00:00:00Z"
 
 # Runs in a child process: every text gets one vector, so different texts match
-# semantically without a model. Prints one JSON object per add.
-NEAR_MATCH = r"""
+# semantically without a model.
+SAME_VECTOR = r"""
 import contextlib, io, json, sqlite3, struct, sys
 sys.path.insert(0, sys.argv[1])
 from storelib import write
@@ -38,8 +38,20 @@ class SameVector:
     def vector_for(self, content, conn=None):
         return struct.pack("<384f", *([0.25] * 384))
 
+def oldest_first(conn, embedding, namespace, threshold=0.85, *, window=False):
+    # Stands in for sqlite-vec, which the test host may not have.
+    rows = [(row, 0.95) for row in conn.execute(
+        "SELECT id, confidence, signal, tags, type, content FROM memory "
+        "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,))]
+    return rows if window else (rows[0] if rows else (None, 0.0))
+
+write._find_semantic_duplicate = oldest_first
 conn = sqlite3.connect(sys.argv[2])
 conn.row_factory = sqlite3.Row
+"""
+
+# Prints one JSON object per add.
+NEAR_MATCH = SAME_VECTOR + r"""
 out = []
 for word, until, expire in json.loads(sys.argv[3]):
     with contextlib.redirect_stdout(io.StringIO()):
@@ -47,7 +59,7 @@ for word, until, expire in json.loads(sys.argv[3]):
             conn, namespace="project:a12-renew-expired", type_="state",
             content="The orchard gateway endpoint uses port " + word,
             signal="test", expiry_class="endpoint", inject_until=until,
-            _prepared_embedding=SameVector(), _scoped_add=True)
+            _prepared_embedding=SameVector(), _scoped_add=sys.argv[4] == "scoped")
     if expire:
         conn.execute("UPDATE memory_expiry SET inject_until=? WHERE memory_id=?",
                      (expire, str(res)))
@@ -55,6 +67,39 @@ for word, until, expire in json.loads(sys.argv[3]):
     out.append({"id": str(res), "deduped": res.deduped})
 conn.close()
 print(json.dumps(out))
+"""
+
+# Two updates that opt in to near-match folds: the similar row is expired for
+# the first one and active for the second one.
+NEAR_UPDATE = SAME_VECTOR + r"""
+later, expired = sys.argv[3], sys.argv[4]
+
+def text(word):
+    return "The orchard gateway endpoint uses port " + word
+
+def add(word):
+    return str(write.add_memory(
+        conn, namespace="project:a12-renew-expired", type_="state", content=text(word),
+        signal="test", expiry_class="endpoint", inject_until=later, skip_dedup=True,
+        _prepared_embedding=SameVector()))
+
+def update(mid, word):
+    result, created = write.update_memory(
+        conn, mid=mid, content=text(word), _prepared_embedding=SameVector())
+    return {"id": str(result), "created": created}
+
+def set_deadline(mid, until):
+    conn.execute("UPDATE memory_expiry SET inject_until=? WHERE memory_id=?", (until, mid))
+    conn.commit()
+
+with contextlib.redirect_stdout(io.StringIO()):
+    first = add("alpha")
+    set_deadline(first, expired)
+    alone = update(add("beta"), "gamma")
+    set_deadline(first, later)
+    folded = update(alone["id"], "delta")
+conn.close()
+print(json.dumps([first, alone, folded]))
 """
 
 
@@ -300,20 +345,125 @@ def test_update_fold_keeps_live_deadline():
 def test_near_match_does_not_revive_old_text():
     """A similar but different fact is stored; the old text stays expired."""
     later = future_timestamp(days=20)
+    for lane in ("scoped", "plain"):
+        with _store() as store:
+            assert store.python(str(SCRIPTS / "store.py"), "init").returncode == 0
+            done = store.python("-c", NEAR_MATCH, str(SCRIPTS), str(store.path), json.dumps([
+                ["alpha", later, None],
+                ["beta", later, EXPIRED],
+                ["gamma", later, None],
+                ["delta", later, None],
+            ]), lane)
+            assert done.returncode == 0, (lane, done.stderr[-1500:])
+            first, near_active, near_expired, next_wording = json.loads(done.stdout)
+            # Control: an active keeper still absorbs a near match.
+            assert near_active == {"id": first["id"], "deduped": True}, (lane, near_active)
+            assert not near_expired["deduped"] and near_expired["id"] != first["id"], (
+                lane, near_expired)
+            assert store.deadline(first["id"]) == (EXPIRED, "endpoint"), lane
+            assert store.deadline(near_expired["id"]) == (later, "endpoint"), lane
+            # The expired row does not hide the active one from the next wording.
+            assert next_wording == {"id": near_expired["id"], "deduped": True}, (
+                lane, next_wording)
+
+
+def test_update_does_not_fold_into_expired_near_match():
+    """An update that may fold near matches still leaves out expired ones."""
+    later = future_timestamp(days=20)
     with _store() as store:
         assert store.python(str(SCRIPTS / "store.py"), "init").returncode == 0
-        done = store.python("-c", NEAR_MATCH, str(SCRIPTS), str(store.path), json.dumps([
-            ["alpha", later, None],
-            ["beta", later, EXPIRED],
-            ["gamma", later, None],
-        ]))
+        done = store.python("-c", NEAR_UPDATE, str(SCRIPTS), str(store.path), later, EXPIRED,
+                            extra_env={"ZMEM_UPDATE_FOLD_THRESHOLD": "0.8"})
         assert done.returncode == 0, done.stderr[-1500:]
-        first, near_active, near_expired = json.loads(done.stdout)
-        # Control: an active keeper still absorbs a near match.
-        assert near_active == {"id": first["id"], "deduped": True}, near_active
-        assert not near_expired["deduped"] and near_expired["id"] != first["id"], near_expired
-        assert store.deadline(first["id"]) == (EXPIRED, "endpoint")
-        assert store.deadline(near_expired["id"]) == (later, "endpoint")
+        first, alone, folded = json.loads(done.stdout)
+        assert alone["created"] and alone["id"] != first, alone
+        # Control: the same row absorbs the update when it is active.
+        assert folded == {"id": first, "created": False}, folded
+
+
+LANES = (("--strict",), ())
+
+
+def _export(store, name="export.jsonl"):
+    path = store.root / name
+    done = store.python(str(SCRIPTS / "store.py"), "export-jsonl", "--out", str(path))
+    assert done.returncode == 0, done.stderr[-1500:]
+    return path
+
+
+def _ingest(store, path, *options):
+    return store.python(str(SCRIPTS / "store.py"), "ingest-jsonl", "--in", str(path), *options)
+
+
+@contextlib.contextmanager
+def _two_stores(lane):
+    """Two stores that hold the same state row, expired in both."""
+    with _store() as left, _store() as right:
+        shared = left.add_state(FACT, future_timestamp(days=10))["id"]
+        done = _ingest(right, _export(left), *lane)
+        assert done.returncode == 0, (lane, done.stderr[-1500:])
+        left.expire(shared)
+        right.expire(shared)
+        yield left, right, shared
+
+
+def test_import_follows_a_renewal():
+    """A store takes over the live deadline, and never the expired one."""
+    later = future_timestamp(days=20)
+    for lane in LANES:
+        with _two_stores(lane) as (left, right, shared):
+            old = _export(right, "old.jsonl")
+            left.add_state(FACT, later, "--taint", "untrusted_web")
+            renewed = _export(left)
+            for _ in range(2):  # the second import changes nothing
+                done = _ingest(right, renewed, *lane)
+                assert done.returncode == 0, (lane, done.stderr[-1500:])
+                assert lane or "expiry_malformed=0" in done.stdout, done.stdout
+                assert right.deadline(shared) == (later, "endpoint"), (
+                    lane, right.deadline(shared))
+            # As with an equal local add, the worse taint comes along.
+            taint = right.sql("SELECT taint FROM memory WHERE id=?", (shared,))[0]["taint"]
+            assert taint == "untrusted_web", (lane, taint)
+
+            done = _ingest(left, old, *lane)
+            assert done.returncode == 0, (lane, done.stderr[-1500:])
+            assert lane or "expiry_malformed=0" in done.stdout, done.stdout
+            assert left.deadline(shared) == (later, "endpoint"), (lane, left.deadline(shared))
+
+
+def test_import_refuses_two_live_deadlines():
+    """The pinned conflict stays: neither live deadline is dropped silently."""
+    later, other = future_timestamp(days=20), future_timestamp(days=15)
+    for lane in LANES:
+        with _two_stores(lane) as (left, right, shared):
+            left.add_state(FACT, later)
+            right.add_state(FACT, other)
+            done = _ingest(right, _export(left), *lane)
+            assert "memory_expiry conflicts with existing record" in done.stderr, (
+                lane, done.stderr[-1500:])
+            assert done.returncode == (2 if lane else 0), (lane, done.returncode)
+            assert right.deadline(shared) == (other, "endpoint"), (lane, right.deadline(shared))
+
+
+def test_import_cannot_revive_without_authority():
+    """A peer file, and a row with another text, leave the fact expired."""
+    later = future_timestamp(days=20)
+    for lane in LANES:
+        with _two_stores(lane) as (left, right, shared):
+            left.add_state(FACT, later)
+            path = _export(left)
+            done = _ingest(right, path, *lane, "--trust", "untrusted-peer",
+                           "--allow-namespace", NS)
+            assert done.returncode == (2 if lane else 0), (lane, done.stderr[-1500:])
+            assert lane or "authorship_refused=1" in done.stdout, done.stdout
+            assert right.deadline(shared) == (EXPIRED, "endpoint"), (lane, right.deadline(shared))
+
+            changed = path.read_text(encoding="utf-8").replace("port 8123", "port 9999")
+            path.write_text(changed, encoding="utf-8")
+            _ingest(right, path, *lane)
+            assert right.deadline(shared) == (EXPIRED, "endpoint"), (lane, right.deadline(shared))
+            assert right.sql("SELECT content FROM memory WHERE id=?",
+                             (shared,))[0]["content"] == FACT, lane
 
 
 if __name__ == "__main__":

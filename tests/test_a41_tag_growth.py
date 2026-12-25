@@ -197,7 +197,7 @@ def test_tokens_used_counts_rendered_text():
 
 
 def test_system_tags_survive_the_limit():
-    """Safety and identity tags are never the ones that are left out."""
+    """Safety tags, and the identity tags of the kept row, stay."""
     with _root() as root:
         store = _Store(root)
         full = [tag for index in range(4) for tag in _batch(index)]
@@ -209,6 +209,33 @@ def test_system_tags_survive_the_limit():
         assert len(kept) <= LIMIT
         assert {"task:repo-7", "prompt-injection-risk"} <= set(kept.split(","))
         assert "late-tag" not in kept.split(",")
+
+
+def test_incoming_tags_do_not_evict_the_kept_row():
+    """Only a safety marker may take the place of a tag that the row had."""
+    full = [tag for index in range(4) for tag in _batch(index)]
+    incoming = [f"task:incoming-{number:04d}" for number in range(180)]
+    with _root() as root:
+        store = _Store(root)
+        script = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
+                  "from storelib.write import join_tags; "
+                  "print(json.dumps([join_tags(*sets) for sets in json.loads(sys.stdin.read())]))")
+        done = subprocess.run(
+            [sys.executable, "-c", script, str(SCRIPTS)],
+            input=json.dumps([
+                [",".join(full), ",".join(incoming)],
+                [",".join(full), ",".join(incoming + ["prompt-injection-risk"])],
+                ["", ",".join(["plain"] + incoming)],
+            ]),
+            capture_output=True, text=True, encoding="utf-8", timeout=120, env=store.env)
+        assert done.returncode == 0, done.stderr[-1500:]
+        joined, marked, single = json.loads(done.stdout)
+        assert set(full) <= set(joined[0].split(",")), "a kept tag was pushed out"
+        assert len(joined[0]) <= LIMIT and joined[1] >= len(incoming) - 1, joined[1]
+        assert "prompt-injection-risk" in marked[0].split(",")
+        assert len(set(full) - set(marked[0].split(","))) <= 2, marked[0][:200]
+        # All of them fit here, so nothing is left out.
+        assert single == [",".join(sorted(["plain"] + incoming)), 0], single
 
 
 def test_one_write_over_the_limit():
