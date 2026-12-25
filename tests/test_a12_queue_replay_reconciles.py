@@ -293,21 +293,56 @@ def _stale_with_recorded_op(store, canonical_id):
 
 def test_an_edited_skill_is_kept_and_reported():
     with _store() as store:
-        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
-        said = f"edited skill kept active: {store.installed.name}"
+        _, second = _install(store.conn, store.root, "Second rollout check")
+        for skill in (store.installed, second):
+            (skill / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        names = (store.installed.name, second.name)
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
             [receipt] = _apply(store, _op("invalidate"))
         assert receipt["status"] == "committed", receipt
-        assert receipt["procedure_retirement_error"] == said, receipt
-        assert said in errors.getvalue()
-        assert store.installed.exists()
+        reported = receipt["procedure_retirement_error"]
+        assert reported.startswith("edited skill kept active: "), receipt
+        for name in names:
+            assert name in reported, receipt
+            assert f"edited skill kept active: {name}" in errors.getvalue()
+        assert store.installed.exists() and second.exists()
         # The CLI route: the line is printed and "nothing failed" stays True.
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
             done = procedure_cli.reconcile_after_source_change(store.conn, "success-one")
         assert done is True
-        assert said in errors.getvalue()
+        for name in names:
+            assert f"edited skill kept active: {name}" in errors.getvalue()
+
+
+def test_ops_flush_reports_a_non_ascii_skill_name():
+    import json
+    import subprocess
+
+    from fleet import opqueue
+
+    with _store() as store:
+        # UTF-8 of this title holds bytes that cp1252 cannot decode.
+        _, skill = _install(store.conn, store.root, "\u3059\u3079\u3066\u306e\u624b\u9806")
+        assert not skill.name.isascii(), skill.name
+        (skill / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        # A locale codec that is not UTF-8, on every platform.
+        env = dict(os.environ, ZMEM_STORE=str(store.root / "store.sqlite3"),
+                   PYTHONUTF8="0", PYTHONCOERCECLOCALE="0", LC_ALL="C")
+        for name in ("PYTHONIOENCODING", "ZMEM_REMOTE_URL"):
+            env.pop(name, None)
+        opqueue.enqueue("local", "invalidate",
+                        {"id_or_dep": "success-one", "reason": "wrong"}, env=env)
+        store.conn.close()
+        result = subprocess.run(
+            [sys.executable, str(ROOT / "skills" / "memory" / "scripts" / "store.py"),
+             "ops-flush", "--local"],
+            env=env, capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+        [receipt] = json.loads(result.stdout.decode("ascii"))["receipts"]
+        assert skill.name in receipt["procedure_retirement_error"], receipt
+        assert opqueue.pending("local", env) == []
 
 
 def test_replay_target_needs_capability_and_scope():
