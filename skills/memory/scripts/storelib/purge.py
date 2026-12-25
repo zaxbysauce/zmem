@@ -742,6 +742,7 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
 # One case is older than this rule: ``_needles`` does not search for a word
 # that a kept row holds as a whole word. Such a name or credential is WATCHED:
 # it does not fail the purge, but the output names every place that holds it.
+# The same goes for a cell that holds such a word beside another purged word.
 
 # Columns whose text a purge keeps by design. The row is named in the output.
 _KEPT_TEXT = {
@@ -926,6 +927,9 @@ class _CellSearch:
             text: {} for text in excusable.watched}
         self._shown: dict[Any, str] = {}
         self.copies: dict[str, None] = {}  # places that break condition 4
+        self.quoted: dict[str, None] = {}  # those with a long word in the pair
+        self._long_pairs = {pair for pair in self.pairs
+                            if max(map(len, pair)) >= _MIN_TOKEN_LEN}
         self._after: dict[str, list[str]] = {}
         self._before: dict[str, list[str]] = {}
         for first, second in excusable.pairs:
@@ -987,7 +991,7 @@ class _CellSearch:
                 owners.append((column, row_id))
                 size += len(text) + 1
                 # Index terms are sorted: their order is not a text.
-                if self.words and not in_index:
+                if self.pairs and not in_index:
                     self._cell(table, label, column, row, row_id, text)
             if size > self._CHUNK:
                 self._strict(table, label, cells, owners)
@@ -996,7 +1000,7 @@ class _CellSearch:
 
     def _cell(self, table, label, column, row, row_id, text) -> None:
         holds: set[str] = set()
-        copied = False
+        copied = quoted = False
         is_time = _TIME_RE.fullmatch(text) is not None
         for view in _views(text):
             words = _WORD_RE.findall(view)
@@ -1007,7 +1011,13 @@ class _CellSearch:
                 copied = (copied or not self.pairs.isdisjoint(
                     zip(words, words[1:]))
                           or bool(here) and self._is_cut_pair(words))
+                quoted = quoted or copied and not self._long_pairs.isdisjoint(
+                    zip(words, words[1:]))
             holds |= here
+        if quoted:
+            self.quoted[self._place(
+                table, label, "" if column in _KEPT_TEXT.get(table, ())
+                else column, row_id)] = None
         if copied:
             self.copies[self._place(table, label, column, row_id)] = None
         if not holds:
@@ -1229,8 +1239,8 @@ def compact_and_verify(
     """optimize -> VACUUM -> checkpoint (busy flag checked) -> verify.
 
     Returns the residue counts, the places that hold residue (the certain ones
-    first), and the places that hold an excused or a watched word. The caller
-    must print the last."""
+    first), and the places that hold an excused word, a watched word or a part
+    of the text. The caller must print the last."""
 
     def _open():
         c = sqlite3.connect(str(store_path), timeout=30.0)
@@ -1265,7 +1275,7 @@ def compact_and_verify(
     finally:
         c.close()
 
-    if not needles and not excusable.watched:
+    if not needles and not excusable.watched and not excusable.pairs:
         return {}, [], []
     forms = {n: [n] if n in excusable.words else _whole_text_forms(n)
              for n in needles}
@@ -1296,6 +1306,7 @@ def compact_and_verify(
             copies.update(search.copies)
     for places in search.watched.values():
         explaining.update(places)
+    explaining.update(search.quoted)
     if len(explaining) > 1:  # the rows of the index entries are listed
         explaining.pop("search index", None)
     return residue, list({**stray, **copies, **kept}), list(explaining)
@@ -1974,16 +1985,18 @@ def _scrub_snapshot(path: Path, chain: list[str],
             "snapshot %s integrity_check=%s after scrub" % (path.name, integrity))
     if residue:
         raise RuntimeError(
-            "snapshot %s holds %d needle byte(s) after scrub, found in: %s" % (
-                path.name, sum(residue.values()), _capped(places)))
+            "snapshot %s holds %d needle byte(s) after scrub, found in: %s%s"
+            % (path.name, sum(residue.values()), _capped(places),
+               "; words of the text are also in: " + _capped(explaining)
+               if explaining else ""))
     if applied is None:
         return {"snapshot": path.name, "status": "compacted",
                 "detail": "integrity ok; no purged row present, so the text "
                           "was not searched for"}
     if explaining:
         return {"snapshot": path.name, "status": "scrubbed",
-                "detail": "integrity ok; WARNING - single words of the purged "
-                          "text are also in kept text: %s"
+                "detail": "integrity ok; WARNING - words of the purged text "
+                          "are also in kept text: %s"
                           % _capped(explaining)}
     return {"snapshot": path.name, "status": "scrubbed",
             "detail": "integrity ok, no residue"}
@@ -2062,8 +2075,8 @@ def _print_warnings(warnings: list[str], stream) -> None:
         print("[zmem] purge: WARNING - %d more surviving row(s) still quote "
               "purged-content tokens" % (len(rows) - _MAX_LISTED), file=stream)
     if own:
-        print("[zmem] purge: WARNING - single words of the purged text are "
-              "also in the store's own words or namespaces: %s"
+        print("[zmem] purge: WARNING - words of the purged text are also in "
+              "the store's own words or namespaces: %s"
               % ", ".join(own), file=stream)
 
 
@@ -2537,9 +2550,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge: removed %d row(s): %s" % (
                     len(applied["chain"]), ", ".join(applied["chain"])))
                 if warnings:
-                    print("[zmem] purge: store compacted; no copy of the "
-                          "purged text found, but single words of it are also "
-                          "in kept text (see the WARNING lines)")
+                    print("[zmem] purge: store compacted; no whole copy of "
+                          "the purged text found, but words of it are also in "
+                          "kept text (see the WARNING lines)")
                 else:
                     print("[zmem] purge: store compacted and byte-verified "
                           "clean")

@@ -2945,8 +2945,10 @@ excused (`database` inside `databases`) only when all of this is true:
 
 Everything else that is searched is residue. One kind of word is not searched
 as residue: a word that a kept row holds as a whole word (`rotate NAME soon`).
-If it is a credential, or is not purely alphabetic, a WARNING names every place
-that holds it. The exit code stays 0, so read the WARNING lines. A copy that
+If it is a credential, or is not purely alphabetic, or stands beside another
+word of the purged text, a WARNING names every place that holds it. A part of
+the text in a kept row is reported this way. The exit code stays 0, so read the
+WARNING lines. A copy that
 was cut so short that no word of 8 letters is left whole is not found, and
 neither is a UTF-16 copy.
 
