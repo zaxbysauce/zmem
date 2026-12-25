@@ -221,23 +221,29 @@ def _data_dir() -> Path:
 def _log_record(record: dict[str, Any]) -> None:
     """Append one JSON line to ``<data_dir>/broker-log.jsonl`` (append-only,
     line-capped ring; every write failure is swallowed — logging must never
-    break the fail-open hook contract)."""
+    break the fail-open hook contract). The read-modify-write-replace holds
+    the opqueue inter-process lock over the log path (issue #704b — the
+    codebase's own queue-race primitive, sibling reuse): two concurrent hook
+    processes otherwise interleave read/write and the last os.replace erases
+    the other's line."""
     try:
         directory = _data_dir()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / _BROKER_LOG_NAME
         line = json.dumps(record, ensure_ascii=False, sort_keys=True)
-        try:
-            existing = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            existing = ""
-        lines = [l for l in existing.splitlines() if l.strip()]
-        lines.append(line)
-        if len(lines) > _BROKER_LOG_MAX_LINES:
-            lines = lines[-_BROKER_LOG_MAX_LINES:]
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+        with opqueue._queue_lock(path):
+            try:
+                existing = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+            lines = [l for l in existing.splitlines() if l.strip()]
+            lines.append(line)
+            if len(lines) > _BROKER_LOG_MAX_LINES:
+                lines = lines[-_BROKER_LOG_MAX_LINES:]
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
     except Exception:  # noqa: BLE001 - fail-open logging
         pass
 

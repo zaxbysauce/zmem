@@ -6758,26 +6758,52 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
     return (problems, len(obj))
 
 
+_FLEET_QUEUE_SAMPLE_CAP = 5
+
+
+def _queue_refusal_head(entry: dict) -> str:
+    """The refusal short-list content head (display-only): whitespace-
+    collapsed first words of the op's content/reason, capped."""
+    args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+    head = args.get("content") or args.get("reason") or ""
+    return re.sub(r"\s+", " ", str(head)).strip()[:60]
+
+
 def _check_fleet_op_queue(resolved_store: Path,
                           now_epoch: float | None = None) -> dict:
-    """Backlog semantics: depth counts ONLY status=='pending' entries
-    (receipts flip status in place — history is not backlog)."""
+    """Queue-loss semantics (issue #703): depth counts ONLY
+    status=='pending' entries; ``refused`` counts rejected-receipt rows —
+    a rejected op is a FAILED write, never healthy history; ``expired``
+    counts the durable expired-journal rows (ops-*.expired.jsonl) whose
+    op_id is no longer pending — STAGED rows (journalled but still
+    pending after a crash between the journal fsync and the queue
+    rewrite) are EXCLUDED; ``retired`` counts committed/duplicate
+    history. The verdict passes only when depth, refused and expired are
+    all zero (receipts flip status in place — history is not backlog)."""
     import json as _json
 
     queue_dir = resolved_store.parent / "queue"
     depth = 0
     retired = 0
+    refused = 0
+    refused_rows: list[dict[str, object]] = []
     malformed_lines = 0
     malformed_ts = 0
     oldest: float | None = None
     now = now_epoch if now_epoch is not None else time.time()
     unreadable_files = 0
+    pending_ids: set[object] = set()
+    queue_paths: list[Path] = []
+    expired_paths: list[Path] = []
     try:
-        paths = sorted(queue_dir.glob("ops-*.jsonl"))
+        for path in sorted(queue_dir.glob("ops-*.jsonl")):
+            # The expired journals match the ops-*.jsonl glob; they are
+            # read separately below and never classified as queue rows.
+            (expired_paths if path.name.endswith(".expired.jsonl")
+             else queue_paths).append(path)
     except OSError:
-        paths = []
         unreadable_files = 1
-    for path in paths:
+    for path in queue_paths:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -6795,8 +6821,12 @@ def _check_fleet_op_queue(resolved_store: Path,
             if not isinstance(entry, dict):
                 malformed_lines += 1
                 continue
-            if entry.get("status") == "pending":
+            status = entry.get("status")
+            if status == "pending":
                 depth += 1
+                op_id = entry.get("op_id")
+                if isinstance(op_id, str):
+                    pending_ids.add(op_id)
                 ts = entry.get("enqueued_at")
                 if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                     if ts <= now + 300:  # future timestamps are malformed
@@ -6805,9 +6835,56 @@ def _check_fleet_op_queue(resolved_store: Path,
                         malformed_ts += 1
                 else:
                     malformed_ts += 1
+            elif status == "rejected":
+                refused += 1
+                if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
+                    receipt = entry.get("receipt") if isinstance(
+                        entry.get("receipt"), dict) else {}
+                    refused_rows.append({
+                        "op": entry.get("op", "op"),
+                        "error": str(receipt.get("error") or "unknown"),
+                        "content": _queue_refusal_head(entry),
+                    })
             else:
+                # Terminal non-rejected history: committed/duplicate (and
+                # any other terminal receipt state) — not backlog.
                 retired += 1
-    details: dict[str, object] = {"depth": depth, "retired": retired}
+    # Expired journals: the durable expiry evidence, minus STAGED rows
+    # (op_id still pending — recoverable, not lost). Journal rows are
+    # display-only here; the durable record stays complete.
+    expired = 0
+    expired_rows: list[dict[str, object]] = []
+    for path in expired_paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = _json.loads(line)
+            except ValueError:
+                continue  # a torn tail is tolerated like the queue's
+            if not isinstance(row, dict):
+                continue
+            if row.get("op_id") in pending_ids:
+                continue  # STAGED: journalled, still pending
+            expired += 1
+            expired_rows.append({
+                "op_id": row.get("op_id"),
+                "op": row.get("op", "op"),
+            })
+    expired_rows = expired_rows[-_FLEET_QUEUE_SAMPLE_CAP:]
+    details: dict[str, object] = {
+        "depth": depth, "retired": retired,
+        "refused": refused, "expired": expired,
+    }
+    if refused_rows:
+        details["refused_sample"] = refused_rows
+    if expired_rows:
+        details["expired_sample"] = expired_rows
     if malformed_lines:
         details["malformed_lines"] = malformed_lines
     if unreadable_files:
@@ -6816,16 +6893,24 @@ def _check_fleet_op_queue(resolved_store: Path,
         return _check("fleet-op-queue", "warn",
                       f"{unreadable_files} queue file(s) unreadable - the "
                       "backlog could not be measured.", **details)
-    if depth == 0:
+    if depth == 0 and refused == 0 and expired == 0:
         return _check("fleet-op-queue", "pass",
-                      "Op queue drained (no pending entries).", **details)
+                      "Op queue drained (no pending, refused or expired "
+                      "entries).", **details)
     if oldest is not None:
         details["oldest_age_s"] = int(now - oldest)
     if malformed_ts:
         details["malformed_timestamps"] = malformed_ts
+    parts = []
+    if depth:
+        parts.append(f"{depth} pending op-queue entrie(s)")
+    if refused:
+        parts.append(f"{refused} refused op(s)")
+    if expired:
+        parts.append(f"{expired} expired op(s)")
     return _check("fleet-op-queue", "warn",
-                  f"{depth} pending op-queue entrie(s); oldest age in "
-                  "details — flush with a hub connection.", **details)
+                  "; ".join(parts) + "; oldest age in details - flush "
+                  "with a hub connection.", **details)
 
 
 def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:

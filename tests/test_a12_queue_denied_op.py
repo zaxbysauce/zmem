@@ -1,0 +1,392 @@
+"""Acceptance checks for issue #702 (AC1-AC3) â€” hub per-op namespace refusal.
+
+AC1/AC2 are RED at base, GREEN after the fix: at base the hub's apply_ops
+pre-guard returns a whole-batch ``{"ok": false, "error": "namespace_not_allowed", ...}``
+with no receipts when one op's effective namespace is out of the caller's
+allow-list (mcp_server.py apply_ops pre-guard); after the fix one refused op
+becomes one refused receipt and the allowed ops still commit, in BOTH principal
+map mode and scoped legacy token file mode.
+AC3 is PRESERVING: GREEN at base and at head â€” an op naming an out-of-scope
+namespace never stores anything for it and the response never reveals whether
+equal content exists there (the namespace check stays ahead of any replay
+lookup).
+
+Drives the REAL hub tool function via minimal pure-Python stand-ins for the
+absent ``mcp`` SDK (the audited approach: tool functions, map resolution,
+engine, store all real; only the SDK shell is stubbed). Runs under pytest and
+standalone (CI convention): ``python -X utf8 -m pytest -q
+tests/test_a12_queue_denied_op.py`` or ``python tests/test_a12_queue_denied_op.py``.
+"""
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+import uuid
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
+SERVER_DIR = REPO_ROOT / "hermes-plugin" / "server"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+_PIN_KEYS = (
+    "ZMEM_HOME", "ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
+    "ZMEM_MODEL_AUTODOWNLOAD", "PYTHONIOENCODING", "ZMEM_INJECT",
+    "ZMEM_MCP_TOKEN", "ZMEM_MCP_TOKEN_FILE", "ZMEM_MCP_TOKENS_FILE",
+    "ZMEM_MCP_URL", "ZMEM_REMOTE_URL", "ZMEM_NAMESPACE",
+)
+
+_ALLOWED_NS = "project:a12-allowed-ns"
+_FOREIGN_NS = "project:a12-foreign-ns"
+
+# PC-1 seam: the authenticated request context. Map mode installs an
+# AccessToken whose client_id names the map entry; scoped legacy installs a
+# non-None token so current_principal() returns the startup scoped principal.
+_AUTH_CONTEXT = {}
+
+
+def _install_mcp_stubs():
+    """Minimal pure-Python stand-ins for the absent mcp SDK: module import
+    and tool registration work; FastMCP.tool() records real tool functions
+    for direct dispatch. Only the SDK shell is stubbed."""
+    mcp = types.ModuleType("mcp")
+    server = types.ModuleType("mcp.server")
+    auth_pkg = types.ModuleType("mcp.server.auth")
+    provider = types.ModuleType("mcp.server.auth.provider")
+    settings = types.ModuleType("mcp.server.auth.settings")
+    middleware = types.ModuleType("mcp.server.auth.middleware")
+    auth_context = types.ModuleType("mcp.server.auth.middleware.auth_context")
+    fastmcp = types.ModuleType("mcp.server.fastmcp")
+    types_mod = types.ModuleType("mcp.types")
+
+    class AccessToken:
+        def __init__(self, token="", client_id="", scopes=None,
+                     expires_at=None, **kw):
+            self.token = token
+            self.client_id = client_id
+            self.scopes = scopes if scopes is not None else []
+            self.expires_at = expires_at
+
+    class TokenVerifier:
+        def __init__(self, **kw):
+            pass
+
+    class AuthSettings:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    def get_access_token():
+        # Authenticated-context seam (PC-1): tests install a real AccessToken
+        # here so the AUTHENTICATED branch (mcp_server.py:4694-4731) runs,
+        # exactly like production MCP requests; no test drives the
+        # no-auth-context fallback anymore.
+        tok = _AUTH_CONTEXT.get("token")
+        if tok is None:
+            raise RuntimeError("no auth context installed")
+        return tok
+
+    class FastMCP:
+        def __init__(self, *a, **kw):
+            self._tools = {}
+
+        def tool(self, *a, **k):
+            def deco(fn):
+                self._tools[fn.__name__] = fn
+                return fn
+            return deco
+
+    class CallToolResult:
+        def __init__(self, *a, **k):
+            pass
+
+    class TextContent:
+        def __init__(self, *a, **k):
+            pass
+
+    provider.AccessToken = AccessToken
+    provider.TokenVerifier = TokenVerifier
+    settings.AuthSettings = AuthSettings
+    auth_context.get_access_token = get_access_token
+    fastmcp.FastMCP = FastMCP
+    types_mod.CallToolResult = CallToolResult
+    types_mod.TextContent = TextContent
+    mcp.server = server
+    server.auth = auth_pkg
+    auth_pkg.provider = provider
+    auth_pkg.settings = settings
+    auth_pkg.middleware = middleware
+    middleware.auth_context = auth_context
+    server.fastmcp = fastmcp
+    mcp.types = types_mod
+    sys.modules.update({
+        "mcp": mcp, "mcp.server": server, "mcp.server.auth": auth_pkg,
+        "mcp.server.auth.provider": provider,
+        "mcp.server.auth.settings": settings,
+        "mcp.server.auth.middleware": middleware,
+        "mcp.server.auth.middleware.auth_context": auth_context,
+        "mcp.server.fastmcp": fastmcp, "mcp.types": types_mod,
+    })
+
+
+_install_mcp_stubs()
+
+
+def _load_server(unique):
+    spec = importlib.util.spec_from_file_location(
+        unique, SERVER_DIR / "mcp_server.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[unique] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _HubGuardBase(unittest.TestCase):
+    """Per-test scratch store + hub fixture (map mode or scoped legacy)."""
+
+    maxDiff = None
+
+    def _pin(self):
+        self._tmp = tempfile.mkdtemp(prefix="zmem-a12-denied-")
+        self._saved = {k: os.environ.get(k) for k in _PIN_KEYS}
+        for k in _PIN_KEYS:
+            os.environ.pop(k, None)
+        os.environ.update({
+            "ZMEM_HOME": str(REPO_ROOT),
+            "ZMEM_STORE": os.path.join(self._tmp, "store.sqlite"),
+            "ZMEM_DATA": self._tmp,
+            "ZMEM_MODELS_DIR": os.path.join(self._tmp, "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+            "PYTHONIOENCODING": "utf-8",
+        })
+
+    def _restore(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def tearDown(self):
+        _AUTH_CONTEXT.clear()
+
+    def _auth_token(self):
+        """A real AccessToken for the authenticated branch (PC-1)."""
+        provider = sys.modules["mcp.server.auth.provider"]
+        return provider.AccessToken(token="a12-context-token",
+                                    client_id="a12-probe-machine")
+
+    def _write_map(self):
+        token = uuid.uuid4().hex
+        map_path = Path(self._tmp) / "principals.json"
+        map_path.write_text(json.dumps({token: {
+            "principal": "a12-probe-machine",
+            "namespaces": [_ALLOWED_NS],
+            "host": "a12-host",
+            "harness": "codex",
+        }}), encoding="utf-8")
+        os.chmod(map_path, 0o600)
+        os.environ["ZMEM_MCP_TOKENS_FILE"] = str(map_path)
+        return map_path
+
+    def _write_scoped_token_file(self):
+        token_file = Path(self._tmp) / "scoped-token.json"
+        token_file.write_text(json.dumps({
+            "token": "a12-scoped-legacy-token",
+            "namespaces": [_ALLOWED_NS],
+        }), encoding="utf-8")
+        os.chmod(token_file, 0o600)
+        os.environ["ZMEM_MCP_TOKEN_FILE"] = str(token_file)
+        return token_file
+
+    def _build(self, tag):
+        mod = _load_under = None  # noqa: F841 - clarity only
+        spec = importlib.util.spec_from_file_location(
+            f"zmem_a12_server_{tag}_{uuid.uuid4().hex[:8]}",
+            SERVER_DIR / "mcp_server.py")
+        mcp = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mcp
+        spec.loader.exec_module(mcp)
+        server = mcp.build_server(host="127.0.0.1", port=0, use_tls=False)
+        return server._tools["apply_ops"]
+
+    def _batch(self):
+        return [
+            {"op_id": uuid.uuid4().hex, "op": "capture",
+             "args": {"content": "a12 foreign probe", "namespace": _FOREIGN_NS,
+                      "capture_mode": "auto", "type": "fact", "signal": "user",
+                      "confidence": 0.5, "source_ref": "session:a12probe"},
+             "depends_on": None, "client_seq": 1},
+            {"op_id": uuid.uuid4().hex, "op": "add",
+             "args": {"content": "a12 allowed probe one",
+                      "namespace": _ALLOWED_NS, "type": "fact"},
+             "depends_on": None, "client_seq": 2},
+            {"op_id": uuid.uuid4().hex, "op": "add",
+             "args": {"content": "a12 allowed probe two",
+                      "namespace": _ALLOWED_NS, "type": "fact"},
+             "depends_on": None, "client_seq": 3},
+        ]
+
+    def _foreign_rows(self):
+        store = os.environ["ZMEM_STORE"]
+        if not os.path.exists(store):
+            return 0  # nothing stored at all
+        conn = sqlite3.connect(f"file:{store}?mode=ro", uri=True)
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) FROM memory WHERE content LIKE ?",
+                ("a12 foreign probe%",)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def _committed_for(self, payload, op_id):
+        receipts = payload.get("receipts") or []
+        for r in receipts:
+            if r.get("op_id") == op_id:
+                return r
+        return None
+
+
+class MapModeDeniesPerOpTest(_HubGuardBase):
+    """AC1 (issue #702): map mode â€” one out-of-scope op is refused alone."""
+
+    def test_map_mode_denies_per_op(self):
+        self._pin()
+        try:
+            self._write_map()
+            _AUTH_CONTEXT["token"] = self._auth_token()
+            apply_ops = self._build("map")
+            batch = self._batch()
+            payload = asyncio.run(apply_ops(
+                ops=batch, principal="a12-probe-machine", deadline_ms=30000))
+            foreign = batch[0]
+            receipt = self._committed_for(payload, foreign["op_id"])
+            if receipt is None:
+                self.fail(
+                    "hub refused the whole batch with no per-op receipt: "
+                    f"ok={payload.get('ok')} error={payload.get('error')} "
+                    "(AC1: one refused op must become ONE refused receipt and "
+                    "the allowed ops must still commit)")
+            self.assertEqual(receipt.get("status"), "rejected", payload)
+            self.assertEqual(receipt.get("error"), "namespace_not_allowed",
+                             payload)
+            self.assertIn(payload.get("ok"), (True,), payload)
+            self.assertEqual(len(payload.get("receipts") or []), 3, payload)
+            allowed_one = self._committed_for(payload, batch[1]["op_id"])
+            allowed_two = self._committed_for(payload, batch[2]["op_id"])
+            self.assertEqual(
+                (allowed_one or {}).get("status"), "committed", payload)
+            self.assertEqual(
+                (allowed_two or {}).get("status"), "committed", payload)
+            self.assertEqual(self._foreign_rows(), 0,
+                             "the out-of-scope op stored nothing")
+        finally:
+            self._restore()
+
+
+class ScopedFileDeniesPerOpTest(_HubGuardBase):
+    """AC2 (issue #702): scoped legacy token file â€” same per-op refusal."""
+
+    def test_scoped_file_denies_per_op(self):
+        self._pin()
+        try:
+            self._write_scoped_token_file()
+            _AUTH_CONTEXT["token"] = self._auth_token()
+            apply_ops = self._build("scoped")
+            batch = self._batch()
+            payload = asyncio.run(apply_ops(
+                ops=batch, principal="", deadline_ms=30000))
+            # PC-2: full AC1 parity — envelope, both allowed commits, one
+            # rejected foreign op, and zero foreign storage.
+            if not payload.get("ok"):
+                self.fail(
+                    "hub refused the whole batch with no per-op receipt "
+                    "(scoped legacy token file, authenticated context): "
+                    f"ok={payload.get('ok')} error={payload.get('error')} "
+                    "(AC2: one refused op must become ONE refused receipt)")
+            receipts = payload.get("receipts") or []
+            self.assertEqual(len(receipts), 3, payload)
+            foreign = self._committed_for(payload, batch[0]["op_id"])
+            self.assertIsNotNone(foreign, payload)
+            self.assertEqual(foreign.get("status"), "rejected", payload)
+            self.assertEqual(foreign.get("error"), "namespace_not_allowed",
+                             payload)
+            self.assertEqual(self._committed_for(
+                payload, batch[1]["op_id"]).get("status"), "committed",
+                "the FIRST allowed op must still commit (AC2 parity)")
+            self.assertEqual(self._committed_for(
+                payload, batch[2]["op_id"]).get("status"), "committed",
+                "the SECOND allowed op must still commit (AC2 parity)")
+            self.assertEqual(self._foreign_rows(), 0,
+                             "the out-of-scope op stored nothing (AC2)")
+        finally:
+            self._restore()
+
+
+class DeniedOpIsNotAnOracleTest(_HubGuardBase):
+    """AC3 (issue #702, PRESERVING): GREEN at base and at head â€” an op
+    naming an out-of-scope namespace stores nothing for it and reveals no
+    existence information."""
+
+    def test_denied_op_is_not_an_oracle(self):
+        self._pin()
+        try:
+            self._write_map()
+            _AUTH_CONTEXT["token"] = self._auth_token()
+            apply_ops = self._build("oracle")
+            batch = self._batch()
+            payload = asyncio.run(apply_ops(
+                ops=batch, principal="a12-probe-machine", deadline_ms=30000))
+            self.assertEqual(self._foreign_rows(), 0,
+                             "an out-of-scope op must never store rows")
+            for r in (payload.get("receipts") or []):
+                if r.get("op_id") == batch[0]["op_id"]:
+                    self.assertNotEqual(
+                        r.get("status"), "committed",
+                        f"a denied op must never commit: {r}")
+                    self.assertFalse(
+                        r.get("canonical_id"),
+                        "a denied receipt must not reveal a canonical id: "
+                        f"{r}")
+                    self.assertFalse(
+                        r.get("deduped"),
+                        "a denied receipt must not reveal replay existence: "
+                        f"{r}")
+        finally:
+            self._restore()
+
+
+
+
+def _run_one(case, name):
+    """Run one unittest check under the published module-level pytest name
+    (published-argv parity) while the class form serves the CI direct
+    runner. Re-raises the target assertion's own diagnostic."""
+    import unittest as _ut
+    suite = _ut.TestSuite([case(name)])
+    runner = _ut.TextTestRunner(verbosity=0, stream=sys.stderr)
+    result = runner.run(suite)
+    for _test, text in (result.failures + result.errors):
+        raise AssertionError(text)
+
+def test_map_mode_denies_per_op():
+    _run_one(MapModeDeniesPerOpTest, "test_map_mode_denies_per_op")
+
+def test_denied_op_is_not_an_oracle():
+    _run_one(DeniedOpIsNotAnOracleTest, "test_denied_op_is_not_an_oracle")
+
+def test_scoped_file_denies_per_op():
+    _run_one(ScopedFileDeniesPerOpTest, "test_scoped_file_denies_per_op")
+
+if __name__ == "__main__":
+    unittest.main()
