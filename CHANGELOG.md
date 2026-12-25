@@ -11,13 +11,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Features
 
 * **recall,fts:** add bounded FTS maintenance and opt-in narrow recall ([#696](https://github.com/zaxbysauce/zmem/issues/696)) ([9475267](https://github.com/zaxbysauce/zmem/commit/9475267c775e8fa0ceab2e9edc97f93fd784a540))
+  Set `ZMEM_RECALL_NARROW=1` to use the narrow scoped reader with batched
+  embedding reads and request-scoped decode reuse. Recall uses the wide
+  reader by default. `store.py fts-maintenance --preview|--confirm|--status --json`
+  provides read-only inspection and resumable, page-budgeted merge slices.
 
 
 ### Bug Fixes
 
 * **canary:** close swarm-pr-feedback findings on PR [#693](https://github.com/zaxbysauce/zmem/issues/693) ([75f7c48](https://github.com/zaxbysauce/zmem/commit/75f7c48206f8a77975acea7c149c56fca0f7e638))
 * **canary:** report default scratch cleanup outcomes ([76b4bc5](https://github.com/zaxbysauce/zmem/commit/76b4bc53c554a2490d923c8ba83ae7bebced70d6))
-* **canary:** report default scratch cleanup outcomes ([f7e5f44](https://github.com/zaxbysauce/zmem/commit/f7e5f444c589ea66e86357a8ce9060681e036c03))
+  Lane artifacts include a path-free note when cleanup fails.
+  `--fail-on-scratch-leftover` opts standard and compact self-tests into
+  a nonzero status for that failure (issue #665).
 * **deepseek:** flush queued writes after reconnect ([#695](https://github.com/zaxbysauce/zmem/issues/695)) ([f0bb671](https://github.com/zaxbysauce/zmem/commit/f0bb671bd81af426cf13852c4492b1a34220fab2))
 * **recall:** rerank verified knowledge pointers by summary ([#742](https://github.com/zaxbysauce/zmem/issues/742)) ([a907591](https://github.com/zaxbysauce/zmem/commit/a907591fd4f909401dfab31732295d359b77b9ca))
 * **store:** preserve durable memory across expiry folds ([#743](https://github.com/zaxbysauce/zmem/issues/743)) ([6ae6d1c](https://github.com/zaxbysauce/zmem/commit/6ae6d1c434fff08430828aaba0065006f1692872))
@@ -397,12 +403,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
-- Set `ZMEM_RECALL_NARROW=1` to try scoped recall with a narrow candidate
-  projection, batched embedding reads, and request-scoped decode reuse. Recall
-  uses the wide path by default.
-- `store.py fts-maintenance --preview|--confirm|--status --json` provides
-  read-only FTS state inspection and resumable, page-budgeted merge slices.
-
 - `reembed --check --json` answers a structured, machine-readable census from
   one read-only snapshot (#609): per-category counts with up to ten sorted
   example IDs (active rows, rows without blobs, embedded IDs missing index
@@ -435,10 +435,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   reader recovers concatenated complete records, a failed registry write is
   recorded on the decision log (or stderr), and a corrupt marker or receipts
   file refuses with the documented rc 2 JSON report instead of a traceback.
-- Host-canary lane artifacts are published after default scratch cleanup and
-  include a path-free note when cleanup fails. `--fail-on-scratch-leftover`
-  opts standard and compact self-tests into a nonzero status for that failure;
-  existing nonzero statuses and the default policy are unchanged (issue #665).
 - Give dispatched DeepSeek reconnect writes a bounded response window and
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
 
