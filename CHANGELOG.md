@@ -401,6 +401,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- An expired state fact that is added again with a live expiry is renewed, also
+  through `apply-ops`; an expiry that is not applied gives a JSON warning.
+  `store.py renew` keeps a true state fact alive, and `doctor.py --expiring`
+  without a value lists the candidates. Tags of one row stay within 4,096
+  characters, import trims older rows over that limit, and `tokens_used` counts
+  the rendered text (#720, #721, #722).
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)
