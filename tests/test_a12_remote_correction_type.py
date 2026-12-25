@@ -355,7 +355,16 @@ def test_opt_out_stores_nothing():
         client, hub_dir = _case("consent")
         env = _client_env(client, **extra)
         output = _run_launcher(env, PLAIN, _project(client.parent))
+        hook_entries = _queued(env)
+        for kind, text in (("correction", REMEMBER),
+                           ("failure", "Error: EACCES: permission denied")):
+            done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
+                "kind": kind, "text": text, "session": SESSION,
+                "namespace": NS}))
+            assert done.returncode == 0, done.stderr
+            output += done.stdout
         entries = _queued(env)
+        assert not hook_entries or len(entries) == 3, entries
         with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
             opqueue.flush("local", hub.http(), env)
             rows = _rows(hub.store)
@@ -366,14 +375,14 @@ def test_opt_out_stores_nothing():
                   {"ZMEM_CAPTURE_MODE": " OFF "}):
         output, entries, rows, copies = run(ZMEM_CAPTURE_FEEDBACK="1", **extra)
         assert (entries, rows, copies) == ([], [], []), (extra, entries, rows)
-        assert "captured" not in output, (extra, output)
+        assert "captured" not in output and "op_id" not in output, output
     # Only a trimmed 0 is an opt-out (README, "Capture switch").
     for extra in ({}, {"ZMEM_CAPTURE": ""}, {"ZMEM_CAPTURE": "false"},
                   {"ZMEM_CAPTURE": "00"}, {"ZMEM_CAPTURE_MODE": "auto"},
                   {"ZMEM_CAPTURE_MODE": "reviewed"},
                   {"ZMEM_CAPTURE_MODE": "manual"}):
         _output, entries, rows, _copies = run(**extra)
-        assert (len(entries), len(rows)) == (1, 1), (extra, entries, rows)
+        assert (len(entries), len(rows)) == (3, 3), (extra, entries, rows)
 
 
 def _main():

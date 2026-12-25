@@ -151,7 +151,7 @@ def test_evidence_text_table():
         "schema #/definitions/x", "../x/y and ./a/b", r"..\x\y", r"\p{L}\1\2 \k<name>",
         "https://example.test:8080/a?b=c/d", r"glob **/x.py and src/*/y", r"\d+\sitems",
         r"\033[31mred", r"\.py\b", r"foo\.bar\nbaz", r"(\w+)\t(\d+)\r\n", r"\\d{4}-\\d{2}", r"a\nb\nc", r"\s*=\s*",
-        r"it\'s here", r'{"a": "b\"c"}', "3 / 4", "I/O error", "TCP/IP 10/20", "2026-12-24 10:30:00 WARN x:1",
+        r"\d", r"\w+", r"\\n", r"foo:\\nbar\\nbaz qux", r"at 3 \nTraceback ends", r"x\n\tat com.acme.Foo", r"re \bfoo\b", r"it\'s here", r'{"a": "b\"c"}', "3 / 4", "I/O error", "TCP/IP 10/20", "2026-12-24 10:30:00 WARN x:1",
         "[REDACTED_PATH]: No such file in src/app", r"'[REDACTED_PATH]' not in src\app",
     )
     dropped = (
@@ -170,6 +170,8 @@ def test_evidence_text_table():
         r"open \new folder\x", r"\data files\x", r"\s\share", r"\\s\share", r"open \\10.0.0.1\x",
         r"-I/usr/include", "GET /@h/bob/x", r'"\/srv\/app\/x"', "//srv/share/x", "x</srv/app/x",
         r"$env:TEMP\x", "~/x", ")/srv/app", "/bin/sh: 1: foo: not found", r"line\n/srv/x", r"line\n\data\x",
+        r"cwd:\\nas\temp", r"[\\team\news]", r"[\team\news]", r"\backup", r"\tools", r"\hr", r"*\@U\bob", r"}\@U\bob",
+        r"open \nas\.git", r"(\\nas\new", r"open \backup", r"open \tools now", r"/x", r"cwd:\\new folder\temp", r"cwd:\\\\nas\\temp",
         r"\Документы\x", r"\2024 reports\x", r"\.ssh\id_rsa", r"\$Recycle.Bin\S-1", r"C:Program Files\x", "scp me@host:/srv/x",
         "denied: '/etc'", "a,/etc/passwd", "+/etc/passwd", "@/@h/bob/x", r"C:\\data", r"_C:\data\x", r"路径C:\data\x",
     )
