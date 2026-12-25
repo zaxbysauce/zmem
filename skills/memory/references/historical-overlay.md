@@ -2905,7 +2905,7 @@ Exit codes: **0** purged and verified clean; **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
 writer); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
-compaction/scrub step failed.
+compaction/scrub step failed, or an installed procedure was not retired.
 
 Post-commit cleanup failures leave the deny-list entry in place by design;
 re-run purge for that id after fixing the named surface. `import-store.py
@@ -2917,19 +2917,33 @@ snapshot and restore, so the ids to re-purge are recoverable by SQL from that
 copy). The superseded `update_of` predecessors of a row are purged with it,
 in whatever namespace they are: a row that was moved leaves its older versions
 in the old namespace. A purge that touches more than one namespace prints them
-before it deletes, and `--json` lists them as `namespaces`. A predecessor that
+and the ids before it deletes, and `--json` lists them as `namespaces`. A predecessor that
 is still live is refused.
 Purge is also honest about a structural carve-out in the byte
 verification: memory content that is a substring of SQLite's own schema DDL
 text (contrived single-word contents like `namespace`) cannot be
-distinguished from schema bytes, so no needle is scanned for it. A whole copy
-of the purged text (also whitespace-collapsed or inside a JSON string) is
-always residue. A single word of it is not residue when every place that holds
-it is the schema text or a row that purge keeps (memory, evidence, entity,
-alias, belief head): `database` inside `databases` is shared vocabulary. The
-same word in any other table, or in the search index without a memory row that
-has it, is residue. A word that the credential detector recognises is never
-excused as part of a longer word. Surviving
+distinguished from schema bytes, so no needle is scanned for it.
+
+Purge fails when in doubt. It searches the raw files and also every cell, so
+that a long text on several pages is found. One word of the purged text is
+excused (`database` inside `databases`) only when all of this is true:
+
+- it is one purely alphabetic word, and not the whole purged text. A name with
+  a digit or a hyphen is never excused;
+- it is not part of a credential that the detector recognises;
+- every cell that holds it is a column that purge keeps by design (content,
+  tags and source of a live memory, evidence excerpt and path, entity and
+  alias names, belief-head content and topic), a namespace, a fixed word of
+  the store, or the schema text. In the search index, a live memory cell must
+  have the same whole term. In `<data>/ops`, only a known field name counts;
+- no cell of the store holds two consecutive words of the purged text, also
+  not escaped or cut off. Common pairs count too, so the purge of a long text
+  can stop with exit 5 because of an unrelated row;
+- the excuse is printed as a WARNING, for the store and for each snapshot. The
+  output then does not say "byte-verified clean" or "no residue".
+
+Everything else is residue. The output names the row, column or table, never
+the word, and prints at most 20 places and a count. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
 successor, kept by design) are listed as WARNINGs in the summary, also when a
 clean-up step failed. Exit **5**
@@ -2938,7 +2952,8 @@ already recorded while content may remain: clean the named surface, then run
 the same command again. Do NOT delete the rows from `purged_id`: without them
 the second run is refused as an unknown id (exit 3) and a peer import can
 bring the content back. The second run no longer has the text, so it does not
-search the live store again, and it says so; (b) the delivery-state
+search the live store again: its exit 0 does NOT show that the named surface
+is clean. Check that surface yourself; (b) the delivery-state
 skew refusal (issue #322) — `<data>/ops` held delivery-state files from a
 family this client does not support, and the purge refused BEFORE touching
 the store: nothing was deleted, no `purged_id` rows exist, and the named

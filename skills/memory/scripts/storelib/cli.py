@@ -5460,15 +5460,18 @@ def main():
             "evidence rows and would re-insert the fragment.\n"
             "\n"
             "Exit codes:\n"
-            "  0  purged, compacted, byte-verified clean\n"
+            "  0  purged and compacted; no copy of the text found. A WARNING\n"
+            "     lists kept rows that share single words with it\n"
             "  2  bad usage (missing --id or a required companion option)\n"
             "  3  unknown id (names the ids; nothing was changed)\n"
             "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
             "  5  residue detected after compaction (store or ledger)\n"
-            "  6  compaction or backup-scrub step failed\n"
+            "  6  compaction, procedure or backup-scrub step failed\n"
             "  7  strict scrub found restore recovery directories\n"
             "After the deletion every clean-up step runs; the code is that of\n"
             "the first failure. Fix it, then run the same command again.\n"
+            "The second run does not search the live store: its exit 0 does\n"
+            "not show that a place named by the first run is clean.\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",

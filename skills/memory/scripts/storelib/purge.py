@@ -28,8 +28,10 @@ session: the host evidence writer records tool-call input into
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
+import itertools
 import json
 import fnmatch
 import os
@@ -39,9 +41,11 @@ import sqlite3
 # reach it whether or not a sibling branch ran first).
 from storelib.delivery_ledger import _atomic_write_json
 import sys
+import unicodedata
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from storelib.schema import (
     _acquire_schema_lock_with_liveness,
@@ -141,6 +145,17 @@ def _denylisted_ids(conn: sqlite3.Connection) -> set[str]:
     if not _table_exists(conn, "purged_id"):
         return set()
     return {r[0] for r in conn.execute("SELECT id FROM purged_id")}
+
+
+def _run_stamp(conn: sqlite3.Connection) -> str:
+    """The first second that no earlier purge used, so that one ``purged_at``
+    value means one run."""
+    stamp = now_iso()
+    while conn.execute("SELECT 1 FROM purged_id WHERE purged_at=?",
+                       (stamp,)).fetchone() is not None:
+        stamp = (datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+                 + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return stamp
 
 
 def _same_run_ids(conn: sqlite3.Connection, ids: list[str]) -> list[str]:
@@ -620,7 +635,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
             # Every id deleted by this purge joins the deny-list, not just the
             # requested chain: derived-deleted rows (summaries, keepers) carry
             # the purged text too, and a pre-purge peer export still holds them.
-            stamp = now_iso()  # one value per run: see _same_run_ids
+            stamp = _run_stamp(conn)
             for pid in [*all_deleted, *deleted_evidence]:
                 conn.execute(
                     "INSERT OR IGNORE INTO purged_id (id, purged_at) "
@@ -714,125 +729,350 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
     ) - {""}
 
 
-def _shared_word_needles(needles: list[str], contents) -> frozenset[str]:
-    """The needles that a kept row may explain (issue #711).
+# --------------------------------------------------------------------------
+# Shared words (issue #711)
+# --------------------------------------------------------------------------
+# A purge fails when in doubt. One word of the purged text is excused only if
+# ALL of this holds; everything else that is found is residue:
+#   1. it is one purely alphabetic word, and not the whole purged text;
+#   2. it is not part of a credential that the detector recognises;
+#   3. every cell that holds it is in a column listed below;
+#   4. no cell of the store holds two consecutive words of the purged text;
+#   5. the excuse is printed, for the store and for each snapshot.
 
-    Never the whole text of a purged row, and never a word that the capture
-    policy recognises as part of a credential: a credential inside another
-    row is the purged secret itself, not shared vocabulary."""
-    contents = set(contents)
-    return frozenset(needles) - contents - _credential_words(contents)
+# Columns whose text a purge keeps by design. The row is named in the output.
+_KEPT_TEXT = {
+    "memory": frozenset({"content", "content_norm", "tags", "source_ref"}),
+    "evidence": frozenset({"excerpt", "ref_path"}),
+    "entity": frozenset({"canonical_name"}),
+    "entity_alias": frozenset({"alias_norm"}),
+    "belief_head": frozenset({"content", "topic_identity"}),
+}
+# Columns that hold namespaces and the store's own fixed words. The column is
+# named in the output, not its rows.
+_KEPT_VOCABULARY = {
+    "memory": frozenset({"namespace", "type", "signal", "taint"}),
+    "evidence": frozenset({"lane", "moment", "kind"}),
+    "entity": frozenset({"kind"}),
+    "belief_head": frozenset({"namespace", "head_state", "signal", "taint"}),
+    "belief_head_source": frozenset({"role"}),
+    "memory_entity": frozenset({"role"}),
+    "memory_link": frozenset({"relation"}),
+    "memory_expiry": frozenset({"expiry_class"}),
+    "episode": frozenset({"namespace"}),
+    "contradiction_authority": frozenset({"state"}),
+    "applied_ops": frozenset({"status"}),
+}
+_FIXED_META_KEYS = frozenset({
+    "schema_version", "created_at", "last_backup", "last_consolidation",
+    "last_consolidation_count", "last_successful_index", "store_incarnation",
+    "mutation_generation", "embedding_profile", "managed_embedding_space",
+    "managed_embedding_bytes", "content_norm_pass_batch_rows",
+    "content_norm_pass_after_id", "content_norm_pass_after_null_rowid",
+    "content_norm_pass_saw_stale", "content_norm_pass_state",
+    "content_norm_tracker_revision"})
+# Field names that this client writes into <data>/ops.
+_SIDECAR_FIELDS = frozenset({
+    "acknowledged_ids", "citations", "namespace", "operation", "generation",
+    "_obligation_namespace", "_obligation_operation",
+    "_obligation_generation", "_incomplete_delivery", "bump_eligible",
+    "principal", "incarnation", "committed", "committed_ts"})
+# Tables whose row ids are printed. An id elsewhere can hold any text.
+_ROW_LABELS = {"memory": ("row", "id"), "evidence": ("evidence", "id"),
+               "entity": ("entity", "id"),
+               "entity_alias": ("entity", "entity_id"),
+               "belief_head": ("belief head", "id")}
+_ROW_ID_RE = re.compile(r"[0-9A-Fa-f-]{8,64}")
+_STORE_WORDS = ("schema text", " column", "sidecar field names")
+_MAX_LISTED = 20
+_MAX_JSON_LISTED = 200
+
+_WORD_RE = re.compile(r"[^\W_]+")
+_ESCAPE_RE = re.compile(r'\\+(?:u([0-9a-f]{4})|[nrtbf"/])|%([0-9a-f]{2})')
+
+
+class _Excusable(NamedTuple):
+    """What may be excused. The default excuses nothing."""
+    words: dict[str, str] = {}  # needle -> its folded form
+    pairs: frozenset[tuple[str, str]] = frozenset()  # consecutive words
+
+
+_NOTHING = _Excusable()
+
+
+def _fold(text: str) -> str:
+    if not text.isascii():
+        text = unicodedata.normalize("NFC", text)
+    return text.casefold()
+
+
+def _views(folded: str) -> list[str]:
+    """The text, and the text without its JSON or URL escapes."""
+    if "\\" not in folded and "%" not in folded:
+        return [folded]
+
+    def plain(match):
+        code = int(match.group(1) or match.group(2) or "20", 16)
+        return " " if match.group(2) and code > 0x7f else chr(code)
+
+    return [folded, _fold(_ESCAPE_RE.sub(plain, folded))]
+
+
+def _pairs(words: list[str]):
+    """Consecutive words. Two numbers (a date, a version) say nothing."""
+    return ((a, b) for a, b in zip(words, words[1:])
+            if not (a[0].isdigit() and b[0].isdigit()))
+
+
+def _credential_values(contents) -> list[str]:
+    """What the credential detector matches, folded. Each pattern sees the
+    original text, so one redaction cannot hide the next match."""
+    import redaction
+
+    values: list[str] = []
+    for text in contents:
+        for pattern in redaction.SECRET_PATTERNS:
+            for match in pattern.finditer(text):
+                value = match.group(
+                    1 if pattern in redaction._VALUE_SPAN_PATTERNS else 0)
+                if value:
+                    values.append(_fold(value))
+    return values
 
 
 def _credential_words(contents) -> set[str]:
-    from redaction import redact_secret_like_text
+    """The whitespace tokens that are, or are part of, a credential."""
+    values = _credential_values(contents)
+    return {word for text in contents for word in re.split(r"\s+", text)
+            if len(word) >= _MIN_TOKEN_LEN
+            and any(_fold(word) in v or v in _fold(word) for v in values)}
 
-    found: set[str] = set()
+
+def _excusable(needles: list[str], contents) -> _Excusable:
+    """Conditions 1 and 2, and the word pairs for condition 4. Only cased
+    letters count as a word: a script without word spaces puts a sentence in
+    one token."""
+    whole = {_fold(text).strip() for text in contents}
+    secret = {_fold(word) for word in _credential_words(contents)}
+    words = {
+        n: _fold(n) for n in needles
+        if all(unicodedata.category(ch) in ("Lu", "Ll") for ch in n)
+        and _fold(n) not in whole and _fold(n) not in secret}
+    pairs: set[tuple[str, str]] = set()
     for text in contents:
-        found |= (set(re.split(r"\s+", text))
-                  - set(re.split(r"\s+", redact_secret_like_text(text)[0])))
-    return found
+        for view in _views(_fold(text)):
+            pairs.update(_pairs(_WORD_RE.findall(view)))
+    return _Excusable(words, frozenset(pairs))
 
 
-def _whole_text_forms(text: str) -> list[bytes]:
-    """The folded byte forms of a whole copy: as written, with collapsed
-    whitespace, and each of them inside a JSON string. Without the last two a
-    derived or JSON-encoded copy would show only as shared words."""
-    forms: list[bytes] = []
+def _whole_text_forms(text: str) -> list[str]:
+    """A whole copy: as written, with collapsed whitespace, and each of them
+    inside a JSON string."""
+    forms: list[str] = []
     for shape in (text, " ".join(text.split())):
         for form in (shape, json.dumps(shape)[1:-1],
                      json.dumps(shape, ensure_ascii=False)[1:-1]):
-            data = form.encode("utf-8").lower()
-            if data and data not in forms:
-                forms.append(data)
+            if form and form not in forms:
+                forms.append(form)
     return forms
 
 
-# Rows a purge keeps by design, with the columns that hold their own text. A
-# single word found in such a row is shared vocabulary; a hit in one of these
-# columns also names the row in a warning.
-_KEPT_TEXT_COLUMNS = {
-    "memory": ("content", "tags", "source_ref"),
-    "evidence": ("excerpt", "ref_path"),
-    "entity": ("canonical_name",),
-    "entity_alias": ("alias_norm",),
-    "belief_head": ("content", "topic_identity"),
-}
-_INDEXED_COLUMNS = ("content", "tags", "namespace")  # of memory, by memory_fts
-# Tables that hold only ids, timestamps, namespaces and fixed words.
-_KEPT_ID_TABLES = frozenset({
-    "memory_link", "memory_entity", "memory_evidence", "memory_expiry",
-    "memory_occurrence", "memory_content_norm_dirty", "episode",
-    "episode_memory", "episode_evidence", "belief_head_source",
-    "belief_head_evidence", "contradiction_authority", "applied_ops",
-    "purged_id"})
-# Every other table, known or unknown, can hold a copy of purged text
-# (procedures, receipts, training captures, ...): a hit there is residue.
+def _byte_hits(path: Path, forms: dict[str, list[str]]) -> dict[str, int]:
+    """Occurrences per needle in the raw file, ASCII case ignored."""
+    if not path.exists():
+        return {}
+    data = path.read_bytes().lower()
+    counts = {n: sum(data.count(form.encode("utf-8").lower())
+                     for form in texts) for n, texts in forms.items()}
+    return {n: count for n, count in counts.items() if count}
 
 
-def _locate_hits(store_path: Path, hits: dict[str, list[bytes]]
-                 ) -> tuple[dict[str, dict[str, bool]], set[str],
-                               dict[str, dict[str, None]]]:
-    """Find the store cells behind the byte hits of a compacted store.
+class _CellSearch:
+    """Search every cell of a compacted store in one pass.
 
-    Returns ``({needle: {place: kept}}, needles in the schema text,
-    {needle: rows that quote it})``. ``kept`` is False for a place that a
-    purge must leave clean. A search index term is kept only while an indexed
-    column of a memory row still holds the word."""
-    places: dict[str, dict[str, bool]] = {n: {} for n in hits}
-    quoting: dict[str, dict[str, None]] = {n: {} for n in hits}
-    in_index: set[str] = set()
-    indexed: set[str] = set()
-    conn = sqlite3.connect(str(store_path), timeout=30.0)
-    try:
-        conn.text_factory = bytes
-        tables = [(name.decode("utf-8"), sql or b"") for name, sql in
-                  conn.execute("SELECT name, sql FROM sqlite_schema "
-                               "WHERE type='table'")]
-        schema = b" ".join(
-            cell for row in conn.execute("SELECT * FROM sqlite_schema")
-            for cell in row if isinstance(cell, bytes)).lower()
-        for table, sql in tables:
-            if sql.upper().startswith(b"CREATE VIRTUAL"):
-                continue  # its shadow tables hold the bytes
-            rows = conn.execute(
-                'SELECT * FROM "%s"' % table.replace('"', '""'))
-            names = [c[0] for c in rows.description]
-            id_at = names.index("id") if "id" in names else None
-            text_columns = _KEPT_TEXT_COLUMNS.get(table, ())
-            for row in rows:
-                data = {name: cell.lower() for name, cell in zip(names, row)
-                        if isinstance(cell, bytes)}
-                for needle, forms in hits.items():
-                    columns = [name for name, cell in data.items()
-                               if any(form in cell for form in forms)]
-                    if not columns:
-                        continue
-                    if table.startswith("memory_fts_"):
-                        in_index.add(needle)
-                        continue
-                    if table == "memory" and any(
-                            name in _INDEXED_COLUMNS for name in columns):
-                        indexed.add(needle)
-                    place = "row" if table == "memory" else table
-                    if id_at is not None and isinstance(row[id_at], bytes):
-                        place += " " + row[id_at].decode("utf-8", "replace")
-                    # Fixed meta keys (schema_version, last_backup, ...) hold
-                    # store bookkeeping; "family:<id>" keys can hold text.
-                    kept = (bool(text_columns) or table in _KEPT_ID_TABLES
-                            or (table == "meta"
-                                and b":" not in (row[0] or b":")))
-                    places[needle][place] = (
-                        kept and places[needle].get(place, True))
-                    if any(name in text_columns for name in columns):
-                        quoting[needle][place] = None
-    finally:
-        conn.close()
-    for needle in in_index:
-        places[needle]["search index"] = needle in indexed
-    in_schema = {n for n, forms in hits.items()
-                 if any(form in schema for form in forms)}
-    return places, in_schema, quoting
+    The raw file is not enough: a long cell continues on overflow pages, so
+    its text is not contiguous there."""
+
+    _CHUNK = 8_000_000
+
+    def __init__(self, forms: dict[str, list[str]], excusable: _Excusable):
+        self.words = excusable.words
+        self.pairs = excusable.pairs
+        self.strict = {n: [_fold(form) for form in texts]
+                       for n, texts in forms.items() if n not in self.words}
+        # needle -> {place: condition 3 holds there}
+        self.places: dict[str, dict[str, bool]] = {n: {} for n in forms}
+        self.copies: dict[str, None] = {}  # places that break condition 4
+        self._after: dict[str, list[str]] = {}
+        self._before: dict[str, list[str]] = {}
+        for first, second in excusable.pairs:
+            self._after.setdefault(first, []).append(second)
+            self._before.setdefault(second, []).append(first)
+        self._inside: dict[str, tuple[str, ...]] = {}
+        self._names = [form for texts in self.strict.values()
+                       for form in texts] + list(self.words.values())
+        self._live_terms: dict[tuple[int, str], set[str]] = {}
+
+    def run(self, store_path: Path) -> None:
+        conn = sqlite3.connect(str(store_path), timeout=30.0)
+        try:
+            conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            schema = conn.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema").fetchall()
+            for kind, name, _, sql in schema:
+                # The cells of a virtual table are in its shadow tables.
+                if kind == "table" and not (sql or "").upper().startswith(
+                        "CREATE VIRTUAL"):
+                    self._table(conn, name)
+            text = _fold(" ".join(cell or "" for row in schema for cell in row))
+            for n, word in self.words.items():
+                if word in text:
+                    self.places[n]["schema text"] = True
+            if any(name == "memory_fts" for _, name, _, _ in schema):
+                self._index(conn)
+        finally:
+            conn.close()
+
+    def _needles_in(self, word: str) -> tuple[str, ...]:
+        found = self._inside.get(word)
+        if found is None:
+            found = self._inside[word] = tuple(
+                n for n, w in self.words.items() if w in word)
+        return found
+
+    def _table(self, conn: sqlite3.Connection, table: str) -> None:
+        in_index = table.startswith("memory_fts_")
+        rows = conn.execute('SELECT %s FROM "%s"' % (
+            "rowid, *" if table == "memory" else "*",
+            table.replace('"', '""')))
+        names = [c[0] for c in rows.description]
+        label, id_column = _ROW_LABELS.get(table, ("", ""))
+        id_at = names.index(id_column) if id_column in names else None
+        cells: list[str] = []
+        owners: list[tuple[str, Any]] = []
+        size = 0
+        for row in rows:
+            row_id = row[id_at] if id_at is not None else None
+            for column, cell in zip(names, row):
+                if isinstance(cell, bytes):
+                    cell = cell.decode("utf-8", "replace")
+                elif not isinstance(cell, str):
+                    continue
+                text = _fold(cell)
+                cells.append(text)
+                owners.append((column, row_id))
+                size += len(text) + 1
+                # Index terms are sorted: their order is not a text.
+                if self.words and not in_index:
+                    self._cell(table, label, column, row, row_id, text)
+            if size > self._CHUNK:
+                self._strict(table, label, cells, owners)
+                cells, owners, size = [], [], 0
+        self._strict(table, label, cells, owners)
+
+    def _cell(self, table, label, column, row, row_id, text) -> None:
+        holds: set[str] = set()
+        copied = False
+        for view in _views(text):
+            words = _WORD_RE.findall(view)
+            here: set[str] = set()
+            for word in set(words):
+                here.update(self._needles_in(word))
+            copied = (copied or not self.pairs.isdisjoint(_pairs(words))
+                      or bool(here) and self._is_cut_pair(words))
+            holds |= here
+        if copied:
+            self.copies[self._place(table, label, column, row_id)] = None
+        if not holds:
+            return
+        if table == "meta" and column == "key" and row[0] in _FIXED_META_KEYS:
+            place, kept = "meta.key column", True
+        elif column in _KEPT_VOCABULARY.get(table, ()):
+            place, kept = "%s.%s column" % (table, column), True
+        else:
+            kept = column in _KEPT_TEXT.get(table, ())
+            place = self._place(table, label, "" if kept else column, row_id)
+        for n in holds:
+            self.places[n][place] = kept and self.places[n].get(place, True)
+        if table == "memory" and column in ("content", "tags", "namespace"):
+            self._live_terms[(row[0], column)] = {
+                term for term in _index_terms(text)
+                if any(_plain(self.words[n]) in term for n in holds)}
+
+    def _is_cut_pair(self, words: list[str]) -> bool:
+        """A copy that was cut off inside its second or its first word."""
+        return len(words) > 1 and (
+            any(b.startswith(words[-1])
+                for b in self._after.get(words[-2], ()))
+            or any(a.endswith(words[0])
+                   for a in self._before.get(words[1], ())))
+
+    def _strict(self, table, label, cells, owners) -> None:
+        """Whole texts, and words that cannot be excused."""
+        joined = "\0".join(cells)
+        starts: list[int] = []
+        for n, texts in self.strict.items():
+            for form in texts:
+                at = joined.find(form)
+                if at < 0:
+                    continue
+                if not starts:
+                    starts = [0, *itertools.accumulate(
+                        len(cell) + 1 for cell in cells)]
+                column, row_id = owners[bisect.bisect_right(starts, at) - 1]
+                self.places[n][self._place(
+                    table, label, column, row_id)] = False
+        if table.startswith("memory_fts_"):
+            for n, word in self.words.items():
+                if word in joined:
+                    self.places[n].setdefault("search index", False)
+
+    def _index(self, conn: sqlite3.Connection) -> None:
+        """An index term is excused only when it is a whole term of the live
+        memory cell that the index names for it."""
+        if not self.words:
+            return
+        plain = {n: _plain(word) for n, word in self.words.items()}
+        for name, kind in (("purge_terms", "row"), ("purge_uses", "instance")):
+            conn.execute("CREATE VIRTUAL TABLE temp.%s USING "
+                         "fts5vocab(main, memory_fts, %s)" % (name, kind))
+        verdict: dict[str, bool] = {}
+        for (term,) in conn.execute("SELECT term FROM purge_terms").fetchall():
+            holds = [n for n, word in plain.items() if word in term]
+            if not holds:
+                continue
+            live = all(term in self._live_terms.get((doc, column), ())
+                       for doc, column in conn.execute(
+                           "SELECT DISTINCT doc, col FROM purge_uses "
+                           "WHERE term=?", (term,)))
+            for n in holds:
+                verdict[n] = verdict.get(n, True) and live
+        for n, live in verdict.items():
+            self.places[n]["search index"] = live
+
+    def _place(self, table, label, column, row_id) -> str:
+        """Name a place without echoing purged text."""
+        if not label:
+            place = "table %s" % table
+            return ("a table whose name is withheld"
+                    if any(name in _fold(table) for name in self._names)
+                    else place)
+        shown = str(row_id)
+        if (not _ROW_ID_RE.fullmatch(shown)
+                or any(name in _fold(shown) for name in self._names)):
+            shown = "(id withheld)"
+        return "%s %s%s" % (label, shown,
+                            ", column %s" % column if column else "")
+
+
+def _plain(text: str) -> str:
+    """Lower case without diacritics, as the search index stores its terms."""
+    return "".join(ch for ch in unicodedata.normalize("NFD", text.lower())
+                   if unicodedata.category(ch) != "Mn")
+
+
+def _index_terms(text: str) -> set[str]:
+    return set(_WORD_RE.findall(_plain(text)))
 
 
 def _scan_page_artifacts(pages_root: Path, needles: list[str]) -> bool:
@@ -943,15 +1183,13 @@ def _preflight_pages_clean(conn: sqlite3.Connection, requested: list[str], data_
 
 def compact_and_verify(
         store_path: Path, needles: list[str],
-        shared_words: frozenset[str] = frozenset(),
-) -> tuple[dict[str, int], dict[str, list[str]], list[str]]:
-    """optimize -> VACUUM -> checkpoint (busy flag checked) -> byte-verify.
+        excusable: _Excusable = _NOTHING,
+) -> tuple[dict[str, int], list[str], list[str]]:
+    """optimize -> VACUUM -> checkpoint (busy flag checked) -> verify.
 
-    Returns the residue counts, the places that hold each residue, and the
-    kept rows that explain a shared word. A hit is residue unless the needle
-    is in ``shared_words``, every cell that holds it is kept by design, and
-    at least one such cell (or the schema text) exists. A hit that no cell
-    explains is residue too."""
+    Returns the residue counts, the places that hold residue (the certain ones
+    first), and the places that explain an excused word. The caller must print
+    the last."""
 
     def _open():
         c = sqlite3.connect(str(store_path), timeout=30.0)
@@ -986,37 +1224,37 @@ def compact_and_verify(
     finally:
         c.close()
 
-    forms = {n: [n.encode("utf-8").lower()] if n in shared_words
-             else _whole_text_forms(n) for n in needles}
+    if not needles:
+        return {}, [], []
+    forms = {n: [n] if n in excusable.words else _whole_text_forms(n)
+             for n in needles}
+    in_file = _byte_hits(store_path, forms)
+    in_wal = _byte_hits(Path(str(store_path) + "-wal"), forms)
+    search = _CellSearch(forms, excusable)
+    search.run(store_path)
     residue: dict[str, int] = {}
-    in_wal: set[str] = set()
-    wal = Path(str(store_path) + "-wal")
-    for name in (store_path, wal):
-        if not name.exists():
-            continue
-        data = name.read_bytes().lower()
-        for n in needles:
-            c = sum(data.count(form) for form in forms[n])
-            if c:
-                residue[n] = residue.get(n, 0) + c
-                if name == wal:
-                    in_wal.add(n)
-    if not residue:
-        return {}, {}, []
-    places, in_schema, quoting = _locate_hits(
-        store_path, {n: forms[n] for n in residue})
+    stray: dict[str, None] = {}
+    copies: dict[str, None] = {}
+    kept: dict[str, None] = {}
     explaining: dict[str, None] = {}
-    for n in list(residue):
-        if (n in shared_words and n not in in_wal
-                and (places[n] or n in in_schema) and all(places[n].values())):
-            del residue[n]
-            explaining.update(quoting[n])
-    found = {}
-    for n in residue:
-        stray = [place for place, kept in places[n].items() if not kept]
-        found[n] = (stray or list(places[n])
-                    or [(wal if n in in_wal else store_path).name])
-    return residue, found, list(explaining)
+    for n in needles:
+        places = search.places[n]
+        if n not in in_file and n not in in_wal and not places:
+            continue
+        # An unexplained byte hit has no place, and is residue.
+        if (n in excusable.words and places and all(places.values())
+                and n not in in_wal and not search.copies):
+            explaining.update(dict.fromkeys(places))
+            continue
+        residue[n] = max(in_file.get(n, 0) + in_wal.get(n, 0), 1)
+        for place, is_kept in places.items():
+            (kept if is_kept else stray)[place] = None
+        if n in in_wal or not places:
+            stray[store_path.name + ("-wal" if n in in_wal else "")] = None
+        if n in excusable.words:
+            copies.update(search.copies)
+    explaining.pop("search index", None)  # its live rows are listed
+    return residue, list({**stray, **copies, **kept}), list(explaining)
 
 
 # --------------------------------------------------------------------------
@@ -1489,14 +1727,16 @@ def _verify_needle_variants(needle: str) -> list[bytes]:
     return out
 
 
-def _sidecar_text(raw: bytes) -> tuple[str, str] | None:
-    """The folded (field names, values) of a JSON or JSON Lines sidecar, or
-    None when the file is not such a document."""
+def _sidecar_text(raw: bytes) -> tuple[str, list[str]] | None:
+    """The folded (known field names, everything else) of a JSON or JSON
+    Lines sidecar, or None when the file is not such a document."""
     names: list[str] = []
+    rest: list[str] = []
 
     def pairs(items):
         # Not a dict: a repeated name must not hide the first value.
-        names.extend(name for name, _ in items)
+        for name, _ in items:
+            (names if name in _SIDECAR_FIELDS else rest).append(_fold(name))
         return [value for _, value in items]
 
     try:
@@ -1504,26 +1744,38 @@ def _sidecar_text(raw: bytes) -> tuple[str, str] | None:
         try:
             stack = [json.loads(text, object_pairs_hook=pairs)]
         except ValueError:
+            names.clear()
+            rest.clear()
             stack = [json.loads(line, object_pairs_hook=pairs)
                      for line in text.splitlines() if line.strip()]
     except (ValueError, RecursionError):
         return None
-    values: list[str] = []
     while stack:
         item = stack.pop()
         if isinstance(item, list):
             stack.extend(item)
         else:
-            values.append(str(item))
-    return _ascii_fold("\n".join(names)), _ascii_fold("\n".join(values))
+            rest.append(_fold(str(item)))
+    return "\n".join(names), rest
+
+
+def _only_a_field_name(word: str, text: tuple[str, list[str]] | None,
+                       pairs: frozenset[tuple[str, str]]) -> bool:
+    if text is None or word not in text[0]:
+        return False
+    views = [view for item in text[1] for view in _views(item)]
+    return not any(
+        word in view or not pairs.isdisjoint(_pairs(_WORD_RE.findall(view)))
+        for view in views)
 
 
 def _verify_ledgers_clean(
         data_dir: Path, needles: list[str],
-        shared_words: frozenset[str] = frozenset()) -> dict[str, int]:
-    """Count needle bytes per delivery-state file. A shared word that a FIELD
-    NAME of the sidecar holds ("citation" in "citations") and no value holds
-    is the client's own vocabulary, not purged text (issue #711)."""
+        excusable: _Excusable = _NOTHING,
+        excused: list[str] | None = None) -> dict[str, int]:
+    """Count needle bytes per delivery-state file. An excusable word that only
+    a known FIELD NAME holds ("citation" in "citations") is the client's own
+    vocabulary (issue #711); ``excused`` then receives a note to print."""
     residue: dict[str, int] = {}
     ops = data_dir / "ops"
     if not ops.is_dir():
@@ -1540,11 +1792,12 @@ def _verify_ledgers_clean(
             hits = [(n, c) for n, v in variants
                     if (c := data.count(v.lower()))]
             text = (_sidecar_text(raw)
-                    if any(n in shared_words for n, _ in hits) else None)
+                    if any(n in excusable.words for n, _ in hits) else None)
             for n, c in hits:
-                word = _ascii_fold(n)
-                if (n in shared_words and text is not None
-                        and word in text[0] and word not in text[1]):
+                if n in excusable.words and _only_a_field_name(
+                        excusable.words[n], text, excusable.pairs):
+                    if excused is not None:
+                        excused.append("sidecar field names")
                     continue
                 residue[str(path.name)] = residue.get(str(path.name), 0) + c
     return residue
@@ -1667,8 +1920,8 @@ def _scrub_snapshot(path: Path, chain: list[str],
     finally:
         conn.close()
 
-    residue, _, _ = compact_and_verify(
-        path, local_needles, _shared_word_needles(local_needles, contents))
+    residue, places, explaining = compact_and_verify(
+        path, local_needles, _excusable(local_needles, contents))
     conn = sqlite3.connect(str(path), timeout=30.0)
     try:
         integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
@@ -1679,12 +1932,17 @@ def _scrub_snapshot(path: Path, chain: list[str],
             "snapshot %s integrity_check=%s after scrub" % (path.name, integrity))
     if residue:
         raise RuntimeError(
-            "snapshot %s holds %d needle byte(s) after scrub" % (
-                path.name, sum(residue.values())))
+            "snapshot %s holds %d needle byte(s) after scrub, found in: %s" % (
+                path.name, sum(residue.values()), _capped(places)))
     if applied is None:
         return {"snapshot": path.name, "status": "compacted",
                 "detail": "integrity ok; no purged row present, so the text "
                           "was not searched for"}
+    if explaining:
+        return {"snapshot": path.name, "status": "scrubbed",
+                "detail": "integrity ok; WARNING - single words of the purged "
+                          "text are also in kept text: %s"
+                          % _capped(explaining)}
     return {"snapshot": path.name, "status": "scrubbed",
             "detail": "integrity ok, no residue"}
 
@@ -1736,14 +1994,35 @@ def _check_restore_artifacts(
     return status
 
 
+def _capped(places) -> str:
+    """At most _MAX_LISTED places, and how many more there are."""
+    places = list(places)
+    more = len(places) - _MAX_LISTED
+    return ", ".join(_esc(p) for p in places[:_MAX_LISTED]) + (
+        " and %d more" % more if more > 0 else "")
+
+
+def _why(exc: Exception) -> str:
+    """The text of an unexpected exception can quote what it failed on."""
+    if isinstance(exc, (sqlite3.Error, OSError, RuntimeError, ValueError)):
+        return _esc(exc)
+    return type(exc).__name__
+
+
 def _print_warnings(warnings: list[str], stream) -> None:
-    for w in warnings[:20]:
+    own = [w for w in warnings if w.endswith(_STORE_WORDS)]
+    rows = [w for w in warnings if not w.endswith(_STORE_WORDS)]
+    for w in rows[:_MAX_LISTED]:
         print("[zmem] purge: WARNING - surviving %s still quotes "
               "purged-content tokens (kept by design; remove it too "
               "if that is not intended)" % w, file=stream)
-    if len(warnings) > 20:
-        print("[zmem] purge: WARNING - %d more: %s" % (
-            len(warnings) - 20, ", ".join(warnings[20:])), file=stream)
+    if len(rows) > _MAX_LISTED:
+        print("[zmem] purge: WARNING - %d more surviving row(s) still quote "
+              "purged-content tokens" % (len(rows) - _MAX_LISTED), file=stream)
+    if own:
+        print("[zmem] purge: WARNING - single words of the purged text are "
+              "also in the store's own words or namespaces: %s"
+              % ", ".join(own), file=stream)
 
 
 def _report_failures(failures: list[tuple[int, str]]) -> int:
@@ -1751,10 +2030,11 @@ def _report_failures(failures: list[tuple[int, str]]) -> int:
     for _, message in failures:
         print("[zmem] purge FAILED: %s" % message, file=sys.stderr)
     print("[zmem] purge: every other clean-up step ran. Fix what is named "
-          "above, then run the same command again: it repeats the clean-up "
-          "steps. Keep the ids in the purged_id deny-list, because a run "
-          "without them is refused as an unknown id. The second run no longer "
-          "has the text, so it can NOT search the live store for it again",
+          "above, then run the same command again to repeat the clean-up "
+          "steps. Keep the ids in the purged_id deny-list: a run without them "
+          "is refused as an unknown id. The second run no longer has the text, "
+          "so it does NOT search the live store: its exit 0 does not show that "
+          "the places named above are clean. Check them yourself",
           file=sys.stderr)
     return failures[0][0]
 
@@ -1928,10 +2208,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             retry_run_ids = _same_run_ids(conn, retry_ids) if retry_ids else []
             namespaces = _touched_namespaces(conn, res)
             if len(namespaces) > 1:
-                print("[zmem] purge: removes %d row(s) and touches %d "
+                print("[zmem] purge: will remove %d row(s) (%s) and touch %d "
                       "namespaces: %s" % (
-                          len(res["chain"]), len(namespaces),
-                          ", ".join(_esc(n) for n in namespaces)),
+                          len(res["chain"]), _capped(res["chain"]),
+                          len(namespaces), _capped(namespaces)),
                       file=sys.stderr)
             if res["chain"]:
                 try:
@@ -1957,51 +2237,57 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
 
             affected_procedures = set(applied["chain"]) | set(retry_ids)
             affected_procedures.update(item["summary_id"] for item in applied["summary_deletes"])
-            for memory_id in sorted(affected_procedures):
-                procedure_cli.reconcile_after_source_change(conn, memory_id)
-            contents = _purged_contents(applied)
             # From here on the deletion is committed: record a failure and go
             # on. Only this run still knows the text to search for.
             failures: list[tuple[int, str]] = []
+            for memory_id in sorted(affected_procedures):
+                try:
+                    done = procedure_cli.reconcile_after_source_change(
+                        conn, memory_id)
+                    why = "see above"
+                except Exception as e:  # noqa: BLE001 - reported below
+                    conn.rollback()
+                    done, why = False, _why(e)
+                if done is False:
+                    failures.append((6, "the installed procedures of %s were "
+                                     "not retired (%s); their files can still "
+                                     "hold the text" % (memory_id, why)))
+            contents = _purged_contents(applied)
             try:
                 needles = _needles(conn, applied)
-            except (sqlite3.Error, ValueError) as e:
+            except Exception as e:  # noqa: BLE001 - reported below
                 needles = sorted(contents)
                 failures.append((6, "could not list the words to search for "
                                  "(%s); only whole texts were searched"
-                                 % _esc(e)))
+                                 % _why(e)))
             applied["retry_ids"] = retry_ids
         finally:
             conn.close()
 
-        shared_words = _shared_word_needles(needles, contents)
         explaining: list[str] = []
+        excusable = _NOTHING
+        residue: dict[str, int] = {}
         try:
+            excusable = _excusable(needles, contents)
             residue, residue_places, explaining = compact_and_verify(
-                STORE_PATH, needles, shared_words)
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
-            residue = {}
+                STORE_PATH, needles, excusable)
+        except Exception as e:  # noqa: BLE001 - reported below
             failures.append((6, "compaction step failed (%s); the purge is "
                              "incomplete - do NOT assume the content is gone"
-                             % _esc(e)))
+                             % _why(e)))
         if residue:
             worst_n, worst_count = max(residue.items(), key=lambda kv: kv[1])
-            found_in = list(dict.fromkeys(
-                place for places in residue_places.values()
-                for place in places))
             # F-266-9: exit 5 is a routine outcome, and hooked sessions
             # re-capture tool text — never echo the needle plaintext; report
             # its length and a sha256 prefix so the operator can correlate.
             failures.append((5, "%s still holds %d copy(ies) of purged "
                              "content (needle: %d chars, sha256 %s; %d "
-                             "needle(s) in all), found in: %s%s - do NOT "
+                             "needle(s) in all), found in: %s - do NOT "
                              "assume it is gone" % (
                                  STORE_PATH.name, worst_count, len(worst_n),
                                  hashlib.sha256(
                                      worst_n.encode("utf-8")).hexdigest()[:16],
-                                 len(residue),
-                                 ", ".join(_esc(p) for p in found_in[:5]),
-                                 " ..." if len(found_in) > 5 else "")))
+                                 len(residue), _capped(residue_places))))
 
         data_dir = STORE_PATH.parent
         drop_ids = set(applied["chain"])
@@ -2032,21 +2318,23 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     try:
                         more = scrub_ledgers(data_dir, drop_ids, needles)
                         led = {k: led.get(k, 0) + more.get(k, 0) for k in led}
-                    except (OSError, ValueError, RuntimeError) as e:
+                    except Exception as e:  # noqa: BLE001 - reported below
                         scrub_error = e
                     # Verify even after a failed scrub: report both.
+                    in_fields: list[str] = []
                     lres = _verify_ledgers_clean(
-                        data_dir, needles, shared_words)
+                        data_dir, needles, excusable, in_fields)
                     if not lres:
                         break
-        except (OSError, ValueError, RuntimeError) as e:
+                explaining += in_fields
+        except Exception as e:  # noqa: BLE001 - reported below
             failures.append((5, "ledger scrub failed (%s); the purge is "
                              "incomplete - inspect <data>/ops before "
-                             "re-running" % _esc(e)))
+                             "re-running" % _why(e)))
         if scrub_error is not None:
             failures.append((5, "ledger scrub failed (%s); the purge is "
                              "incomplete - inspect <data>/ops before "
-                             "re-running" % _esc(scrub_error)))
+                             "re-running" % _why(scrub_error)))
         if lres:
             failures.append((5, "ledger residue remains: %s" % ", ".join(
                 "%s=%d" % (_esc(name), count)
@@ -2071,10 +2359,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     snapshots.append(_scrub_snapshot(
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids)))
-                except (sqlite3.Error, OSError, RuntimeError,
-                        ValueError) as e:
+                except Exception as e:  # noqa: BLE001 - reported below
                     failures.append((6, "backup scrub failed (%s: %s)" % (
-                        _esc(snap.name), _esc(e))))
+                        _esc(snap.name), _why(e))))
             # F-016: an ALIASED snapshot was refused, so its content is
             # NOT verified free of the purged content. The flag's
             # contract is completeness, so the purge reports the
@@ -2110,14 +2397,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         # Round-3: sanctioned survivors outside the memory table (kept
         # evidence excerpts, kept entity/alias names) may carry the needle by
         # design (AC4/AC5 negative controls); say so instead of silence. So
-        # may a row that explained a shared word, and any row that holds a
+        # may a row that explains an excused word, and any row that holds a
         # purged credential as a whole word (which is never a needle).
         # A failed run prints them too: only this run still has the words.
         needle_tok = set()
         for n in needles:
             needle_tok |= _tokens(n)
-        credential_tok = {w.lower() for w in _credential_words(contents)
-                          if len(w) >= _MIN_TOKEN_LEN}
         warnings: list[str] = list(explaining)
         for s in applied["successor_updates"]:
             if s["id"] in set(applied["chain"]):
@@ -2125,6 +2410,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             if _tokens(s.get("content") or "") & needle_tok:
                 warnings.append("row " + s["id"])
         try:
+            credential_tok = {w.lower() for w in _credential_words(contents)}
             conn2 = schema_mod.connect()
             try:
                 for table, column, label, words in (
@@ -2141,9 +2427,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                             warnings.append(label + r[0])
             finally:
                 conn2.close()
-        except (sqlite3.Error, OSError, ValueError, RuntimeError) as e:
+        except Exception as e:  # noqa: BLE001 - reported below
             failures.append((5, "could not list the kept rows that still "
-                             "quote the purged words (%s)" % _esc(e)))
+                             "quote the purged words (%s)" % _why(e)))
         warnings = list(dict.fromkeys(warnings))
         if failures:
             _print_warnings(warnings, sys.stderr)
@@ -2168,7 +2454,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             "meta_scrubs": len(applied["meta_scrubs"]),
             "ledger": led,
             "snapshots": snapshots,
-            "survivors_still_quoting": warnings,
+            "survivors_still_quoting": warnings[:_MAX_JSON_LISTED],
+            "survivors_still_quoting_count": len(warnings),
         }
         if artifact_status:
             payload["backup_scrub_exit_code"] = artifact_status
@@ -2198,7 +2485,13 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             else:
                 print("[zmem] purge: removed %d row(s): %s" % (
                     len(applied["chain"]), ", ".join(applied["chain"])))
-                print("[zmem] purge: store compacted and byte-verified clean")
+                if explaining:
+                    print("[zmem] purge: store compacted; no copy of the "
+                          "purged text found, but single words of it are also "
+                          "in kept text (see the WARNING lines)")
+                else:
+                    print("[zmem] purge: store compacted and byte-verified "
+                          "clean")
                 if retry_ids:
                     print("[zmem] purge: note: deny-listed id(s) %s rode "
                           "along; their live residue is not re-scanned in "
