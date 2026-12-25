@@ -2039,6 +2039,21 @@ _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
     r"^\.\.$|/\.\./|\\\.\.\\",
 ))
 _EVIDENCE_SCAN_CHARS = 4000
+_strip_terminal_codes = None
+
+
+def _load_strip_terminal_codes():
+    """The store checkout's ``strip_terminal_codes``, cached (issue #699)."""
+    global _strip_terminal_codes
+    if _strip_terminal_codes is None:
+        saved_path = sys.path[:]
+        sys.path.insert(0, str(_resolve_store_py().parent))
+        try:
+            from redaction import strip_terminal_codes  # noqa: PLC0415
+            _strip_terminal_codes = strip_terminal_codes
+        finally:
+            sys.path[:] = saved_path
+    return _strip_terminal_codes
 
 
 def _path_free_evidence(value: object) -> str:
@@ -2048,6 +2063,12 @@ def _path_free_evidence(value: object) -> str:
     Call this before the length cap, which can cut a path in two.
     """
     text = str(value)[:_EVIDENCE_SCAN_CHARS]
+    try:
+        text = _load_strip_terminal_codes()(text)
+    except (Exception, SystemExit) as exc:
+        # An older store checkout. Without this step a path can stay hidden.
+        logger.warning("stop evidence text withheld: %s", type(exc).__name__)
+        return "[REDACTED_PATH]"
     # JSON doubles a backslash and can escape a slash.
     plain = re.sub(r"\\([\\/])", r"\1", text)
     if any(pattern.search(text) or pattern.search(plain)

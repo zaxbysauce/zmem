@@ -15,3 +15,11 @@ export function noteRegistryFailure(sessionId, detail = "") {
       + (detail ? " detail=" + safeField(detail, 64) : ""));
   } catch { /* fail-open */ }
 }
+
+export function noteCaptureRefusal(sessionId, reason) {
+  try {
+    console.error("[zmem] capture refused session="
+      + safeField(sessionId, 128) + " reason=" + safeField(reason, 64)
+      + "; set ZMEM_NAMESPACE to another project name");
+  } catch { /* fail-open */ }
+}

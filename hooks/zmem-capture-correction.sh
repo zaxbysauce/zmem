@@ -249,7 +249,7 @@ else:
 # the launcher rewraps additionalContext per host. Only ack when the append actually
 # persisted — a failed write must not claim the candidate was captured.
 if _refused:
-    print(json.dumps({"additionalContext": "zmem: correction was not captured; the project namespace holds a credential. Remove it from the git remote URL."}))
+    print(json.dumps({"additionalContext": "zmem: correction was not captured; the project namespace looks like a credential. Rename the git remote or the folder, or save the text with store.py add --namespace."}))
 elif not _ok:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; retry after queue contention or capacity is resolved."}))
 elif locals().get("_result", {}).get("evicted_id") is not None:

@@ -405,6 +405,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)
 
+- In remote mode, corrections that you type now reach the shared hub, and
+  without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
+  or `ZMEM_CAPTURE_MODE=off` stores nothing there. Project names arrive
+  unchanged, and a name that looks like a credential is refused with a message.
+  Failure reports with a regular expression or a relative path are kept, while
+  a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
+  token is reported as `authorization_denied`, and Hermes remote mode from the
+  config file no longer writes local evidence. (#698, #699, #700, #701)
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after

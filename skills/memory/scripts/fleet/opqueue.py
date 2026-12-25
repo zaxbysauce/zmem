@@ -40,9 +40,9 @@ _LINE_CAP = 200
 # flush chunks to that limit so a large backlog drains instead of wedging.
 _FLUSH_CHUNK = 256
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
-NAMESPACE_REFUSAL = ("the namespace holds a credential; nothing was queued. "
-                     "Remove it from the git remote URL or name another "
-                     "namespace")
+NAMESPACE_REFUSAL = ("the namespace looks like a credential; nothing was "
+                     "queued. Give another namespace, for example with "
+                     "--namespace")
 
 # Bootstrap sibling imports (host.py, redaction.py) the same way broker.py
 # does, so `import fleet.opqueue` works standalone.

@@ -141,7 +141,8 @@ def main() -> int:
                 env=dict(os.environ), dedup_key=key, legacy_dedup_key=identity)
             if entry.get("status") == "rejected":
                 print(json.dumps({"ok": False, "retryable": False,
-                                  "reason": entry.get("error")}))
+                                  "reason": entry.get("error"),
+                                  "hint": "Set ZMEM_NAMESPACE to another project name."}))
                 return 0
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",

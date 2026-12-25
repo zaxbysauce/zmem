@@ -608,10 +608,36 @@ _QUOTED_PATH_RE = re.compile(
     rf'''(?P<quote>["'])(?P<path>(?:[A-Za-z]:[\\/][^\r\n"']+|\\\\[^\s\\"']+\\[^\\\r\n"']+(?:\\[^\r\n"']+)*|/(?:{_POSIX_ROOTS})(?=/|\s|"|'|<|>|$)[^\r\n"']*))(?P=quote)'''
 )
 
+# Terminal codes: CSI (color, cursor), OSC (title, hyperlink) and the short ESC
+# forms, also as escaped text, and a CSI color that lost its ESC before a path.
+_TERMINAL_CODE_RE = re.compile(
+    r"(?:(?:\x1b|\\x1[bB]|\\u001[bB]|\\033)(?:"
+    r"\[(?:[0-?]+[ -.]*(?:[@-\[\]-~]|(?=[\\/]))|[@-\[\]-~](?!:[\\/]))"
+    r"|\][^\\\x07\x1b\x9c]*(?:\x07|\x9c|\\x07|\\u0007"
+    r"|(?:\x1b|\\x1[bB]|\\u001[bB]|\\033)\\{1,2}))"
+    r"|\x1b[ -.]{0,3}[0-Z^-~](?!:[\\/])"
+    r"|\x9b[0-?]*[ -.]*[@-\[\]-~]"
+    r"|\[[0-9;]{1,20}m(?=\[[0-9;]|[\\/]|[A-Za-z]:[\\/]))++")
+
+
+def strip_terminal_codes(text: str) -> str:
+    """Remove terminal codes, which hide a path or a token from a pattern.
+
+    In ``ESC[4m/srv/x`` the letter ``m`` stands before the slash (issue #699).
+    """
+    def separator(match: re.Match[str]) -> str:
+        # The path after a code must not join the word before the code.
+        whole, start, end = match.string, match.start(), match.end()
+        if whole[end:end + 1] == "\\":
+            return "" if whole[start - 1:start] == ":" else " "
+        return " " if re.match(r"/|[A-Za-z]:[\\/]", whole[end:end + 3]) else ""
+
+    return _TERMINAL_CODE_RE.sub(separator, text)
+
 
 def redact_training_text(value: str) -> tuple[str, int]:
     """Apply secret, email, and filesystem path redaction for training data."""
-    redacted, count = redact_secret_like_text(value)
+    redacted, count = redact_secret_like_text(strip_terminal_codes(value))
     def replace_quoted(match: re.Match[str]) -> str:
         return f"{match.group('quote')}[REDACTED_PATH]{match.group('quote')}"
 

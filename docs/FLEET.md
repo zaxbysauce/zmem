@@ -348,10 +348,12 @@ AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
 never opens a client-supplied path. It refuses the call when the namespace,
 session ID or agent ID is path-shaped. When the tool or error text of a detail
 still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
-place of that whole text and keeps the rest of the report (issue #699). This is
-a pattern check. Common regular expressions, escaped line breaks and relative
-paths stay as they are, but a text that can be both counts as a path (for
-example `/help` or `\server`). Known gaps, which stay in the text, include:
+place of that whole text and keeps the rest of the report (issue #699). Terminal
+codes (color, cursor, hyperlink) are removed first, on the client and on the
+hub. This is a pattern check. Common regular expressions, escaped line breaks
+and relative paths stay as they are, but a text that can be both counts as a
+path (for example `/help` or `\server`). Known gaps, which stay in the text,
+include:
 
 - a route after an HTTP method that is really a path (`GET /data/x`);
 - a slash path directly after `*`, and one directly after `<`, `@` or `#`
@@ -374,8 +376,13 @@ Disclosed divergences from the local path (all deliberate):
   The hook then writes nothing, on this machine or on the hub. The DeepSeek
   capture entry (corrections and failures) has the same rule. Operations that
   are already in the queue are still sent. The hub stores the namespace exactly
-  as the client named it. A namespace that holds a credential is refused with a
-  message, and nothing is written. `capture-failure` and `convention-capture`
+  as the client named it. A namespace that looks like a credential is refused,
+  and nothing is written. An ordinary name can have that shape too (`sk-` and 20
+  or more characters). The hook shows a message, the CLI exits 2, and DeepSeek
+  writes one stderr line per session and sets `lastCaptureResult`. The way out is
+  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
+  git remote or folder name for the hook, which does not read a
+  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
   keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps

@@ -14,6 +14,7 @@ import { registerTools, TOOL_SPECS } from "./tools.mjs";
 import { noteRegistryFailure } from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome } from "./capture.mjs";
 import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
+import { noteCaptureRefusal } from "./diagnostics.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
 const COMPACTION_EVENTS = new Set(["compaction/start", "compaction/end",
@@ -100,6 +101,18 @@ export function plugin(ctx, config = {}) {
     if (typeof result.op_id === "string") status.op_id = result.op_id;
     if (typeof result.evicted_id === "string") status.evicted_id = result.evicted_id;
     state.lastCaptureResult = status;
+  };
+  const captureRefusalNoted = new Set();
+  const recordCaptureRefusal = (sid, result) => {
+    const reason = String(result.reason || "capture_refused").slice(0, 64);
+    state.lastCaptureResult = { ok: false, retryable: false, reason,
+      hint: String(result.hint || "").slice(0, 200) };
+    // A quoted example is an ordinary refusal and needs no line.
+    if (reason === "namespace_secret_like" && !captureRefusalNoted.has(sid)) {
+      captureRefusalNoted.add(sid);
+      noteCaptureRefusal(sid, reason);
+    }
+    writeState();
   };
   // Effective auto-retain (issue #375 AC2), mirroring retain.py's
   // _retention_enabled + _config_gate_value semantics: exact env "0"/"1"
@@ -256,6 +269,8 @@ export function plugin(ctx, config = {}) {
                 reason: String(r.result.reason || "capture_unavailable"),
                 hint: String(r.result.hint || "") };
               writeState();
+            } else if (r.result && r.result.ok === false) {
+              recordCaptureRefusal(sid, r.result);
             }
           }).catch(() => { /* fail-open */ });
         }
@@ -456,6 +471,8 @@ export function plugin(ctx, config = {}) {
           reason: String(r.result.reason || "capture_unavailable"),
           hint: String(r.result.hint || "") };
         writeState();
+      } else if (r.result && r.result.ok === false) {
+        recordCaptureRefusal(sid, r.result);
       }
     }).catch(() => { /* fail-open */ });
   });
