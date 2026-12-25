@@ -7095,18 +7095,18 @@ def _check_capture_receipts(resolved_store: Path) -> dict:
     Only untimed (legacy) receipts warn: they never age out. Time-stamped ones
     are retired when the total limit is reached.
     """
-    unavailable = _check(
-        "capture-receipts",
-        "skip",
-        "Store not available; skipped capture receipt headroom check.",
-    )
     conn = _open_store_ro(resolved_store)
     if conn is None:
-        return unavailable
+        return _check(
+            "capture-receipts",
+            "skip",
+            "Store not available; skipped capture receipt headroom check.",
+        )
     try:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='meta'").fetchone() is None:
-            return unavailable
+            return _check("capture-receipts", "skip",
+                          "No meta table; skipped capture receipt headroom check.")
         from storelib.capture_write import receipt_status
 
         status = receipt_status(conn)
