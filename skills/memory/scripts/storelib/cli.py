@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, StalePreparedEmbedding,
+                                         VectorPreparationUnavailable)
 
 import argparse
 import calendar
@@ -4071,6 +4072,14 @@ def _print_bounded_preview(conn, args, **kwargs):
     else:
         sys.stdout.write(data.decode("utf-8"))
     return 0
+
+
+def _exit_if_lease_denied(exc):
+    """Issue #731: a denied lease folder is permanent, so never say retry."""
+    if isinstance(exc, EmbeddingLeaseDenied):
+        print(f"[zmem] embedding_lease_denied: fix the permissions or ownership of "
+              f"{exc.path} ({type(exc.cause).__name__}: {exc.cause})", file=sys.stderr)
+        sys.exit(77)
 
 
 def main():
@@ -8355,7 +8364,8 @@ def main():
             except capture_write.AdmissionUnavailable:
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -8574,7 +8584,8 @@ def main():
                 else:
                     print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -9399,7 +9410,8 @@ def main():
                             allow_tombstones=args.allow_tombstones,
                             capture_mode=args.capture_mode,
                             trust_policy=_trust_policy)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
                 sys.exit(75)
             sys.exit(rc)
@@ -9438,7 +9450,8 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the entity-card "
                       "operation", file=sys.stderr)
                 sys.exit(75)
@@ -9534,7 +9547,8 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
                 sys.exit(75)
             except EpisodeError as exc:

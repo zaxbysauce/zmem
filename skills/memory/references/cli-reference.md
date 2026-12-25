@@ -122,6 +122,9 @@ explicit store snapshot:
 <interpreter> <doctor.py> --miss-rate --store <snapshot-store.sqlite> --miss-db <misses.sqlite> --miss-limit 25
 ```
 
+`capture-receipts` warns when receipts for operation IDs without a timestamp
+reach 80% of their limit. At the limit, new captures with such IDs are refused.
+
 Doctor can identify lexical fallback from missing dependencies or model files.
 When Doctor reports an unverified effective lane, run the deep embedding health
 check against the same store and runtime with `ZMEM_EMBEDDING_HEALTH_SHALLOW`
@@ -130,6 +133,12 @@ unset:
 ```sh
 <interpreter> <store.py> embedding-health --json
 ```
+
+A write that needs local inference takes a per-user lease in
+`~/.zmem-write-embedding-lease`. `vector_preparation_retry` with exit 75 means
+the lease was busy or inference failed; retry. `embedding_lease_denied` with
+exit 77 means a permission or ownership check refused that folder; a retry
+cannot succeed until you fix the folder named in the message.
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers

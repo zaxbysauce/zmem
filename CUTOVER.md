@@ -57,11 +57,11 @@ python skills/memory/scripts/doctor.py --project <repo> --format human
   UserPromptSubmit, PreToolUse `Bash|apply_patch`, PostToolUse
   `Edit|Write|MultiEdit|NotebookEdit|Bash|apply_patch`, Stop, SubagentStart,
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
-  subset (SessionStart, PreToolUse) against the config's trusted hook state —
-  missing pre-approval events warn
-  `untrusted-hook <ids>`; when no entry names this repo the box-wide
-  trusted union is used as inventory, so reapprove hooks manually anyway
-  (issue #185)
+  subset (SessionStart, PreToolUse) against the config's per-handler
+  `hooks.state` entries for the `zmem` plugin or this repo's hook file —
+  unapproved or disabled pre-approval events warn
+  `untrusted-hook <ids>`; the approval hash itself is not verified, so
+  reapprove hooks manually after an upgrade (issue #185)
 - orphan-store inventory: non-canonical SQLite stores with schema and row
   counts; merge with `promote-store --from <path>`, never auto-deleted
   (issue #185)

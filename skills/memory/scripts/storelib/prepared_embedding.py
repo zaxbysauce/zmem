@@ -23,6 +23,14 @@ class VectorPreparationUnavailable(RuntimeError):
     """Inference could not safely produce the requested vector; retry later."""
 
 
+class EmbeddingLeaseDenied(VectorPreparationUnavailable):
+    """The lease folder refused access; a retry cannot fix it."""
+
+    def __init__(self, path, cause):
+        super().__init__(f"local inference lease denied: {path}")
+        self.path, self.cause = path, cause
+
+
 class StalePreparedEmbedding(ValueError):
     """The prepared vector no longer belongs to this content or profile."""
 
@@ -119,6 +127,10 @@ class _LocalInferenceLease:
                 runtime.__enter__()
             except OSError as exc:
                 if not _lock_busy(exc):
+                    # Checked after _lock_busy: Windows sharing and lock
+                    # violations are PermissionError too.
+                    if isinstance(exc, PermissionError):
+                        raise EmbeddingLeaseDenied(path, exc) from exc
                     raise VectorPreparationUnavailable("local inference lease unavailable") from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
