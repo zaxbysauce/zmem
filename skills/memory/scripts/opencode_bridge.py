@@ -10,7 +10,9 @@ present, ``excluded=[]``), while an explicit write reports ``ok: false``.
 Contract highlights (see the issue + trace plan):
 - The bridge is the only OpenCode-side selector client.  In local mode it
   calls #158's ``select_and_budget_for_injection`` directly; in fleet mode
-  it calls the hub's ``prefetch`` MCP tool.  OpenCode passes NO lane
+  it calls the hub's ``prefetch`` MCP tool.  An ``explicit`` request (the
+  ``zmem_recall`` tool) in fleet mode calls the hub's ``recall`` tool instead,
+  so the passive delivery filters do not apply to a direct question.  OpenCode passes NO lane
   (``opencode`` is not a permitted injection lane), so both paths omit it.
   A remote client must never open its own SQLite store just because the
   OpenCode hook fired.
@@ -177,6 +179,79 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
         lane=None,
         **kwargs,
     )
+
+
+def _recall_remote(*, query: str, namespace: str, limit: int,
+                   global_limit: int, budget_tokens: int) -> dict:
+    """Answer an explicit OpenCode recall with the hub's ``recall`` tool.
+
+    A search that did not run answers a named ``reason`` plus a ``message``,
+    so it cannot be read as "nothing found". There is no fallback to
+    ``prefetch`` or to a client-local store.
+    """
+    from fleet import transport
+
+    url = (os.environ.get("ZMEM_MCP_URL", "").strip()
+           or os.environ.get("ZMEM_REMOTE_URL", "").strip())
+    if not url:
+        raise ValueError("MCP transport selected without a hub URL")
+    failures: list[BaseException] = []
+
+    async def call(*args: object, **kwargs: object) -> object:
+        # The shared transport folds a hub refusal into ``empty-pool``; keep
+        # the exception so the refusal code survives.
+        try:
+            return await transport._load_mcp_call()(*args, **kwargs)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    client = transport.McpHttp(
+        url=url, executor=transport.DeadlineExecutor(), token=None,
+        call_fn=call, deadline_s=transport.resolve_deadline_s())
+    payload = client.recall(query, namespace=namespace, limit=limit)
+    rows = payload.get("results")
+    if payload.get("ok") is False or not isinstance(rows, list):
+        reason = (transport._knowledge_refusal_code(failures[-1])
+                  if failures else None)
+        if reason is None:
+            if payload.get("reason") == transport.REASON_HUB_UNREACHABLE:
+                reason = transport.REASON_HUB_UNREACHABLE
+            elif "authority:postgresql" in (
+                    client.hello().get("capabilities") or []):
+                reason = "postgres-recall-unsupported"
+            else:
+                reason = "hub-recall-failed"
+        out = empty_envelope(reason, budget_tokens)
+        out["message"] = ("zmem recall did not run (%s). This does not mean "
+                          "that no memory matches." % reason)
+        return out
+    rows = [row for row in rows if isinstance(row, dict)]
+    omitted = payload.get("omitted") or 0
+    out = empty_envelope(
+        "ok" if rows else "all-omitted" if omitted else "no-match",
+        payload.get("tokens_budget") or budget_tokens)
+    out.update(
+        results=rows, count=len(rows), omitted=omitted,
+        candidate_ids=[row.get("id") for row in rows],
+        tokens_used=payload.get("tokens_used") or 0,
+        excluded=payload.get("excluded") or [],
+        arms=payload.get("arms") or {},
+        injection_risk=payload.get("injection_risk") or 0)
+    # The hub's recall tool takes only a row limit, and at least 1.
+    ignored = [name for name, unused in (
+        ("limit", limit == 0),
+        ("global_limit", global_limit != MCP_PREFETCH_GLOBAL_LIMIT),
+        ("budget_tokens", budget_tokens != MCP_PREFETCH_BUDGET_TOKENS),
+    ) if unused]
+    if ignored:
+        out["ignored_arguments"] = ignored
+    if rows:
+        from storelib.recall import _format_fenced_recall
+
+        out["rendered"] = _format_fenced_recall(
+            rows, "Memories returned by an explicit zmem_recall")
+    return out
 
 
 def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
@@ -553,7 +628,15 @@ def run_request(request: dict) -> dict:
         sys.path.insert(0, _BRIDGE_PATH)
         from fleet.transport import TransportMode, resolve_transport_mode
         mode, _reason = resolve_transport_mode(os.environ)
-        if mode is TransportMode.mcp:
+        if mode is TransportMode.mcp and request.get("explicit") is True:
+            envelope = _recall_remote(
+                query=query,
+                namespace=namespace,
+                limit=limit,
+                global_limit=global_limit,
+                budget_tokens=budget,
+            )
+        elif mode is TransportMode.mcp:
             envelope = _prefetch_remote(
                 query=query,
                 namespace=namespace,

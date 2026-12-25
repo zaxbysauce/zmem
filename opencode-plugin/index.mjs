@@ -121,6 +121,10 @@ function expandHome(p) {
   return p;
 }
 
+const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
+  + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
+  + "does not support (postgres-reservation-required).";
+
 // --- Injection bridge (ONE python subprocess per request) --------------------
 //
 // Bounds (review R2/R3/R30/F-004/F-005): the spawn carries a hard 30s
@@ -829,28 +833,17 @@ function finalizeMessage(messageID) {
     path.basename(transcriptFileFor(entry.sessionID)));
 }
 
-// Finalize ONLY the transform's own session's open messages (review
-// R11/CS-003: the previous all-session finalize truncated still-streaming
-// messages of other sessions and latched their uuids, permanently losing
-// the completed content). A falsy sessionId finalizes NOTHING — a
-// transform without a session identity cannot attribute open aggregates.
-function finalizePendingMessages(sessionId) {
-  if (!sessionId) return;
-  for (const [messageID, entry] of Array.from(openMessages)) {
-    if (entry.sessionID !== sessionId) continue;
-    finalizeMessage(messageID);
-  }
-}
-
 function finalizeUserTurns(sessionId) {
   // The turn-boundary flush (round-3 G1): USER turns finalize here; a
   // still-streaming ASSISTANT message owns its lifecycle via its upcoming
   // completed snapshot and must not be cut. Round-4 H1: uuid-LESS
   // skeletons (part-before-snapshot) are NOT finalizable — finalizing
   // would delete the aggregate and lose its accumulated parts before
-  // their snapshot merges; they stay open until it does (transform and
-  // dispose flush them as the last resort, where appendTurn no-ops on
-  // the missing uuid).
+  // their snapshot merges; they stay open until it does (dispose flushes
+  // them as the last resort, where appendTurn no-ops on the missing uuid).
+  // The system transform uses this too (issue #724): OpenCode publishes the
+  // empty assistant message BEFORE it calls that hook. A falsy sessionId
+  // finalizes NOTHING, and other sessions are never touched (R11/CS-003).
   if (!sessionId) return;
   for (const [messageID, entry] of Array.from(openMessages)) {
     if (entry.sessionID !== sessionId) continue;
@@ -914,6 +907,32 @@ export default async function zmemPlugin(input, options = {}) {
       || (inputArg && inputArg.sessionId) || "";
   }
 
+  // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
+  // and this adapter cannot acknowledge one. Say so once per session.
+  const unsupportedNoticed = new Set();
+
+  function announceUnsupportedHub(sessionId, envelope, system) {
+    if (envelope.reason !== "postgres-reservation-required"
+        || unsupportedNoticed.has(sessionId)) return;
+    let shown = false;
+    if (Array.isArray(system)) {
+      system.push(POSTGRES_UNSUPPORTED_NOTICE + " Tell the user this once.");
+      shown = true;
+    }
+    const tui = input && input.client && input.client.tui;
+    if (tui && typeof tui.showToast === "function") {
+      try {
+        // Not awaited: a slow or absent TUI must not delay the model request.
+        Promise.resolve(tui.showToast({ body: {
+          title: "ZMem", message: POSTGRES_UNSUPPORTED_NOTICE,
+          variant: "warning",
+        } })).catch(() => {});
+        shown = true;
+      } catch { /* fail-open */ }
+    }
+    if (shown) unsupportedNoticed.add(sessionId);
+  }
+
   return {
     // Map the historical probe selection onto the live hook names: the
     // selected probe's `system.transform` IS the SDK's
@@ -927,7 +946,7 @@ export default async function zmemPlugin(input, options = {}) {
       // assertion by the agent under audit. Deduped in registerSession.
       registerSession(sessionId, bridgeEnv());
       drainPending(sessionId);          // drained exactly once
-      finalizePendingMessages(sessionId); // THIS session's open messages only
+      finalizeUserTurns(sessionId); // a streaming assistant turn stays open
       const envelope = await runInjection({
         query: "",
         moment: "user_prompt",
@@ -939,6 +958,7 @@ export default async function zmemPlugin(input, options = {}) {
           && Array.isArray(output.system)) {
         output.system.push(envelope.rendered); // exactly one non-empty fence
       }
+      announceUnsupportedHub(sessionId, envelope, output.system);
     },
     "experimental.session.compacting": async (hookInput, output) => {
       const sessionId = sessionIdFor(hookInput);
@@ -998,6 +1018,7 @@ export default async function zmemPlugin(input, options = {}) {
             limit: args.limit,
             global_limit: args.global_limit,
             budget_tokens: args.budget_tokens ?? 1500,
+            explicit: true, // issue #725: a direct question, not injection
           }, bridgeEnv());
           // ToolResult string arm (plan F2): the JSON string directly.
           return JSON.stringify(envelope);
@@ -1085,6 +1106,7 @@ export default async function zmemPlugin(input, options = {}) {
       finalizeAllPending();
       pending.clear();
       openMessages.clear();
+      unsupportedNoticed.clear();
     },
   };
 }
