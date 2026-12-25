@@ -165,6 +165,47 @@ def test_broker_names_the_failure_and_serves_no_snapshot():
                 if row["event"] == event] == [DENIED], log
 
 
+def test_denied_stop_report_has_the_same_reason():
+    evidence = ([{"tool": "Bash", "error": "boom"}], 1)
+    for event in ("Stop", "SubagentStop"):
+        for status in (401, 403):
+            with _remote_env(_reject(status)) as data, mock.patch.object(
+                    broker, "_extract_evidence", lambda *_a, **_k: evidence):
+                result = broker.handle_event(event, dict(
+                    _payload(), agent_transcript_path="agent.jsonl",
+                    agent_id="a1") if event == "SubagentStop" else _payload())
+                log = _broker_log(data)
+            assert result == {"additionalContext": ""}, result
+            assert [row["reason"] for row in log] == [DENIED], (event, log)
+
+
+def test_denied_refresh_is_a_refusal_and_keeps_the_copy():
+    def run(answer):
+        err = io.StringIO()
+        with _remote_env(answer) as data, contextlib.redirect_stderr(err):
+            env = dict(os.environ)
+            snapshot_path, stamp = snapshot._snapshot_paths(env)[:2]
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            Path(snapshot_path).write_bytes(b"previous copy")
+            refreshed = snapshot._refresh(_http(), env, 500)
+            marker = json.loads((stamp.parent / "refresh-backoff.json")
+                                .read_text(encoding="utf-8"))
+            assert Path(snapshot_path).read_bytes() == b"previous copy"
+        return refreshed, marker["kind"], err.getvalue()
+
+    refreshed, kind, text = run(_reject())
+    assert (refreshed, kind) == (False, "refused"), (refreshed, kind)
+    assert DENIED in text and "hub-unreachable" not in text, text
+    assert TOKEN not in text
+
+    # Control: an outage keeps its own word and the eager retry.
+    def unreachable(_tool, _arguments):
+        raise fake_mcp_hub.TaskGroupError(fake_mcp_hub.ConnectError("down"))
+    refreshed, kind, text = run(unreachable)
+    assert (refreshed, kind) == (False, "transport"), (refreshed, kind)
+    assert "hub-unreachable" in text and DENIED not in text, text
+
+
 def test_denied_flush_keeps_the_queue():
     with _remote_env(_reject()):
         entry = opqueue.enqueue("local", "capture", {

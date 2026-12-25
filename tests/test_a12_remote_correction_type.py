@@ -22,6 +22,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
 HOOK = REPO_ROOT / "hooks" / "zmem-capture-correction.sh"
+LAUNCHER = REPO_ROOT / "hooks" / "zmem-launch.js"
+DEEPSEEK_ENTRY = REPO_ROOT / "hooks" / "lib" / "zmem-capture-entry.py"
 
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-698-"))
 atexit.register(shutil.rmtree, _SCRATCH, True)
@@ -68,6 +70,39 @@ def _run_hook(env, prompt):
         capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
     assert done.returncode == 0, done.stderr
     return done.stdout + done.stderr
+
+
+def _run_launcher(env, prompt, cwd):
+    """The registered hook command, as a host runs it."""
+    node = shutil.which("node")
+    assert node, "no node available to run the launcher"
+    done = subprocess.run(
+        [node, str(LAUNCHER), "capture-correction"],
+        input=json.dumps({"prompt": prompt, "session_id": SESSION,
+                          "cwd": str(cwd)}),
+        capture_output=True, text=True, encoding="utf-8",
+        env=dict(env, ZMEM_BASH_PATH=_bash()), cwd=str(cwd), timeout=120)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def _run_python(env, args, text=""):
+    return subprocess.run(
+        [sys.executable, *map(str, args)], input=text, capture_output=True,
+        text=True, encoding="utf-8", env=env, timeout=120)
+
+
+def _project(root):
+    """A git checkout without a remote, so its namespace is its path."""
+    project = root / "checkout"
+    project.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=60)
+    return project
+
+
+def _files_with(root, value):
+    return [path.name for path in root.rglob("*") if path.is_file()
+            and value.encode("utf-8") in path.read_bytes()]
 
 
 def _queued(env):
@@ -212,6 +247,133 @@ def test_secret_never_reaches_disk_or_hub():
                 if path.is_file():
                     assert secret.encode("ascii") not in path.read_bytes(), (
                         mode, path.name)
+
+
+def test_namespace_is_stored_as_the_client_named_it():
+    names = (
+        "project:c:/work/alpha", "project:d:/clients/beta",
+        "project:/opt/work/alpha", "project:/var/lib/beta",
+        "project:github.com/northwindtraders/inventoryreconciliation",
+        "project:git.example.test/" + "a1b2c3d4" * 5 + "/" + "0f" * 16,
+        "user:global", NS,
+    )
+    client, hub_dir = _case("namespace")
+    env = _client_env(client)
+    for name in names:
+        opqueue.enqueue("local", "capture", {
+            "content": PLAIN, "namespace": name, "type": "lesson"}, env=env)
+    assert [entry["args"]["namespace"] for entry in _queued(env)] == list(names)
+    with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+        opqueue.flush("local", hub.http(), env)
+        assert [entry["status"] for entry in _queued(env)] == [
+            "committed"] * len(names), _queued(env)
+        assert [row[3] for row in _rows(hub.store)] == list(names)
+
+
+def test_launcher_project_path_reaches_the_hub():
+    import host
+    client, hub_dir = _case("launcher")
+    env = _client_env(client)
+    project = _project(client.parent)
+    expected = host.resolve_namespace(project, write_cache=False)
+    assert expected.startswith("project:") and "/" in expected, expected
+    _run_launcher(env, PLAIN, project)
+    with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+        opqueue.flush("local", hub.http(), env)
+        assert [row[3] for row in _rows(hub.store)] == [expected], _queued(env)
+
+
+def test_deepseek_capture_keeps_the_namespace():
+    client, _hub_dir = _case("deepseek")
+    env = _client_env(client)
+    done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
+        "kind": "correction", "text": REMEMBER, "session": SESSION,
+        "namespace": "project:c:/work/alpha"}))
+    assert json.loads(done.stdout)["ok"] is True, done.stdout + done.stderr
+    assert [entry["args"]["namespace"] for entry in _queued(env)] == [
+        "project:c:/work/alpha"]
+
+
+def test_credential_in_a_namespace_is_refused_and_not_written():
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    for name in ("project:" + secret,
+                 "project:https://deploy:" + secret + "@git.example.test/x"):
+        client, _hub_dir = _case("refused")
+        env = _client_env(client)
+        entry = opqueue.enqueue("local", "capture", {
+            "content": PLAIN, "namespace": name, "type": "lesson"}, env=env)
+        assert entry["status"] == "rejected", entry
+        assert entry["error"] == "namespace_secret_like", entry
+        assert secret not in json.dumps(entry)
+
+        # Every producer says so, and none falls back to a raw local copy.
+        output = _run_hook(dict(env, ZMEM_NAMESPACE=name), PLAIN)
+        assert "correction was not captured" in output, output
+        assert "namespace" in output and secret not in output, output
+        done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
+            "kind": "correction", "text": REMEMBER, "session": SESSION,
+            "namespace": name}))
+        answer = json.loads(done.stdout)
+        assert answer == {"ok": False, "retryable": False,
+                          "reason": "namespace_secret_like"}, answer
+        for command in (
+                ["add", "--namespace", name, "--content", PLAIN,
+                 "--type", "lesson"],
+                ["ops-enqueue", "--op", "capture", "--args", json.dumps(
+                    {"content": PLAIN, "namespace": name})]):
+            done = _run_python(env, [SCRIPTS_DIR / "store.py", *command])
+            assert done.returncode == 2, (command[0], done.stdout, done.stderr)
+            assert "credential" in done.stderr, done.stderr
+            assert '"ok": true' not in done.stdout, done.stdout
+            assert secret not in done.stdout + done.stderr
+        assert _queued(env) == []
+        assert _files_with(client, secret) == []
+
+
+def test_session_id_is_kept():
+    session = "0123456789abcdef" * 2
+    client, hub_dir = _case("session")
+    env = _client_env(client, ZMEM_SESSION=session)
+    _run_hook(env, PLAIN)
+    # Control: the same run of characters is still a secret elsewhere.
+    opqueue.enqueue("local", "capture", {
+        "content": REMEMBER, "namespace": NS, "type": "lesson",
+        "source_ref": "note:" + session}, env=env)
+    with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+        opqueue.flush("local", hub.http(), env)
+        conn = sqlite3.connect(hub.store)
+        try:
+            refs = [row[0] for row in conn.execute(
+                "SELECT source_ref FROM memory ORDER BY rowid")]
+        finally:
+            conn.close()
+    assert refs == ["session:" + session, "note:[REDACTED_SECRET]"], refs
+
+
+def test_opt_out_stores_nothing():
+    def run(**extra):
+        client, hub_dir = _case("consent")
+        env = _client_env(client, **extra)
+        output = _run_launcher(env, PLAIN, _project(client.parent))
+        entries = _queued(env)
+        with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+            opqueue.flush("local", hub.http(), env)
+            rows = _rows(hub.store)
+        return output, entries, rows, _files_with(client, "use bun not npm")
+
+    for extra in ({"ZMEM_CAPTURE": "0"}, {"ZMEM_CAPTURE": " 0 "},
+                  {"ZMEM_CAPTURE_MODE": "off"},
+                  {"ZMEM_CAPTURE_MODE": " OFF "}):
+        output, entries, rows, copies = run(ZMEM_CAPTURE_FEEDBACK="1", **extra)
+        assert (entries, rows, copies) == ([], [], []), (extra, entries, rows)
+        assert "captured" not in output, (extra, output)
+    # Only a trimmed 0 is an opt-out (README, "Capture switch").
+    for extra in ({}, {"ZMEM_CAPTURE": ""}, {"ZMEM_CAPTURE": "false"},
+                  {"ZMEM_CAPTURE": "00"}, {"ZMEM_CAPTURE_MODE": "auto"},
+                  {"ZMEM_CAPTURE_MODE": "reviewed"},
+                  {"ZMEM_CAPTURE_MODE": "manual"}):
+        _output, entries, rows, _copies = run(**extra)
+        assert (len(entries), len(rows)) == (1, 1), (extra, entries, rows)
 
 
 def _main():
