@@ -78,7 +78,9 @@ def _scratch():
     for args in (["init", "-q"], ["remote", "add", "origin",
                                   "https://github.com/example/a12-wiring.git"]):
         subprocess.run(["git", "-C", str(project)] + args, check=True,
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=30,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                       stdin=subprocess.DEVNULL)
     return scratch
 
 
