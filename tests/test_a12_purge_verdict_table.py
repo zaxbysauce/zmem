@@ -270,6 +270,9 @@ CASES = {
     #    word gives no warning
     "nothing_left": (SHARED, sql(), 0, 0, ""),
     "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
+    "date_before_punctuation": (
+        "The zebraquux release was on 2026-01-05.",
+        row("2026-01-05T00:00:00Z", "ingestion_ts"), 0, 0, ""),
 }
 EXCUSED = {
     "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
