@@ -797,7 +797,7 @@ _MAX_JSON_LISTED = 200
 
 _WORD_RE = re.compile(r"[^\W_]+")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
-_ESCAPE_RE = re.compile(r'\\+(?:u([0-9a-f]{4})|[nrtbf"/])|%([0-9a-f]{2})')
+_ESCAPE_RE = re.compile(r'\\+(?:u([0-9a-f]{4})|[nrtbf"/])|((?:%[0-9a-f]{2})+)')
 
 
 class _Excusable(NamedTuple):
@@ -823,8 +823,10 @@ def _views(folded: str) -> list[str]:
         return [folded]
 
     def plain(match):
-        code = int(match.group(1) or match.group(2) or "20", 16)
-        return " " if match.group(2) and code > 0x7f else chr(code)
+        if match.group(2):  # one run: a letter can have several bytes
+            return bytes.fromhex(match.group(2).replace("%", "")).decode(
+                "utf-8", "replace")
+        return chr(int(match.group(1) or "20", 16))
 
     return [folded, _fold(_ESCAPE_RE.sub(plain, folded))]
 

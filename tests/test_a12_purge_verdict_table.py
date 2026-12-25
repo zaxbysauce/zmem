@@ -207,6 +207,12 @@ CASES = {
     "url_encoded_pair": (
         "Meet zebraquux at noon today",
         evidence("q=zebraquux%20at%20noon&x=1"), 5, 5, ""),
+    "percent_encoded_letters": (
+        "kennwort für büro", evidence("kennwort%20f%C3%BCr%20b%C3%BCro"),
+        5, 5, ""),
+    # Bytes that are not UTF-8 do not stop the search or join two words.
+    "percent_encoded_bad_byte": (
+        "kennwort für büro", evidence("kennwort%FFf%C3%BCr"), 5, 5, ""),
     "json_encoded_pair": (
         "Meet zebraquux\nat noon today",
         evidence(json.dumps({"c": "zebraquux\nat noon"})), 5, 5, ""),

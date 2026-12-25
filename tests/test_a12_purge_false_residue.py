@@ -83,17 +83,45 @@ def test_schema_word():
         assert result.returncode == 0, result.stderr
 
 
-def test_every_fixed_store_key_is_known():
-    """A key that this client writes is a store word, not a copy."""
+def _store_keys():
+    """Each fixed key in the SQL for table meta, or in a call of a helper that
+    ends with "_meta". A key that comes from a local variable is not seen."""
     in_sql = re.compile(r"(?:INTO meta\s*\([^)]*\)\s*VALUES\s*\(\s*"
                         r"|FROM meta WHERE key ?= ?)'(\w+)'")
-    in_name = re.compile(
-        r"^(?:SCHEMA_VERSION_KEY|GENERATION_KEY|INCARNATION_KEY|SPACE_KEY"
-        r"|BYTES_KEY|_RECEIPT_FLOOR|_CONTENT_NORM_\w+) = \"(\w+)\"", re.M)
-    written = set()
+    constants, used, keys = {}, set(), set()
     for path in SCRIPTS.rglob("*.py"):
         source = path.read_text(encoding="utf-8")
-        written.update(in_sql.findall(source), in_name.findall(source))
+        keys.update(in_sql.findall(source))
+        tree = ast.parse(source)
+        for node in tree.body:
+            if (isinstance(node, (ast.Assign, ast.AnnAssign))
+                    and isinstance(node.value, ast.Constant)):
+                for name in getattr(node, "targets", None) or [node.target]:
+                    constants.setdefault(ast.unparse(name), set()).add(
+                        node.value.value)
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or len(call.args) < 2:
+                continue
+            values = []
+            if ast.unparse(call.func).endswith("_meta"):
+                values = call.args[1:2]
+            elif re.search(r"\bmeta\b", ast.unparse(call.args[0])):
+                values = getattr(call.args[1], "elts", [])
+            for value in values:
+                if isinstance(value, ast.Constant):
+                    keys.add(value.value)
+                else:
+                    used.add(ast.unparse(value).rpartition(".")[2])
+    for name in used:
+        keys |= constants.get(name, set())
+    # Not a prefix such as "correction_receipt:", and not a number.
+    return {key for key in keys
+            if isinstance(key, str) and re.fullmatch(r"[a-z]\w+", key)}
+
+
+def test_every_fixed_store_key_is_known():
+    """A key that this client writes is a store word, not a copy."""
+    written = _store_keys()
     source = (SCRIPTS / "storelib" / "purge.py").read_text(encoding="utf-8")
     (known,) = [ast.literal_eval(node.value.args[0])
                 for node in ast.parse(source).body
