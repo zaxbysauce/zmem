@@ -48,7 +48,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -66,8 +65,9 @@ REFRESH_DEADLINE_S = 120.0
 WORKER_LIMIT_S = 300.0
 # Windows refuses to replace a file while a reader has it open.
 REPLACE_WAIT_S = 10.0
-# A scratch directory is removed when its process is gone and it is older
-# than any refresh can be; after a day also when the pid is in use again.
+# A refresh removes the scratch directories of dead processes: at once when
+# it holds the lock, else when they are older than any refresh can be. After
+# a day it also removes those whose pid is in use again.
 SCRATCH_DEAD_S = 2 * WORKER_LIMIT_S
 SCRATCH_MAX_S = 24 * 3600
 # False in the detached refresh: a data directory that is removed while it
@@ -141,15 +141,20 @@ def _scratch_dir(parent: Path) -> Iterator[Path]:
     pid in its name lets ``_sweep_scratch`` find what a crash left."""
     root = parent / "payload-src"
     root.mkdir(exist_ok=True)
-    path = Path(tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=root))
+    # Not tempfile.mkdtemp: on Windows it tries again without end when the
+    # directory is denied, and the hook is one of the callers.
+    path = root / f"{os.getpid()}-{uuid.uuid4().hex}"
+    os.mkdir(path, 0o700)
     try:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _sweep_scratch(broker_dir: Path) -> None:
-    """Remove scratch files of crashed refreshes; they hold memory text."""
+def _sweep_scratch(broker_dir: Path, locked: bool) -> None:
+    """Remove scratch files of crashed refreshes; they hold memory text.
+    Without the lock a young directory stays: its process can be alive on
+    another machine or in another container that shares the volume."""
     from host import process_alive  # noqa: PLC0415 - lazy
 
     def age(path: Path) -> float:
@@ -162,7 +167,7 @@ def _sweep_scratch(broker_dir: Path) -> None:
     for path in root.glob("*-*"):
         old = age(path)
         if old > SCRATCH_MAX_S or (
-                old > SCRATCH_DEAD_S
+                (locked or old > SCRATCH_DEAD_S)
                 and process_alive(path.name.split("-")[0]) is False):
             shutil.rmtree(path, ignore_errors=True)
     # Fixed names that releases before issue #714 used.
@@ -878,6 +883,8 @@ _BACKOFF_KIND_TIME_LIMIT = "time-limit"
 _BACKOFF_KIND_UNFINISHED = "unfinished"
 # This machine could not run the refresh, or could not store its result.
 _BACKOFF_KIND_WORKER = "worker"
+# The snapshot could not be built from the payload.
+_BACKOFF_KIND_BUILD = "build"
 
 
 def _write_backoff_marker(env: dict[str, str], kind: str,
@@ -903,23 +910,24 @@ def _write_backoff_marker(env: dict[str, str], kind: str,
 
 
 @contextlib.contextmanager
-def _refresh_lock(env: dict[str, str]) -> Iterator[bool]:
-    """Yields False when another refresh holds the lock. The kernel frees
-    it when its process ends. A volume without byte locks yields True: the
-    private scratch and the atomic publish still protect the snapshot."""
+def _refresh_lock(env: dict[str, str]) -> Iterator[bool | None]:
+    """Yields True with the lock and False when another refresh holds it.
+    The kernel frees it when its process ends. A volume without byte locks
+    yields None, and the refresh runs: the private scratch and the atomic
+    publish still protect the snapshot."""
     import sidecar_lock  # noqa: PLC0415 - lazy
     try:
         fd = os.open(_broker_dir(env) / "refresh.lock",
                      os.O_RDWR | os.O_CREAT, 0o600)
     except OSError:
-        yield True
+        yield None
         return
     try:
         try:
-            free = sidecar_lock.try_lock_nb(fd)
+            locked = sidecar_lock.try_lock_nb(fd)
         except sidecar_lock.LockError:
-            free = True
-        yield free
+            locked = None
+        yield locked
     finally:
         os.close(fd)
 
@@ -928,11 +936,11 @@ def _refresh(http: Any, env: dict[str, str],
              deadline_ms: int | None) -> bool:
     """Pull a fresh snapshot from the hub's `snapshot` tool. False without
     a message when another refresh is running."""
-    with _refresh_lock(env) as free:
-        if not free:
+    with _refresh_lock(env) as locked:
+        if locked is False:
             return False
         try:
-            _sweep_scratch(_broker_dir(env))
+            _sweep_scratch(_broker_dir(env), locked is True)
         except OSError:
             pass
         return _refresh_locked(http, env, deadline_ms)
@@ -1015,14 +1023,14 @@ def _refresh_locked(http: Any, env: dict[str, str],
         # index and id value (issue #437 AC6). A BUILD failure can be a
         # transient LOCAL condition (torn scratch, locked db — PRR-010f):
         # beside a fresh pair it does not suppress refresh for the whole
-        # interval. A disk or database error waits as long as a failed
-        # process does: each attempt downloads the whole snapshot again.
+        # interval. But it waits as long as a failed process does: each
+        # attempt downloads the whole snapshot again.
         storage = _is_storage_error(exc) or _is_storage_error(exc.__cause__)
         refusal_class = "storage-error" if storage else "payload-invalid"
         _refuse_refresh(refusal_class, exc, env)
         _write_backoff_marker(
             env,
-            _BACKOFF_KIND_WORKER if storage else _BACKOFF_KIND_TRANSPORT,
+            _BACKOFF_KIND_WORKER if storage else _BACKOFF_KIND_BUILD,
             refusal_class, _stored_detail(exc))
         return False
 
@@ -1065,7 +1073,8 @@ def _refresh_due(env: dict[str, str]) -> bool:
     # #715: the same holds for a refresh that ran into its time limit.
     # One that is unfinished, or that this machine could not run, blocks
     # the next one only for as long as a refresh can run: after that its
-    # process is dead, and the hub has refused nothing. The marker is
+    # process is dead, and the hub has refused nothing. A payload that
+    # cannot be built waits as long beside a fresh pair. The marker is
     # best-effort and fail-open: malformed or future-stamped data fails
     # the bounds check below and the refresh attempts normally — a bad
     # marker can never wedge the broker offline.
@@ -1088,10 +1097,11 @@ def _refresh_due(env: dict[str, str]) -> bool:
         # the refresh gate.
         failed_at = 0.0
         failure_kind = ""
-    if failure_kind in (_BACKOFF_KIND_UNFINISHED, _BACKOFF_KIND_WORKER):
-        return not 0.0 <= now - failed_at < WORKER_LIMIT_S
     pair_is_fresh = bool(meta) and (
         now - float(meta.get("issued_at", 0) or 0) <= interval)
+    if failure_kind in (_BACKOFF_KIND_UNFINISHED, _BACKOFF_KIND_WORKER) or (
+            failure_kind == _BACKOFF_KIND_BUILD and pair_is_fresh):
+        return not 0.0 <= now - failed_at < WORKER_LIMIT_S
     return not (
         0.0 <= now - failed_at < interval
         and (not pair_is_fresh
@@ -1152,8 +1162,10 @@ def _start_refresh(env: dict[str, str]) -> subprocess.Popen | None:
                 if entry or key == "PYTHONPATH")
     kwargs: dict[str, Any] = {"cwd": Path(sys.executable).anchor or None}
     if os.name == "nt":
-        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        kwargs["creationflags"] = 0x00000008 | 0x00000200
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: a hidden console of
+        # its own. With DETACHED_PROCESS it would have none, and the real
+        # interpreter that a venv's python.exe starts would open a window.
+        kwargs["creationflags"] = 0x08000000 | 0x00000200
     else:
         kwargs["start_new_session"] = True
     try:
@@ -1172,8 +1184,8 @@ def _run_refresh_worker() -> int:
     global _create_dirs
     _create_dirs = False
     # The limit covers what no timeout reaches (a stalled disk). The marker
-    # that _start_refresh wrote stays, and the next refresh removes the
-    # scratch directory.
+    # that _start_refresh wrote stays. So does the scratch directory, with
+    # decoded memory text, until another refresh runs and sweeps it.
     limit = threading.Timer(WORKER_LIMIT_S, os._exit, (1,))
     limit.daemon = True
     limit.start()

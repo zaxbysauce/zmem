@@ -644,8 +644,11 @@ reader ignores a `snapshot.meta.json` whose `build_id` belongs to another
 build, so it never sees a missing or mixed pair. Each build works in its own
 owner-only directory below `payload-src/` and is published only when its row
 count equals the payload's (zero rows is a valid payload; it is how a client
-loses revoked rows). The next refresh removes what a crashed one left there
-(issue #714). The PUBLIC build seam is
+loses revoked rows). A refresh that crashes or is killed leaves its directory
+there, with decoded memory text. It stays until another refresh runs, and for
+good if none does (issue #714). That refresh keeps a directory younger than 10
+minutes when the volume has no byte locks, and one younger than a day when its
+pid is in use again. The PUBLIC build seam is
 `build_snapshot` — the only `…snapshot…`-named public callable in fleet
 (the T-10 probe shape); it reads a source store read-only, applies the AC5
 dual scope law IN THE BUILDER (`user:global` unconditionally plus
@@ -685,8 +688,9 @@ served offline may be re-delivered live after reconnect by design):
   limit is reported as `time-limit`, not as `hub-unreachable`, and is not
   retried before the next interval. `unfinished`, `start-failed`,
   `worker-error` and `storage-error` block the next refresh for 300 s only,
-  the longest time a refresh can run. `storage-error` is a disk or database
-  error on this machine, not a bad payload.
+  the longest time a refresh can run. A payload that cannot be built waits
+  300 s beside a fresh pair, else for the interval. `storage-error` is a disk
+  or database error on this machine, not a bad payload.
   Refresh fires on none / stale (hourly cadence,
   `ZMEM_SNAPSHOT_REFRESH_S` override) / the persisted
   unreachable→reachable transition, and the stamp clears ONLY when a
