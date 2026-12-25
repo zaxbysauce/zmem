@@ -203,6 +203,16 @@ CASES = {
     "decomposed_letters": (
         "zebraquux Übergröße marzipane", row(unicodedata.normalize(
             "NFD", '"zebraquux Übergröße marzipane"')), 5, 5, ""),
+    # One long word each: only the decoded pair shows that it is a copy.
+    "url_encoded_pair": (
+        "Meet zebraquux at noon today",
+        evidence("q=zebraquux%20at%20noon&x=1"), 5, 5, ""),
+    "json_encoded_pair": (
+        "Meet zebraquux\nat noon today",
+        evidence(json.dumps({"c": "zebraquux\nat noon"})), 5, 5, ""),
+    "decomposed_pair": (
+        "zebraquux für alle heute", row(unicodedata.normalize(
+            "NFD", '"zebraquux für" jetzt')), 5, 5, ""),
     "cut_copy": (PHRASE, evidence('{"c":"zebraquux marzipane'), 5, 5, ""),
     "cut_in_second_word": (PHRASE, evidence('{"c":"zebraquux marz'),
                            5, 5, ""),

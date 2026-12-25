@@ -373,8 +373,10 @@ def test_edited_procedure_is_reported():
         _installed_procedure(box, target, skill, "{}")
         first = box.purge(target)
         assert first.returncode == 0, first.stderr
-        (line,) = [line for line in first.stdout.splitlines()
-                   if "WARNING -" in line]
+        warned = [line for line in first.stdout.splitlines()
+                  if "WARNING -" in line]
+        assert len(warned) == 1, first.stdout
+        line = warned[0]
         assert "installed procedure" in line and skill.name in line, line
         assert "still installed and active" in line, line
         assert "clean" not in first.stdout, first.stdout
