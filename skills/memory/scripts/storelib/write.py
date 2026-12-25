@@ -96,6 +96,14 @@ def _renew_expired_keeper(conn: sqlite3.Connection, memory_id: str, *,
     return True
 
 
+def carry_feedback(conn: sqlite3.Connection, old, successor: str) -> None:
+    """Keep the trust and the usage history of a row on its renewed copy."""
+    conn.execute(
+        "UPDATE memory SET trust_score=MIN(trust_score, ?), applied_count=?, "
+        "violated_count=? WHERE id=?",
+        (old["trust_score"], old["applied_count"], old["violated_count"], successor))
+
+
 def _clear_expiry(conn: sqlite3.Connection, memory_id: str) -> None:
     """Drop the side-table row for a memory being tombstoned/absorbed.
 

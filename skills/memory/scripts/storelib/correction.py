@@ -266,10 +266,7 @@ def renew_state(
             raise RuntimeError("a renewal must create a successor")
         successor = str(result)
         _carry_disputes(conn, mid, successor)
-        conn.execute(
-            "UPDATE memory SET trust_score=MIN(trust_score, ?), applied_count=?, "
-            "violated_count=? WHERE id=?",
-            (old["trust_score"], old["applied_count"], old["violated_count"], successor))
+        write.carry_feedback(conn, old, successor)
         generation.bump_mutation_generation(conn)
         from storelib.evidence import attach_memory_evidence
         # One call for each ID: a batch call has a lower limit than a row can hold.
