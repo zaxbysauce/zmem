@@ -39,7 +39,7 @@ def _all_events():
     return list(json.loads(MANIFEST.read_text(encoding="utf-8"))["hooks"])
 
 
-def _home(tmp_path, state):
+def _home(tmp_path, state, plugins=None):
     config = tmp_path / ".codex" / "config.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
     lines = []
@@ -47,12 +47,17 @@ def _home(tmp_path, state):
         lines.append(f"[hooks.state.'{key}']")
         for name, value in entry.items():
             lines.append(f"{name} = {json.dumps(value)}")
+    for name, entry in (plugins or {}).items():
+        lines.append(f"[plugins.'{name}']")
+        for key, value in entry.items():
+            lines.append(f"{key} = {json.dumps(value)}")
     config.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return tmp_path
 
 
-def _check(tmp_path, state, repo_root=REPO_ROOT):
-    check = doctor._check_codex_manifest_trust(_home(tmp_path, state), repo_root)
+def _check(tmp_path, state, repo_root=REPO_ROOT, plugins=None):
+    check = doctor._check_codex_manifest_trust(
+        _home(tmp_path, state, plugins), repo_root)
     assert check["id"] == "untrusted-hook", check
     return check
 
@@ -148,6 +153,88 @@ def test_registered_event_without_handlers_is_not_a_pass(tmp_path, groups):
     check = _check(tmp_path / "home", {}, repo)
     assert check["status"] == "warn", check
     assert check["details"]["missing"] == ["pre_tool_use"], check
+
+
+BOTH = ["pre_tool_use", "session_start"]
+OLD_SOURCE = "zmem@old:hooks/hooks.codex.json"
+NEW_SOURCE = "zmem@new:hooks/hooks.codex.json"
+ON, OFF = {"enabled": True}, {"enabled": False}
+
+
+def _all(source, entry=APPROVED):
+    return {k: entry for k in _keys(source, _all_events())}
+
+
+def test_approvals_are_not_merged_across_sources(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "hooks").mkdir(parents=True)
+    handler = {"type": "command", "command": "x"}
+    hooks_file = repo / "hooks" / "hooks.codex.json"
+    hooks_file.write_text(json.dumps(
+        {"hooks": {"PreToolUse": [{"hooks": [handler, handler]}]}}),
+        encoding="utf-8")
+    state = {f"{PLUGIN_SOURCE}:pre_tool_use:0:0": APPROVED,
+             f"{hooks_file}:pre_tool_use:0:1": APPROVED}
+    check = _check(tmp_path / "home", state, repo)
+    assert check["details"]["missing"] == ["pre_tool_use"], check
+
+
+@pytest.mark.parametrize("plugin", ["zmemx@mk", "zmem-fork@mk"])
+def test_a_plugin_name_that_only_starts_with_zmem(tmp_path, plugin):
+    check = _check(tmp_path, _all(f"{plugin}:hooks/hooks.codex.json"))
+    assert check["details"]["missing"] == BOTH, check
+
+
+@pytest.mark.parametrize("entry", [
+    {"trusted_hash": ""}, {"trusted_hash": 5}, {"trusted_hash": True},
+    {"trusted_hash": "sha256:abc", "enabled": "false"},
+    {"trusted_hash": "sha256:abc", "enabled": 0},
+])
+def test_a_wrong_value_type_is_not_approved(tmp_path, entry):
+    check = _check(tmp_path, _all(PLUGIN_SOURCE, entry))
+    assert check["details"]["missing"] == BOTH, check
+
+
+def test_stale_plugin_approval_does_not_hide_the_current_one(tmp_path):
+    plugins = {"zmem@old": OFF, "zmem@new": ON}
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["details"]["missing"] == BOTH, check
+
+
+def test_current_plugin_disabled_handlers_are_reported(tmp_path):
+    state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE, {"enabled": False})}
+    check = _check(tmp_path, state, plugins={"zmem@old": OFF, "zmem@new": ON})
+    assert check["details"]["disabled"] == BOTH, check
+
+
+def test_every_enabled_plugin_needs_approval(tmp_path):
+    plugins = {"zmem@old": {}, "zmem@new": ON}
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["details"]["missing"] == BOTH, check
+    state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE)}
+    assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
+
+
+def test_a_disabled_plugin_is_not_required(tmp_path):
+    plugins = {"zmem@old": OFF, "zmem@new": ON}
+    check = _check(tmp_path, _all(NEW_SOURCE), plugins=plugins)
+    assert check["status"] == "pass", check
+
+
+def test_the_plugin_default_applies_without_an_explicit_setting(tmp_path):
+    plugins = {"_default": OFF, "zmem@old": {}}
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["details"]["missing"] == BOTH, check
+
+
+def test_hooks_file_counts_when_no_listed_plugin_is_enabled(tmp_path):
+    check = _check(tmp_path, _all(str(MANIFEST)), plugins={"zmem@old": OFF})
+    assert check["status"] == "pass", check
+
+
+def test_other_plugins_listed_keeps_the_source_rule(tmp_path):
+    check = _check(tmp_path, _all(PLUGIN_SOURCE), plugins={"other@mk": ON})
+    assert check["status"] == "pass", check
 
 
 if __name__ == "__main__":

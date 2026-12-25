@@ -1,4 +1,5 @@
 """Issue #731: an unusable embedding lease folder is a permanent, named error."""
+import errno
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ import _store_guard  # noqa: F401
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 from embedding_runtime_dir import RuntimeDirectory  # noqa: E402
+from storelib import prepared_embedding as prepared  # noqa: E402
 
 # Runs the real CLI. The absent-model probe is disabled so the write reaches the
 # lease on hosts without model files; the lease fails before any model loads.
@@ -24,6 +26,20 @@ lease = pathlib.Path(os.environ['ZMEM_TEST_LEASE_PATH'])
 prepared._lease_path = lambda: lease
 prepared._local_absence = lambda module: None
 prepared._LocalInferenceLease.__init__.__defaults__ = (0.3,)
+stub = os.environ.get('ZMEM_TEST_STUB')
+if stub:
+    # Reach each command's own handler without its data preconditions.
+    import types
+    from storelib import cli, episodes, recall
+    def take_lease(*args, **kwargs):
+        with prepared._LocalInferenceLease():
+            pass
+    if stub == 'entity-card':
+        cli.cmd_entity_card = take_lease
+    elif stub == 'episode-close':
+        episodes.episode_close = take_lease
+    elif stub == 'reembed':
+        recall._embeddings = types.SimpleNamespace()
 sys.argv = ['store.py'] + sys.argv[2:]
 runpy.run_path(os.path.join(scripts, 'store.py'), run_name='__main__')
 """
@@ -65,6 +81,8 @@ def _assert_permanent(result, lease):
     assert "embedding_lease_denied" in result.stderr, result.stderr
     assert str(lease) in result.stderr, result.stderr
     assert "PermissionError" in result.stderr, result.stderr
+    cause = "unprotected DACL" if os.name == "nt" else "insecure runtime object"
+    assert cause in result.stderr, result.stderr
 
 
 def test_permission_error_is_permanent(tmp_path):
@@ -110,6 +128,60 @@ def test_contention_is_retryable(tmp_path):
         result = _add(_env(tmp_path, lease))
     assert result.returncode == 75, (result.returncode, result.stderr)
     assert "vector_preparation_retry: retry the add" in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("command,args", [
+    ("entity-card", ["entity-card", "build", "station"]),
+    ("episode-close", ["episode-close", "--episode", "e1", "--summary"]),
+])
+def test_other_handlers_exit_77(tmp_path, command, args):
+    lease = _insecure_folder(tmp_path)
+    env = dict(_env(tmp_path, lease), ZMEM_TEST_STUB=command)
+    _assert_permanent(_run(env, *args), lease)
+
+
+def test_reembed_does_not_say_retry(tmp_path):
+    lease = _insecure_folder(tmp_path)
+    env = dict(_env(tmp_path, lease), ZMEM_TEST_STUB="reembed")
+    result = _run(env, "reembed", "--all", "--confirm")
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert str(lease) in result.stderr, result.stderr
+    assert "retry" not in result.stderr, result.stderr
+
+
+def test_a_file_in_place_of_the_folder_is_permanent(tmp_path):
+    lease = tmp_path / "lease"
+    lease.write_text("not a folder", encoding="utf-8")
+    result = _add(_env(tmp_path, lease))
+    assert result.returncode == 77, (result.returncode, result.stderr)
+    assert str(lease) in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("code,denied", [
+    (errno.EROFS, True), (errno.ENOTDIR, True), (errno.ELOOP, True),
+    (errno.EIO, False),
+])
+def test_errno_classification(tmp_path, monkeypatch, code, denied):
+    def fail(self):
+        raise OSError(code, "injected")
+
+    monkeypatch.setattr(prepared, "_lease_path", lambda: tmp_path / "lease")
+    monkeypatch.setattr(prepared.RuntimeDirectory, "__enter__", fail)
+    with pytest.raises(prepared.VectorPreparationUnavailable) as caught:
+        prepared._LocalInferenceLease(timeout=0.1).__enter__()
+    assert isinstance(caught.value, prepared.EmbeddingLeaseDenied) is denied
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor mode check")
+def test_the_refusing_parent_is_named(tmp_path, monkeypatch):
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    os.chmod(parent, 0o777)
+    monkeypatch.setattr(prepared, "_lease_path", lambda: parent / "lease")
+    with pytest.raises(prepared.EmbeddingLeaseDenied) as caught:
+        prepared._LocalInferenceLease(timeout=0.1).__enter__()
+    assert str(caught.value.path) == str(parent)
+    assert "writable runtime ancestor" in str(caught.value)
 
 
 if __name__ == "__main__":
