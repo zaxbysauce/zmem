@@ -190,10 +190,19 @@ a value lists the state facts that are due in 7 days or expired in the last 30.
 the stored row. A row that is still active keeps its own expiry, and
 `add --json` then returns an `expiry_not_applied` warning.
 
-One row holds at most 4,096 characters of tags. System tags stay first, then
-the tags of the kept row, then the new ones. Inside one row the stored order
-decides. That is usually alphabetical, so it does not show which tag is older;
-an import of a larger row keeps its alphabetically first ordinary tags. A
+`ingest-jsonl` of your own export follows such a renewal: when the file has the
+same row, a live deadline replaces an expired local one, and an expired deadline
+in the file is skipped. Two different live deadlines for one row stay a
+conflict: `--strict` and a file with evidence records refuse the whole file,
+other files count the record as malformed. `--trust untrusted-peer` can never
+change the deadline of an existing row.
+
+One row holds at most 4,096 characters of tags. Safety and structure markers
+stay first, then the tags of the kept row, then the new ones. In each row the
+task, capture, and source tags (`task:`, `zmem:captured:`, `claimed_signal:`,
+`host:`, `agent:`) go before its ordinary tags. The stored order decides the
+rest. That is usually alphabetical, so it does not show which tag is older; an
+import of a larger row keeps its alphabetically first ordinary tags. A
 stderr line, and `tags_truncated` in the `warnings` of `--json`, give the
 number left out.
 

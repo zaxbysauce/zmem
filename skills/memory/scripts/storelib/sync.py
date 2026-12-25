@@ -1578,6 +1578,50 @@ def _apply_expiry_record(conn: sqlite3.Connection, obj: dict) -> None:
     return "applied"
 
 
+def _converge_expiry_record(conn: sqlite3.Connection, obj: dict,
+                            incoming: dict | None) -> str | None:
+    """Settle a deadline that differs from the stored one (issue #720).
+
+    An equal add renews an expired row under its own id, so two stores can hold
+    different deadlines for one row. The live deadline then wins: ``"renewed"``
+    installs it over an expired one, and ``"stale"`` leaves the stored record
+    when the incoming deadline has passed. ``None`` leaves the decision to
+    :func:`_apply_expiry_record`, which refuses two different live deadlines.
+
+    ``incoming`` is the file's memory row for the same id. Only an equal live
+    row can renew, and its taint counts, as in an equal local add. Never call
+    this for a peer file: a peer has no authority over a local row's lifetime.
+    """
+    mid = obj["memory_id"]
+    stored = conn.execute(
+        "SELECT inject_until, expiry_class FROM memory_expiry WHERE memory_id=?",
+        (mid,)).fetchone()
+    if stored is None or tuple(stored) == (obj["inject_until"], obj["expiry_class"]):
+        return None
+    now = _parse_iso_to_epoch(now_iso())
+    if _parse_iso_to_epoch(obj["inject_until"]) <= now:
+        return "stale"
+    if _parse_iso_to_epoch(stored["inject_until"]) > now:
+        return None
+    local = conn.execute(
+        "SELECT namespace, type, content, taint FROM memory "
+        "WHERE id=? AND superseded_at IS NULL", (mid,)).fetchone()
+    if (local is None or incoming is None or incoming["superseded_at"]
+            or local["type"] != "state" or incoming["type"] != "state"
+            or incoming["namespace"] != local["namespace"]
+            or _normalize_content(incoming["content"])
+            != _normalize_content(local["content"] or "")):
+        return None
+    conn.execute(
+        "UPDATE memory_expiry SET inject_until=?, expiry_class=? WHERE memory_id=?",
+        (obj["inject_until"], obj["expiry_class"], mid))
+    conn.execute(
+        "UPDATE memory SET taint=? WHERE id=?",
+        (worse_taint(local["taint"] or "trusted_internal", incoming["taint"]), mid))
+    _store_generation.bump_mutation_generation(conn)  # issue #474 census
+    return "renewed"
+
+
 def _expiry_record_is_identical(conn: sqlite3.Connection, obj: dict) -> bool:
     """True when ``obj`` would apply as :func:`_apply_expiry_record`'s
     idempotent no-op — the stored record already carries these exact values
@@ -2676,7 +2720,7 @@ def _strict_ingest_staged(
     # v15 (#173 PR-review F13/F29): observability for the expiry apply pass —
     # purged parents soft-drop and identical reimports are no-ops, neither is
     # an error, but the operator can see what happened.
-    expiry_applied = expiry_identical = expiry_purged_skipped = 0
+    expiry_applied = expiry_identical = expiry_purged_skipped = expiry_stale = 0
     seen: dict[str, set] = {
         "memory": set(), "episode": set(), "evidence": set(),
         "episode_memory": set(), "episode_evidence": set(),
@@ -3017,6 +3061,7 @@ def _strict_ingest_staged(
         # missing parent) raises and rolls back the FULL import, memory rows
         # and side rows together (AC6's no-partial-commit surface). A reordered
         # file whose expiry line preceded its parent still lands here (AC5).
+        file_rows = {obj["id"]: obj for table, obj in rows if table == "memory"}
         for table, obj in rows:
             if table == "memory_expiry":
                 if obj["memory_id"] in purged_ids:
@@ -3026,7 +3071,16 @@ def _strict_ingest_staged(
                     # above applies.
                     expiry_purged_skipped += 1
                     continue
-                if _apply_expiry_record(conn, obj) == "identical":
+                expiry_outcome = (
+                    _converge_expiry_record(conn, obj, file_rows.get(obj["memory_id"]))
+                    if trust_policy is None else None)
+                if expiry_outcome is None:
+                    expiry_outcome = _apply_expiry_record(conn, obj)
+                if expiry_outcome == "renewed":
+                    strict_source_changes.append(obj["memory_id"])
+                if expiry_outcome == "stale":
+                    expiry_stale += 1
+                elif expiry_outcome == "identical":
                     expiry_identical += 1
                 else:
                     expiry_applied += 1
@@ -3062,11 +3116,12 @@ def _strict_ingest_staged(
     if strict_episodes_closed:
         print(f"[zmem] ingest-jsonl: episodes_closed={strict_episodes_closed}",
               file=sys.stderr)
-    if expiry_applied or expiry_identical or expiry_purged_skipped:
+    if expiry_applied or expiry_identical or expiry_purged_skipped or expiry_stale:
         # stderr only: the stdout summary line keeps its byte contract.
         print(
             f"[zmem] ingest-jsonl: strict expiry_applied={expiry_applied} "
-            f"identical={expiry_identical} purged_skipped={expiry_purged_skipped}",
+            f"identical={expiry_identical} purged_skipped={expiry_purged_skipped}"
+            + (f" stale_skipped={expiry_stale}" if expiry_stale else ""),
             file=sys.stderr,
         )
     print(f"[zmem] ingest-jsonl: strict rows={len(rows)} evidence={len(evidence_ids)}")
@@ -3233,6 +3288,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
     # with N identical-expiry records for one id made the any() form
     # quadratic (feedback round: N=40000 -> 41s).
     indexed_expiry_lines: set[int] = set()
+    # The file's applied rows that have an expiry record (issue #720).
+    rows_with_expiry: dict[str, dict] = {}
     prior_pending_links = set()
     has_authority = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -3691,6 +3748,8 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                     malformed += 1
                 continue
 
+            if obj["id"] in known_expiry and outcome in ("added", "skipped"):
+                rows_with_expiry[obj["id"]] = obj
             if _pair is not None and outcome == "added" \
                     and not obj.get("superseded_at") \
                     and _pair_out.get("identical") is not None:
@@ -4033,11 +4092,19 @@ def cmd_ingest_jsonl(conn: sqlite3.Connection, *, in_path: str,
                     expiry_skipped += 1
                     continue
                 try:
-                    if _apply_expiry_record(conn, e) == "identical":
+                    expiry_outcome = (
+                        _converge_expiry_record(
+                            conn, e, rows_with_expiry.get(e["memory_id"]))
+                        if trust_policy is None else None)
+                    if expiry_outcome is None:
+                        expiry_outcome = _apply_expiry_record(conn, e)
+                    if expiry_outcome in ("identical", "stale"):
                         expiry_skipped += 1
                     else:
                         expiry_applied += 1
                         _commit(conn)
+                        if expiry_outcome == "renewed":
+                            _reconcile_changed_sources(conn, (e["memory_id"],))
                 except ValueError as exc:
                     print(f"[zmem] ingest-jsonl: malformed line {lineno}: "
                           f"{_sanitize_error_text(str(exc))}", file=sys.stderr)

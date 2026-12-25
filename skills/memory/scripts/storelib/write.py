@@ -551,26 +551,36 @@ def join_tags(*tag_sets: str) -> tuple[str, int]:
     """Union tag sets, the kept row's set first, within ``MAX_TAGS_CHARS``.
 
     Returns the sorted tags and the number left out. A tag is kept whole or
-    left out. Ordinary tags of an earlier set stay first. Inside one set the
-    given order decides; stored tags are sorted by name, so that order does not
-    show which of them is older.
+    left out. Safety and structure markers of any set stay first, then the tags
+    of each set in turn, so incoming tags cannot push out those of the kept row.
+    Inside one set and rank the given order decides; stored tags are sorted by
+    name, so that order does not show which of them is older.
     """
-    tags = list(dict.fromkeys(
-        t.strip() for raw in tag_sets for t in (raw or "").split(",") if t.strip()))
+    tags: dict[str, int] = {}  # tag -> the first set that has it
+    for index, raw in enumerate(tag_sets):
+        for tag in (raw or "").split(","):
+            if tag.strip():
+                tags.setdefault(tag.strip(), index)
     joined = ",".join(sorted(tags))
     if len(joined) <= MAX_TAGS_CHARS:
         return joined, 0
     # Readers also accept spaces and semicolons between tags. Split such a run
     # when it cannot fit, or when it would hide a tag that code reads.
-    pieces: dict[str, None] = {}
-    for tag in tags:
+    pieces: dict[str, int] = {}
+    for tag, index in tags.items():
         tokens = split_tag_tokens(tag)
         split = len(tag) > MAX_TAGS_CHARS or any(
             _tag_rank(token) < _ORDINARY_TAG for token in tokens)
-        pieces.update(dict.fromkeys(tokens if split else [tag]))
+        for piece in tokens if split else [tag]:
+            pieces.setdefault(piece, index)
+
+    def order(tag: str) -> tuple[int, int]:
+        rank = _tag_rank(tag)
+        return (pieces[tag] + 1 if rank else 0, rank)
+
     kept: list[str] = []
     room = MAX_TAGS_CHARS + 1  # the first tag needs no comma
-    for tag in sorted(pieces, key=_tag_rank):  # stable: given order in each rank
+    for tag in sorted(pieces, key=order):  # stable: given order in each rank
         if len(tag) < room:
             kept.append(tag)
             room -= len(tag) + 1
@@ -1337,12 +1347,31 @@ _DURABLE_KEEPER_FILTER = (
 )
 
 
+def _drop_expired_near_matches(conn, ranked, content: str, live_at: str, *, emit: bool):
+    """Leave out expired state rows that only resemble ``content`` (issue #720).
+
+    A fold there would hide the new fact, and a renewal would bring back the old
+    text. An equal expired row stays: it is the one to renew.
+    """
+    normalized = _normalize_content(content)
+    kept = []
+    for row, similarity in ranked:
+        if (_normalize_content(row["content"] or "") != normalized
+                and _expired_state_row(conn, row["id"], live_at)):
+            if emit:
+                print(f"[zmem] dedup skipped: similar memory {row['id']} has expired")
+            continue
+        kept.append((row, similarity))
+    return kept
+
+
 def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
     emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
     prepared: PreparedEmbedding | None = None, durable_keeper_only: bool = False,
+    live_at: str | None = None,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1406,6 +1435,9 @@ def _detect_duplicate(
                 )
             }
             raw_ranked = [(row, sim) for row, sim in raw_ranked if row["id"] not in expiring_ids]
+        if live_at is not None:
+            raw_ranked = _drop_expired_near_matches(
+                conn, raw_ranked, content, live_at, emit=emit)
         ranked = _subject_admit(raw_ranked, tags, type_, emit=emit, content=content)
         if ranked:
             existing, dedup_sim = ranked[0]
@@ -2339,7 +2371,8 @@ def add_memory(
             from storelib.scoped_add import plan_add, sqlite_candidates
 
             emb = _prepared_embedding.vector_for(content, conn=conn)
-            candidates = sqlite_candidates(conn, namespace, include_expiry=durable_keeper_only)
+            candidates = sqlite_candidates(conn, namespace, include_expiry=durable_keeper_only,
+                                           live_at=None if durable_keeper_only else tx_now)
             scope_plan = plan_add(candidates, content=content, tags=tags, type_=type_,
                                   confidence=confidence, taint=taint, signal=signal,
                                   embedding=emb, durable_keeper_only=durable_keeper_only)
@@ -2352,7 +2385,8 @@ def add_memory(
             existing, dedup_sim, emb, _legacy = call_detect_duplicate(
                 _detect_duplicate, conn, content, namespace, tags=tags,
                 type_=type_, emit=not _bypass, prepared=_prepared_embedding,
-                durable_keeper_only=durable_keeper_only)
+                durable_keeper_only=durable_keeper_only,
+                live_at=None if durable_keeper_only else tx_now)
             if _bypass:
                 # A card refresh or an untrusted peer insert must append
                 # without mutating any already-established keeper.
@@ -2363,14 +2397,6 @@ def add_memory(
                 existing, dedup_sim, add_fold_exact, exact_row_retargeted = resolve_add_keeper(
                     transaction, existing, dedup_sim, content=content, tags=tags, type_=type_,
                 )
-
-        if (existing and expiry_class_eff is not None and not add_fold_exact
-                and _expired_state_row(conn, existing["id"], tx_now)):
-            # Issue #720: folding here would hide the new fact behind an
-            # expired one, and a renewal would bring back the old text.
-            print(f"[zmem] dedup skipped: similar memory {existing['id']} has "
-                  "expired; the new fact is stored as its own row")
-            existing = None
 
         if existing:
             if exact_row_retargeted:
@@ -2548,9 +2574,7 @@ def add_memory(
         link_report = generate_links_on_write(
             conn, mid, content=content, namespace=namespace, tags=tags, emb=emb,
             propagate_tags=link_attr_propagate, type_=type_,
-            # A plan that chose a keeper has no neighbors to offer.
-            planned_neighbors=(scope_plan["neighbors"] if scope_plan is not None
-                               and scope_plan["keeper_id"] is None else None),
+            planned_neighbors=scope_plan["neighbors"] if scope_plan is not None else None,
         )
         if link_report["related"] or link_report["contradicts"]:
             print(f"[zmem] links: +{link_report['related']} related, "
@@ -2705,6 +2729,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
     tags=None, type_=None, emit=True, prepared_managed=None, prepared=None, durable_keeper_only=False,
+    live_at=None,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2733,6 +2758,8 @@ def call_detect_duplicate(
     options = dict(dedup_cache=dedup_cache, tags=tags, type_=type_, emit=emit)
     if "durable_keeper_only" in signature.parameters:
         options["durable_keeper_only"] = durable_keeper_only
+    if live_at is not None and "live_at" in signature.parameters:
+        options["live_at"] = live_at
     if prepared is not None and "prepared" in signature.parameters:
         options["prepared"] = prepared
     if prepared_managed is not None and "prepared_managed" in signature.parameters:
@@ -3492,7 +3519,8 @@ def update_memory(
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content_eff, ns, tags=tags_eff,
             type_=type_eff, emit=not _bypass, prepared=_prepared_embedding,
-            durable_keeper_only=durable_keeper_only)
+            durable_keeper_only=durable_keeper_only,
+            live_at=None if durable_keeper_only else tx_now)
         if _bypass:
             existing = None
         # Issue #472 (PR #485 broad-review r2): the exact-keeper search runs
@@ -3595,11 +3623,6 @@ def update_memory(
                     f"{existing['id']} (similarity={dedup_sim:.3f}); rows stay "
                     "separate and link as contradicts"
                 )
-                existing = None
-            if (existing is not None and not fold_is_exact
-                    and _expired_state_row(conn, existing["id"], tx_now)):
-                print(f"[zmem] update dedup skipped: similar memory {existing['id']} "
-                      "has expired; the update lands as its own live row")
                 existing = None
             if existing is not None:
                 should_fold = (

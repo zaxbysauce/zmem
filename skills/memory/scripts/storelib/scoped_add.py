@@ -62,8 +62,14 @@ def neighbor_tags(tags, type_, row):
     return row["tags"]
 
 
-def sqlite_candidates(conn, namespace, *, include_expiry: bool = False):
-    """Read the transaction-local candidate shape on the standalone hub."""
+def sqlite_candidates(conn, namespace, *, include_expiry: bool = False,
+                      live_at: str | None = None):
+    """Read the transaction-local candidate shape on the standalone hub.
+
+    With ``live_at``, a state row whose deadline has passed is marked expired.
+    """
+    from storelib.write import _expired_state_row
+
     expiry_projection = (
         ", EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring"
         if include_expiry else ""
@@ -74,6 +80,8 @@ def sqlite_candidates(conn, namespace, *, include_expiry: bool = False):
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
+        if live_at is not None and record["type"] == "state":
+            record["expired"] = _expired_state_row(conn, record["id"], live_at)
         yield {"order": record.pop("ordinal"), "id": record.pop("id"),
                "content": record.pop("content"), "embedding": record.pop("embedding"),
                "projection": record}
@@ -134,7 +142,9 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
                 del linked[_VECTOR_LINK_LIMIT:]
-            if eligible_keeper and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
+            # An expired row that is only similar must not hide a live one (#720).
+            if (eligible_keeper and not candidate["projection"].get("expired")
+                    and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score)):
                 best.append((row, score))
                 best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
                 del best[2:]
