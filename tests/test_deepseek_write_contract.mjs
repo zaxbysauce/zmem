@@ -5,9 +5,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runTool } from "../deepseek-plugin/launcher.mjs";
-import { registerTools } from "../deepseek-plugin/tools.mjs";
+import { registerTools, TOOL_SPECS } from "../deepseek-plugin/tools.mjs";
 
-test("DeepSeek writes preserve retirement, replacement scope, and refusal", async (t) => {
+test("DeepSeek recall and search pass the complete dash-prefixed query", () => {
+  const query = "--cobalt windlass";
+  assert.deepEqual(TOOL_SPECS.zmem_recall.cli({ query }), [
+    "recall", `--query=${query}`, "--json",
+  ]);
+  assert.deepEqual(TOOL_SPECS.zmem_search.cli({ query }), [
+    "search", `--text=${query}`, "--json",
+  ]);
+});
+
+test("DeepSeek writes preserve retirement and replacement scope and refuse blank content", async (t) => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "zmem-deepseek-write-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   for (const key of Object.keys(process.env)) {

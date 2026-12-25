@@ -33,7 +33,8 @@ export const TOOL_SPECS = {
     write: true, op: "update",
   },
   zmem_supersede: {
-    description: "Supersede a memory, optionally storing replacement content.",
+    description: "Supersede a memory. Omit content to retire it, or provide "
+      + "non-blank content to store a replacement.",
     parameters: { ...ID_PARAMS, content: STRING, namespace: STRING },
     write: true, op: "supersede",
   },
@@ -125,7 +126,7 @@ export function registerTools(ctx, hooks = {}) {
             return {
               isError: true,
               error: {
-                message: "zmem local apply failed (op stays pending): "
+                message: "zmem local apply unconfirmed (do not resubmit): "
                   + ((flush.raw && flush.raw.err) || "unknown").slice(0, 200),
                 info: { name, code: "apply_failed" },
               },
@@ -134,10 +135,13 @@ export function registerTools(ctx, hooks = {}) {
           }
           hooks.onReceipt && hooks.onReceipt(mine);
           if (mine.status !== "committed" && mine.status !== "duplicate") {
+            const retry = mine.status === "rejected"
+              && mine.error === "vector_preparation_retry";
             return {
               isError: true,
               error: {
-                message: "zmem local apply failed: " + (mine.error || mine.status),
+                message: "zmem local apply failed: " + (mine.error || mine.status)
+                  + (retry ? " (operation stays queued for retry; do not resubmit)" : ""),
                 info: { name, code: mine.error || "apply_failed" },
               },
               content: render(args, mine),
