@@ -174,13 +174,20 @@ function lastJson(text) {
   return null;
 }
 
+// Keep dash-prefixed text attached to its option for argparse.
+export function textOptionArgs(option, value) {
+  return typeof value === "string" && value.startsWith("-")
+    ? [`${option}=${value}`]
+    : [option, value];
+}
+
 // Passive moment through the T-05 CLI seam (both modes; remote_gate routes).
 // opts.env MERGES over the consumer's env defaults (caller keys win,
 // childEnv normalization + ZMEM_HOST still apply) — never replaces them.
 export async function runMoment(moment, { query = "", session, namespace, cwd, env: extraEnv, ...opts } = {}) {
   const args = [process.execPath.startsWith("python") ? process.execPath : "python",
     "-X", "utf8", STORE_PY, "prefetch", "--reserve", "--json",
-    "--query", query || "", "--namespace", namespace || "user:global",
+    ...textOptionArgs("--query", query || ""), "--namespace", namespace || "user:global",
     "--moment", moment, "--lane", "deepseek",
     "--session-id", session || ""];
   if (process.env.ZMEM_PRINCIPAL && !(process.env.ZMEM_REMOTE_URL || "").trim()) {
