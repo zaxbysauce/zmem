@@ -567,6 +567,99 @@ def test_deepseek_mask_covers_the_shapes_that_the_queue_refuses():
     assert not any(has_credential_shape(name) for name in plain)
 
 
+def _mask(texts):
+    node = shutil.which("node")
+    assert node, "no node available to run the mask"
+    done = subprocess.run(
+        [node, "--input-type=module", "-e",
+         "const m = await import(process.argv[1]);"
+         "const {readFileSync} = await import('node:fs');"
+         "console.log(JSON.stringify("
+         "JSON.parse(readFileSync(0, 'utf8')).map((t) => m.maskSecrets(t))));",
+         (REPO_ROOT / "deepseek-plugin/state.mjs").as_uri()],
+        input=json.dumps(texts), capture_output=True, text=True,
+        encoding="utf-8", timeout=20)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_deepseek_mask_removes_the_whole_value():
+    body = "MIIEpAIBAAKCAQEA" + "a1B2c3D4e5" * 4
+    begin = "-----BEGIN RSA PRIVATE " + "KEY-----"
+    end = "-----END RSA PRIVATE " + "KEY-----"
+    run = "a1B2c3D4e5" * 2
+    basic = "ZGVwbG95OmExQjJj" + "M0Q0ZTU="
+    for text, secret in (
+            ("private_key: %s\n%s\n%s after" % (begin, body, end), body),
+            ("private_key: %s\nab%s" % (begin, body[:12]), body[:12]),
+            ('token: \\"Bearer %s\\"' % run, run),
+            ("project:Basic " + basic, basic),
+            ("a\x0bpass=" + run, run), ("a\x85pass=" + run, run)):
+        masked = _mask([text])[0]
+        assert secret not in masked and "[REDACTED_SECRET]" in masked, masked
+    plain = ["a basic idea", "the text after the key stays"]
+    assert _mask(plain) == plain
+    assert _mask(["%s\n%s\n%s after" % (begin, body, end)]) == [
+        "[REDACTED_SECRET] after"]
+
+
+def test_deepseek_mask_is_linear_on_hostile_text():
+    # Each text took minutes with a pattern that scans the rest again. The
+    # limit is the 20 seconds of _mask; a linear scan needs milliseconds.
+    size = 1000000
+    begin = "-----BEGIN PRIVATE " + "KEY-----"
+    for unit in ("://a:", "-eyJ", begin, "token ", "Basic ", "pass\t"):
+        text = unit * (size // len(unit))
+        assert len(_mask([text])[0]) > 0, unit
+    # Control: the password at the end of a long run is still found.
+    assert _mask(["://a:" * 1000 + "x@h"]) == ["://a:[REDACTED_SECRET]@h"]
+
+
+def test_launcher_timeout_log_hides_a_credential_in_the_namespace():
+    node = shutil.which("node")
+    assert node, "no node available to run the launcher"
+    token = "ghp_" + "a1B2c3D4e5" * 4
+    for name, shown in (("project:" + token, "project:[REDACTED_SECRET]"),
+                        ("project:c:/work/alpha", "project:c:/work/alpha")):
+        client, _hub_dir = _case("timeout")
+        done = subprocess.run(
+            [node, "-e",
+             "const l = require(process.argv[1]);"
+             "const r = l.appendOuterTimeoutDecision(process.env,"
+             " 'capture-correction', 'launcher', {timeout_ms: 3000});"
+             "console.log(JSON.stringify(r));", str(LAUNCHER)],
+            capture_output=True, text=True, encoding="utf-8",
+            env=_client_env(client, ZMEM_NAMESPACE=name), timeout=60)
+        assert done.returncode == 0, done.stderr
+        log = (client / "zmem-decisions.log").read_text(encoding="utf-8")
+        assert " hook=capture-correction ns=%s sid=" % shown in log, log
+        assert json.loads(done.stdout)["namespace"] == shown, done.stdout
+        assert token not in log + done.stdout
+
+
+def test_deepseek_state_file_masks_before_each_cut():
+    # The delivered text is cut at 6000 characters and a tool error at 300.
+    client, _hub_dir = _case("cut")
+    root = client.parent
+    scripts = root / "backend" / "skills" / "memory" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "store.py").write_text(
+        "import json, os\n"
+        "print(json.dumps({'rendered': 'x' * 5980 + ' '"
+        " + os.environ['ZMEM_NAMESPACE']}))\n", encoding="utf-8")
+    script = _ONE_STEP.replace(
+        "register: () => {}", "register: () => { throw new Error("
+        "'y'.repeat(280) + ' ' + process.env.ZMEM_NAMESPACE); }")
+    _run_plugin(root, _client_env(
+        client, ZMEM_NAMESPACE="project:ghp_" + "a1B2c3D4e5" * 4,
+        ZMEM_CAPTURE="0", ZMEM_ROOT=str(root / "backend")), script)
+    state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+    assert state["deliveredText"].startswith("x" * 5980), state["reason"]
+    assert state["toolsError"].startswith("y" * 280), state["toolsError"]
+    leaked = _files_with(root, "ghp_a1B")
+    assert leaked == [], leaked
+
+
 def test_session_id_is_kept():
     session = "0123456789abcdef" * 2
     client, hub_dir = _case("session")
