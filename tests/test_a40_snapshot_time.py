@@ -447,6 +447,34 @@ def test_completed_refresh_cleans_up_before_the_next_one_can_start():
         assert not fsnap.stamp_present(c.env)
 
 
+def test_marker_is_written_and_removed_under_the_lock():
+    # An earlier refresh can remove the marker until it frees the lock, and
+    # the next prompt can write its own as soon as this one frees it.
+    real_lock, real_refresh = fsnap._refresh_lock, fsnap._refresh_locked
+    during, at_release = [], []
+
+    with client() as c:
+        @contextlib.contextmanager
+        def lock(env):
+            with real_lock(env) as locked:
+                c.marker.unlink(missing_ok=True)  # the earlier refresh
+                yield locked
+                at_release.append(
+                    (c.marker.exists(), fsnap.stamp_present(env)))
+
+        def refresh(*args):
+            during.append(c.marker.exists())
+            return real_refresh(*args)
+
+        fsnap.write_stamp(c.env)
+        with mock.patch.object(fsnap, "_refresh_lock", lock), \
+                mock.patch.object(fsnap, "_refresh_locked", refresh):
+            assert fsnap._maybe_refresh(a12.Hub(a12.make_payload(1)), c.env)
+    assert during == [True], f"marker during the refresh: {during}"
+    assert at_release == [(False, False)], (
+        f"(marker, stamp) when the lock is freed: {at_release}")
+
+
 def test_failed_start_is_reported_and_not_repeated_at_every_prompt():
     for fresh_pair in (True, False):
         with client() as c, fake_start(
