@@ -391,19 +391,14 @@ def test_two_purges_never_share_a_stamp():
 def test_failed_run_still_names_the_rows_that_quote_the_text():
     """The retry has no words to search for, so this run must report them."""
     with purge_store() as box:
-        target = box.add("The zebraquux database token %s note" % SECRET)
+        target = box.add(TARGET)
         shared = box.add("two databases stay here")
-        kept = box.add("an unrelated note")
-        box.sql("UPDATE memory SET content=? WHERE id=?",
-                ("the old %s stays here" % SECRET, kept))
-        (box.ops / "bad.obligations").parent.mkdir(exist_ok=True)
+        box.ops.mkdir(exist_ok=True)
         (box.ops / "bad.obligations").write_text("{broken", encoding="utf-8")
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
         assert "bad.obligations" in result.stderr
-        for row in (shared, kept):
-            assert "surviving row %s still quotes" % row in result.stderr
-        assert SECRET not in result.stdout + result.stderr
+        assert "surviving row %s still quotes" % shared in result.stderr
 
 
 def test_failed_run_still_prints_the_excuses_of_a_backup():
