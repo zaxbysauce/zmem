@@ -422,6 +422,7 @@ def test_crash_is_reported_when_another_refresh_removed_the_marker():
     # Two prompts at once start two processes. The first one can remove the
     # marker of the second one before that has the lock.
     with client(Hub()) as c:
+        c.broker.mkdir()  # as the hook does; else the process ends at once
         done = c.run_worker(
             "import os\n"
             "snapshot._refresh_locked = lambda *_args: os._exit(9)")
