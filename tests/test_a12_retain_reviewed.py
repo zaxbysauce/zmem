@@ -107,7 +107,8 @@ def test_pending_outcome_follows_its_group():
     scratch = _scratch()
     _retain(scratch, _error_rows(range(1, 3)))
     first = _queue(scratch)[0]
-    _retain(scratch, _error_rows(range(1, 31)))
+    assert _retain(scratch, _error_rows(range(1, 31))) == {
+        "count": 1, "ok": True}
     [grown] = _queue(scratch)
     assert grown["id"] == first["id"]
     assert grown["occurrences"] == 30, grown
