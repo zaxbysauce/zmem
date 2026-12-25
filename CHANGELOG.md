@@ -19,6 +19,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Bug Fixes
 
+* **adapters:** honor read and replacement contracts ([#744](https://github.com/zaxbysauce/zmem/pull/744)).
+  DeepSeek supersede with replacement text now stores a successor. Older queued
+  raw supersede operations that include content are rejected with `bad_op`,
+  leaving the target memory live (#707).
+
 * **canary:** close swarm-pr-feedback findings on PR [#693](https://github.com/zaxbysauce/zmem/issues/693) ([75f7c48](https://github.com/zaxbysauce/zmem/commit/75f7c48206f8a77975acea7c149c56fca0f7e638))
 * **canary:** report default scratch cleanup outcomes ([76b4bc5](https://github.com/zaxbysauce/zmem/commit/76b4bc53c554a2490d923c8ba83ae7bebced70d6))
   Lane artifacts include a path-free note when cleanup fails.
