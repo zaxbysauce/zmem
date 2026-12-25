@@ -1806,13 +1806,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             return None
         return next(iter(origins))
 
-    def check_origin(path, folder) -> None:
-        namespace = origin_of(path)
-        if namespace is None:
-            unresolved_folders.add(folder)
-        else:
-            folder_namespaces.setdefault(folder, set()).add(namespace)
-
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
     stats = _new_yield(len(files))
@@ -1838,7 +1831,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             c for c in _mine_corrections_from_transcript(
                 path, folder, text=cleaned_suffix)
             if _hm.correction_key(c.get("message")) not in offered]
-        corrections.extend(file_corrections)
         details, rejs = _failures_from_transcript(
             str(path), text=cleaned_suffix)
         for r in rejs:
@@ -1869,6 +1861,19 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             else:
                 fresh.append(e)
         file_errors = fresh[::-1]
+        if queue and (file_corrections or file_errors):
+            namespace = origin_of(path)
+            if namespace is not None:
+                folder_namespaces.setdefault(folder, set()).add(namespace)
+            elif checkpoint.get("held"):
+                # Only this transcript waits; its checkpoint stays.
+                print("[zmem] mine-history: skipping held transcript with an "
+                      "unresolved origin in %s; it is offered when its "
+                      "directory exists again" % folder, file=sys.stderr)
+                continue
+            else:
+                unresolved_folders.add(folder)
+        corrections.extend(file_corrections)
         errors.extend(file_errors)
         carried = next_checkpoint.get("pending", {})
         pending_checkpoints.append({
@@ -1881,8 +1886,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             "window": window, "counted": counted,
             "fresh": bool(file_corrections or file_errors),
         })
-        if queue and (file_corrections or file_errors):
-            check_origin(path, folder)
 
     # Counted by earlier runs; no text was stored. Fresh transcripts have
     # settled their folder's namespace by now.
@@ -2011,7 +2014,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     # --limit cut some: read these bytes again next time and
                     # remember what was offered. Their errors recount then.
                     state = dict(
-                        state, offset=state["resume_offset"],
+                        state, held=True, offset=state["resume_offset"],
                         prefix_sha256=state["resume_sha256"],
                         offered=sorted(p["offered"] | (p["keys"] - cut_here)),
                         counted_offset=state["offset"],

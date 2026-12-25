@@ -3099,6 +3099,9 @@ a successful no-op from a failure even though every hook path still exits 0.
 Once it has read input it adds `files_seen`, `turns_parsed` and
 `lines_skipped`. `retain` and `retain-adapt` print one
 `[zmem] retain: warning:` line when input was seen and no turn could be read.
+The counts of `retain` cover the rows that it received. Behind `retain-adapt`
+(the hook driver), records that the adapter drops are not in `lines_skipped`,
+except when the adapter returns nothing.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex

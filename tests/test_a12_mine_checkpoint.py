@@ -330,6 +330,38 @@ def test_new_chunk_errors_are_not_skipped():
         b.review()
         b.append(b.error("t3", chunk_id="2") + b.error("t4", chunk_id="2"))
         assert len(b.mine()["error_patterns"]) == 1
+        # The correction cut in the old chunk is not skipped either.
+        assert CORRECTIONS[1] in b.queued(), b.queued()
+        assert CORRECTIONS[0] not in b.queued(), b.queued()
+
+
+def test_held_transcript_with_deleted_cwd_does_not_block_the_folder():
+    # --limit 0 cuts everything, so no offered hash is stored.
+    for limit in ("1", "0"):
+        with box() as b:
+            gone = b.project / "sub"
+            gone.mkdir()
+            b.append(b.user(CORRECTIONS[0], cwd=gone)
+                     + b.user(CORRECTIONS[1], cwd=gone))
+            b.mine("--limit", limit)
+            offered = b.queued()
+            assert len(offered) == int(limit), offered
+            b.review()
+            held = b.checkpoint()
+            gone.rmdir()
+            other = b.transcript.with_name("new.jsonl")
+            other.write_bytes(b.user(CORRECTIONS[2]))
+            b.mine()
+            assert b.queued() == [CORRECTIONS[2]], (limit, b.queued())
+            b.review()
+            checkpoints = [
+                json.loads(p.read_text(encoding="utf-8")) for p in
+                (b.data / "history-checkpoints").glob("*.json")]
+            assert held in checkpoints, (limit, checkpoints)
+            gone.mkdir()
+            b.mine()
+            assert sorted(b.queued() + offered) == sorted(CORRECTIONS[:2]), (
+                limit, b.queued())
 
 
 def test_unqueueable_folder_does_not_use_up_the_limit():

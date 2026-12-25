@@ -67,7 +67,8 @@ def _progress_fields(state: dict) -> dict:
     whose offset is held back because ``--limit`` cut some also has
     ``offered`` (hashes of corrections already offered) and ``counted`` (errors
     of each type already part of an offered pattern, with the length and
-    digest of the bytes they were counted in). None stores transcript text.
+    digest of the bytes they were counted in), and ``held`` (set even when
+    nothing was offered). None stores transcript text.
     """
     fields: dict = {}
     for name in ("pending", "counted"):
@@ -97,6 +98,8 @@ def _progress_fields(state: dict) -> dict:
                   if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{16}", h)]
         if hashes:
             fields["offered"] = hashes
+    if state.get("held") is True:
+        fields["held"] = True
     return fields
 
 
@@ -195,7 +198,9 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
                 and raw[start:start + 1] not in (b"", b"\r", b"\n")):
             start = data.rfind(b"\n", 0, start) + 1
     resumed = start
-    if str(stored_chunk or "0") != latest_chunk:
+    held = _progress_fields(checkpoint)
+    # A held transcript still owes its older chunks: skip nothing.
+    if str(stored_chunk or "0") != latest_chunk and not held.get("held"):
         start = chunk_start
 
     suffix = data[start:].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -213,7 +218,6 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
     }
     # "counted" describes a held window: it applies only while this read
     # starts where that one did and the bytes it counted are unchanged.
-    held = _progress_fields(checkpoint)
     end = held.get("counted_offset")
     if (end is not None and start == offset and end <= len(data)
             and hashlib.sha256(data[:end]).hexdigest()
@@ -437,9 +441,8 @@ def project_folder_candidates(project_dir=None) -> List[str]:
     """Discovery candidate folder names for the current project.
 
     The encoding is LOSSY: a literal hyphen in the path is indistinguishable
-    from the `-` separator, Claude Code preserves underscores verbatim while the
-    encoded form uses hyphens (claude-reflect's history scan handles the
-    underscore/hyphen ambiguity by "try replacing underscores"), and on Windows
+    from the `-` separator. Claude Code writes an underscore as `-` (issue
+    #728); the underscore form stays as an extra candidate. On Windows
     CC maps a drive colon to `-` and drops the leading dash. So we return the
     canonical encoded name PLUS a targeted alternate that swaps `-`/`_` in the
     TRAILING basename, PLUS (on a drive path) the exact on-disk Windows form.
