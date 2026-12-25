@@ -259,11 +259,12 @@ def test_names_never_echo_the_text():
 
 def test_every_row_with_residue_is_named():
     with purge_store() as box:
-        target = box.add("The staging login is Harbour99-Bluefin today")
+        # No word pair in the name: a pair names its rows on another path.
+        target = box.add("The staging login is Harbour99Bluefin today")
         rows = [box.add("rotate it soon"), box.add("an unrelated note")]
         for row, form in zip(rows, ("rotate %s, soon", "old (%s) note")):
             box.sql("UPDATE memory SET content=? WHERE id=?",
-                    (form % "Harbour99-Bluefin", row))
+                    (form % "Harbour99Bluefin", row))
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
         for row in rows:
@@ -298,6 +299,28 @@ def test_retry_knows_a_one_word_text_of_a_backup():
         assert box.purge(target).returncode == 0
         result = box.purge(target, extra=_backups(box))
         assert result.returncode == 6, result.stdout + result.stderr
+
+
+def test_one_word_text_beside_a_longer_text():
+    """A one-word text is never excused, also in a purge of several rows."""
+    with purge_store() as box:
+        targets = [box.add("gribblenock"), box.add(TARGET)]
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, "many gribblenocks", kept)
+        result = box.purge(*targets)
+        assert result.returncode == 5, result.stdout + result.stderr
+
+
+def test_retry_excuses_a_word_in_a_backup():
+    """Only the row in the snapshot shows that the word is one of several."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        kept = box.add("two databases stay here")
+        snapshot = box.backup("store-1.sqlite")
+        assert box.purge(target).returncode == 0
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert box.ids(snapshot) == {kept}
 
 
 # -- every clean-up step runs ------------------------------------------------
