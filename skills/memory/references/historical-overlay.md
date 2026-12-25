@@ -870,9 +870,12 @@ entirely.
 #### Snapshot-refresh refusal decision lines — issue #449
 
 Since 0.146.0 a refused snapshot refresh (any shipped refusal class:
-`hub-unreachable`, `hub-refused`, `payload-invalid`, and `time-limit` since
-issue #715) appends ONE bounded
-line to the guarded decisions log beside the unchanged #437 stderr line:
+`hub-unreachable`, `hub-refused`, `payload-invalid`, and since issue #715
+`time-limit` and `storage-error`) appends ONE bounded
+line to the guarded decisions log beside the #437 stderr line. Since issue
+#715 a detached process refreshes for the hooks, and nobody reads its
+stderr; `doctor --fleet` shows the class and the detail of the last refusal
+instead. The line:
 `[<ts>] zmem-hook status=silent reason=<class> ids=[] all=[]
 snapshot_refresh=refused`. The line is parseable by the shipped
 decision-log reader via the additive TERMINAL `snapshot_refresh=` optional

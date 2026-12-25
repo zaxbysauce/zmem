@@ -6885,28 +6885,37 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
 
 
 def _fleet_refresh_failure(resolved_store: Path,
-                           now: float) -> tuple[str, float]:
-    """(reason, age in seconds) of the last failed snapshot refresh, or
-    ("", 0.0). The reason is ``unfinished`` while a refresh runs and after
-    one died (issue #715)."""
+                           now: float) -> tuple[str, str, float]:
+    """(reason, detail, age in seconds) of the last failed snapshot refresh,
+    or ("", "", 0.0). The reason is ``unfinished`` while a refresh runs and
+    after one died (issue #715)."""
+
+    def text(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        if not (value.isascii() and value.isprintable()):
+            value = ascii(value)
+        return value[:200]
+
     marker = resolved_store.parent / "broker" / "refresh-backoff.json"
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
         failed_at = float(data["failed_at"])
         if not math.isfinite(failed_at):
-            return "", 0.0
+            return "", "", 0.0
         # Releases before issue #715 wrote only the kind.
-        reason = str(data.get("reason") or data.get("kind") or "unknown")
-        return reason, max(0.0, now - failed_at)
+        reason = text(data.get("reason")) or text(data.get("kind"))
+        return (reason or "unknown", text(data.get("detail")),
+                max(0.0, now - failed_at))
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        return "", 0.0
+        return "", "", 0.0
 
 
 def _check_fleet_snapshot_age(resolved_store: Path,
                               now_epoch: float | None = None) -> dict:
     state, meta = _fleet_snapshot_state(resolved_store)
     now = now_epoch if now_epoch is not None else time.time()
-    failure, failure_age = _fleet_refresh_failure(resolved_store, now)
+    failure, detail, failure_age = _fleet_refresh_failure(resolved_store, now)
     from fleet.snapshot import WORKER_LIMIT_S
     running = failure == "unfinished" and failure_age <= WORKER_LIMIT_S
     failed: dict = {}
@@ -6914,7 +6923,10 @@ def _check_fleet_snapshot_age(resolved_store: Path,
     if failure and not running:
         failed = {"last_failure": failure,
                   "last_failure_age_s": int(failure_age)}
-        note = f" The last refresh failed {int(failure_age)}s ago: {failure}."
+        if detail:
+            failed["last_failure_detail"] = detail
+        note = (f" The last refresh failed {int(failure_age)}s ago: {failure}"
+                + (f" ({detail})." if detail else "."))
     if state == "absent" and running:
         return _check("fleet-snapshot-age", "skip",
                       "No offline snapshot on this machine yet; a refresh "
