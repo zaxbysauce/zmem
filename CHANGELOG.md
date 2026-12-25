@@ -405,6 +405,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)
 
+- `purge` now follows a row that was moved to another namespace and removes its
+  superseded versions there too. (#710)
+- `purge` no longer fails because one plain word of the purged text is inside a
+  longer word of a kept row or of the store's own schema. It reports each such
+  word and does not call the store clean. It now fails for a whole copy that it
+  missed before (a long row, or a copy inside JSON). Every clean-up step runs
+  after an earlier failure, and an installed procedure that could not be retired
+  gives exit 6. The advice no longer tells you to clear the deny-list. (#711)
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after
