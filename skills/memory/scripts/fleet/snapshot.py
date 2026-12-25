@@ -950,13 +950,20 @@ def _refresh(http: Any, env: dict[str, str], deadline_ms: int | None,
             # the marker that _start_refresh wrote for this one.
             _write_backoff_marker(
                 env, _BACKOFF_KIND_UNFINISHED, "unfinished")
-        done = _refresh_locked(http, env, deadline_ms)
-        if done and clear:
-            # Before the lock is free: the next marker is not ours.
-            clear_stamp(env)
-            with contextlib.suppress(OSError):
-                (_broker_dir(env) / "refresh-backoff.json").unlink()
-        return done
+        # Before the lock is free: the next marker is not ours.
+        try:
+            done = _refresh_locked(http, env, deadline_ms)
+            if done and clear:
+                clear_stamp(env)
+                with contextlib.suppress(OSError):
+                    (_broker_dir(env) / "refresh-backoff.json").unlink()
+            return done
+        except Exception as exc:  # noqa: BLE001 - reported in the marker
+            if not clear:
+                raise
+            _write_backoff_marker(env, _BACKOFF_KIND_WORKER, "worker-error",
+                                  _stored_detail(exc))
+            return False
 
 
 def _refresh_locked(http: Any, env: dict[str, str],
@@ -1213,6 +1220,8 @@ def _run_refresh_worker() -> int:
         done = _refresh_and_clear(http, env, int(REFRESH_DEADLINE_S * 1000))
         return 0 if done else 1
     except Exception as exc:  # noqa: BLE001 - nobody reads this stderr
+        # This process never had the lock: _refresh reports its own errors.
+        # A refresh that has it replaces or removes this marker at its end.
         _write_backoff_marker(env, _BACKOFF_KIND_WORKER, "worker-error",
                               _stored_detail(exc))
         return 1
