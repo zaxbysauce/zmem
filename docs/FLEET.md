@@ -351,14 +351,16 @@ still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
 place of that whole text and keeps the rest of the report (issue #699). This is
 a pattern check. Common regular expressions, escaped line breaks and relative
 paths stay as they are, but a text that can be both counts as a path (for
-example `/help` or `\server`). Known gaps, which stay in the text:
+example `/help` or `\server`). Known gaps, which stay in the text, include:
 
 - a route after an HTTP method that is really a path (`GET /data/x`);
-- a rooted Windows name inside other text that also reads as an escape and a
-  word (`open \new`, `cwd:\backup`, `cwd:\nas\temp`), or that has one or two characters
-  (`open \hr`);
-- a rooted Windows path directly after `*`, `+`, `?` or `}`, unless it starts
-  with a usual root directory such as `\Windows\`.
+- a slash path directly after `*`, and one directly after `<`, `@` or `#`
+  (`@/data/x`) unless it starts with a usual root directory such as `/etc/`;
+- a rooted Windows name or server name that also reads as an escape and a word
+  (`open \new`, `cwd:\backup`, `cwd:\nas\temp`, `cwd:\\nas`);
+- a rooted Windows name of one or two characters (`open \hr`);
+- a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
+  unless it starts with a usual root directory such as `\Windows\`.
 
 Disclosed divergences from the local path (all deliberate):
 
