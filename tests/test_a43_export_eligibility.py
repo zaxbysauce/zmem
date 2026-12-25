@@ -146,7 +146,8 @@ def test_second_memory_of_a_capture_is_checked():
             "WHERE capture_id='cap-1'", (json.dumps(["mem-1", "mem-1b"]),))
         case.conn.commit()
         first = _export(case, "pair")
-        assert not any(first["excluded_counts"].values()), first
+        # The two captures have the same text, so one is dropped as a duplicate.
+        assert first["excluded_counts"] == {"exact_duplicate": 1}, first
         case.conn.execute("UPDATE memory SET taint='untrusted_web' WHERE id='mem-1b'")
         case.conn.commit()
         with unittest.TestCase().assertRaisesRegex(
