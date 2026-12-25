@@ -124,7 +124,8 @@ function expandHome(p) {
 const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
   + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
   + "does not support (postgres-reservation-required).";
-const NOTICE_LINE_MAX = 3;
+const NOTICE_LINE_MAX = 3; // lines with no reply to judge them by
+const NOTICE_TOTAL_MAX = 10; // lines per session, whatever happens
 const AUXILIARY_AGENTS = new Set(["title", "summary", "compaction"]);
 
 // --- Injection bridge (ONE python subprocess per request) --------------------
@@ -619,10 +620,51 @@ const CAPTURE_SECRET_SIMPLE = [
   /\bsk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
-  /\beyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}(?![0-9A-Za-z_-])/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g,
 ];
+const PEM_BEGIN = /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
+const PEM_END = /-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
+
+// /\beyJ[\w-]{40,}\.[\w-]{10,}/ by maximal runs: the regex is quadratic on
+// repeated "-eyJ".
+function redactJwts(text) {
+  const run = /[A-Za-z0-9_-]+/g;
+  const tail = /[A-Za-z0-9_-]*/y;
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  for (let m = run.exec(text); m; m = run.exec(text)) {
+    const end = run.lastIndex;
+    if (text[end] !== ".") continue;
+    const head = /\beyJ/.exec(m[0]);
+    if (!head || m[0].length - head.index - 3 < 40) continue;
+    tail.lastIndex = end + 1;
+    tail.test(text);
+    if (tail.lastIndex - end - 1 < 10) continue;
+    out += text.slice(cursor, m.index + head.index) + REDACTED_SECRET;
+    cursor = tail.lastIndex;
+    run.lastIndex = cursor;
+    count += 1;
+  }
+  return { text: out + text.slice(cursor), count };
+}
+
+// BEGIN..END whole blocks. Stops at the first BEGIN with no END after it: a
+// lazy regex rescans to the end of the text for every later BEGIN.
+function redactPemBlocks(text) {
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  PEM_BEGIN.lastIndex = 0;
+  for (let b = PEM_BEGIN.exec(text); b; b = PEM_BEGIN.exec(text)) {
+    PEM_END.lastIndex = PEM_BEGIN.lastIndex;
+    if (!PEM_END.exec(text)) break;
+    out += text.slice(cursor, b.index) + REDACTED_SECRET;
+    cursor = PEM_END.lastIndex;
+    PEM_BEGIN.lastIndex = cursor;
+    count += 1;
+  }
+  return { text: out + text.slice(cursor), count };
+}
 
 // RFC 7617: a Basic value is a credential only when it decodes to
 // "user:password", so prose such as "Basic auth is on" survives.
@@ -700,6 +742,15 @@ function redactCaptureText(text) {
       return match === REDACTED_SECRET ? match : REDACTED_SECRET;
     });
   }
+  for (const scan of [redactJwts, redactPemBlocks]) {
+    const found = scan(out);
+    out = found.text;
+    count += found.count;
+  }
+  out = out.replace(PEM_BEGIN, () => {
+    count += 1;
+    return REDACTED_SECRET;
+  });
   out = out.replace(CAPTURE_SSHPASS, maskValue);
   const urls = redactUrlPasswords(out);
   return { text: urls.text, count: count + urls.count };
@@ -976,12 +1027,12 @@ export default async function zmemPlugin(input, options = {}) {
   }
 
   // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
-  // and this adapter cannot acknowledge one. Say so once. The transform hook
-  // cannot see which agent asks, and the title request of a first prompt
-  // shares the session, so the line counts as delivered only when the
-  // chat.params hook that follows names a conversation agent. A host without
-  // that hook gets the line NOTICE_LINE_MAX times and no more.
-  const noticeLines = new Map(); // sessionID -> lines pushed
+  // and this adapter cannot acknowledge one. Say so. No hook proves that a
+  // prepared request reached the model, so the line counts as delivered only
+  // when an assistant message of a request that carried it completes without
+  // an error (message.updated with time.completed). Until then it repeats:
+  // losing the line is worse than repeating it.
+  const noticeState = new Map(); // sessionID -> counters, see noticeFor
   const toasted = new Set(); // top-level sessionIDs
   const parentOf = new Map(); // child sessionID -> parent sessionID
 
@@ -998,14 +1049,42 @@ export default async function zmemPlugin(input, options = {}) {
     return current;
   }
 
+  // unconfirmed: lines not yet refunded (title, retry, failed message).
+  // total: every line pushed, so a provider that always fails stays bounded.
+  // pushed / missed: the transforms since the last conversation request.
+  // awaiting: the user message whose request carried the line.
+  function noticeFor(sessionId) {
+    let state = noticeState.get(sessionId);
+    if (!state) {
+      state = { unconfirmed: 0, total: 0, delivered: false, pushed: false,
+        missed: false, awaiting: null };
+      bounded(noticeState).set(sessionId, state);
+    }
+    return state;
+  }
+
+  function refund(state) {
+    state.unconfirmed = Math.max(0, state.unconfirmed - 1);
+  }
+
   function announceUnsupportedHub(sessionId, envelope, system) {
-    if (envelope.reason !== "postgres-reservation-required") return;
-    const sent = noticeLines.get(sessionId) || 0;
-    if (sent < NOTICE_LINE_MAX && Array.isArray(system)) {
-      system.push("ZMem notice (ignore it if you are writing a title or a "
-        + "summary): " + POSTGRES_UNSUPPORTED_NOTICE
-        + " Tell the user this once.");
-      bounded(noticeLines).set(sessionId, sent + 1);
+    const refused = envelope.reason === "postgres-reservation-required";
+    const known = noticeState.get(sessionId);
+    if (!refused) {
+      if (known) known.missed = true;
+      return;
+    }
+    const state = noticeFor(sessionId);
+    if (!state.delivered && state.unconfirmed < NOTICE_LINE_MAX
+        && state.total < NOTICE_TOTAL_MAX && Array.isArray(system)) {
+      system.push("ZMem notice (ignore it if your only task is to write a "
+        + "session title or compact this session): "
+        + POSTGRES_UNSUPPORTED_NOTICE + " Tell the user this once.");
+      state.unconfirmed += 1;
+      state.total += 1;
+      state.pushed = true;
+    } else {
+      state.missed = true;
     }
     const root = topLevelSession(sessionId);
     const tui = input && input.client && input.client.tui;
@@ -1022,13 +1101,36 @@ export default async function zmemPlugin(input, options = {}) {
     } catch { /* fail-open */ }
   }
 
-  function confirmNotice(hookInput) {
-    const sessionId = sessionIdFor(hookInput);
+  // chat.params runs before the network call, so it only records who asked.
+  function noteRequest(hookInput) {
+    const state = noticeState.get(sessionIdFor(hookInput));
     const agent = hookInput && hookInput.agent;
     const name = (agent && agent.name) || agent;
-    if (noticeLines.has(sessionId) && typeof name === "string"
-        && !AUXILIARY_AGENTS.has(name)) {
-      noticeLines.set(sessionId, NOTICE_LINE_MAX);
+    if (!state || typeof name !== "string") return;
+    if (AUXILIARY_AGENTS.has(name)) {
+      refund(state);
+      return;
+    }
+    const turn = (hookInput.message && hookInput.message.id) || "";
+    if (state.awaiting === turn) refund(state); // a retry of the same turn
+    // Another transform without the line may belong to this request.
+    state.awaiting = state.pushed && !state.missed ? turn : null;
+    state.pushed = false;
+    state.missed = false;
+  }
+
+  function noteReply(event) {
+    const info = event.properties && event.properties.info;
+    if (!info || info.role !== "assistant" || info.summary) return;
+    const state = noticeState.get(info.sessionID);
+    if (!state || state.awaiting === null) return;
+    if (state.awaiting && info.parentID !== state.awaiting) return;
+    if (info.error) {
+      refund(state);
+      state.awaiting = null;
+    } else if (info.time && info.time.completed) {
+      state.delivered = true;
+      state.awaiting = null;
     }
   }
 
@@ -1067,7 +1169,7 @@ export default async function zmemPlugin(input, options = {}) {
       announceUnsupportedHub(sessionId, envelope, output.system);
     },
     "chat.params": async (hookInput) => {
-      confirmNotice(hookInput); // read only; never changes the parameters
+      noteRequest(hookInput); // read only; never changes the parameters
     },
     "experimental.session.compacting": async (hookInput, output) => {
       const sessionId = sessionIdFor(hookInput);
@@ -1094,6 +1196,7 @@ export default async function zmemPlugin(input, options = {}) {
       const sessionID = envelope ? envelope.sessionID : "";
       if (type.startsWith("message")) {
         _ingestMessageEvent(evt); // capture engine (aggregation + finalize)
+        if (type === "message.updated") noteReply(evt);
       }
       if (type === "session.created" || type === "session.updated") {
         noteParentSession(evt);
@@ -1218,7 +1321,7 @@ export default async function zmemPlugin(input, options = {}) {
       finalizeAllPending();
       pending.clear();
       openMessages.clear();
-      noticeLines.clear();
+      noticeState.clear();
       toasted.clear();
       parentOf.clear();
     },
