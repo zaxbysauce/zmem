@@ -211,6 +211,8 @@ def test_every_enabled_plugin_needs_approval(tmp_path):
     plugins = {"zmem@old": {}, "zmem@new": ON}
     check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
     assert check["details"]["missing"] == BOTH, check
+    # The warning names only the plugin that needs the approval.
+    assert "without approval: zmem@new)" in check["summary"], check
     state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE)}
     assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
 

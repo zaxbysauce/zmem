@@ -3998,6 +3998,7 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
     trusted: list[str] = []
     missing: list[str] = []
     off: list[str] = []
+    unapproved: set[str] = set()
     for event in compared:
         handlers = _codex_hook_handlers(manifest_data, event)
         # A source must approve every handler; an event with none never passes.
@@ -4009,12 +4010,19 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
             trusted.append(event)
             continue
         missing.append(event)
+        unapproved.update(name for name in plugins or ()
+                          if not handlers <= approved.get(
+                              f"{name}:hooks/hooks.codex.json", set()))
         if any(handlers & disabled.get(name, set()) for name in required or disabled):
             off.append(event)
     if missing:
         summary = f"untrusted-hook {','.join(missing)}"
         if off:
             summary += f" (disabled in Codex: {','.join(off)})"
+        if unapproved:
+            # A plugin that is listed but no longer installed cannot be
+            # approved; its name tells the user which entry to remove.
+            summary += f" (plugins without approval: {','.join(sorted(unapproved))})"
         return _check(
             "untrusted-hook",
             "warn",

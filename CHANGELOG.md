@@ -401,7 +401,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Four operator messages now name the real cause (#731, #732, #733, #734). A
+- Four operator messages now name the real cause (#731, #732, #733, #734). An
   `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
   that cannot use the embedding lease folder exit 77 with
   `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
