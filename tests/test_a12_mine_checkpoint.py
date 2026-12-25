@@ -180,10 +180,11 @@ def test_count_over_two_runs():
     with box() as b:
         b.append(b.error("t1"))
         assert b.mine()["error_patterns"] == []
-        assert b.checkpoint()["pending"] == {"connection_refused": 1}
-        assert "ECONNREFUSED" not in json.dumps(b.checkpoint())
+        first = b.checkpoint()
         b.append(b.error("t2"))
         (pattern,) = b.mine()["error_patterns"]
+        assert first["pending"] == {"connection_refused": 1}
+        assert "ECONNREFUSED" not in json.dumps(first)
         assert pattern["count"] == 2, pattern
         assert pattern["suggested_guideline"]
         assert "" not in pattern["sample_errors"]

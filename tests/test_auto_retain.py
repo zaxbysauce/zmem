@@ -389,14 +389,14 @@ class RetentionSafetyTest(unittest.TestCase):
 
         scratch = _fresh_scratch(); with_config(scratch, True)
         result = run(scratch)
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         scratch = _fresh_scratch(); with_config(scratch, True)
         result = run(scratch, ZMEM_AUTO_RETAIN="0")
         self.assertEqual(result.stdout, '{"count":0,"ok":true}\n')
         self.assertEqual(_queue_items(scratch), [])
         scratch = _fresh_scratch(); with_config(scratch, False)
         result = run(scratch, ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
 
         # invalid non-empty override: exact message, count 0, exit 0, and
         # ok:false so a checkpoint-v2 caller reads an operator error as a
@@ -441,7 +441,7 @@ class RetentionSafetyTest(unittest.TestCase):
                 cli_mod.main()
         self.assertEqual(caught.exception.code, 0)
         self.assertEqual(stdout_buf.getvalue(),
-                         '{"count":2,"ok":false}\n')
+                         '{"count":2,"ok":false,"files_seen":1,"turns_parsed":8,"lines_skipped":0}\n')
         self.assertEqual(
             stderr_buf.getvalue(),
             "[zmem] retain: queue write failed; written=2; total=4\n")
@@ -1052,7 +1052,7 @@ class RetentionRegressionTest(unittest.TestCase):
         """
         scratch = _fresh_scratch()
         first = self._retain(scratch, _row(), ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(first.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(first.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         for _ in range(3):
             again = self._retain(scratch, _row(), ZMEM_AUTO_RETAIN="1")
             self.assertEqual(again.returncode, 0)
@@ -1068,7 +1068,7 @@ class RetentionRegressionTest(unittest.TestCase):
         scratch = _fresh_scratch()
         text = "Remember: café — 中文"
         result = self._retain(scratch, _row(text=text), ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         items = _queue_items(scratch)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["message"], text)
@@ -1086,7 +1086,7 @@ class RetentionRegressionTest(unittest.TestCase):
         )
         result = self._retain(scratch, payload, ZMEM_AUTO_RETAIN="1")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, '{"count":2,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":2,"ok":true,"files_seen":1,"turns_parsed":2,"lines_skipped":1}\n')
         self.assertIn("skipped malformed row", result.stderr)
 
     def test_line_separator_does_not_split_a_row(self):
@@ -1103,7 +1103,7 @@ class RetentionRegressionTest(unittest.TestCase):
         text = ("Remember: use staged deploys \u2014 plan\u2028was"
                 " cut short")
         result = self._retain(scratch, _row(text=text), ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         items = _queue_items(scratch)
         self.assertEqual(len(items), 1)
         self.assertEqual(
@@ -1131,7 +1131,7 @@ class RetentionRegressionTest(unittest.TestCase):
         Path(scratch, "config.json").write_text(
             json.dumps({"auto_retain": True}), encoding="utf-8")
         result = self._retain(scratch, _row())
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
 
     def test_digest_covers_the_stored_redacted_message(self):
         """A secret-shaped message must not leave a hash of the plaintext.
@@ -1142,7 +1142,7 @@ class RetentionRegressionTest(unittest.TestCase):
         scratch = _fresh_scratch()
         result = self._retain(
             scratch, _row(text="Remember: %s" % secret), ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(result.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         item = _queue_items(scratch)[0]
         self.assertNotIn("sk-ant", item["message"])
         # The digest must be taken over what was PERSISTED. Before the fix it
@@ -1281,7 +1281,7 @@ class RetentionRegressionTest(unittest.TestCase):
         """
         scratch = _fresh_scratch()
         first = self._retain(scratch, _row(), ZMEM_AUTO_RETAIN="1")
-        self.assertEqual(first.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(first.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         # A DIFFERENT candidate in the same namespace: if the lock could not
         # be taken, this second write is refused and the row is dropped.
         second = self._retain(
@@ -1289,7 +1289,7 @@ class RetentionRegressionTest(unittest.TestCase):
             _row(evidence_id="r-2", text="Remember: keep the canary green"),
             ZMEM_AUTO_RETAIN="1")
         # count reports THIS call's candidates, not the queue total.
-        self.assertEqual(second.stdout, '{"count":1,"ok":true}\n')
+        self.assertEqual(second.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
         self.assertEqual(len(_queue_items(scratch)), 2)
         leftovers = [n for n in os.listdir(scratch)
                      if n.startswith(".zmem-retain-queue")]
@@ -1314,7 +1314,7 @@ class RetentionRegressionTest(unittest.TestCase):
             scratch = _fresh_scratch()
             result = self._retain(scratch, _row(text=text),
                                   ZMEM_AUTO_RETAIN="1")
-            self.assertEqual(result.stdout, '{"count":1,"ok":true}\n',
+            self.assertEqual(result.stdout, '{"count":1,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n',
                              "legitimate preference dropped: %s" % text[:48])
             self.assertEqual(len(_queue_items(scratch)), 1)
 
@@ -1325,7 +1325,7 @@ class RetentionRegressionTest(unittest.TestCase):
             scratch = _fresh_scratch()
             result = self._retain(scratch, _row(text=pasted),
                                   ZMEM_AUTO_RETAIN="1")
-            self.assertEqual(result.stdout, '{"count":0,"ok":true}\n')
+            self.assertEqual(result.stdout, '{"count":0,"ok":true,"files_seen":1,"turns_parsed":1,"lines_skipped":0}\n')
             self.assertEqual(_queue_items(scratch), [])
 
     def test_compat_ids_are_stable_as_history_grows(self):
