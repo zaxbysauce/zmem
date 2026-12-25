@@ -790,6 +790,35 @@ def test_unexpected_error_in_the_process_is_reported():
         assert details["last_failure_detail"] == "RuntimeError", details
 
 
+def test_unexpected_error_is_reported_before_the_lock_is_free():
+    # The next refresh can take the lock at once, and the marker is then its.
+    with client(Hub()) as c:
+        c.broker.mkdir()
+        done = c.run_worker(
+            "import contextlib\n"
+            "def fail(*_args): raise RuntimeError('the text of a memory')\n"
+            "snapshot._refresh_locked = fail\n"
+            "real_lock = snapshot._refresh_lock\n"
+            "@contextlib.contextmanager\n"
+            "def lock(env):\n"
+            "    try:\n"
+            "        with real_lock(env) as locked:\n"
+            "            try:\n"
+            "                yield locked\n"
+            "            finally:\n"
+            f"                print(open({str(c.marker)!r}).read())\n"
+            "    finally:\n"
+            "        snapshot._write_backoff_marker(\n"
+            "            env, 'refused', 'hub-refused')  # the next refresh\n"
+            "snapshot._refresh_lock = lock")
+        assert done.returncode == 1, done.stderr
+        assert c.reason() == "hub-refused", (
+            f"the marker of the next refresh became {c.reason()}")
+        ours = json.loads(done.stdout)
+        assert (ours["reason"], ours["detail"]) == (
+            "worker-error", "RuntimeError"), ours
+
+
 def test_marker_is_owner_only():
     if os.name == "nt":
         raise unittest.SkipTest("POSIX mode bits")
