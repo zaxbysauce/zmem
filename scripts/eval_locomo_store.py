@@ -132,6 +132,14 @@ def _provider_token_env_names(config_path: str | None) -> list[str]:
     return names
 
 
+def _unavailable_rerank_state(requested: bool) -> dict:
+    return {
+        "rerank_requested": requested,
+        "rerank_enabled": False,
+        "rerank_status": "not-run" if requested else None,
+    }
+
+
 def retrieve(
     history: list[dict], queries: list[dict], top_k: int, *,
     comparison_arm: str | None = None, token_budget: int | None = None,
@@ -161,6 +169,7 @@ def retrieve(
                 "hybrid retrieval requires --model-dir with a preinstalled minilm "
                 "model; automatic downloads are disabled"
             ),
+            **_unavailable_rerank_state(rerank),
             "observations": [],
             "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
             "latency_samples_ms": [],
@@ -220,6 +229,7 @@ def retrieve(
                                 "--model-dir with a preinstalled model; "
                                 "automatic downloads are disabled"
                             ),
+                            **_unavailable_rerank_state(rerank),
                             "observations": [],
                             "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                             "latency_samples_ms": [],
@@ -340,6 +350,7 @@ def retrieve(
                                     f"configured embedding model unavailable: {reason}; "
                                     "automatic downloads are disabled"
                                 ),
+                                **_unavailable_rerank_state(rerank),
                                 "observations": [],
                                 "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                                 "latency_samples_ms": [],
@@ -364,6 +375,7 @@ def retrieve(
                                     "configured embedding vectors could not be prepared "
                                     f"({type(exc).__name__})"
                                 ),
+                                **_unavailable_rerank_state(rerank),
                                 "observations": [],
                                 "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                                 "latency_samples_ms": [],
@@ -375,6 +387,7 @@ def retrieve(
                                     f"{profile} re-embedding exited with status {reembed_rc}; "
                                     "automatic downloads are disabled"
                                 ),
+                                **_unavailable_rerank_state(rerank),
                                 "observations": [],
                                 "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                                 "latency_samples_ms": [],
@@ -397,6 +410,7 @@ def retrieve(
                                     f"{embedded_count}/{len(expected)} turns embedded, "
                                     f"{vector_count}/{len(expected)} vector rows available"
                                 ),
+                                **_unavailable_rerank_state(rerank),
                                 "observations": [],
                                 "candidate_quota": _COMPARISON_CANDIDATE_QUOTA,
                                 "latency_samples_ms": [],
@@ -540,14 +554,18 @@ def retrieve(
                                     for row in rendered_rows
                                 ]
                                 rerank_elapsed_ms = 0.0
-                                with recall._ce_capture_reason() as rerank_sink:
-                                    rerank_started = time.perf_counter()
-                                    scored_rows = recall._cross_maybe_rerank(
-                                        query["question"], rerank_rows)
-                                    rerank_elapsed_ms = (
-                                        (time.perf_counter() - rerank_started) * 1000.0)
-                                rerank_reason = (rerank_sink[-1]
-                                                 if rerank_sink else None)
+                                if len(rerank_rows) < 2:
+                                    scored_rows = rerank_rows
+                                    rerank_reason = "trivial"
+                                else:
+                                    with recall._ce_capture_reason() as rerank_sink:
+                                        rerank_started = time.perf_counter()
+                                        scored_rows = recall._cross_maybe_rerank(
+                                            query["question"], rerank_rows)
+                                        rerank_elapsed_ms = (
+                                            (time.perf_counter() - rerank_started) * 1000.0)
+                                    rerank_reason = (rerank_sink[-1]
+                                                     if rerank_sink else None)
                                 # R8 (round 8): the outcome is tracked PER
                                 # QUERY — a last-query-only reason would let a
                                 # partial run masquerade as executed (earlier
@@ -571,7 +589,7 @@ def retrieve(
                                 rendered_tokens=rendered_tokens,
                                 lexical_executions=executions,
                             )
-                            if rerank_active and rerank_reason == "applied":
+                            if rerank_active and rerank_reason in ("applied", "trivial"):
                                 observation["reranked_ids"] = reranked_by_query.get(
                                     query["id"], [])
                             # R7: the per-query latency sample is
@@ -621,11 +639,11 @@ def retrieve(
                         # judged by whichever query happened to run last.
                         rerank_covered = sum(
                             1 for reason in rerank_query_reasons.values()
-                            if reason == "applied")
+                            if reason in ("applied", "trivial"))
                         rerank_total = len(rerank_query_reasons)
                         if rerank_total and rerank_covered == rerank_total:
                             rerank_status = "executed"
-                            rerank_reason = "applied"
+                            rerank_reason = "applied" if rerank_scored else "trivial"
                         elif rerank_covered == 0:
                             rerank_status = "unavailable"
                             rerank_reason = next(
@@ -640,7 +658,7 @@ def retrieve(
                         rerank_covered = 0
                         rerank_total = 0
                     executed_reranker = (configured_reranker
-                                         if rerank_status == "executed"
+                                         if rerank_status == "executed" and rerank_scored
                                          else None)
                     return {
                         "status": "available",
@@ -708,6 +726,7 @@ def retrieve_comparison_arm(
                 "hybrid retrieval requires --model-dir with a preinstalled minilm "
                 "model; automatic downloads are disabled"
             ),
+            **_unavailable_rerank_state(rerank),
             "observations": [],
         }
     payload = {
