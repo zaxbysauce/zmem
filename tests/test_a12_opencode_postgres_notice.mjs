@@ -135,6 +135,63 @@ await check("AC1: completed without a finish reason is not delivery",
     assert.equal((await request(plugin, "s", "build")).length, 0);
   });
 
+// One OpenCode step of the current turn: a new assistant message with the
+// same parentID. Returns how many notice lines the step carried.
+async function step(plugin, extra) {
+  const system = await prepare(plugin, "s", "build");
+  await complete(plugin, "s", extra);
+  return system.length;
+}
+
+for (const steps of [1, 12]) {
+  await check("AC1: " + steps + " tool steps then an answer", async () => {
+    const plugin = await fresh();
+    for (let i = 0; i < steps; i += 1) {
+      assert.equal(await step(plugin, { finish: "tool-calls" }), 1, "step " + i);
+    }
+    assert.equal(await step(plugin), 1, "the answer step");
+    turns.set("s", "u1");
+    assert.equal(await step(plugin), 0);
+    turns.clear();
+  });
+}
+
+await check("AC1: a tool step then an abort is not delivery", async () => {
+  const plugin = await fresh();
+  assert.equal(await step(plugin, { finish: "tool-calls" }), 1);
+  assert.equal(await step(plugin, { finish: undefined,
+    error: { name: "MessageAbortedError", data: { message: "aborted" } } }), 1);
+  turns.set("s", "u1");
+  assert.equal(await step(plugin), 1);
+  turns.set("s", "u2");
+  assert.equal(await step(plugin), 0);
+  turns.clear();
+});
+
+await check("AC1: an unknown finish reason is not delivery", async () => {
+  const plugin = await fresh();
+  assert.equal(await step(plugin, { finish: "unknown" }), 1);
+  turns.set("s", "u1");
+  assert.equal(await step(plugin), 1);
+  turns.set("s", "u2");
+  assert.equal(await step(plugin), 0);
+  turns.clear();
+});
+
+await check("AC1: with no reply events the line stops after a few turns",
+  async () => {
+    const plugin = await fresh();
+    const carried = [];
+    for (let i = 0; i < 8; i += 1) {
+      turns.set("s", "u" + i);
+      carried.push((await prepare(plugin, "s", "build")).length);
+    }
+    assert.deepEqual(carried.slice(0, 3), [1, 1, 1]);
+    assert.ok(carried.filter(Boolean).length <= 4, carried.join());
+    assert.equal(carried[7], 0);
+    turns.clear();
+  });
+
 await check("AC1: many retries of one turn keep the line", async () => {
   const plugin = await fresh();
   for (let i = 0; i < 6; i += 1) {
