@@ -66,8 +66,8 @@ def _progress_fields(state: dict) -> dict:
     ``pending`` counts error types still below ``--min-count``. A transcript
     whose offset is held back because ``--limit`` cut some also has
     ``offered`` (hashes of corrections already offered) and ``counted`` (errors
-    of each type already part of an offered pattern). None stores transcript
-    text.
+    of each type already part of an offered pattern, with the length and
+    digest of the bytes they were counted in). None stores transcript text.
     """
     fields: dict = {}
     for name in ("pending", "counted"):
@@ -83,6 +83,14 @@ def _progress_fields(state: dict) -> dict:
         }
         if counts:
             fields[name] = counts
+    end, digest = state.get("counted_offset"), state.get("counted_sha256")
+    if (isinstance(end, int) and not isinstance(end, bool) and end >= 0
+            and isinstance(digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        fields.update(counted_offset=end, counted_sha256=digest)
+    if "counted" not in fields or "counted_offset" not in fields:
+        for name in ("counted", "counted_offset", "counted_sha256"):
+            fields.pop(name, None)
     offered = state.get("offered")
     if isinstance(offered, list):
         hashes = [h for h in offered
@@ -203,11 +211,14 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
         "resume_offset": start,
         "resume_sha256": hashlib.sha256(data[:start]).hexdigest(),
     }
-    # "counted" describes exactly the window that starts at the stored offset.
-    if offset and start == offset:
-        counted = _progress_fields(checkpoint).get("counted")
-        if counted:
-            next_state["counted"] = counted
+    # "counted" describes a held window: it applies only while this read
+    # starts where that one did and the bytes it counted are unchanged.
+    held = _progress_fields(checkpoint)
+    end = held.get("counted_offset")
+    if (end is not None and start == offset and end <= len(data)
+            and hashlib.sha256(data[:end]).hexdigest()
+            == held["counted_sha256"]):
+        next_state["counted"] = held["counted"]
     # Stored counts stay valid only while nothing they counted is read again.
     if resumed and start >= resumed:
         kept = _progress_fields(checkpoint).get("pending")

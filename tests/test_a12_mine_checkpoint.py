@@ -152,6 +152,16 @@ def test_held_transcript_offers_a_pattern_once():
         assert "counted" not in b.checkpoint()
 
 
+def test_replaced_held_transcript_counts_again():
+    with box() as b:
+        b.append(b"".join(b.user(text) for text in CORRECTIONS)
+                 + b.error("t1") + b.error("t2"))
+        assert len(b.mine("--limit", "1")["error_patterns"]) == 1
+        b.review()
+        b.transcript.write_bytes(b.error("t8") + b.error("t9"))
+        assert len(b.mine()["error_patterns"]) == 1
+
+
 def test_half_written_line():
     with box() as b:
         # The cut also falls inside the two bytes of the e-acute.

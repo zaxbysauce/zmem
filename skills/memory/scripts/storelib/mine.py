@@ -1979,6 +1979,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                         state, offset=state["resume_offset"],
                         prefix_sha256=state["resume_sha256"],
                         offered=sorted(p["offered"] | (p["keys"] - cut_here)),
+                        counted_offset=state["offset"],
+                        counted_sha256=state["prefix_sha256"],
                         counted=dict(p["counted"], **{
                             etype: n for etype, n in p["window"].items()
                             if (folder, etype) in emitted}))
