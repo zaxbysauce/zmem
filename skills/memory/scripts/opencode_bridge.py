@@ -226,15 +226,24 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         out["message"] = ("zmem recall did not run (%s). This does not mean "
                           "that no memory matches." % reason)
         return out
-    rows = [row for row in rows if isinstance(row, dict)]
-    omitted = payload.get("omitted") or 0
+    # The hub's recall tool does not budget its rows, and the tool promises
+    # ``budget_tokens``. This is the only budget pass on this path.
+    from storelib.inject import apply_token_budget, budget_note
+
+    rows, tokens_used, dropped, stats = apply_token_budget(
+        [row for row in rows if isinstance(row, dict)], budget_tokens,
+        with_stats=True)
+    omitted = (payload.get("omitted") or 0) + dropped
     out = empty_envelope(
         "ok" if rows else "all-omitted" if omitted else "no-match",
-        payload.get("tokens_budget") or budget_tokens)
+        budget_tokens)
     out.update(
         results=rows, count=len(rows), omitted=omitted,
         candidate_ids=[row.get("id") for row in rows],
-        tokens_used=payload.get("tokens_used") or 0,
+        tokens_used=tokens_used, budget_dropped=stats["dropped"],
+        budget_admission=stats["admission_used"],
+        budget_truncated=stats["truncated"],
+        budget_dropped_protected=stats["dropped_protected"],
         excluded=payload.get("excluded") or [],
         arms=payload.get("arms") or {},
         injection_risk=payload.get("injection_risk") or 0)
@@ -242,7 +251,6 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     ignored = [name for name, unused in (
         ("limit", limit == 0),
         ("global_limit", global_limit != MCP_PREFETCH_GLOBAL_LIMIT),
-        ("budget_tokens", budget_tokens != MCP_PREFETCH_BUDGET_TOKENS),
     ) if unused]
     if ignored:
         out["ignored_arguments"] = ignored
@@ -250,7 +258,8 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         from storelib.recall import _format_fenced_recall
 
         out["rendered"] = _format_fenced_recall(
-            rows, "Memories returned by an explicit zmem_recall")
+            rows, "Memories returned by an explicit zmem_recall",
+            budget_note=budget_note(stats) or None)
     return out
 
 

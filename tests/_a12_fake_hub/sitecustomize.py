@@ -57,6 +57,9 @@ async def _call(url, token, tool, arguments, **_kwargs):
         if not allowed:
             raise _Refusal("namespace_not_allowed")
         rows = [] if arguments.get("query") == "nothing" else [dict(_ROW)]
+        if arguments.get("query") == "big":
+            rows = [dict(_ROW, id="big-%d" % i, content="word " * 2000)
+                    for i in range(3)]
         return {"results": rows, "count": len(rows), "omitted": 0,
                 "injection_risk": 0, "tokens_used": 0, "tokens_budget": 2000}
     raise RuntimeError("unexpected tool " + tool)

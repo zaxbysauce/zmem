@@ -1082,7 +1082,7 @@ async function main() {
     mod._resetCaptureStateForTests();
     await hooks.event({ event: { type: "message.updated",
       sessionID: "sess-x",
-      info: { id: "mx", sessionID: "sess-x", role: "assistant",
+      info: { id: "mx", sessionID: "sess-x", role: "user",
         time: { created: 1767225600000 }, worktree: "C:/oc" } } });
     const out = { system: ["base"] };
     await hooks["experimental.chat.system.transform"]({}, out);

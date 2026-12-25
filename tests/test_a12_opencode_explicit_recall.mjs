@@ -80,9 +80,17 @@ await check("a PostgreSQL hub says recall is unsupported", async () => {
 await check("arguments the hub recall cannot apply are listed", async () => {
   setHub("sqlite");
   const out = await recall({ limit: 2, global_limit: 1, budget_tokens: 200 });
-  assert.deepEqual(out.ignored_arguments, ["global_limit", "budget_tokens"]);
+  assert.deepEqual(out.ignored_arguments, ["global_limit"]);
   assert.equal(hubCalls()[0].arguments.limit, 2);
   assert.equal((await recall({})).ignored_arguments, undefined);
+});
+
+await check("large hub rows stay inside the token budget", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "big", budget_tokens: 200 });
+  assert.ok(out.tokens_used <= 200, "used " + out.tokens_used);
+  assert.ok(out.omitted > 0 || out.budget_truncated > 0);
+  assert.ok(JSON.stringify(out).length < 8000);
 });
 
 await check("the automatic hook still uses prefetch", async () => {
