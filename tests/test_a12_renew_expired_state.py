@@ -162,6 +162,48 @@ def test_scoped_add_renews_expired_keeper():
         assert store.deadline(first["id"]) == (later, "endpoint"), store.deadline(first["id"])
 
 
+def test_queued_add_renews_expired_keeper():
+    """`apply-ops` must not report success and leave the fact expired."""
+    with _store() as store:
+        first = store.add_state(FACT, future_timestamp(days=10))["id"]
+
+        def apply(op_id, **expiry):
+            ops = store.root / "ops.jsonl"
+            ops.write_text(json.dumps({"op_id": op_id, "op": "add", "args": {
+                "namespace": NS, "type": "state", "content": FACT, **expiry}}) + "\n",
+                encoding="utf-8")
+            return store.json("apply-ops", "--in", str(ops), "--json")["receipts"][0]
+
+        kept = store.deadline(first)
+        done = apply("op-live", expiry_class="endpoint")
+        assert done["status"] == "committed" and store.deadline(first) == kept, done
+
+        store.expire(first)
+        done = apply("op-class", expiry_class="endpoint")
+        assert done["status"] == "committed" and done["deduped"], done
+        assert done["canonical_id"] == first, done
+        renewed = store.deadline(first)
+        assert renewed[0] > future_timestamp(days=25), renewed
+
+        # A retry of the same operation writes nothing.
+        store.expire(first)
+        done = apply("op-class", expiry_class="endpoint")
+        assert done["status"] == "duplicate", done
+        assert store.deadline(first) == (EXPIRED, "endpoint"), store.deadline(first)
+
+        later = future_timestamp(days=20)
+        done = apply("op-date", expiry_class="endpoint", inject_until=later)
+        assert done["status"] == "committed" and store.deadline(first) == (later, "endpoint"), (
+            done, store.deadline(first))
+
+        # A deadline that cannot be applied is still refused by name.
+        store.expire(first)
+        done = apply("op-past", expiry_class="endpoint", inject_until="2026-01-03T00:00:00Z")
+        assert done["status"] == "rejected", done
+        assert done["error"] == "expiry_record_mismatch_on_dedup", done
+        assert len(store.sql("SELECT id FROM memory")) == 1
+
+
 def test_json_warning():
     """AC2: a supplied deadline that is not applied is a structured warning."""
     kept = future_timestamp(days=10)
