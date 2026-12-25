@@ -11,7 +11,7 @@ import sys
 import uuid
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
-from _purge_cli_support import holds, purge_store, run_checks
+from _purge_cli_support import SCRIPTS, holds, purge_store, run_checks
 
 TARGET = "The zebraquux database checklist"
 SECRET = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"  # shape only
@@ -78,6 +78,9 @@ def test_similar_word_in_backup():
         assert result.returncode == 0, result.stderr
         assert box.ids(snapshot) == {kept}
         assert not holds(snapshot, "zebraquux")
+        (line,) = [line for line in result.stdout.splitlines()
+                   if "scrubbed store-1.sqlite" in line]
+        assert "row " + kept in line and "no residue" not in line, line
 
 
 def test_sidecar_field_name():
@@ -96,12 +99,13 @@ def test_residue_beside_a_similar_word():
     """A shared word excuses the kept row only, never another table."""
     with purge_store() as box:
         target = box.add(TARGET)
-        box.add("two databases stay here")
+        shared = box.add("two databases stay here")
         box.sql("CREATE TABLE copied_text (id TEXT, body TEXT)")
         box.sql("INSERT INTO copied_text VALUES ('c1', 'open the database')")
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "copied_text c1" in result.stderr
+        # Only this run knows the word: name both, the certain place first.
+        assert "table copied_text, row " + shared in result.stderr
 
 
 def test_index_term_without_a_live_row():
@@ -163,7 +167,123 @@ def test_sidecar_value_is_residue():
         assert "s.session-receipts" in result.stderr
 
 
+def test_unexplained_bytes():
+    """Bytes that no cell explains, or that are in the WAL, are residue."""
+    for path in ("store.sqlite", "store.sqlite-wal"):
+        with purge_store() as box:
+            target = box.add(TARGET)
+            if path.endswith("-wal"):
+                box.add("two databases stay here")  # explains the main file
+            result = box.purge_with_fault(
+                "real = purge._byte_hits\n"
+                "def hits(path, forms):\n"
+                "    found = real(path, forms)\n"
+                "    if path.name == %r:\n"
+                "        found['database'] = found.get('database', 0) + 1\n"
+                "    return found\n"
+                "purge._byte_hits = hits" % path, target)
+            assert result.returncode == 5, (path, result.stderr)
+
+
+def test_names_never_echo_the_text():
+    """A table name or a row id of an unlisted table can hold the text."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.sql('CREATE TABLE "zebraquux" (id TEXT, body TEXT)')
+        box.sql('INSERT INTO "zebraquux" VALUES (?, ?)', (TARGET, TARGET))
+        result = box.purge(target)
+        assert result.returncode == 5, result.stderr
+        assert "zebraquux" not in (result.stdout + result.stderr).lower()
+
+
+def test_long_lists_are_capped():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.add("an unrelated note")
+        columns = "namespace, type, content, ingestion_ts, content_norm"
+        box.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n "
+                "WHERE i<300) INSERT INTO memory (id, %s) SELECT printf("
+                "'%%08d-0000-4000-8000-000000000000', i), 'project:x', "
+                "'lesson', 'databases ' || i, 'x', 'x' FROM n" % columns)
+        copy = box.backup("store-1.sqlite")
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stderr
+        assert "280 more" in result.stdout
+        assert len(result.stdout) < 8000, len(result.stdout)
+        assert not holds(copy, "zebraquux")
+
+
+def test_retry_knows_a_one_word_text_of_a_backup():
+    """A retry has no text; the row in the snapshot gives it."""
+    with purge_store() as box:
+        target = box.add("gribblenock")
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, "many gribblenocks", kept)
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM evidence")
+        assert box.purge(target).returncode == 0
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 6, result.stdout + result.stderr
+
+
 # -- every clean-up step runs ------------------------------------------------
+
+def test_corrupt_procedure_record_does_not_skip_later_steps():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        ledger = _ops_file(box, "s.ledger", {"entries": [
+            {"id": target, "text": TARGET.lower()}]})
+        made = box._child(["-c", (
+            "import sqlite3, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from storelib import procedures\n"
+            "conn = sqlite3.connect(sys.argv[2])\n"
+            "procedures.ensure_procedure_schema(conn)\n"
+            "conn.commit()\n"), str(SCRIPTS), str(box.store)])
+        assert made.returncode == 0, made.stderr
+        root = box.root / "skills"
+        root.mkdir()
+        box.sql("INSERT INTO procedure VALUES ('p1', 'project:x', 't', 't', "
+                "'[]', 'v', '2026-01-01T00:00:00Z', NULL, NULL)")
+        box.sql("INSERT INTO procedure_source VALUES ('p1', ?, 'success')",
+                (target,))
+        box.sql("INSERT INTO procedure_installation VALUES "
+                "(?, 'p1', '00', '{broken')", (str(root.resolve() / "gone"),))
+        for attempt in ("first", "retry"):
+            result = box.purge(target)
+            assert result.returncode == 6, (attempt, result.stderr)
+            assert "Traceback" not in result.stderr, result.stderr
+            assert "installed procedures" in result.stderr
+            assert not holds(ledger, "zebraquux")
+        assert not holds(box.store, "zebraquux")
+
+
+def test_failed_word_list_is_reported():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        result = box.purge_with_fault(
+            "def broken(*a, **k):\n"
+            "    raise KeyError('%s')\n"
+            "purge._needles = broken" % TARGET, target)
+        assert result.returncode == 6, result.stderr
+        assert "could not list the words" in result.stderr
+        assert "zebraquux" not in result.stderr
+        assert "byte-verified clean" not in result.stdout
+
+
+def test_ledgers_are_checked_after_a_failed_scrub():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        _ops_file(box, "s.ledger", {"entries": [
+            {"id": target, "text": TARGET.lower()}]})
+        result = box.purge_with_fault(
+            "def broken(*a, **k):\n"
+            "    raise OSError('injected')\n"
+            "purge.scrub_ledgers = broken", target)
+        assert result.returncode == 5, result.stderr
+        assert "injected" in result.stderr
+        assert "s.ledger=" in result.stderr
+
 
 def test_residue_does_not_skip_later_steps():
     with purge_store() as box:
@@ -223,7 +343,31 @@ def test_bad_files_do_not_stop_the_others():
         assert not holds(good, "zebraquux")
 
 
+def test_failed_run_does_not_vouch_for_the_next_one():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, TARGET, target, kept)
+        result = box.purge(target)
+        assert result.returncode == 5, result.stderr
+        assert "does NOT search the live store" in result.stderr
+        assert "Check them yourself" in result.stderr
+
+
 # -- the advised second run finishes the job ---------------------------------
+
+def test_two_purges_never_share_a_stamp():
+    """The stamp tells a retry which ids one run removed."""
+    with purge_store() as box:
+        first = box.add("gribblenock wording of another purge")
+        second = box.add(TARGET)
+        freeze = "purge.now_iso = lambda: '2026-01-01T00:00:59Z'"
+        for mid in (first, second):
+            result = box.purge_with_fault(freeze, mid)
+            assert result.returncode == 0, result.stderr
+        assert box.sql("SELECT purged_at FROM purged_id ORDER BY 1") == [
+            ("2026-01-01T00:00:59Z",), ("2026-01-01T00:01:00Z",)]
+
 
 def test_failed_run_still_names_the_rows_that_quote_the_text():
     """The retry has no words to search for, so this run must report them."""
@@ -232,7 +376,7 @@ def test_failed_run_still_names_the_rows_that_quote_the_text():
         shared = box.add("two databases stay here")
         kept = box.add("an unrelated note")
         box.sql("UPDATE memory SET content=? WHERE id=?",
-                ("old token %s still here" % SECRET, kept))
+                ("the old %s stays here" % SECRET, kept))
         (box.ops / "bad.obligations").parent.mkdir(exist_ok=True)
         (box.ops / "bad.obligations").write_text("{broken", encoding="utf-8")
         result = box.purge(target)

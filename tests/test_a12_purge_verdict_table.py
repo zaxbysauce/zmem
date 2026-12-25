@@ -1,0 +1,255 @@
+"""Issue #711: every purge verdict, next to the verdict before the change.
+
+    python tests/test_a12_purge_verdict_table.py
+
+BEFORE is the exit code that commit 6ae6d1c4 gives for the same store. A case
+that failed there and passes now is a word that purge excuses: it needs a
+reason here, and its excuse must be printed.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import unicodedata
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+from _purge_cli_support import PurgeStore, purge_store, run_checks
+
+SHARED = "The zebraquux database checklist"  # "databases" explains one word
+NAME = "Harbour99-Bluefin"  # no detector knows it
+LOGIN = "The staging login for alice is %s until friday" % NAME
+PHRASE = 'zebraquux "marzipane"\nsnorkelwump gribblenock'
+LONG = "zebraquux %s snorkelwump" % " ".join(
+    "lex%05dword" % n for n in range(700))
+EVIDENCE = "00000000-0000-4000-8000-00000000e11e"
+
+
+def row(text, column="content"):
+    return lambda box, kept: box.sql(
+        "UPDATE memory SET %s=? WHERE id=?" % column, (text, kept))
+
+
+def evidence(text):
+    return lambda box, kept: box.share_evidence(EVIDENCE, text, kept)
+
+
+def sql(*statements):
+    def setup(box, kept):
+        for statement in statements:
+            box.sql(statement)
+    return setup
+
+
+def sidecar(document):
+    def setup(box, kept):
+        box.ops.mkdir(exist_ok=True)
+        (box.ops / "s.session-receipts").write_text(
+            json.dumps({"receipts": [document]}), encoding="utf-8")
+    return setup
+
+
+def in_backup(setup):
+    """The same finding, but in a snapshot only."""
+    def run(box, kept):
+        live = box.store.read_bytes()
+        setup(box, kept)
+        box.sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        box.backups.mkdir()
+        shutil.copy(box.store, box.backups / "store-1.sqlite")
+        box.store.write_bytes(live)
+    return run
+
+
+def entity(box, kept):
+    mid = "00000000-0000-4000-8000-0000000000aa"
+    box.sql("INSERT INTO entity (id, kind, canonical_name, created_at, "
+            "updated_at) VALUES (?, 'other', 'databases', 'x', 'x')", (mid,))
+    box.sql("INSERT INTO memory_entity (memory_id, entity_id) VALUES (?, ?)",
+            (kept, mid))
+
+
+OBSERVATION = (
+    "CREATE TABLE IF NOT EXISTS training_capture_observation (observation_id "
+    "TEXT PRIMARY KEY, capture_id TEXT, observation_kind TEXT, payload TEXT, "
+    "payload_sha256 TEXT, observed_at TEXT)",
+    "INSERT INTO training_capture_observation (observation_id, capture_id, "
+    "observation_kind, payload, observed_at) "
+    "VALUES ('o', 'c', 'k', 'two databases', 'x')")
+RECEIPT = (
+    "CREATE TABLE IF NOT EXISTS reservation_receipt_v1 (reservation_id TEXT, "
+    "incarnation TEXT, session_key TEXT, entries_json TEXT, ingested_at REAL, "
+    "cleared INTEGER)",
+    "INSERT INTO reservation_receipt_v1 "
+    "VALUES ('r', 'i', 'two databases', '[]', 0, 0)")
+
+# name: (purged text, setup, BEFORE, now, reason for a new pass)
+CASES = {
+    # -- excused: one plain word inside kept text or the store's own words
+    "longer_word": (SHARED, row("two databases stay here"), 5, 0,
+                    "a longer word in a live row"),
+    "punctuation": (SHARED, row("one database. stays here"), 5, 0,
+                    "the same word before punctuation in a live row"),
+    "tag": (SHARED, row("databases", "tags"), 5, 0,
+            "a longer word in the tags of a live row"),
+    "source_ref": (SHARED, row("file:databases", "source_ref"), 5, 0,
+                   "a longer word in the source of a live row"),
+    "evidence_word": (SHARED, evidence("two databases stay here"), 5, 0,
+                      "a longer word in kept evidence"),
+    "entity_name": (SHARED, entity, 5, 0,
+                    "a longer word in the name of an entity"),
+    "namespace": (SHARED, row("project:databases", "namespace"), 5, 0,
+                  "a longer word in the namespace of a live row"),
+    "row_type": ("The zebraquux preference checklist",
+                 row("preference", "type"), 5, 0,
+                 "the type of a live row"),
+    "schema_word": ("The zebraquux ingestion checklist", sql(), 5, 0,
+                    "a word of the schema text only (ingestion_ts)"),
+    "meta_key": ("The zebraquux successful checklist",
+                 sql("INSERT OR REPLACE INTO meta VALUES "
+                     "('last_successful_index', '1')"), 5, 0,
+                 "a fixed key of the store"),
+    "sidecar_field": ("The zebraquux citation checklist",
+                      sidecar({"citations": []}), 5, 0,
+                      "a field name of the delivery files"),
+    "backup_word": (SHARED, in_backup(row("two databases stay here")), 6, 0,
+                    "a longer word in a row that a snapshot keeps"),
+    # -- residue: not one plain word
+    "name_in_evidence": (LOGIN, evidence('{"command":"login %s"}' % NAME),
+                         5, 5, ""),
+    "name_in_row": (LOGIN, row("rotate %s, soon" % NAME), 5, 5, ""),
+    "name_in_reason": (LOGIN, row("moved off %s." % NAME, "supersede_reason"),
+                       5, 5, ""),
+    "name_in_backup": (LOGIN, in_backup(row("rotate %s, soon" % NAME)),
+                       6, 6, ""),
+    "one_word_memory": ("zebraquux", row("the zebraquuxes"), 5, 5, ""),
+    "no_word_spaces": ("数据库的密码是小猫咪", row("(数据库的密码是小猫咪)"), 5, 5, ""),
+    # -- residue: a credential, also when it occurs twice
+    "credential_twice": ("password: correcthorse and again correcthorse used",
+                         row("rotate correcthorse, soon"), 5, 5, ""),
+    # -- residue: a copy, in any encoding, whole or cut off
+    "whole_copy": (PHRASE, row("He said: %s!" % PHRASE), 5, 5, ""),
+    "double_json": (PHRASE, evidence(json.dumps(
+        {"a": json.dumps({"c": PHRASE})})), 5, 5, ""),
+    "url_encoded": (PHRASE, evidence(
+        "q=zebraquux%20%22marzipane%22%0Asnorkelwump"), 5, 5, ""),
+    "other_whitespace": (PHRASE, row(
+        '"zebraquux  marzipane\n\n> snorkelwump."'), 5, 5, ""),
+    "decomposed_letters": (
+        "zebraquux Übergröße marzipane", row(unicodedata.normalize(
+            "NFD", '"zebraquux Übergröße marzipane"')), 5, 5, ""),
+    "cut_copy": (PHRASE, evidence('{"c":"zebraquux marzipane'), 5, 5, ""),
+    "cut_in_second_word": (PHRASE, evidence('{"c":"zebraquux marz'),
+                           5, 5, ""),
+    "cut_in_first_word": ("the zebraquux marzipane",
+                          evidence('quux marzipane"}'), 5, 5, ""),
+    "copy_without_the_word": (
+        "staging alice logs the database",
+        sql("UPDATE memory SET content='two databases'",
+            "INSERT INTO meta VALUES ('x', '(staging alice')"), 5, 5, ""),
+    "long_copy": (LONG, row('He said: "%s"' % LONG), 5, 5, ""),
+    "long_copy_of_common_words": (LONG, row("He said %s here" % LONG),
+                                  0, 5, ""),
+    "long_copy_in_backup": (
+        LONG, in_backup(row('He said: "%s"' % LONG)), 6, 6, ""),
+    # -- residue: a place that is not on the list
+    "word_in_reason": (SHARED, row("two databases", "supersede_reason"),
+                       5, 5, ""),
+    "word_in_meta_value": (SHARED, sql(
+        "INSERT OR REPLACE INTO meta VALUES "
+        "('last_successful_index', 'databases')"), 5, 5, ""),
+    "word_in_meta_key": (SHARED, sql(
+        "INSERT INTO meta VALUES ('family:databases', '1')"), 5, 5, ""),
+    "word_in_receipt": (SHARED, sql(*RECEIPT), 5, 5, ""),
+    "word_in_training": (SHARED, sql(*OBSERVATION), 5, 5, ""),
+    "word_in_unknown_table": (SHARED, sql(
+        "CREATE TABLE copied (body TEXT)",
+        "INSERT INTO copied VALUES ('two databases')"), 5, 5, ""),
+    "stale_index_term": (SHARED, sql(
+        "UPDATE memory SET content='two databases'",
+        "INSERT INTO memory_fts(rowid, content, tags, namespace) "
+        "VALUES (99999, 'database', '', '')"), 5, 5, ""),
+    "word_in_sidecar_value": (
+        "The zebraquux citation checklist",
+        sidecar({"citations": [], "status": "one citation"}), 5, 5, ""),
+    "word_in_unknown_field": (SHARED, sidecar({"database-of-alice": []}),
+                              5, 5, ""),
+    # -- clean before and now
+    "nothing_left": (SHARED, sql(), 0, 0, ""),
+    "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
+}
+EXCUSED = {
+    "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
+    "entity_name", "namespace", "row_type", "schema_word", "meta_key",
+    "sidecar_field", "backup_word"}
+
+
+@contextlib.contextmanager
+def _template():
+    with purge_store() as box:
+        yield box, box.add("an unrelated note"), box.add("placeholder text")
+
+
+def _run(template, name):
+    source, kept, target = template
+    text, setup = CASES[name][:2]
+    root = source.root.parent / (source.root.name + "-" + name)
+    shutil.copytree(source.root, root)
+    try:
+        box = PurgeStore(root)
+        box.sql("UPDATE memory SET content=? WHERE id=?", (text, target))
+        setup(box, kept)
+        extra = (["--scrub-backups", "--out-dir", str(box.backups)]
+                 if box.backups.exists() else [])
+        return box.purge(target, extra=extra)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_every_verdict():
+    wrong = []
+    with _template() as template:
+        for name, (text, _, _, expected, _) in CASES.items():
+            result = _run(template, name)
+            output = result.stdout + result.stderr
+            if result.returncode != expected:
+                wrong.append((name, result.returncode, expected, output[-600:]))
+            if name in EXCUSED and not (
+                    "WARNING - surviving" in output
+                    or "WARNING - single words" in output):
+                wrong.append((name, "the excuse is not printed", output))
+            if name in EXCUSED and "byte-verified clean" in output and (
+                    name != "backup_word"):
+                wrong.append((name, "a clean claim beside an excuse", output))
+            if expected == 5 and "byte-verified" in output:
+                wrong.append((name, "a clean claim beside residue", output))
+            for word in ("zebraquux", "harbour99", "correcthorse", "databas"):
+                if word in output.lower():
+                    wrong.append((name, "the output quotes the text", output))
+    assert not wrong, "\n".join(map(repr, wrong))
+
+
+def test_every_new_pass_has_a_reason():
+    passes = {name for name, (_, _, before, now, _) in CASES.items()
+              if before and not now}
+    assert passes == EXCUSED
+    for name, (_, _, _, _, reason) in CASES.items():
+        assert bool(reason) == (name in EXCUSED), name
+
+
+def print_verdicts():
+    """Print the exit codes, to record BEFORE against another purge.py."""
+    with _template() as template:
+        for name, case in CASES.items():
+            code = _run(template, name).returncode
+            print("VERDICT %s rc=%d before=%d now=%d" % (
+                name, code, case[2], case[3]), flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--print"]:
+        print_verdicts()
+        sys.exit(0)
+    sys.exit(run_checks(globals()))
