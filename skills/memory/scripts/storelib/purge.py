@@ -913,6 +913,7 @@ class _CellSearch:
 
     def __init__(self, forms: dict[str, list[str]], excusable: _Excusable):
         self.words = excusable.words
+        self.plain = {n: _plain(word) for n, word in self.words.items()}
         self.pairs = excusable.pairs
         self.strict = {n: [_fold(form) for form in texts]
                        for n, texts in forms.items() if n not in self.words}
@@ -1018,9 +1019,10 @@ class _CellSearch:
         for n in holds:
             self.places[n][place] = kept and self.places[n].get(place, True)
         if table == "memory" and column in ("content", "tags", "namespace"):
+            plain = [self.plain[n] for n in holds]
             self._live_terms[(row[0], column)] = {
                 term for term in _index_terms(text)
-                if any(_plain(self.words[n]) in term for n in holds)}
+                if any(word in term for word in plain)}
 
     def _is_cut_pair(self, words: list[str]) -> bool:
         """A copy that was cut off inside its second or its first word."""
@@ -1064,13 +1066,12 @@ class _CellSearch:
         memory cell that the index names for it."""
         if not self.words:
             return
-        plain = {n: _plain(word) for n, word in self.words.items()}
         for name, kind in (("purge_terms", "row"), ("purge_uses", "instance")):
             conn.execute("CREATE VIRTUAL TABLE temp.%s USING "
                          "fts5vocab(main, memory_fts, %s)" % (name, kind))
         verdict: dict[str, bool] = {}
         for (term,) in conn.execute("SELECT term FROM purge_terms").fetchall():
-            holds = [n for n, word in plain.items() if word in term]
+            holds = [n for n, word in self.plain.items() if word in term]
             if not holds:
                 continue
             live = all(term in self._live_terms.get((doc, column), ())
@@ -1102,6 +1103,8 @@ class _CellSearch:
 
 def _plain(text: str) -> str:
     """Lower case without diacritics, as the search index stores its terms."""
+    if text.isascii():
+        return text.lower()
     return "".join(ch for ch in unicodedata.normalize("NFD", text.lower())
                    if unicodedata.category(ch) != "Mn")
 
