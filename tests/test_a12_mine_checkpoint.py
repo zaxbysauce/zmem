@@ -414,6 +414,17 @@ def test_deeply_nested_input_is_only_an_unreadable_line():
         assert sorted(b.queued()) == sorted(CORRECTIONS[:2]), b.queued()
 
 
+def test_cut_fence_does_not_remove_later_records():
+    with box() as b:
+        fence = "<<<ZMEM_UNTRUSTED_FENCE:%s>>>"
+        end = "<<<END_ZMEM_UNTRUSTED_FENCE:%s>>>"
+        b.append(b.user("see " + fence % "ab" + " cut")
+                 + b.user(CORRECTIONS[0])
+                 + b.user("x " + fence % "cd" + CORRECTIONS[1] + end % "cd"))
+        b.mine()
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
+
+
 def test_bad_stored_counts_are_ignored():
     with tempfile.TemporaryDirectory() as tmp:
         transcript = Path(tmp) / "s.jsonl"

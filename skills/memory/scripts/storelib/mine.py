@@ -1824,7 +1824,11 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         except (OSError, UnicodeDecodeError, ValueError):
             skipped += 1
             continue
-        cleaned_suffix = _capture_quality.strip_zmem_fence(suffix)
+        # One record at a time: a cut fence must not pair with the end marker
+        # of a later record and remove the corrections between them.
+        cleaned_suffix = "\n".join(
+            _capture_quality.strip_zmem_fence(line)
+            for line in suffix.split("\n"))
         # Corrections already offered while --limit held this transcript back.
         offered = set(checkpoint.get("offered", []))
         file_corrections = [
