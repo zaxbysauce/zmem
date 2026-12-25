@@ -18,8 +18,9 @@ revision 2 in the trace):
   ``procedure_retirement_error`` is added only when a committed change could
   not retire an installed procedure built on it (#726).
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
-  writes NOTHING (frozen C2 pins the store bytes unchanged on the
-  all-duplicate path).
+  changes no memory (frozen C2 pins the store bytes unchanged on the
+  all-duplicate path). It may finish retiring a stale installed procedure
+  that the first delivery left behind (#726).
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
@@ -666,7 +667,12 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                 effective,
                                 _target_namespace(conn, target) or ""):
                             target = None
-                    _source_changed(receipt, target, row["canonical_id"])
+                    recorded = row["canonical_id"]
+                    if recorded and not _namespace_allowed(
+                            effective,
+                            _target_namespace(conn, recorded) or ""):
+                        recorded = None
+                    _source_changed(receipt, target, recorded)
                 if row["canonical_id"]:
                     canonical[op_id] = row["canonical_id"]
                 committed_ids.add(op_id)
@@ -1010,7 +1016,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
 
         for memory_id in sorted(changed_sources):
             try:
-                failed = procedure_cli.reconcile_after_source_change(
+                failed = not procedure_cli.reconcile_after_source_change(
                     conn, memory_id)
             except Exception as exc:  # noqa: BLE001 - the batch is committed
                 print("[zmem] evidence updated; procedure retirement "

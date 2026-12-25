@@ -107,7 +107,7 @@ def run(conn, args):
 
 
 def reconcile_after_source_change(conn, memory_id=None):
-    """Retire stale installs; print failures to stderr and also return them."""
+    """Retire installed procedures; False when that is incomplete."""
     from storelib import procedures
 
     try:
@@ -118,7 +118,7 @@ def reconcile_after_source_change(conn, memory_id=None):
         )
     except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
         print(f"[zmem] evidence updated; procedure retirement incomplete: {exc}", file=sys.stderr)
-        return [str(exc)]
+        return False
     for failure in result["failed"]:
         print(f"[zmem] evidence updated; procedure retirement incomplete: {failure}", file=sys.stderr)
-    return result["failed"]
+    return not result["failed"]

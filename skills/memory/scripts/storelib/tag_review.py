@@ -13,8 +13,12 @@ import unicodedata
 
 from storelib import readonly
 from storelib.entity import split_tag_tokens
+from storelib.schema import _parse_iso_to_epoch
 
-DISCLAIMER = "Tags are claims by the writer, not proof of who wrote a memory."
+DISCLAIMER = (
+    "Tags are claims by the writer, not proof of who wrote a memory. This list "
+    "can be incomplete: queued writes get no host or agent tag, and a queued "
+    "update can keep the tags of the row it replaced.")
 _SINCE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -58,6 +62,10 @@ def writes_by_tag(conn: sqlite3.Connection, tag: str, since: datetime) -> list[d
     stored = conn.execute(
         "SELECT id, namespace, tags, taint, ingestion_ts, superseded_at, "
         "update_of, merged_from FROM memory ORDER BY ingestion_ts, id").fetchall()
+    until: dict[str, str] = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_expiry'").fetchone():
+        until = dict(conn.execute("SELECT memory_id, inject_until FROM memory_expiry"))
+    now = datetime.now(timezone.utc).timestamp()
     replaced_by: dict[str, str] = {}
     absorbed_by: dict[str, str] = {}
     for row in stored:
@@ -71,12 +79,17 @@ def writes_by_tag(conn: sqlite3.Connection, tag: str, since: datetime) -> list[d
         if tag not in _tags(row["tags"]) or (created is not None and created < since):
             continue
         superseded = row["superseded_at"] is not None
+        state = "superseded" if superseded else "live"
+        # The injection gate's rule: inject_until <= now has lapsed.
+        if not superseded and until.get(row["id"]) and (
+                _parse_iso_to_epoch(until[row["id"]]) <= now):
+            state = "expired"
         rows.append({
             "id": row["id"],
             "namespace": row["namespace"],
             "taint": row["taint"],
             "tainted": row["taint"] != "trusted_internal",
-            "state": "superseded" if superseded else "live",
+            "state": state,
             "created": row["ingestion_ts"],
             "successor": (replaced_by.get(row["id"]) or absorbed_by.get(row["id"])
                           if superseded else None),
@@ -121,6 +134,9 @@ def run(args, store_path, assert_compatible, host) -> int:
               file=sys.stderr)
         return 2
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        if str(exc).startswith("no such column"):
+            exc = (f"{exc}: this store has an older schema and must be "
+                   "upgraded first (run `store.py init`)")
         print(f"[zmem] writes-by-tag: {exc}", file=sys.stderr)
         return 2
     finally:

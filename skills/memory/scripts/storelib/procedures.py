@@ -1046,17 +1046,14 @@ def reconcile_installed_procedures(conn: sqlite3.Connection, procedure_id: str) 
     return result
 
 
-def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
-    """Reconcile procedures citing a changed memory after its transaction commits."""
-    ensure_procedure_schema(conn)
-    ids = conn.execute("SELECT DISTINCT procedure_id FROM procedure_source WHERE memory_id=? ORDER BY procedure_id",
-                       (memory_id,)).fetchall()
+def _reconcile_each(conn: sqlite3.Connection, ids) -> dict[str, list[str]]:
+    """Reconcile each procedure; one bad row must not skip the rest."""
     result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     for (procedure_id,) in ids:
         had_transaction = conn.in_transaction
         try:
             item = reconcile_installed_procedures(conn, procedure_id)
-        except Exception as exc:  # one bad procedure must not skip the rest
+        except Exception as exc:  # noqa: BLE001 - reported in "failed"
             if conn.in_transaction and not had_transaction:
                 conn.rollback()
             result["failed"].append(f"{procedure_id}: {str(exc)[:500]}")
@@ -1064,6 +1061,14 @@ def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dic
         for key in result:
             result[key].extend(item[key])
     return result
+
+
+def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
+    """Reconcile procedures citing a changed memory after its transaction commits."""
+    ensure_procedure_schema(conn)
+    ids = conn.execute("SELECT DISTINCT procedure_id FROM procedure_source WHERE memory_id=? ORDER BY procedure_id",
+                       (memory_id,)).fetchall()
+    return _reconcile_each(conn, ids)
 
 
 def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
@@ -1085,8 +1090,4 @@ def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, li
     ids = conn.execute(
         "SELECT DISTINCT procedure_id FROM procedure_installation ORDER BY procedure_id"
     ).fetchall()
-    for (procedure_id,) in ids:
-        item = reconcile_installed_procedures(conn, procedure_id)
-        for key in result:
-            result[key].extend(item[key])
-    return result
+    return _reconcile_each(conn, ids)
