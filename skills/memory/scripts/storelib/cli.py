@@ -3280,6 +3280,32 @@ def _versioned_stop_session(source_ref: str) -> str:
     return ""
 
 
+def _cmd_renew(conn: sqlite3.Connection, args) -> int:
+    from storelib import correction, procedure_cli
+
+    try:
+        # Under --json, stdout carries only the result object.
+        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+            result, inject_until = correction.renew_state(
+                conn, mid=args.id, expiry_class=args.expiry_class,
+                inject_until=args.inject_until, capture_mode=_intent_capture_mode())
+    except (StalePreparedEmbedding, VectorPreparationUnavailable):
+        print("[zmem] vector_preparation_retry: retry the renewal", file=sys.stderr)
+        return 75
+    except ValueError as exc:
+        print(f"[zmem] renew refused: {exc}", file=sys.stderr)
+        return 2
+    _session_write_marker("")
+    for memory_id in (args.id, str(result)):
+        procedure_cli.reconcile_after_source_change(conn, memory_id)
+    if args.json:
+        print(json.dumps({"id": str(result), "result": "renewed", "renewed_from": args.id,
+                          "inject_until": inject_until, "warnings": result.warnings}))
+    else:
+        print(f"[zmem] renewed {args.id} as {result}; active until {inject_until}")
+    return 0
+
+
 def _session_write_marker(session_ref: str) -> None:
     """Best-effort `<sha256(sid)[:32]>.wrote` stamp for issue #398.
 
@@ -4937,6 +4963,23 @@ def main():
                             "time, so --type state may be omitted — #317)")
     p_upd.add_argument("--inject-until", type=str, dest="inject_until", default=None,
                        help="explicit UTC ISO8601 injection expiry timestamp")
+
+    p_renew = _add_parser(
+        "renew",
+        help="keep a true state fact alive: same text, new expiry date (issue #721)",
+        description="Replaces a live state memory by a successor with the same text "
+                    "and a new injection expiry. The old row stays as history. Taint, "
+                    "trust and evidence carry over. Without options the new date is "
+                    "the default of the row's expiry class, from now. "
+                    "`doctor.py --expiring` lists the candidates. Local mode only.")
+    p_renew.add_argument("--id", required=True, help="id of the live state memory to renew")
+    p_renew.add_argument("--expiry-class", dest="expiry_class", default=None,
+                         choices=list(STATE_EXPIRY_CLASSES),
+                         help="new expiry class (default: keep the row's class)")
+    p_renew.add_argument("--inject-until", dest="inject_until", default=None,
+                         help="explicit future UTC ISO8601 expiry (default: class default)")
+    p_renew.add_argument("--json", action="store_true",
+                         help="print id, result, renewed_from, inject_until, and warnings as JSON")
 
     p_get = _add_parser(
         "get",
@@ -7921,7 +7964,7 @@ def main():
     # loop embeds fresh vectors via _detect_duplicate and inserts into
     # memory_vec, so an unmatched active profile could previously write
     # wrong-dim blobs with the vec-row insert silently swallowed.
-    if args.cmd in {"add", "update", "recall", "search", "consolidate",
+    if args.cmd in {"add", "update", "renew", "recall", "search", "consolidate",
                     "organize", "ingest-jsonl", "apply-ops"} or args.cmd == "reembed" \
             or args.cmd == "entity-card" \
             or (args.cmd == "episode-close" and args.summary):
@@ -7943,7 +7986,7 @@ def main():
             raise
 
     if (
-        args.cmd in {"add", "supersede", "invalidate", "update", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
+        args.cmd in {"add", "supersede", "invalidate", "update", "renew", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
         "apply-ops",
                      "capture-training-delivery", "capture-training-acknowledge",
                      "capture-training-completion", "capture-training-review",
@@ -8542,6 +8585,8 @@ def main():
                 _session_write_marker("")
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
+        elif args.cmd == "renew":
+            sys.exit(_cmd_renew(conn, args))
         elif args.cmd == "update":
             from storelib import correction
 

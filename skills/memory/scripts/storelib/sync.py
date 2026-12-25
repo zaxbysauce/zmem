@@ -29,7 +29,7 @@ from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOB
 from storelib.state_expiry import validate_inject_until
 from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
-from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
+from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, fit_tags, report_left_out_tags, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
 # payloads. storelib.knowledge imports storelib.write only, so this import
 # introduces no cycle.
@@ -668,9 +668,6 @@ def cmd_export_jsonl(
             conn.rollback()
 
 INGEST_MAX_CONTENT_CHARS = MAX_CONTENT_CHARS
-# ST-1/MX-3/F-06: remote tags are parse input for the subject identity
-# system; bound them like content (4096 chars is generous for task keys).
-INGEST_MAX_TAGS_CHARS = 4096
 
 # Shape guard for an incoming id: UUID-length hex-and-dashes. This is a
 # charset/length guard, not a UUID parser -- the point is that an id from a
@@ -1117,6 +1114,7 @@ def _validate_sync_row(obj: dict, lineno: int | None = None) -> dict:
       - non-numeric, non-finite, or out-of-range confidence -> the
         signal-derived default, clamped to [0.0, 1.0]
       - a far-future ingestion_ts -> clamped to now
+      - tags over the size cap -> whole tags left out, with a stderr line
       - absent/None optional string fields -> ""
     Rejected as malformed:
       - id absent or not UUID-shaped; namespace/content absent, non-str, or
@@ -1227,9 +1225,12 @@ def _validate_sync_row(obj: dict, lineno: int | None = None) -> dict:
     confidence = max(0.0, min(1.0, confidence))
 
     tags = _opt_str("tags")
-    if tags is not None and len(tags) > INGEST_MAX_TAGS_CHARS:
-        raise ValueError(f"field 'tags' is {len(tags)} chars, over the "
-                         f"{INGEST_MAX_TAGS_CHARS} limit")
+    if tags is not None:
+        # ST-1/MX-3/F-06: remote tags are parse input for the subject identity
+        # system, so bound them like content. An older store can hold more than
+        # the limit; keep its row and leave out whole tags (issue #722).
+        tags, left_out = fit_tags(tags)
+        report_left_out_tags(left_out, mid)
     source_ref = _opt_str("source_ref")
     supersede_reason = _opt_str("supersede_reason")
     valid_from = _opt_str("valid_from")
@@ -1788,10 +1789,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         for warning in merge_warnings:
                             print(f"[zmem] ingest-jsonl: capture policy: {warning['message']}",
                                   file=sys.stderr)
-                        if len(incoming_tags) > INGEST_MAX_TAGS_CHARS:
-                            if started_tx and conn.in_transaction:
-                                conn.rollback()
-                            return "capture_refused"
+                        incoming_tags, left_out = fit_tags(incoming_tags)
+                        report_left_out_tags(left_out, mid)
                         values = (
                             applied_count,
                             violated_count,
@@ -1905,6 +1904,9 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                 tags=tags,
                 capture_mode=capture_mode,
             )
+            # Peer stamps and policy markers can grow the tags past the limit.
+            tags, left_out = fit_tags(tags)
+            report_left_out_tags(left_out, mid)
             if len(content) > INGEST_MAX_CONTENT_CHARS:
                 # Value-span markers grew the redacted text past the storage
                 # cap the ORIGINAL fit (row validation above is pre-policy):
@@ -2159,7 +2161,8 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                       file=sys.stderr)
                 existing = None
         if existing:
-            _merge_on_dedup(conn, existing["id"], confidence, signal, tags, now=tx_now)
+            report_left_out_tags(_merge_on_dedup(
+                conn, existing["id"], confidence, signal, tags, now=tx_now), existing["id"])
             # PR-review PRR-H (issue #59 review round): the surviving keeper
             # also absorbs the INCOMING row's taint — worst-of its own and the
             # synced row's — mirroring add_memory/update_memory. A remote

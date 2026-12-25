@@ -4214,8 +4214,11 @@ def _recall_injection_details(
         "count": len(selected_rows),
         "omitted": omitted,
         "injection_risk": injection_risk,
-        "tokens_used": sum(estimate_tokens(r.get("content", "") or "")
-                           for r in selected_rows),
+        # Issue #722: rows reach the reader inside the fence, with their tags.
+        # The session selector measures its own final render instead.
+        "tokens_used": estimate_tokens(_format_fenced_recall(
+            selected_rows, header="", budget_note=injection_budget_note,
+            legacy_injection_wire=True)) if selected_rows else 0,
         "tokens_budget": effective_budget,
         "reason": reason,
         "candidate_ids": candidate_ids,

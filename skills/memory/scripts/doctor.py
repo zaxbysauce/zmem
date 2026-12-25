@@ -89,6 +89,9 @@ except ImportError:
 # Issue #185: host install-skew / native-memory / orphan-store surface.
 ZMEM_PLUGIN_NAME = "zmem"
 ORPHAN_STORE_FILENAME = "store.sqlite"
+# `--expiring` without a value: rows due in 7 days, plus rows that expired in
+# the last 30 days (issue #721).
+EXPIRING_DEFAULT = "due-and-recent"
 ORPHAN_STORE_ENV_VARS = ("ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA")
 # Hook events Codex must approve before they can run in a session or before
 # a tool call: the pair the Codex manifest registers for pre-session/pre-tool
@@ -5361,6 +5364,17 @@ def _render_human(report: dict) -> str:
                 f"({row['expiry_class']}) {row['namespace']} "
                 f"{row['content_preview']}"
             )
+    recently_expired = report.get("recently_expired_states")
+    if recently_expired is not None:
+        lines.append("")
+        lines.append(f"Expired in the last 30 days: {len(recently_expired)}")
+        for row in recently_expired:
+            lines.append(
+                f"- {row['inject_until']} {row['memory_id']} "
+                f"({row['expiry_class']}) {row['namespace']} "
+                f"{row['content_preview']}"
+            )
+        lines.append("Keep a fact that is still true: store.py renew --id <id>")
     unreadable_states = report.get("unreadable_expiry_states")
     if unreadable_states:
         lines.append("")
@@ -7280,8 +7294,13 @@ def _finish_report(
     # `_expiring_states` stays the module-global call seam (the frozen
     # observability test monkeypatches exactly that name).
     if expiring is not None:
+        default_window = expiring == EXPIRING_DEFAULT
         try:
-            expiring_rows = _expiring_states(resolved_store, expiring, now)
+            expiring_rows = _expiring_states(
+                resolved_store, "7d" if default_window else expiring, now)
+            if default_window:
+                report["recently_expired_states"] = _recently_expired_states(
+                    resolved_store, now)
         except (sqlite3.Error, RuntimeError) as exc:
             # RuntimeError: the lock-aware sidecar-free open REFUSED (issue
             # #342 fail-closed contract held on a residue store, PR #422
@@ -7451,6 +7470,21 @@ def _unreadable_expiry_states(store_path: Path, now: str | None) -> list:
     already-computed expiring rows (PR review R05/B-001).
     """
     return _scan_expiry_states(store_path, "36500d", now)[1]
+
+
+def _recently_expired_states(store_path: Path, now: str | None) -> list:
+    """Live state rows whose deadline passed in the last 30 days (issue #721)."""
+    from datetime import datetime, timezone
+    from storelib.schema import _parse_iso_to_epoch, now_iso
+
+    days = 30
+    start = _parse_iso_to_epoch(now if now is not None else now_iso()) - days * 86400
+    if start <= 0:
+        return []
+    # The same scan, started 30 days ago: start < inject_until <= now.
+    return _scan_expiry_states(
+        store_path, f"{days}d",
+        datetime.fromtimestamp(start, timezone.utc).isoformat())[0]
 
 
 def _expiring_states(store_path: Path, horizon: str, now: str | None) -> list:
@@ -7737,8 +7771,11 @@ def main(argv: list[str] | None = None) -> int:
         "--expiring",
         dest="expiring",
         type=str,
+        nargs="?",
+        const=EXPIRING_DEFAULT,
         default=None,
-        help="show state rows expiring within N days, for example 7d",
+        help="show state rows expiring within N days, for example 7d; without "
+        "a value, show rows due in 7 days and rows that expired in the last 30 days",
     )
     ap.add_argument(
         "--miss-db",
@@ -7864,7 +7901,8 @@ def main(argv: list[str] | None = None) -> int:
         # PR #341 review (PRR-015): bound the magnitude here too, so an
         # absurd value is refused by argparse (exit 2) instead of reaching
         # the horizon arithmetic and raising OverflowError.
-        if not _m_exp or int(_m_exp.group(1)) > 36500:
+        if args.expiring != EXPIRING_DEFAULT and (
+                not _m_exp or int(_m_exp.group(1)) > 36500):
             ap.error("--expiring must be a nonnegative decimal integer followed by d")
         expiring_horizon = args.expiring
     # Issue #174: doctor is read-only, so the TEST clock seam is a READ:

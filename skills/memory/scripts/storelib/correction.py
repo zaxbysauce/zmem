@@ -8,7 +8,7 @@ import re
 import sqlite3
 from time import time
 
-from storelib import capture_backlog, generation, write
+from storelib import capture_backlog, generation, links, write
 from storelib.schema import _commit, _parse_iso_to_epoch
 
 _REVISION_PREFIX = "zmem-correction-v1:"
@@ -180,6 +180,104 @@ def correct(
         )
         _commit(conn)
         return result, False
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
+def _renewable(conn: sqlite3.Connection, mid: str):
+    row = _snapshot(conn, mid)
+    if row is None:
+        raise ValueError(f"unknown memory {mid}; nothing was renewed")
+    if row["superseded_at"] is not None:
+        raise ValueError(
+            f"memory {mid} is superseded; renew the live row that replaced it, or add the fact again")
+    if row["type"] != "state":
+        raise ValueError(
+            f"memory {mid} has type {row['type']}; only state memories expire and can be renewed")
+    return row
+
+
+def _carry_disputes(conn: sqlite3.Connection, old_id: str, new_id: str) -> None:
+    """Copy open contradictions. Each one already had its effect on trust."""
+    links._ensure_contradiction_authority(conn)
+    for edge in links.links_for_memory(conn, old_id):
+        other = edge["other"]
+        if edge["relation"] != "contradicts" or edge["direction"] != "out" or conn.execute(
+                "SELECT 1 FROM memory WHERE id=? AND superseded_at IS NULL", (other,)).fetchone() is None:
+            continue
+        pending = conn.execute(
+            "SELECT 1 FROM contradiction_authority WHERE a=? AND b=? AND state='pending'",
+            tuple(sorted((old_id, other)))).fetchone() is not None
+        if pending:
+            links.add_link_pair(conn, new_id, other, "contradicts", edge["score"],
+                                apply_trust=False, inferred=True)
+        else:
+            for src, dst in ((new_id, other), (other, new_id)):
+                links.add_link(conn, src, dst, "contradicts", edge["score"], _imported=True)
+
+
+def renew_state(
+    conn: sqlite3.Connection, *, mid: str, expiry_class: str | None = None,
+    inject_until: str | None = None, capture_mode: str = "manual",
+) -> tuple[write.WriteResult, str]:
+    """Replace a live state row by a successor with the same text and a new deadline.
+
+    Returns the successor and its deadline. The successor keeps the taint, the
+    trust score, the usage counters, the evidence and the open contradictions,
+    so a renewal never makes a fact look better than it was (issue #721).
+    """
+    if conn.in_transaction:
+        raise RuntimeError("renewal requires its own write transaction")
+    old = _renewable(conn, mid)
+    content = old["content"]
+    kept_text, kept_ref, _, _ = write.apply_capture_policy(
+        content=content, source_ref=old["source_ref"] or "", tags=old["tags"] or "",
+        capture_mode=capture_mode)
+    if kept_text != content or kept_ref != (old["source_ref"] or ""):
+        raise ValueError(
+            f"the capture policy would change the text of memory {mid}; "
+            "correct it with update instead of renewing it")
+    prepared = write.prepare_update_embedding(
+        conn, mid=mid, content=content, capture_mode=capture_mode)
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        old = _renewable(conn, mid)
+        if old["content"] != content:
+            raise ValueError(f"memory {mid} changed during the renewal; retry")
+        now = write.now_iso()
+        deadline_class, deadline = write._resolve_expiry(
+            "state", expiry_class or old["correction_class"], inject_until, now)
+        if _parse_iso_to_epoch(deadline) <= _parse_iso_to_epoch(now):
+            raise ValueError("--inject-until must be in the future")
+        if inject_until is None and _parse_iso_to_epoch(old["correction_expiry"]) >= (
+                _parse_iso_to_epoch(deadline)):
+            raise ValueError(
+                f"memory {mid} is already active until {old['correction_expiry']}; "
+                "the class default is not later, so pass --inject-until")
+        result, created_new = write.update_memory(
+            conn, mid=mid, content=content, expiry_class=deadline_class,
+            inject_until=deadline, capture_mode=capture_mode, skip_dedup=True,
+            now=now, _prepared_embedding=prepared,
+        )
+        if not created_new:
+            raise RuntimeError("a renewal must create a successor")
+        successor = str(result)
+        _carry_disputes(conn, mid, successor)
+        conn.execute(
+            "UPDATE memory SET trust_score=MIN(trust_score, ?), applied_count=?, "
+            "violated_count=? WHERE id=?",
+            (old["trust_score"], old["applied_count"], old["violated_count"], successor))
+        generation.bump_mutation_generation(conn)
+        from storelib.evidence import attach_memory_evidence
+        # One call for each ID: a batch call has a lower limit than a row can hold.
+        for evidence in conn.execute(
+                "SELECT evidence_id FROM memory_evidence WHERE memory_id=?", (mid,)).fetchall():
+            attach_memory_evidence(conn, memory_id=successor, evidence_ids=[evidence[0]])
+        _commit(conn)
+        return result, deadline
     except BaseException:
         if conn.in_transaction:
             conn.rollback()

@@ -1672,11 +1672,18 @@ an operator can tighten or widen a class without a rebuild. Export/import
 round-trips the records as a `memory_expiry` JSONL kind immediately following
 each parent memory record.
 
-Two read-only operators cover the horizon (issue #174):
+Two read-only operators cover the horizon (issue #174), and `renew` acts on it
+(issue #721):
 
 ```bash
 # state rows whose inject_until falls within the next N days
 python skills/memory/scripts/doctor.py --store <store> --expiring 7d --format json
+
+# due in 7 days, or expired in the last 30 days
+python skills/memory/scripts/doctor.py --store <store> --expiring
+
+# keep a fact that is still true: a successor with the same text and a new date
+python skills/memory/scripts/store.py renew --id <id>
 
 # deterministic state-candidate classification (dry-run only; no writes)
 python skills/memory/scripts/store.py classify-state --dry-run --json

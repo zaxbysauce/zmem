@@ -177,6 +177,23 @@ line endings. Content files are limited to 65,536 characters and source
 reference files to 1,048,576 characters. Stdin normalizes CRLF to LF. An
 invalid input is refused before the store is changed.
 
+`store.py renew --id ID` keeps a `state` fact that is still true. It writes a
+normal successor with the same text and a new expiry: the default of the row's
+class, or `--expiry-class` and `--inject-until`. The successor keeps the taint,
+trust score, usage counters, evidence, and open contradictions. The command
+refuses other types, superseded or unknown rows, a date in the past, and a
+default date that is not later than the current one (exit 2, nothing written).
+In remote mode it is refused; run it on the hub. `doctor.py --expiring` without
+a value lists the state facts that are due in 7 days or expired in the last 30.
+
+`add` of an expired state fact with the same text and a later expiry renews
+the stored row. A row that is still active keeps its own expiry, and
+`add --json` then returns an `expiry_not_applied` warning.
+
+One row holds at most 4,096 characters of tags. Joined tags keep the system
+tags and the oldest tags; `tags_truncated` in `warnings`, or a stderr line,
+gives the number left out. Import trims an older, larger row in the same way.
+
 `store.py purge --scrub-backups` uses the same default backup directory as
 `backup` and `restore` when `--out-dir` is omitted. The resolved directory
 is printed before scrubbing. An explicit directory must be an existing local
