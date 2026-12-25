@@ -418,6 +418,34 @@ def test_dead_process_blocks_only_until_its_limit():
                 assert len(starts) == starts_wanted, (fresh_pair, age)
 
 
+def test_crash_is_reported_when_another_refresh_removed_the_marker():
+    # Two prompts at once start two processes. The first one can remove the
+    # marker of the second one before that has the lock.
+    with client(Hub()) as c:
+        done = c.run_worker(
+            "import os\n"
+            "snapshot._refresh_locked = lambda *_args: os._exit(9)")
+        assert done.returncode == 9, done.stderr
+        assert c.reason() == "unfinished"
+
+
+def test_completed_refresh_cleans_up_before_the_next_one_can_start():
+    states, clear = [], fsnap.clear_stamp
+
+    def clear_and_look(env):
+        with fsnap._refresh_lock(env) as locked:
+            states.append(locked)
+        clear(env)
+
+    with client() as c:
+        fsnap.write_stamp(c.env)
+        with mock.patch.object(fsnap, "clear_stamp", clear_and_look):
+            assert fsnap._maybe_refresh(a12.Hub(a12.make_payload(1)), c.env)
+        assert states == [False], "the lock was free during the clean-up"
+        assert not c.marker.exists()
+        assert not fsnap.stamp_present(c.env)
+
+
 def test_failed_start_is_reported_and_not_repeated_at_every_prompt():
     for fresh_pair in (True, False):
         with client() as c, fake_start(
