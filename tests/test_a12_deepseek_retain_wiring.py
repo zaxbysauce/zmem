@@ -226,6 +226,21 @@ def test_payload_is_capped_and_keeps_the_newest():
     assert json.loads(result.stdout) == [True, [2, 3, 5]], result.stdout
 
 
+def test_events_of_an_older_session_object():
+    if _skip():
+        return
+    script = _module_script("capture.mjs", (
+        "const snap = () => ['all'];\n"
+        "process.stdout.write(JSON.stringify([\n"
+        "  m.ownSessionEvents({ header: {}, snapshotEvents: snap }),\n"
+        "  m.ownSessionEvents({ header: { parentSession: 'p' }, "
+        "snapshotEvents: snap })]));\n"
+        "process.exit(0);"))
+    result = _node(script, _env(_scratch()))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == [["all"], []], result.stdout
+
+
 if __name__ == "__main__":
     for _name, _test in list(globals().items()):
         if _name.startswith("test_") and callable(_test):
