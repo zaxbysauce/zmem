@@ -1280,8 +1280,8 @@ Capture:
 
 | Var | Purpose | Default |
 |-----|---------|---------|
-| `ZMEM_CAPTURE` | Global fail-open capture switch. Only a trimmed `0` disables the failure, convention, Stop, SubagentStop, and Hermes compatibility surfaces before payload parsing or state access. Audits and probes set `ZMEM_CAPTURE=0`; empty, whitespace, `false`, and `00` remain enabled. | `1` |
-| `ZMEM_CAPTURE_MODE` | Capture policy for writes: `manual` (advisory secret warnings only, trusted local use) or `auto` (redact secret-like content, refuse secret-like provenance — the MCP/network default). Unset = `auto` for explicit `store.py add`/`update` writes (the issue-#288 capture-intent default) and `manual` for the ingest path; the MCP/network default stays `auto`. | `auto` (CLI add/update) / `manual` (ingest) |
+| `ZMEM_CAPTURE` | Global fail-open capture switch. Only a trimmed `0` disables the failure, convention, Stop, SubagentStop, and Hermes compatibility surfaces before payload parsing or state access, and correction capture in remote mode. Audits and probes set `ZMEM_CAPTURE=0`; empty, whitespace, `false`, and `00` remain enabled. | `1` |
+| `ZMEM_CAPTURE_MODE` | Capture policy for writes: `manual` (advisory secret warnings only, trusted local use) or `auto` (redact secret-like content, refuse secret-like provenance — the MCP/network default). Unset = `auto` for explicit `store.py add`/`update` writes (the issue-#288 capture-intent default) and `manual` for the ingest path; the MCP/network default stays `auto`. In remote mode, `off` also stops correction capture. | `auto` (CLI add/update) / `manual` (ingest) |
 | `ZMEM_CONVENTION_INTERVAL` | Legacy cadence for the Hermes convention-compatibility hook only. It does not control the commit-only `zmem-convention-capture.sh` prompt. | `10` |
 | `ZMEM_CONVENTION_ROW_CAP` | Bound on retained parseable `*_convention_count_*` meta rows enforced by the hermes convention writer itself (issue #446) — a Hermes-only host (no launcher sweep) bounds its own rows. Accounting: the current session's parseable row consumes one slot and is never deleted; retained non-current rows are pruned oldest-first (`last_seen`, then key) down to the cap; a first write for a NEW session at an exactly-cap population prunes one extra row so the post-write total stays at the cap; malformed rows are never deleted (operator-inspection contract) and sit outside the cap arithmetic. When the prune runs (family count above the cap) it ALSO applies the sweep's age rules — non-current rows older than `ZMEM_SENTINEL_SWEEP_DAYS` (default 7) and every non-current legacy integer row are deleted regardless of the cap value; raising the cap above the family population suppresses the prune entirely, so a Hermes-only host with no launcher sweep retains stale rows until the population crosses the cap. Invalid/negative values fall back to the default; `0` is a valid aggressive setting. Hot path: one indexed key-only count plus a point key-lookup per convention call; when the count exceeds the cap the classification pass re-runs (prefix-range scans over the family plus per-row parsing, inside a ~1s-timeout write transaction under the maintenance lock) and is idempotent — a population held above the cap by undeletable rows re-classifies each call and writes nothing. | `64` |
 
@@ -2051,10 +2051,12 @@ feeding the operation ring. Complete `<<<ZMEM_UNTRUSTED_FENCE>>>` blocks - and t
 
 `ZMEM_FENCE_TOKEN` pins the per-render boundary token so fixtures and byte-parity checks are deterministic; a pin outside the shared `[0-9A-Za-z]{1,32}` grammar is ignored and a fresh token is minted.
 
-The global switch covers those five named capture surfaces. The pre-existing
-UserPromptSubmit correction queue and Hermes convention-compatibility cadence
-are separate legacy paths; use their own capture-mode/interval controls when
-auditing them.
+The global switch covers those five named capture surfaces. In remote mode
+(`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture,
+because that text goes to the shared hub without closeout review;
+`ZMEM_CAPTURE_MODE=off` stops it too. In local mode the correction queue and the
+Hermes convention-compatibility cadence are separate legacy paths; use their own
+capture-mode/interval controls when auditing them.
 
 Capture adapters use two public, machine-readable bridge commands rather than
 importing store internals:

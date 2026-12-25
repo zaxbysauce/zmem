@@ -2,7 +2,8 @@
 
 Append-only JSONL under ``<store parent>/queue/ops-<principal>.jsonl``:
 entries are redacted BEFORE they touch disk (every string arg is run
-through ``redact_training_text`` — secrets AND emails AND paths), ASCII-
+through ``redact_training_text`` — secrets AND emails AND paths; only the
+namespace and a plain session ID keep their form, see ``_redact_args``), ASCII-
 escaped on write and split on ``\\n`` on read (a U+2028/U+2029 in content
 can never tear the journal the way ``splitlines`` would), bounded by a
 PROJECTED size check and an age bound with LOUD refusal on overflow
@@ -38,6 +39,10 @@ _LINE_CAP = 200
 # The hub refuses any batch over 256 ops (mcp_server apply_ops) — the
 # flush chunks to that limit so a large backlog drains instead of wedging.
 _FLUSH_CHUNK = 256
+NAMESPACE_SECRET_LIKE = "namespace_secret_like"
+NAMESPACE_REFUSAL = ("the namespace holds a credential; nothing was queued. "
+                     "Remove it from the git remote URL or name another "
+                     "namespace")
 
 # Bootstrap sibling imports (host.py, redaction.py) the same way broker.py
 # does, so `import fleet.opqueue` works standalone.
@@ -243,18 +248,33 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
     """Redact EVERY string arg before disk (the module contract says the
     ENTRIES are redacted, not two privileged keys — a secret in tags or
     source_ref would otherwise sit on disk for up to the retention
-    window)."""
+    window).
+
+    ``namespace`` stays as it is. It is an identity and often a path, and a
+    marker in it would put several projects under one name on the hub (issue
+    #698). ``enqueue`` refuses a namespace that holds a credential."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
-    from redaction import redact_training_text
+    from redaction import is_hex_session_ref, redact_training_text
     out = {}
     for key, value in args.items():
-        if isinstance(value, str):
+        if key == "namespace" or (
+                key == "source_ref" and isinstance(value, str)
+                and is_hex_session_ref(value)):
+            out[key] = value
+        elif isinstance(value, str):
             redacted, _count = redact_training_text(value)
             out[key] = redacted
         else:
             out[key] = value
     return out
+
+
+def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    from redaction import has_credential_shape
+    return has_credential_shape(str(args.get("namespace") or ""))
 
 
 def enqueue(principal: str, op: str, args: Mapping[str, Any],
@@ -266,7 +286,15 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
     ``dedup_key`` (issue #374 capture replay suppression): when a live
     entry already carries the same key the enqueue is a no-op that returns
     the existing entry. A refused entry was never stored, so it does not
-    absorb a repeat (issue #698)."""
+    absorb a repeat (issue #698).
+
+    A namespace that holds a credential is refused: the result has status
+    ``rejected`` and error ``namespace_secret_like``, and nothing is written.
+    This is not an exception, because a caller can answer an exception with a
+    local copy of the raw text."""
+    if _namespace_has_credential(args):
+        return {"op_id": uuid.uuid4().hex, "op": op, "status": "rejected",
+                "error": NAMESPACE_SECRET_LIKE}
     path = queue_path(principal, env)
     path.parent.mkdir(parents=True, exist_ok=True)
     # A hardened directory must keep the owner +x bit: 0o600 on a POSIX

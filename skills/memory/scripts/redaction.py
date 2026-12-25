@@ -524,6 +524,26 @@ def redact_secret_like_text(
     return redacted, count
 
 
+def has_credential_shape(text: str) -> bool:
+    """True for an explicit credential, command or URL password shape.
+
+    The generic hex and base64 runs do not count, because an identifier (a
+    namespace, a checksum) can have that shape.
+    """
+    return any(pattern.search(text or "") for pattern in
+               SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
+               + SECRET_REFUSAL_PATTERNS)
+
+
+def is_hex_session_ref(value: str) -> bool:
+    """True for ``session:`` and a 32-character hex session ID, nothing else.
+
+    A host that uses such IDs would otherwise get one shared, redacted
+    source_ref for all its sessions (issue #698).
+    """
+    return re.fullmatch(r"session:[0-9a-fA-F]{32}", value or "") is not None
+
+
 # Email (issue #523): the pre-#523 pattern was ASCII-only in its local-part
 # class AND used Unicode-aware ``\b`` at both ends, so a non-ASCII letter
 # anywhere in or adjacent to the address defeated the match. The local part is

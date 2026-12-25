@@ -1976,24 +1976,55 @@ def _valid_mcp_namespace(namespace: str) -> bool:
     return bool(_NAMESPACE_VALIDATOR and _NAMESPACE_VALIDATOR(ns))
 
 
-# Issue #699: absolute paths inside failure text. A regular expression
-# (``\d+\.``) or a relative path (``src\app\main.py``) must not match. A path
-# starts after a separator, or after an escaped line break (``\nC:\x``).
-_PATH_START = r"(?:(?<![\w.\\/)\]])|(?<=\\[nrt]))"
+# Issue #699: absolute paths inside failure text. A regular expression, an
+# escaped line break and a relative path are ordinary text. When one text can
+# be both, the path wins.
+_BACKSLASH_START = r"(?:(?<![\w.\\/+*?}])|(?<=\\[nrt]))"
+_SLASH_START = r"(?:(?<![\w.\\/*<@#])|(?<=\\[nrt]))"
+_QUOTED_START = r"""(?:^|(?<=[\s"'`(=]))"""
+_NO_CODE = r"(?!x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|\d{1,3}(?![\w.]))"
 _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
-    r"^\s*[\\/]",
-    r"[A-Za-z]:\\",
-    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))[A-Za-z]:/",
+    # C:\x, C:/x, C:x\y and file:/x. "Error:\n" and "port:\d+" have no drive.
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))[A-Za-z]:"
+    r"(?:[\\/]|[\w.$~-]+(?:[\\/]|(?: [\w.$~()-]+){1,3}\\))",
     r"(?i:file:/)",
-    # \\host\share, also with every backslash doubled.
-    _PATH_START + r"\\{2,}[^\s\\]+\\",
-    # \data\app without a drive: two segments, one longer than an escape.
-    _PATH_START + r"\\(?:[\w.$~-]{2,}\\|[\w.$~-]\\[\w.$~-]{2,})",
-    # The POSIX roots that the client redacts (redaction._POSIX_ROOTS).
-    _PATH_START + r"/(?:Users|home|private|tmp|var|workspaces?|mnt|opt|root)/",
+    # %USERPROFILE%\x, $env:TEMP\x, ~/x.
+    r"(?i:%\w+%|\$env:\w+|\$\{?home\}?|(?<![\w.])~)[\\/]",
+    # \\srv and \\srv\share. In \\d+ the name has one letter.
+    _BACKSLASH_START + r"\\{2,}" + _NO_CODE
+    + r"(?![nrtb])[A-Za-z0-9](?:\w[\w.-]*|[\w.-]*\\+\w{2})",
+    _QUOTED_START + r"\\{2,}[nrtb]\w+(?!\w|\\+[nrtb](?!\w))",
+    r"\\\\[.?]\\\w",
+    # \Users and \secret.txt. A name that starts with n, r, t or b can be an
+    # escape and a word, so it needs more evidence.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[^\W_]\w{2,}",
+    _BACKSLASH_START + r"\\(?i:te?mp)\b",
+    _QUOTED_START + r"\\[nrtb][\w-]*(?:\.[\w-]+)*\.(?:bak|bat|c|cfg|cmd|conf"
+    r"|cpp|cs|csv|db|dll|docx?|env|exe|go|h|html?|ini|java|js|json|jsx|key"
+    r"|lock|log|md|mjs|pdf|pem|pfx|php|ps1|py|rb|rs|sh|sql|sqlite|tmp|toml"
+    r"|tsx?|txt|xlsx?|xml|ya?ml|zip)(?![\w(])",
+    # \x\name, \.name\name and \name\name.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrt])\w\\\w{2}",
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[A-Za-z0-9]\w"
+    r"[\w.$~-]*\\\w",
+    _BACKSLASH_START + r"\\[.$~]\w[\w.$~-]*\\[\w-]{2}",
+    _BACKSLASH_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}"
+    r"\\(?![nrt]|b(?!\w)|[dswDSW][+*?{])\w",
+    _QUOTED_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[nrt]\w",
+    # /srv/app/x. A route after an HTTP method is not a path, unless it starts
+    # with a usual root directory.
+    _SLASH_START + "".join(r"(?<!\b%s )" % method for method in (
+        "GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS"))
+    + r"/(?:[\w~$@][\w.~$@-]|\w/\w|\.\w)",
+    r"(?:(?<![A-Za-z0-9_.\\/*])|(?<=\\[nrt]))/(?:Users|home|private|tmp|var"
+    r"|workspaces?|mnt|opt|root|etc|srv|usr|Volumes)/",
+    r"(?<![\w:/.])//[\w.-]+/\w",
+    r"</[\w.-]+/",
+    r"(?:^|\s)--?[A-Za-z]/\w",
     # The client's redaction stops at a space, so "C:\data\J Doe\x" arrives
     # as "[REDACTED_PATH] Doe\x".
-    r"\[REDACTED_PATH\][^\s\\]*(?:\s+[^\s\\]+)*\\",
+    r"\[REDACTED_PATH\][^\s\\/:,;\"']*(?: +(?!line \d)[^\s\\/:,;\"']+){0,8}"
+    r"[\\/]\w",
     r"^\.\.$|/\.\./|\\\.\.\\",
 ))
 _EVIDENCE_SCAN_CHARS = 4000
@@ -2006,7 +2037,10 @@ def _path_free_evidence(value: object) -> str:
     Call this before the length cap, which can cut a path in two.
     """
     text = str(value)[:_EVIDENCE_SCAN_CHARS]
-    if any(pattern.search(text) for pattern in _EVIDENCE_PATH_RES):
+    # JSON doubles a backslash and can escape a slash.
+    plain = re.sub(r"\\([\\/])", r"\1", text)
+    if any(pattern.search(text) or pattern.search(plain)
+           for pattern in _EVIDENCE_PATH_RES):
         return "[REDACTED_PATH]"
     return text
 

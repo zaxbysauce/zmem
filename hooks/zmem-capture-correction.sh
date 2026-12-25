@@ -190,7 +190,15 @@ if event_id or sys.argv[2]:
     identity = str(event_id) if event_id else " ".join(safe_text.split()).lower()
     item["dedup_key"] = hashlib.sha256(
         ("hook\0" + sys.argv[3] + "\0" + sys.argv[2] + "\0" + identity).encode("utf-8")).hexdigest()
+_refused = False
 if os.environ.get("ZMEM_REMOTE_URL", "").strip():
+    # Consent comes before any write: the text would leave this machine.
+    # ZMEM_CAPTURE has the same rule as in the other capture hooks (a trimmed
+    # 0). A capture mode of off stores nothing on the hub.
+    if (os.environ.get("ZMEM_CAPTURE", "").strip() == "0"
+            or os.environ.get("ZMEM_CAPTURE_MODE", "").strip().lower() == "off"):
+        print("{}")
+        sys.exit(0)
     # issue #288: in remote mode the correction candidate feeds the
     # durable op queue (capture intent = auto) instead of the local
     # correction-queue sidecar; the broker flushes it to the hub.
@@ -204,7 +212,7 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
         _mode = (_v if _v in ("auto", "reviewed", "manual") else "manual") if _v else "auto"
         _msg, _cnt = _rt(item.get("message", ""))
         # The hub admits memory types only, so the detector class is a tag.
-        _oq.enqueue("local", "capture",
+        _entry = _oq.enqueue("local", "capture",
                     {"content": _msg, "capture_mode": _mode,
                      "namespace": sys.argv[3],
                      "type": "lesson",
@@ -213,7 +221,8 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
                      "confidence": confidence,
                      "source_ref": "session:" + sys.argv[2]},
                      env=dict(os.environ), dedup_key=item.get("dedup_key"))
-        _ok = _sent = True
+        _refused = _entry.get("status") == "rejected"
+        _ok = _sent = not _refused
     except Exception as _exc:
         # The enqueue failed (overflow, a local-disk problem, an import
         # failure): fall back to the LOCAL correction-queue sidecar so the
@@ -239,7 +248,9 @@ else:
 # emits a one-line acknowledgment (the claude-reflect "Learning captured" behavior);
 # the launcher rewraps additionalContext per host. Only ack when the append actually
 # persisted — a failed write must not claim the candidate was captured.
-if not _ok:
+if _refused:
+    print(json.dumps({"additionalContext": "zmem: correction was not captured; the project namespace holds a credential. Remove it from the git remote URL."}))
+elif not _ok:
     print(json.dumps({"additionalContext": "zmem: correction was not captured; retry after queue contention or capacity is resolved."}))
 elif locals().get("_result", {}).get("evicted_id") is not None:
     print(json.dumps({"additionalContext": "zmem: correction captured; evicted queue item " + str(_result["evicted_id"])}))

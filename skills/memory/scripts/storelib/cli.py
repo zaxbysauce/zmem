@@ -1205,6 +1205,10 @@ def _cmd_ops_enqueue(args) -> int:
         dk = None
     entry = _opqueue.enqueue(args.principal or "local", args.op, op_args,
                              env=dict(os.environ), dedup_key=dk)
+    if entry.get("status") == "rejected":
+        print("[zmem] ops-enqueue: " + _opqueue.NAMESPACE_REFUSAL,
+              file=sys.stderr)
+        return 2
     out = {"ok": True, "op_id": entry.get("op_id"), "op": args.op,
            "status": entry.get("status", "pending"), "queue": "ops"}
     sys.stdout.write(_json.dumps(out) + chr(10))

@@ -662,6 +662,10 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
                 transport.REASON_HUB_UNREACHABLE):
             return _fail_open(event, transport.REASON_HUB_UNREACHABLE,
                               "stop_evidence unreachable", started)
+        if isinstance(result, dict) and result.get("reason") == (
+                transport.REASON_AUTHORIZATION_DENIED):
+            return _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                              "the hub rejected the client token", started)
         # A structured hub refusal (path-shaped field, namespace guard,
         # deadline, protocol): log it loudly but never block the hook.
         detail = str(result.get("error") or result.get("reason")

@@ -346,10 +346,15 @@ never opened) to the hub's `stop_evidence` tool as data: count plus at most
 5 details, each whitespace-collapsed and capped at 200 chars, with secrets
 AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
 never opens a client-supplied path. It refuses the call when the namespace,
-session ID or agent ID is path-shaped. When a detail field still holds an
-absolute path, the hub stores `[REDACTED_PATH]` in place of that field and
-keeps the rest of the report. Regular expressions and relative paths stay as
-they are (issue #699).
+session ID or agent ID is path-shaped. When the tool or error text of a detail
+still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
+place of that whole text and keeps the rest of the report (issue #699). This is
+a pattern check. Common regular expressions, escaped line breaks and relative
+paths stay as they are, but a text that can be both counts as a path (for
+example `/help` or `\server`). Two shapes are not detected: a route after an
+HTTP method that is really a path (`GET /data/x`), and a rooted Windows name of
+one word that starts with `b`, `n`, `r` or `t` and has no usual file extension
+(`\backup`).
 
 Disclosed divergences from the local path (all deliberate):
 
@@ -357,9 +362,14 @@ Disclosed divergences from the local path (all deliberate):
   remote mode `capture-correction` redacts the user's text and puts it in the
   durable operation queue (issue #288). The hub stores it as an untrusted
   `lesson` with a `correction-<class>` tag, for example `correction-explicit`
-  (issue #698). There is no closeout review before that write.
-  `ZMEM_CAPTURE=0` turns this capture off. `capture-failure` and
-  `convention-capture` keep their local behavior in remote mode.
+  (issue #698). **These corrections reach the shared hub without closeout
+  review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
+  stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
+  The hook then writes nothing, on this machine or on the hub. Operations that
+  are already in the queue are still sent. The hub stores the namespace exactly
+  as the client named it. A namespace that holds a credential is refused with a
+  message, and nothing is written. `capture-failure` and `convention-capture`
+  keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
   precedence; hub-side ledger hygiene is owned by T-05 acks plus lazy

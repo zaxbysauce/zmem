@@ -134,6 +134,10 @@ def main() -> int:
                  "content": redacted, "capture_mode": "auto",
                  "session": session, "kind": kind},
                 env=dict(os.environ), dedup_key=key, legacy_dedup_key=identity)
+            if entry.get("status") == "rejected":
+                print(json.dumps({"ok": False, "retryable": False,
+                                  "reason": entry.get("error")}))
+                return 0
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",
                               "namespace": namespace, "text": redacted[:120]}))
