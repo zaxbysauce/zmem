@@ -187,6 +187,26 @@ commands read the target row's own content and proof reference from UTF-8
 sidecar files. The files contain plaintext. Keep them private and remove them
 after the proposed action is used or discarded.
 
+`store.py writes-by-tag --tag TAG --since YYYY-MM-DDTHH:MM:SSZ [--json]` lists
+the memories that carry TAG and were created at or after that UTC time, live or
+superseded. It is read-only, and it is refused in remote mode, so run it on the
+store that holds the rows. Each row shows the ID, namespace, taint, state,
+creation time, and successor. It does not print content. Use each ID with
+`get`, `supersede`, or `invalidate --id`.
+
+Tags are claims by the writer, not proof of who wrote a memory. The list can
+be incomplete:
+
+- The match is exact and case-sensitive on one whole tag.
+- Writes sent through `apply-ops` (the offline queue) lose their `host:` and
+  `agent:` tags and get no new ones, so those tags do not find them.
+- A row that the writer only superseded or invalidated is not listed. A
+  tombstone adds no tag.
+- A write that was folded into an older row is not a row created since the
+  start time.
+- A superseded row shows `-` when the store records no successor.
+- A row with an unreadable creation time is listed.
+
 ## Ingest and derived lanes
 
 `ingest-jsonl` accepts exported `state_rev` values. A newer authoritative
