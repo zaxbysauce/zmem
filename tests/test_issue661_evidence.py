@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _store_guard  # noqa: E402,F401  (issue #244 isolation guard)
 from test_rerank_comparison_arm import (  # noqa: E402
     TOKEN_ENV, _Base, _Stub, _corpus_and_queries, _write_config,
 )
@@ -141,7 +142,8 @@ class _ProbeFailureConnection(sqlite3.Connection):
 
 class Issue661ReembedTest(unittest.TestCase):
     def test_declaration_probe_error(self):
-        # Exercise real SQLite for the census while failing only the DDL lookup.
+        # Inject the declaration-query failure on a real SQLite connection
+        # before the census can run.
         for as_json in (False, True):
             with self.subTest(as_json=as_json):
                 conn = sqlite3.connect(":memory:", factory=_ProbeFailureConnection)
