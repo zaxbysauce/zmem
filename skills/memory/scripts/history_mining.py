@@ -75,7 +75,7 @@ def _progress_fields(state: dict) -> dict:
         if not isinstance(stored, dict):
             continue
         counts = {
-            key: min(value, MAX_PENDING_COUNT)
+            key: min(value, MAX_PENDING_COUNT) if name == "pending" else value
             for key, value in stored.items()
             if re.fullmatch(r"[a-z0-9_]{1,64}", str(key))
             and isinstance(value, int) and not isinstance(value, bool)
@@ -133,7 +133,7 @@ def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
             "prefix_sha256": raw["prefix_sha256"],
             "chunk_id": raw["chunk_id"] or "0",
         }, **_progress_fields(raw))
-    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return fallback
 
 
@@ -145,7 +145,7 @@ def _latest_chunk(text: str) -> tuple[str, int]:
     for line in re.split(r"(?<=\n)", text):
         try:
             obj = json.loads(line)
-        except (TypeError, ValueError, json.JSONDecodeError):
+        except (TypeError, ValueError, RecursionError):
             obj = None
         chunk = obj.get("chunk_id") if isinstance(obj, dict) else None
         if chunk not in (None, ""):
@@ -398,7 +398,8 @@ def _claude_folder_name(path_text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", path_text)
 
 
-def _names_another_project(transcript: Path, folder: str, project: str) -> bool:
+def _names_another_project(transcript: Path, folder: str, project: str,
+                           resolved: dict) -> bool:
     """True when the transcript shows it belongs to a different project.
 
     Different paths (``a.b``, ``a-b``) share one folder name. Only a recorded
@@ -415,7 +416,9 @@ def _names_another_project(transcript: Path, folder: str, project: str) -> bool:
                     cwd = record.get("cwd") if isinstance(record, dict) else None
                     if not isinstance(cwd, str):
                         continue
-                    real = os.path.realpath(cwd)
+                    if cwd not in resolved:
+                        resolved[cwd] = os.path.realpath(cwd)
+                    real = resolved[cwd]
                     if wanted not in (
                             os.path.normcase(_claude_folder_name(cwd)),
                             os.path.normcase(_claude_folder_name(real))):
@@ -509,14 +512,16 @@ def discover_transcripts(
     if not all_projects:
         project = os.path.normcase(os.path.realpath(project_dir or os.getcwd()))
     now = time.time()
+    resolved: dict = {}
     files: List[Tuple[Path, str]] = []
     for folder in folders:
         for f in sorted(folder.glob("*.jsonl")):
-            if project and _names_another_project(f, folder.name, project):
-                continue
             if days:
                 if now - _mtime(f) > days * 86400:
                     continue
+            if project and _names_another_project(
+                    f, folder.name, project, resolved):
+                continue
             files.append((f, folder.name))
     files.sort(key=lambda t: _mtime(t[0]), reverse=True)
     return files, False

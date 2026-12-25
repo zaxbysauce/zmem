@@ -7393,7 +7393,7 @@ def main():
                 continue
             try:
                 rows.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
 
@@ -7502,7 +7502,7 @@ def main():
             if stripped.startswith("{") or stripped.startswith("["):
                 try:
                     whole = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     whole = None
                 if isinstance(whole, list) and args.host in (
                         "hermes-provider", "hermes-compat"):
@@ -7561,12 +7561,14 @@ def main():
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
+            from storelib.retain import _normalize_ts
             lines = sum(1 for line in raw.split("\n") if line.strip())
             turns = sum(
                 1 for row in rows if isinstance(row, dict) and all(
                     isinstance(row.get(key), str) and row[key] for key in (
                         "evidence_id", "text", "timestamp", "session",
-                        "namespace", "host")))
+                        "namespace", "host"))
+                and _normalize_ts(row["timestamp"]) is not None)
             retain_yield.update(files_seen=int(lines > 0), turns_parsed=turns,
                                 lines_skipped=lines - turns)
             if lines and not turns:

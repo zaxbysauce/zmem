@@ -895,7 +895,7 @@ def _user_messages_from_jsonl_text(text: str) -> list[str]:
     for line in text.split("\n"):
         try:
             entry = json.loads(line)
-        except (TypeError, ValueError, json.JSONDecodeError):
+        except (TypeError, ValueError, RecursionError):
             continue
         if not isinstance(entry, dict) or entry.get("type") != "user" \
                 or entry.get("isMeta"):
@@ -965,7 +965,8 @@ def _redact_error_pattern_samples(error_patterns) -> None:
             e["secret_warning"] = True
         e["sample_errors"] = out
 
-def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None) -> int:
+def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None,
+                 refused: list | None = None) -> int:
     """Append mined candidates to the #47 sidecar review queue (source
     'history-mine') under the canonical namespace of the box's current
     project. Idempotent: an item whose dedup_key already exists is skipped so a
@@ -1005,7 +1006,10 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
     added = 0
     failed = 0
     harvest_skipped = 0
-    for it in items:
+    # build_mined_items keeps this order, so an item maps back to its row.
+    rows = list(report.get("corrections", [])) + list(
+        report.get("error_patterns", []))
+    for row, it in zip(rows, items):
         key = it.get("dedup_key")
         if key in existing_keys:
             continue
@@ -1027,9 +1031,13 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
                 existing_keys.add(key)
             else:
                 failed += 1
+                if refused is not None:
+                    refused.append(row)
                 print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % it.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
+            if refused is not None:
+                refused.append(row)
             print("[zmem] mine-history: candidate %s not admitted; retry" % it.get("id"), file=sys.stderr)
     already = len(items) - added - failed - harvest_skipped
     summary = ("[zmem] mine-history: queued %d candidate(s) to %s (source=history-mine); "
@@ -1151,7 +1159,7 @@ def _mine_hermes_candidates(sessions_dir: str,
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 stats["lines_skipped"] += 1
                 continue
             if not isinstance(obj, dict):
@@ -1760,7 +1768,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     unresolved_folders = set()
     namespace_by_cwd = {}
 
-    def check_origin(path, folder) -> None:
+    def origin_of(path):
+        """The one namespace a transcript's records name, or None."""
         # Provenance can be inherited within one transcript, including
         # metadata before a suffix checkpoint, never across sessions.
         # Refuse an oversized/unreadable transcript rather than guessing.
@@ -1794,13 +1803,18 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         except (ValueError, TypeError, OSError, UnicodeDecodeError):
             invalid_origin = True
         if invalid_origin or len(origins) != 1:
+            return None
+        return next(iter(origins))
+
+    def check_origin(path, folder) -> None:
+        namespace = origin_of(path)
+        if namespace is None:
             unresolved_folders.add(folder)
         else:
-            folder_namespaces.setdefault(folder, set()).update(origins)
+            folder_namespaces.setdefault(folder, set()).add(namespace)
 
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
-    carried_errors = []  # counted by earlier runs; no text was stored
     stats = _new_yield(len(files))
     for path, folder in files:
         turns, lines = _hm.count_turns(path)
@@ -1849,19 +1863,14 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         window = Counter(e["error_type"] for e in file_errors)
         skip = Counter(counted)
         fresh = []
-        for e in file_errors:
+        for e in reversed(file_errors):
             if skip[e["error_type"]] > 0:
                 skip[e["error_type"]] -= 1
             else:
                 fresh.append(e)
-        file_errors = fresh
+        file_errors = fresh[::-1]
         errors.extend(file_errors)
         carried = next_checkpoint.get("pending", {})
-        for etype, count in carried.items():
-            carried_errors.extend([{
-                "error_type": etype, "content": "", "project_folder": folder,
-                "suggested_guideline": guidelines.get(etype),
-            }] * count)
         pending_checkpoints.append({
             "path": path, "session": session, "folder": folder,
             "state": next_checkpoint, "offered": offered,
@@ -1870,9 +1879,29 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             "carried": carried,
             "new": Counter(e["error_type"] for e in file_errors),
             "window": window, "counted": counted,
+            "fresh": bool(file_corrections or file_errors),
         })
         if queue and (file_corrections or file_errors):
             check_origin(path, folder)
+
+    # Counted by earlier runs; no text was stored. Fresh transcripts have
+    # settled their folder's namespace by now.
+    carried_errors = []
+    for p in pending_checkpoints:
+        folder = p["folder"]
+        if not p["carried"]:
+            continue
+        if queue and not p["fresh"]:
+            namespace = origin_of(p["path"])
+            known = folder_namespaces.get(folder, set())
+            if namespace is None or (known and known != {namespace}):
+                continue
+            folder_namespaces.setdefault(folder, set()).add(namespace)
+        for etype, count in p["carried"].items():
+            carried_errors.extend([{
+                "error_type": etype, "content": "", "project_folder": folder,
+                "suggested_guideline": guidelines.get(etype),
+            }] * count)
 
     corrections = _hm.dedupe_corrections(corrections)
     error_patterns = _aggregate_errors(errors + carried_errors,
@@ -1881,13 +1910,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         e["sample_errors"] = [s for s in e["sample_errors"] if s]
     _redact_error_pattern_samples(error_patterns)  # PRR-001: --json samples never leak
     emitted = {(e["project_folder"], e["error_type"]) for e in error_patterns}
-    if queue:
-        # A transcript that adds only stored counts still needs an origin.
-        for p in pending_checkpoints:
-            if not (p["keys"] or p["new"]) and any(
-                    (p["folder"], t) in emitted for t in p["carried"]):
-                check_origin(p["path"], p["folder"])
-
     cut = []
     if limit is not None:
         if queue:
@@ -1955,15 +1977,28 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             queue_origin_failed = True
             print("[zmem] mine-history: project namespace unresolved or ambiguous; "
                   "retry with valid origin metadata", file=sys.stderr)
+        refused: list = []
+        queue_failed = 0
         for folder in sorted(eligible_folders):
             scoped = dict(report)
             for key in ("corrections", "error_patterns"):
                 scoped[key] = [row for row in report[key] if str(row.get("project_folder") or "") == folder]
+            before = len(refused)
             queue_result = _queue_mined(
                 scoped, host=os.environ.get("ZMEM_HOST") or "cli",
-                as_json=as_json, namespace=next(iter(folder_namespaces[folder])))
+                as_json=as_json, namespace=next(iter(folder_namespaces[folder])),
+                refused=refused)
             if queue_result != 0:
-                return queue_result
+                # Without the refused items nothing is known to be queued.
+                if len(refused) == before:
+                    return queue_result
+                queue_failed = queue_result
+        for row in refused:
+            folder = str(row.get("project_folder") or "")
+            if "message" in row:
+                cut_keys.add((folder, _hm.correction_key(row["message"])))
+            else:
+                emitted.discard((folder, row["error_type"]))
         try:
             for p in pending_checkpoints:
                 folder = p["folder"]
@@ -1995,6 +2030,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             print("[zmem] mine-history: checkpoint update failed; progress not advanced",
                   file=sys.stderr)
             return 2
+        if queue_failed:
+            return queue_failed
     return 2 if queue_origin_failed else 0
 
 def cmd_queue_list(*, namespace: str, as_json: bool) -> int:

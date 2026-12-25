@@ -213,6 +213,19 @@ def _forward(code: int, stderr: str, stage: str) -> None:
     sys.stderr.buffer.flush()
 
 
+def _count_unread(answer: str, payload: str) -> str:
+    """Report input the adapter could read nothing from as seen and skipped."""
+    try:
+        result = json.loads(answer)
+        if result["files_seen"] == 0:
+            result["files_seen"] = 1
+            result["lines_skipped"] = sum(
+                1 for line in payload.split("\n") if line.strip())
+        return json.dumps(result, separators=(",", ":")) + "\n"
+    except (ValueError, TypeError, KeyError):
+        return answer
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="zmem retention stage driver (issue #177)")
@@ -261,6 +274,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _forward(code_r, err_r, "classify")
         if code_r != 0:
             return 0
+        if not out_a.strip() and payload.strip():
+            out_r = _count_unread(out_r, payload)
         sys.stdout.buffer.write(
             (out_r if out_r.endswith("\n") or not out_r else out_r + "\n")
             .encode("utf-8"))
