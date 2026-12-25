@@ -2929,7 +2929,7 @@ that a long text on several pages is found. One word of the purged text is
 excused (`database` inside `databases`) only when all of this is true:
 
 - it is one purely alphabetic word, and not the whole purged text. A name with
-  a digit or a hyphen is never excused;
+  a digit or a hyphen is not excused;
 - it is not part of a credential that the detector recognises;
 - every cell that holds it is a column that purge keeps by design (content,
   tags and source of a live memory, evidence excerpt and path, entity and
@@ -2937,12 +2937,20 @@ excused (`database` inside `databases`) only when all of this is true:
   the store, or the schema text. In the search index, a live memory cell must
   have the same whole term. In `<data>/ops`, only a known field name counts;
 - no cell of the store holds two consecutive words of the purged text, also
-  not escaped or cut off. Common pairs count too, so the purge of a long text
-  can stop with exit 5 because of an unrelated row;
+  not escaped or cut off (a cell that is only a time does not count). Common
+  pairs count too, so the purge of a long text can stop with exit 5 because of
+  an unrelated row;
 - the excuse is printed as a WARNING, for the store and for each snapshot. The
   output then does not say "byte-verified clean" or "no residue".
 
-Everything else is residue. The output names the row, column or table, never
+Everything else that is searched is residue. One kind of word is not searched
+as residue: a word that a kept row holds as a whole word (`rotate NAME soon`).
+If it is a credential, or is not purely alphabetic, a WARNING names every place
+that holds it. The exit code stays 0, so read the WARNING lines. A copy that
+was cut so short that no word of 8 letters is left whole is not found, and
+neither is a UTF-16 copy.
+
+The output names the row, column or table, never
 the word, and prints at most 20 places and a count. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
 successor, kept by design) are listed as WARNINGs in the summary, also when a

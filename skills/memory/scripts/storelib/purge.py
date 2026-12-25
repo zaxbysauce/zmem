@@ -739,6 +739,9 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
 #   3. every cell that holds it is in a column listed below;
 #   4. no cell of the store holds two consecutive words of the purged text;
 #   5. the excuse is printed, for the store and for each snapshot.
+# One case is older than this rule: ``_needles`` does not search for a word
+# that a kept row holds as a whole word. Such a name or credential is WATCHED:
+# it does not fail the purge, but the output names every place that holds it.
 
 # Columns whose text a purge keeps by design. The row is named in the output.
 _KEPT_TEXT = {
@@ -788,6 +791,7 @@ _MAX_LISTED = 20
 _MAX_JSON_LISTED = 200
 
 _WORD_RE = re.compile(r"[^\W_]+")
+_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
 _ESCAPE_RE = re.compile(r'\\+(?:u([0-9a-f]{4})|[nrtbf"/])|%([0-9a-f]{2})')
 
 
@@ -795,6 +799,7 @@ class _Excusable(NamedTuple):
     """What may be excused. The default excuses nothing."""
     words: dict[str, str] = {}  # needle -> its folded form
     pairs: frozenset[tuple[str, str]] = frozenset()  # consecutive words
+    watched: tuple[str, ...] = ()  # folded texts to report, not residue
 
 
 _NOTHING = _Excusable()
@@ -818,10 +823,15 @@ def _views(folded: str) -> list[str]:
     return [folded, _fold(_ESCAPE_RE.sub(plain, folded))]
 
 
-def _pairs(words: list[str]):
-    """Consecutive words. Two numbers (a date, a version) say nothing."""
-    return ((a, b) for a, b in zip(words, words[1:])
-            if not (a[0].isdigit() and b[0].isdigit()))
+def _pairs(text: str) -> set[tuple[str, str]]:
+    words = _WORD_RE.findall(text)
+    return set(zip(words, words[1:]))
+
+
+def _is_plain_word(text: str) -> bool:
+    """Only cased letters: a script without word spaces puts a sentence in
+    one token."""
+    return all(unicodedata.category(ch) in ("Lu", "Ll") for ch in text)
 
 
 def _credential_values(contents) -> list[str]:
@@ -849,20 +859,26 @@ def _credential_words(contents) -> set[str]:
 
 
 def _excusable(needles: list[str], contents) -> _Excusable:
-    """Conditions 1 and 2, and the word pairs for condition 4. Only cased
-    letters count as a word: a script without word spaces puts a sentence in
-    one token."""
+    """Conditions 1 and 2, the word pairs for condition 4, and what to
+    report although it is not searched as residue."""
     whole = {_fold(text).strip() for text in contents}
     secret = {_fold(word) for word in _credential_words(contents)}
     words = {
         n: _fold(n) for n in needles
-        if all(unicodedata.category(ch) in ("Lu", "Ll") for ch in n)
-        and _fold(n) not in whole and _fold(n) not in secret}
+        if _is_plain_word(n) and _fold(n) not in whole
+        and _fold(n) not in secret}
     pairs: set[tuple[str, str]] = set()
     for text in contents:
         for view in _views(_fold(text)):
-            pairs.update(_pairs(_WORD_RE.findall(view)))
-    return _Excusable(words, frozenset(pairs))
+            pairs.update(_pairs(view))
+    watched = set(_credential_values(contents))
+    for word in {w for text in contents for w in re.split(r"\s+", text)
+                 if len(w) >= _MIN_TOKEN_LEN}:
+        if _fold(word) in secret or not _is_plain_word(
+                re.sub(r"^\W+|\W+$", "", word)):
+            watched.add(_fold(word))
+    return _Excusable(words, frozenset(pairs),
+                      tuple(sorted(watched - {_fold(n) for n in needles})))
 
 
 def _whole_text_forms(text: str) -> list[str]:
@@ -902,6 +918,9 @@ class _CellSearch:
                        for n, texts in forms.items() if n not in self.words}
         # needle -> {place: condition 3 holds there}
         self.places: dict[str, dict[str, bool]] = {n: {} for n in forms}
+        self.watched: dict[str, dict[str, None]] = {
+            text: {} for text in excusable.watched}
+        self._shown: dict[Any, str] = {}
         self.copies: dict[str, None] = {}  # places that break condition 4
         self._after: dict[str, list[str]] = {}
         self._before: dict[str, list[str]] = {}
@@ -910,7 +929,8 @@ class _CellSearch:
             self._before.setdefault(second, []).append(first)
         self._inside: dict[str, tuple[str, ...]] = {}
         self._names = [form for texts in self.strict.values()
-                       for form in texts] + list(self.words.values())
+                       for form in texts] + [
+            *self.words.values(), *self.watched]
         self._live_terms: dict[tuple[int, str], set[str]] = {}
 
     def run(self, store_path: Path) -> None:
@@ -973,13 +993,16 @@ class _CellSearch:
     def _cell(self, table, label, column, row, row_id, text) -> None:
         holds: set[str] = set()
         copied = False
+        is_time = _TIME_RE.fullmatch(text) is not None
         for view in _views(text):
             words = _WORD_RE.findall(view)
             here: set[str] = set()
             for word in set(words):
                 here.update(self._needles_in(word))
-            copied = (copied or not self.pairs.isdisjoint(_pairs(words))
-                      or bool(here) and self._is_cut_pair(words))
+            if not is_time:
+                copied = (copied or not self.pairs.isdisjoint(
+                    zip(words, words[1:]))
+                          or bool(here) and self._is_cut_pair(words))
             holds |= here
         if copied:
             self.copies[self._place(table, label, column, row_id)] = None
@@ -1010,19 +1033,28 @@ class _CellSearch:
     def _strict(self, table, label, cells, owners) -> None:
         """Whole texts, and words that cannot be excused."""
         joined = "\0".join(cells)
-        starts: list[int] = []
+        starts = [0, *itertools.accumulate(len(cell) + 1 for cell in cells)]
+
+        def holders(form):
+            at = joined.find(form)
+            while at >= 0:
+                cell = bisect.bisect_right(starts, at) - 1
+                yield owners[cell]
+                at = joined.find(form, starts[cell + 1])
+
         for n, texts in self.strict.items():
             for form in texts:
-                at = joined.find(form)
-                if at < 0:
-                    continue
-                if not starts:
-                    starts = [0, *itertools.accumulate(
-                        len(cell) + 1 for cell in cells)]
-                column, row_id = owners[bisect.bisect_right(starts, at) - 1]
-                self.places[n][self._place(
-                    table, label, column, row_id)] = False
-        if table.startswith("memory_fts_"):
+                for column, row_id in holders(form):
+                    self.places[n][self._place(
+                        table, label, column, row_id)] = False
+        in_index = table.startswith("memory_fts_")
+        for text, places in self.watched.items():
+            for column, row_id in holders(text):
+                places["search index" if in_index else self._place(
+                    table, label,
+                    "" if column in _KEPT_TEXT.get(table, ()) else column,
+                    row_id)] = None
+        if in_index:
             for n, word in self.words.items():
                 if word in joined:
                     self.places[n].setdefault("search index", False)
@@ -1057,10 +1089,13 @@ class _CellSearch:
             return ("a table whose name is withheld"
                     if any(name in _fold(table) for name in self._names)
                     else place)
-        shown = str(row_id)
-        if (not _ROW_ID_RE.fullmatch(shown)
-                or any(name in _fold(shown) for name in self._names)):
-            shown = "(id withheld)"
+        shown = self._shown.get(row_id)
+        if shown is None:
+            shown = str(row_id)
+            if (not _ROW_ID_RE.fullmatch(shown)
+                    or any(name in _fold(shown) for name in self._names)):
+                shown = "(id withheld)"
+            self._shown[row_id] = shown
         return "%s %s%s" % (label, shown,
                             ", column %s" % column if column else "")
 
@@ -1188,8 +1223,8 @@ def compact_and_verify(
     """optimize -> VACUUM -> checkpoint (busy flag checked) -> verify.
 
     Returns the residue counts, the places that hold residue (the certain ones
-    first), and the places that explain an excused word. The caller must print
-    the last."""
+    first), and the places that hold an excused or a watched word. The caller
+    must print the last."""
 
     def _open():
         c = sqlite3.connect(str(store_path), timeout=30.0)
@@ -1224,7 +1259,7 @@ def compact_and_verify(
     finally:
         c.close()
 
-    if not needles:
+    if not needles and not excusable.watched:
         return {}, [], []
     forms = {n: [n] if n in excusable.words else _whole_text_forms(n)
              for n in needles}
@@ -1253,7 +1288,10 @@ def compact_and_verify(
             stray[store_path.name + ("-wal" if n in in_wal else "")] = None
         if n in excusable.words:
             copies.update(search.copies)
-    explaining.pop("search index", None)  # its live rows are listed
+    for places in search.watched.values():
+        explaining.update(places)
+    if len(explaining) > 1:  # the rows of the index entries are listed
+        explaining.pop("search index", None)
     return residue, list({**stray, **copies, **kept}), list(explaining)
 
 
@@ -1763,10 +1801,8 @@ def _only_a_field_name(word: str, text: tuple[str, list[str]] | None,
                        pairs: frozenset[tuple[str, str]]) -> bool:
     if text is None or word not in text[0]:
         return False
-    views = [view for item in text[1] for view in _views(item)]
-    return not any(
-        word in view or not pairs.isdisjoint(_pairs(_WORD_RE.findall(view)))
-        for view in views)
+    return not any(word in view or not pairs.isdisjoint(_pairs(view))
+                   for item in text[1] for view in _views(item))
 
 
 def _verify_ledgers_clean(
@@ -2023,6 +2059,12 @@ def _print_warnings(warnings: list[str], stream) -> None:
         print("[zmem] purge: WARNING - single words of the purged text are "
               "also in the store's own words or namespaces: %s"
               % ", ".join(own), file=stream)
+
+
+def _print_snapshots(snapshots: list[dict[str, str]], stream) -> None:
+    for s in snapshots:
+        print("[zmem] purge: %s %s (%s)" % (
+            s["status"], s["snapshot"], s["detail"]), file=stream)
 
 
 def _report_failures(failures: list[tuple[int, str]]) -> int:
@@ -2432,7 +2474,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                              "quote the purged words (%s)" % _why(e)))
         warnings = list(dict.fromkeys(warnings))
         if failures:
+            # The next run no longer has the words: say all of it now.
             _print_warnings(warnings, sys.stderr)
+            _print_snapshots([s for s in snapshots
+                              if s["status"] != "refused"], sys.stderr)
             return _report_failures(failures)
 
         # A scrub retry has no live rows, so no live needles can be derived
@@ -2485,7 +2530,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             else:
                 print("[zmem] purge: removed %d row(s): %s" % (
                     len(applied["chain"]), ", ".join(applied["chain"])))
-                if explaining:
+                if warnings:
                     print("[zmem] purge: store compacted; no copy of the "
                           "purged text found, but single words of it are also "
                           "in kept text (see the WARNING lines)")
@@ -2501,9 +2546,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                       "file(s)" % (led["entries_dropped"],
                                    "y" if led["entries_dropped"] == 1 else "ies",
                                    led["files_scrubbed"]))
-            for s in snapshots:
-                print("[zmem] purge: %s %s (%s)" % (
-                    s["status"], s["snapshot"], s["detail"]))
+            _print_snapshots(snapshots, sys.stdout)
             _print_warnings(warnings, sys.stdout)
         return artifact_status
     finally:
