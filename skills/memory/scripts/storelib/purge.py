@@ -835,8 +835,9 @@ def _is_plain_word(text: str) -> bool:
 
 
 def _credential_values(contents) -> list[str]:
-    """What the credential detector matches, folded. Each pattern sees the
-    original text, so one redaction cannot hide the next match."""
+    """What the credential detector matches, folded, also without the quotes
+    or punctuation around it. Each pattern sees the original text, so one
+    redaction cannot hide the next match."""
     import redaction
 
     values: list[str] = []
@@ -844,9 +845,11 @@ def _credential_values(contents) -> list[str]:
         for pattern in redaction.SECRET_PATTERNS:
             for match in pattern.finditer(text):
                 value = match.group(
-                    1 if pattern in redaction._VALUE_SPAN_PATTERNS else 0)
-                if value:
-                    values.append(_fold(value))
+                    1 if pattern in redaction._VALUE_SPAN_PATTERNS else 0
+                ) or ""
+                for form in (value, re.sub(r"^\W+|\W+$", "", value)):
+                    if form:
+                        values.append(_fold(form))
     return values
 
 
