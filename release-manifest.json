@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "20d51a61b507d55dd6a8e029cf07e3e50bd884bb5bcd56d37571f2ade38f027b",
+  "digest": "e7070f1748069c472704c252cf9b701786cefd2601ab9814f915e415f5634e10",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -66,7 +66,7 @@
     "hooks/zmem-subagent-reflect.sh": "cad956234b1364f846f3df438c5e1f23a67f9ca737955677857778489a9667db",
     "marketplace.json": "34aed1fea7eaf095785192c4c33beead6735abc8f6a78079997e7c51ce689b5a",
     "opencode-plugin/diagnostics.mjs": "6d140d4ae90011bb622fc0e571cffdfd5a2d612e51f305c55987351959e841f5",
-    "opencode-plugin/index.mjs": "987f54ede04894239a627a0744648c34be23378ee4241755f7954536f64b9317",
+    "opencode-plugin/index.mjs": "4f5a622177a17173a5a6eb73a35d0aa5f94eca9f1d4a9f49ae0ae070373131d7",
     "opencode-plugin/package-lock.json": "76d2d7287cb670d6a27fc8489f82e24c4186f92da5f91b789b79a7f4c9846907",
     "opencode-plugin/package.json": "e6e833cdf80d2eb376e48cacdb7fa6edeb7ac52d841ecb54fefc7053f6d55063",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",
@@ -155,7 +155,7 @@
     "skills/memory/scripts/managed_provider_directml.py": "6608b47203cf2937ae7974ccc53077484cbd6b3c4337b6a5e82e3f624100a7a7",
     "skills/memory/scripts/managed_provider_http.py": "b61211b16e4a320f5ca52bb36d7fd28a74af38ab2218926e3742704e284ddbdf",
     "skills/memory/scripts/managed_provider_local.py": "f70220b999b9f7a65479674a1fd8222bc9c25254c9fe9af4500db988e6d1f8f8",
-    "skills/memory/scripts/opencode_bridge.py": "b945c288d762b0a531e65a8897d46661284565f3195c545d46b64f3238a63f12",
+    "skills/memory/scripts/opencode_bridge.py": "d553533f2d008461598c91e5b1a4fdeebe3d27564d980b62da473c44c80427e1",
     "skills/memory/scripts/protocol.py": "cfd9d84621864ef1d0144d235dc2e05df330552eb57d98cb8678e101df73ecb4",
     "skills/memory/scripts/redaction.py": "945a33eea6b5079f1a00efc95a44574a38f6cf65e62ac55a901001d77f9cd4f8",
     "skills/memory/scripts/requirements-training.txt": "87e2a26eba83329b6be02d566fea3feab9e887296d67b7bae4b34a4b60445c88",
