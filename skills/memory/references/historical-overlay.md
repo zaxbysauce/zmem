@@ -2887,12 +2887,15 @@ What one purge does:
   does **not** rewrite: when any are present the purge prints a loud
   WARNING listing them (they can hold pre-restore bytes of purged content —
   inspect and remove them, then re-run). A snapshot that another process
-  deletes during the purge is printed as `gone` and is not a failure;
+  deletes or moves during the purge is printed as `gone`. The exit code stays
+  0, but a WARNING says that it was not scrubbed: a moved copy can still hold
+  the text;
 - moves an installed copy of a procedure that cites a purged row out of use.
   The copy is NOT deleted: it stays beside the skills directory, in
   `<skills dir>-retired/<skill name>.retired-<sha256>`, and purge does not
   search it. Delete it yourself if its steps quote the purged text. A copy that
-  somebody edited is kept where it is: a WARNING names it, the exit code stays
+  somebody edited is kept where it is, so the skill is still installed and
+  active: a WARNING names it, the exit code stays
   0, and the output does not say "clean".
 
 Vector erasure is fail-closed: when a `memory_vec` table exists, purge must

@@ -776,7 +776,9 @@ _FIXED_META_KEYS = frozenset({
     "managed_embedding_bytes", "content_norm_pass_batch_rows",
     "content_norm_pass_after_id", "content_norm_pass_after_null_rowid",
     "content_norm_pass_saw_stale", "content_norm_pass_state",
-    "content_norm_tracker_revision"})
+    "content_norm_tracker_revision", "content_norm_repair_162",
+    "content_norm_verify_163", "ns_migration_v5",
+    "capture_backlog_source_floor_ms"})
 # Field names that this client writes into <data>/ops.
 _SIDECAR_FIELDS = frozenset({
     "acknowledged_ids", "citations", "namespace", "operation", "generation",
@@ -2163,14 +2165,21 @@ def _print_snapshots(snapshots: list[dict[str, str]], stream) -> None:
         print("[zmem] purge: WARNING - %d snapshot(s) still hold words of the "
               "purged text in kept text (see the lines above)" % excused,
               file=stream)
+    gone = sum(s["status"] == "gone" for s in snapshots)
+    if gone:
+        print("[zmem] purge: WARNING - %d snapshot(s) disappeared during the "
+              "purge and were not scrubbed. A moved copy can still hold the "
+              "purged text: move it back and run the same command again"
+              % gone, file=stream)
 
 
 def _print_edited(paths: list[str], stream) -> None:
     if paths:
         print("[zmem] purge: WARNING - an edited copy of an installed "
               "procedure was kept and can still hold the purged text: %s. "
-              "Check it, and delete it if it does" % _capped(paths),
-              file=stream)
+              "Unless it is in a '-retired' directory, it is still installed "
+              "and active. Check it, and delete it if it has the text"
+              % _capped(paths), file=stream)
 
 
 def _report_failures(failures: list[tuple[int, str]]) -> int:
@@ -2386,7 +2395,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 }
             from storelib import procedure_cli
 
-            affected_procedures = set(applied["chain"]) | set(retry_ids)
+            affected_procedures = set(applied["chain"]) | set(retry_run_ids)
             affected_procedures.update(item["summary_id"] for item in applied["summary_deletes"])
             # From here on the deletion is committed: record a failure and go
             # on. Only this run still knows the text to search for.
@@ -2513,12 +2522,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         contents=contents, retry=bool(retry_run_ids)))
                 except Exception as e:  # noqa: BLE001 - reported below
                     if _is_gone(snap):
-                        # No copy is left there, so nothing failed.
+                        # No copy is left there. A warning says the rest.
                         snapshots.append({
                             "snapshot": snap.name, "status": "gone",
-                            "detail": "another process deleted or moved it "
-                                      "during the purge; a moved copy was not "
-                                      "scrubbed"})
+                            "detail": "another process deleted or moved it"})
                         continue
                     failures.append((6, "backup scrub failed (%s: %s)" % (
                         _esc(snap.name), _why(e))))
@@ -2657,9 +2664,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     print("[zmem] purge: live store: compacted; no whole copy "
                           "of the purged text found, but words of it are also "
                           "in kept text (see the WARNING lines)")
-                elif edited:
+                elif edited or any(s["status"] == "gone" for s in snapshots):
                     print("[zmem] purge: live store: compacted; the purged "
-                          "text was not found there (see the WARNING line)")
+                          "text was not found there (see the WARNING lines)")
                 else:
                     print("[zmem] purge: live store: compacted and "
                           "byte-verified clean")
