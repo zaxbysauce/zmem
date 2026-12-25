@@ -44,8 +44,12 @@ if (spec.failure) {
 }
 const abort = new AbortController();
 if (spec.abort) abort.abort();
-await handlers["agent/turn-stopping"]({
-  agent: { id: "s-wiring", session }, turn: 1, signal: abort.signal });
+// "broken" is a host whose Session has none of the read methods.
+for (let turn = 1; turn <= (spec.mode === "broken" ? 2 : 1); turn++) {
+  await handlers["agent/turn-stopping"]({
+    agent: { id: "s-wiring", session: spec.mode === "broken" ? {} : session },
+    turn, signal: abort.signal });
+}
 process.exit(0);
 """
 
@@ -107,6 +111,7 @@ def _stop_turn(scratch, env, events, *, inherited=0, mode="own", abort=False,
         "inherited": inherited, "mode": mode, "abort": abort,
         "failure": failure}))
     assert result.returncode == 0, result.stderr
+    return result
 
 
 def _queued(env, namespace):
@@ -216,6 +221,45 @@ def test_nudge_reflect_does_not_retain_again():
     assert state["reflectHookRan"] is True, state
     queued = _queued(env, "project:nudge")
     assert queued and CORRECTION not in queued, queued
+
+
+def test_broken_session_api_is_reported_once():
+    if _skip():
+        return
+    scratch = _scratch()
+    result = _stop_turn(scratch, _env(scratch), [_event(1, CORRECTION)],
+                        mode="broken")
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["lastRetainResult"] == {
+        "ok": False, "count": 0, "reason": "retain_error:TypeError"}, state
+    assert result.stderr.count("[zmem] auto-retain failed") == 1, result.stderr
+    assert CORRECTION not in result.stderr, result.stderr
+
+
+def test_records_past_the_newest_are_counted():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _env(scratch, ZMEM_NAMESPACE="project:many")
+    _stop_turn(scratch, env,
+               [_event(n, "plain note %d" % n) for n in range(1, 206)])
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["lastRetainResult"]["trimmed"] == 5, state
+
+
+def test_capture_hook_trims_the_namespace():
+    if shutil.which("bash") is None:
+        print("SKIP: bash is absent")
+        return
+    scratch = _scratch()
+    env = _env(scratch, ZMEM_NAMESPACE="  project:hook ",
+               ZMEM_ROOT=str(REPO_ROOT), ZMEM_SESSION="s")
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / "hooks" / "zmem-capture-correction.sh")],
+        input=json.dumps({"prompt": CORRECTION}), capture_output=True,
+        text=True, encoding="utf-8", env=env, timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    assert _queued(env, "project:hook") == [CORRECTION], result.stdout
 
 
 def test_fork_offers_only_its_own_events():

@@ -4,6 +4,7 @@ from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import builtins
+import json
 import os
 import subprocess
 import sys
@@ -164,6 +165,37 @@ def test_cli_unexpected_failure_is_not_exit_zero():
         "clear_all=True, drop_stale=False))\n", data)
     assert "failed" in result.stdout, result.stdout + result.stderr
     assert result.returncode == 2, result.returncode
+
+
+def _queue_list(data, as_json):
+    result = _child(
+        "import sys\n"
+        "from storelib.mine import cmd_queue_list\n"
+        "sys.exit(cmd_queue_list(namespace=%r, as_json=%r))\n"
+        % (NS, as_json), data)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def test_cli_list_names_kept_copies():
+    data = Path(tempfile.mkdtemp(prefix="zmem-a12-queue-"))
+    path = cq.queue_path_for(NS, data / "queue")
+    path.parent.mkdir()
+    path.write_bytes(b"not json secret-content")
+    for as_json in (False, True):  # still in place: cannot be read
+        out = _queue_list(data, as_json)
+        assert path.name in out and "no correction" not in out, out
+        assert "secret-content" not in out, out
+    assert json.loads(out)["unreadable"] == path.name, out
+    assert cq.append_queue(NS, _item(1), queue_dir=path.parent)  # set aside
+    [kept] = path.parent.glob("*.corrupt-*")
+    assert cq.clear_queue(NS, ids=[cq.load_queue(NS, path.parent)[0]["id"]],
+                          queue_dir=path.parent) == 1
+    text = _queue_list(data, False)
+    assert "1 damaged" in text and kept.name in text, text
+    listed = json.loads(_queue_list(data, True))
+    assert listed["kept_copies"] == {"count": 1, "files": [kept.name]}, listed
+    assert "secret-content" not in text, text
 
 
 def test_retain_leaves_an_unreadable_queue_alone():
