@@ -410,18 +410,29 @@ def load_handled_ids(namespace: str, queue_dir: Optional[Path] = None) -> set:
 
 
 def _record_handled(namespace: str, items: List[dict],
-                    queue_dir: Optional[Path] = None) -> None:
+                    queue_dir: Optional[Path] = None) -> Optional[list]:
     """Remember the auto-retain ids among `items` (they carry retain_hash), so
-    a later run over the same evidence does not queue them again. Raises
-    OSError on failure."""
+    a later run over the same evidence does not queue them again. Returns the
+    record as it was, or None when nothing changed. Raises OSError on
+    failure."""
     new = [it["id"] for it in items
            if it.get("retain_hash") and isinstance(it.get("id"), str)]
     if not new:
-        return
+        return None
     path = _handled_path_for(namespace, queue_dir)
-    kept = [i for i in _load_for_write(path) if i not in new]
+    before = _load_for_write(path)
+    kept = [i for i in before if i not in new]
     if not _atomic_write(path, (kept + new)[-HANDLED_IDS_MAX:]):
         raise OSError("handled-id record write failed")
+    return before
+
+
+def _undo_handled(namespace: str, before: Optional[list],
+                  queue_dir: Optional[Path] = None) -> None:
+    """Put the record back after a clear that left its items queued: they are
+    not reviewed, and older ids must not be evicted for them. Best effort."""
+    if before is not None:
+        _atomic_write(_handled_path_for(namespace, queue_dir), before)
 
 
 def _atomic_write(path: Path, items: List[dict]) -> bool:
@@ -557,7 +568,8 @@ def _clear_queue_locked(
       (low-confidence manual candidates past their decay window).
     - ids None and not drop_stale -> clear the whole queue: removes the file,
       corrupt or not, and the corrupt copies set aside earlier. Their names are
-      appended to `deleted_corrupt`.
+      appended to `deleted_corrupt` as each one goes, so after an OSError it
+      says what is already gone; the queue itself goes last.
     Writes are atomic. An unsuccessful read or write raises OSError."""
     if ids is None and not drop_stale:
         # Count what is being removed for a symmetric API (whole-queue clear
@@ -570,16 +582,18 @@ def _clear_queue_locked(
             before, corrupt = [], True
         except OSError as exc:
             raise QueueReadError(str(exc)) from exc
-        _record_handled(namespace, before, queue_dir)
+        reviewed = _record_handled(namespace, before, queue_dir)
         # An explicit clear really deletes the text, earlier copies included.
         doomed = (_corrupt_copies(path)
                   + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
-        for target in doomed + [path]:
-            target.unlink(missing_ok=True)
-        if corrupt:
-            doomed.append(path)
-        if deleted_corrupt is not None:
-            deleted_corrupt.extend(p.name for p in doomed)
+        try:
+            for target in doomed + [path]:
+                target.unlink(missing_ok=True)
+                if deleted_corrupt is not None and (corrupt or target != path):
+                    deleted_corrupt.append(target.name)
+        except OSError:
+            _undo_handled(namespace, reviewed, queue_dir)
+            raise
         return len(before)
 
     items = load_queue_for_write(namespace, queue_dir)
@@ -599,8 +613,9 @@ def _clear_queue_locked(
             kept.append(it)
     if removed:
         # Record first: a failure here leaves the items queued.
-        _record_handled(namespace, removed, queue_dir)
+        reviewed = _record_handled(namespace, removed, queue_dir)
         if not _atomic_write(queue_path_for(namespace, queue_dir), kept):
+            _undo_handled(namespace, reviewed, queue_dir)
             raise OSError("queue update failed; no items removed")
     return len(removed)
 

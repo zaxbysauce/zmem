@@ -656,7 +656,8 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
       counting ones an earlier run already stored.  ``landed`` is what the
       caller reports, so a re-run is a successful no-op rather than a
       "queue write failed", and a candidate the 100-item cap evicted is never
-      reported as written.
+      reported as written.  A queued outcome group whose new counts could not
+      be written did not land either.
     * ``deferred`` — True when a live lock holder owned the namespace and
       nothing was attempted.  That is ordinary contention, not a failure: the
       next Stop re-derives the same candidates and the id guard makes that
@@ -689,7 +690,9 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
         # A queued outcome group keeps its id while it grows.
         grown = {item["id"]: item for item in candidates
                  if item.get("class") == "outcome" and item.get("id") in present}
-        if grown and not refresh_queued_locked(namespace, grown):
+        if not grown or refresh_queued_locked(namespace, grown):
+            grown = {}
+        else:
             _warn("queued outcome counts not updated")
         appended = 0
         for item in candidates:
@@ -709,6 +712,7 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
         landed = sum(
             1 for item in candidates
             if isinstance(item.get("id"), str) and item["id"] in landed_ids
+            and item["id"] not in grown
         )
         return appended, landed, False, reviewed
 

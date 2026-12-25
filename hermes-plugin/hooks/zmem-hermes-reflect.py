@@ -521,6 +521,14 @@ def _retain_compatibility_payload(
     """
     if not _auto_retain_enabled():
         return
+    if namespace == "user:global" and not any(
+            os.environ.get(name, "").strip()
+            for name in ("ZMEM_MCP_NAMESPACE", "ZMEM_NAMESPACE")):
+        # The resolver's fallback, not a configured namespace: never file an
+        # unknown project's text as global (issue #718).
+        sys.stderr.write("[zmem] retain: namespace unresolved; "
+                         "the project is unknown, nothing queued\n")
+        return
     scripts = _scripts_dir()
     if scripts is None:
         return

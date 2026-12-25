@@ -3112,6 +3112,12 @@ can carry `dropped` (records over 1 MiB), `trimmed` (records past the newest
 `retain_error:<class|no_result>`. `queue-list --json` adds `unreadable` (file
 name) and `kept_copies` (`count`, `files`) when they apply.
 
+A Stop, SessionEnd or Hermes compatibility run whose project is unknown queues
+nothing and logs `namespace unresolved`. The launcher marks that case with
+`ZMEM_NAMESPACE_FALLBACK=1`. An operator who sets `ZMEM_NAMESPACE=user:global`
+still gets those candidates in the global queue. When a waiting outcome item
+cannot be updated, `retain` answers `"ok":false`.
+
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex
 rollout `response_item` user messages or flat

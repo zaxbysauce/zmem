@@ -1588,6 +1588,11 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
             resolveMs: options.namespaceResolveMs,
             requireResolved: options.requireResolvedNamespace === true || hookName === "capture-correction" || hookName === "capture-failure",
         }) : "";
+    // The resolver answers user:global only when the project is unknown. Say
+    // so, unless the operator configured user:global: retention must not file
+    // an unknown project's text there (issue #718).
+    env.ZMEM_NAMESPACE_FALLBACK = env.ZMEM_NAMESPACE === "user:global"
+        && (process.env.ZMEM_NAMESPACE || "").trim() !== "user:global" ? "1" : "";
     env.ZMEM_SKILLS_DIRS = skillsDirs;
     env.ZMEM_TIER0 = tier0;
     env.ZMEM_CTX_BUDGET = ctxBudget;

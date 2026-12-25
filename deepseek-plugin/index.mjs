@@ -41,6 +41,9 @@ const untilAbort = (promise, signal) => new Promise((resolve) => {
   promise.then(resolve, resolve);
 });
 
+// "~" as the Python side expands it.
+const expandHome = (p) => (p || "").replace(/^~(?=[\\/]|$)/, () => homedir());
+
 function statePath() {
   return process.env.ZMEM_DEEPSEEK_STATE || "";
 }
@@ -118,13 +121,14 @@ export function plugin(ctx, config = {}) {
     if (env === "1") return true;
     if (env === "0" || env) return env === "1";
     try {
-      const dataDir = (process.env.ZMEM_STORE
-        && path.dirname(process.env.ZMEM_STORE))
-        || process.env.ZMEM_DATA
-        || process.env.ZCODE_PLUGIN_DATA
-        || process.env.CLAUDE_PLUGIN_DATA || pathJoin(homedir(), ".zmem");
+      // The paths the driver gets: childEnv pins ZMEM_DATA and drops
+      // ZMEM_STORE in remote mode.
+      const child = backend.childEnv();
+      const dataDir = (child.ZMEM_STORE
+        && path.dirname(expandHome(child.ZMEM_STORE)))
+        || expandHome(child.ZMEM_DATA) || pathJoin(homedir(), ".zmem");
       const cfg = JSON.parse(fs.readFileSync(
-        pathJoin(dataDir, "config.json"), "utf8"));
+        pathJoin(dataDir, "config.json"), "utf8").replace(/^\uFEFF/, ""));
       return cfg.auto_retain === true;
     } catch {
       return false;
@@ -470,14 +474,16 @@ export function plugin(ctx, config = {}) {
 
   const retainFailureNoted = new Set();
   // Fail-open, but visible: recorded in state, one stderr line per session.
+  const noteRetainFailureOnce = (agentId, reason) => {
+    const sid = String(agentId || "");
+    if (retainFailureNoted.has(sid)) return;
+    retainFailureNoted.add(sid);
+    noteRetainFailure(sid, reason);
+  };
   const reportRetainFailure = (agentId, cause) => {
     const reason = "retain_error:" + String(cause).slice(0, 40);
     state.lastRetainResult = { ok: false, count: 0, reason };
-    const sid = String(agentId || "");
-    if (!retainFailureNoted.has(sid)) {
-      retainFailureNoted.add(sid);
-      noteRetainFailure(sid, reason);
-    }
+    noteRetainFailureOnce(agentId, reason);
     writeState();
   };
   ctx.on("agent/turn-stopping", async (payload) => {
@@ -501,6 +507,10 @@ export function plugin(ctx, config = {}) {
           ownSessionEvents(payload.agent.session), { signal });
         if (result) {
           state.lastRetainResult = result;
+          if (result.ok !== true) {
+            noteRetainFailureOnce(payload.agent?.id,
+              result.reason || "not_filed");
+          }
           writeState();
         } else if (!signal?.aborted) {
           // The driver timed out or crashed.
@@ -549,8 +559,8 @@ export function plugin(ctx, config = {}) {
       // env var set the marker must still land somewhere writable without
       // creating ./ops in whatever directory the harness launched from.
       const marker = pathJoin(
-        (process.env.ZMEM_DATA || process.env.ZCODE_PLUGIN_DATA
-          || process.env.CLAUDE_PLUGIN_DATA || tmpdir()), "ops",
+        (expandHome(process.env.ZMEM_DATA || process.env.ZCODE_PLUGIN_DATA
+          || process.env.CLAUDE_PLUGIN_DATA) || tmpdir()), "ops",
         ("nudged-" + ident.session).slice(0, 80));
       try {
         fs.mkdirSync(pathJoin(marker, ".."), { recursive: true });

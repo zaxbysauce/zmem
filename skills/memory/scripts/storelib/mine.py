@@ -1939,14 +1939,15 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
     --all empties the whole namespace queue; --drop-stale prunes stale items
     with confidence < 0.6. The three are mutually exclusive (argparse group),
     so --all is never silently dropped. Contention and write failures return
-    a retryable error without reporting removals.
+    a retryable error without reporting removals; a failed --all names the
+    damaged copies it had already deleted.
     """
+    deleted: list = []
     try:
         import correction_queue as _cq
         if clear_all:
             # Report the atomic clear operation's result. A separate pre-count
             # races with concurrent writers and can misreport the removed count.
-            deleted: list = []
             removed = _cq.clear_queue(namespace, deleted_corrupt=deleted)
             print("[zmem] queue-clear: cleared %s (%d item(s))" % (namespace, removed))
             if deleted:
@@ -1966,6 +1967,9 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
         print("[zmem] queue-clear: %s; no items were removed; "
               "retry after checking storage (%s)"
               % (what, _sanitize_exc_text(str(exc))))
+        if deleted:
+            print("[zmem] queue-clear: partly done: %d damaged queue file(s) "
+                  "already deleted: %s" % (len(deleted), ", ".join(deleted)))
         return 2
     except Exception:
         print("[zmem] queue-clear: failed (queue untouched)")

@@ -247,11 +247,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.buffer.flush()
             return 0
         args.namespace = args.namespace.strip()
-        if not args.namespace:
-            args.namespace = _project_namespace(args.cwd)
+        # The launcher or hook marks a user:global that only stands for an
+        # unknown project; a configured one carries no mark.
+        fallback = (args.namespace == "user:global" and
+                    os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
+        if fallback or not args.namespace:
+            args.namespace = "" if fallback else _project_namespace(args.cwd)
             if not args.namespace:
-                message = ("[zmem] retain: namespace unresolved; set ZMEM_CWD "
-                           "to the project directory or ZMEM_NAMESPACE")
+                message = "[zmem] retain: namespace unresolved; " + (
+                    "the project is unknown, nothing queued" if fallback else
+                    "set ZMEM_CWD to the project directory or ZMEM_NAMESPACE")
                 _log_diagnostic(message)
                 sys.stderr.buffer.write((message + "\n").encode("utf-8"))
                 sys.stdout.buffer.write(
