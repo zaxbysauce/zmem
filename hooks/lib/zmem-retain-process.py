@@ -202,7 +202,10 @@ def _forward(code: int, stderr: str, stage: str) -> None:
     if not detail and code == 0:
         return
     if detail:
-        message = "[zmem] retain: %s: %s" % (stage, detail[0][:200])
+        # A "nothing could be read" warning outranks the per-record lines.
+        first = next((line for line in detail if "retain: warning:" in line),
+                     detail[0])
+        message = "[zmem] retain: %s: %s" % (stage, first[:200])
     else:
         message = "[zmem] retain: %s failed (exit %d)" % (stage, code)
     _log_diagnostic(message)

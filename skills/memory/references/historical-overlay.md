@@ -3093,10 +3093,12 @@ reads the transcript, so a default install never parses a transcript. The
 Stop/SessionEnd seams still start one interpreter to evaluate the gate before
 declining, because the shell cannot read the store-side config without one.
 
-Both retention verbs answer with `{"count":N,"ok":bool}` on stdout. `ok` is
-false on a partial write, a classify failure or an invalid override, so a
-caller can tell a successful no-op from a failure even though every hook path
-still exits 0.
+`retain` answers with `{"count":N,"ok":bool}` on stdout. `ok` is false on a
+partial write, a classify failure or an invalid override, so a caller can tell
+a successful no-op from a failure even though every hook path still exits 0.
+Once it has read input it adds `files_seen`, `turns_parsed` and
+`lines_skipped`. `retain` and `retain-adapt` print one
+`[zmem] retain: warning:` line when input was seen and no turn could be read.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex

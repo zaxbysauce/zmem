@@ -7397,6 +7397,9 @@ def main():
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
 
+    # Issue #730: what was read, reported once input has been read.
+    retain_yield: dict = {}
+
     def _retain_result(count: int, ok: bool) -> None:
         """Emit the single stdout line both retention verbs return.
 
@@ -7405,7 +7408,9 @@ def main():
         Without it the hook lanes and the Hermes checkpoint v2 caller saw
         empty stdout for every failure and could not tell them apart.
         """
-        _retain_out('{"count":%d,"ok":%s}\n' % (count, "true" if ok else "false"))
+        _retain_out('{"count":%d,"ok":%s%s}\n' % (
+            count, "true" if ok else "false",
+            "".join(',"%s":%d' % item for item in retain_yield.items())))
 
     def _retain_now_ts() -> str:
         """Current UTC instant in the canonical ``...THH:MM:SSZ`` shape."""
@@ -7525,6 +7530,10 @@ def main():
                 json.dumps(row, separators=(",", ":"),
                            ensure_ascii=False) + "\n" for row in rows)
             _retain_out(payload_out)
+            if records and not rows:
+                _retain_err(
+                    "[zmem] retain: warning: no turns read from %d %s "
+                    "record(s)\n" % (len(records), args.host))
         except SystemExit:
             raise
         except Exception:
@@ -7552,6 +7561,18 @@ def main():
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
+            lines = sum(1 for line in raw.split("\n") if line.strip())
+            turns = sum(
+                1 for row in rows if isinstance(row, dict) and all(
+                    isinstance(row.get(key), str) and row[key] for key in (
+                        "evidence_id", "text", "timestamp", "session",
+                        "namespace", "host")))
+            retain_yield.update(files_seen=int(lines > 0), turns_parsed=turns,
+                                lines_skipped=lines - turns)
+            if lines and not turns:
+                _retain_err(
+                    "[zmem] retain: warning: no turns read from the %s input\n"
+                    % args.host)
             candidates = extract_candidates(rows)
             if args.dry_run:
                 _retain_result(len(candidates), True)

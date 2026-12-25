@@ -23,6 +23,7 @@ transcript text is sanitized/truncated by the caller before queue synthesis.
 
 from __future__ import annotations
 
+import codecs
 import json
 import hashlib
 import os
@@ -34,6 +35,9 @@ from typing import List, Optional, Tuple
 
 # Claude Code's transcript root (only host with a CC-shape substrate we read).
 DEFAULT_TRANSCRIPT_DIR = "~/.claude/projects"
+
+# Ceiling for one stored error count, far above any --min-count in real use.
+MAX_PENDING_COUNT = 1000
 
 
 def _checkpoint_identity(transcript: Path, session: str) -> tuple[str, str, Path]:
@@ -54,6 +58,34 @@ def _empty_checkpoint(transcript: Path, session: str) -> dict:
         "prefix_sha256": hashlib.sha256(b"").hexdigest(),
         "chunk_id": "0",
     }
+
+
+def _progress_fields(state: dict) -> dict:
+    """The optional checkpoint fields, validated; absent when empty.
+
+    ``pending`` counts error types still below ``--min-count``. ``offered``
+    holds hashes of corrections already offered from a transcript whose offset
+    is held back because ``--limit`` cut some. Neither stores transcript text.
+    """
+    fields: dict = {}
+    pending = state.get("pending")
+    if isinstance(pending, dict):
+        counts = {
+            key: min(value, MAX_PENDING_COUNT)
+            for key, value in pending.items()
+            if re.fullmatch(r"[a-z0-9_]{1,64}", str(key))
+            and isinstance(value, int) and not isinstance(value, bool)
+            and value > 0
+        }
+        if counts:
+            fields["pending"] = counts
+    offered = state.get("offered")
+    if isinstance(offered, list):
+        hashes = [h for h in offered
+                  if isinstance(h, str) and re.fullmatch(r"[0-9a-f]{16}", h)]
+        if hashes:
+            fields["offered"] = hashes
+    return fields
 
 
 def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
@@ -82,13 +114,13 @@ def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
             or not isinstance(raw.get("chunk_id"), str)
         ):
             return fallback
-        return {
+        return dict({
             "session": session_value,
             "transcript": normalized,
             "offset": offset,
             "prefix_sha256": raw["prefix_sha256"],
             "chunk_id": raw["chunk_id"] or "0",
-        }
+        }, **_progress_fields(raw))
     except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
         return fallback
 
@@ -97,7 +129,8 @@ def _latest_chunk(text: str) -> tuple[str, int]:
     latest = "0"
     start = 0
     position = 0
-    for line in text.splitlines(keepends=True):
+    # Only LF delimits JSONL records; str.splitlines() also breaks on U+2028.
+    for line in re.split(r"(?<=\n)", text):
         try:
             obj = json.loads(line)
         except (TypeError, ValueError, json.JSONDecodeError):
@@ -120,7 +153,10 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
     the newest chunk rather than replaying older compacted chunks.
     """
     path = Path(transcript)
-    data = path.read_bytes()
+    raw = path.read_bytes()
+    # Strict, but a multi-byte character cut in half at the end is not an error.
+    codecs.getincrementaldecoder("utf-8")().decode(raw)
+    data = complete_records(raw)
     text = data.decode("utf-8")
     latest_chunk, chunk_start = _latest_chunk(text)
     try:
@@ -133,12 +169,20 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
     stored_chunk = checkpoint.get("chunk_id", "0") \
         if isinstance(checkpoint, dict) else "0"
 
-    if len(data) < offset:
+    # An older checkpoint may cover a half-written last record, past the end
+    # of ``data``, so it is verified against the whole file.
+    if len(raw) < offset:
         start = 0
-    elif hashlib.sha256(data[:offset]).hexdigest() != stored_digest:
+    elif hashlib.sha256(raw[:offset]).hexdigest() != stored_digest:
         start = 0
     else:
-        start = offset
+        start = min(offset, len(data))
+        # A position inside a record (older clients stored the file length)
+        # goes back to the start of that record.
+        if (start and data[start - 1:start] != b"\n"
+                and raw[start:start + 1] not in (b"", b"\r", b"\n")):
+            start = data.rfind(b"\n", 0, start) + 1
+    resumed = start
     if str(stored_chunk or "0") != latest_chunk:
         start = chunk_start
 
@@ -150,8 +194,58 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
         "offset": len(data),
         "prefix_sha256": hashlib.sha256(data).hexdigest(),
         "chunk_id": latest_chunk,
+        # Not persisted: where this read began, for a caller that must hold
+        # the offset back.
+        "resume_offset": start,
+        "resume_sha256": hashlib.sha256(data[:start]).hexdigest(),
     }
+    # Stored counts stay valid only while nothing they counted is read again.
+    if resumed and start >= resumed:
+        kept = _progress_fields(checkpoint).get("pending")
+        if kept:
+            next_state["pending"] = kept
     return suffix, next_state
+
+
+def complete_records(data: bytes) -> bytes:
+    """``data`` without a last record that is still being written.
+
+    A last line with no newline counts as complete when it is a whole JSON
+    object: no proper prefix of an object parses.
+    """
+    end = data.rfind(b"\n") + 1
+    try:
+        if isinstance(json.loads(data[end:].decode("utf-8")), dict):
+            return data
+    except (ValueError, RecursionError):
+        pass
+    return data[:end]
+
+
+def count_turns(transcript) -> Tuple[int, int]:
+    """``(turns read, lines skipped)`` for one Claude Code transcript."""
+    try:
+        data = complete_records(Path(transcript).read_bytes())
+    except OSError:
+        return 0, 0
+    lines = [line for line in data.split(b"\n") if line.strip()]
+    try:
+        data.decode("utf-8")
+    except UnicodeError:
+        return 0, len(lines)  # the miner refuses the whole file
+    turns = skipped = 0
+    for line in lines:
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            record = None
+        kind = record.get("type") if isinstance(record, dict) else None
+        if not isinstance(kind, str) or not kind:
+            skipped += 1
+        elif kind in ("user", "assistant") and isinstance(
+                record.get("message"), dict):
+            turns += 1
+    return turns, skipped
 
 
 def _acquire_checkpoint_lock(lock: Path, timeout: float = 3.0) -> int:
@@ -172,26 +266,24 @@ def _acquire_checkpoint_lock(lock: Path, timeout: float = 3.0) -> int:
 
 
 def _state_matches_transcript(transcript: Path, state: dict) -> bool:
-    """Return whether *state* describes the transcript's current bytes.
+    """Return whether *state* describes a prefix of the transcript's bytes.
 
     A confirmed shrink may move a persisted checkpoint backward. Ordinary
-    stale concurrent writers may not: they fail this size+digest comparison
-    against the current transcript and remain subject to monotonic progress.
+    stale concurrent writers may not: the persisted state still matches the
+    current transcript, so progress stays monotonic.
     """
 
     try:
-        expected_size = int(state.get("offset", -1))
-        expected_digest = str(state.get("prefix_sha256", ""))
-        if expected_size < 0 or Path(transcript).stat().st_size != expected_size:
+        offset = int(state.get("offset", -1))
+        data = Path(transcript).read_bytes()
+        if offset < 0 or offset > len(data):
             return False
-        digest = hashlib.sha256()
-        with Path(transcript).open("rb") as handle:
-            while True:
-                block = handle.read(64 * 1024)
-                if not block:
-                    break
-                digest.update(block)
-        return digest.hexdigest() == expected_digest
+        # A position inside a record is not a valid one (older clients).
+        if (0 < offset < len(data) and data[offset - 1:offset] != b"\n"
+                and data[offset:offset + 1] not in (b"\r", b"\n")):
+            return False
+        return (hashlib.sha256(data[:offset]).hexdigest()
+                == str(state.get("prefix_sha256", "")))
     except (OSError, TypeError, ValueError):
         return False
 
@@ -211,7 +303,8 @@ def write_suffix_checkpoint(
         current = read_suffix_checkpoint(root, transcript, session)
         requested = int(state.get("offset", 0))
         if (current["offset"] > requested
-                and not _state_matches_transcript(transcript, state)):
+                and (_state_matches_transcript(transcript, current)
+                     or not _state_matches_transcript(transcript, state))):
             return
         payload = {
             "session": session_value,
@@ -220,6 +313,7 @@ def write_suffix_checkpoint(
             "prefix_sha256": str(state.get("prefix_sha256", "")),
             "chunk_id": str(state.get("chunk_id", "0") or "0"),
         }
+        payload.update(_progress_fields(state))
         encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                    + "\n").encode("utf-8")
         tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
@@ -278,6 +372,40 @@ def _cc_windows_variant(canonical: str):
     return body.replace(":", "-")
 
 
+def _claude_folder_name(path_text: str) -> str:
+    """Claude Code's on-disk folder name: every character that is not an ASCII
+    letter or digit becomes ``-`` (``/home/u/my.app`` -> ``-home-u-my-app``)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path_text)
+
+
+def _names_another_project(transcript: Path, folder: str, project: str) -> bool:
+    """True when the transcript shows it belongs to a different project.
+
+    Different paths (``a.b``, ``a-b``) share one folder name. Only a recorded
+    ``cwd`` with this folder's name is evidence: a session may move elsewhere,
+    and a transcript with no such record stays in.
+    """
+    wanted = os.path.normcase(folder)
+    another = False
+    try:
+        with open(transcript, "rb") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                    cwd = record.get("cwd") if isinstance(record, dict) else None
+                    if (not isinstance(cwd, str) or os.path.normcase(
+                            _claude_folder_name(cwd)) != wanted):
+                        continue
+                    if os.path.normcase(os.path.realpath(cwd)) == project:
+                        return False
+                    another = True
+                except (ValueError, RecursionError):
+                    continue
+    except OSError:
+        return False
+    return another
+
+
 def project_folder_candidates(project_dir=None) -> List[str]:
     """Discovery candidate folder names for the current project.
 
@@ -295,7 +423,7 @@ def project_folder_candidates(project_dir=None) -> List[str]:
     """
     cwd = Path(project_dir).resolve() if project_dir else Path.cwd().resolve()
     canonical = encode_project_folder(str(cwd))
-    candidates = [canonical]
+    candidates = [_claude_folder_name(str(cwd)), canonical]
     base = cwd.name
     if base and canonical.endswith("-" + base):
         alt_base = base.replace("-", "_")
@@ -353,10 +481,15 @@ def discover_transcripts(
             if p.is_dir():
                 folders.append(p)
 
+    project = None
+    if not all_projects:
+        project = os.path.normcase(os.path.realpath(project_dir or os.getcwd()))
     now = time.time()
     files: List[Tuple[Path, str]] = []
     for folder in folders:
         for f in sorted(folder.glob("*.jsonl")):
+            if project and _names_another_project(f, folder.name, project):
+                continue
             if days:
                 if now - _mtime(f) > days * 86400:
                     continue
@@ -402,6 +535,14 @@ def _norm_dedup(text) -> str:
     s = " ".join(str(text).strip().lower().split())
     s = re.sub(r"[.,!?;:'\"()\[\]]", "", s)
     return s.strip()
+
+
+def correction_key(text) -> str:
+    """Short hash of a correction's dedup form ("" when it has none)."""
+    norm = _norm_dedup(text)
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def dedupe_corrections(items) -> List[dict]:
