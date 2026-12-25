@@ -932,10 +932,11 @@ def _refresh_lock(env: dict[str, str]) -> Iterator[bool | None]:
         os.close(fd)
 
 
-def _refresh(http: Any, env: dict[str, str],
-             deadline_ms: int | None) -> bool:
+def _refresh(http: Any, env: dict[str, str], deadline_ms: int | None,
+             clear: bool = False) -> bool:
     """Pull a fresh snapshot from the hub's `snapshot` tool. False without
-    a message when another refresh is running."""
+    a message when another refresh is running. ``clear``: see
+    ``_refresh_and_clear``."""
     with _refresh_lock(env) as locked:
         if locked is False:
             return False
@@ -943,7 +944,18 @@ def _refresh(http: Any, env: dict[str, str],
             _sweep_scratch(_broker_dir(env), locked is True)
         except OSError:
             pass
-        return _refresh_locked(http, env, deadline_ms)
+        if clear:
+            # The refresh that had the lock before this one may have removed
+            # the marker that _start_refresh wrote for this one.
+            _write_backoff_marker(
+                env, _BACKOFF_KIND_UNFINISHED, "unfinished")
+        done = _refresh_locked(http, env, deadline_ms)
+        if done and clear:
+            # Before the lock is free: the next marker is not ours.
+            clear_stamp(env)
+            with contextlib.suppress(OSError):
+                (_broker_dir(env) / "refresh-backoff.json").unlink()
+        return done
 
 
 def _refresh_locked(http: Any, env: dict[str, str],
@@ -988,8 +1000,10 @@ def _refresh_locked(http: Any, env: dict[str, str],
             return False
         if isinstance(failure_reason, str) and failure_reason:
             _refuse_refresh("hub-unreachable", failure_reason, env)
-            # The one other transport reason: a call that failed without a
-            # connection error, such as a missing mcp package.
+            # "empty-pool" is the one other transport reason: a call that
+            # failed without a connection error, such as a missing mcp
+            # package. Any other text here comes from the hub's own answer
+            # and is not stored.
             _write_backoff_marker(
                 env, _BACKOFF_KIND_TRANSPORT, "hub-unreachable",
                 failure_reason if failure_reason == "empty-pool" else "")
@@ -1114,12 +1128,7 @@ def _refresh_and_clear(http: Any, env: dict[str, str],
     """Clear the stamp and the marker ONLY on completion: a skipped or
     failed refresh leaves the stamp armed for the next moment — the
     per-moment subprocess model has no other memory."""
-    if not _refresh(http, env, deadline_ms):
-        return False
-    clear_stamp(env)
-    with contextlib.suppress(OSError):
-        (_broker_dir(env) / "refresh-backoff.json").unlink()
-    return True
+    return _refresh(http, env, deadline_ms, clear=True)
 
 
 def _maybe_refresh(http: Any, env: dict[str, str],

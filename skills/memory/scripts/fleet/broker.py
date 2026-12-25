@@ -856,6 +856,7 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
     if defer_observation is None:
         # Direct broker callers own their output lifecycle. The CLI supplies
         # defer_observation so it can persist only after its envelope flush.
+        # Without it nothing says when the answer is out: no refresh starts.
         record_observation()
     else:
         defer_observation(after_output)
