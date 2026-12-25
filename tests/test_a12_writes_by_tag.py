@@ -117,6 +117,10 @@ def test_disclaimer():
             assert "claims by the writer, not proof" in text.stdout, text.stderr
             payload = json.loads(_run(data, *argv, "--json").stdout)
             assert "claims by the writer, not proof" in payload["disclaimer"]
+            for said in (payload["disclaimer"], text.stdout):
+                assert "can be incomplete" in said
+                assert "no host or agent tag" in said
+                assert "keep the tags of the row it replaced" in said
 
 
 def test_bad_arguments_are_refused():
@@ -193,6 +197,76 @@ def test_read_only():
         assert result.returncode == 2, result.stdout
         assert "store not found" in result.stderr, result.stderr
         assert not data.exists()
+
+
+def test_queued_writes_and_host_tags():
+    """The two gaps the disclaimer names, through apply-ops as host b."""
+    with _store() as data:
+        tokens = data / "tokens.json"
+        tokens.write_text(json.dumps({"t": {
+            "principal": "pb", "capabilities": ["write", "mutate"],
+            "namespaces": ["project:alpha"], "host": "b", "harness": "hb"}}),
+            encoding="utf-8")
+        batch = [
+            {"op_id": "q-add", "op": "add", "args": {
+                "namespace": "project:alpha", "type": "fact", "tags": "host:b",
+                "content": "queued add from host b about widgets"}},
+            {"op_id": "q-update", "op": "update", "args": {
+                "id": "at-start", "content": "replacement sent by host b"}},
+        ]
+        result = subprocess.run(
+            [sys.executable, str(STORE_PY), "apply-ops", "--in", "-", "--json",
+             "--principal", "pb"],
+            env=_env(data, ZMEM_MCP_TOKENS_FILE=str(tokens)),
+            input="".join(json.dumps(op) + "\n" for op in batch),
+            text=True, encoding="utf-8", capture_output=True, timeout=120)
+        assert result.returncode == 0, result.stderr
+        add, update = json.loads(result.stdout)["receipts"]
+        assert add["status"] == update["status"] == "committed", result.stdout
+        by_b = json.loads(_run(data, "writes-by-tag", "--tag", "host:b", "--since",
+                               SINCE, "--json").stdout)["ids"]
+        assert by_b == [], by_b
+        assert update["canonical_id"] in json.loads(_query(data, "--json").stdout)["ids"]
+
+
+def test_newer_schema_is_refused():
+    with _store() as data:
+        with contextlib.closing(_connect(data)) as conn:
+            conn.execute("UPDATE meta SET value='99' WHERE key='schema_version'")
+            conn.commit()
+        result = _query(data)
+        assert result.returncode == 2 and not result.stdout, result.stdout
+        assert "schema_version" in result.stderr, result.stderr
+
+
+def test_old_store_asks_for_an_upgrade():
+    with tempfile.TemporaryDirectory() as temp:
+        data = Path(temp)
+        with contextlib.closing(_connect(data)) as conn:
+            conn.executescript(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);"
+                "INSERT INTO meta VALUES ('schema_version','5');"
+                "CREATE TABLE memory(id TEXT, namespace TEXT, tags TEXT,"
+                " ingestion_ts TEXT, superseded_at TEXT);")
+        result = _query(data)
+        assert result.returncode == 2, result.stdout
+        assert "upgrade" in result.stderr, result.stderr
+
+
+def test_expired_state_row_is_not_live():
+    with _store() as data:
+        with contextlib.closing(_connect(data)) as conn:
+            for mid, until in (("lapsed", "2026-03-03T00:00:00Z"),
+                               ("current", "2999-01-01T00:00:00Z")):
+                _add(conn, mid, tags="host:s")
+                conn.execute(
+                    "INSERT INTO memory_expiry(memory_id, expiry_class, inject_until) "
+                    "VALUES (?, 'setting', ?)", (mid, until))
+            conn.commit()
+        payload = json.loads(_run(data, "writes-by-tag", "--tag", "host:s", "--since",
+                                  SINCE, "--json").stdout)
+        states = {row["id"]: row["state"] for row in payload["rows"]}
+        assert states == {"lapsed": "expired", "current": "live"}, states
 
 
 def test_remote_mode_refuses():

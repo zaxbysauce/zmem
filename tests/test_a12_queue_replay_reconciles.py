@@ -18,7 +18,7 @@ import _store_guard  # noqa: F401
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "memory" / "scripts"))
 
-from storelib import ops, procedures, schema
+from storelib import ops, procedure_cli, procedures, schema
 from storelib.delivery_ledger import record_feedback_event
 
 MUTATIONS = ("update", "supersede", "invalidate")
@@ -255,6 +255,7 @@ def test_cli_apply_ops_retires_in_the_same_command():
 
     with _store() as store:
         env = dict(os.environ, ZMEM_STORE=str(store.root / "store.sqlite3"))
+        env.pop("ZMEM_REMOTE_URL", None)
         store.conn.close()
         result = subprocess.run(
             [sys.executable, str(ROOT / "skills" / "memory" / "scripts" / "store.py"),
@@ -265,6 +266,90 @@ def test_cli_apply_ops_retires_in_the_same_command():
         [receipt] = json.loads(result.stdout)["receipts"]
         assert receipt["status"] == "committed", receipt
         assert not store.installed.exists(), result.stderr
+
+
+def _principal(capabilities=None, namespaces=None):
+    return SimpleNamespace(revoked=False, capabilities=capabilities, principal_id="p",
+                           scoped=namespaces is not None,
+                           namespaces=frozenset(namespaces or ()))
+
+
+def _replay_as(store, principal, op):
+    [receipt] = ops.apply_ops(store.conn, [op], default_principal=principal)["receipts"]
+    assert receipt["status"] == "duplicate", receipt
+
+
+def _stale_with_recorded_op(store, canonical_id):
+    """success-one is tombstoned without a reconcile; one op id is committed."""
+    op = _op("supersede")
+    store.conn.execute(
+        "UPDATE memory SET superseded_at='2026-02-01T00:00:00Z' WHERE id='success-one'")
+    store.conn.execute(
+        "INSERT INTO applied_ops(op_id,principal,status,canonical_id,applied_at) "
+        "VALUES (?,'','committed',?,'2026-02-01T00:00:00Z')", (op["op_id"], canonical_id))
+    store.conn.commit()
+    return op
+
+
+def test_replay_target_needs_capability_and_scope():
+    for principal in (_principal(capabilities=["write"]),
+                      _principal(namespaces=["project:beta"])):
+        with _store() as store:
+            op = _stale_with_recorded_op(store, None)
+            _replay_as(store, principal, op)
+            assert store.installed.exists()
+            _replay_as(store, _principal(), op)
+            assert not store.installed.exists()
+
+
+def test_replay_scopes_the_recorded_row():
+    with _store() as store:
+        op = _stale_with_recorded_op(store, "success-one")
+        _replay_as(store, _principal(namespaces=["project:beta"]), op)
+        assert store.installed.exists()
+        _replay_as(store, _principal(namespaces=["project:alpha"]), op)
+        assert not store.installed.exists()
+
+
+def test_every_receipt_of_a_changed_id_is_flagged():
+    with _store() as store:
+        os.rename(store.root / "skills", store.root / "skills-away")
+        receipts = _apply(store, _fold_op(), _fold_op())
+        assert [r["canonical_id"] for r in receipts] == ["success-one"] * 2, receipts
+        assert all("procedure_retirement_error" in r for r in receipts), receipts
+
+
+def test_a_handled_reconcile_error_is_reported():
+    with _store() as store:
+        with patch.object(procedures, "reconcile_for_memory", side_effect=OSError("disk")):
+            [receipt] = _apply(store, _op("supersede"))
+        assert receipt["procedure_retirement_error"] == "procedure_retirement_incomplete"
+
+
+def test_reconcile_after_source_change_returns_completion():
+    with _store() as store:
+        call = procedure_cli.reconcile_after_source_change
+        assert call(store.conn, "success-one") is True
+        with patch.object(procedures, "reconcile_for_memory", side_effect=OSError("disk")):
+            assert call(store.conn, "x") is False
+        failed = {"retired": [], "preserved": [], "failed": ["one"]}
+        with patch.object(procedures, "reconcile_for_memory", return_value=failed):
+            assert call(store.conn, "x") is False
+
+
+def test_reconcile_all_continues_past_a_bad_row():
+    with _store() as store:
+        other, other_installed = _install(store.conn, store.root, "Second rollout check")
+        broken, healthy = sorted(
+            [(store.item.id, store.installed), (other.id, other_installed)])
+        store.conn.execute("UPDATE procedure SET steps_json='{' WHERE id=?", (broken[0],))
+        store.conn.execute(
+            "UPDATE memory SET superseded_at='2026-02-01T00:00:00Z' WHERE id='success-one'")
+        store.conn.commit()
+        result = procedures.reconcile_all_installed_procedures(store.conn)
+        assert len(result["failed"]) == 1 and broken[0] in result["failed"][0], result
+        assert not healthy[1].exists()
+        assert not store.conn.in_transaction
 
 
 if __name__ == "__main__":
