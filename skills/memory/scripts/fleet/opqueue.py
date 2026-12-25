@@ -525,7 +525,8 @@ def flush(principal: str, http, env=None,
         ops = [{k: row.get(k) for k in
                 ("op_id", "op", "args", "depends_on", "client_seq")}
                for row in chunk]
-        for op in ops:
+        from capture_quality import remote_capture_enabled
+        for op in ops if remote_capture_enabled(_source(env)) else ():
             # An older hook queued the detector class as the type (#698). A
             # masked namespace stays refused: it can name several projects.
             args = op["args"] if isinstance(op["args"], dict) else {}

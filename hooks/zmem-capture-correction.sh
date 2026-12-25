@@ -195,8 +195,8 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
     # Consent comes before any write: the text would leave this machine.
     # ZMEM_CAPTURE has the same rule as in the other capture hooks (a trimmed
     # 0). A capture mode of off stores nothing on the hub.
-    if (os.environ.get("ZMEM_CAPTURE", "").strip() == "0"
-            or os.environ.get("ZMEM_CAPTURE_MODE", "").strip().lower() == "off"):
+    from capture_quality import remote_capture_enabled
+    if not remote_capture_enabled():
         print("{}")
         sys.exit(0)
     # issue #288: in remote mode the correction candidate feeds the

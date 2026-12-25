@@ -2071,9 +2071,11 @@ def _path_free_evidence(value: object) -> str:
         # An older store checkout. Without this step a path can stay hidden.
         logger.warning("stop evidence text withheld: %s", type(exc).__name__)
         return "[REDACTED_PATH]"
-    # JSON doubles a backslash and can escape a slash.
-    plain = re.sub(r"\\([\\/])", r"\1", text)
-    if any(pattern.search(text) or pattern.search(plain)
+    # JSON doubles a backslash and can escape a slash. A nested code still
+    # hides a path in the first text, so search both.
+    forms = {form for item in (text, shown)
+             for form in (item, re.sub(r"\\([\\/])", r"\1", item))}
+    if any(pattern.search(form) for form in forms
            for pattern in _EVIDENCE_PATH_RES):
         return "[REDACTED_PATH]"
     return shown

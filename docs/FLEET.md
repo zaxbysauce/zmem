@@ -381,8 +381,9 @@ Disclosed divergences from the local path (all deliberate):
   `ZMEM_CAPTURE_MODE=off` does not stop the Stop and SubagentStop failure
   reports. Only `ZMEM_CAPTURE` or `ZMEM_REFLECT` (`0`, `false` or `off`) keeps
   those from the hub. Operations that are already in the queue are still sent,
-  also corrections that an older client queued: they now arrive as a `lesson`,
-  unless their namespace was masked. The hub stores the namespace exactly
+  also corrections that an older client queued: they now arrive as a `lesson`.
+  When their namespace was masked, or one of the two switches is set at that
+  time, the hub refuses them as before. The hub stores the namespace exactly
   as the client named it. A namespace that looks like a credential is refused,
   and nothing is written. An ordinary name can have that shape too (`sk-` and 20
   or more characters). The hook shows a message, the CLI exits 2, and DeepSeek

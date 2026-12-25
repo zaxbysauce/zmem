@@ -410,7 +410,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
   failure reports at Stop; `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` does. Corrections
   that still wait in the queue of an older client are now stored, unless their
-  namespace was masked. Project names arrive
+  namespace was masked or one of these two switches is set. Project names arrive
   unchanged, and a name that looks like a credential is refused with a message.
   Failure reports with a regular expression or a relative path are kept, while
   a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
