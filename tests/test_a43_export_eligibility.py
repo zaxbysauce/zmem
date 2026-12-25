@@ -170,6 +170,8 @@ def test_change_of_reason_changes_the_hash():
 
 def _make_preference_pair(case):
     """Make mem-1 a reviewer-accepted correction of mem-0."""
+    # A correction closeout is exportable only with correction evidence.
+    case.conn.execute("UPDATE evidence SET kind='correction' WHERE id='ev-1'")
     case.conn.execute(
         "INSERT INTO memory (id, namespace, type, content, ingestion_ts, supersede_reason) "
         "VALUES (?, ?, ?, ?, ?, ?)",
