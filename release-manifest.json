@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2042b7442d2583903db9ca809c142fc4ed1b6303a08a97f4024e19b09d441640",
+  "digest": "5ecbc94875232f84b665551676d9229bc744f809fd53451cb16ccdb7672c7746",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -115,10 +115,10 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "232b125bc5bfd4cb4e7fce2cb9dfebc8d3303b091621e67d50b7eef2f2a87a91",
     "skills/memory/references/cli-reference.md": "5e0c0730251f3e6c631760706939e975eae18482d591eeffed494b87daff3310",
-    "skills/memory/references/historical-overlay.md": "5bcf0323d328397b240a2b51d24546572c48b8781d209e269f9d982e2b27ee13",
+    "skills/memory/references/historical-overlay.md": "191cd9a098aa16bdf993eb173b2956db2727ed0553c6718f39d528a1917578b2",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
-    "skills/memory/scripts/correction_queue.py": "d28e01248d0c267f822037975fb639214952fb355f8da25a365fc760cd4775fb",
+    "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
     "skills/memory/scripts/corrections.py": "4e81998568b2ecf25f36a804ea862efdbb3dbbbf87f8f4d5e5ee6afa34e4caaf",
     "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
     "skills/memory/scripts/doctor.py": "f7225276c7ff11ce48fe993a6e6025ba35e32610c8ed1814236c6282f249f699",
