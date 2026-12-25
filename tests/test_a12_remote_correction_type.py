@@ -406,10 +406,8 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
         assert _files_with(client, secret) == []
 
 
-def test_deepseek_plugin_reports_the_refusal():
-    secret = "ghp_" + "a1B2c3D4e5" * 4
-    client, _hub_dir = _case("plugin")
-    root = client.parent
+def _run_plugin(root, env, script):
+    """Load the real DeepSeek plugin in Node and run ``script`` on it."""
     stub, loader = root / "dsh-stub.mjs", root / "loader.mjs"
     stub.write_text("export function createUserMessage(init) { return init; }\n",
                     encoding="utf-8")
@@ -418,6 +416,23 @@ def test_deepseek_plugin_reports_the_refusal():
         "  return s === '@deepseek-ai/dsh-llm'\n"
         "    ? {url: process.env.DSH_STUB, shortCircuit: true} : n(s, c); }\n",
         encoding="utf-8")
+    node = shutil.which("node")
+    assert node, "no node available to run the plugin"
+    done = subprocess.run(
+        [node, "--experimental-loader", loader.as_uri(), "--input-type=module",
+         "-e", script, (REPO_ROOT / "deepseek-plugin/index.mjs").as_uri()],
+        capture_output=True, text=True, encoding="utf-8",
+        env=dict(env, DSH_STUB=stub.as_uri(),
+                 ZMEM_DEEPSEEK_STATE=str(root / "state.json")),
+        cwd=str(root), timeout=180)
+    assert done.returncode == 0, done.stderr
+    return done
+
+
+def test_deepseek_plugin_reports_the_refusal():
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    client, _hub_dir = _case("plugin")
+    root = client.parent
     script = """
 const handlers = {};
 const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
@@ -445,17 +460,8 @@ for (const id of ['one', 'one', 'two']) {
 }
 console.log(JSON.stringify(seen));
 """
-    env = _client_env(client, ZMEM_NAMESPACE="project:" + secret,
-                      DSH_STUB=stub.as_uri(),
-                      ZMEM_DEEPSEEK_STATE=str(root / "state.json"))
-    node = shutil.which("node")
-    assert node, "no node available to run the plugin"
-    done = subprocess.run(
-        [node, "--experimental-loader", loader.as_uri(), "--input-type=module",
-         "-e", script, (REPO_ROOT / "deepseek-plugin/index.mjs").as_uri()],
-        capture_output=True, text=True, encoding="utf-8", env=env,
-        cwd=str(root), timeout=180)
-    assert done.returncode == 0, done.stderr
+    env = _client_env(client, ZMEM_NAMESPACE="project:" + secret)
+    done = _run_plugin(root, env, script)
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     assert len(seen) == 6, seen
     for result in seen:
@@ -468,7 +474,97 @@ console.log(JSON.stringify(seen));
     assert len(lines) == 2, done.stderr
     assert "session=one" in lines[0] and "session=two" in lines[1], lines
     assert secret not in done.stdout + done.stderr
-    assert _files_with(root, secret) == []
+    leaked = _files_with(root, secret)
+    assert leaked == [], leaked
+
+
+_ONE_STEP = """
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
+             tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+await handlers['agent/pre-step'][0]({agent: {id: 'one'}, messages: []},
+  async () => ({kind: 'enter', messages: []}));
+"""
+
+
+def test_deepseek_state_file_hides_a_credential_without_a_refusal():
+    # Capture is off, so no refusal comes back that could trigger the mask.
+    token, password = "ghp_" + "a1B2c3D4e5" * 4, "Zq8" + "Lw2Rt9"
+    url = "project:https://deploy:%s@git.example.test/x"
+    for name, secret, shown in (
+            ("project:" + token, token, "project:[REDACTED_SECRET]"),
+            (url % password, password, url % "[REDACTED_SECRET]"),
+            ("project:c:/work/alpha", None, "project:c:/work/alpha")):
+        client, _hub_dir = _case("state")
+        root = client.parent
+        _run_plugin(root, _client_env(
+            client, ZMEM_NAMESPACE=name, ZMEM_CAPTURE="0"), _ONE_STEP)
+        state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+        assert state["sessions"]["one"]["namespace"] == shown, state["sessions"]
+        leaked = _files_with(root, secret) if secret else []
+        assert leaked == [], (shown, leaked)
+
+
+def test_deepseek_state_file_hides_a_token_cut_by_the_reason_limit():
+    client, _hub_dir = _case("reason")
+    root = client.parent
+    scripts = root / "backend" / "skills" / "memory" / "scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "store.py").write_text(
+        "import os, sys\n"
+        "sys.stderr.write('x' * 280 + os.environ['ZMEM_NAMESPACE'])\n"
+        "sys.exit(3)\n", encoding="utf-8")
+    _run_plugin(root, _client_env(
+        client, ZMEM_NAMESPACE="project:ghp_" + "a1B2c3D4e5" * 4,
+        ZMEM_CAPTURE="0", ZMEM_ROOT=str(root / "backend")), _ONE_STEP)
+    state = json.loads((root / "state.json").read_text(encoding="utf-8"))
+    assert "x" * 280 in state["reason"], state["reason"]
+    leaked = _files_with(root, "ghp_a1B2")
+    assert leaked == [], leaked
+
+
+def test_deepseek_mask_covers_the_shapes_that_the_queue_refuses():
+    from redaction import has_credential_shape
+    run = "a1B2c3D4e5"
+    secrets = [
+        ("api_key=", run), ("db_pass: ", run), ("pass=", run),
+        ("Bearer ", run * 2), ("", "ghs_" + run * 4),
+        ("", "github_pat_" + run * 3), ("", "xoxb-" + run * 2),
+        ("", "sk-ant-" + run * 3), ("", "sk-proj-" + run * 3),
+        ("", "sk-" + run * 3), ("", "AKIA" + "A1B2C3D4" * 2),
+        ("", "AIza" + run * 3 + "a1B2c"),
+        ("", "eyJ" + run * 4 + "." + run * 2),
+        ("", "-----BEGIN RSA PRIVATE " + "KEY-----\n" + run),
+        ("sshpass -p ", run), ("--password=", "a1B2"), ("mysql -p", run),
+        ("https://deploy:", run + "@git.example.test"),
+    ]
+    # A bare "pass=" counts only at the start of a line.
+    names = [(label if label == "pass=" else "project:" + label) + value
+             for label, value in secrets]
+    plain = ["user:global", NS, "project:c:/work/alpha",
+             "project:github.com/northwindtraders/inventoryreconciliation",
+             "project:git.example.test/" + "a1b2c3d4" * 5 + "/" + "0f" * 16]
+    node = shutil.which("node")
+    assert node, "no node available to run the mask"
+    done = subprocess.run(
+        [node, "--input-type=module", "-e",
+         "const m = await import(process.argv[1]);"
+         "console.log(JSON.stringify("
+         "JSON.parse(process.argv[2]).map((name) => m.maskSecrets(name))));",
+         (REPO_ROOT / "deepseek-plugin/state.mjs").as_uri(),
+         json.dumps(names + plain)],
+        capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert done.returncode == 0, done.stderr
+    masked = json.loads(done.stdout)
+    for name, (label, value), result in zip(names, secrets, masked):
+        assert has_credential_shape(name), label
+        head = value.split("\n")[0].split("@")[0]
+        assert head not in result and "[REDACTED_SECRET]" in result, (
+            label, result)
+    assert masked[len(names):] == plain, masked[len(names):]
+    assert not any(has_credential_shape(name) for name in plain)
 
 
 def test_session_id_is_kept():
