@@ -51,15 +51,16 @@ def sidecar(document):
     return setup
 
 
-def in_backup(setup):
-    """The same finding, but in a snapshot only."""
+def in_backup(setup, live_too=False):
+    """The same finding, but in a snapshot (only)."""
     def run(box, kept):
         live = box.store.read_bytes()
         setup(box, kept)
         box.sql("PRAGMA wal_checkpoint(TRUNCATE)")
         box.backups.mkdir()
         shutil.copy(box.store, box.backups / "store-1.sqlite")
-        box.store.write_bytes(live)
+        if not live_too:
+            box.store.write_bytes(live)
     return run
 
 
@@ -114,6 +115,11 @@ CASES = {
     "sidecar_field": ("The zebraquux citation checklist",
                       sidecar({"citations": []}), 5, 0,
                       "a field name of the delivery files"),
+    "date_in_text": (
+        "The zebraquux database of 2026-01-05 checklist",
+        sql("UPDATE memory SET content='two databases', "
+            "ingestion_ts='2026-01-05T00:00:00Z'"), 5, 0,
+        "a longer word in a live row; a stored time is not a copy"),
     "backup_word": (SHARED, in_backup(row("two databases stay here")), 6, 0,
                     "a longer word in a row that a snapshot keeps"),
     # -- residue: not one plain word
@@ -124,6 +130,8 @@ CASES = {
                        5, 5, ""),
     "name_in_backup": (LOGIN, in_backup(row("rotate %s, soon" % NAME)),
                        6, 6, ""),
+    "name_in_backup_as_whole_word": (
+        LOGIN, in_backup(row("rotate %s soon" % NAME)), 6, 6, ""),
     "one_word_memory": ("zebraquux", row("the zebraquuxes"), 5, 5, ""),
     "no_word_spaces": ("数据库的密码是小猫咪", row("(数据库的密码是小猫咪)"), 5, 5, ""),
     # -- residue: a credential, also when it occurs twice
@@ -145,6 +153,9 @@ CASES = {
                            5, 5, ""),
     "cut_in_first_word": ("the zebraquux marzipane",
                           evidence('quux marzipane"}'), 5, 5, ""),
+    "copy_of_codes": (
+        "The zebraquux checklist has 8f3k 2j9d 7x1m",
+        row('zebraquuxes "8f3k 2j9d"'), 5, 5, ""),
     "copy_without_the_word": (
         "staging alice logs the database",
         sql("UPDATE memory SET content='two databases'",
@@ -176,6 +187,18 @@ CASES = {
         sidecar({"citations": [], "status": "one citation"}), 5, 5, ""),
     "word_in_unknown_field": (SHARED, sidecar({"database-of-alice": []}),
                               5, 5, ""),
+    # -- passes before and now, with a warning: a kept row holds the whole
+    #    word, so purge does not count it as residue
+    "name_as_whole_word": (LOGIN, row("rotate %s soon" % NAME), 0, 0, ""),
+    "name_as_whole_word_with_backup": (
+        LOGIN, in_backup(row("rotate %s soon" % NAME), live_too=True),
+        0, 0, ""),
+    "credential_in_other_quotes": (
+        'password="correcthorse" is set', row("rotate correcthorse, soon"),
+        0, 0, ""),
+    # -- known gap, before and now: no word of 8 letters is left whole
+    "cut_copy_without_a_whole_word": (
+        PHRASE, evidence('quux marzipane"}'), 0, 0, ""),
     # -- clean before and now
     "nothing_left": (SHARED, sql(), 0, 0, ""),
     "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
@@ -183,7 +206,9 @@ CASES = {
 EXCUSED = {
     "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
     "entity_name", "namespace", "row_type", "schema_word", "meta_key",
-    "sidecar_field", "backup_word"}
+    "sidecar_field", "date_in_text", "backup_word"}
+WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
+                    "credential_in_other_quotes"}
 
 
 @contextlib.contextmanager
@@ -216,12 +241,13 @@ def test_every_verdict():
             output = result.stdout + result.stderr
             if result.returncode != expected:
                 wrong.append((name, result.returncode, expected, output[-600:]))
-            if name in EXCUSED and not (
+            if name in WARNED and not (
                     "WARNING - surviving" in output
                     or "WARNING - single words" in output):
                 wrong.append((name, "the excuse is not printed", output))
-            if name in EXCUSED and "byte-verified clean" in output and (
-                    name != "backup_word"):
+            clean = ("no residue" if "backup" in name
+                     else "byte-verified clean")
+            if name in WARNED and clean in output:
                 wrong.append((name, "a clean claim beside an excuse", output))
             if expected == 5 and "byte-verified" in output:
                 wrong.append((name, "a clean claim beside residue", output))

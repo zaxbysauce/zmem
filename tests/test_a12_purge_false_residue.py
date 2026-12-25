@@ -196,6 +196,19 @@ def test_names_never_echo_the_text():
         assert "zebraquux" not in (result.stdout + result.stderr).lower()
 
 
+def test_every_row_with_residue_is_named():
+    with purge_store() as box:
+        target = box.add("The staging login is Harbour99-Bluefin today")
+        rows = [box.add("rotate it soon"), box.add("an unrelated note")]
+        for row, form in zip(rows, ("rotate %s, soon", "old (%s) note")):
+            box.sql("UPDATE memory SET content=? WHERE id=?",
+                    (form % "Harbour99-Bluefin", row))
+        result = box.purge(target)
+        assert result.returncode == 5, result.stderr
+        for row in rows:
+            assert "row " + row in result.stderr
+
+
 def test_long_lists_are_capped():
     with purge_store() as box:
         target = box.add(TARGET)
@@ -311,6 +324,11 @@ def test_residue_does_not_skip_later_steps():
 def test_failed_compaction_does_not_skip_later_steps():
     with purge_store() as box:
         target = box.add(TARGET)
+        kept = box.add("an unrelated note")
+        box.sql("UPDATE memory SET content=content || ? WHERE id=?",
+                (" with " + SECRET, target))
+        box.sql("UPDATE memory SET content=? WHERE id=?",
+                ("the old %s stays here" % SECRET, kept))
         ledger = _ops_file(box, "s.ledger", {"entries": [
             {"id": target, "text": TARGET.lower()}]})
         result = box.purge_with_fault(
@@ -320,6 +338,7 @@ def test_failed_compaction_does_not_skip_later_steps():
             "purge.compact_and_verify = broken", target)
         assert result.returncode == 6, result.stderr
         assert "injected" in result.stderr
+        assert "surviving row %s still quotes" % kept in result.stderr
         assert not holds(ledger, "zebraquux")
         assert "byte-verified clean" not in result.stdout
 
@@ -385,6 +404,21 @@ def test_failed_run_still_names_the_rows_that_quote_the_text():
         for row in (shared, kept):
             assert "surviving row %s still quotes" % row in result.stderr
         assert SECRET not in result.stdout + result.stderr
+
+
+def test_failed_run_still_prints_the_excuses_of_a_backup():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        shared = box.add("two databases stay here")
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (shared,))
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, TARGET, target, kept)  # live residue
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 5, result.stderr
+        (line,) = [line for line in result.stderr.splitlines()
+                   if "scrubbed store-1.sqlite" in line]
+        assert "row " + shared in line, line
 
 
 def test_retry_reaches_a_backup_older_than_the_update():
