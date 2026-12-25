@@ -1053,7 +1053,14 @@ def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dic
                        (memory_id,)).fetchall()
     result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     for (procedure_id,) in ids:
-        item = reconcile_installed_procedures(conn, procedure_id)
+        had_transaction = conn.in_transaction
+        try:
+            item = reconcile_installed_procedures(conn, procedure_id)
+        except Exception as exc:  # one bad procedure must not skip the rest
+            if conn.in_transaction and not had_transaction:
+                conn.rollback()
+            result["failed"].append(f"{procedure_id}: {str(exc)[:500]}")
+            continue
         for key in result:
             result[key].extend(item[key])
     return result
