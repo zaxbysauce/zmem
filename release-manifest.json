@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "93cbb94de12bdf443bcfbf3271f5cb9bfe002b532c0802749e4c201136b3e496",
+  "digest": "6098f2b54c83836cd97ad73ca3d9f0a223054c35d1f81efc6f83633d27e91082",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -133,12 +133,12 @@
     "skills/memory/scripts/embedding_worker.py": "1e02e178c735c891d7fdf11c272a76f6e792ae6459c1bf0bec752110e794f92b",
     "skills/memory/scripts/embeddings.py": "5e732b29b902bf309688a1fd696f040ef2d15e835db0790dd75029bd8fee1322",
     "skills/memory/scripts/fleet/__init__.py": "fae31d9d882411ec0b89b27d940d7d99e08b6879de1be5ee3c6a8b51dfe13c7e",
-    "skills/memory/scripts/fleet/broker.py": "d4e587f6debea631c39378babf130eeef9acfca4fcac40fe1bbd2197357aa927",
+    "skills/memory/scripts/fleet/broker.py": "33d295f01ef644bc9dc58099fd4e1ac20b95e32517934f39df21659386960e8c",
     "skills/memory/scripts/fleet/broker_cli.py": "e58d6e41c8625b64d7a1b0b624a1f6d2fee7de53715a273721a0ff9a1cc056be",
     "skills/memory/scripts/fleet/delivery_status.py": "a36bef10bcb05dbeab5b0d774c0d306a1653b34b315adadfd89cf42b6ace7a44",
     "skills/memory/scripts/fleet/map_perms.py": "0a2b4f4ab7c9dd274ff24f63ddc0717338ea85e691fcb8673e041e6104a2aab3",
     "skills/memory/scripts/fleet/opqueue.py": "ea09680b8f95066d447b8042f431126f8a17c08ef3b3aff5f1a01ac612c0659e",
-    "skills/memory/scripts/fleet/snapshot.py": "99950715632e5d7bf44104ac1696b90a52e012fb759effef2e744e86c6384dc2",
+    "skills/memory/scripts/fleet/snapshot.py": "f00b247feff7128f789822f4e7ac0ba8fb566352536b24b0373d510251e26504",
     "skills/memory/scripts/fleet/transport.py": "aaec8bf618e2675c67a4227c06ca370df46ddc21bb830da18f31063a31ebf2de",
     "skills/memory/scripts/history_mining.py": "83cf4930a502fb581818ef174a17753bc525e28e7295cf7d3d48292ca42f6672",
     "skills/memory/scripts/host.py": "0aed58d0088c0bba2d7d49151c5d1c6771d2fa787bacfd4b154bcb508083e7d5",
