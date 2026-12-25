@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import atexit
 import json
 import os
 import shutil
@@ -45,7 +46,7 @@ if (spec.failure) {
 const abort = new AbortController();
 if (spec.abort) abort.abort();
 // "broken" is a host whose Session has none of the read methods.
-for (let turn = 1; turn <= (spec.mode === "broken" ? 2 : 1); turn++) {
+for (let turn = 1; turn <= spec.turns; turn++) {
   await handlers["agent/turn-stopping"]({
     agent: { id: "s-wiring", session: spec.mode === "broken" ? {} : session },
     turn, signal: abort.signal });
@@ -62,6 +63,7 @@ def _event(seq, text):
 
 def _scratch():
     scratch = Path(tempfile.mkdtemp(prefix="zmem-a12-wiring-"))
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)
     plugin = scratch / "plugin"
     plugin.mkdir()
     for module in (REPO_ROOT / "deepseek-plugin").glob("*.mjs"):
@@ -107,11 +109,11 @@ def _node(script, env, stdin=""):
 
 
 def _stop_turn(scratch, env, events, *, inherited=0, mode="own", abort=False,
-               failure=""):
+               failure="", turns=1):
     result = _node(_DRIVER, env, json.dumps({
         "plugin": str(scratch / "plugin"), "events": events,
         "inherited": inherited, "mode": mode, "abort": abort,
-        "failure": failure}))
+        "failure": failure, "turns": turns}))
     assert result.returncode == 0, result.stderr
     return result
 
@@ -230,7 +232,7 @@ def test_broken_session_api_is_reported_once():
         return
     scratch = _scratch()
     result = _stop_turn(scratch, _env(scratch), [_event(1, CORRECTION)],
-                        mode="broken")
+                        mode="broken", turns=2)
     state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
     assert state["lastRetainResult"] == {
         "ok": False, "count": 0, "reason": "retain_error:TypeError"}, state
@@ -379,6 +381,82 @@ def test_events_of_an_older_session_object():
     result = _node(script, _env(_scratch()))
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [["all"], []], result.stdout
+
+
+def test_returned_failure_is_noted_once():
+    if _skip():
+        return
+    scratch = _scratch()
+    result = _stop_turn(scratch, _env(scratch), [_event(1, CORRECTION)],
+                        turns=2)
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["lastRetainResult"] == {
+        "ok": False, "count": 0, "reason": "namespace_unresolved"}, state
+    assert result.stderr.count("[zmem] auto-retain failed") == 1, (
+        "returned failure is silent", result.stderr)
+    assert "reason=namespace_unresolved" in result.stderr, result.stderr
+    assert CORRECTION not in result.stderr, result.stderr
+
+
+def _config(directory, enabled, encoding="utf-8"):
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(
+        json.dumps({"auto_retain": enabled}), encoding=encoding)
+
+
+def _config_env(scratch, **extra):
+    """No ZMEM_AUTO_RETAIN: config.json decides."""
+    env = _env(scratch, ZMEM_NAMESPACE="project:config", **extra)
+    del env["ZMEM_AUTO_RETAIN"]
+    return env
+
+
+def test_tilde_path_finds_its_config():
+    if _skip():
+        return
+    for name, value in (("ZMEM_STORE", "~/custom/store.sqlite"),
+                        ("ZMEM_DATA", "~/custom")):
+        scratch = _scratch()
+        home = scratch / "home"
+        _config(home / "custom", True)
+        env = _config_env(scratch, HOME=str(home), USERPROFILE=str(home))
+        del env["ZMEM_STORE"], env["ZMEM_DATA"]
+        env[name] = value
+        _stop_turn(scratch, env, [_event(1, CORRECTION)])
+        assert _queued(env, "project:config") == [CORRECTION], (
+            "tilde path is not expanded", name)
+
+
+def test_config_with_a_bom_is_read():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _config_env(scratch)
+    _config(scratch / "data", True, "utf-8-sig")
+    _stop_turn(scratch, env, [_event(1, CORRECTION)])
+    assert _queued(env, "project:config") == [CORRECTION], (
+        "config with a BOM is ignored")
+
+
+def test_remote_mode_reads_the_config_the_driver_reads():
+    """The launcher drops ZMEM_STORE in remote mode; ZMEM_DATA decides."""
+    if _skip():
+        return
+    for data_enabled in (True, False):
+        scratch = _scratch()
+        env = _config_env(scratch, ZMEM_REMOTE_URL="http://127.0.0.1:9",
+                          ZMEM_STORE=str(scratch / "other" / "store.sqlite"))
+        _config(scratch / "data", data_enabled)
+        _config(scratch / "other", not data_enabled)
+        _stop_turn(scratch, env, [_event(1, CORRECTION)])
+        state = json.loads(
+            (scratch / "state.json").read_text(encoding="utf-8"))
+        assert state["autoRetainEffective"] is data_enabled, (
+            "plugin and driver read different configs", data_enabled)
+        local = {k: v for k, v in env.items()
+                 if k not in ("ZMEM_STORE", "ZMEM_REMOTE_URL")}
+        assert _queued(local, "project:config") == (
+            [CORRECTION] if data_enabled else []), data_enabled
 
 
 if __name__ == "__main__":

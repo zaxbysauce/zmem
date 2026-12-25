@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import importlib.util
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -166,6 +168,149 @@ def test_unreadable_input_is_reported():
     result, _queue = _pipeline("deepseek", _jsonl(
         [_user_event(1, "please list the files in this folder")]))
     assert result == {"count": 0, "ok": True}, result
+
+
+def _unknown_project(base):
+    """A checkout whose .git points nowhere, so its project is unknown."""
+    project = base / "project"
+    project.mkdir()
+    (project / ".git").write_text("gitdir: missing\n", encoding="utf-8")
+    (base / "data").mkdir()
+    return project
+
+
+def _host_env(base, **extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(
+        ("ZMEM_", "CLAUDE_", "CODEX_", "ZCODE_", "OPENCODE_", "PLUGIN_"))}
+    data = base / "data"
+    env.update(ZMEM_DATA=str(data), ZMEM_STORE=str(data / "store.sqlite"),
+               ZMEM_MODELS_DIR=str(base / "no-models"),
+               ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_RETAIN="1",
+               ZMEM_NAMESPACE_RESOLVE_MS="20000")
+    env.update(extra)
+    return env
+
+
+def _temp_base():
+    return tempfile.TemporaryDirectory(
+        prefix="zmem-a12-ns-", ignore_cleanup_errors=True)
+
+
+CODEX_RECORD = {"id": "c-1", "timestamp": "2026-09-10T11:00:00Z",
+                "role": "user", "content": CORRECTION}
+
+
+def test_unknown_project_is_not_filed_as_global():
+    """Through the real launcher and hooks: Claude SessionEnd, Codex Stop."""
+    node = shutil.which("node")
+    if node is None:
+        print("SKIP test_unknown_project_is_not_filed_as_global: no node")
+        return
+    claude = {"type": "user", "uuid": "u-1",
+              "timestamp": "2026-09-10T11:00:00Z",
+              "message": {"content": CORRECTION}}
+    for hook, root_var, record in (
+            ("session-end", "CLAUDE_PLUGIN_ROOT", claude),
+            ("reflect", "PLUGIN_ROOT", CODEX_RECORD)):
+        with _temp_base() as tmp:
+            base = Path(tmp)
+            project = _unknown_project(base)
+            transcript = base / "transcript.jsonl"
+            transcript.write_text(_jsonl([record]), encoding="utf-8")
+            result = subprocess.run(
+                [node, str(REPO_ROOT / "hooks" / "zmem-launch.js"), hook],
+                input=json.dumps({"session_id": "s", "cwd": str(project),
+                                  "transcript_path": str(transcript)}),
+                capture_output=True, text=True, encoding="utf-8",
+                env=_host_env(base, **{root_var: str(REPO_ROOT)}),
+                timeout=60, check=False)
+            assert result.returncode == 0, result.stderr
+            # The hooks stop this stage after 3 s, so an empty queue alone
+            # does not prove a refusal; the diagnostic does.
+            log = base / "data" / "zmem-retain.log"
+            text = log.read_text(encoding="utf-8") if log.is_file() else ""
+            queued = [p.name for p in base.glob("data/queue/*.json")]
+            assert (queued, "namespace unresolved" in text) == ([], True), (
+                "unknown project was not refused", hook, queued, text,
+                result.stderr)
+
+
+def test_launcher_marks_only_its_own_global_fallback():
+    node = shutil.which("node")
+    if node is None:
+        print("SKIP test_launcher_marks_only_its_own_global_fallback: no node")
+        return
+    script = (
+        "const l = require(%s);"
+        "const e = l.buildCanonicalEnv('claude', { cwd: process.argv[1] },"
+        " 'session-end');"
+        "process.stdout.write(JSON.stringify("
+        "[e.ZMEM_NAMESPACE, e.ZMEM_NAMESPACE_FALLBACK]));"
+    ) % json.dumps(str(REPO_ROOT / "hooks" / "zmem-launch.js"))
+    with _temp_base() as tmp:
+        base = Path(tmp)
+        unknown = _unknown_project(base)
+        known = base / "known"  # no checkout: its path is the project key
+        known.mkdir()
+        for cwd, extra, is_global, marker in (
+                (unknown, {}, True, "1"),
+                (unknown, {"ZMEM_NAMESPACE": "user:global"}, True, ""),
+                (known, {"ZMEM_NAMESPACE_FALLBACK": "1"}, False, "")):
+            result = subprocess.run(
+                [node, "-e", script, str(cwd)], capture_output=True,
+                text=True, encoding="utf-8", env=_host_env(base, **extra),
+                timeout=60, check=False)
+            assert result.returncode == 0, result.stderr
+            namespace, got = json.loads(result.stdout)
+            assert (namespace == "user:global", got) == (is_global, marker), (
+                "launcher fallback marker", extra, namespace, got)
+
+
+def test_driver_files_a_configured_global_namespace():
+    driver = REPO_ROOT / "hooks" / "lib" / "zmem-retain-process.py"
+    for extra, count in (({}, 1), ({"ZMEM_NAMESPACE_FALLBACK": "1"}, 0)):
+        with _temp_base() as tmp:
+            base = Path(tmp)
+            _unknown_project(base)
+            result = subprocess.run(
+                [sys.executable, "-X", "utf8", str(driver), "--host", "codex",
+                 "--session", "s", "--namespace", "user:global"],
+                input=_jsonl([CODEX_RECORD]), capture_output=True, text=True,
+                encoding="utf-8", env=_host_env(base, **extra), timeout=60,
+                check=False)
+            assert result.returncode == 0, result.stderr
+            answer = json.loads(result.stdout)
+            queues = len(list(base.glob("data/queue/*.json")))
+            assert (answer["count"], queues) == (count, count), (
+                "driver global namespace", extra, answer, queues)
+
+
+def test_hermes_compat_does_not_file_an_unknown_project():
+    spec = importlib.util.spec_from_file_location(
+        "zmem_compat_a12",
+        REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py")
+    compat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(compat)
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "stopped by the test")
+
+    for name, expected in ((None, 0), ("ZMEM_NAMESPACE", 1),
+                           ("ZMEM_MCP_NAMESPACE", 1)):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ZMEM_NAMESPACE", "ZMEM_MCP_NAMESPACE")}
+        env["ZMEM_AUTO_RETAIN"] = "1"
+        if name:
+            env[name] = "user:global"
+        calls.clear()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(compat.subprocess, "run", fake_run):
+            compat._retain_compatibility_payload(
+                {"user_message": CORRECTION}, session_id="s",
+                namespace="user:global")
+        assert len(calls) == expected, ("hermes compat global", name, calls)
 
 
 if __name__ == "__main__":

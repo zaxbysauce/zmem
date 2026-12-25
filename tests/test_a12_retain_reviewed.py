@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +18,9 @@ NS = "project:a12-reviewed"
 
 
 def _scratch():
-    return Path(tempfile.mkdtemp(prefix="zmem-a12-reviewed-"))
+    scratch = Path(tempfile.mkdtemp(prefix="zmem-a12-reviewed-"))
+    atexit.register(shutil.rmtree, scratch, ignore_errors=True)
+    return scratch
 
 
 def _cli(scratch, args, stdin=""):
@@ -129,6 +133,32 @@ def test_handled_record_is_bounded():
     handled = cq.load_handled_ids(NS, directory)
     assert len(handled) == cq.HANDLED_IDS_MAX
     assert "id-2" not in handled and "id-%d" % (total - 1) in handled
+
+
+def test_lost_outcome_refresh_is_not_a_success():
+    scratch = _scratch()
+    _retain(scratch, _error_rows(range(1, 3)))
+    env = dict(os.environ, PYTHONPATH=str(SCRIPTS))
+    env.pop("ZMEM_CAPTURE", None)
+    env.update(ZMEM_DATA=str(scratch), ZMEM_STORE=str(scratch / "store.sqlite"),
+               ZMEM_MODELS_DIR=str(scratch / "no-models"),
+               ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_RETAIN="1")
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c",
+         "import runpy, sys\n"
+         "import correction_queue as cq\n"
+         "cq._atomic_write = lambda *a, **k: False\n"
+         "sys.argv = sys.argv[1:]\n"
+         "runpy.run_path(sys.argv[0], run_name='__main__')\n",
+         str(SCRIPTS / "store.py"), "retain", "--namespace", NS,
+         "--session", "s", "--host", "claude"],
+        input="".join(_error_rows(range(1, 9))), capture_output=True,
+        text=True, encoding="utf-8", env=env, timeout=60, check=False)
+    [queued] = _queue(scratch)
+    assert queued["occurrences"] == 2, queued
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"count": 0, "ok": False}, (
+        "lost refresh reported as success", result.stdout, result.stderr)
 
 
 if __name__ == "__main__":

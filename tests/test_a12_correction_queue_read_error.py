@@ -217,6 +217,71 @@ def test_first_item():
     assert len(cq.load_queue(NS, directory)) == 1
 
 
+def test_failed_clear_forgets_nothing():
+    """The items stay queued, so the reviewed record must not change."""
+    for clear_all in (False, True):
+        with tempfile.TemporaryDirectory(
+                prefix="zmem-a12-queue-", ignore_cleanup_errors=True) as tmp:
+            directory = Path(tmp)
+            path = cq.queue_path_for(NS, directory)
+            assert cq.append_queue(
+                NS, dict(_item(1), id="pending", retain_hash="h"),
+                queue_dir=directory)
+            reviewed = ["id-%d" % n for n in range(cq.HANDLED_IDS_MAX)]
+            handled = cq._handled_path_for(NS, directory)
+            handled.write_text(json.dumps(reviewed), encoding="utf-8")
+            real_write, real_unlink = cq._atomic_write, Path.unlink
+
+            def write(target, items):
+                return target != path and real_write(target, items)
+
+            def unlink(self, *args, **kwargs):
+                if self == path:
+                    raise PermissionError("injected sharing violation")
+                return real_unlink(self, *args, **kwargs)
+
+            with mock.patch.object(cq, "_atomic_write", write), \
+                    mock.patch.object(Path, "unlink", unlink):
+                try:
+                    cq.clear_queue(NS, ids=None if clear_all else ["pending"],
+                                   queue_dir=directory)
+                except OSError:
+                    pass
+                else:
+                    raise AssertionError("clear succeeded")
+            assert [i["id"] for i in cq.load_queue(NS, directory)] == [
+                "pending"]
+            assert json.loads(handled.read_text(encoding="utf-8")) == (
+                reviewed), ("failed clear changed the record", clear_all)
+
+
+def test_cli_partial_clear_names_what_is_gone():
+    with tempfile.TemporaryDirectory(
+            prefix="zmem-a12-queue-", ignore_cleanup_errors=True) as tmp:
+        data = Path(tmp)
+        path = cq.queue_path_for(NS, data / "queue")
+        path.parent.mkdir()
+        path.write_bytes(b"not json")
+        assert cq.append_queue(NS, _item(1), queue_dir=path.parent)
+        [kept] = path.parent.glob("*.corrupt-*")
+        before = path.read_bytes()
+        result = _child(
+            "import pathlib, sys\n"
+            "real = pathlib.Path.unlink\n"
+            "def unlink(self, *a, **k):\n"
+            "    if self.name == %r: raise PermissionError('injected')\n"
+            "    return real(self, *a, **k)\n"
+            "pathlib.Path.unlink = unlink\n"
+            "from storelib.mine import cmd_queue_clear\n"
+            "sys.exit(cmd_queue_clear(namespace=%r, ids=None, "
+            "clear_all=True, drop_stale=False))\n" % (path.name, NS), data)
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert not kept.exists() and path.read_bytes() == before
+        assert "no items were removed" in result.stdout, result.stdout
+        assert kept.name in result.stdout, (
+            "partial clear is not reported", result.stdout)
+
+
 if __name__ == "__main__":
     for _name, _test in list(globals().items()):
         if _name.startswith("test_") and callable(_test):
