@@ -403,7 +403,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
-  reviewed auto-retain candidates are not queued again (#717, #718, #719).
+  reviewed auto-retain candidates are not queued again, unless the record of
+  reviewed candidates is damaged (#717, #718, #719).
   Visible changes: a repeated-error candidate has a stable id, and any candidate
   cleared before the upgrade can return once (one still queued then can appear
   twice); `queue-list` reports a damaged or
