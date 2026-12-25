@@ -188,6 +188,8 @@ def _state(path):
             {"ZMEM_MCP_TOKENS_FILE": str(path)})
     except ops.PrincipalMapUnavailable:
         return "unavailable"
+    if lookup is None:
+        return "answered as if no map were configured"
     return "usable" if lookup(a12.PRINCIPAL) is not None else "unknown"
 
 
@@ -199,6 +201,7 @@ def test_a_map_that_the_hub_refuses_is_unavailable():
         "empty file": "", "empty object": {}, "a list": [a12.entry()],
         "a string": '"text"', "too deep": "[" * 200_000,
         "entry is not an object": {a12.TOKEN: "text"},
+        "a list below principals": {"principals": [a12.entry()]},
         "misspelled field": {a12.TOKEN: a12.entry(
             namespaces=None, namespace=[a12.NAMESPACE])},
         "no host": {a12.TOKEN: a12.entry(host=None)},
@@ -215,7 +218,8 @@ def test_a_map_that_the_hub_refuses_is_unavailable():
         with a12.hub(root, str(tokens)) as hub:
             for name, value in refused.items():
                 a12.write_map(tokens, value)
-                assert _state(tokens) == "unavailable", name
+                state = _state(tokens)
+                assert state == "unavailable", (name, state)
                 try:
                     hub.auth._parse_principal_map(
                         tokens.read_text(encoding="utf-8"), "probe")
@@ -231,6 +235,7 @@ def test_a_map_that_the_hub_loads_is_usable():
     names = ["  project:%s%02d " % ("b" * 238, n) for n in range(32)]
     accepted = {
         "plain": GOOD_MAP,
+        "a token with the text principals": {"principals": a12.entry()},
         "no scope and no capabilities": {a12.TOKEN: a12.entry(
             namespaces=None, capabilities=None)},
         "null scope and capabilities": json.dumps({a12.TOKEN: {
@@ -259,7 +264,8 @@ def test_a_map_that_the_hub_loads_is_usable():
 def test_an_unreadable_file_is_unavailable():
     with a12.scratch() as root:
         tokens = Path(root) / "tokens.json"
-        assert _state(tokens) == "unavailable", "missing"
+        state = _state(tokens)
+        assert state == "unavailable", ("missing", state)
         assert _state(root) == "unavailable", "a directory"
         tokens.write_bytes(json.dumps(GOOD_MAP).encode("utf-8") + b"\xff")
         assert _state(tokens) == "unavailable", "not UTF-8"
@@ -271,6 +277,17 @@ def test_an_unreadable_file_is_unavailable():
             os.mkfifo(pipe)
             assert _state(pipe) == "unavailable", "a pipe must not block"
         assert ops.principal_lookup_from_env({}) is None, "no map is configured"
+
+
+def test_an_account_without_a_home_can_use_an_absolute_path():
+    """A service account can have no home directory."""
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        with patch.dict(sys.modules), patch.object(
+                Path, "home", side_effect=RuntimeError("a12: no home")):
+            sys.modules.pop("doctor", None)  # its import must run here
+            assert _state(tokens) == "usable"
 
 
 if __name__ == "__main__":

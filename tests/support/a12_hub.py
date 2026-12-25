@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,6 +219,8 @@ def run_module(namespace):
             try:
                 function()
                 print("PASS", name)
+            except unittest.SkipTest as exc:
+                print("SKIP", name, exc)
             except Exception as exc:  # noqa: BLE001 - report all of them
                 failed += 1
                 print("FAIL", name, type(exc).__name__, exc)

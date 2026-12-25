@@ -11,9 +11,13 @@ call.
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import asyncio
+import importlib.util
 import json
+import os
+import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -105,13 +109,53 @@ class Client:
         return self.data / "queue" / "hub-tools.json"
 
 
-def _postgres_hello(root):
-    """What the real hub answers when its authority is PostgreSQL."""
+def _tokens(root):
     tokens = Path(root) / "tokens.json"
     a12.write_map(tokens, {a12.TOKEN: a12.entry()})
-    with a12.hub(root, str(tokens), postgres=object()) as hub:
-        assert "apply_ops" not in hub.tools
+    return tokens
+
+
+def _hub_hello(root, *, postgres):
+    """What the hub code answers. Only the SDK around it is replaced."""
+    with a12.hub(root, str(_tokens(root)), postgres=postgres) as hub:
+        assert ("apply_ops" in hub.tools) is (postgres is None)
         return asyncio.run(hub.tools["hello"]())
+
+
+def _postgres_hello(root):
+    return _hub_hello(root, postgres=object())
+
+
+_SDK_HELLO = """
+import asyncio, json, sys
+sys.path[:0] = sys.argv[1:]
+import mcp_server
+server = mcp_server.build_server(host="127.0.0.1", port=0, use_tls=False)
+answer = asyncio.run(server._tool_manager.call_tool("hello", {}, context=None))
+print(json.dumps(answer))
+"""
+
+
+def _sqlite_hello_of_the_real_sdk(root):
+    data = Path(root) / "hub-data"
+    data.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", _SDK_HELLO, str(a12.SERVER_DIR),
+         str(a12.SCRIPTS_DIR)],
+        env=a12.clean_env(
+            root, ZMEM_HOME=a12.REPO_ROOT, ZMEM_STORE=data / "store.sqlite",
+            ZMEM_DATA=data, ZMEM_MCP_TOKENS_FILE=_tokens(root)),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120)
+    assert result.returncode == 0, result.stderr[-1500:]
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+def _assert_offered(root, hello):
+    client = Client(root, hello)
+    _assert_queued(client, WRITES["update"], 1)
+    cached = json.loads(client.cache().read_text(encoding="utf-8"))
+    assert cached["apply_ops"] is True, cached
 
 
 def _assert_refused(client, name, command):
@@ -149,6 +193,29 @@ def test_offline_write_still_queues():
             assert receipt["ok"] is True and receipt["result"] == "queued"
             assert [row["status"] for row in client.queued()] == (
                 ["pending"] * count)
+
+
+def test_a_sqlite_hub_offers_the_tool():
+    with a12.scratch() as root:
+        _assert_offered(root, _hub_hello(root, postgres=None))
+
+
+def test_a_sqlite_hub_with_the_real_sdk_offers_the_tool():
+    if importlib.util.find_spec("mcp") is None:
+        raise unittest.SkipTest("the 'mcp' package is not installed")
+    with a12.scratch() as root:
+        _assert_offered(root, _sqlite_hello_of_the_real_sdk(root))
+
+
+def test_a_refusal_keeps_the_queue_folder_private():
+    if os.name == "nt":
+        raise unittest.SkipTest("POSIX file modes")
+    with a12.scratch() as root:
+        client = Client(root, _without_apply_ops())
+        _assert_refused(client, "update", WRITES["update"])
+        modes = [path.stat().st_mode & 0o777
+                 for path in (client.cache().parent, client.cache())]
+        assert modes == [0o700, 0o600], [oct(mode) for mode in modes]
 
 
 def test_add_and_ops_enqueue_are_refused():
@@ -190,7 +257,10 @@ def test_the_cached_answer_ends():
             client.cache().write_text(json.dumps(cached), encoding="utf-8")
             _assert_queued(client, WRITES["update"], count)
             assert len(client.calls()) == count + 1
-        for count, text in enumerate(("{half", "[]", "[" * 5000), 4):
+        damaged = [json.dumps({**cached, **change}) for change in (
+            {"asked_at": 10 ** 400}, {"asked_at": None}, {"apply_ops": []})]
+        for count, text in enumerate(
+                ("{half", "[]", "[" * 5000, *damaged), 4):
             client.cache().write_text(text, encoding="utf-8")
             _assert_queued(client, WRITES["update"], count)
             assert len(client.calls()) == count + 1
