@@ -755,6 +755,8 @@ def _cmd_apply_ops(conn, args) -> int:
         for receipt in result["receipts"]:
             _sys.stderr.write(
                 "[zmem] apply-ops: {op_id} {op} -> {status}".format(**receipt)
+                + "".join(f" [{code}]"
+                          for code in receipt.get("warning_codes", ()))
                 + "\n")
     return 0
 
