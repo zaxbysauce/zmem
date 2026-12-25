@@ -1131,6 +1131,9 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
                         created_new=bool(created_new))
 
+    if kind == "supersede" and "content" in args:
+        return _receipt(op_id, kind, "rejected", error="bad_op")
+
     reason = args.get("reason") or ""
     if kind == "invalidate" and not str(reason).strip():
         return _receipt(op_id, kind, "rejected", error="store_refused")
