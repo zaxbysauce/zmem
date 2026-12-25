@@ -42,13 +42,13 @@ def _found(root: Path, project: Path) -> set:
 
 
 def test_non_alphanumeric_characters():
-    for raw in ("/home/u/my.app/web", "/home/u/my_app/web",
-                "/home/u/my app/web"):
+    for raw in ("/srv/u/my.app/web", "/srv/u/my_app/web",
+                "/srv/u/my app/web"):
         candidates = hm.project_folder_candidates(raw)
         assert _claude_name(raw) in candidates, candidates
     if sys.platform.startswith("linux"):
-        assert "-home-u-my-app-web" in hm.project_folder_candidates(
-            "/home/u/my.app/web")
+        assert "-srv-u-my-app-web" in hm.project_folder_candidates(
+            "/srv/u/my.app/web")
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "my.app_one two"
         project.mkdir()
@@ -64,7 +64,7 @@ def test_plain_path():
         canonical = hm.encode_project_folder(str(project))
         assert canonical in hm.project_folder_candidates(str(project))
     if sys.platform.startswith("linux"):
-        assert hm.project_folder_candidates("/home/u/web") == ["-home-u-web"]
+        assert hm.project_folder_candidates("/srv/u/web") == ["-srv-u-web"]
 
 
 def test_other_project_is_not_read():

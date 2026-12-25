@@ -394,7 +394,7 @@ def _cc_windows_variant(canonical: str):
 
 def _claude_folder_name(path_text: str) -> str:
     """Claude Code's on-disk folder name: every character that is not an ASCII
-    letter or digit becomes ``-`` (``/home/u/my.app`` -> ``-home-u-my-app``)."""
+    letter or digit becomes ``-`` (``/srv/u/my.app`` -> ``-srv-u-my-app``)."""
     return re.sub(r"[^A-Za-z0-9]", "-", path_text)
 
 
