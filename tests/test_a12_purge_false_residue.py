@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import ast
 import json
 import re
 import shutil
@@ -80,6 +81,26 @@ def test_schema_word():
         box.add("an unrelated note")
         result = box.purge(target)
         assert result.returncode == 0, result.stderr
+
+
+def test_every_fixed_store_key_is_known():
+    """A key that this client writes is a store word, not a copy."""
+    in_sql = re.compile(r"(?:INTO meta\s*\([^)]*\)\s*VALUES\s*\(\s*"
+                        r"|FROM meta WHERE key ?= ?)'(\w+)'")
+    in_name = re.compile(
+        r"^(?:SCHEMA_VERSION_KEY|GENERATION_KEY|INCARNATION_KEY|SPACE_KEY"
+        r"|BYTES_KEY|_RECEIPT_FLOOR|_CONTENT_NORM_\w+) = \"(\w+)\"", re.M)
+    written = set()
+    for path in SCRIPTS.rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        written.update(in_sql.findall(source), in_name.findall(source))
+    source = (SCRIPTS / "storelib" / "purge.py").read_text(encoding="utf-8")
+    (known,) = [ast.literal_eval(node.value.args[0])
+                for node in ast.parse(source).body
+                if isinstance(node, ast.Assign)
+                and node.targets[0].id == "_FIXED_META_KEYS"]
+    assert {"ns_migration_v5", "store_incarnation"} <= written, written
+    assert written <= known, written - known
 
 
 def test_type_of_live_row():
@@ -355,6 +376,7 @@ def test_edited_procedure_is_reported():
         (line,) = [line for line in first.stdout.splitlines()
                    if "WARNING -" in line]
         assert "installed procedure" in line and skill.name in line, line
+        assert "still installed and active" in line, line
         assert "clean" not in first.stdout, first.stdout
         assert holds(skill / "SKILL.md", "zebraquux"), "it is kept"
         # A retry does not know the text, so it cannot check the name.
@@ -374,6 +396,21 @@ def test_edited_procedure_name_never_echoes_the_text():
         assert result.returncode == 5, result.stderr  # a table has the path
         assert "installed procedure" in result.stderr, result.stderr
         assert "zebraquux" not in (result.stdout + result.stderr).lower()
+
+
+def test_retry_reaches_the_procedures_of_an_older_version():
+    """The operator types one id; the first run removed two."""
+    with purge_store() as box:
+        first = box.add(TARGET)
+        second = box.update(first, "The marzipane replacement checklist")
+        root = box.root / "skills"
+        root.mkdir()
+        _installed_procedure(box, first, root.resolve() / "gone", "{broken")
+        for attempt in ("first", "retry"):
+            result = box.purge(second)
+            assert result.returncode == 6, (attempt, result.stderr)
+            assert "installed procedures of " + first in result.stderr, (
+                attempt, result.stderr)
 
 
 def test_failed_word_list_is_reported():
@@ -469,7 +506,8 @@ def test_bad_files_do_not_stop_the_others():
 
 def test_backup_that_another_process_deletes():
     """No copy is left there, so it is no failure, and purge must not put an
-    empty store in its place. A left WAL can still hold the text."""
+    empty store in its place. But it can be moved: that is a warning. A left
+    WAL can still hold the text."""
     for step in ("_alias_target", "compact_and_verify", "_byte_hits"):
         for leftover in ("", "-wal"):
             with purge_store() as box:
@@ -494,6 +532,10 @@ def test_backup_that_another_process_deletes():
                 assert ("gone store-1.sqlite" in output) != bool(leftover), (
                     step, leftover, output)
                 assert "store-1.sqlite" in output, (step, leftover, output)
+                if not leftover:
+                    assert "WARNING - 1 snapshot(s) disappeared" in output, (
+                        step, output)
+                    assert "clean" not in result.stdout, (step, output)
                 assert not gone.exists(), (step, leftover)
                 assert not holds(other, "zebraquux"), (step, leftover)
 

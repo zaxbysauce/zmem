@@ -120,6 +120,10 @@ CASES = {
                  sql("INSERT OR REPLACE INTO meta VALUES "
                      "('last_successful_index', '1')"), 5, 0,
                  "a fixed key of the store"),
+    "migration_key": ("The zebraquux migration checklist",
+                      sql("INSERT OR REPLACE INTO meta VALUES "
+                          "('ns_migration_v5', '{}')"), 5, 0,
+                      "a fixed key of the store"),
     "sidecar_field": ("The zebraquux citation checklist",
                       sidecar({"citations": []}), 5, 0,
                       "a field name of the delivery files"),
@@ -277,6 +281,7 @@ CASES = {
 EXCUSED = {
     "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
     "entity_name", "namespace", "row_type", "schema_word", "meta_key",
+    "migration_key",
     "sidecar_field", "date_in_text", "backup_word", "singular_and_plural",
     "word_and_namespace", "namespace_pair", "meta_key_pair",
     "words_in_two_rows"}
