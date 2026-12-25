@@ -1926,6 +1926,10 @@ def _legacy_unscoped_flag(namespace: Optional[str]) -> list[str]:
 _PROMPT_TS_MAX = 64
 
 
+def _query_args(query: str) -> list[str]:
+    return ["--query=" + query] if query.startswith("-") else ["--query", query]
+
+
 def _valid_prompt_timestamp(value: object) -> Optional[str]:
     if not isinstance(value, str):
         return None
@@ -3177,9 +3181,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("recall: dropping invalid prompt_timestamp")
         n = min(_clamp_limit(limit), _HARD_LIMIT_MAX - _LINK_BUDGET_RESERVED)
+        query_args = _query_args(q[:_MAX_QUERY_CHARS])
         args = [
             "recall",
-            "--query", q[:_MAX_QUERY_CHARS],
+            *query_args,
             "--limit", str(n),
             "--global-limit", "3",
             "--json",
@@ -3187,7 +3192,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if diagnostics:
             args.append("--diagnostics")
         if _include_global_allowed(caller=caller):
-            args.insert(3, "--include-global")
+            args.insert(1 + len(query_args), "--include-global")
         args += _namespace_flag(namespace)
         args += _legacy_unscoped_flag(namespace)
         if prompt_ts:
@@ -3731,9 +3736,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("search: dropping invalid prompt_timestamp")
         n = _clamp_limit(limit)
+        query_args = _query_args(q[:_MAX_QUERY_CHARS])
         args = [
             "recall",
-            "--query", q[:_MAX_QUERY_CHARS],
+            *query_args,
             "--limit", str(n),
             "--global-limit", "3",
             "--no-hybrid",
@@ -3747,7 +3753,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--json",
         ]
         if _include_global_allowed():
-            args.insert(3, "--include-global")
+            args.insert(1 + len(query_args), "--include-global")
         args += _namespace_flag(namespace)
         args += _legacy_unscoped_flag(namespace)
         if prompt_ts:
@@ -4479,11 +4485,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if denied:
             return denied
         safe_query = (query or "").strip()[:_MAX_QUERY_CHARS]
-        query_arg = (["--query=" + safe_query] if safe_query.startswith("-")
-                     else ["--query", safe_query])
         args = [
             "prefetch",
-            *query_arg,
+            *_query_args(safe_query),
             "--namespace", namespace,
             "--session-id", session_id,
             "--moment", moment,

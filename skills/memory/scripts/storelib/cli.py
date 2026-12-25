@@ -58,6 +58,7 @@ from storelib.promote import promote_memory
 from storelib.recall import (_reembed, cross_project_surface_enabled,
                              explain_recall, get_memory, list_memory,
                              recall_memory, recent_memory, stats)
+from storelib import fts_maintenance
 from storelib.retain import (RETAIN_HOSTS, _retention_enabled,
                              extract_candidates, normalize_host_payload,
                              write_candidates)
@@ -5184,6 +5185,28 @@ def main():
 
     _add_parser("rebuild-fts", help="rebuild the FTS5 index from scratch")
 
+    p_fts_maintenance = _add_parser(
+        "fts-maintenance", help="preview, merge, or inspect the FTS5 index")
+    fts_mode = p_fts_maintenance.add_mutually_exclusive_group(required=True)
+    fts_mode.add_argument("--preview", action="store_true",
+                          help="report FTS state without writing")
+    fts_mode.add_argument("--confirm", action="store_true",
+                          help="run one bounded FTS5 merge slice")
+    fts_mode.add_argument("--status", action="store_true",
+                          help="report structural FTS convergence")
+    p_fts_maintenance.add_argument("--budget-pages", type=int,
+                                   help="approximate page budget for one merge slice")
+    p_fts_maintenance.add_argument("--json", action="store_true",
+                                   help="emit a machine-readable result")
+    # PC-fix (CF-9, CI census): NO set_defaults(no_auto_rekey=True) here —
+    # argparse's set_defaults mutates the matched ACTION object's default,
+    # and the --no-auto-rekey action is SHARED across every subcommand via
+    # the rekey parent parser, so a set_defaults here flipped stats (and
+    # every other subcommand) to no_auto_rekey=True and silently disabled
+    # the near-miss auto-rekey (test_auto_rekey CI census failure). The
+    # fts-maintenance handler early-dispatches and exits before the
+    # auto-rekey site, so the exemption is unnecessary.
+
     # Issue #63, 8.3: reembed grew flags. Flagless remains the legacy backfill
     # with byte-identical behavior; --all is the operator-grade rebuild.
     p_reembed = _add_parser(
@@ -6749,6 +6772,71 @@ def main():
             if check_handle is not None:
                 check_handle.close()
 
+    if args.cmd == "fts-maintenance":
+        if not getattr(args, "json", False):
+            ap.error("fts-maintenance requires --json")
+        fts_mode_name = ("preview" if args.preview else
+                         "status" if args.status else "merge")
+        lease = None
+        handle = None
+        conn_fts = None
+        try:
+            if args.confirm:
+                if args.budget_pages is None:
+                    raise ValueError("--confirm requires --budget-pages N")
+                if args.budget_pages <= 0:
+                    raise ValueError("--budget-pages must be a positive integer")
+            elif args.budget_pages is not None:
+                raise ValueError("--budget-pages is only valid with --confirm")
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            if args.confirm:
+                _wait_for_maintenance_clear("fts-maintenance")
+                lease = _acquire_writer_lease("fts-maintenance")
+                conn_fts = _connect_existing_store()
+            else:
+                handle = open_readonly_snapshot(
+                    STORE_PATH, pin_snapshot=True, copy_quiet_wal=True)
+                conn_fts = handle.conn
+                # Pin one coherent WAL-aware view before schema compatibility
+                # and FTS accounting issue their separate read statements.
+                conn_fts.execute("BEGIN DEFERRED")
+            assert_store_schema_compatible(conn_fts, STORE_PATH)
+            if args.preview:
+                payload = fts_maintenance.preview(conn_fts)
+            elif args.status:
+                payload = fts_maintenance.status(conn_fts)
+            else:
+                payload = fts_maintenance.merge_slice(
+                    conn_fts, args.budget_pages)
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False))
+            sys.exit(0)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            if args.confirm and _setup_sqlite_reason(exc) == "store_busy":
+                print(json.dumps({
+                    "ok": True, "mode": "merge", "budget_pages": args.budget_pages,
+                    "elapsed_ms": 0, "active_index_bytes_before": 0,
+                    "active_index_bytes_after": 0, "merge_changes": 0,
+                    "work_remaining": "unknown",
+                    "next_action": "Yield while the store is locked, then retry the same budget.",
+                    "busy": True,
+                }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+                sys.exit(0)
+            print(json.dumps({
+                "ok": False, "mode": fts_mode_name, "error": str(exc),
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            sys.exit(2)
+        finally:
+            # RF-4 (reviewer): the readonly path's handle owns conn_fts
+            # (ReadOnlyHandle.close closes the same connection) — close the
+            # handle once; close the raw conn only on the confirm path.
+            if handle is not None:
+                handle.close()
+            elif conn_fts is not None:
+                conn_fts.close()
+            _release_writer_lease(lease)
+
     # Issue #137: --llm-local drives the maintenance action adapter and has no
     # meaning without --belief-heads; refused at parse time, before any
     # maintenance lock or store work.
@@ -7859,7 +7947,7 @@ def main():
             raise
 
     if (
-        args.cmd in {"add", "supersede", "invalidate", "update", "rebuild-fts", "ingest-jsonl",
+        args.cmd in {"add", "supersede", "invalidate", "update", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
         "apply-ops",
                      "capture-training-delivery", "capture-training-acknowledge",
                      "capture-training-completion", "capture-training-review",

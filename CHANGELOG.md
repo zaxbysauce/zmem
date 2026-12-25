@@ -379,6 +379,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- Set `ZMEM_RECALL_NARROW=1` to try scoped recall with a narrow candidate
+  projection, batched embedding reads, and request-scoped decode reuse. Recall
+  uses the wide path by default.
+- `store.py fts-maintenance --preview|--confirm|--status --json` provides
+  read-only FTS state inspection and resumable, page-budgeted merge slices.
+
 - `reembed --check --json` answers a structured, machine-readable census from
   one read-only snapshot (#609): per-category counts with up to ten sorted
   example IDs (active rows, rows without blobs, embedded IDs missing index
@@ -394,6 +400,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- DeepSeek supersede with replacement text now stores a successor. Older queued
+  raw supersede operations that include content are rejected with `bad_op`,
+  leaving the target memory live. (#707)
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
