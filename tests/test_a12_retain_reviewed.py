@@ -99,6 +99,24 @@ def test_outcome_keeps_one_id_as_the_group_changes():
     assert _queue(scratch) == []
 
 
+def test_pending_outcome_follows_its_group():
+    scratch = _scratch()
+    _retain(scratch, _error_rows(range(1, 3)))
+    first = _queue(scratch)[0]
+    _retain(scratch, _error_rows(range(1, 31)))
+    [grown] = _queue(scratch)
+    assert grown["id"] == first["id"]
+    assert grown["occurrences"] == 30, grown
+    assert grown["review_priority"] > first["review_priority"], grown
+    assert len(grown["evidence_ids"]) == 20, grown
+    assert "err-30" in grown["evidence_ids"], grown
+    # A shrunken window must not walk the record back.
+    _retain(scratch, _error_rows(range(29, 31)))
+    [kept] = _queue(scratch)
+    assert (kept["occurrences"], kept["review_priority"]) == (
+        30, grown["review_priority"]), kept
+
+
 def test_handled_record_is_bounded():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))

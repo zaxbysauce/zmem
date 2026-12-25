@@ -38,6 +38,10 @@ const session = spec.mode === "fallback"
       snapshotEvents: (from = 0) => events.slice(from) }
   : { header: {}, snapshotEvents: () => events,
       ownEvents: () => events.slice(spec.inherited) };
+if (spec.failure) {
+  handlers["tools/result"]({ agent: { id: "s-wiring" } },
+    { isError: true, error: { message: spec.failure } });
+}
 const abort = new AbortController();
 if (spec.abort) abort.abort();
 await handlers["agent/turn-stopping"]({
@@ -96,10 +100,12 @@ def _node(script, env, stdin=""):
         timeout=60, check=False)
 
 
-def _stop_turn(scratch, env, events, *, inherited=0, mode="own", abort=False):
+def _stop_turn(scratch, env, events, *, inherited=0, mode="own", abort=False,
+               failure=""):
     result = _node(_DRIVER, env, json.dumps({
         "plugin": str(scratch / "plugin"), "events": events,
-        "inherited": inherited, "mode": mode, "abort": abort}))
+        "inherited": inherited, "mode": mode, "abort": abort,
+        "failure": failure}))
     assert result.returncode == 0, result.stderr
 
 
@@ -148,6 +154,68 @@ def test_unresolved_namespace_skips_with_a_reason():
     state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
     assert state["lastRetainResult"]["reason"] == "namespace_unresolved", state
     assert list((scratch / "data").glob("queue/*.json")) == []
+
+
+def test_oversized_record_is_counted_not_called_unreadable():
+    if _skip():
+        return
+    scratch = _scratch()
+    env = _env(scratch, ZMEM_NAMESPACE="project:big")
+    _stop_turn(scratch, env,
+               [_event(1, "Remember: " + "x" * (2 * 1024 * 1024))])
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    result = state["lastRetainResult"]
+    assert result["reason"] == "records_too_large", result
+    assert result["dropped"] == 1, result
+
+
+def _driver(scratch, env, namespace, cwd=""):
+    """The retention driver with one DeepSeek correction on stdin."""
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8",
+         str(REPO_ROOT / "hooks" / "lib" / "zmem-retain-process.py"),
+         "--host", "deepseek", "--session", "s", "--namespace", namespace,
+         "--cwd", cwd, "--transcript", "-"],
+        input=json.dumps({"messages": [_event(1, CORRECTION)]}),
+        capture_output=True, text=True, encoding="utf-8", env=env,
+        timeout=60, check=False)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_driver_trims_the_namespace():
+    scratch = _scratch()
+    env = _env(scratch)
+    assert _driver(scratch, env, "  project:padded ")["count"] == 1
+    assert _queued(env, "project:padded") == [CORRECTION]
+
+
+def test_driver_refuses_user_global_when_git_fails():
+    scratch = _scratch()
+    no_git = scratch / "empty-path"
+    no_git.mkdir()
+    env = _env(scratch)
+    result = _driver(scratch, dict(env, PATH=str(no_git)), "",
+                     str(scratch / "project"))
+    assert result["reason"] == "namespace_unresolved", result
+    assert _queued(env, "user:global") == []
+
+
+def test_nudge_reflect_does_not_retain_again():
+    if _skip():
+        return
+    scratch = _scratch()
+    transcript = scratch / "transcript.jsonl"
+    transcript.write_text(json.dumps(_event(9, CORRECTION)) + "\n",
+                          encoding="utf-8")
+    env = _env(scratch, ZMEM_NAMESPACE="project:nudge",
+               ZMEM_TRANSCRIPT=str(transcript))
+    _stop_turn(scratch, env, [],
+               failure="connection refused while running the probe")
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["reflectHookRan"] is True, state
+    queued = _queued(env, "project:nudge")
+    assert queued and CORRECTION not in queued, queued
 
 
 def test_fork_offers_only_its_own_events():
