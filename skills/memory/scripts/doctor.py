@@ -6940,11 +6940,12 @@ def _check_fleet_snapshot_age(resolved_store: Path,
     if state == "incomplete":
         return _check("fleet-snapshot-age", "warn",
                       "Incomplete snapshot pair (exactly one of "
-                      "snapshot.sqlite / snapshot.meta.json present).")
+                      "snapshot.sqlite / snapshot.meta.json present)."
+                      + note, **failed)
     if state == "corrupt":
         return _check("fleet-snapshot-age", "warn",
                       "snapshot.meta.json is unparseable or carries "
-                      "non-numeric timestamps.")
+                      "non-numeric timestamps." + note, **failed)
     details = {
         "revision": meta.get("snapshot_revision"),
         "age_s": int(now - float(meta["issued_at"])),
