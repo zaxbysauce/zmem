@@ -63,22 +63,26 @@ def _empty_checkpoint(transcript: Path, session: str) -> dict:
 def _progress_fields(state: dict) -> dict:
     """The optional checkpoint fields, validated; absent when empty.
 
-    ``pending`` counts error types still below ``--min-count``. ``offered``
-    holds hashes of corrections already offered from a transcript whose offset
-    is held back because ``--limit`` cut some. Neither stores transcript text.
+    ``pending`` counts error types still below ``--min-count``. A transcript
+    whose offset is held back because ``--limit`` cut some also has
+    ``offered`` (hashes of corrections already offered) and ``counted`` (errors
+    of each type already part of an offered pattern). None stores transcript
+    text.
     """
     fields: dict = {}
-    pending = state.get("pending")
-    if isinstance(pending, dict):
+    for name in ("pending", "counted"):
+        stored = state.get(name)
+        if not isinstance(stored, dict):
+            continue
         counts = {
             key: min(value, MAX_PENDING_COUNT)
-            for key, value in pending.items()
+            for key, value in stored.items()
             if re.fullmatch(r"[a-z0-9_]{1,64}", str(key))
             and isinstance(value, int) and not isinstance(value, bool)
             and value > 0
         }
         if counts:
-            fields["pending"] = counts
+            fields[name] = counts
     offered = state.get("offered")
     if isinstance(offered, list):
         hashes = [h for h in offered
@@ -199,6 +203,11 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
         "resume_offset": start,
         "resume_sha256": hashlib.sha256(data[:start]).hexdigest(),
     }
+    # "counted" describes exactly the window that starts at the stored offset.
+    if offset and start == offset:
+        counted = _progress_fields(checkpoint).get("counted")
+        if counted:
+            next_state["counted"] = counted
     # Stored counts stay valid only while nothing they counted is read again.
     if resumed and start >= resumed:
         kept = _progress_fields(checkpoint).get("pending")
@@ -393,10 +402,14 @@ def _names_another_project(transcript: Path, folder: str, project: str) -> bool:
                 try:
                     record = json.loads(line.decode("utf-8"))
                     cwd = record.get("cwd") if isinstance(record, dict) else None
-                    if (not isinstance(cwd, str) or os.path.normcase(
-                            _claude_folder_name(cwd)) != wanted):
+                    if not isinstance(cwd, str):
                         continue
-                    if os.path.normcase(os.path.realpath(cwd)) == project:
+                    real = os.path.realpath(cwd)
+                    if wanted not in (
+                            os.path.normcase(_claude_folder_name(cwd)),
+                            os.path.normcase(_claude_folder_name(real))):
+                        continue
+                    if os.path.normcase(real) == project:
                         return False
                     another = True
                 except (ValueError, RecursionError):

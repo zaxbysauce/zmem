@@ -1843,6 +1843,18 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                 "project_folder": folder,
                 "suggested_guideline": guideline,
             })
+        # A held transcript is read again: leave out the errors that were
+        # already part of an offered pattern.
+        counted = next_checkpoint.pop("counted", {})
+        window = Counter(e["error_type"] for e in file_errors)
+        skip = Counter(counted)
+        fresh = []
+        for e in file_errors:
+            if skip[e["error_type"]] > 0:
+                skip[e["error_type"]] -= 1
+            else:
+                fresh.append(e)
+        file_errors = fresh
         errors.extend(file_errors)
         carried = next_checkpoint.get("pending", {})
         for etype, count in carried.items():
@@ -1857,6 +1869,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                      for c in file_corrections} - {""},
             "carried": carried,
             "new": Counter(e["error_type"] for e in file_errors),
+            "window": window, "counted": counted,
         })
         if queue and (file_corrections or file_errors):
             check_origin(path, folder)
@@ -1965,7 +1978,10 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     state = dict(
                         state, offset=state["resume_offset"],
                         prefix_sha256=state["resume_sha256"],
-                        offered=sorted(p["offered"] | (p["keys"] - cut_here)))
+                        offered=sorted(p["offered"] | (p["keys"] - cut_here)),
+                        counted=dict(p["counted"], **{
+                            etype: n for etype, n in p["window"].items()
+                            if (folder, etype) in emitted}))
                 else:
                     counts.update(p["new"])
                 state["pending"] = {

@@ -84,8 +84,27 @@ def test_other_project_is_not_read():
         assert _found(root, dashed) == common | {"dashed.jsonl"}
 
 
+def test_cwd_recorded_through_a_link():
+    """The recorded cwd may be a symlinked (or short) form of the project."""
+    with tempfile.TemporaryDirectory() as tmp:
+        real = Path(tmp) / "real"
+        for name in ("a.b", "a-b"):
+            (real / name).mkdir(parents=True)
+        link = Path(tmp) / "link"
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return  # no symlink right on this machine
+        root = Path(tmp) / "projects"
+        folder = root / _claude_name(real / "a.b")
+        _transcript(folder, "dotted.jsonl", link / "a.b")
+        _transcript(folder, "dashed.jsonl", link / "a-b")
+        assert _found(root, real / "a.b") == {"dotted.jsonl"}
+
+
 if __name__ == "__main__":
     test_non_alphanumeric_characters()
     test_plain_path()
     test_other_project_is_not_read()
-    print("ok: 3 tests")
+    test_cwd_recorded_through_a_link()
+    print("ok: 4 tests")

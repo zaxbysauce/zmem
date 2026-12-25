@@ -125,6 +125,33 @@ def test_limit_moves_on_after_review():
         assert b.checkpoint()["pending"] == {"connection_refused": 1}
 
 
+def test_held_transcript_offers_a_pattern_once():
+    with box() as b:
+        b.append(b"".join(b.user(text) for text in CORRECTIONS)
+                 + b.error("t1") + b.error("t2"))
+        seen = []
+        patterns = 0
+
+        def run():
+            nonlocal patterns
+            patterns += len(b.mine("--limit", "1")["error_patterns"])
+            seen.extend(m for m in b.queued() if m in CORRECTIONS)
+            b.review()
+
+        run()
+        run()
+        assert patterns == 1, patterns
+        # Errors appended while the transcript is still held are offered.
+        b.append(b.error("t3") + b.error("t4"))
+        run()
+        assert patterns == 2, patterns
+        run()
+        run()
+        assert patterns == 2, patterns
+        assert sorted(seen) == sorted(CORRECTIONS), seen
+        assert "counted" not in b.checkpoint()
+
+
 def test_half_written_line():
     with box() as b:
         # The cut also falls inside the two bytes of the e-acute.
