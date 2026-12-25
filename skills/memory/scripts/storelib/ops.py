@@ -15,6 +15,8 @@ revision 2 in the trace):
   ``committed | rejected | duplicate | blocked``. A dedup FOLD is
   ``committed`` + ``deduped: true``; ``duplicate`` is ONLY the replay of an
   already-committed op_id.
+  ``procedure_retirement_error`` is added only when a committed change could
+  not retire an installed procedure built on it (#726).
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
   writes NOTHING (frozen C2 pins the store bytes unchanged on the
   all-duplicate path).
