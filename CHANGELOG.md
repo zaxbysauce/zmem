@@ -407,8 +407,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Visible changes: a repeated-error candidate has a stable id, and any candidate
   cleared before the upgrade can return once (one still queued then can appear
   twice); `queue-list` reports a damaged or
-  unreadable queue; `queue-clear --all` deletes it and its kept copies, and an
-  unexpected `queue-clear` failure now exits 2; Codex messages without an id are
+  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
+  copies, but refuses (exit 2) one that cannot be read, and names the copies
+  that it already deleted when it stops part way; an unexpected `queue-clear`
+  failure now exits 2; Codex messages without an id are
   now read (auto-retain found nothing in real Codex rollouts before).
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
