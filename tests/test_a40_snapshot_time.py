@@ -172,6 +172,9 @@ class Client:
 
     def write_marker(self, kind, age=0.0):
         fsnap._write_backoff_marker(self.env, kind, kind)
+        self.age_marker(age)
+
+    def age_marker(self, age):
         marker = json.loads(self.marker.read_text("utf-8"))
         marker["failed_at"] -= age
         self.marker.write_text(json.dumps(marker), encoding="utf-8")
@@ -423,7 +426,7 @@ def test_failed_start_is_reported_and_not_repeated_at_every_prompt():
             details = snapshot_check(c)["details"]
             assert details["last_failure"] == "start-failed", details
             assert "EAGAIN" in details["last_failure_detail"], details
-            c.write_marker("start-failed", fsnap.WORKER_LIMIT_S + 1)
+            c.age_marker(fsnap.WORKER_LIMIT_S + 1)
             fsnap._start_refresh(c.env)
             assert len(starts) == 2, "the retry waits longer than the limit"
 
@@ -469,10 +472,12 @@ def test_relative_paths_keep_their_meaning_in_the_process():
 
 
 def test_process_does_not_bring_back_a_removed_data_dir():
-    with client(Hub()) as c:
+    hub = Hub()
+    with client(hub) as c:
         shutil.rmtree(c.data)
         c.run_worker()
         assert not c.data.exists(), "created by a late start"
+        assert hub.snapshot_calls == [], "nobody can use this download"
     if not HAS_PROC:
         return  # on Windows the open lock file keeps the directory
     for payload in (a12.make_payload(2), {"error": "too big"}):
