@@ -1984,6 +1984,9 @@ restored value again.
 - Backups and restores are first-class maintenance commands:
   `<interpreter> <store.py> backup` and `<interpreter> <store.py> restore --from <snapshot> --force`.
   Run restores when no session is actively writing.
+- Use `<interpreter> <store.py> fts-maintenance --preview --json` to inspect the
+  local SQLite full-text index. See the [FTS maintenance guide](docs/FTS-MAINTENANCE.md)
+  for bounded merge slices.
 - Review skill promotion before writing it. `promote --confirm` writes into the
   host skill surfaces and should stay a reviewed step, not an automatic one.
 - For procedures backed by repeated successful use and a counterexample,

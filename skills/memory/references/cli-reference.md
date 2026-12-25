@@ -165,6 +165,19 @@ remotely.
 
 ## Operator actions
 
+`store.py fts-maintenance --preview --json` reports FTS size, free-page,
+journal, and reader-lock information from a read-only snapshot.
+`store.py fts-maintenance --status --json` reports structural convergence.
+On a WAL store, both commands inspect a temporary private copy and leave
+the live database and its sidecars untouched.
+
+Use `store.py fts-maintenance --confirm --budget-pages N --json` with a
+positive `N` to run one bounded merge slice. The response reports pending work
+from the FTS segment structure, including after ordinary writes between
+slices. A typed store-lock conflict returns `busy: true`,
+`work_remaining: "unknown"`, and exit status 0; other runtime errors return a
+JSON error envelope and exit status 2.
+
 `store.py update` accepts exactly one of `--content TEXT`, `--content -`
 for stdin, and `--content-file FILE`. Use `--source-ref-file FILE` instead
 of `--source-ref TEXT` when passing a reference that contains shell syntax.

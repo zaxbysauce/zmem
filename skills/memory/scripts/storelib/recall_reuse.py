@@ -74,6 +74,7 @@ MAX_ENTRIES = 64
 # here fails the census guardrail.
 CONFIG_KNOBS: tuple[tuple[str, str], ...] = (
     # recall.py tiering / fusion / lanes
+    ("ZMEM_RECALL_NARROW", "recall"),
     ("ZMEM_MMR_LAMBDA", "recall"),
     ("ZMEM_TIER_SLOTS", "recall"),
     ("ZMEM_UNFOLD_TOP_K", "recall"),
@@ -221,6 +222,7 @@ def key_components(conn, call_kwargs: dict) -> dict | None:
         if not isinstance(query, str):
             return None
         options = {k: v for k, v in call_kwargs.items() if k != "_capture"}
+        from storelib.recall import _embeddings_profile_identity
         return {
             "store": _sha(store),
             "query": _sha(query),
@@ -229,6 +231,11 @@ def key_components(conn, call_kwargs: dict) -> dict | None:
             "config": _sha(_canonical(config_fingerprint())),
             "generation": _sha(_store_generation.read_mutation_generation(conn)),
             "incarnation": _sha(_store_generation.read_store_incarnation(conn)),
+            # PC-fix (AC3): the active embeddings profile is an INPUT to the
+            # result (vector ranking). A profile swap with an identical query
+            # must MISS the cache, never serve the prior profile's envelope.
+            "embed": _sha("lexical" if call_kwargs.get("hybrid") is False
+                          else _embeddings_profile_identity()),
         }
     except Exception:
         return None
