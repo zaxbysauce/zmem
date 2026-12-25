@@ -1234,8 +1234,8 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
                  "apply-ops", "--in", "-", "--json"],
-                input=payload, capture_output=True, text=True,
-                cwd=str(store_py.parent), timeout=120)
+                input=payload, capture_output=True, encoding="utf-8",
+                errors="replace", cwd=str(store_py.parent), timeout=120)
     if r.returncode != 0:
         print("[zmem] ops-flush: apply-ops failed: %s"
               % (r.stderr or "").strip()[:200], file=sys.stderr)
