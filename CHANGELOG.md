@@ -401,6 +401,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
+  the transcript archive keeps assistant content with secret shapes masked, and
+  an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
+  delivery reservation of #723 AC2 is not part of this change.
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)
