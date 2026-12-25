@@ -648,7 +648,7 @@ def test_refusal_detail_is_bounded_and_printable():
 
 
 def test_disk_error_is_not_an_invalid_payload():
-    def full_disk(src, dst, *_args):
+    def full_disk(src, dst, **_kwargs):
         if Path(dst) == c.marker:
             return os.replace(src, dst)
         raise OSError(errno.ENOSPC, "No space left", "/home/me/snapshot")
