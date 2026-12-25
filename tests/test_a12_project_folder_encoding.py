@@ -1,0 +1,91 @@
+"""Issue #728: mine-history finds the current project's folder for every path.
+
+Run: python tests/test_a12_project_folder_encoding.py
+"""
+
+from __future__ import annotations
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                       / "skills" / "memory" / "scripts"))
+import history_mining as hm  # noqa: E402
+
+
+def _claude_name(path) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "-", str(Path(path).resolve()))
+
+
+def _transcript(folder: Path, name: str, cwd=None) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    record = {"type": "user", "message": {"role": "user", "content": "hello"}}
+    if cwd is not None:
+        record["cwd"] = str(cwd)
+    path = folder / name
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    return path
+
+
+def _found(root: Path, project: Path) -> set:
+    files, missing = hm.discover_transcripts(root, project_dir=str(project))
+    assert not missing
+    return {f.name for f, _ in files}
+
+
+def test_non_alphanumeric_characters():
+    for raw in ("/home/u/my.app/web", "/home/u/my_app/web",
+                "/home/u/my app/web"):
+        candidates = hm.project_folder_candidates(raw)
+        assert _claude_name(raw) in candidates, candidates
+    if sys.platform.startswith("linux"):
+        assert "-home-u-my-app-web" in hm.project_folder_candidates(
+            "/home/u/my.app/web")
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp) / "my.app_one two"
+        project.mkdir()
+        root = Path(tmp) / "projects"
+        _transcript(root / _claude_name(project), "s.jsonl", project)
+        assert _found(root, project) == {"s.jsonl"}
+
+
+def test_plain_path():
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp) / "plain"
+        project.mkdir()
+        canonical = hm.encode_project_folder(str(project))
+        assert canonical in hm.project_folder_candidates(str(project))
+    if sys.platform.startswith("linux"):
+        assert hm.project_folder_candidates("/home/u/web") == ["-home-u-web"]
+
+
+def test_other_project_is_not_read():
+    """a.b and a-b share one folder name; each sees only its own sessions."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dotted = Path(tmp) / "a.b"
+        dashed = Path(tmp) / "a-b"
+        dotted.mkdir()
+        dashed.mkdir()
+        assert _claude_name(dotted) == _claude_name(dashed)
+        root = Path(tmp) / "projects"
+        folder = root / _claude_name(dotted)
+        _transcript(folder, "dotted.jsonl", dotted)
+        _transcript(folder, "dashed.jsonl", dashed)
+        # A transcript that does not name its project is still read.
+        _transcript(folder, "unnamed.jsonl")
+        # So is one whose working directory is somewhere else altogether.
+        _transcript(folder, "moved.jsonl", Path(tmp) / "elsewhere")
+        common = {"unnamed.jsonl", "moved.jsonl"}
+        assert _found(root, dotted) == common | {"dotted.jsonl"}
+        assert _found(root, dashed) == common | {"dashed.jsonl"}
+
+
+if __name__ == "__main__":
+    test_non_alphanumeric_characters()
+    test_plain_path()
+    test_other_project_is_not_read()
+    print("ok: 3 tests")
