@@ -353,8 +353,13 @@ def test_held_transcript_with_deleted_cwd_does_not_block_the_folder():
             gone.rmdir()
             other = b.transcript.with_name("new.jsonl")
             other.write_bytes(b.user(CORRECTIONS[2]))
+            for path in (b.data / "history-checkpoints").glob("*.json"):
+                os.utime(path, (1, 1))
             b.mine()
             assert b.queued() == [CORRECTIONS[2]], (limit, b.queued())
+            # `sweep` deletes checkpoints by age: a waiting one stays fresh.
+            for path in (b.data / "history-checkpoints").glob("*.json"):
+                assert path.stat().st_mtime > 1, (limit, path.name)
             b.review()
             checkpoints = [
                 json.loads(p.read_text(encoding="utf-8")) for p in

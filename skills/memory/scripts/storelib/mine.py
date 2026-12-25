@@ -1870,10 +1870,18 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             if namespace is not None:
                 folder_namespaces.setdefault(folder, set()).add(namespace)
             elif checkpoint.get("held"):
-                # Only this transcript waits; its checkpoint stays.
+                # Only this transcript waits. Write its checkpoint again, so
+                # that `sweep` does not delete it by age while it waits.
                 print("[zmem] mine-history: skipping held transcript with an "
                       "unresolved origin in %s; it is offered when its "
-                      "directory exists again" % folder, file=sys.stderr)
+                      "project can be resolved" % folder, file=sys.stderr)
+                try:
+                    _hm.write_suffix_checkpoint(
+                        checkpoint_root, path, session, checkpoint)
+                except (OSError, TimeoutError, ValueError) as exc:
+                    print("[zmem] mine-history: could not refresh a held "
+                          "checkpoint (%s)" % type(exc).__name__,
+                          file=sys.stderr)
                 continue
             else:
                 unresolved_folders.add(folder)
