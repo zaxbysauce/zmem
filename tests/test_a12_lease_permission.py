@@ -75,12 +75,16 @@ def test_permission_error_is_permanent(tmp_path):
 def test_update_and_ingest_name_the_folder(tmp_path):
     """The sibling commands share the same handler."""
     env = _env(tmp_path, tmp_path / "good-lease")
-    # Seed through the lexical path so no model or lease is needed.
+    home = tmp_path / "home"
+    home.mkdir()
+    # Seed with the unpatched CLI. A private home keeps any lease it takes out
+    # of the real one.
     seeded = subprocess.run(
         [sys.executable, "-X", "utf8", str(SCRIPTS / "store.py"), "add",
          "--namespace", "user:global", "--type", "fact", "--content",
          "seed row for update", "--capture-mode", "manual", "--json"],
-        env={**env, "ZMEM_EMBED_PROFILE": "fake"}, capture_output=True,
+        env={**env, "HOME": str(home), "USERPROFILE": str(home)},
+        stdin=subprocess.DEVNULL, capture_output=True,
         encoding="utf-8", errors="replace", timeout=90)
     assert seeded.returncode == 0, seeded.stderr
     memory_id = json.loads(seeded.stdout.strip().splitlines()[-1])["id"]
