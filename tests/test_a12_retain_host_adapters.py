@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -195,9 +196,16 @@ def _host_env(base, **extra):
     return env
 
 
-def _temp_base():
-    return tempfile.TemporaryDirectory(
-        prefix="zmem-a12-ns-", ignore_cleanup_errors=True)
+@contextlib.contextmanager
+def _temp_base(launcher=False):
+    with tempfile.TemporaryDirectory(
+            prefix="zmem-a12-ns-", ignore_cleanup_errors=True) as tmp:
+        yield tmp
+    # The launcher leaves detached capture writers that can still write here.
+    end = time.monotonic() + (3 if launcher else 0)
+    while time.monotonic() < end:
+        time.sleep(0.25)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 CODEX_RECORD = {"id": "c-1", "timestamp": "2026-09-10T11:00:00Z",
@@ -216,7 +224,7 @@ def test_unknown_project_is_not_filed_as_global():
     for hook, root_var, record in (
             ("session-end", "CLAUDE_PLUGIN_ROOT", claude),
             ("reflect", "PLUGIN_ROOT", CODEX_RECORD)):
-        with _temp_base() as tmp:
+        with _temp_base(launcher=True) as tmp:
             base = Path(tmp)
             project = _unknown_project(base)
             transcript = base / "transcript.jsonl"
