@@ -50,6 +50,15 @@ PERMITTED_MOMENTS = ("session_start", "user_prompt", "pretool", "subagent",
 MCP_PREFETCH_LIMIT = 5
 MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
+# The hub's recall tool silently caps ``limit`` here (50 less its link rows).
+MCP_RECALL_MAX_LIMIT = 48
+# Recall failures where the hub certainly did not search.
+RECALL_NOT_RUN = frozenset((
+    "empty-query", "mcp-package-missing", "token-file-invalid",
+    "namespace_not_allowed", "capability_denied", "principal_mismatch",
+    "authorization_denied", "protocol_incompatible",
+    "postgres-recall-unsupported",
+))
 MAX_REQUEST_BYTES = 300_000
 LOCAL_CAPTURE_TIMEOUT_S = 25
 LOCAL_CAPTURE_STDOUT_BYTES = 64 * 1024
@@ -195,6 +204,12 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
            or os.environ.get("ZMEM_REMOTE_URL", "").strip())
     if not url:
         raise ValueError("MCP transport selected without a hub URL")
+    if not query.strip():
+        return _recall_failure("empty-query", budget_tokens)
+    try:
+        transport._resolve_token(None, os.environ)
+    except transport._TokenFileInvalid:
+        return _recall_failure("token-file-invalid", budget_tokens)
     failures: list[BaseException] = []
 
     async def call(*args: object, **kwargs: object) -> object:
@@ -215,24 +230,34 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         reason = (transport._knowledge_refusal_code(failures[-1])
                   if failures else None)
         if reason is None:
-            if payload.get("reason") == transport.REASON_HUB_UNREACHABLE:
+            cause = failures[-1] if failures else None
+            if payload.get("reason") == "authorization_denied":
+                reason = "authorization_denied"
+            elif (isinstance(cause, ImportError)
+                    and str(cause.name or "").split(".")[0] == "mcp"):
+                reason = "mcp-package-missing"
+            elif str(cause) in ("deadline_exceeded", "protocol_incompatible"):
+                reason = str(cause)
+            elif payload.get("reason") == transport.REASON_HUB_UNREACHABLE:
                 reason = transport.REASON_HUB_UNREACHABLE
             elif "authority:postgresql" in (
                     client.hello().get("capabilities") or []):
                 reason = "postgres-recall-unsupported"
             else:
                 reason = "hub-recall-failed"
-        out = empty_envelope(reason, budget_tokens)
-        out["message"] = ("zmem recall did not run (%s). This does not mean "
-                          "that no memory matches." % reason)
-        return out
+        return _recall_failure(reason, budget_tokens)
     # The hub's recall tool does not budget its rows, and the tool promises
     # ``budget_tokens``. This is the only budget pass on this path.
     from storelib.inject import apply_token_budget, budget_note
 
+    usable = [row for row in rows if _usable_row(row)]
+    skipped = len(rows) - len(usable)
+    if skipped and not usable:
+        out = _recall_failure("rows-unreadable", budget_tokens)
+        out["skipped_rows"] = skipped
+        return out
     rows, tokens_used, dropped, stats = apply_token_budget(
-        [row for row in rows if isinstance(row, dict)], budget_tokens,
-        with_stats=True)
+        usable, budget_tokens, with_stats=True, legacy_injection_wire=False)
     omitted = (payload.get("omitted") or 0) + dropped
     out = empty_envelope(
         "ok" if rows else "all-omitted" if omitted else "no-match",
@@ -247,6 +272,10 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         excluded=payload.get("excluded") or [],
         arms=payload.get("arms") or {},
         injection_risk=payload.get("injection_risk") or 0)
+    if skipped:
+        out["skipped_rows"] = skipped
+    if limit > MCP_RECALL_MAX_LIMIT:
+        out["limit_applied"] = MCP_RECALL_MAX_LIMIT
     # The hub's recall tool takes only a row limit, and at least 1.
     ignored = [name for name, unused in (
         ("limit", limit == 0),
@@ -261,6 +290,36 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
             rows, "Memories returned by an explicit zmem_recall",
             budget_note=budget_note(stats) or None)
     return out
+
+
+def _recall_failure(reason: str, budget_tokens: int) -> dict:
+    """A named failure that cannot be read as "nothing found"."""
+    out = empty_envelope(reason, budget_tokens)
+    if reason in RECALL_NOT_RUN:
+        text = "zmem recall did not run (%s)."
+    elif reason == "rows-unreadable":
+        text = "zmem recall could not read the returned rows (%s)."
+    else:
+        text = "zmem recall failed (%s); the hub may or may not have searched."
+    out["message"] = (text % reason
+                      + " This does not mean that no memory matches.")
+    return out
+
+
+def _usable_row(row: object) -> bool:
+    """True when the budget and fence code can carry this hub row."""
+    from storelib.inject import apply_token_budget
+    from storelib.recall import _format_fenced_recall
+
+    if not isinstance(row, dict) or not isinstance(
+            row.get("confidence"), (int, float)):
+        return False
+    try:
+        apply_token_budget([row], 6000, legacy_injection_wire=False)
+        _format_fenced_recall([row], "probe")
+    except Exception:  # noqa: BLE001 - one bad row must not fail the recall
+        return False
+    return True
 
 
 def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
