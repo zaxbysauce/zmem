@@ -20,16 +20,38 @@ async function transform(plugin, sessionID) {
   return output.system;
 }
 
-const params = async (plugin, sessionID, agent) => {
-  await plugin["chat.params"]?.({ sessionID, agent }, {});
-};
+const turns = new Map(); // sessionID -> current user message id
+const turn = (sessionID) => turns.get(sessionID) || "u0";
+let nextReply = 0;
 
-// One model request, in the host's order.
-async function request(plugin, sessionID, agent) {
+// A request up to the network call.
+async function prepare(plugin, sessionID, agent) {
   const system = await transform(plugin, sessionID);
-  await params(plugin, sessionID, agent);
+  await plugin["chat.params"]({ sessionID, agent,
+    message: { id: turn(sessionID) } }, {});
   return system;
 }
+
+// The session's assistant message completes, with or without an error.
+async function complete(plugin, sessionID, extra = {}) {
+  nextReply += 1;
+  await plugin.event({ event: { type: "message.updated", properties: { info: {
+    id: "a" + nextReply, sessionID, role: "assistant",
+    parentID: turn(sessionID), time: { created: 1, completed: 2 },
+    ...extra } } } });
+}
+
+// One model request that succeeds. A title request creates no message.
+async function request(plugin, sessionID, agent) {
+  const system = await prepare(plugin, sessionID, agent);
+  if (agent !== "title") {
+    await complete(plugin, sessionID, agent === "compaction"
+      ? { summary: true, mode: "compaction" } : {});
+  }
+  return system;
+}
+
+const failure = { error: { name: "ApiError", data: { message: "503" } } };
 
 async function fresh(withClient = client) {
   setHub("postgres");
@@ -45,7 +67,7 @@ await check("AC1: title first, the main request still gets the line",
     assert.equal(main.length, 1, "the hook adds nothing");
     assert.match(main[0], /postgres-reservation-required/);
     assert.match(main[0], /PostgreSQL/);
-    assert.match(main[0], /title or a summary/, "a title request ignores it");
+    assert.match(main[0], /only task is to write a session title or compact/, "a title request ignores it");
     assert.deepEqual(await request(plugin, "s", "build"), [],
       "a second prompt gets no line");
     assert.equal(toasts.length, 1);
@@ -57,8 +79,10 @@ await check("AC1: title and main at the same time", async () => {
   const plugin = await fresh();
   const [, main] = await Promise.all(
     [transform(plugin, "s"), transform(plugin, "s")]);
-  await params(plugin, "s", "title");
-  await params(plugin, "s", "build");
+  await plugin["chat.params"]({ sessionID: "s", agent: "title" }, {});
+  await plugin["chat.params"](
+    { sessionID: "s", agent: "build", message: { id: "u0" } }, {});
+  await complete(plugin, "s");
   assert.equal(main.length, 1);
   assert.deepEqual(await request(plugin, "s", "build"), []);
   assert.equal(toasts.length, 1);
@@ -90,6 +114,72 @@ await check("AC1: without chat.params the line repeats three times only",
     assert.equal(lines, 3);
     assert.equal(toasts.length, 1);
   });
+
+await check("AC1: a failed request does not count as delivery", async () => {
+  const plugin = await fresh();
+  assert.equal((await request(plugin, "s", "title")).length, 1);
+  assert.equal((await prepare(plugin, "s", "build")).length, 1);
+  assert.equal((await prepare(plugin, "s", "build")).length, 1, "the retry");
+  await complete(plugin, "s");
+  assert.equal((await request(plugin, "s", "build")).length, 0);
+});
+
+await check("AC1: many retries of one turn keep the line", async () => {
+  const plugin = await fresh();
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal((await prepare(plugin, "s", "build")).length, 1, "try " + i);
+  }
+});
+
+await check("AC1: a title line and another abstention is not delivery",
+  async () => {
+    const plugin = await fresh();
+    assert.equal((await request(plugin, "s", "title")).length, 1);
+    setHub("empty");
+    assert.equal((await request(plugin, "s", "build")).length, 0);
+    setHub("postgres");
+    assert.equal((await request(plugin, "s", "build")).length, 1);
+    assert.equal((await request(plugin, "s", "build")).length, 0);
+  });
+
+await check("AC1: an aborted message does not count", async () => {
+  const plugin = await fresh();
+  assert.equal((await prepare(plugin, "s", "build")).length, 1);
+  await complete(plugin, "s", { error: { name: "MessageAbortedError",
+    data: { message: "aborted" } } });
+  turns.set("s", "u1");
+  assert.equal((await request(plugin, "s", "build")).length, 1);
+  assert.equal((await request(plugin, "s", "build")).length, 0);
+  turns.clear();
+});
+
+await check("AC1: a provider that always fails gets a bounded repeat",
+  async () => {
+    const plugin = await fresh();
+    let total = 0;
+    for (let i = 0; i < 25; i += 1) {
+      turns.set("s", "u" + i);
+      total += (await prepare(plugin, "s", "build")).length;
+      await complete(plugin, "s", failure);
+    }
+    assert.equal(total, 10);
+    turns.clear();
+  });
+
+await check("AC1: two children are told separately", async () => {
+  const plugin = await fresh();
+  for (const id of ["one", "two"]) {
+    await plugin.event({ event: { type: "session.created",
+      properties: { info: { id, parentID: "root" } } } });
+  }
+  assert.equal((await prepare(plugin, "one", "explore")).length, 1);
+  assert.equal((await prepare(plugin, "two", "explore")).length, 1);
+  await complete(plugin, "one");
+  await complete(plugin, "two", failure);
+  assert.equal((await request(plugin, "one", "explore")).length, 0);
+  assert.equal((await request(plugin, "two", "explore")).length, 1);
+  assert.equal(toasts.length, 1);
+});
 
 await check("AC1: one toast per top-level session", async () => {
   const plugin = await fresh();

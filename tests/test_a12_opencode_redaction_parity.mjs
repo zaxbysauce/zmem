@@ -33,6 +33,17 @@ const MASKED = [
   ["SSHPass\t-p\t" + PW + " scp a b"],
   ["api_key=" + PW],
   ["Authorization: Bearer " + PW + PW],
+  ["jwt eyJ" + PW.repeat(3) + "." + PW + " end"],
+  ["x-eyJ" + PW.repeat(3) + "." + PW + ".sig"],
+  ["-----BEGIN " + "PRIVATE KEY-----\n" + PW + "\n-----END "
+    + "PRIVATE KEY-----\ntail"],
+];
+// Text with no secret that both redactors mask. Accepted: the archive follows
+// the policy of redaction.py.
+const ACCEPTED_LOSS = [
+  "PASS: tests/foo.sh",
+  "http://localhost:3000/@fs/x",
+  '{"u":"http://host:8080","m":"a@b"}',
 ];
 // Both redactors leave these unchanged.
 const BENIGN = [
@@ -61,7 +72,8 @@ const BOTH_MISS = [
 ];
 
 const inputs = [...MASKED.map((r) => r[0]), ...BENIGN,
-  ...PYTHON_ONLY.map((r) => r[1]), ...BOTH_MISS.map((r) => r[1])];
+  ...PYTHON_ONLY.map((r) => r[1]), ...BOTH_MISS.map((r) => r[1]),
+  ...ACCEPTED_LOSS];
 const run = spawnSync(process.env.ZMEM_PYTHON
   || (process.platform === "win32" ? "python" : "python3"),
 ["-c", "import json, sys\n"
@@ -96,6 +108,22 @@ for (const [name, text] of BOTH_MISS) {
   await check("known gap in both: " + name, () => {
     assert.ok(python.get(text).includes(PW));
     assert.ok(js(text).includes(PW));
+  });
+}
+for (const text of ACCEPTED_LOSS) {
+  await check("accepted loss: " + JSON.stringify(text.slice(0, 24)), () => {
+    assert.equal(js(text), python.get(text));
+    assert.ok(js(text).includes(MARK), js(text));
+  });
+}
+for (const [name, unit] of [["repeated -eyJa", "-eyJa"],
+  ["PEM headers without END", "-----BEGIN " + "PRIVATE KEY-----\n"]]) {
+  await check("1 MB of " + name + " is redacted in time", () => {
+    const text = unit.repeat(Math.ceil((1 << 20) / unit.length));
+    const started = Date.now();
+    js(text);
+    const spent = Date.now() - started;
+    assert.ok(spent < 10000, spent + " ms");
   });
 }
 await check("the URL scan stays linear on adversarial input", () => {
