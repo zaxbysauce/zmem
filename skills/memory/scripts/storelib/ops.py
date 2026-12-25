@@ -111,6 +111,25 @@ def _identical_content_row(conn, namespace: str, content: str):
     return row[0]
 
 
+def _replayed_row(conn, args, content: str):
+    """The row that makes this add/capture a replay, else None.
+
+    Issue #720: a state fact with a live deadline is not a replay of a row
+    that has expired. The write path renews that row; the replay fold would
+    report ``committed`` and leave it withheld.
+    """
+    mid = _identical_content_row(conn, _effective_namespace(args), content)
+    until = args.get("inject_until")
+    if (mid is not None and args.get("expiry_class")
+            and str(args.get("type") or "") == "state"):
+        now = writelib.now_iso()
+        if writelib._expired_state_row(conn, mid, now) and (
+                not until or writelib._parse_iso_to_epoch(str(until))
+                > writelib._parse_iso_to_epoch(now)):
+            return None
+    return mid
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -488,7 +507,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                 content = _scrub(args.get("content", ""))
                 if writelib.is_blank_write_content(content):
                     continue
-                if _identical_content_row(conn, namespace, content) is not None:
+                if _replayed_row(conn, args, content) is not None:
                     continue
                 prepared[index] = writelib.prepare_add_embedding(
                     conn, content=content,
@@ -786,9 +805,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 # The fold still participates in the exactly-once
                 # bookkeeping (issue #288): record the applied_ops verdict
                 # and resolve the op's id for same-batch dependents.
-                _replay = _identical_content_row(
-                    conn, _effective_namespace(args),
-                    _scrub(str(args.get("content", ""))))
+                _replay = _replayed_row(
+                    conn, args, _scrub(str(args.get("content", ""))))
                 if _replay is not None:
                     # Feedback FB-2: a fold must never report committed while
                     # silently dropping requested expiry metadata. With
