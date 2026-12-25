@@ -140,11 +140,13 @@ def test_second_memory_of_a_capture_is_checked():
         case.conn.execute(
             "INSERT INTO episode_memory (episode_id, memory_id) VALUES ('episode-1', 'mem-1b')")
         case.conn.execute(
+            "INSERT INTO memory_evidence (memory_id, evidence_id) VALUES ('mem-1b', 'ev-1')")
+        case.conn.execute(
             "UPDATE training_capture_completion SET associated_memory_ids_json=? "
             "WHERE capture_id='cap-1'", (json.dumps(["mem-1", "mem-1b"]),))
         case.conn.commit()
         first = _export(case, "pair")
-        assert first["excluded_counts"].get("taint", 0) == 0, first
+        assert not any(first["excluded_counts"].values()), first
         case.conn.execute("UPDATE memory SET taint='untrusted_web' WHERE id='mem-1b'")
         case.conn.commit()
         with unittest.TestCase().assertRaisesRegex(
