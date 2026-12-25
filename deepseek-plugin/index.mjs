@@ -13,7 +13,8 @@ import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
 import { noteRegistryFailure } from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome } from "./capture.mjs";
-import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
+import { CAPS, boundReceipts, boundCaptureQueue, maskSecrets }
+  from "./state.mjs";
 import { noteCaptureRefusal } from "./diagnostics.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
@@ -92,7 +93,12 @@ export function plugin(ctx, config = {}) {
     // disclosed here at the state-file write site.
     if (!statePath()) return;
     try {
-      fs.writeFileSync(statePath(), JSON.stringify(state, null, 1));
+      // The backend refuses a namespace that holds a credential, but that
+      // answer comes after the first write here, or never (capture off). So
+      // every string is masked on its way to disk (issue #698).
+      fs.writeFileSync(statePath(), JSON.stringify(state,
+        (_key, value) =>
+          typeof value === "string" ? maskSecrets(value) : value, 1));
     } catch { /* fail-open observability */ }
   };
   const recordCaptureSuccess = (result) => {
@@ -332,8 +338,11 @@ export function plugin(ctx, config = {}) {
       if (!envelope) {
         state.reason = "no-envelope: code=%s out=%s err=%s".replace(
           "code=%s", "code=" + moment.raw.code)
-          .replace("out=%s", "out=" + (moment.raw.out || "").slice(0, 200))
-          .replace("err=%s", "err=" + (moment.raw.err || "").slice(0, 300));
+          // Mask before the cut: a cut token no longer matches a pattern.
+          .replace("out=%s",
+            "out=" + maskSecrets(moment.raw.out || "").slice(0, 200))
+          .replace("err=%s",
+            "err=" + maskSecrets(moment.raw.err || "").slice(0, 300));
       }
       const rendered = envelope && envelope.rendered;
       state.envelopeKeys = envelope ? Object.keys(envelope).sort() : [];
