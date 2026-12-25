@@ -63,13 +63,13 @@ class Box:
         with open(self.transcript, "ab") as handle:
             handle.write(data)
 
-    def mine(self, *extra: str, rc: int = 0) -> dict:
+    def mine(self, *extra: str, rc: int = 0, timeout: int = 60) -> dict:
         result = subprocess.run(
             [sys.executable, str(SCRIPTS / "store.py"), "mine-history",
              "--transcript-dir", str(self.root), "--all-projects", "--queue",
              "--json", *extra],
             env=self.env, capture_output=True, text=True, encoding="utf-8",
-            timeout=60)
+            timeout=timeout)
         assert result.returncode == rc, (result.returncode, result.stderr)
         return json.loads(result.stdout)
 
@@ -286,7 +286,8 @@ def test_full_queue_loses_nothing():
         seen = []
         errors = 0
         for rc in (2, 0, 0):
-            b.mine(rc=rc)
+            # Windows starts icacls for each admitted item.
+            b.mine(rc=rc, timeout=240)
             queued = b.queued()
             seen += [m for m in queued if m in texts]
             errors += sum(m not in texts for m in queued)

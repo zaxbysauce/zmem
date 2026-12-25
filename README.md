@@ -1852,7 +1852,8 @@ Notes:
   `lines_skipped`. A warning on stderr means files were seen and no turn could
   be read, so an empty result is not a clean one.
 - With `--queue --limit`, the corrections over the limit are offered by later
-  runs. An error pattern below `--min-count` is counted across runs.
+  runs. A full review queue does the same and gives exit 2. An error pattern
+  below `--min-count` is counted across runs.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
