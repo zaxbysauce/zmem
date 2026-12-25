@@ -1981,7 +1981,7 @@ def _valid_mcp_namespace(namespace: str) -> bool:
 # be both, the path wins.
 _BACKSLASH_START = r"(?:(?<![\w.\\/+*?}])|(?<=\\[nrt]))"
 _SLASH_START = r"(?:(?<![\w.\\/*<@#])|(?<=\\[nrt]))"
-_QUOTED_START = r"""(?:^|(?<=[\s"'`(=]))"""
+_QUOTED_START = r"""(?:^|(?<=[\s"'`(=[<{|@]))"""
 _NO_CODE = r"(?!x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|\d{1,3}(?![\w.]))"
 _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
     # C:\x, C:/x, C:x\y and file:/x. "Error:\n" and "port:\d+" have no drive.
@@ -1994,7 +1994,12 @@ _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
     _BACKSLASH_START + r"\\{2,}" + _NO_CODE
     + r"(?![nrtb])[A-Za-z0-9](?:\w[\w.-]*|[\w.-]*\\+\w{2})",
     _QUOTED_START + r"\\{2,}[nrtb]\w+(?!\w|\\+[nrtb](?!\w))",
+    # Two backslashes and then one: a server, not an escaped escape.
+    _BACKSLASH_START + r"\\\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[\w.-]",
     r"\\\\[.?]\\\w",
+    # A usual root directory, and a text that is one rooted name.
+    r"(?<![\w.\\/])\\+(?i:users|windows|program files|programdata|te?mp)\\",
+    r"^\s*\\+" + _NO_CODE + r"\w[\w.$~ -]+$",
     # \Users and \secret.txt. A name that starts with n, r, t or b can be an
     # escape and a word, so it needs more evidence.
     _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[^\W_]\w{2,}",
@@ -2003,19 +2008,21 @@ _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
     r"|cpp|cs|csv|db|dll|docx?|env|exe|go|h|html?|ini|java|js|json|jsx|key"
     r"|lock|log|md|mjs|pdf|pem|pfx|php|ps1|py|rb|rs|sh|sql|sqlite|tmp|toml"
     r"|tsx?|txt|xlsx?|xml|ya?ml|zip)(?![\w(])",
+    r"(?<=\s)\\+[rtb][\w-]{3,}(?=\s|$)",
     # \x\name, \.name\name and \name\name.
     _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrt])\w\\\w{2}",
     _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[A-Za-z0-9]\w"
     r"[\w.$~-]*\\\w",
     _BACKSLASH_START + r"\\[.$~]\w[\w.$~-]*\\[\w-]{2}",
     _BACKSLASH_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}"
-    r"\\(?![nrt]|b(?!\w)|[dswDSW][+*?{])\w",
+    r"\\(?:(?![nrt]|b(?!\w)|[dswDSW][+*?{])\w|[.-]\w)",
     _QUOTED_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[nrt]\w",
     # /srv/app/x. A route after an HTTP method is not a path, unless it starts
     # with a usual root directory.
     _SLASH_START + "".join(r"(?<!\b%s )" % method for method in (
         "GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS"))
-    + r"/(?:[\w~$@][\w.~$@-]|\w/\w|\.\w)",
+    + r"/(?:[\w~$@][\w.~$@-]|\w/[\w.-]|\.\w)",
+    r"^\s*/\w",
     r"(?:(?<![A-Za-z0-9_.\\/*])|(?<=\\[nrt]))/(?:Users|home|private|tmp|var"
     r"|workspaces?|mnt|opt|root|etc|srv|usr|Volumes)/",
     r"(?<![\w:/.])//[\w.-]+/\w",

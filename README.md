@@ -2052,8 +2052,9 @@ feeding the operation ring. Complete `<<<ZMEM_UNTRUSTED_FENCE>>>` blocks - and t
 `ZMEM_FENCE_TOKEN` pins the per-render boundary token so fixtures and byte-parity checks are deterministic; a pin outside the shared `[0-9A-Za-z]{1,32}` grammar is ignored and a fresh token is minted.
 
 The global switch covers those five named capture surfaces. In remote mode
-(`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture,
-because that text goes to the shared hub without closeout review;
+(`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture and
+the DeepSeek capture entry, because that text goes to the shared hub without
+closeout review;
 `ZMEM_CAPTURE_MODE=off` stops it too. In local mode the correction queue and the
 Hermes convention-compatibility cadence are separate legacy paths; use their own
 capture-mode/interval controls when auditing them.

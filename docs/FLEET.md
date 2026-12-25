@@ -351,10 +351,14 @@ still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
 place of that whole text and keeps the rest of the report (issue #699). This is
 a pattern check. Common regular expressions, escaped line breaks and relative
 paths stay as they are, but a text that can be both counts as a path (for
-example `/help` or `\server`). Two shapes are not detected: a route after an
-HTTP method that is really a path (`GET /data/x`), and a rooted Windows name of
-one word that starts with `b`, `n`, `r` or `t` and has no usual file extension
-(`\backup`).
+example `/help` or `\server`). Known gaps, which stay in the text:
+
+- a route after an HTTP method that is really a path (`GET /data/x`);
+- a rooted Windows name inside other text that also reads as an escape and a
+  word (`open \new`, `cwd:\backup`, `cwd:\nas\temp`), or that has one or two characters
+  (`open \hr`);
+- a rooted Windows path directly after `*`, `+`, `?` or `}`, unless it starts
+  with a usual root directory such as `\Windows\`.
 
 Disclosed divergences from the local path (all deliberate):
 
@@ -365,7 +369,8 @@ Disclosed divergences from the local path (all deliberate):
   (issue #698). **These corrections reach the shared hub without closeout
   review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
   stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
-  The hook then writes nothing, on this machine or on the hub. Operations that
+  The hook then writes nothing, on this machine or on the hub. The DeepSeek
+  capture entry (corrections and failures) has the same rule. Operations that
   are already in the queue are still sent. The hub stores the namespace exactly
   as the client named it. A namespace that holds a credential is refused with a
   message, and nothing is written. `capture-failure` and `convention-capture`

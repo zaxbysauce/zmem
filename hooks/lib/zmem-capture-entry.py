@@ -118,6 +118,11 @@ def main() -> int:
     identity = str(event_id) if event_id else _dedup_key(kind, session, redacted)
     key = hashlib.sha256(chr(0).join((namespace, identity)).encode("utf-8")).hexdigest()
     if (os.environ.get("ZMEM_REMOTE_URL", "") or "").strip():
+        # The same opt-out as in hooks/zmem-capture-correction.sh.
+        if (os.environ.get("ZMEM_CAPTURE", "").strip() == "0"
+                or os.environ.get("ZMEM_CAPTURE_MODE", "").strip().lower()
+                == "off"):
+            return 0
         try:
             sys.path.insert(
                 0, os.path.join(_store_scripts_dir(), "fleet"))
