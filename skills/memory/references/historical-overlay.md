@@ -2886,7 +2886,14 @@ What one purge does:
   `restore-work-*` directories under DIR are recovery artifacts the scrub
   does **not** rewrite: when any are present the purge prints a loud
   WARNING listing them (they can hold pre-restore bytes of purged content —
-  inspect and remove them, then re-run).
+  inspect and remove them, then re-run). A snapshot that another process
+  deletes during the purge is printed as `gone` and is not a failure;
+- moves an installed copy of a procedure that cites a purged row out of use.
+  The copy is NOT deleted: it stays beside the skills directory, in
+  `<skills dir>-retired/<skill name>.retired-<sha256>`, and purge does not
+  search it. Delete it yourself if its steps quote the purged text. A copy that
+  somebody edited is kept where it is: a WARNING names it, the exit code stays
+  0, and the output does not say "clean".
 
 Vector erasure is fail-closed: when a `memory_vec` table exists, purge must
 load sqlite-vec and verify that no vector rows remain for the deleted ids. If
@@ -2901,7 +2908,8 @@ Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
-Exit codes: **0** purged and verified clean; **2** bad usage; **3** unknown
+Exit codes: **0** purged, and no residue found (WARNING lines name what is
+still shared with kept text, or not checked); **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
 writer); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
@@ -2937,18 +2945,26 @@ excused (`database` inside `databases`) only when all of this is true:
   the store, or the schema text. In the search index, a live memory cell must
   have the same whole term. In `<data>/ops`, only a known field name counts;
 - no cell of the store holds two consecutive words of the purged text, also
-  not escaped or cut off (a cell that is only a time does not count). Common
-  pairs count too, so the purge of a long text can stop with exit 5 because of
-  an unrelated row;
+  not escaped or cut off (a cell that is only a time, a namespace or a fixed
+  word of the store does not count);
+- the kept row that holds it has no other word of 8 letters or more of the
+  purged text, in any of its text columns. Its namespace does not count, and
+  two rows that hold one word each are not a copy. Common words and pairs count
+  too, so the purge of a long text can stop with exit 5 because of an unrelated
+  row;
 - the excuse is printed as a WARNING, for the store and for each snapshot. The
-  output then does not say "byte-verified clean" or "no residue".
+  output then does not say "byte-verified clean" of that store or "no residue"
+  of that snapshot. "live store: ... byte-verified clean" is about the live
+  store only.
 
 Everything else that is searched is residue. One kind of word is not searched
 as residue: a word that a kept row holds as a whole word (`rotate NAME soon`).
 If it is a credential, or is not purely alphabetic, or stands beside another
-word of the purged text, a WARNING names every place that holds it. A part of
-the text in a kept row is reported this way. The exit code stays 0, so read the
-WARNING lines. A copy that
+word of the purged text, a WARNING names every place that holds it, also
+without the punctuation around it. A part of the text in a kept row is reported
+this way. The exit code stays 0, so read the WARNING lines. A purely alphabetic
+word that a kept row holds as a whole word gives NO warning, and neither do
+several of them that do not stand together. A copy that
 was cut so short that no word of 8 letters is left whole is not found, and
 neither is a UTF-16 copy.
 

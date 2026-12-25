@@ -409,10 +409,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   superseded versions there too. (#710)
 - `purge` no longer fails because one plain word of the purged text is inside a
   longer word of a kept row or of the store's own schema. It reports each such
-  word and does not call the store clean. It now fails for a whole copy that it
-  missed before (a long row, or a copy inside JSON). Every clean-up step runs
-  after an earlier failure, and an installed procedure that could not be retired
-  gives exit 6. The advice no longer tells you to clear the deny-list. (#711)
+  word and does not call the store clean. A kept row that holds several
+  different words of the text, or two consecutive ones, is still residue, so the
+  purge of a long text can still stop with exit 5 because another row has the
+  same common words. Purge now fails for a whole copy that it missed before (a
+  long row, or a copy inside JSON). Every clean-up step runs after an earlier
+  failure. An installed procedure that could not be retired gives exit 6, and an
+  edited one that is kept gives a WARNING. The advice no longer tells you to
+  clear the deny-list. (#711)
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
