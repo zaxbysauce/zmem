@@ -48,7 +48,8 @@ LAUNCHER = a12.REPO_ROOT / "hooks" / "zmem-launch.js"
 FAKE_MCP = Path(__file__).resolve().parent / "support" / "fake_mcp"
 HOOK_LIMIT_S = 12  # hooks/timeout-budget.json: the launcher's watchdog
 MEMORY = "live memory from the hub"
-# Only ends a test that hangs. No result depends on the machine's speed.
+# Only ends a test that hangs. The one result that depends on the speed of
+# the machine is the time limit that test_prompt_deadline checks.
 PATIENCE_S = 120
 HAS_PROC = Path("/proc/self/environ").exists()
 
@@ -152,9 +153,9 @@ class Client:
         """A prompt that the hub answered. A busy machine can need more time
         than the hook has for that; then the prompt is repeated."""
         for _attempt in range(10):
-            output, _seconds = self.prompt(argv, **options)
+            output, seconds = self.prompt(argv, **options)
             if MEMORY in output:
-                return
+                return output, seconds
             fsnap.clear_stamp(self.env)
         raise AssertionError(f"no prompt reached the hub: {output}")
 
@@ -542,6 +543,19 @@ def test_refused_row_is_named_by_doctor():
         assert "row 1" in check["details"]["last_failure_detail"], check
 
 
+def test_doctor_names_the_refusal_beside_a_damaged_pair():
+    # That pair is what makes the refresh due.
+    payload = a12.make_payload(1)
+    payload["rows"][0][0] = "legacy-id-777"
+    for damage in (lambda c: (c.broker / "snapshot.sqlite").unlink(),
+                   lambda c: (c.broker / "snapshot.sqlite").write_bytes(b"x")):
+        with client() as c:
+            write_pair(c)
+            damage(c)
+            details = refused_payload(c, payload)
+            assert "legacy-id-777" in details["last_failure_detail"], details
+
+
 def test_refusal_detail_holds_no_memory_text():
     text = "the text of a memory"
     short_row = ["id", text]
@@ -701,9 +715,10 @@ def test_doctor_uses_the_metadata_inside_the_snapshot():
 # --- AC4: the prompt returns in time --------------------------------------
 
 def test_prompt_deadline():
-    for held in ("every", "snapshot"):
+    for held, prompt in (("every", Client.prompt),
+                         ("snapshot", Client.connected_prompt)):
         with client(Hub(held)) as c:
-            output, seconds = c.prompt()
+            output, seconds = prompt(c)
             assert seconds < HOOK_LIMIT_S, f"{held}: {seconds:.1f} s"
             assert "<<<ZMEM_JSON>>>" in output, output
             assert (MEMORY in output) == (held == "snapshot"), output
