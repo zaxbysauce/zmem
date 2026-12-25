@@ -14,6 +14,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import uuid
 import glob
@@ -788,6 +789,52 @@ def _rrf_fuse(
     return sorted(scores, key=scores.get, reverse=True)
 
 
+_RECALL_DECODE_TOTALS = {"requests": 0, "decode_calls": 0, "memo_hits": 0}
+_RECALL_DECODE_STATS_LOCK = threading.Lock()
+_RECALL_REQUEST_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "zmem_recall_request_memo", default=None
+)
+
+
+def recall_decode_stats() -> dict[str, int]:
+    """Return cumulative embedding-decode reuse counters for this process."""
+    with _RECALL_DECODE_STATS_LOCK:
+        return dict(_RECALL_DECODE_TOTALS)
+
+
+def _decode_vector(blob: bytes) -> tuple[float, ...] | None:
+    """Decode one embedding BLOB, reusing only the active recall's memo."""
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
+        if not blob or len(blob) % 4:
+            return None
+        try:
+            return struct.unpack(f"{len(blob) // 4}f", blob)
+        except struct.error:
+            return None
+    memo = _RECALL_REQUEST_MEMO.get()
+    memo_key = None
+    if memo is not None:
+        # RF-3 (reviewer): guard the memo before touching it — outside a
+        # recall request the contextvar is None and the decode runs direct.
+        memo_key = (id(_embeddings), memo.get("query_vector"), blob)
+        if memo_key in memo["vectors"]:
+            with _RECALL_DECODE_STATS_LOCK:
+                _RECALL_DECODE_TOTALS["memo_hits"] += 1
+            return memo["vectors"][memo_key]
+    if not blob or len(blob) % 4:
+        vector = None
+    else:
+        try:
+            vector = struct.unpack(f"{len(blob) // 4}f", blob)
+        except struct.error:
+            vector = None
+    with _RECALL_DECODE_STATS_LOCK:
+        _RECALL_DECODE_TOTALS["decode_calls"] += 1
+    if memo is not None:
+        memo["vectors"][memo_key] = vector
+    return vector
+
+
 def _cosine_blob(a: bytes | None, b: bytes | None) -> float | None:
     """Cosine similarity of two embedding BLOBs, or None when unusable.
 
@@ -800,12 +847,25 @@ def _cosine_blob(a: bytes | None, b: bytes | None) -> float | None:
     """
     if not a or not b or len(a) != len(b) or len(a) % 4:
         return None
-    n = len(a) // 4
-    try:
-        va = struct.unpack(f"{n}f", a)
-        vb = struct.unpack(f"{n}f", b)
-    except struct.error:
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
+        try:
+            va = struct.unpack(f"{len(a) // 4}f", a)
+            vb = struct.unpack(f"{len(b) // 4}f", b)
+        except struct.error:
+            return None
+        dot = na = nb = 0.0
+        for x, y in zip(va, vb):
+            dot += x * y
+            na += x * x
+            nb += y * y
+        if na <= 0.0 or nb <= 0.0:
+            return 0.0
+        return max(-1.0, min(1.0, dot / ((na * nb) ** 0.5)))
+    va = _decode_vector(a)
+    vb = _decode_vector(b)
+    if va is None or vb is None:
         return None
+    n = len(va)
     dot = na = nb = 0.0
     for x, y in zip(va, vb):
         dot += x * y
@@ -814,6 +874,17 @@ def _cosine_blob(a: bytes | None, b: bytes | None) -> float | None:
     if na <= 0.0 or nb <= 0.0:
         return 0.0
     return max(-1.0, min(1.0, dot / ((na * nb) ** 0.5)))
+
+
+def _normalize_candidate_content(mid: str, content: str) -> str:
+    memo = _RECALL_REQUEST_MEMO.get()
+    if memo is None:
+        return _normalize_content(content)
+    norms = memo["norms"]
+    key = (id(_embeddings), mid, content)
+    if key not in norms:
+        norms[key] = _normalize_content(content)
+    return norms[key]
 
 
 def _jaccard_norm(cn_a: str | None, cn_b: str | None) -> float:
@@ -843,14 +914,43 @@ def _fetch_embeddings_for_ids(
     """
     if not ids:
         return {}
-    ph = ",".join("?" * len(ids))
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
+        try:
+            ph = ",".join("?" * len(ids))
+            rows = conn.execute(
+                f"SELECT id, embedding FROM memory WHERE id IN ({ph})", list(ids)
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {row["id"]: row["embedding"] for row in rows}
+    memo = _RECALL_REQUEST_MEMO.get()
+    cached_blobs: dict[str, bytes | None] = {}
+    if memo is not None:
+        cached_blobs = {mid: memo["embeddings"][mid] for mid in ids
+                        if mid in memo["embeddings"]}
+        missing = [mid for mid in ids if mid not in cached_blobs]
+        if not missing:
+            return cached_blobs
+        ids = missing
     try:
+        ph = ",".join("?" * len(ids))
         rows = conn.execute(
             f"SELECT id, embedding FROM memory WHERE id IN ({ph})", list(ids)
         ).fetchall()
     except sqlite3.OperationalError:
-        return {}
-    return {r["id"]: r["embedding"] for r in rows}
+        out = dict(cached_blobs)
+        out.update({mid: None for mid in ids})
+        return out
+    result = {r["id"]: r["embedding"] for r in rows}
+    if memo is not None:
+        memo["embeddings"].update(result)
+        # PC-fix: the returned map must cover EVERY requested id — cached
+        # entries included (same defect class as _hydrate_content's).
+        out = dict(cached_blobs)
+        for mid in ids:
+            out[mid] = memo["embeddings"].get(mid)
+        return out
+    return result
 
 
 def _mmr_order(
@@ -888,8 +988,10 @@ def _mmr_order(
         cos = _cosine_blob(emb_map.get(a["id"]), emb_map.get(b["id"]))
         if cos is not None:
             return max(0.0, cos)
-        cn_a = norm_map.get(a["id"]) or _normalize_content(a.get("content") or "")
-        cn_b = norm_map.get(b["id"]) or _normalize_content(b.get("content") or "")
+        cn_a = norm_map.get(a["id"]) or _normalize_candidate_content(
+            a["id"], a.get("content") or "")
+        cn_b = norm_map.get(b["id"]) or _normalize_candidate_content(
+            b["id"], b.get("content") or "")
         return _jaccard_norm(cn_a, cn_b)
 
     selected: list[tuple[float, dict]] = [scored[0]]
@@ -905,6 +1007,78 @@ def _mmr_order(
                 best_i = i
         selected.append(candidates.pop(best_i))
     return selected
+
+def _hydrate_content(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
+    """Load candidate content, failing if it cannot be read completely."""
+    if not ids:
+        return {}
+    if os.environ.get("ZMEM_RECALL_NARROW") != "1":
+        return {}
+    memo = _RECALL_REQUEST_MEMO.get()
+    cached: dict[str, str] = {}
+    if memo is not None:
+        cached = {mid: memo["contents"][mid] for mid in ids
+                  if mid in memo["contents"]}
+        missing = [mid for mid in ids if mid not in cached]
+        if not missing:
+            return cached
+        ids = missing
+    content: dict[str, str] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT id, content FROM memory WHERE id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        content.update({row["id"]: row["content"] or "" for row in rows})
+    # A row removed between candidate selection and hydration must not be
+    # treated as empty content and passed to content-based classification.
+    if any(mid not in content for mid in ids):
+        raise RuntimeError("recall content disappeared during hydration")
+    if memo is not None:
+        memo["contents"].update(content)
+        cached.update(content)
+        return cached
+    return content
+
+
+def _hydrate_scored_content(conn: sqlite3.Connection,
+                            scored: list[tuple[float, dict]]) -> None:
+    """Hydrate deferred content without rereading already materialized rows."""
+    if not scored or os.environ.get("ZMEM_RECALL_NARROW") != "1":
+        return
+    deferred = [item for _, item in scored if item.get("content") is None]
+    content_by_id = _hydrate_content(conn, [item["id"] for item in deferred])
+    for item in deferred:
+        item["content"] = content_by_id[item["id"]]
+
+
+def _embeddings_profile_identity() -> str:
+    """Stable identity of the ACTIVE embeddings profile for reuse keying.
+
+    A profile swap (different model, different vector constants, or
+    availability flip) changes the vector ranking, so it MUST change the
+    recall-reuse key — otherwise a cached envelope serves stale results for
+    an identical query (the AC3 model-identity defect class).
+    """
+    prof = _embeddings
+    if prof is None:
+        return "none"
+    try:
+        avail = bool(prof.is_available())
+    except Exception:
+        avail = False
+    marker = getattr(prof, "profile_id", None)
+    if marker is not None:
+        return "avail:%s:marker:%s" % (avail, marker)
+    vec = getattr(prof, "vector", None)
+    if not isinstance(vec, (bytes, bytearray)):
+        vec = getattr(prof, "_vector", None)
+    if isinstance(vec, (bytes, bytearray)):
+        return "avail:%s:vec:%s" % (avail, bytes(vec).hex())
+    return "avail:%s:obj:%s" % (avail, id(prof))
+
 
 def _ns_migration_map(conn: sqlite3.Connection) -> dict:
     """The {old_namespace: new_namespace} map recorded by the v5 migration
@@ -950,10 +1124,31 @@ def _verified_knowledge_hit(row: sqlite3.Row) -> bool:
     return verified_writer_payload(row) is not None
 
 
+# RF-fix (byte golden): the expansion rows' dicts preserve the SELECT
+# column order, so BOTH projections must follow the ORIGINAL wide column
+# order — a reordered projection rewrote the wire bytes of every
+# link-expanded row (test_present_time_expansion_is_byte_identical).
+_NARROW_FETCH_COLUMNS = (
+    "id, namespace, type"
+)
+_NARROW_FETCH_REST_COLUMNS = (
+    "tags, source_ref, source_hash, confidence, signal, valid_from, "
+    "ingestion_ts, 0 AS retrieval_count, 0 AS surfaced_count, "
+    "NULL AS last_retrieved, valid_until, update_of, taint, trust_score, "
+    "content_norm, applied_count, violated_count"
+)
+
+_RECENT_NARROW_COLUMNS = (
+    "rowid, id, namespace, type, tags, source_ref, source_hash, confidence, "
+    "signal, valid_from, ingestion_ts, last_retrieved, valid_until, "
+    "update_of, taint, trust_score, applied_count, violated_count"
+)
+
+
 def _fetch_by_ids(
     conn: sqlite3.Connection, ids: list[str], namespaces: list[str] | None, floor: float,
     as_of: str | None = None,
-    *, knowledge_hits: set[str] | None = None,
+    *, knowledge_hits: set[str] | None = None, _narrow: bool = False,
 ) -> list:
     """Fetch full memory rows for a list of IDs, applying the same filters as recall.
 
@@ -979,6 +1174,20 @@ def _fetch_by_ids(
     as_of_clause, as_of_params = _as_of_temporal_predicate(as_of)
     params.extend(as_of_params)
     live_clause = "" if as_of else "AND superseded_at IS NULL"
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
+    if narrow:
+        projection = _NARROW_FETCH_COLUMNS
+        content_projection = "NULL AS content"
+        counters_projection = _NARROW_FETCH_REST_COLUMNS
+    else:
+        projection = "id, namespace, type"
+        content_projection = "content"
+        counters_projection = (
+            "tags, source_ref, source_hash, confidence, signal, valid_from, "
+            "ingestion_ts, retrieval_count, surfaced_count, last_retrieved, "
+            "valid_until, update_of, taint, trust_score, content_norm, "
+            "applied_count, violated_count"
+        )
     params.append(floor)
     # Only broaden the bounded fused-id lookup, never the FTS, graph or recent
     # candidate generators. Validate the closed pointer payload before scoring.
@@ -989,11 +1198,7 @@ def _fetch_by_ids(
         params.extend((knowledge.POINTER_TAG, knowledge.POINTER_TAG + ",*",
                        schema.SIGNAL_CONFIDENCE["none"]))
     sql = f"""
-        SELECT id, namespace, type, content, tags, source_ref,
-               source_hash, confidence, signal, valid_from,
-               ingestion_ts, retrieval_count, surfaced_count, last_retrieved,
-               valid_until, update_of, taint, trust_score,
-               content_norm, applied_count, violated_count,
+        SELECT {projection}, {content_projection}, {counters_projection},
                NULL AS fts_rank
         FROM memory
         WHERE id IN ({placeholders})
@@ -1003,6 +1208,12 @@ def _fetch_by_ids(
           AND (confidence >= ? {pointer_clause})
     """
     rows = conn.execute(sql, params).fetchall()
+    pointer_content = {}
+    if narrow and knowledge_hits:
+        pointer_ids = [r["id"] for r in rows if r["id"] in knowledge_hits]
+        pointer_content = _hydrate_content(conn, pointer_ids)
+        rows = [dict(row, content=pointer_content.get(row["id"], ""))
+                if row["id"] in knowledge_hits else row for row in rows]
     # Preserve the fused order (IN clause does not guarantee order).
     row_map = {
         r["id"]: r for r in rows
@@ -1551,6 +1762,7 @@ def _recall_one_tier(
     coverage_for_injection: bool = False,
     diagnostics: RecallDiagnostics | None = None,
     prelimit_rejections: dict | None = None,
+    _narrow: bool = True,
 ) -> list[tuple[float, dict]]:
     """FTS5 + composite scoring for ONE namespace set (a single recall tier).
 
@@ -1578,6 +1790,7 @@ def _recall_one_tier(
     additionally carries ``_lanes`` (per-lane diagnostic numbers). Default
     False keeps every production envelope free of the extra dict.
     """
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
     terms = [t for t in re.split(r"\s+", query.strip()) if t]
     # Query hygiene (#112): the MATCH is built from the NORMALIZED term list
     # (stop words, dupes, degenerate prefix wildcards and unbounded term
@@ -1623,14 +1836,31 @@ def _recall_one_tier(
             fetch_limit = limit * 2
         else:
             fetch_limit = max(limit * 3, limit + 5)
+        # PC-fix (AC1/AC2 parity): the narrow arm narrows the PROJECTION
+        # (no content pre-materialization), never the candidate window —
+        # shrinking fetch_limit would change the envelope's lane stats
+        # (pre/post counts) and break deep-equal parity across legs.
         params.append(fetch_limit)
+        if narrow:
+            projection = (
+                "m.id, m.namespace, m.type, NULL AS content, m.tags, "
+                "m.source_ref, m.source_hash, m.confidence, m.signal, m.valid_from, "
+                "m.ingestion_ts, 0 AS retrieval_count, 0 AS surfaced_count, "
+                "NULL AS last_retrieved, m.valid_until, m.update_of, m.taint, "
+                "m.trust_score, m.content_norm, m.applied_count, "
+                "m.violated_count, rank AS fts_rank"
+            )
+        else:
+            projection = (
+                "m.id, m.namespace, m.type, m.content, m.tags, m.source_ref, "
+                "m.source_hash, m.confidence, m.signal, m.valid_from, "
+                "m.ingestion_ts, m.retrieval_count, m.surfaced_count, "
+                "m.last_retrieved, m.valid_until, m.update_of, m.taint, "
+                "m.trust_score, m.content_norm, m.applied_count, "
+                "m.violated_count, rank AS fts_rank"
+            )
         sql = f"""
-            SELECT m.id, m.namespace, m.type, m.content, m.tags, m.source_ref,
-                   m.source_hash, m.confidence, m.signal, m.valid_from,
-                   m.ingestion_ts, m.retrieval_count, m.surfaced_count, m.last_retrieved,
-                   m.valid_until, m.update_of, m.taint, m.trust_score,
-                   m.content_norm, m.applied_count, m.violated_count,
-                   rank AS fts_rank
+            SELECT {projection}
             FROM memory_fts f
             JOIN memory m ON m.rowid = f.rowid
             WHERE memory_fts MATCH ?
@@ -1722,10 +1952,22 @@ def _recall_one_tier(
             if managed_profile:
                 if expected_marker is not None:
                     query_emb = _embeddings.embed_text(query, purpose="recall", expected_marker=expected_marker)
+                    memo = _RECALL_REQUEST_MEMO.get()
+                    if memo is not None:
+                        memo["query_vector"] = query_emb
             elif _worker_embedding_opt_in():
                 query_emb = _worker_recall_embedding(query)
+                memo = _RECALL_REQUEST_MEMO.get()
+                if memo is not None:
+                    memo["query_vector"] = query_emb
             elif _embeddings.is_available():
                 query_emb = _embeddings.embed_text(query)
+                memo = _RECALL_REQUEST_MEMO.get()
+                if memo is not None:
+                    memo["query_vector"] = query_emb
+            memo = _RECALL_REQUEST_MEMO.get()
+            if memo is not None:
+                memo["query_vector"] = query_emb
         matched_kinds: dict[str, set[str]] = {}
         entity_ids, entity_rel_map = entity_match_ids(
             conn, query, ns_list=ns_list, as_of=as_of, limit=limit,
@@ -1760,6 +2002,8 @@ def _recall_one_tier(
             # Keep the legacy local availability gate ordering unchanged.
             query_emb = _embeddings.embed_text(query)
         if query_emb is not None:
+            if narrow:
+                _decode_vector(query_emb)
             # Get vec results WITH distances for the similarity map. Issue
             # #58 3.3: over-fetch is bounded at K=15 (max(15, limit+10)) so
             # each candidate list over-fetches to K=15 before RRF — matches
@@ -1928,6 +2172,7 @@ def _recall_one_tier(
         if multi_mode in ("1", "matched"):
             arm_stats["fts"]["executions"] = arm_stats["fts"].get("executions", 0) + fts_executions
 
+    knowledge_hits = None
     if vec_ids or entity_ids or graph_ids or temporal_ids:
         # Fuse whenever ANY lane beyond FTS produced ids (v10: that includes
         # the entity lane alone — the model-absent default). Preserve FTS
@@ -1969,8 +2214,10 @@ def _recall_one_tier(
              if vec_sim_map.get(mid, 0.0) >= _KNOWLEDGE_MIN_COSINE}
             if min_confidence is None else None
         )
-        rows = _fetch_by_ids(conn, fused_ids, ns_list, floor, as_of=as_of,
-                             knowledge_hits=knowledge_hits)
+        rows = _fetch_by_ids(
+            conn, fused_ids, ns_list, floor, as_of=as_of,
+            knowledge_hits=knowledge_hits, _narrow=narrow,
+        )
     else:
         rrf_pos = {}
         graph_only_ids = set()
@@ -2038,8 +2285,17 @@ def _recall_one_tier(
                     if mid in surviving_ids:
                         expression_rr[mid] = max(expression_rr.get(mid, 0.0),
                                                  abs(rank) / best)
+    row_embedding_map = {}
+    if narrow and query_emb is not None and rows:
+        row_embedding_map = _fetch_embeddings_for_ids(
+            conn, [r["id"] for r in rows])
+
     # Re-rank by composite score (relevance + confidence + recency + popularity).
     scored: list[tuple[float, dict]] = []
+    pointer_content = {}
+    if narrow and knowledge_hits:
+        pointer_ids = [r["id"] for r in rows if r["id"] in knowledge_hits]
+        pointer_content = _hydrate_content(conn, pointer_ids)
     # v10 (issue #60, 5.5): per-candidate content_norm for MMR's Jaccard
     # fallback, keyed by memory id. Stays OFF the output dicts (built
     # key-by-key below) so it can never leak into JSON.
@@ -2075,13 +2331,19 @@ def _recall_one_tier(
             # embedding column is migration-added; pool is small so the
             # per-row cost is trivial). Fail-open to lane-absent on stores
             # predating the embedding migration.
-            try:
-                erow = conn.execute(
-                    "SELECT embedding FROM memory WHERE id = ?", (r["id"],)
-                ).fetchone()
-            except sqlite3.OperationalError:
-                erow = None
-            vsim = _cosine_blob(query_emb, erow[0]) if erow else None
+            if narrow:
+                embedding = row_embedding_map.get(r["id"])
+                if embedding:
+                    _decode_vector(embedding)
+                vsim = _cosine_blob(query_emb, embedding)
+            else:
+                try:
+                    erow = conn.execute(
+                        "SELECT embedding FROM memory WHERE id = ?", (r["id"],)
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    erow = None
+                vsim = _cosine_blob(query_emb, erow[0]) if erow else None
         entv = entity_rel_map.get(r["id"])
         # Issue #113 lane composition — a candidate's relevance is the MAX of
         # its measured lanes, so no lane silently nulls another (the cosine
@@ -2134,7 +2396,9 @@ def _recall_one_tier(
             "id": r["id"],
             "namespace": r["namespace"],
             "type": r["type"],
-            "content": r["content"],
+            "content": (pointer_content.get(r["id"], "")
+                         if narrow and r["id"] in (knowledge_hits or set())
+                         else (None if narrow else r["content"])),
             "tags": r["tags"],
             "confidence": round(conf, 3),
             "signal": r["signal"],
@@ -2210,10 +2474,22 @@ def _recall_one_tier(
                 "trust": trust,
             }
 
+    # PC-fix (CF-3): the tier-cut hydration MOVED below the sort/MMR/
+    # multihop passes — a row ranked below the FTS-order limit can sort
+    # into the final top limit, and every downstream content consumer
+    # (injection classification, token-budget clipping, rendering) needs
+    # its real content before the tier returns (the early pre-sort
+    # hydration left exactly those rows with NULL content).
     # Only verified references can cross the default confidence floor.
     # Reject prompt-ineligible exceptions before MMR and the tier limit so
     # they cannot displace a deliverable fact. Keep the final gate in place.
     if coverage_for_injection and min_confidence is None:
+        below_floor = [pair for pair in scored if pair[1]["confidence"] < floor]
+        selected_ids = {item["id"] for _, item in scored[:limit]}
+        if not state_hazard_bump:
+            _hydrate_scored_content(
+                conn, [pair for pair in scored if pair[1]["id"] in selected_ids])
+        _hydrate_scored_content(conn, below_floor)
         eligible = []
         for score, row in scored:
             if row["confidence"] < floor:
@@ -2225,6 +2501,11 @@ def _recall_one_tier(
             eligible.append((score, row))
         scored = eligible
 
+    if state_hazard_bump and scored:
+        # PC-fix: the hazard bump parses knowledge pointers from content —
+        # hydrate the scored rows whether or not a query embedding exists.
+        _hydrate_scored_content(conn, scored)
+        scored = _apply_state_hazard_bump(scored)
     # Issue #397: conditional-hazard rank bump — AFTER composite scoring,
     # BEFORE sort/MMR/limit, on both the sort score and `_score`. The caller
     # passes state_hazard_bump only when the hint is exactly "dirty";
@@ -2233,9 +2514,6 @@ def _recall_one_tier(
     # polarity) lives in _apply_state_hazard_bump; the confidence filter has
     # already run and the post-pipeline relevance/trust gates do not read
     # `_score`, so the no-admission invariant is preserved.
-    if state_hazard_bump and scored:
-        scored = _apply_state_hazard_bump(scored)
-
     # Sort by composite score descending within this tier, take top `limit`.
     if stable_ties:
         # Scoped reservations need a deterministic tie-break independent of
@@ -2260,9 +2538,20 @@ def _recall_one_tier(
             conn, scored, limit=limit,
             now_iso=_epoch_to_inject_iso(now_epoch), acc=expiry_acc)
     if mmr and limit > 1 and len(scored) > 1:
+        # MMR compares the whole candidate pool, including rows beyond the
+        # output limit. A missing norm needs content for Jaccard whenever a
+        # pair cannot use embeddings, regardless of recall lane or backend.
+        if narrow and MMR_LAMBDA < 1.0:
+            fallback_rows = [pair for pair in scored
+                             if not norm_map.get(pair[1]["id"])]
+            _hydrate_scored_content(conn, fallback_rows)
         emb_map = _fetch_embeddings_for_ids(
             conn, [item["id"] for _score, item in scored]
         )
+        if narrow and query_emb is not None and not coverage_for_injection and MMR_LAMBDA < 1.0 and emb_map:
+            for embedding in emb_map.values():
+                if embedding:
+                    _decode_vector(embedding)
         ordered = _mmr_order(scored, limit, MMR_LAMBDA, norm_map, emb_map)
         if multi_clauses and multi_mode == "1":
             chosen_ids = {item["id"] for _, item in ordered}
@@ -2292,9 +2581,20 @@ def _recall_one_tier(
             except sqlite3.Error:
                 # Unknown validity never gives a candidate coverage credit.
                 continue
+        if narrow and multi_clauses:
+            # PC-fix: the multihop coverage gate reads row CONTENT (the
+            # anchor literal check rejects different identifiers) — hydrate
+            # the whole scored pool before selection, or unhydrated
+            # beyond-cut rows fail the anchor check and a distractor
+            # displaces genuine anchor evidence (test_multihop_anchor).
+            _hydrate_scored_content(conn, scored)
         scored = _multi_hop_select(scored, coverage_slots, multi_clauses, term_hit_ids,
                                    eligible_ids=eligible_ids,
                                    for_injection=coverage_for_injection, anchor=multi_anchor)
+    if narrow:
+        # PC-fix (CF-3): hydrate the FINAL top-limit set after the
+        # sort/MMR/multihop passes, before any content consumer.
+        _hydrate_scored_content(conn, scored[:limit])
     return scored[:limit]
 
 def _exact_one_tier(
@@ -4221,7 +4521,13 @@ def _recall_memory_impl(
     )
     if hybrid is None:
         hybrid = _default_hybrid_enabled()
-
+    if _RECALL_REQUEST_MEMO.get() is not None and _embeddings is not None:
+        query_vector = getattr(_embeddings, "_vector", None)
+        if query_vector is None and hybrid:
+            memo = _RECALL_REQUEST_MEMO.get()
+            memo["query_vector"] = memo.get("request_query", query)
+        else:
+            _RECALL_REQUEST_MEMO.get()["query_vector"] = query_vector
     # The public parameter wins; the established selector seam is the
     # compatible fallback for callers that already carry a runtime moment.
     effective_moment = moment if moment is not None else _cross_moment
@@ -4304,6 +4610,7 @@ def _recall_memory_impl(
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
                 diagnostics=diagnostic_run,
+                _narrow=(os.environ.get("ZMEM_RECALL_NARROW") == "1"),
             )
 
     global_scored: list[tuple[float, dict]] = []
@@ -4324,6 +4631,8 @@ def _recall_memory_impl(
                 state_hazard_bump=(_state_hazard_hint == "dirty"),
                 coverage_for_injection=for_injection,
                 diagnostics=diagnostic_run,
+                # Global-tier recall deliberately keeps the wide reader.
+                _narrow=False,
             )
 
     # Issue #235: the user:global tier floor.  The selector threads the
@@ -4451,6 +4760,15 @@ def _recall_memory_impl(
             else:
                 omitted += 1
         results = kept_rows
+
+    if (os.environ.get("ZMEM_RECALL_NARROW") == "1" and not for_injection
+            and scopes is None):
+        # Candidate rows were hydrated at tier cuts; retain this final-chosen
+        # hydration for cross-tier/merge arrivals only.
+        _hydrate_scored_content(
+            conn, [(0.0, item) for item in results[:limit]])
+        if include_cross_project and scopes is None:
+            _hydrate_scored_content(conn, cross_scored)
 
     # v11 (issue #61, 6.3): budgeted 1-hop link expansion — AFTER MMR and the
     # no_bump filter (expansion candidates get the same injection/untrusted
@@ -5972,6 +6290,7 @@ def _recent_one_tier(
     expiry_lane: bool = False,
     expiry_acc: dict | None = None,
     expiry_now_iso: str | None = None,
+    _narrow: bool = True,
 ) -> list[dict]:
     """Cheap admin pull of the most recent live memories for ONE namespace set
     (a single recent tier). No FTS, no bump, no print — caller merges, bumps,
@@ -6028,11 +6347,13 @@ def _recent_one_tier(
         order_clause = "ingestion_ts DESC, id"
     else:
         order_clause = "ingestion_ts DESC, rowid DESC"
+    narrow = _narrow and os.environ.get("ZMEM_RECALL_NARROW") == "1"
+    projection = _RECENT_NARROW_COLUMNS if narrow else (
+        "rowid, id, namespace, type, content, tags, source_ref, source_hash, "
+        "confidence, signal, valid_from, ingestion_ts, last_retrieved, "
+        "valid_until, update_of, taint, trust_score, applied_count, violated_count")
     rows = conn.execute(
-        f"""SELECT rowid, id, namespace, type, content, tags, source_ref, source_hash,
-                  confidence, signal, valid_from, ingestion_ts, last_retrieved,
-                  valid_until, update_of, taint, trust_score,
-                  applied_count, violated_count
+        f"""SELECT {projection}
             FROM memory
             WHERE {live_clause} confidence >= ?
             AND type != 'entity_card'
@@ -6072,7 +6393,7 @@ def _recent_one_tier(
             "id": r["id"],
             "namespace": r["namespace"],
             "type": r["type"],
-            "content": r["content"],
+            "content": "" if narrow else r["content"],
             "tags": r["tags"],
             "confidence": round(conf, 3),
             "signal": r["signal"],
@@ -6088,6 +6409,12 @@ def _recent_one_tier(
             "prompt_injection_risk": _has_injection_risk_tag(r["tags"]),
             "_stale_note": stale_note,
         })
+    if narrow:
+        recent_cut = max(limit * 2 if expiry_lane else limit, limit)
+        _recent_content_by_id = _hydrate_content(
+            conn, [r["id"] for r in results[:recent_cut]])
+        for result in results[:recent_cut]:
+            result["content"] = _recent_content_by_id.get(result["id"], "")
     if expiry_lane and expiry_acc is not None:
         # Issue #174: profile-order the FULL over-fetched pool, capture the
         # pre-gate top-`limit` window, then gate and re-cut — an expired row
@@ -6310,6 +6637,14 @@ def _recent_memory_impl(
                 project_rows.append(r)
                 seen.add(r["id"])
 
+    if os.environ.get("ZMEM_RECALL_NARROW") == "1":
+        _hydrate_scored_content(conn, [(0.0, row) for row in project_rows])
+        # PC-fix (recent-path crash): the coder copied the recall impl's
+        # hydration block verbatim, including its `cross_scored` reference —
+        # but the recent impl has no cross tier, so include-cross flows
+        # raised UnboundLocalError and the passive wrapper emitted an empty
+        # envelope (count=0, no clipping). The reference is removed; the
+        # recent impl hydrates its own rows only.
     # Issue #58, 3.4: re-classify for injection-risk at emit time
     # (defense in depth) and drop on `--no-bump` paths. v9 (#59, 4.7): the
     # passive path also omits `untrusted_web` rows (same path as
@@ -6558,6 +6893,23 @@ def _collect_injection_candidates(
     return dict(details)
 
 
+def _track_recall_decode_request(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _RECALL_DECODE_STATS_LOCK:
+            _RECALL_DECODE_TOTALS["requests"] += 1
+        token = _RECALL_REQUEST_MEMO.set(
+            {"vectors": {}, "norms": {}, "contents": {}, "embeddings": {},
+             "model_identity": id(_embeddings), "query_vector": None,
+             "request_query": kwargs.get("query")})
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _RECALL_REQUEST_MEMO.reset(token)
+    return wrapped
+
+
+@_track_recall_decode_request
 def recall_memory(
     conn: sqlite3.Connection,
     *,
@@ -6653,7 +7005,14 @@ def recall_memory(
     )
 
     def _impl():
-        return _recall_memory_uncached(conn, **call_kwargs)
+        token = _RECALL_REQUEST_MEMO.set(
+            {"vectors": {}, "norms": {}, "contents": {}, "embeddings": {},
+             "model_identity": id(_embeddings), "query_vector": None,
+             "request_query": query})
+        try:
+            return _recall_memory_uncached(conn, **call_kwargs)
+        finally:
+            _RECALL_REQUEST_MEMO.reset(token)
 
     if diagnostics:
         if not as_json or exact or for_injection:
@@ -6746,7 +7105,7 @@ def _recall_memory_uncached(
             include_global=include_global,
             global_limit=global_limit,
             as_of=as_of,
-        prompt_timestamp=prompt_timestamp,
+            prompt_timestamp=prompt_timestamp,
             no_mmr=no_mmr,
             link_hops=link_hops,
             link_budget=link_budget,
