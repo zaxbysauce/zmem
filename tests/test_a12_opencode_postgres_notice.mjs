@@ -38,7 +38,7 @@ async function complete(plugin, sessionID, extra = {}) {
   await plugin.event({ event: { type: "message.updated", properties: { info: {
     id: "a" + nextReply, sessionID, role: "assistant",
     parentID: turn(sessionID), time: { created: 1, completed: 2 },
-    ...extra } } } });
+    finish: "stop", ...extra } } } });
 }
 
 // One model request that succeeds. A title request creates no message.
@@ -123,6 +123,17 @@ await check("AC1: a failed request does not count as delivery", async () => {
   await complete(plugin, "s");
   assert.equal((await request(plugin, "s", "build")).length, 0);
 });
+
+// OpenCode 1.18.3 records no error on a context overflow that starts
+// compaction: the message completes, without a finish reason.
+await check("AC1: completed without a finish reason is not delivery",
+  async () => {
+    const plugin = await fresh();
+    assert.equal((await prepare(plugin, "s", "build")).length, 1);
+    await complete(plugin, "s", { finish: undefined });
+    assert.equal((await request(plugin, "s", "build")).length, 1);
+    assert.equal((await request(plugin, "s", "build")).length, 0);
+  });
 
 await check("AC1: many retries of one turn keep the line", async () => {
   const plugin = await fresh();

@@ -1029,8 +1029,9 @@ export default async function zmemPlugin(input, options = {}) {
   // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
   // and this adapter cannot acknowledge one. Say so. No hook proves that a
   // prepared request reached the model, so the line counts as delivered only
-  // when an assistant message of a request that carried it completes without
-  // an error (message.updated with time.completed). Until then it repeats:
+  // when an assistant message of a request that carried it completes with a
+  // finish reason and no error. A context overflow that starts compaction
+  // completes with neither. Until then it repeats:
   // losing the line is worse than repeating it.
   const noticeState = new Map(); // sessionID -> counters, see noticeFor
   const toasted = new Set(); // top-level sessionIDs
@@ -1125,13 +1126,14 @@ export default async function zmemPlugin(input, options = {}) {
     const state = noticeState.get(info.sessionID);
     if (!state || state.awaiting === null) return;
     if (state.awaiting && info.parentID !== state.awaiting) return;
-    if (info.error) {
-      refund(state);
-      state.awaiting = null;
-    } else if (info.time && info.time.completed) {
+    const completed = Boolean(info.time && info.time.completed);
+    if (!info.error && !completed) return;
+    if (!info.error && info.finish && info.finish !== "error") {
       state.delivered = true;
-      state.awaiting = null;
+    } else {
+      refund(state);
     }
+    state.awaiting = null;
   }
 
   function noteParentSession(event) {
