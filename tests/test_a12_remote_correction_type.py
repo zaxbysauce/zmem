@@ -309,11 +309,12 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
         # Every producer says so, and none falls back to a raw local copy.
         output = _run_hook(dict(env, ZMEM_NAMESPACE=name), PLAIN)
         assert "correction was not captured" in output, output
-        assert "namespace" in output and secret not in output, output
+        assert "add --namespace" in output and secret not in output, output
         done = _run_python(env, [DEEPSEEK_ENTRY], json.dumps({
             "kind": "correction", "text": REMEMBER, "session": SESSION,
             "namespace": name}))
         answer = json.loads(done.stdout)
+        assert "ZMEM_NAMESPACE" in answer.pop("hint", ""), done.stdout
         assert answer == {"ok": False, "retryable": False,
                           "reason": "namespace_secret_like"}, answer
         for command in (
@@ -324,10 +325,76 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
             done = _run_python(env, [SCRIPTS_DIR / "store.py", *command])
             assert done.returncode == 2, (command[0], done.stdout, done.stderr)
             assert "credential" in done.stderr, done.stderr
+            assert "another namespace" in done.stderr, done.stderr
             assert '"ok": true' not in done.stdout, done.stdout
             assert secret not in done.stdout + done.stderr
         assert _queued(env) == []
         assert _files_with(client, secret) == []
+
+
+def test_deepseek_plugin_reports_the_refusal():
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    client, _hub_dir = _case("plugin")
+    root = client.parent
+    stub, loader = root / "dsh-stub.mjs", root / "loader.mjs"
+    stub.write_text("export function createUserMessage(init) { return init; }\n",
+                    encoding="utf-8")
+    loader.write_text(
+        "export async function resolve(s, c, n) {\n"
+        "  return s === '@deepseek-ai/dsh-llm'\n"
+        "    ? {url: process.env.DSH_STUB, shortCircuit: true} : n(s, c); }\n",
+        encoding="utf-8")
+    script = """
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
+             tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+const state = globalThis.__zmemDsPluginState;
+const seen = [];
+const settle = async () => {
+  const until = Date.now() + 15000;
+  while (!state.lastCaptureResult && Date.now() < until)
+    await new Promise(r => setTimeout(r, 50));
+  seen.push(state.lastCaptureResult);
+  state.lastCaptureResult = null;
+};
+for (const id of ['one', 'one', 'two']) {
+  const agent = {id};
+  await handlers['agent/pre-step'][0]({agent, messages: []}, async () => ({
+    kind: 'enter', messages: [{source: {kind: 'user'}, content: [
+      {type: 'text', text: 'No, always use the project setting.'}]}]}));
+  await settle();
+  handlers['tools/result'][0]({agent}, {
+    isError: true, error: {message: 'connection refused'}});
+  await settle();
+}
+console.log(JSON.stringify(seen));
+"""
+    env = _client_env(client, ZMEM_NAMESPACE="project:" + secret,
+                      DSH_STUB=stub.as_uri(),
+                      ZMEM_DEEPSEEK_STATE=str(root / "state.json"))
+    node = shutil.which("node")
+    assert node, "no node available to run the plugin"
+    done = subprocess.run(
+        [node, "--experimental-loader", loader.as_uri(), "--input-type=module",
+         "-e", script, (REPO_ROOT / "deepseek-plugin/index.mjs").as_uri()],
+        capture_output=True, text=True, encoding="utf-8", env=env,
+        cwd=str(root), timeout=180)
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    assert len(seen) == 6, seen
+    for result in seen:
+        assert result and result["ok"] is False, seen
+        assert result["retryable"] is False, seen
+        assert result["reason"] == "namespace_secret_like", seen
+        assert "ZMEM_NAMESPACE" in result["hint"], seen
+    lines = [line for line in done.stderr.splitlines()
+             if "namespace_secret_like" in line]
+    assert len(lines) == 2, done.stderr
+    assert "session=one" in lines[0] and "session=two" in lines[1], lines
+    assert secret not in done.stdout + done.stderr
+    assert _files_with(root, secret) == []
 
 
 def test_session_id_is_kept():

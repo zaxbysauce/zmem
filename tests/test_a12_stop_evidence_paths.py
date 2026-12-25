@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -146,7 +147,7 @@ def test_evidence_text_table():
         r"bad \\d in \\w+\\.x", r"[REDACTED_PATH] line 3 in src\app\x.py",
         r"Error:\nfoo\nbar", r"failed\r\nfoo\r\nbar", r"Error:\r\n\tfoo", r"call last)\nfoo\nbar",
         r"'\nTraceback (most recent call last):\n  File'", r"Error:\\nfoo\\nbar",
-        r"\x1b[31mred\x1b[0m", r"\u0041bc", r"(\d+)\s+(\w+)", r"^\.py$ and \.\w+\.",
+        r"\u0041bc", r"(\d+)\s+(\w+)", r"^\.py$ and \.\w+\.",
         "expected </div> or <br />", "n/a and/or yes", "Cannot find module '@/components/x'",
         "schema #/definitions/x", "../x/y and ./a/b", r"..\x\y", r"\p{L}\1\2 \k<name>",
         "https://example.test:8080/a?b=c/d", r"glob **/x.py and src/*/y", r"\d+\sitems",
@@ -181,6 +182,76 @@ def test_evidence_text_table():
             assert clean(text) == text, text
         for text in map(_home_dirs, dropped):
             assert clean(text) == "[REDACTED_PATH]", text
+
+
+def test_terminal_codes_do_not_hide_a_path():
+    import redaction
+    from fleet import broker
+
+    esc = "\x1b"
+    path = "/@h/bob/x.js"
+    dropped = (
+        esc + "[4m" + path + esc + "[24m", esc + "[4mC:\\new\\tools\\bob",
+        esc + "[4m\\\\srv\\share\\bob", esc + "[1;4;38;5;12m" + path,
+        esc + "[4m" + esc + "[36m" + path, esc + "[2K" + path,
+        esc + "[?25l" + path, esc + "(B" + path, esc + "7" + path,
+        "\x9b4m" + path, "[4m" + path, "[1m[4m" + path,
+        r"\x1b[4m" + path, r"\u001b[4m" + path, r"\033[4m" + path,
+        "1:" + esc + "[4m" + path, "open" + esc + "[4m" + path,
+        "/ho" + esc + "[1mme/bob/x", "C:" + esc + "[1m\\data\\bob",
+        esc + "]8;;https://x.test/a" + esc + "\\" + path,
+        esc + "]8;;https://x.test/a\x07" + path, esc + "[4" + path,
+        esc + "[" + path, esc + "[C:\\data\\bob", esc + "C:\\data\\bob",
+    )
+    hub_only = (
+        esc + "[36m/data/client/x.js", "out" + esc + "[4m\\data\\x",
+        esc + "[4m\\data\\x", esc + "]8;;file://" + path,
+    )
+    kept = (
+        (esc + "[31mbad escape \\d" + esc + "[0m", r"bad escape \d"),
+        (esc + "[2msrc/" + esc + "[22m" + esc + "[1mapp.js" + esc + "[0m",
+         "src/app.js"),
+        (r"\x1b[31mred\x1b[0m", "red"), ("50% done" + esc + "[K", "50% done"),
+        (esc + "[1mGET /api/v1/users" + esc + "[0m 500",
+         "GET /api/v1/users 500"),
+        ("set [0-9;]m and a[3m b", "set [0-9;]m and a[3m b"),
+        (esc + "]8;;file://" + path + "\x07docs" + esc + "]8;;\x07", "docs"),
+    )
+
+    def client(text):
+        return broker._clean_field(redaction.redact_training_text(text)[0])
+
+    with _hub("terminal") as hub:
+        clean = hub.module._path_free_evidence
+        for text in map(_home_dirs, dropped):
+            assert "bob" not in client(text), (ascii(text), client(text))
+            assert clean(text) == "[REDACTED_PATH]", ascii(text)
+        for text in map(_home_dirs, hub_only):
+            assert clean(text) == "[REDACTED_PATH]", ascii(text)
+            assert clean(client(text)) == "[REDACTED_PATH]", ascii(text)
+        for text, shown in kept:
+            text = _home_dirs(text)
+            assert client(text) == shown, (ascii(text), client(text))
+            assert clean(text) == shown, (ascii(text), clean(text))
+    # A code also hid a token from the client's secret rules.
+    token = "ghp_" + "a1B2c3D4e5" * 4
+    assert token not in client(esc + "[31m" + token + esc + "[0m")
+
+
+def test_path_search_time_is_bounded():
+    import redaction
+
+    units = ("\x1b", "\x1b[", "\x1b[4m", "\x1b]", "\x1b]8;;a", "\x1b7", "\x9b",
+             "[1m", "[;", r"\x1b[", r"\x1b]", "\\", "/", "C:", "a", r"\n")
+    with _hub("time") as hub:
+        clean = hub.module._path_free_evidence
+        for first in units:
+            for second in units:
+                for check in (clean, redaction.strip_terminal_codes):
+                    started = time.perf_counter()
+                    check((first + second) * 50000)
+                    spent = time.perf_counter() - started
+                    assert spent < 3, (ascii(first + second), spent)
 
 
 def _main():
