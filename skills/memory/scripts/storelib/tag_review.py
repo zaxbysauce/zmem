@@ -17,8 +17,10 @@ from storelib.schema import _parse_iso_to_epoch
 
 DISCLAIMER = (
     "Tags are claims by the writer, not proof of who wrote a memory. This list "
-    "can be incomplete: queued writes get no host or agent tag, and a queued "
-    "update can keep the tags of the row it replaced.")
+    "can be incomplete: queued writes, and writes to a hub without a principal "
+    "map, get no host or agent tag; a queued update can keep the tags of the "
+    "row it replaced; and a writer that only changed, removed or repeated older "
+    "rows is not listed.")
 _SINCE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -136,7 +138,8 @@ def run(args, store_path, assert_compatible, host) -> int:
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         if str(exc).startswith("no such column"):
             exc = (f"{exc}: this store has an older schema and must be "
-                   "upgraded first (run `store.py init`)")
+                   "upgraded first: stop all zmem sessions, copy the store "
+                   "file and its -wal file, then run `store.py init`")
         print(f"[zmem] writes-by-tag: {exc}", file=sys.stderr)
         return 2
     finally:

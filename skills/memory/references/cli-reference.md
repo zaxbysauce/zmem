@@ -189,8 +189,10 @@ after the proposed action is used or discarded.
 
 `store.py writes-by-tag --tag TAG --since YYYY-MM-DDTHH:MM:SSZ [--json]` lists
 the memories that carry TAG and were created at or after that UTC time, live or
-superseded. A row whose state expiry has passed shows as `expired`. It is read-only, and it is refused in remote mode, so run it on the
-store that holds the rows. Each row shows the ID, namespace, taint, state,
+superseded. A row whose state expiry has passed shows as `expired`. It is
+read-only, and it is refused in remote mode, so run it on the store that holds
+the rows. It reads a SQLite store only: for a PostgreSQL hub it cannot find the
+rows. Each row shows the ID, namespace, taint, state,
 creation time, and successor. It does not print content. Use each ID with
 `get`, `supersede`, or `invalidate --id`.
 
@@ -199,7 +201,8 @@ be incomplete:
 
 - The match is exact and case-sensitive on one whole tag.
 - Writes sent through `apply-ops` (the offline queue) get no `host:` or
-  `agent:` tag, so those tags do not find a queued add or capture.
+  `agent:` tag, so those tags do not find a queued add or capture. Direct
+  writes to a hub without a principal map get none either.
 - A queued update that sends no tags of its own keeps the tags of the row it
   replaced, including the `host:` and `agent:` tags of the earlier writer. It
   is then listed under that writer.
@@ -209,6 +212,10 @@ be incomplete:
   start time.
 - A superseded row shows `-` when the store records no successor.
 - A row with an unreadable creation time is listed.
+
+An older store must be upgraded with `store.py init` first. Stop all zmem
+sessions and copy the store file and its `-wal` file before that: every command
+that opens the store for writing upgrades it, `backup` included.
 
 ## Ingest and derived lanes
 
