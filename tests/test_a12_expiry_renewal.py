@@ -251,9 +251,8 @@ def test_renew_refuses_to_change_text():
     """Automatic capture mode would redact the text, so nothing is written."""
     with _store() as store:
         secret = "The relay login is password=hunter2hunter2hunter2 for port 7000"
-        old_id, _ = store.add_state(secret, -1)
+        old_id, _ = store.add_state(secret, -1, "--capture-mode", "manual")
         assert store.row(old_id)["content"] == secret
-        store.env["ZMEM_CAPTURE_MODE"] = "auto"
         message = _refused(store, "--id", old_id)
         assert "hunter2" not in message, message
 

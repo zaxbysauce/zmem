@@ -95,7 +95,7 @@ class _Store:
     def ingest(self, path):
         done = self.run("ingest-jsonl", "--in", str(path))
         assert done.returncode == 0, (done.stdout[-800:], done.stderr[-1500:])
-        assert "malformed=0" in done.stdout, (done.stdout[-800:], done.stderr[-1500:])
+        assert " malformed=0 " in done.stdout, (done.stdout[-800:], done.stderr[-1500:])
         return done
 
 
@@ -214,7 +214,7 @@ def test_system_tags_survive_the_limit():
 def test_one_write_over_the_limit():
     """One add or update with too many tags is bounded, never cut in a tag."""
     many = [tag for index in range(6) for tag in _batch(index)]
-    giant = "g" * (LIMIT + 1)
+    giant = "\u00e9" * (LIMIT + 1)  # not ASCII, so no secret pattern matches it
     with _root() as root:
         store = _Store(root)
         added = store.add(FACT, ",".join(many + ["auto-redacted"]))
@@ -226,7 +226,9 @@ def test_one_write_over_the_limit():
         other = store.add("The harbour relay uses copper wire", giant + ",relay")
         assert store.tags(other["id"]) == "relay", store.tags(other["id"])[:80]
 
-        updated = store.json("update", "--id", other["id"], "--tags", ",".join(many), "--json")
+        updated = store.json(
+            "update", "--id", other["id"], "--content", "The harbour relay uses copper wire",
+            "--tags", ",".join(many), "--json")
         assert "tags_truncated" in _codes(updated), updated
         kept = store.tags(updated["id"])
         assert len(kept) <= LIMIT and set(kept.split(",")) <= set(many)
