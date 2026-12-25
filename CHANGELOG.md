@@ -413,6 +413,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   that it already deleted when it stops part way; an unexpected `queue-clear`
   failure now exits 2; Codex messages without an id are
   now read (auto-retain found nothing in real Codex rollouts before).
+  When the project is unknown, auto-retain queues nothing (the Hermes provider
+  still files to its `user:global` default), and the Hermes compatibility hook
+  also stops live correction capture; set `ZMEM_NAMESPACE=user:global` to keep
+  it.
 - DeepSeek supersede with replacement text now stores a successor. Older queued
   raw supersede operations that include content are rejected with `bad_op`,
   leaving the target memory live. (#707)

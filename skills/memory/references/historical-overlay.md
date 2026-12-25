@@ -3100,7 +3100,8 @@ caller can tell a successful no-op from a failure even though every hook path
 still exits 0. When `retain` receives no readable evidence row it adds
 `"reason":"no_readable_records"`, so that case differs from "nothing to keep".
 When another writer holds the queue it writes nothing and answers `"ok":true`
-with `"reason":"queue_busy"`; the next run offers the same candidates.
+with `"reason":"queue_busy"`; a later run can offer them again while their
+records are still in the transcript window.
 
 Candidates that `queue-clear` removes are remembered (up to 1000 ids per
 namespace, in `queue/<namespace>.handled`) and are not queued again. A queue

@@ -264,6 +264,30 @@ def test_failed_clear_forgets_nothing():
                 reviewed), ("failed clear changed the record", clear_all)
 
 
+def test_clear_that_cannot_list_copies_forgets_nothing():
+    directory = _scratch()
+    path = cq.queue_path_for(NS, directory)
+    assert cq.append_queue(
+        NS, dict(_item(1), id="pending", retain_hash="h"), queue_dir=directory)
+    handled = cq._handled_path_for(NS, directory)
+    handled.write_text('["earlier"]', encoding="utf-8")
+    before = path.read_bytes()
+
+    def fail(target):
+        raise PermissionError("injected directory read failure")
+
+    with mock.patch.object(cq, "_corrupt_copies", fail):
+        try:
+            cq.clear_queue(NS, queue_dir=directory)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("clear succeeded")
+    assert path.read_bytes() == before
+    assert json.loads(handled.read_text(encoding="utf-8")) == ["earlier"], (
+        "unlisted copies changed the record")
+
+
 def test_cli_partial_clear_names_what_is_gone():
     with tempfile.TemporaryDirectory(
             prefix="zmem-a12-queue-", ignore_cleanup_errors=True) as tmp:

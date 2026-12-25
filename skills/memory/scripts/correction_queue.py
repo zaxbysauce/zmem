@@ -583,10 +583,11 @@ def _clear_queue_locked(
         except OSError as exc:
             raise QueueReadError(str(exc)) from exc
         reviewed = _record_handled(namespace, before, queue_dir)
-        # An explicit clear really deletes the text, earlier copies included.
-        doomed = (_corrupt_copies(path)
-                  + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
         try:
+            # An explicit clear really deletes the text, earlier copies
+            # included; listed here because _record_handled can set one aside.
+            doomed = (_corrupt_copies(path)
+                      + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
             for target in doomed + [path]:
                 target.unlink(missing_ok=True)
                 if deleted_corrupt is not None and (corrupt or target != path):
