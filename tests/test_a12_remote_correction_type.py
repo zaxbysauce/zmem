@@ -193,18 +193,41 @@ def test_refused_entry_does_not_block_a_repeat():
         assert len(_rows(hub.store)) == 1
 
 
-def test_entry_from_an_older_client_is_stored():
-    client, hub_dir = _case("older")
-    env = _client_env(client)
-    _run_hook(env, PLAIN)
-    _run_hook(env, REMEMBER)
-    # The shape that the older hook queued: the class as the type, no tag.
+def _make_older(env):
+    """The shape that the older hook queued: the class as the type, no tag."""
     entries = _queued(env)
     for entry in entries:
         entry["args"]["type"] = entry["args"].pop("tags").split("-", 1)[1]
     opqueue.queue_path("local", env).write_text(
         "".join(json.dumps(entry) + "\n" for entry in entries),
         encoding="utf-8")
+
+
+def test_opt_out_keeps_an_older_entry_refused():
+    for extra in ({"ZMEM_CAPTURE": "0"}, {"ZMEM_CAPTURE": " 0 "},
+                  {"ZMEM_CAPTURE_MODE": "off"},
+                  {"ZMEM_CAPTURE_MODE": " OFF "}):
+        client, hub_dir = _case("older-off")
+        env = _client_env(client)
+        _run_hook(env, PLAIN)
+        _make_older(env)
+        with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+            # The second flush has no opt-out: a refused entry is not sent again.
+            for flush_env in (dict(env, **extra), env):
+                opqueue.flush("local", hub.http(), flush_env)
+                outcomes = [(entry["status"], entry["receipt"].get("error"))
+                            for entry in _queued(env)]
+                assert outcomes == [("rejected", "invalid_type")], (
+                    extra, outcomes)
+                assert _rows(hub.store) == [], extra
+
+
+def test_entry_from_an_older_client_is_stored():
+    client, hub_dir = _case("older")
+    env = _client_env(client)
+    _run_hook(env, PLAIN)
+    _run_hook(env, REMEMBER)
+    _make_older(env)
     _run_hook(env, PLAIN)
     assert len(_queued(env)) == 2, _queued(env)
 

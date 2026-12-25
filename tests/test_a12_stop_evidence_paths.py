@@ -225,6 +225,7 @@ def test_terminal_codes_do_not_hide_a_path():
     hub_only = (
         esc + "[36m/data/client/x.js", "out" + esc + "[4m\\data\\x",
         esc + "[4m\\data\\x", esc + "]8;;file://" + path,
+        esc + "[3" + esc + "[0m1m/data/client/x",
     )
     kept = (
         (esc + "[31mbad escape \\d" + esc + "[0m", r"bad escape \d"),
