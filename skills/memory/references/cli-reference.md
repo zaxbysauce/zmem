@@ -190,9 +190,16 @@ a value lists the state facts that are due in 7 days or expired in the last 30.
 the stored row. A row that is still active keeps its own expiry, and
 `add --json` then returns an `expiry_not_applied` warning.
 
-One row holds at most 4,096 characters of tags. Joined tags keep the system
-tags and the oldest tags; `tags_truncated` in `warnings`, or a stderr line,
-gives the number left out. Import trims an older, larger row in the same way.
+One row holds at most 4,096 characters of tags. System tags stay first, then
+the tags of the kept row, then the new ones. Inside one row the stored order
+decides. That is usually alphabetical, so it does not show which tag is older;
+an import of a larger row keeps its alphabetically first ordinary tags. A
+stderr line, and `tags_truncated` in the `warnings` of `--json`, give the
+number left out.
+
+An `apply-ops` receipt can have `warning_codes`: `tags_truncated` when tags were
+left out, and `expiry_not_applied` when an active row kept its own expiry. The
+status stays `committed`. A `duplicate` receipt does not repeat the codes.
 
 `store.py purge --scrub-backups` uses the same default backup directory as
 `backup` and `restore` when `--out-dir` is omitted. The resolved directory

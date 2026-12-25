@@ -548,10 +548,12 @@ def _tag_rank(tag: str) -> int:
 
 
 def join_tags(*tag_sets: str) -> tuple[str, int]:
-    """Union tag sets, oldest set first, within ``MAX_TAGS_CHARS``.
+    """Union tag sets, the kept row's set first, within ``MAX_TAGS_CHARS``.
 
     Returns the sorted tags and the number left out. A tag is kept whole or
-    left out. Among ordinary tags the oldest stay.
+    left out. Ordinary tags of an earlier set stay first. Inside one set the
+    given order decides; stored tags are sorted by name, so that order does not
+    show which of them is older.
     """
     tags = list(dict.fromkeys(
         t.strip() for raw in tag_sets for t in (raw or "").split(",") if t.strip()))
@@ -568,12 +570,12 @@ def join_tags(*tag_sets: str) -> tuple[str, int]:
         pieces.update(dict.fromkeys(tokens if split else [tag]))
     kept: list[str] = []
     room = MAX_TAGS_CHARS + 1  # the first tag needs no comma
-    for tag in sorted(pieces, key=_tag_rank):  # stable: age order in each rank
+    for tag in sorted(pieces, key=_tag_rank):  # stable: given order in each rank
         if len(tag) < room:
             kept.append(tag)
             room -= len(tag) + 1
         elif len(tag) <= MAX_TAGS_CHARS and _tag_rank(tag) == _ORDINARY_TAG:
-            break  # a newer tag must not take the place of an older one
+            break  # a later tag must not take the place of an earlier one
     return ",".join(sorted(kept)), len(pieces) - len(kept)
 
 
@@ -587,7 +589,7 @@ def tags_truncated_warning(left_out: int, memory_id: str = "") -> dict:
     return {
         "type": "tags_truncated", "count": left_out, "limit": MAX_TAGS_CHARS,
         "message": f"{left_out} tag(s){row} were left out: a row holds at most "
-                   f"{MAX_TAGS_CHARS} characters of tags, and the oldest tags stay",
+                   f"{MAX_TAGS_CHARS} characters of tags",
     }
 
 
@@ -2402,6 +2404,7 @@ def add_memory(
                 (existing["id"],)).fetchone()
             if started_tx:
                 _commit(conn)
+            report_left_out_tags(left_out, existing["id"])
             # v15 (#173 PR-review F03): a dedup fold keeps the KEEPER's expiry
             # metadata (the v12 corroboration-only precedent) — make the
             # discard of the caller's resolved pair VISIBLE instead of silent.
@@ -3731,6 +3734,7 @@ def update_memory(
                     )
             if started_tx:
                 _commit(conn)
+            report_left_out_tags(left_out, dup_id)
             # Issue #472: truthful fold disposition on BOTH output surfaces
             # (the exactness basis — normalized content equality — was
             # computed at the fold gate above; the old wording claimed
