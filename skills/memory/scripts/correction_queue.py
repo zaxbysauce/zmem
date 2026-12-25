@@ -277,15 +277,6 @@ def _read_list(path: Path) -> list:
     return data
 
 
-def _load_raw(path: Path) -> List[dict]:
-    """Read-only view of a queue file. Fail-open: missing/unreadable/corrupt
-    -> []. Never write a queue back from this answer."""
-    try:
-        return _read_list(path)
-    except Exception:
-        return []
-
-
 class QueueReadError(OSError):
     """A queue or record file exists but its bytes cannot be read."""
 
@@ -352,33 +343,30 @@ def _flag_stale(items: List[dict], now: float | None = None) -> List[dict]:
     return items
 
 
-def load_queue(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:
+def load_queue(namespace: str, queue_dir: Optional[Path] = None,
+               report: Optional[dict] = None) -> List[dict]:
     """Load a namespace's queue items (stale-flagged). Fail-open: missing/corrupt
-    -> []."""
+    -> []. `report` receives what that hides, from the same read: `unreadable`
+    (name of a queue file that cannot be read) and `kept` (names of the damaged
+    copies kept aside); file names, never content. Read-only: never write a
+    queue back from this answer."""
     path = queue_path_for(namespace, queue_dir)
-    items = _load_raw(path)
-    # Defensive: only dict items are valid queue entries.
-    items = [it for it in items if isinstance(it, dict)]
-    return _flag_stale(items)
-
-
-def load_queue_report(namespace: str, queue_dir: Optional[Path] = None) -> tuple:
-    """load_queue plus what it would hide, from one read: (items, name of the
-    queue file if it cannot be read else None, names of the damaged copies
-    kept aside). Read-only; file names, never content."""
-    path = queue_path_for(namespace, queue_dir)
-    items, unreadable = [], None
     try:
         items = _read_list(path)
     except Exception:
-        unreadable = path.name
-    try:
-        kept = sorted(p.name for p in _corrupt_copies(path)
-                      + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
-    except OSError:
-        kept = []
-    items = _flag_stale([it for it in items if isinstance(it, dict)])
-    return items, unreadable, kept
+        items = []
+        if report is not None:
+            report["unreadable"] = path.name
+    if report is not None:
+        try:
+            report["kept"] = sorted(
+                p.name for p in _corrupt_copies(path)
+                + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
+        except OSError:
+            pass
+    # Defensive: only dict items are valid queue entries.
+    items = [it for it in items if isinstance(it, dict)]
+    return _flag_stale(items)
 
 
 def load_queue_for_write(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:

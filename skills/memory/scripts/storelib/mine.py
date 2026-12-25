@@ -1879,12 +1879,13 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     schema_version/id/timestamp/session/namespace/host/source), so the closeout
     Step 0.5 review rubric is identical to transcript mining.
     """
-    unreadable, kept = None, []
+    hidden: dict = {}
     try:
         import correction_queue as _cq
-        items, unreadable, kept = _cq.load_queue_report(namespace)
+        items = _cq.load_queue(namespace, report=hidden)
     except Exception:
         items = []
+    unreadable, kept = hidden.get("unreadable"), hidden.get("kept")
     if items:
         from redaction import REDACTED_SECRET, redact_secret_like_text
 
