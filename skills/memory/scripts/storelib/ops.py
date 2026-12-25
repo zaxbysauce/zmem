@@ -132,16 +132,32 @@ class LegacyPrincipal:
 _LegacyPrincipal = LegacyPrincipal
 
 
+class PrincipalMapUnavailable(Exception):
+    """The configured principal map cannot answer who a principal is.
+
+    This is a temporary state of the file, not a verdict about the caller, so
+    the whole batch must be refused as retryable (issue #712). A per-op
+    refusal is final: the client would drop the ops for good.
+    """
+
+    reason = "principal_map_unavailable"
+
+
 def principal_lookup_from_env(env=None):
-    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE`` (the same map
-    file auth.py loads — a JSON document with a ``principals`` list whose
-    entries carry ``principal``/``capabilities``/``revoked``). This is the
-    CLI mirror of the hub-side map lookup so the capability gate enforces
-    IDENTICALLY on the CLI and MCP routes; the parse is deliberately minimal
-    (id, capabilities, revoked) and fail-closed: any unreadable/malformed map
-    or unknown id resolves to None => denied for EVERY kind (issue #414:
-    the unknown_principal gate rejects a non-empty unresolved principal
-    regardless of op kind)."""
+    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE``.
+
+    This is the CLI mirror of the hub-side map lookup, so the capability gate
+    enforces IDENTICALLY on the CLI and MCP routes. The file is the token map
+    that auth.py loads, or a JSON document with a ``principals`` list.
+
+    An unknown id resolves to None => denied for EVERY kind (issue #414: the
+    unknown_principal gate rejects a non-empty unresolved principal
+    regardless of op kind).
+
+    A configured map that cannot be read, or that the hub would refuse to
+    load, raises :class:`PrincipalMapUnavailable`. The hub keeps its previous
+    map for such a file. Reading it leniently here could give a principal more
+    than the hub gives it: a misspelled ``namespaces`` removes the scope."""
 
     import json as _json
     import os as _os
@@ -150,10 +166,25 @@ def principal_lookup_from_env(env=None):
     if not path:
         return None
     try:
-        raw = _json.loads(Path(path).read_text(encoding="utf-8",
-                                               errors="replace"))
-    except (OSError, ValueError):
-        return None
+        # The same expansion as auth.load_principal_map and doctor.py.
+        file = Path(path).expanduser()
+        if not file.is_file():  # opening a pipe or a device could block
+            raise PrincipalMapUnavailable
+        text = file.read_text(encoding="utf-8")
+        raw = _json.loads(text)
+        listed = raw.get("principals") if isinstance(raw, dict) else None
+        if isinstance(listed, list):
+            usable = bool(listed)
+        else:
+            # doctor.py holds the copy of the hub's map rules that the tests
+            # pin to auth.py. Imported here: only a map-mode batch needs it.
+            from doctor import _fleet_principal_map_problems
+            usable = not _fleet_principal_map_problems(text)[0]
+    except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+        # RuntimeError: expanduser() finds no home directory.
+        raise PrincipalMapUnavailable from exc
+    if not usable:
+        raise PrincipalMapUnavailable
     return _PrincipalIndex(raw)
 
 
@@ -255,6 +286,13 @@ def mutate_allowed(principal_obj: Any) -> bool:
     if not capabilities:
         return False
     return "mutate" in capabilities or "admin" in capabilities
+
+
+def _identity_denied(principal: str, effective: Any) -> bool:
+    """A named principal that is unknown, or revoked, has no op at all. The
+    hub's ``by_principal_id`` treats a revoked entry as unknown too."""
+    return bool(principal) and (
+        effective is None or bool(getattr(effective, "revoked", False)))
 
 
 def write_allowed(principal_obj: Any) -> bool:
@@ -459,7 +497,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
             if kind not in ("add", "capture", "update", "knowledge_link"):
                 continue
             args = raw.get("args") or {}
-            if principal and effective is None:
+            if _identity_denied(principal, effective):
                 continue
             if kind in _MUTATING_KINDS and not mutate_allowed(effective):
                 continue
@@ -675,7 +713,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # hub denies unknown ids on every route; previously only the
             # mutating kinds were denied, leaving add/capture to pass with a
             # vacuous namespace gate (effective=None is always "allowed").
-            if principal and effective is None:
+            # A revoked entry is refused here for the same reason (#712).
+            if _identity_denied(principal, effective):
                 receipts.append(_receipt(op_id, kind, "rejected",
                                          error="unknown_principal"))
                 continue

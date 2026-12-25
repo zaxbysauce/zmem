@@ -6638,6 +6638,9 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
     normalized-token collisions, count limits, per-namespace and aggregate
     namespace UTF-8 byte budgets). A supp test pins this rule set against
     the server parser's constants. Token VALUES never leave this function.
+
+    The op engine uses the same verdict (storelib/ops.py, issue #712). A rule
+    that is stricter than the hub's would stop every queued write.
     """
     import hashlib
     import json as _json
@@ -6663,7 +6666,7 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
         if not isinstance(token, str) or not token.strip():
             problems.append("map keys must be non-empty token strings")
             continue
-        if len(token.encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
+        if len(token.strip().encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
             problems.append(
                 f"a token exceeds {_FLEET_MAX_TOKEN_UTF8_BYTES} UTF-8 bytes")
         norm = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
@@ -6710,8 +6713,7 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
                         f"'{field}' must match "
                         "[A-Za-z0-9][A-Za-z0-9._-]* and be at most "
                         f"{_FLEET_MAX_TAG_VALUE_CHARS} characters")
-        revoked = entry.get("revoked")
-        if revoked is not None and not isinstance(revoked, bool):
+        if not isinstance(entry.get("revoked", False), bool):
             problems.append("'revoked' must be a boolean when present")
         namespaces = entry.get("namespaces")
         if namespaces is not None:
@@ -6738,7 +6740,8 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
                         problems.append(
                             f"a namespace exceeds {_FLEET_MAX_NS_UTF8_BYTES} "
                             "UTF-8 bytes")
-                    entry_ns_bytes += ns_bytes
+                    # The hub counts the normalized names here.
+                    entry_ns_bytes += len(ns.strip().encode("utf-8"))
         if entry_ns_bytes > _FLEET_MAX_NS_TOTAL_UTF8_BYTES:
             problems.append(
                 f"an entry's namespaces exceed the per-entry aggregate of "
