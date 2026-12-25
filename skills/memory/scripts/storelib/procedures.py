@@ -1060,7 +1060,16 @@ def _reconcile_each(conn: sqlite3.Connection, ids) -> dict[str, list[str]]:
             continue
         for key in result:
             result[key].extend(item[key])
+    for name in kept_active_skills(conn, result):
+        print(f"[zmem] edited skill kept active: {name}", file=sys.stderr)
     return result
+
+
+def kept_active_skills(conn: sqlite3.Connection, result: dict[str, list[str]]) -> list[str]:
+    """Preserved installs still at their install path (not moved-aside archives)."""
+    return [Path(path).name for path in result["preserved"]
+            if conn.execute("SELECT 1 FROM procedure_installation WHERE path=?",
+                            (path,)).fetchone()]
 
 
 def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:

@@ -15,8 +15,9 @@ revision 2 in the trace):
   ``committed | rejected | duplicate | blocked``. A dedup FOLD is
   ``committed`` + ``deduped: true``; ``duplicate`` is ONLY the replay of an
   already-committed op_id.
-  ``procedure_retirement_error`` is added only when a committed change could
-  not retire an installed procedure built on it (#726).
+  ``procedure_retirement_error`` is added only when a committed change did
+  not retire an installed procedure built on it (#726): the retirement
+  failed, or an edited skill was kept.
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
   changes no memory (frozen C2 pins the store bytes unchanged on the
   all-duplicate path). It may finish retiring a stale installed procedure
@@ -1012,24 +1013,31 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     # after a successful commit. A caller-owned transaction remains pending;
     # its owner is responsible for post-commit reconciliation instead.
     if own_transaction and changed_sources:
-        from storelib import procedure_cli
+        from storelib import procedures
 
         for memory_id in sorted(changed_sources):
+            kept: list[str] = []
             try:
-                failed = not procedure_cli.reconcile_after_source_change(
-                    conn, memory_id)
+                result = procedures.reconcile_for_memory(conn, memory_id)
+                failed = result["failed"]
+                kept = procedures.kept_active_skills(conn, result)
             except Exception as exc:  # noqa: BLE001 - the batch is committed
+                failed = [str(exc)]
+            for failure in failed:
                 print("[zmem] evidence updated; procedure retirement "
-                      f"incomplete: {exc}", file=sys.stderr)
-                failed = True
+                      f"incomplete: {failure}", file=sys.stderr)
             if conn.in_transaction:
                 conn.rollback()
-            if failed:
-                # On the receipt, because the hub forwards only receipts; no
-                # detail, because it names server paths.
-                for receipt in changed_sources[memory_id]:
+            # On the receipt, because the hub forwards only receipts; no
+            # failure detail, because it names server paths.
+            for receipt in changed_sources[memory_id]:
+                if failed:
                     receipt["procedure_retirement_error"] = (
                         "procedure_retirement_incomplete")
+                elif kept:
+                    receipt.setdefault(
+                        "procedure_retirement_error",
+                        "edited skill kept active: " + ", ".join(kept))
 
     return {"ok": True, "receipts": receipts}
 

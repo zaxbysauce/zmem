@@ -63,7 +63,7 @@ def writes_by_tag(conn: sqlite3.Connection, tag: str, since: datetime) -> list[d
     ``since``. A row whose creation time is unreadable is listed, not hidden."""
     stored = conn.execute(
         "SELECT id, namespace, tags, taint, ingestion_ts, superseded_at, "
-        "update_of, merged_from FROM memory ORDER BY ingestion_ts, id").fetchall()
+        "update_of, merged_from, source_ref FROM memory ORDER BY ingestion_ts, id").fetchall()
     until: dict[str, str] = {}
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_expiry'").fetchone():
         until = dict(conn.execute("SELECT memory_id, inject_until FROM memory_expiry"))
@@ -73,6 +73,9 @@ def writes_by_tag(conn: sqlite3.Connection, tag: str, since: datetime) -> list[d
     for row in stored:
         if row["update_of"]:
             replaced_by[row["update_of"]] = row["id"]
+        # An organize summary lists its topic members there; they stay live.
+        if (row["source_ref"] or "").startswith("organize:"):
+            continue
         for token in (row["merged_from"] or "").split(","):
             absorbed_by[token.strip().removesuffix(":truncated")] = row["id"]
     rows = []

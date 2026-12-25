@@ -212,6 +212,8 @@ be incomplete:
   start time.
 - A superseded row shows `-` when the store records no successor.
 - A row with an unreadable creation time is listed.
+- An imported row keeps its original creation time. If that is older than
+  the start time, the row is not listed, even when it was imported later.
 
 An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
