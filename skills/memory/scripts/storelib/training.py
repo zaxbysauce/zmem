@@ -347,8 +347,8 @@ def _load_snapshot_rows(conn: sqlite3.Connection, namespace: str | None,
 
 def _ineligible_reasons(conn: sqlite3.Connection,
                         memory_rows: Sequence[sqlite3.Row],
-                        now_epoch: float) -> list[str | None]:
-    """Apply the derived-lane eligibility rule to each memory at one time."""
+                        now_epoch: float | None) -> list[str | None]:
+    """Apply the derived-lane eligibility rule; None reads the live clock."""
     from storelib.recall import _annotate_expiry, derived_lane_ineligible
     eligibility_rows = [dict(memory) for memory in memory_rows]
     _annotate_expiry(conn, eligibility_rows)
@@ -818,9 +818,6 @@ def _candidate_rows(conn: sqlite3.Connection, *, namespace: str | None,
         revoked_query += " AND namespace=?"
         revoked_params.append(namespace)
     revoked_count = int(conn.execute(revoked_query, revoked_params).fetchone()[0])
-    if now_epoch is None:
-        from storelib.recall import _now_epoch
-        now_epoch = _now_epoch()
     excluded: Counter = Counter()
     if revoked_count:
         excluded["revoked"] = revoked_count
