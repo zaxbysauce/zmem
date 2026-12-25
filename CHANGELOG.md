@@ -5,6 +5,24 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.176.0](https://github.com/zaxbysauce/zmem/compare/v0.175.0...v0.176.0) (2026-12-25)
+
+
+### Features
+
+* **recall,fts:** add bounded FTS maintenance and opt-in narrow recall ([#696](https://github.com/zaxbysauce/zmem/issues/696)) ([9475267](https://github.com/zaxbysauce/zmem/commit/9475267c775e8fa0ceab2e9edc97f93fd784a540))
+
+
+### Bug Fixes
+
+* **canary:** close swarm-pr-feedback findings on PR [#693](https://github.com/zaxbysauce/zmem/issues/693) ([75f7c48](https://github.com/zaxbysauce/zmem/commit/75f7c48206f8a77975acea7c149c56fca0f7e638))
+* **canary:** report default scratch cleanup outcomes ([76b4bc5](https://github.com/zaxbysauce/zmem/commit/76b4bc53c554a2490d923c8ba83ae7bebced70d6))
+* **canary:** report default scratch cleanup outcomes ([f7e5f44](https://github.com/zaxbysauce/zmem/commit/f7e5f444c589ea66e86357a8ce9060681e036c03))
+* **deepseek:** flush queued writes after reconnect ([#695](https://github.com/zaxbysauce/zmem/issues/695)) ([f0bb671](https://github.com/zaxbysauce/zmem/commit/f0bb671bd81af426cf13852c4492b1a34220fab2))
+* **recall:** rerank verified knowledge pointers by summary ([#742](https://github.com/zaxbysauce/zmem/issues/742)) ([a907591](https://github.com/zaxbysauce/zmem/commit/a907591fd4f909401dfab31732295d359b77b9ca))
+* **store:** preserve durable memory across expiry folds ([#743](https://github.com/zaxbysauce/zmem/issues/743)) ([6ae6d1c](https://github.com/zaxbysauce/zmem/commit/6ae6d1c434fff08430828aaba0065006f1692872))
+* **store:** preserve expiry boundaries on memory merges ([#739](https://github.com/zaxbysauce/zmem/issues/739)) ([4df88e1](https://github.com/zaxbysauce/zmem/commit/4df88e125edf157a814c444ff661e3e4fab7c776))
+
 ## [0.175.0](https://github.com/zaxbysauce/zmem/compare/v0.174.1...v0.175.0) (2026-12-20)
 
 
