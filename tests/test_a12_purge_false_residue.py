@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+import shutil
 import sqlite3
 import sys
 import uuid
@@ -27,6 +29,25 @@ def _ops_file(box, name, document):
     path = box.ops / name
     path.write_text(json.dumps(document), encoding="utf-8")
     return path
+
+
+def _installed_procedure(box, memory_id, path, manifest):
+    """Record ``path`` as the installed copy of a procedure that cites the
+    memory."""
+    made = box._child(["-c", (
+        "import sqlite3, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from storelib import procedures\n"
+        "conn = sqlite3.connect(sys.argv[2])\n"
+        "procedures.ensure_procedure_schema(conn)\n"
+        "conn.commit()\n"), str(SCRIPTS), str(box.store)])
+    assert made.returncode == 0, made.stderr
+    box.sql("INSERT INTO procedure VALUES ('p1', 'project:x', 't', 't', "
+            "'[]', 'v', '2026-01-01T00:00:00Z', NULL, NULL)")
+    box.sql("INSERT INTO procedure_source VALUES ('p1', ?, 'success')",
+            (memory_id,))
+    box.sql("INSERT INTO procedure_installation VALUES (?, 'p1', '00', ?)",
+            (str(path), manifest))
 
 
 # -- the verdict: nothing is left --------------------------------------------
@@ -81,6 +102,43 @@ def test_similar_word_in_backup():
         (line,) = [line for line in result.stdout.splitlines()
                    if "scrubbed store-1.sqlite" in line]
         assert "row " + kept in line and "no residue" not in line, line
+
+
+def test_excuse_in_a_backup_limits_the_clean_claim():
+    """Only the live store is clean here: the output must not say more."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        shared = box.add("two databases stay here")
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (shared,))
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stderr
+        (claim,) = [line for line in result.stdout.splitlines()
+                    if "clean" in line]
+        assert "live store: compacted and byte-verified clean" in claim
+        assert "WARNING - 1 snapshot(s)" in result.stdout, result.stdout
+
+
+def test_namespace_is_reported_once():
+    """Rows that share a namespace must not push real rows off the list."""
+    for text, code in (("see zaxbysauce/zmem now", 0),  # a whole word
+                       ("see (zaxbysauce/zmem) now", 5)):
+        with purge_store() as box:
+            target = box.add("Use zaxbysauce/zmem daily")
+            columns = "namespace, type, content, ingestion_ts, content_norm"
+            box.sql("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 "
+                    "FROM n WHERE i<30) INSERT INTO memory (id, %s) SELECT "
+                    "printf('%%08d-0000-4000-8000-000000000000', i), "
+                    "'project:github.com/zaxbysauce/zmem', 'lesson', "
+                    "'note ' || i, 'x', 'x' FROM n" % columns)
+            last = "00000030-0000-4000-8000-000000000000"
+            box.sql("UPDATE memory SET content=? WHERE id=?", (text, last))
+            result = box.purge(target)
+            assert result.returncode == code, result.stderr
+            output = result.stdout + result.stderr
+            assert "row " + last in output, output
+            assert "memory.namespace column" in output, output
+            assert not re.search(r"column namespace|\d more", output), output
 
 
 def test_sidecar_field_name():
@@ -249,22 +307,9 @@ def test_corrupt_procedure_record_does_not_skip_later_steps():
         target = box.add(TARGET)
         ledger = _ops_file(box, "s.ledger", {"entries": [
             {"id": target, "text": TARGET.lower()}]})
-        made = box._child(["-c", (
-            "import sqlite3, sys\n"
-            "sys.path.insert(0, sys.argv[1])\n"
-            "from storelib import procedures\n"
-            "conn = sqlite3.connect(sys.argv[2])\n"
-            "procedures.ensure_procedure_schema(conn)\n"
-            "conn.commit()\n"), str(SCRIPTS), str(box.store)])
-        assert made.returncode == 0, made.stderr
         root = box.root / "skills"
         root.mkdir()
-        box.sql("INSERT INTO procedure VALUES ('p1', 'project:x', 't', 't', "
-                "'[]', 'v', '2026-01-01T00:00:00Z', NULL, NULL)")
-        box.sql("INSERT INTO procedure_source VALUES ('p1', ?, 'success')",
-                (target,))
-        box.sql("INSERT INTO procedure_installation VALUES "
-                "(?, 'p1', '00', '{broken')", (str(root.resolve() / "gone"),))
+        _installed_procedure(box, target, root.resolve() / "gone", "{broken")
         for attempt in ("first", "retry"):
             result = box.purge(target)
             assert result.returncode == 6, (attempt, result.stderr)
@@ -272,6 +317,40 @@ def test_corrupt_procedure_record_does_not_skip_later_steps():
             assert "installed procedures" in result.stderr
             assert not holds(ledger, "zebraquux")
         assert not holds(box.store, "zebraquux")
+
+
+def test_edited_procedure_is_reported():
+    """Purge keeps an edited copy, so the result is not called clean."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        skill = box.root.resolve() / "skills" / "zmem-procedure-release"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(TARGET, encoding="utf-8")
+        _installed_procedure(box, target, skill, "{}")
+        first = box.purge(target)
+        assert first.returncode == 0, first.stderr
+        (line,) = [line for line in first.stdout.splitlines()
+                   if "WARNING -" in line]
+        assert "installed procedure" in line and skill.name in line, line
+        assert "clean" not in first.stdout, first.stdout
+        assert holds(skill / "SKILL.md", "zebraquux"), "it is kept"
+        # A retry does not know the text, so it cannot check the name.
+        again = box.purge(target, extra=["--json"])
+        assert again.returncode == 0, again.stderr
+        (named,) = json.loads(again.stdout)["edited_procedures"]
+        assert "withheld" in named, named
+
+
+def test_edited_procedure_name_never_echoes_the_text():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        skill = box.root.resolve() / "skills" / "zmem-procedure-zebraquux"
+        skill.mkdir(parents=True)
+        _installed_procedure(box, target, skill, "{}")
+        result = box.purge(target)
+        assert result.returncode == 5, result.stderr  # a table has the path
+        assert "installed procedure" in result.stderr, result.stderr
+        assert "zebraquux" not in (result.stdout + result.stderr).lower()
 
 
 def test_failed_word_list_is_reported():
@@ -363,6 +442,53 @@ def test_bad_files_do_not_stop_the_others():
         assert not holds(ledger, "zebraquux")
         assert not segment.exists()
         assert not holds(good, "zebraquux")
+
+
+def test_backup_that_another_process_deletes():
+    """No copy is left there, so it is no failure, and purge must not put an
+    empty store in its place. A left WAL can still hold the text."""
+    for step in ("_alias_target", "compact_and_verify", "_byte_hits"):
+        for leftover in ("", "-wal"):
+            with purge_store() as box:
+                target = box.add(TARGET)
+                gone = box.backup("store-1.sqlite")
+                other = box.backup("store-2.sqlite")
+                result = box.purge_with_fault(
+                    "import pathlib\n"
+                    "real = purge.%s\n"
+                    "def delete(path, *a, **k):\n"
+                    "    if path.name == 'store-1.sqlite' and path.exists():\n"
+                    "        path.unlink()\n"
+                    "        if %r:\n"
+                    "            pathlib.Path(str(path) + %r).write_bytes("
+                    "b'x' * 99)\n"
+                    "    return real(path, *a, **k)\n"
+                    "purge.%s = delete" % (step, leftover, leftover, step),
+                    target, options=", scrub_backups=True")
+                output = result.stdout + result.stderr
+                assert result.returncode == (6 if leftover else 0), (
+                    step, leftover, output)
+                assert ("gone store-1.sqlite" in output) != bool(leftover), (
+                    step, leftover, output)
+                assert "store-1.sqlite" in output, (step, leftover, output)
+                assert not gone.exists(), (step, leftover)
+                assert not holds(other, "zebraquux"), (step, leftover)
+
+
+def test_backup_path_with_url_characters():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        made = box.backup("store-1.sqlite")
+        folder = box.root / "a b%41#c\u00fc"
+        folder.mkdir()
+        copy = folder / "store-1#2%42.sqlite"
+        shutil.copy(made, copy)
+        result = box.purge(target, extra=[
+            "--scrub-backups", "--out-dir", str(folder)])
+        assert result.returncode == 0, result.stderr
+        assert "scrubbed " + copy.name in result.stdout, result.stdout
+        assert not holds(copy, "zebraquux")
+        assert [path.name for path in folder.iterdir()] == [copy.name]
 
 
 def test_failed_run_does_not_vouch_for_the_next_one():

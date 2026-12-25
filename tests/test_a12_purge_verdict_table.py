@@ -24,6 +24,7 @@ LOGIN = "The staging login for alice is %s until friday" % NAME
 PHRASE = 'zebraquux "marzipane"\nsnorkelwump gribblenock'
 LONG = "zebraquux %s snorkelwump" % " ".join(
     "lex%05dword" % n for n in range(700))
+SEVERAL = "alice bravocharlie uses hunterbluefin"  # not consecutive
 EVIDENCE = "00000000-0000-4000-8000-00000000e11e"
 
 
@@ -129,6 +130,44 @@ CASES = {
         "a longer word in a live row; a stored time is not a copy"),
     "backup_word": (SHARED, in_backup(row("two databases stay here")), 6, 0,
                     "a longer word in a row that a snapshot keeps"),
+    "singular_and_plural": (
+        "The zebraquux database of databases",
+        row("two databases. stay here"), 5, 0,
+        "one longer word in a live row, although it explains two words"),
+    "word_and_namespace": (
+        SEVERAL, both(row("hunterbluefins stay here"),
+                      row("project:bravocharlies", "namespace")), 5, 0,
+        "a longer word in a live row; the namespace is not part of its text"),
+    "namespace_pair": (
+        "The zaxbysauce zmem database",
+        both(row("two databases stay here"),
+             row("project:github.com/zaxbysauce/zmem", "namespace")), 5, 0,
+        "a longer word in a live row; a namespace is not a copy"),
+    "meta_key_pair": (
+        "The schema version of the database", row("two databases stay here"),
+        5, 0, "a longer word in a live row; a store key is not a copy"),
+    "words_in_two_rows": (
+        SEVERAL, both(row("bravocharlies stay here"),
+                      evidence("hunterbluefins stay here")), 5, 0,
+        "one longer word in each of two kept rows"),
+    # -- residue: several different words of the text in one kept row
+    "several_words_in_cell": (
+        SEVERAL, row("bravocharlie, hunterbluefin."), 5, 5, ""),
+    "several_words_one_whole": (
+        SEVERAL, row("bravocharlie hunterbluefin."), 5, 5, ""),
+    "several_words_glued": (
+        SEVERAL, row("bravocharliehunterbluefin"), 5, 5, ""),
+    "several_words_in_row": (
+        SEVERAL, both(row("bravocharlies stay here"),
+                      row("hunterbluefins", "tags")), 5, 5, ""),
+    "several_words_in_evidence": (
+        SEVERAL, evidence('{"user":"bravocharlie","pass":"hunterbluefin"}'),
+        5, 5, ""),
+    "several_words_in_namespace": (
+        SEVERAL, row("project:bravocharlie-hunterbluefin", "namespace"),
+        5, 5, ""),
+    "several_words_in_backup": (
+        SEVERAL, in_backup(row("bravocharlie, hunterbluefin.")), 6, 6, ""),
     # -- residue: not one plain word
     "code_in_row": ("The staging code is hunter42x today",
                     row("rotate hunter42x, soon"), 5, 5, ""),
@@ -205,6 +244,12 @@ CASES = {
     "name_as_whole_word_with_backup": (
         LOGIN, in_backup(row("rotate %s soon" % NAME), live_too=True),
         0, 0, ""),
+    "name_before_punctuation": (
+        "The staging login is Harbour99Bluefin.",
+        row("rotate Harbour99Bluefin soon"), 0, 0, ""),
+    "name_in_markdown": (
+        "The staging login is _Harbour99Bluefin_ today",
+        row("rotate Harbour99Bluefin soon"), 0, 0, ""),
     "credential_in_other_quotes": (
         'password="correcthorse" is set', row("rotate correcthorse, soon"),
         0, 0, ""),
@@ -221,15 +266,19 @@ CASES = {
     # -- known gap, before and now: no word of 8 letters is left whole
     "cut_copy_without_a_whole_word": (
         PHRASE, evidence('quux marzipane"}'), 0, 0, ""),
-    # -- clean before and now
+    # -- clean before and now. A plain word that a kept row holds as a whole
+    #    word gives no warning
     "nothing_left": (SHARED, sql(), 0, 0, ""),
     "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
 }
 EXCUSED = {
     "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
     "entity_name", "namespace", "row_type", "schema_word", "meta_key",
-    "sidecar_field", "date_in_text", "backup_word"}
+    "sidecar_field", "date_in_text", "backup_word", "singular_and_plural",
+    "word_and_namespace", "namespace_pair", "meta_key_pair",
+    "words_in_two_rows"}
 WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
+                    "name_before_punctuation", "name_in_markdown",
                     "credential_in_other_quotes", "part_in_row",
                     "part_in_row_with_every_long_word",
                     "part_in_row_with_backup"}
@@ -277,8 +326,15 @@ def test_every_verdict():
                 wrong.append((name, "a clean claim beside an excuse", output))
             if expected == 5 and "byte-verified" in output:
                 wrong.append((name, "a clean claim beside residue", output))
-            for word in ("zebraquux", "harbour99", "hunter42x",
-                         "correcthorse", "databas"):
+            if expected == 0 and name not in WARNED and (
+                    "WARNING -" in output
+                    or "byte-verified clean" not in output):
+                wrong.append((name, "a warning for nothing", output))
+            for line in output.splitlines():
+                if "byte-verified" in line and "live store" not in line:
+                    wrong.append((name, "a clean claim for everything", line))
+            for word in ("zebraquux", "harbour99", "hunter42x", "bravocharl",
+                         "hunterbl", "correcthorse", "databas"):
                 if word in output.lower():
                     wrong.append((name, "the output quotes the text", output))
     assert not wrong, "\n".join(map(repr, wrong))

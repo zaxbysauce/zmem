@@ -40,6 +40,26 @@ def test_purge_moved_row():
         assert "project:x" in result.stderr and "project:y" in result.stderr
 
 
+def test_notice_counts_derived_summaries():
+    """The summary of an episode with two of the rows is one more row."""
+    with purge_store() as box:
+        chain = _moved(box)
+        summary = box.add("episode summary: quibbleflux and snorkelwump")
+        box.sql("INSERT INTO episode (id, namespace, started_at, "
+                "summary_memory_id) VALUES ('ep', 'project:x', 'x', ?)",
+                (summary,))
+        for mid in chain[:2]:
+            box.sql("INSERT INTO episode_memory (episode_id, memory_id) "
+                    "VALUES ('ep', ?)", (mid,))
+        result = box.purge(chain[-1])
+        assert result.returncode == 0, result.stderr
+        assert box.ids() == set()
+        (notice,) = [line for line in result.stderr.splitlines()
+                     if "will remove" in line]
+        assert "will remove 4 row(s)" in notice, notice
+        assert notice.count(summary) == 1, notice
+
+
 def test_purge_row_moved_by_rekey():
     with purge_store() as box:
         first = box.add(FIRST)

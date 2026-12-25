@@ -63,13 +63,13 @@ class PurgeStore:
             args += ["--id", mid]
         return self.run(*args, *extra)
 
-    def purge_with_fault(self, patch, *ids):
+    def purge_with_fault(self, patch, *ids, options=""):
         """Purge with ``patch`` (source text) applied to storelib.purge."""
         code = (
             "import sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "from storelib import purge\n" + patch + "\n"
-            "sys.exit(purge.cmd_purge(ids=sys.argv[2:]))\n")
+            "sys.exit(purge.cmd_purge(ids=sys.argv[2:]%s))\n" % options)
         return self._child(["-c", code, str(SCRIPTS), *ids])
 
     def backup(self, name):
