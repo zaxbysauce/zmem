@@ -238,6 +238,20 @@ def test_broken_session_api_is_reported_once():
     assert CORRECTION not in result.stderr, result.stderr
 
 
+def test_driver_without_a_result_is_reported():
+    if _skip():
+        return
+    scratch = _scratch()
+    empty = scratch / "empty-path"
+    empty.mkdir()
+    env = dict(_env(scratch), PATH=str(empty))  # the driver cannot start
+    result = _stop_turn(scratch, env, [_event(1, CORRECTION)])
+    state = json.loads((scratch / "state.json").read_text(encoding="utf-8"))
+    assert state["lastRetainResult"] == {
+        "ok": False, "count": 0, "reason": "retain_error:no_result"}, state
+    assert result.stderr.count("[zmem] auto-retain failed") == 1, result.stderr
+
+
 def test_records_past_the_newest_are_counted():
     if _skip():
         return
@@ -249,15 +263,27 @@ def test_records_past_the_newest_are_counted():
     assert state["lastRetainResult"]["trimmed"] == 5, state
 
 
+def _bash():
+    """A working bash by full path. Windows resolves a bare "bash" to the
+    System32 WSL stub first, so that one is never used."""
+    for cand in (os.environ.get("ZMEM_TEST_BASH"), shutil.which("bash"),
+                 r"C:\Program Files\Git\usr\bin\bash.exe",
+                 r"C:\Program Files\Git\bin\bash.exe"):
+        if cand and "system32" not in cand.lower() and os.path.isfile(cand):
+            return cand
+    return None
+
+
 def test_capture_hook_trims_the_namespace():
-    if shutil.which("bash") is None:
+    bash = _bash()
+    if bash is None:
         print("SKIP: bash is absent")
         return
     scratch = _scratch()
     env = _env(scratch, ZMEM_NAMESPACE="  project:hook ",
                ZMEM_ROOT=str(REPO_ROOT), ZMEM_SESSION="s")
     result = subprocess.run(
-        ["bash", str(REPO_ROOT / "hooks" / "zmem-capture-correction.sh")],
+        [bash, str(REPO_ROOT / "hooks" / "zmem-capture-correction.sh")],
         input=json.dumps({"prompt": CORRECTION}), capture_output=True,
         text=True, encoding="utf-8", env=env, timeout=60, check=False)
     assert result.returncode == 0, result.stderr

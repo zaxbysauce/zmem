@@ -469,6 +469,17 @@ export function plugin(ctx, config = {}) {
   });
 
   const retainFailureNoted = new Set();
+  // Fail-open, but visible: recorded in state, one stderr line per session.
+  const reportRetainFailure = (agentId, cause) => {
+    const reason = "retain_error:" + String(cause).slice(0, 40);
+    state.lastRetainResult = { ok: false, count: 0, reason };
+    const sid = String(agentId || "");
+    if (!retainFailureNoted.has(sid)) {
+      retainFailureNoted.add(sid);
+      noteRetainFailure(sid, reason);
+    }
+    writeState();
+  };
   ctx.on("agent/turn-stopping", async (payload) => {
     // Bounded reflection nudge (issue #375 AC3). Eligibility predicate =
     // THIS process captured eligible review evidence (a non-deduped
@@ -491,20 +502,15 @@ export function plugin(ctx, config = {}) {
         if (result) {
           state.lastRetainResult = result;
           writeState();
+        } else if (!signal?.aborted) {
+          // The driver timed out or crashed.
+          reportRetainFailure(payload.agent?.id, "no_result");
         }
       } catch (error) {
-        // Fail-open, but visible: a host API change would otherwise retain
-        // nothing in silence. Only the error's class is recorded.
+        // A host API change would otherwise retain nothing in silence.
+        // Only the error's class is recorded.
         try {
-          const reason = "retain_error:"
-            + String(error?.name || "Error").slice(0, 40);
-          state.lastRetainResult = { ok: false, count: 0, reason };
-          const sid = String(payload.agent?.id || "");
-          if (!retainFailureNoted.has(sid)) {
-            retainFailureNoted.add(sid);
-            noteRetainFailure(sid, reason);
-          }
-          writeState();
+          reportRetainFailure(payload.agent?.id, error?.name || "Error");
         } catch { /* fail-open */ }
       }
     }

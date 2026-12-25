@@ -3106,7 +3106,11 @@ file that cannot be read is left unchanged and the write is refused
 `queue-clear --all` deletes it with the queue. An outcome candidate keeps one id
 per session and message, however many errors it covers. DeepSeek runs the
 retention driver on each turn; with no `ZMEM_NAMESPACE` it resolves the
-namespace from `ZMEM_CWD`, else reports `namespace_unresolved`.
+namespace from `ZMEM_CWD`, else reports `namespace_unresolved`. Its last result
+can carry `dropped` (records over 1 MiB), `trimmed` (records past the newest
+200 or the 1 MiB total) and the reasons `records_too_large` or
+`retain_error:<class|no_result>`. `queue-list --json` adds `unreadable` (file
+name) and `kept_copies` (`count`, `files`) when they apply.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex
