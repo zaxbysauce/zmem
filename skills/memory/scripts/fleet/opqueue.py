@@ -525,6 +525,15 @@ def flush(principal: str, http, env=None,
         ops = [{k: row.get(k) for k in
                 ("op_id", "op", "args", "depends_on", "client_seq")}
                for row in chunk]
+        for op in ops:
+            # An older hook queued the detector class as the type (#698). A
+            # masked namespace stays refused: it can name several projects.
+            args = op["args"] if isinstance(op["args"], dict) else {}
+            if (op["op"] == "capture" and args.get("signal") == "user"
+                    and args.get("type") in ("auto", "explicit", "positive", "guardrail")
+                    and "[REDACTED_" not in str(args.get("namespace"))):
+                op["args"] = {**args, "type": "lesson",
+                              "tags": "correction-" + args["type"]}
         chunk_deadline_ms = deadline_ms
         if absolute_deadline is not None:
             remaining_ms = int((absolute_deadline - time.monotonic()) * 1000)

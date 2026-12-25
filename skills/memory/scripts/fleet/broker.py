@@ -605,10 +605,10 @@ def _extract_evidence(payload: Mapping[str, Any], *,
         # prefix (the secret patterns need the full token shape). The raw
         # text is bounded at a generous read cap first so redaction cost
         # stays bounded.
-        error_text, _count = redaction.redact_training_text(
-            str(detail.get("error", ""))[:_RAW_EVIDENCE_CAP])
-        tool_text, _tool_count = redaction.redact_training_text(
-            str(detail.get("tool", "?"))[:_RAW_EVIDENCE_CAP])
+        error_text = redaction.redact_evidence_text(
+            str(detail.get("error", "")), _RAW_EVIDENCE_CAP)
+        tool_text = redaction.redact_evidence_text(
+            str(detail.get("tool", "?")), _RAW_EVIDENCE_CAP)
         bounded.append({"tool": _clean_field(tool_text),
                         "error": _clean_field(error_text)})
     return bounded, len(details)

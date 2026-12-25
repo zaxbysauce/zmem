@@ -348,12 +348,15 @@ AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
 never opens a client-supplied path. It refuses the call when the namespace,
 session ID or agent ID is path-shaped. When the tool or error text of a detail
 still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
-place of that whole text and keeps the rest of the report (issue #699). Terminal
-codes (color, cursor, hyperlink) are removed first, on the client and on the
-hub. This is a pattern check. Common regular expressions, escaped line breaks
-and relative paths stay as they are, but a text that can be both counts as a
-path (for example `/help` or `\server`). Known gaps, which stay in the text,
-include:
+place of that whole text and keeps the rest of the report (issue #699). The
+client and the hub remove terminal codes (color, cursor, hyperlink, also written
+as text such as `\033[31m`) from this evidence, and only from it: corrections and
+explicit writes keep them. They search for secrets before and after that step.
+When the results differ, the whole text becomes `[REDACTED_SECRET]`, which can
+also hide a harmless colored text. The path search is a pattern check. Common
+regular expressions, escaped line breaks and relative paths stay as they are,
+but a text that can be both counts as a path (for example `/help` or `\server`).
+Known gaps, which stay in the text, include:
 
 - a route after an HTTP method that is really a path (`GET /data/x`);
 - a slash path directly after `*`, and one directly after `<`, `@` or `#`
@@ -374,8 +377,12 @@ Disclosed divergences from the local path (all deliberate):
   review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
   stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
   The hook then writes nothing, on this machine or on the hub. The DeepSeek
-  capture entry (corrections and failures) has the same rule. Operations that
-  are already in the queue are still sent. The hub stores the namespace exactly
+  capture entry (corrections and failures) has the same rule.
+  `ZMEM_CAPTURE_MODE=off` does not stop the Stop and SubagentStop failure
+  reports. Only `ZMEM_CAPTURE` or `ZMEM_REFLECT` (`0`, `false` or `off`) keeps
+  those from the hub. Operations that are already in the queue are still sent,
+  also corrections that an older client queued: they now arrive as a `lesson`,
+  unless their namespace was masked. The hub stores the namespace exactly
   as the client named it. A namespace that looks like a credential is refused,
   and nothing is written. An ordinary name can have that shape too (`sk-` and 20
   or more characters). The hook shows a message, the CLI exits 2, and DeepSeek

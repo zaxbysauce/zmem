@@ -2039,32 +2039,34 @@ _EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
     r"^\.\.$|/\.\./|\\\.\.\\",
 ))
 _EVIDENCE_SCAN_CHARS = 4000
-_strip_terminal_codes = None
+_evidence_functions = None
 
 
-def _load_strip_terminal_codes():
-    """The store checkout's ``strip_terminal_codes``, cached (issue #699)."""
-    global _strip_terminal_codes
-    if _strip_terminal_codes is None:
+def _load_evidence_functions():
+    """The store checkout's evidence redaction, cached (issue #699)."""
+    global _evidence_functions
+    if _evidence_functions is None:
         saved_path = sys.path[:]
         sys.path.insert(0, str(_resolve_store_py().parent))
         try:
-            from redaction import strip_terminal_codes  # noqa: PLC0415
-            _strip_terminal_codes = strip_terminal_codes
+            from redaction import (  # noqa: PLC0415
+                redact_evidence_text, strip_terminal_codes)
+            _evidence_functions = (redact_evidence_text, strip_terminal_codes)
         finally:
             sys.path[:] = saved_path
-    return _strip_terminal_codes
+    return _evidence_functions
 
 
 def _path_free_evidence(value: object) -> str:
-    """The text, or only a marker when it holds an absolute path.
+    """The redacted text, or only a marker when it holds an absolute path.
 
     The whole field goes, because the end of a path with spaces is unknown.
     Call this before the length cap, which can cut a path in two.
     """
-    text = str(value)[:_EVIDENCE_SCAN_CHARS]
     try:
-        text = _load_strip_terminal_codes()(text)
+        redact, strip_codes = _load_evidence_functions()
+        shown = redact(str(value), _EVIDENCE_SCAN_CHARS)
+        text = strip_codes(str(value)[:_EVIDENCE_SCAN_CHARS])
     except (Exception, SystemExit) as exc:
         # An older store checkout. Without this step a path can stay hidden.
         logger.warning("stop evidence text withheld: %s", type(exc).__name__)
@@ -2074,7 +2076,7 @@ def _path_free_evidence(value: object) -> str:
     if any(pattern.search(text) or pattern.search(plain)
            for pattern in _EVIDENCE_PATH_RES):
         return "[REDACTED_PATH]"
-    return text
+    return shown
 
 
 def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
