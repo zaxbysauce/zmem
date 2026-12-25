@@ -4748,6 +4748,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 if principal_map is not None and getattr(
                         resolved, "principal_id", ""):
                     cli_principal = str(resolved.principal_id)
+        denied_receipts: list[dict[str, Any]] = []
+        allowed_ops: list[dict[str, Any]] = []
         for op in ops:
             if not isinstance(op, dict):
                 return _error("each op must be an object")
@@ -4776,10 +4778,33 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             if effective_ns:
                 denied = _guard_namespace(effective_ns, caller=resolved)
                 if denied:
-                    return {"ok": False, **denied}
+                    # Issue #702: the guard's verdict is PER-OP. Record one
+                    # refusal receipt shaped exactly like the engine's
+                    # (storelib/ops.py _receipt) and keep going — the old
+                    # whole-batch return discarded every other op's outcome,
+                    # emitted no receipts, and wedged the client's flush
+                    # (opqueue.flush breaks on ok != true). The decision
+                    # still uses only the allow-list, never store state.
+                    denied_receipts.append({
+                        "op_id": op.get("op_id"),
+                        "op": kind,
+                        "status": "rejected",
+                        "canonical_id": None,
+                        "deduped": False,
+                        "error": denied.get("error", NAMESPACE_NOT_ALLOWED),
+                        "namespace": denied.get("namespace"),
+                        "detail": denied.get("detail"),
+                    })
+                    continue
+            allowed_ops.append(op)
+        if not allowed_ops:
+            # Nothing routable: no engine call, nothing stored, and no
+            # existence information revealed (AC3: a denied op must not
+            # become a dedup/replay oracle).
+            return {"ok": True, "receipts": denied_receipts}
 
         payload_lines = []
-        for op in ops:
+        for op in allowed_ops:
             payload_lines.append(json.dumps(op, ensure_ascii=False))
         input_text = "\n".join(payload_lines) + "\n"
         args = ["apply-ops", "--in", "-", "--json"]
@@ -4839,6 +4864,14 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 stderr_line = result["stderr"].strip().splitlines()[-1][:200]
             return {"ok": False, "error": "store_failure",
                     "detail": stderr_line or "no receipts in store output"}
+        # Issue #702: the per-op refusals ride the success envelope in
+        # engine receipt order (denied ops came first in the batch). The
+        # failure shapes above (deadline, store_failure) return UNCHANGED
+        # — the client resends the whole batch and the denied receipts are
+        # recomputed next flush (no partial marking of a failed transport
+        # call).
+        if denied_receipts:
+            receipts = [*denied_receipts, *receipts]
         return {"ok": True, "receipts": receipts}
 
     @_register_tool

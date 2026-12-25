@@ -1,6 +1,11 @@
 """Durable typed operation queue — the client half (issue #288, T PR 9).
 
-Append-only JSONL under ``<store parent>/queue/ops-<principal>.jsonl``:
+Append-only JSONL under the queue directory of the CALLER'S env —
+``<data dir>/queue/ops-<principal>.jsonl`` where the data dir follows the
+env's directory limb (ZMEM_DATA, then the plugin-data vars, read from the
+``env`` PARAMETER, never ambient ``os.environ``) and falls back to the
+store parent only when no directory limb is set (so a ZMEM_STORE-only
+setup keeps the queue beside the store):
 entries are redacted BEFORE they touch disk (every string arg is run
 through ``redact_training_text`` — secrets AND emails AND paths), ASCII-
 escaped on write and split on ``\\n`` on read (a U+2028/U+2029 in content
@@ -15,6 +20,25 @@ next append, and preserved across rewrites. ``pending``/``mark_receipts``
 give the broker read-your-writes; ``flush`` sends the pending batch to
 the hub's ``apply_ops`` tool in 256-op chunks (the hub's batch limit)
 under the caller's REMAINING deadline.
+
+Expiry is LOUD, never a silent drop (issue #703): the age prune records
+every aged PENDING row in a per-principal journal
+(``ops-<principal>.expired.jsonl``, same directory) — the fsynced,
+op_id-deduplicated append is durable BEFORE the queue rewrite removes
+the rows, all under the queue lock, so a crash that preserves the
+removal cannot lose the expiry evidence. Aged NON-pending rows
+(committed/rejected history) are dropped WITHOUT expiry
+reclassification: terminal history has no local retention promise (the
+hub's applied-ops ledger holds the authoritative receipts). A journal
+append that would exceed ``_max_bytes`` raises ``QueueOverflowError``
+BEFORE the queue rewrite (loud refusal — the only failing bound on the
+prune path), and a journal-file fsync failure refuses the enqueue with
+the queue unchanged. Rows that crossed the crash boundary between the
+journal fsync and the queue rewrite are STAGED (journalled but still
+pending): the next enqueue re-expires them WITHOUT duplicating journal
+rows, and the expired counts (``flush``'s ``expired_total`` and the
+doctor's ``expired``) subtract rows whose op_id is still pending —
+staged rows are recoverable, not lost.
 """
 
 from __future__ import annotations
@@ -78,7 +102,27 @@ def queue_dir(env=None) -> Path:
             else:
                 os.environ[k] = source[k]
     try:
-        base = Path(host.resolve_store_path()).expanduser().parent
+        # The queue directory follows the ENV'S DATA-DIR limb, read from
+        # the env PARAMETER (never ambient os.environ): a pinned ZMEM_DATA
+        # is the queue's home even when ZMEM_STORE also names a store file
+        # — two stores whose files share one parent directory must not
+        # share one queue/journal (the #703 zero-expiry-control defect:
+        # a store-parent-only resolution made the second fixture's
+        # expired_total read the FIRST fixture's journal). host's
+        # resolve_store_path gives ZMEM_STORE absolute precedence, so it
+        # cannot serve this rule; it stays as the FALLBACK so a
+        # ZMEM_STORE-only setup keeps the queue beside the store
+        # (unchanged behavior). The directory limbs share host's file-shape
+        # kind check (issue #291): a dir var naming an existing FILE is
+        # refused, never silently composed into <file>/queue.
+        base = None
+        for var in ("ZMEM_DATA", "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA"):
+            raw = source.get(var)
+            if raw:
+                base = host._env_data_dir_checked(var, raw)
+                break
+        if base is None:
+            base = Path(host.resolve_store_path()).expanduser().parent
     finally:
         if saved is not None:
             for k, v in saved.items():
@@ -225,10 +269,96 @@ def _check_queue_size(path: Path, projected_bytes: int, max_bytes: int) -> None:
             "bound; enqueue refused (never silently dropped)")
 
 
-def _unexpired_entries(entries: list[dict[str, Any]], max_age_days: float) -> list[dict[str, Any]]:
-    """Select live entries without modifying the queue."""
+def expired_journal_path(principal: str, env=None) -> Path:
+    """The per-principal expired journal (issue #703): one durable row per
+    expiry, deduplicated by op_id — ``ops-<principal>.expired.jsonl`` in
+    the queue directory, sibling of the queue file."""
+    path = queue_path(principal, env)
+    return path.with_name(path.name.replace(".jsonl", ".expired.jsonl"))
+
+
+def _expired_total(principal: str, env=None,
+                   pending_ids: Optional[set] = None) -> int:
+    """Count the durable expiries the queue no longer holds: journal rows
+    whose op_id is NOT still pending. STAGED rows (journalled but still
+    pending after a crash between the journal fsync and the queue rewrite)
+    are EXCLUDED — they are recoverable, not lost.
+
+    ``pending_ids`` pins the pending set the caller observed BEFORE its
+    receipt marking: a flush that commits a staged row has RECOVERED it,
+    so the report is computed against the pre-flush pending state, never
+    the post-marking state."""
+    rows = _read_entries(expired_journal_path(principal, env))
+    if not rows:
+        return 0
+    if pending_ids is None:
+        pending_ids = {e.get("op_id") for e in pending(principal, env)}
+    return sum(1 for row in rows if row.get("op_id") not in pending_ids)
+
+
+def _append_expired_journal(journal: Path,
+                            expired_rows: list[dict[str, Any]],
+                            max_bytes: int) -> None:
+    """Append the expired pending rows to the journal DURABLY: fsynced,
+    deduplicated by op_id (rows already journalled are skipped — a retry
+    after a crash boundary never duplicates), and torn-tail safe exactly
+    like the queue. The append happens BEFORE the queue rewrite, so a
+    journal overflow (projected size over ``max_bytes`` →
+    ``QueueOverflowError``) or a journal fsync failure refuses the enqueue
+    loudly with the queue unchanged — durable removal requires durable
+    expiry evidence."""
+    if not expired_rows:
+        return
+    journalled = {row.get("op_id") for row in _read_entries(journal)}
+    fresh: list[dict[str, Any]] = []
+    for entry in expired_rows:
+        op_id = entry.get("op_id")
+        if op_id in journalled:
+            continue
+        record = dict(entry)
+        record["status"] = "expired"
+        record["expired_at"] = time.time()
+        fresh.append(record)
+        journalled.add(op_id)
+    if not fresh:
+        return
+    body = "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in fresh)
+    try:
+        size_before = journal.stat().st_size
+    except OSError:
+        size_before = 0
+    _check_queue_size(journal, size_before + len(body.encode("utf-8")),
+                      max_bytes)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    with journal.open("a", encoding="utf-8") as handle:
+        # Torn-tail fusion guard (the queue's rule): a journal whose last
+        # byte is not \n gets a separator newline first — the crash
+        # fragment keeps its own unchanged line and the appended expiry
+        # stays a separate parseable JSON row.
+        if size_before > 0:
+            with journal.open("rb") as probe:
+                probe.seek(-1, os.SEEK_END)
+                if probe.read(1) != b"\n":
+                    handle.write("\n")
+        handle.write(body)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _harden(journal)
+
+
+def _unexpired_entries(entries: list[dict[str, Any]], max_age_days: float
+                       ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Select the live entries and the expired PENDING rows separately
+    without modifying the queue.
+
+    ONLY rows with ``status == "pending"`` older than the cutoff become
+    ``expired``; aged non-pending rows (committed/rejected history) are
+    dropped WITHOUT expiry reclassification — terminal history has no
+    local retention promise (the hub's applied-ops ledger holds the
+    authoritative receipts)."""
     cutoff = time.time() - max_age_days * 86400.0
-    kept = []
+    kept: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
     for entry in entries:
         try:
             ts = float(entry.get("enqueued_at", 0))
@@ -236,7 +366,9 @@ def _unexpired_entries(entries: list[dict[str, Any]], max_age_days: float) -> li
             ts = 0.0
         if ts >= cutoff:
             kept.append(entry)
-    return kept
+        elif entry.get("status") == "pending":
+            expired.append(entry)
+    return kept, expired
 
 
 def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -261,7 +393,10 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             depends_on: Optional[str] = None, client_seq: Optional[int] = None,
             env=None, dedup_key: Optional[str] = None,
             legacy_dedup_key: Optional[str] = None) -> dict[str, Any]:
-    """Append one redacted op entry; returns the entry as queued.
+    """Append one redacted op entry; returns the entry as queued plus the
+    additive ``expired_dropped`` key — the count of expired PENDING rows
+    pruned by THIS call (aged non-pending history is dropped silently,
+    never journalled).
 
     ``dedup_key`` (issue #374 capture replay suppression): when a live
     entry already carries the same key the enqueue is a no-op that returns
@@ -279,11 +414,12 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         prior_entries, torn_tail = _read_file(path)
         seqs = [int(e.get("client_seq", 0)) for e in prior_entries
                 if isinstance(e.get("client_seq"), int)]
-        entries = _unexpired_entries(prior_entries, _max_age_days(env))
+        entries, expired_rows = _unexpired_entries(
+            prior_entries, _max_age_days(env))
         if dedup_key:
             for e in entries:
                 if e.get("dedup_key") == dedup_key:
-                    return e
+                    return {**e, "expired_dropped": 0}
         # Legacy capture keys were shared across all project namespaces in
         # this principal's queue. Match them only when the stored operation
         # proves it belongs to the requested namespace, under the same lock
@@ -296,7 +432,7 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                 if (e.get("op") == "capture" and e.get("dedup_key") == legacy_dedup_key
                         and isinstance(stored_args, dict)
                         and stored_args.get("namespace") == namespace):
-                    return e
+                    return {**e, "expired_dropped": 0}
         next_seq = (seqs[-1] + 1) if seqs else 1
         if client_seq is None:
             client_seq = next_seq
@@ -318,10 +454,20 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             entry["dedup_key"] = dedup_key
         max_bytes = _max_bytes(env)
         if len(entries) != len(prior_entries):
+            # Issue #703: journal every expired PENDING row FIRST — the
+            # fsynced, op_id-deduplicated append must be durable BEFORE
+            # the queue rewrite (a crash that preserves the removal must
+            # not lose the expiry evidence). Journal overflow and journal
+            # fsync failures refuse the enqueue loudly with the queue
+            # unchanged; the staged rows left behind stay pending and the
+            # next enqueue re-expires them without journal duplicates.
+            # Aged NON-pending rows are dropped silently (no journaling).
+            _append_expired_journal(
+                expired_journal_path(principal, env), expired_rows, max_bytes)
             # Commit pruning together with the new sequence. A refusal or a
             # dedup return leaves the on-disk high-water mark intact.
             _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)
-            return entry
+            return {**entry, "expired_dropped": len(expired_rows)}
         size_before = path.stat().st_size if path.exists() else 0
         # PROJECTED bound: refuse when THIS entry would carry the file past
         # its cap (a check-before-append can be overshot by the entry's own
@@ -342,7 +488,7 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             handle.flush()
             os.fsync(handle.fileno())
         _harden(path)
-    return entry
+    return {**entry, "expired_dropped": 0}
 
 
 def pending(principal: str, env=None) -> list[dict[str, Any]]:
@@ -411,17 +557,41 @@ def _collapse(text: str) -> str:
 
 
 def render_pending(overlay_text: str, principal: str, env=None) -> str:
-    """Append bounded ``[PENDING]`` lines for the principal's pending ops."""
-    rows = pending(principal, env)[:_PENDING_LIMIT]
+    """Append bounded ``[PENDING]`` lines for the principal's pending ops:
+    the NEWEST five (during an outage the write the operator just made
+    must be visible, not the oldest) plus, when more than five are
+    pending, one exact hidden-count line — ``+<n> more queued op(s) not
+    shown`` with n = pending count minus five (no line when n == 0)."""
+    rows = pending(principal, env)
     if not rows:
         return overlay_text
+    shown = rows[-_PENDING_LIMIT:]
+    hidden = len(rows) - len(shown)
     lines = [overlay_text] if overlay_text else []
     lines.append("[PENDING] queued ops not yet confirmed by the hub:")
-    for row in rows:
+    for row in shown:
         args = row.get("args") or {}
         head = args.get("content") or args.get("reason") or ""
         lines.append(f"[PENDING] {row.get('op', 'op')}: {_collapse(head)}")
+    if hidden > 0:
+        lines.append(f"+{hidden} more queued op(s) not shown")
     return "\n".join(lines)
+
+
+def _with_expired_total(principal: str, env,
+                        result: Optional[dict[str, Any]],
+                        flushed_ids: Optional[set] = None
+                        ) -> Optional[dict[str, Any]]:
+    """Attach the additive ``expired_total`` key (issue #703, PC-4) to a
+    flush result: the durable expiry count after the staged-row
+    exclusion, computed against the pending state the flush OBSERVED
+    (``flushed_ids``) — a staged row the flush commits has recovered and
+    must not be counted expired. ``None`` (nothing was flushed) stays
+    None — the additive key never reshapes the no-flush return the
+    broker reads."""
+    if isinstance(result, dict):
+        result["expired_total"] = _expired_total(principal, env, flushed_ids)
+    return result
 
 
 def flush(principal: str, http, env=None,
@@ -434,12 +604,20 @@ def flush(principal: str, http, env=None,
     context (the machine's token) IS the identity — a synthetic client-
     chosen id like ``local`` is unroutable at the hub in every auth mode
     and deadlocked the whole queue (review B1). Returns the LAST hub
-    result, or None if no chunk was sent. The optional monotonic cutoff
-    limits the entire batch; otherwise the budget is applied per chunk."""
+    result (with the additive ``expired_total`` key — the durable expiry
+    count read from the per-principal journal after the staged-row
+    exclusion), or None if no chunk was sent. The optional monotonic
+    cutoff limits the entire batch; otherwise the budget is applied per
+    chunk."""
     all_entries = _read_entries(queue_path(principal, env))
     rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
         return None
+    # The staged-row exclusion is pinned to the pending state THIS flush
+    # observed: a staged row (journalled but still pending) whose op this
+    # flush commits has recovered — computing after the receipt marking
+    # would wrongly count it expired.
+    flushed_ids = {row.get("op_id") for row in rows}
     result: Optional[dict[str, Any]] = None
     # A transiently failed child can outlive its committed parent in the
     # pending view. Replay the exact ancestor operations so the hub rebuilds
@@ -465,12 +643,20 @@ def flush(principal: str, http, env=None,
                 seen = {row.get("op_id")}
                 while dependency and dependency not in included:
                     if not isinstance(dependency, str) or dependency in seen:
-                        return {"ok": False, "error": "dependency_replay_unavailable"}
+                        return _with_expired_total(
+                            principal, env,
+                            {"ok": False,
+                             "error": "dependency_replay_unavailable"},
+                            flushed_ids)
                     seen.add(dependency)
                     ancestor = entries_by_id.get(dependency)
                     if ancestor is None or ancestor.get("status") not in (
                             "pending", "committed", "duplicate"):
-                        return {"ok": False, "error": "dependency_replay_unavailable"}
+                        return _with_expired_total(
+                            principal, env,
+                            {"ok": False,
+                             "error": "dependency_replay_unavailable"},
+                            flushed_ids)
                     ancestors.append(ancestor)
                     # apply_ops checks the replay ledger before dependency
                     # resolution. Replaying the nearest committed ancestor
@@ -486,7 +672,10 @@ def flush(principal: str, http, env=None,
             if len(chunk) + len(additions) > _FLUSH_CHUNK:
                 if chunk:
                     break
-                return {"ok": False, "error": "dependency_replay_too_large"}
+                return _with_expired_total(
+                    principal, env,
+                    {"ok": False, "error": "dependency_replay_too_large"},
+                    flushed_ids)
             for entry in additions:
                 chunk.append(entry)
                 included.add(entry.get("op_id"))
@@ -512,4 +701,4 @@ def flush(principal: str, http, env=None,
             mark_receipts(principal, result.get("receipts") or [], env)
         else:
             break
-    return result
+    return _with_expired_total(principal, env, result, flushed_ids)
