@@ -5,5 +5,5 @@ use_memories = false
 generate_memories = false
 [projects.'C:/fixture/project']
 trust_level = "trusted"
-[hooks.state.'C:/fixture/repo/hooks/hooks.codex.json:session_start:0:0']
+[hooks.state.'zmem@fixture:hooks/hooks.codex.json:session_start:0:0']
 trusted_hash = "sha256:fixture"
