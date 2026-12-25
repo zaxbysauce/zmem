@@ -1110,17 +1110,22 @@ class _CellSearch:
             at = joined.find(form)
             while at >= 0:
                 cell = bisect.bisect_right(starts, at) - 1
-                yield owners[cell]
+                yield cell
                 at = joined.find(form, starts[cell + 1])
 
         for n, texts in self.strict.items():
             for form in texts:
-                for column, row_id in holders(form):
+                for cell in holders(form):
+                    column, row_id = owners[cell]
                     self.places[n][self._place(
                         table, label, column, row_id)] = False
         in_index = table.startswith("memory_fts_")
         for text, places in self.watched.items():
-            for column, row_id in holders(text):
+            for cell in holders(text):
+                # A date of the text is in the time of many rows.
+                if _TIME_RE.fullmatch(cells[cell]):
+                    continue
+                column, row_id = owners[cell]
                 places["search index" if in_index else self._place(
                     table, label,
                     "" if column in _KEPT_TEXT.get(table, ()) else column,

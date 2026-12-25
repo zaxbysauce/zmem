@@ -2946,7 +2946,8 @@ excused (`database` inside `databases`) only when all of this is true:
   have the same whole term. In `<data>/ops`, only a known field name counts;
 - no cell of the store holds two consecutive words of the purged text, also
   not escaped or cut off (a cell that is only a time, a namespace or a fixed
-  word of the store does not count);
+  word of the store does not count, but a namespace that holds two different
+  words to excuse does);
 - the kept row that holds it has no other word of 8 letters or more of the
   purged text, in any of its text columns. Its namespace does not count, and
   two rows that hold one word each are not a copy. Common words and pairs count
