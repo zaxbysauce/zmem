@@ -870,7 +870,8 @@ entirely.
 #### Snapshot-refresh refusal decision lines — issue #449
 
 Since 0.146.0 a refused snapshot refresh (any shipped refusal class:
-`hub-unreachable`, `hub-refused`, `payload-invalid`) appends ONE bounded
+`hub-unreachable`, `hub-refused`, `payload-invalid`, and `time-limit` since
+issue #715) appends ONE bounded
 line to the guarded decisions log beside the unchanged #437 stderr line:
 `[<ts>] zmem-hook status=silent reason=<class> ids=[] all=[]
 snapshot_refresh=refused`. The line is parseable by the shipped

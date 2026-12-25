@@ -74,6 +74,8 @@ _INVALID_TOKEN_FILE_WARNING = "transport: invalid token file\n"
 # the broker envelope and doctor, never in hub envelopes.
 REASON_HUB_UNREACHABLE = "hub-unreachable"
 REASON_EMPTY_POOL = "empty-pool"
+# Issue #715: only McpHttp.snapshot returns it (never an envelope reason).
+REASON_TIME_LIMIT = "time-limit"
 # A client requested bounded prefetch overrides and the hub rejected the
 # versioned optional fields.  This is deliberately distinct from an empty
 # healthy pool: callers can ask operators to update the hub instead of
@@ -560,6 +562,10 @@ def _knowledge_refusal_code(exc: BaseException, _depth: int = 0) \
     return None
 
 
+class _DeadlineExceeded(TimeoutError):
+    """Our own time limit ended the call; the hub may be reachable."""
+
+
 class McpHttp:
     """The zmem MCP tools over HTTP; no network before the operation.
 
@@ -620,7 +626,7 @@ class McpHttp:
             apply_deadlines=apply_deadlines)
         result = self._executor.run(operation, deadline)
         if result is None:
-            raise TimeoutError("MCP request deadline exceeded")
+            raise _DeadlineExceeded("MCP request deadline exceeded")
         return result
 
     def _envelope_call(self, tool: str, arguments: dict[str, Any], *,
@@ -745,6 +751,8 @@ class McpHttp:
                 "client_protocol": client_protocol,
                 "deadline_ms": deadline_ms,
             })
+        except _DeadlineExceeded:
+            return {"ok": False, "reason": REASON_TIME_LIMIT}
         except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - fail open
             logger.debug("zmem transport: snapshot failed open: %s", exc)
             return {"ok": False, "reason": _failure_reason(exc)}
