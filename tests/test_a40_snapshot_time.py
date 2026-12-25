@@ -696,7 +696,7 @@ def test_disk_error_is_not_an_invalid_payload():
     def full_disk(src, dst, **_kwargs):
         if Path(dst) == c.marker:
             return os.replace(src, dst)
-        raise OSError(errno.ENOSPC, "No space left", "/home/me/snapshot")
+        raise OSError(errno.ENOSPC, "No space left", "/srv/me/snapshot")
 
     def full_database(src, _payload, _prepared):
         with contextlib.closing(sqlite3.connect(src)) as conn:
@@ -718,7 +718,7 @@ def test_disk_error_is_not_an_invalid_payload():
             details = refused_payload(c, a12.make_payload(1))
             assert details["last_failure"] == "storage-error", details
             assert code in details["last_failure_detail"], details
-            assert "/home/me" not in c.marker.read_text("utf-8")
+            assert "/srv/me" not in c.marker.read_text("utf-8")
 
 
 def test_unexpected_error_in_the_process_is_reported():
