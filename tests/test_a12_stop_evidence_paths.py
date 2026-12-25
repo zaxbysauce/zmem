@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import base64
 import os
 import shutil
 import sqlite3
@@ -126,6 +127,27 @@ def test_local_failure_keeps_its_reason():
         "ok": False, "reason": "empty-pool"}
 
 
+def _client(text):
+    """The error text that the client sends for one failed tool call."""
+    from fleet import broker
+    from storelib import mine
+
+    saved = mine._failures_from_transcript
+    mine._failures_from_transcript = lambda _path: (
+        [{"tool": "Bash", "error": text}], [])
+    try:
+        details, _total = broker._extract_evidence(
+            {"transcript_path": "t"}, agent=False)
+    finally:
+        mine._failures_from_transcript = saved
+    return details[0]["error"]
+
+
+def _leaks(secret, text):
+    return any(secret[start:start + 8] in text
+               for start in range(len(secret) - 7))
+
+
 def _home_dirs(value):
     """@U and @h keep home-shaped paths out of this file (test_doc_drift)."""
     if isinstance(value, dict):
@@ -151,7 +173,7 @@ def test_evidence_text_table():
         "expected </div> or <br />", "n/a and/or yes", "Cannot find module '@/components/x'",
         "schema #/definitions/x", "../x/y and ./a/b", r"..\x\y", r"\p{L}\1\2 \k<name>",
         "https://example.test:8080/a?b=c/d", r"glob **/x.py and src/*/y", r"\d+\sitems",
-        r"\033[31mred", r"\.py\b", r"foo\.bar\nbaz", r"(\w+)\t(\d+)\r\n", r"\\d{4}-\\d{2}", r"a\nb\nc", r"\s*=\s*",
+        r"\.py\b", r"foo\.bar\nbaz", r"(\w+)\t(\d+)\r\n", r"\\d{4}-\\d{2}", r"a\nb\nc", r"\s*=\s*",
         r"\d", r"\w+", r"\\n", r"foo:\\nbar\\nbaz qux", r"at 3 \nTraceback ends", r"x\n\tat com.acme.Foo", r"re \bfoo\b", r"it\'s here", r'{"a": "b\"c"}', "3 / 4", "I/O error", "TCP/IP 10/20", "2026-12-24 10:30:00 WARN x:1",
         "[REDACTED_PATH]: No such file in src/app", r"'[REDACTED_PATH]' not in src\app",
     )
@@ -185,9 +207,6 @@ def test_evidence_text_table():
 
 
 def test_terminal_codes_do_not_hide_a_path():
-    import redaction
-    from fleet import broker
-
     esc = "\x1b"
     path = "/@h/bob/x.js"
     dropped = (
@@ -211,31 +230,110 @@ def test_terminal_codes_do_not_hide_a_path():
         (esc + "[31mbad escape \\d" + esc + "[0m", r"bad escape \d"),
         (esc + "[2msrc/" + esc + "[22m" + esc + "[1mapp.js" + esc + "[0m",
          "src/app.js"),
-        (r"\x1b[31mred\x1b[0m", "red"), ("50% done" + esc + "[K", "50% done"),
+        (r"\x1b[31mred\x1b[0m", "red"), (r"\033[31mred", "red"),
+        ("50% done" + esc + "[K", "50% done"),
         (esc + "[1mGET /api/v1/users" + esc + "[0m 500",
          "GET /api/v1/users 500"),
         ("set [0-9;]m and a[3m b", "set [0-9;]m and a[3m b"),
         (esc + "]8;;file://" + path + "\x07docs" + esc + "]8;;\x07", "docs"),
     )
 
-    def client(text):
-        return broker._clean_field(redaction.redact_training_text(text)[0])
-
     with _hub("terminal") as hub:
         clean = hub.module._path_free_evidence
         for text in map(_home_dirs, dropped):
-            assert "bob" not in client(text), (ascii(text), client(text))
+            assert "bob" not in _client(text), (ascii(text), _client(text))
             assert clean(text) == "[REDACTED_PATH]", ascii(text)
         for text in map(_home_dirs, hub_only):
             assert clean(text) == "[REDACTED_PATH]", ascii(text)
-            assert clean(client(text)) == "[REDACTED_PATH]", ascii(text)
+            assert clean(_client(text)) == "[REDACTED_PATH]", ascii(text)
         for text, shown in kept:
             text = _home_dirs(text)
-            assert client(text) == shown, (ascii(text), client(text))
+            assert _client(text) == shown, (ascii(text), _client(text))
             assert clean(text) == shown, (ascii(text), clean(text))
-    # A code also hid a token from the client's secret rules.
-    token = "ghp_" + "a1B2c3D4e5" * 4
-    assert token not in client(esc + "[31m" + token + esc + "[0m")
+
+
+def test_terminal_codes_do_not_hide_a_token():
+    body = "A1B2C3D4E5F6G7H8"
+    tokens = ("AK" + "IA" + body, "AI" + "za" + body * 2 + "J9K",
+              "ghp_" + "a1B2c3D4e5" * 4, "sk-" + "a1B2c3D4e5" * 3,
+              "0f1e2d3c" * 5)
+    with _hub("token") as hub:
+        clean = hub.module._path_free_evidence
+        for token in tokens:
+            half = len(token) // 2
+            for code in ("\x1b[0m", "\x1b[1;31m", "\x9b0m", r"\x1b[0m",
+                         r"\033[0m"):
+                for text in (token + code + "foo", code + token,
+                             "foo" + code + token, code + token + code,
+                             token[:half] + code + token[half:]):
+                    for shown in (_client(text), clean(text)):
+                        assert not _leaks(token, shown), (ascii(text), shown)
+            # The cut at the read limit must not leave the start of a token.
+            text = "\x1b[0m" * 995 + token
+            for shown in (_client(text), clean(text)):
+                assert not _leaks(token, shown), shown
+
+
+def test_no_secret_shape_gets_past_the_evidence_rules():
+    """What the plain redaction hides, the evidence text must hide too."""
+    import redaction
+
+    word = "s3cr3tPassw0rd" * 2
+    basic = base64.b64encode(("user:" + word).encode("ascii")).decode("ascii")
+    samples = (
+        ("password=", word, ""), ("pass=", word, ""),
+        ("Bearer ", word, ""), ("Basic ", basic, ""),
+        ("-----BEGIN " + "PRIVATE KEY-----\n", word,
+         "\n-----END " + "PRIVATE KEY-----"),
+        ("", "ghp_" + "a1B2c3D4e5" * 4, ""),
+        ("", "github_pat_" + "a1B2c3D4e5" * 3, ""),
+        ("", "xoxb-" + "a1B2c3D4e5" * 2, ""),
+        ("", "sk-ant-" + "a1B2c3D4e5" * 3, ""),
+        ("", "sk-proj-" + "a1B2c3D4e5" * 3, ""),
+        ("", "sk-" + "a1B2c3D4e5" * 3, ""),
+        ("", "AK" + "IA" + "A1B2C3D4E5F6G7H8", ""),
+        ("", "AI" + "za" + "A1B2C3D4E5F6G7H8" * 2 + "J9K", ""),
+        ("", "eyJ" + "a1B2c3D4e5" * 4 + "." + "f6G7h8I9j0" * 2, ""),
+        ("", "a1B2c3D4e5" * 5, ""), ("", "0f1e2d3c" * 4, ""),
+        ("sshpass -p ", word, ""), ("--password=", word, ""),
+        ("mysql -p", word, ""),
+        ("https://user:", word, "@db.example.test"),
+    )
+    for pattern in redaction.SECRET_PATTERNS:
+        if pattern not in redaction.SECRET_REFUSAL_PATTERNS:
+            assert any(pattern.search("".join(sample)) for sample in samples), (
+                pattern.pattern)
+
+    codes = ("\x1b[0m", "\x1b[38;5;12m", "\x1b[K", "\x1b[", "\x1b[4", "\x1b",
+             "\x1b7", "\x1b(B", "\x9b0m", "\x1b]8;;https://x.test/a\x07",
+             r"\x1b[0m", r"\033[0m", "\0", "\x1b[38;5;12m ")
+    hidden = 0
+    with _hub("sweep") as hub:
+        clean = hub.module._path_free_evidence
+        for head, secret, tail in samples:
+            half = len(secret) // 2
+            for code in codes:
+                for middle in (
+                        code + head + secret + tail, head + code + secret + tail,
+                        head + secret[:half] + code + secret[half:] + tail,
+                        head + secret + code + tail, head + secret + tail + code):
+                    for text in (middle, "x" + middle, middle + "foo",
+                                 middle + "9 ", "x" + middle + " foo"):
+                        plain = redaction.redact_training_text(text)[0]
+                        if _leaks(secret, plain):
+                            continue
+                        hidden += 1
+                        for shown in (_client(text), clean(text)):
+                            assert not _leaks(secret, shown), (
+                                ascii(text), shown)
+    assert hidden > 1000, hidden
+
+
+def test_plain_redaction_keeps_terminal_codes():
+    import redaction
+
+    for text in (r"use \033[0m to reset", "limit [10m/s]", "\x1b[1mbold\x1b[0m"):
+        assert redaction.redact_training_text(text) == (text, 0), ascii(text)
 
 
 def test_path_search_time_is_bounded():

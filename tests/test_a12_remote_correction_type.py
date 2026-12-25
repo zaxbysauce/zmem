@@ -193,6 +193,57 @@ def test_refused_entry_does_not_block_a_repeat():
         assert len(_rows(hub.store)) == 1
 
 
+def test_entry_from_an_older_client_is_stored():
+    client, hub_dir = _case("older")
+    env = _client_env(client)
+    _run_hook(env, PLAIN)
+    _run_hook(env, REMEMBER)
+    # The shape that the older hook queued: the class as the type, no tag.
+    entries = _queued(env)
+    for entry in entries:
+        entry["args"]["type"] = entry["args"].pop("tags").split("-", 1)[1]
+    opqueue.queue_path("local", env).write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries),
+        encoding="utf-8")
+    _run_hook(env, PLAIN)
+    assert len(_queued(env)) == 2, _queued(env)
+
+    # Not from the hook, or with a masked name: the hub still refuses these.
+    masked = "project:[REDACTED_PATH]"
+    for namespace, signal in ((NS, "none"), (masked, "user")):
+        opqueue.enqueue("local", "capture", {
+            "content": "refused text " + signal, "namespace": namespace,
+            "type": "auto", "signal": signal}, env=env)
+    with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+        opqueue.flush("local", hub.http(), env)
+        outcomes = [(entry["status"], entry.get("receipt", {}).get("error"))
+                    for entry in _queued(env)]
+        rows = _rows(hub.store)
+    assert outcomes == [("committed", None)] * 2 + [
+        ("rejected", "invalid_type")] * 2, outcomes
+    assert [row[:2] for row in rows] == [
+        ("lesson", PLAIN), ("lesson", REMEMBER)], rows
+    assert "correction-auto" in rows[0][2], rows
+    assert "correction-explicit" in rows[1][2], rows
+
+
+def test_text_with_terminal_codes_is_kept():
+    texts = (r"remember: use \033[0m to reset the color",
+             "remember: keep the speed limit at [10m/s] here")
+    client, hub_dir = _case("bytes")
+    env = _client_env(client)
+    for text in texts:
+        _run_hook(env, text)
+        opqueue.enqueue("local", "add", {
+            "content": "written " + text, "namespace": NS + "-add",
+            "type": "fact"}, env=env)
+    expected = [start + text for text in texts for start in ("", "written ")]
+    assert [entry["args"]["content"] for entry in _queued(env)] == expected
+    with fake_mcp_hub.fake_hub(hub_dir, "test-698") as hub:
+        opqueue.flush("local", hub.http(), env)
+        assert [row[1] for row in _rows(hub.store)] == expected
+
+
 def test_only_refused_states_reopen_a_dedup_key():
     client, _hub_dir = _case("states")
     env = _client_env(client)
