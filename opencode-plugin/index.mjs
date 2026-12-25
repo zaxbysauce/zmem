@@ -124,8 +124,12 @@ function expandHome(p) {
 const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
   + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
   + "does not support (postgres-reservation-required).";
-const NOTICE_LINE_MAX = 3; // lines with no reply to judge them by
-const NOTICE_TOTAL_MAX = 10; // lines per session, whatever happens
+const NOTICE_LINE_MAX = 3; // user turns with no reply to judge them by
+const NOTICE_TOTAL_MAX = 10; // user turns per session, whatever happens
+const CONTINUING_FINISH = new Set(["tool-calls", "unknown"]);
+// Archived tool output is cut to its start and end. Full outputs can push a
+// session file past the miner's 8 MB limit, which skips the whole file.
+const ARCHIVE_TOOL_TEXT_MAX = 4000;
 const AUXILIARY_AGENTS = new Set(["title", "summary", "compaction"]);
 
 // --- Injection bridge (ONE python subprocess per request) --------------------
@@ -519,6 +523,16 @@ function normalizeTs(value) {
   return null;
 }
 
+function cutToolText(text) {
+  if (text.length <= ARCHIVE_TOOL_TEXT_MAX) return text;
+  const half = ARCHIVE_TOOL_TEXT_MAX / 2;
+  // Do not split a surrogate pair: a lone half breaks the Python readers.
+  const head = text.slice(0, half).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = text.slice(-half).replace(/^[\uDC00-\uDFFF]/, "");
+  return head + "\n[... zmem cut "
+    + (text.length - head.length - tail.length) + " characters ...]\n" + tail;
+}
+
 function normalizeBlocks(parts) {
   const blocks = [];
   for (const part of parts || []) {
@@ -785,14 +799,20 @@ export function appendTurn(message, sourcePath) {
       if (b && typeof b === "object" && typeof b.text === "string") {
         const r = redactCaptureText(b.text);
         redactions += r.count;
-        return r.count ? { ...b, text: r.text } : b;
+        // Cut AFTER redaction, so that a cut cannot hide a secret from it.
+        const text = b.type === "tool" ? cutToolText(r.text) : r.text;
+        return text === b.text ? b : { ...b, text };
       }
       return b;
     });
     if (redactions) turn.secret_warning = true;
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.appendFileSync(target,
-      JSON.stringify(turn) + "\n", "utf-8");
+    // New folders and files are private on POSIX (Windows ignores the mode;
+    // existing ones keep theirs). A path the user chose is left to the user.
+    const own = !process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+    fs.mkdirSync(path.dirname(target),
+      { recursive: true, ...(own && { mode: 0o700 }) });
+    fs.appendFileSync(target, JSON.stringify(turn) + "\n",
+      { encoding: "utf-8", ...(own && { mode: 0o600 }) });
     seqCounters.set(target, seq);
     finalizedTurns.add(turnUuid);
     return true;
@@ -1029,10 +1049,10 @@ export default async function zmemPlugin(input, options = {}) {
   // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
   // and this adapter cannot acknowledge one. Say so. No hook proves that a
   // prepared request reached the model, so the line counts as delivered only
-  // when an assistant message of a request that carried it completes with a
-  // finish reason and no error. A context overflow that starts compaction
-  // completes with neither. Until then it repeats:
-  // losing the line is worse than repeating it.
+  // when the final answer of a user turn that carried it completes: a finish
+  // reason, no error. A tool step is not an answer, and each step is its own
+  // request, so every step of the turn carries the line (that also keeps the
+  // prompt prefix stable). Losing the line is worse than repeating it.
   const noticeState = new Map(); // sessionID -> counters, see noticeFor
   const toasted = new Set(); // top-level sessionIDs
   const parentOf = new Map(); // child sessionID -> parent sessionID
@@ -1050,22 +1070,23 @@ export default async function zmemPlugin(input, options = {}) {
     return current;
   }
 
-  // unconfirmed: lines not yet refunded (title, retry, failed message).
-  // total: every line pushed, so a provider that always fails stays bounded.
-  // pushed / missed: the transforms since the last conversation request.
-  // awaiting: the user message whose request carried the line.
+  // turns: user turns that carried the line, so a provider that always fails
+  // stays bounded. unjudged: those with no verdict yet. loose: lines that
+  // chat.params has not attributed to a turn. open: the running turn that
+  // carries the line. carried: its latest request had it. pushed / missed:
+  // the transforms since the last conversation request.
   function noticeFor(sessionId) {
     let state = noticeState.get(sessionId);
     if (!state) {
-      state = { unconfirmed: 0, total: 0, delivered: false, pushed: false,
-        missed: false, awaiting: null };
+      state = { turns: new Set(), unjudged: new Set(), loose: 0, open: null,
+        carried: false, delivered: false, pushed: false, missed: false };
       bounded(noticeState).set(sessionId, state);
     }
     return state;
   }
 
-  function refund(state) {
-    state.unconfirmed = Math.max(0, state.unconfirmed - 1);
+  function withinLimits(state, lines) {
+    return lines < NOTICE_LINE_MAX && state.turns.size < NOTICE_TOTAL_MAX;
   }
 
   function announceUnsupportedHub(sessionId, envelope, system) {
@@ -1076,13 +1097,12 @@ export default async function zmemPlugin(input, options = {}) {
       return;
     }
     const state = noticeFor(sessionId);
-    if (!state.delivered && state.unconfirmed < NOTICE_LINE_MAX
-        && state.total < NOTICE_TOTAL_MAX && Array.isArray(system)) {
+    if (!state.delivered && Array.isArray(system) && (state.open !== null
+        || withinLimits(state, state.loose + state.unjudged.size))) {
       system.push("ZMem notice (ignore it if your only task is to write a "
         + "session title or compact this session): "
         + POSTGRES_UNSUPPORTED_NOTICE + " Tell the user this once.");
-      state.unconfirmed += 1;
-      state.total += 1;
+      state.loose += 1;
       state.pushed = true;
     } else {
       state.missed = true;
@@ -1109,31 +1129,48 @@ export default async function zmemPlugin(input, options = {}) {
     const name = (agent && agent.name) || agent;
     if (!state || typeof name !== "string") return;
     if (AUXILIARY_AGENTS.has(name)) {
-      refund(state);
+      state.loose = Math.max(0, state.loose - 1);
       return;
     }
     const turn = (hookInput.message && hookInput.message.id) || "";
-    if (state.awaiting === turn) refund(state); // a retry of the same turn
     // Another transform without the line may belong to this request.
-    state.awaiting = state.pushed && !state.missed ? turn : null;
+    let carried = state.pushed && !state.missed;
     state.pushed = false;
     state.missed = false;
+    if (carried) state.loose = Math.max(0, state.loose - 1);
+    // A turn that never got a verdict can leak one line into the next turn;
+    // the limits close it here.
+    if (!state.turns.has(turn) && !withinLimits(state, state.unjudged.size)) {
+      carried = false;
+    }
+    if (carried) {
+      state.turns.add(turn);
+      state.unjudged.add(turn);
+      state.open = turn;
+    } else if (state.open !== turn) {
+      state.open = null;
+    }
+    state.carried = carried;
   }
 
   function noteReply(event) {
     const info = event.properties && event.properties.info;
     if (!info || info.role !== "assistant" || info.summary) return;
     const state = noticeState.get(info.sessionID);
-    if (!state || state.awaiting === null) return;
-    if (state.awaiting && info.parentID !== state.awaiting) return;
-    const completed = Boolean(info.time && info.time.completed);
-    if (!info.error && !completed) return;
-    if (!info.error && info.finish && info.finish !== "error") {
-      state.delivered = true;
-    } else {
-      refund(state);
+    if (!state || state.open === null) return;
+    if (state.open && info.parentID !== state.open) return;
+    if (!info.error) {
+      if (!(info.time && info.time.completed)) return;
+      // The turn goes on (OpenCode 1.18.3 session/prompt.ts).
+      if (CONTINUING_FINISH.has(info.finish)) return;
     }
-    state.awaiting = null;
+    // A context overflow that starts compaction completes with no finish.
+    if (!info.error && info.finish && info.finish !== "error") {
+      if (state.carried) state.delivered = true;
+    } else {
+      state.unjudged.delete(state.open);
+    }
+    state.open = null;
   }
 
   function noteParentSession(event) {
