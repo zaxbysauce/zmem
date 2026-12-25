@@ -51,37 +51,4 @@ export function boundCaptureQueue(queue, cap, currentSession) {
   return out;
 }
 
-// Credential shapes that the backend refuses in a namespace: a port of
-// has_credential_shape in skills/memory/scripts/redaction.py, without the
-// "Basic" header and "sudo -S" forms. Group 1, where present, is kept.
-const REDACTED_SECRET = "[REDACTED_SECRET]";
-const SECRET_VALUES = [
-  /((?:api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)\s*[:=]\s*)\S{8,}/gi,
-  /^([ \t]*pass[ \t]*[:=][ \t]*)\S{8,}/gim,
-  /((?<![A-Za-z0-9_])sshpass\s+-p\s+)\S+/gi,
-  /(--password=)\S+/gi,
-  /((?<![A-Za-z0-9_])(?:ssh|mysql|psql)[ \t]+-p)\S+/gi,
-  /(:\/\/[^\s:/@]+:)[^\s@]+(?=@)/g,
-];
-const SECRET_TOKENS = [
-  /(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._+/~-]{16,}/gi,
-  /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----(?:[\s\S]*?-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----)?/g,
-  /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])/g,
-  /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g,
-  /(?<![A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])/g,
-  /(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}/g,
-  /(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])/g,
-  /(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
-  /(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}/g,
-];
-
-export function maskSecrets(text) {
-  let out = String(text ?? "");
-  for (const pattern of SECRET_VALUES) {
-    out = out.replace(pattern, "$1" + REDACTED_SECRET);
-  }
-  for (const pattern of SECRET_TOKENS) {
-    out = out.replace(pattern, REDACTED_SECRET);
-  }
-  return out;
-}
+export { maskSecrets } from "./mask-secrets.cjs";

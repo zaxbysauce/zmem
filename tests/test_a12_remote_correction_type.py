@@ -604,8 +604,8 @@ def test_deepseek_mask_removes_the_whole_value():
 
 
 def test_deepseek_mask_is_linear_on_hostile_text():
-    # Each text took minutes with a pattern that scans the rest again. The
-    # limit is the 20 seconds of _mask; a linear scan needs milliseconds.
+    # A pattern that scans the rest again at each unit needs far more than the
+    # 20 seconds that _mask allows.
     size = 1000000
     begin = "-----BEGIN PRIVATE " + "KEY-----"
     for unit in ("://a:", "-eyJ", begin, "token ", "Basic ", "pass\t"):

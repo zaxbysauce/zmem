@@ -340,9 +340,9 @@ export function plugin(ctx, config = {}) {
           "code=%s", "code=" + moment.raw.code)
           // Mask before the cut: a cut token no longer matches a pattern.
           .replace("out=%s",
-            "out=" + maskSecrets(moment.raw.out || "").slice(0, 200))
+            "out=" + maskSecrets(moment.raw.out, 200))
           .replace("err=%s",
-            "err=" + maskSecrets(moment.raw.err || "").slice(0, 300));
+            "err=" + maskSecrets(moment.raw.err, 300));
       }
       const rendered = envelope && envelope.rendered;
       state.envelopeKeys = envelope ? Object.keys(envelope).sort() : [];
@@ -361,9 +361,10 @@ export function plugin(ctx, config = {}) {
       const text = rendered.length > bound
         ? rendered.slice(0, bound) : rendered;
       state.bounded = rendered.length > bound;
-      state.deliveredText = text;
+      // The model gets ``text``; the state keeps a masked copy.
+      state.deliveredText = maskSecrets(rendered, bound);
       state.acked = false;
-      entry.deliveredText = text;
+      entry.deliveredText = state.deliveredText;
       entry.acked = false;
       state.pendingMsgId = null;
       const msg = createUserMessage({
@@ -590,7 +591,7 @@ export function plugin(ctx, config = {}) {
   try {
     registerTools(ctx, {
       onToolsError: (err) => {
-        state.toolsError = String((err && err.message) || err).slice(0, 300);
+        state.toolsError = maskSecrets((err && err.message) || err, 300);
         writeState();
       },
       onReceipt: (receipt) => {
@@ -620,7 +621,7 @@ export function plugin(ctx, config = {}) {
       },
     });
   } catch (err) {
-    state.toolsError = String((err && err.message) || err).slice(0, 300);
+    state.toolsError = maskSecrets((err && err.message) || err, 300);
     writeState();
   }
 }
