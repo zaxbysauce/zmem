@@ -6857,8 +6857,8 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
                 "SELECT name FROM sqlite_master WHERE type='table' "
                 "AND name IN ('memory', 'snapshot_build')")}
             if "snapshot_build" in _tables:
-                # Same rule as fleet.snapshot._load: a sidecar of another
-                # build does not count (issue #714).
+                # Same rule as fleet.snapshot._load: a publish that ended
+                # between its two files leaves the sidecar of another build.
                 embedded = _json.loads(_snap_conn.execute(
                     "SELECT meta FROM snapshot_build").fetchone()[0])
                 if (not isinstance(meta, dict)
@@ -6888,7 +6888,7 @@ def _fleet_refresh_failure(resolved_store: Path,
                            now: float) -> tuple[str, str, float]:
     """(reason, detail, age in seconds) of the last failed snapshot refresh,
     or ("", "", 0.0). The reason is ``unfinished`` while a refresh runs and
-    after one died (issue #715)."""
+    after one died."""
 
     def text(value: object) -> str:
         if not isinstance(value, str):
@@ -6903,7 +6903,7 @@ def _fleet_refresh_failure(resolved_store: Path,
         failed_at = float(data["failed_at"])
         if not math.isfinite(failed_at):
             return "", "", 0.0
-        # Releases before issue #715 wrote only the kind.
+        # The marker of an older release has only the kind.
         reason = text(data.get("reason")) or text(data.get("kind"))
         return (reason or "unknown", text(data.get("detail")),
                 max(0.0, now - failed_at))

@@ -74,7 +74,8 @@ _INVALID_TOKEN_FILE_WARNING = "transport: invalid token file\n"
 # the broker envelope and doctor, never in hub envelopes.
 REASON_HUB_UNREACHABLE = "hub-unreachable"
 REASON_EMPTY_POOL = "empty-pool"
-# Issue #715: only McpHttp.snapshot returns it (never an envelope reason).
+# Not hub-unreachable: our own limit ended the call and the hub may be up.
+# Only McpHttp.snapshot returns it; it is never an envelope reason.
 REASON_TIME_LIMIT = "time-limit"
 # A client requested bounded prefetch overrides and the hub rejected the
 # versioned optional fields.  This is deliberately distinct from an empty

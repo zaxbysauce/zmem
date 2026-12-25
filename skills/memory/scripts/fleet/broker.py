@@ -845,8 +845,9 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
     def after_output() -> None:
         record_observation()
         if observation.get("hub_answered"):
-            # Issue #715: a detached process does the download. The hook has
-            # answered by now and does not wait for it.
+            # Only now, because even the start of a process would delay the
+            # answer. The download can take minutes, so the hook leaves it to
+            # that process and ends.
             from fleet import snapshot as fleet_snapshot  # noqa: PLC0415
             try:
                 fleet_snapshot._start_refresh(dict(source))  # noqa: SLF001

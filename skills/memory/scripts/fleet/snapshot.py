@@ -170,7 +170,8 @@ def _sweep_scratch(broker_dir: Path, locked: bool) -> None:
                 (locked or old > SCRATCH_DEAD_S)
                 and process_alive(path.name.split("-")[0]) is False):
             shutil.rmtree(path, ignore_errors=True)
-    # Fixed names that releases before issue #714 used.
+    # Older releases worked under fixed names, and their crashes left memory
+    # text there too.
     for path in (*root.glob("src.sqlite*"),
                  *broker_dir.glob("snapshot.sqlite.tmp*"),
                  broker_dir / "snapshot.meta.json.tmp",
@@ -989,9 +990,10 @@ def _refresh_locked(http: Any, env: dict[str, str],
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         failure_reason = payload.get("reason") if isinstance(payload, dict) else None
         if failure_reason == "time-limit":
-            # Issue #715: the hub may well be up, only the answer took too
-            # long. Its own kind: a download that ran into its limit is not
-            # repeated at every prompt.
+            # Not "hub-unreachable", which would send the operator to the
+            # wrong place: the hub may be up and only slow. A kind of its
+            # own, because that one is retried at every prompt, and each try
+            # would download for the whole limit again.
             _refuse_refresh(
                 "time-limit", "the hub did not send the snapshot in time",
                 env)
@@ -1083,8 +1085,8 @@ def _refresh_due(env: dict[str, str]) -> bool:
     # backoff suppresses re-fetches when the broker has NO usable pair
     # (fresh fetches are the expensive scratch-schema rebuilds) or when
     # the hub ANSWERED but the payload was refused (a poisoned row is an
-    # operator condition, not an outage that recovers on retry). Issue
-    # #715: the same holds for a refresh that ran into its time limit.
+    # operator condition, not an outage that recovers on retry). The same
+    # holds after a time limit: the next try would probably need as long.
     # One that is unfinished, or that this machine could not run, blocks
     # the next one only for as long as a refresh can run: after that its
     # process is dead, and the hub has refused nothing. A payload that
@@ -1133,7 +1135,8 @@ def _refresh_and_clear(http: Any, env: dict[str, str],
 
 def _maybe_refresh(http: Any, env: dict[str, str],
                    budget_ms: int | None = None) -> bool:
-    """Refresh in this process when one is due (hooks: _start_refresh)."""
+    """Refresh in this process when one is due. Only tests call it, to run
+    the due check and the refresh together; the hooks use _start_refresh."""
     return _refresh_due(env) and _refresh_and_clear(http, env, budget_ms)
 
 
