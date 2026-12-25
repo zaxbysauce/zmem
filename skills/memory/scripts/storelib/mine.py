@@ -1920,6 +1920,9 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
         print("[zmem] queue-list: %d damaged queue file(s) kept aside: %s; "
               "queue-clear --all deletes them AND every pending item"
               % (len(kept), ", ".join(kept)))
+        if any(".handled.corrupt-" in name for name in kept):
+            print("[zmem] queue-list: the record of reviewed candidates was "
+                  "damaged; candidates already reviewed can be offered again")
     if not items:
         if not unreadable:
             print("(no correction candidates pending)")

@@ -199,6 +199,17 @@ def _resolve_hook_namespace() -> str:
         return "user:global"
 
 
+def _is_unknown_project(namespace: str) -> bool:
+    """True when ``user:global`` is only the resolver's fallback, not a
+    configured namespace. ZMEM_NAMESPACE_FALLBACK=1 comes from an outer
+    launcher whose ZMEM_NAMESPACE was that same fallback."""
+    if namespace != "user:global" or os.environ.get(
+            "ZMEM_MCP_NAMESPACE", "").strip():
+        return False
+    return (not os.environ.get("ZMEM_NAMESPACE", "").strip()
+            or os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
+
+
 def _run_hermes_reflect(payload: dict) -> dict:
     """Run the one-payload ``hermes-reflect`` capture/prepare bridge.
 
@@ -521,14 +532,6 @@ def _retain_compatibility_payload(
     """
     if not _auto_retain_enabled():
         return
-    if namespace == "user:global" and not any(
-            os.environ.get(name, "").strip()
-            for name in ("ZMEM_MCP_NAMESPACE", "ZMEM_NAMESPACE")):
-        # The resolver's fallback, not a configured namespace: never file an
-        # unknown project's text as global (issue #718).
-        sys.stderr.write("[zmem] retain: namespace unresolved; "
-                         "the project is unknown, nothing queued\n")
-        return
     scripts = _scripts_dir()
     if scripts is None:
         return
@@ -585,15 +588,22 @@ def main() -> int:
 
     # Issue #177: one retention subprocess pair (retain-adapt -> retain, host
     # hermes-compat) before passive delivery; fail-open on every path.
-    _retain_compatibility_payload(payload, session_id=session,
-                                  namespace=namespace)
+    # Never file an unknown project's text as global (issue #718): no
+    # retention, and no text for the correction capture below.
+    unknown_project = _is_unknown_project(namespace)
+    if unknown_project:
+        sys.stderr.write("zmem-reflect: namespace unresolved; the project is "
+                         "unknown, nothing queued\n")
+    else:
+        _retain_compatibility_payload(payload, session_id=session,
+                                      namespace=namespace)
 
     # One store-owned capture/prepare call runs before the independent delivery
     # switch. ZMEM_INJECT=0 suppresses delivery but preserves this one capture.
     prep = _run_hermes_reflect({
         "namespace": namespace,
         "session_id": session,
-        "user_message": user_message,
+        "user_message": "" if unknown_project else user_message,
     })
 
     # Issue #110 (P0-5): passive-injection kill switch — capture above

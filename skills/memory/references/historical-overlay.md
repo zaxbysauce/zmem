@@ -974,10 +974,11 @@ fact of the producing call), best-effort per ring CURSOR
 `(ts, event-count)` — same-second events still deliver; a transient store
 failure after the at-most-once marker skips that cursor's delivery. Hermes
 delivery's namespace follows the hook chain `ZMEM_MCP_NAMESPACE` →
-`ZMEM_NAMESPACE` → `user:global` (issue #71 review: one chain for prefetch,
-recall, and correction capture — Hermes hook events themselves carry no
-namespace); project-scoped operation context delivers
-on the coding-host PreToolUse surface. All query-context persistence
+`ZMEM_NAMESPACE` → the project directory → `user:global` (issue #71 review: one
+chain for prefetch, recall, and correction capture — Hermes hook events
+themselves carry no namespace). The `user:global` fallback serves delivery only:
+corrections are not captured for an unknown project. Project-scoped
+operation context delivers on the coding-host PreToolUse surface. All query-context persistence
 (rings, delivery markers, and the session delivery ledger) lives under `<data>/ops/`
 sidecars and never grows the store's tables. Codex pre-tool injection is
 WIRED (issue #95): `hooks.codex.json` registers `PreToolUse` with matcher
@@ -3098,25 +3099,35 @@ false on a partial write, a classify failure or an invalid override, so a
 caller can tell a successful no-op from a failure even though every hook path
 still exits 0. When `retain` receives no readable evidence row it adds
 `"reason":"no_readable_records"`, so that case differs from "nothing to keep".
+When another writer holds the queue it writes nothing and answers `"ok":true`
+with `"reason":"queue_busy"`; the next run offers the same candidates.
 
 Candidates that `queue-clear` removes are remembered (up to 1000 ids per
 namespace, in `queue/<namespace>.handled`) and are not queued again. A queue
 file that cannot be read is left unchanged and the write is refused
 (`queue_unreadable`); a corrupt one is kept as `<name>.corrupt-<hex>` until
-`queue-clear --all` deletes it with the queue. An outcome candidate keeps one id
-per session and message, however many errors it covers. DeepSeek runs the
-retention driver on each turn; with no `ZMEM_NAMESPACE` it resolves the
+`queue-clear --all` deletes it with the queue. When the `.handled` record itself
+was corrupt, reviewed candidates can be offered again; the text form of
+`queue-list` says so. An outcome candidate keeps one id per session and
+message, however many errors it covers. DeepSeek runs the retention driver on
+each turn; with no `ZMEM_NAMESPACE` it resolves the
 namespace from `ZMEM_CWD`, else reports `namespace_unresolved`. Its last result
 can carry `dropped` (records over 1 MiB), `trimmed` (records past the newest
 200 or the 1 MiB total) and the reasons `records_too_large` or
 `retain_error:<class|no_result>`. `queue-list --json` adds `unreadable` (file
 name) and `kept_copies` (`count`, `files`) when they apply.
 
-A Stop, SessionEnd or Hermes compatibility run whose project is unknown queues
-nothing and logs `namespace unresolved`. The launcher marks that case with
-`ZMEM_NAMESPACE_FALLBACK=1`. An operator who sets `ZMEM_NAMESPACE=user:global`
-still gets those candidates in the global queue. When a waiting outcome item
-cannot be updated, `retain` answers `"ok":false`.
+A Stop, SessionEnd or Hermes hook run whose project is unknown queues nothing and
+logs `namespace unresolved`; for the Hermes hook this includes its live
+correction capture. The launcher marks that case with
+`ZMEM_NAMESPACE_FALLBACK=1`. On the launcher hosts (Claude Code, Codex, ZCode) a
+configured `ZMEM_NAMESPACE=user:global` files to the global queue only when the
+project is unknown, because a known project replaces it. The Hermes provider is
+different: it files to its documented `user:global` default.
+
+When a waiting outcome item cannot be updated, `retain` answers `"ok":false`. A
+required Hermes checkpoint then raises although the older item stays queued,
+because the newer evidence is not saved yet; a retry repeats the update.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex

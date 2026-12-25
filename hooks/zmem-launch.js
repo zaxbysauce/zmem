@@ -1590,9 +1590,11 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
         }) : "";
     // The resolver answers user:global only when the project is unknown. Say
     // so, unless the operator configured user:global: retention must not file
-    // an unknown project's text there (issue #718).
+    // an unknown project's text there (issue #718). An inherited user:global
+    // that carries the mark is an outer launcher's fallback, not a setting.
     env.ZMEM_NAMESPACE_FALLBACK = env.ZMEM_NAMESPACE === "user:global"
-        && (process.env.ZMEM_NAMESPACE || "").trim() !== "user:global" ? "1" : "";
+        && ((process.env.ZMEM_NAMESPACE || "").trim() !== "user:global"
+            || process.env.ZMEM_NAMESPACE_FALLBACK === "1") ? "1" : "";
     env.ZMEM_SKILLS_DIRS = skillsDirs;
     env.ZMEM_TIER0 = tier0;
     env.ZMEM_CTX_BUDGET = ctxBudget;

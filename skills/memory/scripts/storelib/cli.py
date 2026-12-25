@@ -7575,7 +7575,7 @@ def main():
                 # benign contention into a checkpoint-v2 host abort.
                 _retain_err(
                     "[zmem] retain: queue busy, deferred to the next run\n")
-                _retain_result(0, True)
+                _retain_result(0, True, "queue_busy")
                 sys.exit(0)
             total -= reviewed
             if landed < total:
