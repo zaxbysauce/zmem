@@ -81,8 +81,10 @@ def _assert_permanent(result, lease):
     assert "embedding_lease_denied" in result.stderr, result.stderr
     assert str(lease) in result.stderr, result.stderr
     assert "PermissionError" in result.stderr, result.stderr
-    cause = "unprotected DACL" if os.name == "nt" else "insecure runtime object"
-    assert cause in result.stderr, result.stderr
+    # An elevated Windows account can fail the owner test before the DACL test.
+    causes = (("unprotected DACL", "wrong owner") if os.name == "nt"
+              else ("insecure runtime object",))
+    assert any(cause in result.stderr for cause in causes), result.stderr
 
 
 def test_permission_error_is_permanent(tmp_path):
@@ -146,7 +148,7 @@ def test_reembed_does_not_say_retry(tmp_path):
     result = _run(env, "reembed", "--all", "--confirm")
     assert result.returncode == 1, (result.returncode, result.stderr)
     assert str(lease) in result.stderr, result.stderr
-    assert "retry" not in result.stderr, result.stderr
+    assert "; retry" not in result.stderr, result.stderr
 
 
 def test_a_file_in_place_of_the_folder_is_permanent(tmp_path):

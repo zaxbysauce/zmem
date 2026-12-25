@@ -3860,17 +3860,37 @@ def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]
     return found
 
 
-def _codex_hook_state(cfg, hooks_files: list[Path]) -> tuple[dict, set]:
-    """Approved (per source) and disabled handlers of this repo's hook file.
+def _codex_zmem_plugins(cfg) -> set[str] | None:
+    """Enabled ``zmem@*`` ids from ``[plugins."<id>"]``; None if none is listed.
+
+    Codex's rule: an explicit ``enabled``, else ``[plugins._default]``, else on.
+    """
+    plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
+    if not isinstance(plugins, dict):
+        return None
+    default = plugins.get("_default")
+    default_on = default.get("enabled", True) if isinstance(default, dict) else True
+    listed = {name: entry for name, entry in plugins.items()
+              if name.startswith("zmem@") and isinstance(entry, dict)}
+    if not listed:
+        return None
+    return {name for name, entry in listed.items()
+            if entry.get("enabled", default_on) is True}
+
+
+def _codex_hook_state(cfg, hooks_files: list[Path],
+                      plugins: set[str] | None) -> tuple[dict, dict]:
+    """Approved and disabled handlers of this repo's hook file, per source.
 
     Codex keys hooks.state per handler: ``{source}:{event}:{group}:{handler}``,
     where source is ``{plugin_id}:{path in plugin}`` for a plugin and the hooks
-    file path otherwise. Other files and plugins never count.
+    file path otherwise. Other files and plugins never count, nor does a zmem
+    plugin outside ``plugins`` when that set is given.
     """
     hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
     state = hooks.get("state") if isinstance(hooks, dict) else None
     approved: dict[str, set] = {}
-    disabled: set = set()
+    disabled: dict[str, set] = {}
     if not isinstance(state, dict):
         return approved, disabled
     targets = {_norm_key(p) for f in hooks_files for p in (f, f.absolute())}
@@ -3881,13 +3901,16 @@ def _codex_hook_state(cfg, hooks_files: list[Path]) -> tuple[dict, set]:
         source = parts[0]
         plugin_id, _, relative = source.partition(":")
         from_plugin = (plugin_id.startswith("zmem@")
+                       and (plugins is None or plugin_id in plugins)
                        and relative == "hooks/hooks.codex.json")
         if not from_plugin and _norm_key(source) not in targets:
             continue
         handler = tuple(parts[1:])
-        if entry.get("enabled") is False:
-            disabled.add(handler)
-        elif isinstance(entry.get("trusted_hash"), str) and entry["trusted_hash"]:
+        enabled = entry.get("enabled", True)
+        if enabled is False:
+            disabled.setdefault(source, set()).add(handler)
+        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
+                and entry["trusted_hash"]):
             approved.setdefault(source, set()).add(handler)
     return approved, disabled
 
@@ -3967,19 +3990,26 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         )
     registered_all = _codex_manifest_hook_ids(manifest_path)
     compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
+    plugins = _codex_zmem_plugins(cfg)
     approved, disabled = _codex_hook_state(
-        cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path])
+        cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
+    # Codex loads every enabled plugin, so each of them needs its own approval.
+    required = [f"{name}:hooks/hooks.codex.json" for name in sorted(plugins or ())]
     trusted: list[str] = []
     missing: list[str] = []
     off: list[str] = []
     for event in compared:
         handlers = _codex_hook_handlers(manifest_data, event)
-        # One source must approve every handler; an event with none never passes.
-        if handlers and any(handlers <= seen for seen in approved.values()):
+        # A source must approve every handler; an event with none never passes.
+        if required:
+            trust = all(handlers <= approved.get(name, set()) for name in required)
+        else:
+            trust = any(handlers <= seen for seen in approved.values())
+        if handlers and trust:
             trusted.append(event)
             continue
         missing.append(event)
-        if handlers & disabled:
+        if any(handlers & disabled.get(name, set()) for name in required or disabled):
             off.append(event)
     if missing:
         summary = f"untrusted-hook {','.join(missing)}"

@@ -3636,9 +3636,8 @@ class DoctorInstallSkewTest(unittest.TestCase):
         )
         self.assertIn("session_start", hook_ids, hook_ids)
         self.assertIn("pre_tool_use", hook_ids, hook_ids)
-        # The fixture config trusts only session_start for C:/fixture/repo;
-        # matching is a string comparison and never requires that key to
-        # exist as a real directory.
+        # The fixture config approves only the session_start handler, under a
+        # zmem plugin source, so the key does not depend on the repo path.
         check = doctor._check_codex_manifest_trust(self.home, Path("C:/fixture/repo"))
         self.assertEqual(check["id"], "untrusted-hook", check)
         self.assertEqual(check["status"], "warn", check)

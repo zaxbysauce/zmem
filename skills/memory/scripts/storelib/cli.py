@@ -4078,8 +4078,7 @@ def _print_bounded_preview(conn, args, **kwargs):
 def _exit_if_lease_denied(exc):
     """Issue #731: a denied lease folder is permanent, so never say retry."""
     if isinstance(exc, EmbeddingLeaseDenied):
-        print(f"[zmem] embedding_lease_denied: fix the permissions or ownership of "
-              f"{exc.path} ({type(exc.cause).__name__}: {exc.cause})", file=sys.stderr)
+        print(f"[zmem] {exc}", file=sys.stderr)
         sys.exit(77)
 
 

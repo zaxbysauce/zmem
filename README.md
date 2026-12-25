@@ -927,7 +927,9 @@ store directory the plugin hosts use.
   code before you approve) with the `hooks.state` entry Codex keeps for each
   handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
   plugin or this repository's `hooks/hooks.codex.json`; other files and
-  plugins do not count. A handler with no `trusted_hash`, or with
+  plugins do not count. When `config.toml` lists `zmem` plugins under
+  `[plugins."<id>"]`, each enabled one needs its own approval and the others do
+  not count. A handler with no `trusted_hash`, or with
   `enabled = false`, warns `untrusted-hook <ids>`. Doctor does not compute
   Codex's hash, so a pass can be an approval of older hook text. Reapproval is
   always manual.

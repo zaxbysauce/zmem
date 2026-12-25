@@ -137,8 +137,10 @@ unset:
 A write that needs local inference takes a per-user lease in
 `~/.zmem-write-embedding-lease`. `vector_preparation_retry` with exit 75 means
 the lease was busy or inference failed; retry. `embedding_lease_denied` with
-exit 77 means a permission or ownership check refused that folder; a retry
-cannot succeed until you fix the folder named in the message.
+exit 77 means the folder cannot be used (permission or ownership, not a folder,
+symlink loop, read-only file system). The message names the path that refused,
+which can be a parent of the lease folder; a retry cannot succeed until you fix
+it.
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers

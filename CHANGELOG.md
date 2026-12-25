@@ -402,7 +402,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - Four operator messages now name the real cause (#731, #732, #733, #734). A
-  write whose embedding lease folder is denied exits 77 with
+  `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
+  that cannot use the embedding lease folder exit 77 with
   `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
   when capture receipts without a timestamp reach 80% of their limit. The
   `untrusted-hook` check reads the per-handler approvals that Codex really

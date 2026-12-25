@@ -24,11 +24,16 @@ class VectorPreparationUnavailable(RuntimeError):
 
 
 class EmbeddingLeaseDenied(VectorPreparationUnavailable):
-    """The lease folder refused access; a retry cannot fix it."""
+    """The lease folder cannot be used; a retry cannot fix it."""
 
     def __init__(self, path, cause):
-        super().__init__(f"local inference lease denied: {path}")
+        super().__init__(f"embedding_lease_denied: fix {path} "
+                         f"({type(cause).__name__}: {cause})")
         self.path, self.cause = path, cause
+
+
+# Besides PermissionError: read-only file system, not a folder, symlink loop.
+_PERMANENT_ERRNOS = (errno.EROFS, errno.ENOTDIR, errno.ELOOP)
 
 
 class StalePreparedEmbedding(ValueError):
@@ -129,8 +134,9 @@ class _LocalInferenceLease:
                 if not _lock_busy(exc):
                     # Checked after _lock_busy: Windows sharing and lock
                     # violations are PermissionError too.
-                    if isinstance(exc, PermissionError):
-                        raise EmbeddingLeaseDenied(path, exc) from exc
+                    if isinstance(exc, PermissionError) or exc.errno in _PERMANENT_ERRNOS:
+                        refused = getattr(exc, "refused_path", path)
+                        raise EmbeddingLeaseDenied(refused, exc) from exc
                     raise VectorPreparationUnavailable("local inference lease unavailable") from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
