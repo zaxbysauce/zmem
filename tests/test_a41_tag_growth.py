@@ -257,6 +257,59 @@ def test_similar_row_is_bounded():
         assert "left out" in done.stderr, done.stderr[-500:]
 
 
+def test_text_mode_fold_warns():
+    """AC1: a fold says so on stderr too, for `add` and for `update`."""
+    full = ",".join(tag for index in range(4) for tag in _batch(index))
+    with _root() as root:
+        store = _Store(root)
+        first = store.add(FACT, full)["id"]
+        done = store.run("add", "--namespace", NS, "--type", "fact", "--content", FACT,
+                         "--signal", "test", "--tags", ",".join(_batch(5)))
+        assert done.returncode == 0, done.stderr[-1500:]
+        assert f"of memory {first} were left out" in done.stderr, done.stderr[-1500:]
+
+        other = store.add("Harbour relay settings are described elsewhere",
+                          ",".join(_batch(6)))["id"]
+        done = store.run("update", "--id", other, "--content", FACT)
+        assert done.returncode == 0, done.stderr[-1500:]
+        assert f"of memory {first} were left out" in done.stderr, done.stderr[-1500:]
+        assert len(store.tags(first)) <= LIMIT
+
+
+def test_queued_fold_reports_left_out_tags():
+    """AC1: the receipt of a queued operation names the loss, once."""
+    full = ",".join(tag for index in range(4) for tag in _batch(index))
+    with _root() as root:
+        store = _Store(root)
+        first = store.add(FACT, full)["id"]
+        other = store.add("Harbour relay settings are described elsewhere", "")["id"]
+        ops = store.root / "ops.jsonl"
+
+        def apply(op_id, kind, **args):
+            ops.write_text(json.dumps({"op_id": op_id, "op": kind, "args": args}) + "\n",
+                           encoding="utf-8")
+            return store.json("apply-ops", "--in", str(ops), "--json")["receipts"][0]
+
+        # Another letter case: the writer folds it, the replay guard does not.
+        add = {"namespace": NS, "type": "fact", "content": FACT.upper(),
+               "tags": ",".join(_batch(5))}
+        done = apply("op-add", "add", **add)
+        assert (done["status"], done["canonical_id"]) == ("committed", first), done
+        assert done["deduped"] and done["warning_codes"] == ["tags_truncated"], done
+        # A retry changes nothing, so its receipt has the recorded verdict only.
+        done = apply("op-add", "add", **add)
+        assert done["status"] == "duplicate" and "warning_codes" not in done, done
+
+        done = apply("op-update", "update", id=other, content=FACT.upper(),
+                     tags=",".join(_batch(6)))
+        assert (done["status"], done["canonical_id"]) == ("committed", first), done
+        assert done["warning_codes"] == ["tags_truncated"], done
+
+        done = apply("op-plain", "add", namespace=NS, type="fact",
+                     content="Copper wire feeds the harbour relay", tags="wire")
+        assert done["status"] == "committed" and "warning_codes" not in done, done
+
+
 if __name__ == "__main__":
     _suite = unittest.TestSuite(
         unittest.FunctionTestCase(check) for name, check in sorted(globals().items())

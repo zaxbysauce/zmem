@@ -204,6 +204,32 @@ def test_queued_add_renews_expired_keeper():
         assert len(store.sql("SELECT id FROM memory")) == 1
 
 
+def test_queued_add_names_expiry_that_was_not_applied():
+    """AC2 for `apply-ops`: `committed` must not hide a dropped deadline."""
+    kept = future_timestamp(days=10)
+    with _store() as store:
+        first = store.add_state(FACT, kept)["id"]
+
+        def apply(op_id, content, **expiry):
+            ops = store.root / "ops.jsonl"
+            ops.write_text(json.dumps({"op_id": op_id, "op": "add", "args": {
+                "namespace": NS, "type": "state", "content": content,
+                "expiry_class": "endpoint", **expiry}}) + "\n", encoding="utf-8")
+            done = store.json("apply-ops", "--in", str(ops), "--json")["receipts"][0]
+            assert done["status"] == "committed" and done["canonical_id"] == first, done
+            assert store.deadline(first) == (kept, "endpoint"), store.deadline(first)
+            return done.get("warning_codes")
+
+        other = future_timestamp(days=20)
+        # Equal after normalization: the writer folds it into the active keeper.
+        assert apply("op-case", FACT.upper(), inject_until=other) == ["expiry_not_applied"]
+        # Identical text that asks for the default deadline of the class.
+        assert apply("op-class", FACT) == ["expiry_not_applied"]
+        # The stored deadline is the requested one, so nothing was lost.
+        assert apply("op-same", FACT, inject_until=kept) is None
+        assert apply("op-same-case", FACT.upper(), inject_until=kept) is None
+
+
 def test_json_warning():
     """AC2: a supplied deadline that is not applied is a structured warning."""
     kept = future_timestamp(days=10)
