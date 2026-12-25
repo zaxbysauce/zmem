@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "fd2c27c1541cc21e0f235a7bc594de637ff110d567da0b27833f3a04ab49c682",
+  "digest": "bfa2d06f5085bf6671749096d9733b711a5845d25b58a2abbe7e91f183f9c35f",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -24,7 +24,7 @@
     "hermes-plugin/__init__.py": "1805f32fc9a21abff7c5c64b49a1e3a1d16e3c38b5c45075e50f583b170bd646",
     "hermes-plugin/hooks/_zmem_hook_common.py": "98a15c57335dfa2a330fd07dfb5a0c87b21eaf1761c679b998234f53127f6b78",
     "hermes-plugin/hooks/zmem-hermes-convention.py": "ef1a7b1fd8a3630dd8ee5c993a786b344b93d28784bb8bf64c07218a71b3d30e",
-    "hermes-plugin/hooks/zmem-hermes-reflect.py": "dcb1e047a442ba4b98e505a9f7b75b20fd34075ea222bf05d32f95609d306621",
+    "hermes-plugin/hooks/zmem-hermes-reflect.py": "2526028d09b3ff97f2fdb37d407d01290342f4a26c75c20c223d91f8a781397f",
     "hermes-plugin/hooks/zmem-hermes-verify.py": "abcff5acf0c22597b44f7a5daa127021d9f245a69365904de775744d7524c5d7",
     "hermes-plugin/plugin.yaml": "d06653f70e67eb4f4b709fd89e8fc7118a81866d91d6dfa09ec1f2372e93cbef",
     "hermes-plugin/server/auth.py": "a19930bc442f97e87829bb0d08042ca552d24ffc630e8a3b4b0c99b09114ea11",
@@ -115,7 +115,7 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "232b125bc5bfd4cb4e7fce2cb9dfebc8d3303b091621e67d50b7eef2f2a87a91",
     "skills/memory/references/cli-reference.md": "5e0c0730251f3e6c631760706939e975eae18482d591eeffed494b87daff3310",
-    "skills/memory/references/historical-overlay.md": "191cd9a098aa16bdf993eb173b2956db2727ed0553c6718f39d528a1917578b2",
+    "skills/memory/references/historical-overlay.md": "edd169ef8cc3a7fbb6aa2f2fdd2c0f39f1a33617a1dd51ffe141b25acc4b1bc0",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
