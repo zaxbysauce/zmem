@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { check, finish, loadPlugin, setHub, transcripts }
+import { check, finish, loadPlugin, scratch, setHub, transcripts }
   from "./_a12_opencode_common.mjs";
 
 setHub("empty");
@@ -133,8 +133,11 @@ await check("new archive files are private, others keep their mode",
     const override = process.env.ZMEM_OPENCODE_TRANSCRIPTS;
     delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
     try {
-      const folder = path.join(process.env.ZMEM_DATA, "transcripts",
-        "opencode");
+      // The plugin entry fills the variable with its default, as in a host.
+      const storeDirectory = path.join(scratch, "own");
+      await loadPlugin(undefined, { storeDirectory });
+      const folder = path.join(storeDirectory, "transcripts", "opencode");
+      assert.equal(process.env.ZMEM_OPENCODE_TRANSCRIPTS, folder);
       await reply("new", "default path", []);
       assert.equal(mode(folder), 0o700);
       assert.equal(mode(path.join(folder, "new.jsonl")), 0o600);

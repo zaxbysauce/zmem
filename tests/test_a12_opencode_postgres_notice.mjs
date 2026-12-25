@@ -168,6 +168,16 @@ await check("AC1: a tool step then an abort is not delivery", async () => {
   turns.clear();
 });
 
+await check("AC1: replaced turns do not use up the notice", async () => {
+  // A new prompt or a compaction can end a turn after a tool step.
+  const plugin = await fresh();
+  for (let i = 0; i < 5; i += 1) {
+    turns.set("s", "u" + i);
+    assert.equal(await step(plugin, { finish: "tool-calls" }), 1, "turn " + i);
+  }
+  turns.clear();
+});
+
 await check("AC1: an unknown finish reason is not delivery", async () => {
   const plugin = await fresh();
   assert.equal(await step(plugin, { finish: "unknown" }), 1);

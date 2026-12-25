@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "d40b9bfb2cab21a21b2a1d45112fed4607302b4a1b35f22800aa82bc943fed12",
+  "digest": "b2b3c45ea51fb4281abc9dbb8a6fd7000fdba74eef9d9339e03940ca0d2f39fc",
   "files": {
     ".agents/plugins/marketplace.json": "d1ed0fdfce3f224b43f3997dba22ac07cf23471359ca95a647a17a48716ec1b1",
     ".claude-plugin/marketplace.json": "2ead206c90168b4f80e55b0c3375eaf549f1189a2741906b761af20794d3ec94",
@@ -66,7 +66,7 @@
     "hooks/zmem-subagent-reflect.sh": "cad956234b1364f846f3df438c5e1f23a67f9ca737955677857778489a9667db",
     "marketplace.json": "34aed1fea7eaf095785192c4c33beead6735abc8f6a78079997e7c51ce689b5a",
     "opencode-plugin/diagnostics.mjs": "6d140d4ae90011bb622fc0e571cffdfd5a2d612e51f305c55987351959e841f5",
-    "opencode-plugin/index.mjs": "707e4d63deb9fbcaa3d887fb5a77cb62cb73014b315f8e1dc9a8da17226499d3",
+    "opencode-plugin/index.mjs": "80ae3c3c4c98e7594e9a7a21223ed14e6eff891b0315512d373dafc14857ddf3",
     "opencode-plugin/package-lock.json": "76d2d7287cb670d6a27fc8489f82e24c4186f92da5f91b789b79a7f4c9846907",
     "opencode-plugin/package.json": "e6e833cdf80d2eb376e48cacdb7fa6edeb7ac52d841ecb54fefc7053f6d55063",
     "scripts/bench_hook_latency.py": "810f00948fc4612aa6c41825e920178778b3e69e5414d6bb86e94a933f482de4",

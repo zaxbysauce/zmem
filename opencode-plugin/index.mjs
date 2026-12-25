@@ -570,6 +570,8 @@ export function normalizeOpenCodeMessage(message, sourcePath, seq) {
 // default) is a DIRECTORY of *.jsonl transcripts per the mining contract
 // (store.py mine-history --source opencode globs <dir>/*.jsonl); a path
 // ending in .jsonl is honored as a direct FILE override for test callers.
+let ownTranscriptRoot = null; // the default that the plugin entry filled in
+
 function transcriptRoot() {
   return process.env.ZMEM_OPENCODE_TRANSCRIPTS
     || path.join(process.env.ZMEM_DATA || path.join(homeDir(), ".zmem"),
@@ -808,7 +810,8 @@ export function appendTurn(message, sourcePath) {
     if (redactions) turn.secret_warning = true;
     // New folders and files are private on POSIX (Windows ignores the mode;
     // existing ones keep theirs). A path the user chose is left to the user.
-    const own = !process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+    const root = process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+    const own = !root || root === ownTranscriptRoot;
     fs.mkdirSync(path.dirname(target),
       { recursive: true, ...(own && { mode: 0o700 }) });
     fs.appendFileSync(target, JSON.stringify(turn) + "\n",
@@ -1021,6 +1024,7 @@ export default async function zmemPlugin(input, options = {}) {
     const value = pluginEnv[key];
     if (value !== "" && value !== undefined && !process.env[key]) {
       process.env[key] = value;
+      if (key === "ZMEM_OPENCODE_TRANSCRIPTS") ownTranscriptRoot = value;
     }
   }
   // Full child env for the bridge: host env + the complete plugin env,
@@ -1162,7 +1166,11 @@ export default async function zmemPlugin(input, options = {}) {
     if (!info.error) {
       if (!(info.time && info.time.completed)) return;
       // The turn goes on (OpenCode 1.18.3 session/prompt.ts).
-      if (CONTINUING_FINISH.has(info.finish)) return;
+      if (CONTINUING_FINISH.has(info.finish)) {
+        // Not silent: a new prompt or a compaction can replace this turn.
+        state.unjudged.delete(state.open);
+        return;
+      }
     }
     // A context overflow that starts compaction completes with no finish.
     if (!info.error && info.finish && info.finish !== "error") {

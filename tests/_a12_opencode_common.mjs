@@ -58,11 +58,11 @@ export function hubCalls() {
     .map((line) => JSON.parse(line));
 }
 
-export async function loadPlugin(client) {
+export async function loadPlugin(client, options = {}) {
   const mod = await import(pathToFileURL(
     path.join(REPO, "opencode-plugin", "index.mjs")).href);
   mod._resetCaptureStateForTests();
-  return await mod.default({ client, worktree: "" });
+  return await mod.default({ client, worktree: "" }, options);
 }
 
 let failed = 0;
