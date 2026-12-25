@@ -97,14 +97,18 @@ ORPHAN_STORE_ENV_VARS = ("ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA")
 CODEX_PRE_APPROVAL_EVENTS = frozenset({"session_start", "pre_tool_use"})
 
 STATUS_ORDER = {"fail": 3, "warn": 2, "pass": 1, "skip": 0}
-WINDOWS_BASH_CANDIDATES = (
-    Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
-    Path(r"C:\Program Files\Git\bin\bash.exe"),
-    Path.home() / "AppData" / "Local" / "Programs" / "Git" / "usr" / "bin" / "bash.exe",
-    Path.home() / "AppData" / "Local" / "Programs" / "Git" / "bin" / "bash.exe",
-    Path(r"C:\Program Files (x86)\Git\usr\bin\bash.exe"),
-    Path(r"C:\Program Files (x86)\Git\bin\bash.exe"),
-)
+
+
+def _windows_bash_candidates() -> list[Path]:
+    """Not a constant: the op engine imports this module (issue #712), and a
+    service account can have no home directory."""
+    roots = [Path(r"C:\Program Files\Git"), Path(r"C:\Program Files (x86)\Git")]
+    try:
+        roots.insert(1, Path.home() / "AppData" / "Local" / "Programs" / "Git")
+    except RuntimeError:
+        pass
+    return [root / folder / "bash.exe"
+            for root in roots for folder in ("usr/bin", "bin")]
 
 
 def _prefix() -> str:
@@ -1062,7 +1066,7 @@ def _find_windows_bash() -> tuple[Path | None, str]:
         if p.exists():
             return p, "ZMEM_BASH_PATH"
 
-    for candidate in WINDOWS_BASH_CANDIDATES:
+    for candidate in _windows_bash_candidates():
         if candidate.exists():
             return candidate, "known-path"
         for suffix in (".cmd", ".bat"):

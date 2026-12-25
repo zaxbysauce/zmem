@@ -580,6 +580,12 @@ subcommand into four bands — no split-brain local store on a remote box:
   to an unreachable hub queues as before. After a hub changes to PostgreSQL,
   a client can still queue writes for up to 1 hour. Ops that are already
   queued for such a hub are not deleted. They stay pending until they expire.
+  Automatic captures do not ask this question. The correction hook
+  (`hooks/zmem-capture-correction.sh`) and the capture entry
+  (`hooks/lib/zmem-capture-entry.py`), which the DeepSeek plugin uses for
+  corrections and failures, still queue directly. On a PostgreSQL hub these
+  captures never arrive and expire. DeepSeek's explicit memory tools use
+  `ops-enqueue`, so they are refused.
 - **ROUTE-READ** (`recall`, `search`, `recent`, `list`, `get`): call the
   hub's MCP tools (`recall`/`search`/`recent` exist; the new
   `list_memories`/`get_memory` tools serve list/get, backed by the new

@@ -148,7 +148,7 @@ def principal_lookup_from_env(env=None):
 
     This is the CLI mirror of the hub-side map lookup, so the capability gate
     enforces IDENTICALLY on the CLI and MCP routes. The file is the token map
-    that auth.py loads, or a JSON document with a ``principals`` list.
+    that auth.py loads.
 
     An unknown id resolves to None => denied for EVERY kind (issue #414: the
     unknown_principal gate rejects a non-empty unresolved principal
@@ -171,45 +171,31 @@ def principal_lookup_from_env(env=None):
         if not file.is_file():  # opening a pipe or a device could block
             raise PrincipalMapUnavailable
         text = file.read_text(encoding="utf-8")
+        # doctor.py holds the copy of the hub's map rules that the tests pin
+        # to auth.py. Imported here: only a map-mode batch needs it.
+        from doctor import _fleet_principal_map_problems
+        if _fleet_principal_map_problems(text)[0]:
+            raise PrincipalMapUnavailable
         raw = _json.loads(text)
-        listed = raw.get("principals") if isinstance(raw, dict) else None
-        if isinstance(listed, list):
-            usable = bool(listed)
-        else:
-            # doctor.py holds the copy of the hub's map rules that the tests
-            # pin to auth.py. Imported here: only a map-mode batch needs it.
-            from doctor import _fleet_principal_map_problems
-            usable = not _fleet_principal_map_problems(text)[0]
     except (OSError, ValueError, RecursionError, RuntimeError) as exc:
         # RuntimeError: expanduser() finds no home directory.
         raise PrincipalMapUnavailable from exc
-    if not usable:
-        raise PrincipalMapUnavailable
     return _PrincipalIndex(raw)
 
 
 class _PrincipalIndex:
-    """Tiny by-id index over the tokens-file principal map (read-only)."""
+    """Tiny by-id index over auth.py's token map: the keys are tokens, each
+    entry names its principal id (read-only)."""
 
     __slots__ = ("_by_id",)
 
     def __init__(self, raw):
-        entries = raw.get("principals") if isinstance(raw, dict) else raw
         self._by_id = {}
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
-        elif isinstance(raw, dict):
-            # The token-keyed map shape (auth.py's PrincipalMap file): keys
-            # are tokens, each entry names its principal id.
-            for entry in raw.values():
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
+        for entry in raw.values():
+            if isinstance(entry, dict):
+                pid = entry.get("principal")
+                if isinstance(pid, str) and pid.strip():
+                    self._by_id[pid.strip()] = entry
 
     def __call__(self, principal_id):
         entry = self._by_id.get((principal_id or "").strip())

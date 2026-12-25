@@ -855,8 +855,8 @@ def _hub_offers_apply_ops() -> Optional[bool]:
         if (known["hub"] == hub
                 and 0 <= age < _HUB_TOOLS_TTL_S[known["apply_ops"]]):
             return known["apply_ops"]
-    except (OSError, ValueError, LookupError, TypeError, RecursionError):
-        pass  # no usable answer on disk: ask
+    except Exception:  # noqa: BLE001 - missing or damaged in any way: ask
+        pass
 
     deadline = time.monotonic() + _HUB_TOOLS_BUDGET_S
     preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
@@ -872,6 +872,7 @@ def _hub_offers_apply_ops() -> Optional[bool]:
             pass
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
+        opqueue._harden(cache.parent, 0o700)  # noqa: SLF001 - as enqueue does
         opqueue._write_entries(cache, [{  # noqa: SLF001 - atomic and private
             "hub": hub, "apply_ops": offered, "asked_at": time.time()}])
     except OSError:
