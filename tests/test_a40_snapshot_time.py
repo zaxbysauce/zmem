@@ -436,6 +436,42 @@ def test_failed_start_is_reported_and_not_repeated_at_every_prompt():
             assert len(starts) == 2, "the retry waits longer than the limit"
 
 
+def test_disk_error_is_not_retried_at_every_prompt():
+    # Each attempt is a full download, also beside a fresh pair.
+    def full_disk(*_args):
+        raise OSError(errno.ENOSPC, "No space left")
+
+    for fresh_pair in (True, False):
+        with client() as c:
+            if fresh_pair:
+                write_pair(c)
+            fsnap.write_stamp(c.env)
+            hub = a12.Hub(a12.make_payload(2))
+            with mock.patch.object(fsnap, "_fill_source", full_disk):
+                for _prompt in range(3):
+                    assert not fsnap._maybe_refresh(hub, c.env)
+            assert c.reason() == "storage-error"
+            assert hub.calls == 1, (fresh_pair, hub.calls)
+            c.age_marker(fsnap.WORKER_LIMIT_S + 1)
+            assert fsnap._maybe_refresh(hub, c.env), fresh_pair
+
+
+def test_failed_marker_write_keeps_the_old_marker():
+    # A full disk must not turn the marker into an empty file, which reads
+    # as "no failure".
+    def full_disk(_value, handle):
+        handle.write("{")
+        raise OSError(errno.ENOSPC, "No space left")
+
+    with client() as c:
+        c.write_marker("unfinished")
+        with mock.patch.object(fsnap.json, "dump", full_disk):
+            assert not fsnap._write_backoff_marker(c.env, "worker", "x")
+        assert c.reason() == "unfinished"
+        files = [p.name for p in c.broker.rglob("*") if p.is_file()]
+        assert files == [c.marker.name], files
+
+
 def test_process_does_not_belong_to_the_hook():
     # Not to its session (the launcher kills that), its pipes, or its
     # directory: Windows cannot update a plugin directory that is in use.
@@ -474,6 +510,21 @@ def test_relative_paths_keep_their_meaning_in_the_process():
         fsnap._start_refresh({**c.env, "ZMEM_MCP_TOKEN_FILE": "t.json"})
         token_file = starts[0]["env"]["ZMEM_MCP_TOKEN_FILE"]
         assert token_file == os.path.abspath("t.json")
+    here = os.getcwd()
+    two = os.pathsep.join
+    for key, value, wanted in (
+            ("SSL_CERT_FILE", "ca.pem", os.path.abspath("ca.pem")),
+            ("SSL_CERT_DIR", "certs", os.path.abspath("certs")),
+            ("SSL_CERT_DIR", two(["a", "", here]),
+             two([os.path.abspath("a"), here])),
+            # An empty entry of PYTHONPATH is the current directory.
+            ("PYTHONPATH", two(["lib", "", here]),
+             two([os.path.abspath("lib"), here, here])),
+            ("PYTHONPATH", "", "")):
+        with client() as c, fake_start() as starts:
+            fsnap._start_refresh({**c.env, key: value})
+            got = starts[0]["env"][key]
+            assert got == wanted, (key, value, got)
 
 
 def test_process_does_not_bring_back_a_removed_data_dir():
@@ -597,7 +648,9 @@ def test_refusal_detail_is_bounded_and_printable():
 
 
 def test_disk_error_is_not_an_invalid_payload():
-    def full_disk(*_args, **_kwargs):
+    def full_disk(src, dst, *_args):
+        if Path(dst) == c.marker:
+            return os.replace(src, dst)
         raise OSError(errno.ENOSPC, "No space left", "/home/me/snapshot")
 
     def full_database(src, _payload, _prepared):

@@ -346,20 +346,29 @@ class PublishTest(SnapshotCase):
 
     def test_parallel_processes_never_show_a_missing_or_mixed_pair(self):
         # Each writer publishes payloads whose revision is their row count.
-        code = ("for i in range(6):\n"
+        # They write until this test has read enough, on any machine.
+        stop = self.broker.parent / "stop-writers"
+        code = ("import itertools\n"
+                "t.fsnap.REPLACE_WAIT_S = t.WAIT_S\n"
+                "for i in itertools.cycle(range(6)):\n"
+                "    if os.path.exists(sys.argv[4]):\n"
+                "        break\n"
                 "    t.fsnap._build_from_payload(\n"
                 "        t.make_payload(int(sys.argv[3]) + i), dict(os.environ))\n")
         self.assertTrue(self.refresh(make_payload(7))[0])
-        writers = [self.run_child(code, str(base)) for base in (10, 100, 200)]
+        writers = [self.run_child(code, str(base), str(stop))
+                   for base in (10, 100, 200)]
         reads, revisions, errors = 0, set(), []
         try:
             deadline = time.monotonic() + 2 * WAIT_S
-            while (any(w.poll() is None for w in writers)
+            while ((reads <= 20 or len(revisions) <= 3)
+                   and all(w.poll() is None for w in writers)
                    and time.monotonic() < deadline):
                 rows, meta = self.served()
                 self.assertEqual(len(rows), meta["snapshot_revision"])
                 revisions.add(len(rows))
                 reads += 1
+            stop.touch()
         except BaseException:
             for writer in writers:
                 writer.kill()
