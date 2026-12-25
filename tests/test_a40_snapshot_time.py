@@ -456,6 +456,47 @@ def test_disk_error_is_not_retried_at_every_prompt():
             assert fsnap._maybe_refresh(hub, c.env), fresh_pair
 
 
+def test_refused_payload_is_not_retried_at_every_prompt():
+    # Issue #437: the same bad row comes back with every download. Without a
+    # usable pair the wait is the whole interval.
+    payload = a12.make_payload(1)
+    payload["rows"][0][0] = "legacy-id-777"
+    for fresh_pair, wait in ((True, fsnap.WORKER_LIMIT_S),
+                             (False, fsnap.REFRESH_INTERVAL_S)):
+        with client() as c:
+            if fresh_pair:
+                write_pair(c)
+            fsnap.write_stamp(c.env)
+            hub = a12.Hub(payload)
+            for age, calls in ((0, 1), (0, 1), (wait - 60, 1), (61, 2)):
+                if age:
+                    c.age_marker(age)
+                fsnap._maybe_refresh(hub, c.env)
+                assert hub.calls == calls, (fresh_pair, age, hub.calls)
+            assert c.reason() == "payload-invalid"
+
+
+def test_denied_directory_does_not_hold_up_the_hook():
+    # tempfile.mkdtemp on Windows takes this error for a name that exists,
+    # and tries again for as long as the hook lives.
+    real, tries = os.mkdir, []
+
+    def denied(path, *args, **kwargs):
+        if Path(path).parent.name != "payload-src":
+            return real(path, *args, **kwargs)
+        tries.append(path)
+        if len(tries) > 20:
+            raise OSError(errno.EIO, "enough")
+        raise PermissionError(errno.EACCES, "denied")
+
+    with client() as c, fake_start() as starts:
+        (c.broker / "payload-src").mkdir(parents=True)
+        with mock.patch.object(os, "mkdir", denied):
+            fsnap._start_refresh(c.env)
+        assert len(tries) == 1, len(tries)
+        assert starts == [], "a refresh that cannot store its result"
+
+
 def test_failed_marker_write_keeps_the_old_marker():
     # A full disk must not turn the marker into an empty file, which reads
     # as "no failure".
@@ -479,7 +520,11 @@ def test_process_does_not_belong_to_the_hook():
         fsnap._start_refresh(c.env)
         start = starts[0]
         if os.name == "nt":
-            assert start["creationflags"] & 0x00000008, start
+            # CREATE_NO_WINDOW, which DETACHED_PROCESS would switch off. A
+            # venv's python.exe starts the real one, which then would open a
+            # console window.
+            assert start["creationflags"] & 0x08000000, start
+            assert not start["creationflags"] & 0x00000008, start
         else:
             assert start["start_new_session"] is True, start
         for stream in ("stdin", "stdout", "stderr"):

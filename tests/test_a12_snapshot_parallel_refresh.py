@@ -403,7 +403,7 @@ class ScratchTest(SnapshotCase):
         for name, mode in modes.items():
             self.assertFalse(mode & 0o077, f"{name}: {oct(mode)}")
 
-    def test_scratch_of_a_crashed_refresh_is_removed(self):
+    def crash(self):
         child = self.run_child(
             "p = t.make_payload(3, 'crashed', t.HookedPayload)\n"
             "p.hooks = {'principal': lambda: os._exit(9)}\n"
@@ -411,6 +411,25 @@ class ScratchTest(SnapshotCase):
         err = child.communicate(timeout=WAIT_S)[1]
         self.assertEqual(child.returncode, 9, err)
         self.assertTrue(self.leftovers(), "fixture: the crash left nothing")
+
+    def test_next_refresh_removes_a_new_crash_at_once(self):
+        # The lock proves that no other refresh is running.
+        self.crash()
+        self.assertTrue(self.refresh(make_payload(2, "next"))[0])
+        self.assertEqual(self.leftovers(), [])
+
+    def test_new_scratch_stays_where_locks_do_not_work(self):
+        # A pid of another machine or container looks dead from here.
+        import sidecar_lock
+        self.crash()
+        before = self.leftovers()
+        with mock.patch.object(sidecar_lock, "try_lock_nb",
+                               side_effect=sidecar_lock.LockError("none")):
+            self.assertTrue(self.refresh(make_payload(2, "next"))[0])
+        self.assertEqual(self.leftovers(), before)
+
+    def test_scratch_of_a_crashed_refresh_is_removed(self):
+        self.crash()
         live = self.scratch / f"{os.getpid()}-live"
         live.mkdir()
         (live / "src.sqlite").write_bytes(b"another build of this process")
