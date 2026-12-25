@@ -31,6 +31,7 @@ import types
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -290,6 +291,85 @@ class MapModeDeniesPerOpTest(_HubGuardBase):
                 (allowed_two or {}).get("status"), "committed", payload)
             self.assertEqual(self._foreign_rows(), 0,
                              "the out-of-scope op stored nothing")
+
+            # IR-1 (implementation review r1 survivor #1): the ALL-DENIED
+            # batch — EVERY op is out of scope. The hub must still return
+            # the ok:True envelope with one refused receipt per op (the
+            # ``if not allowed_ops`` early return) and must never fall
+            # through to the engine with zero routable ops: that changes
+            # the response shape (the empty-payload engine call fails) and
+            # would drop the per-op refusals the client's flush needs.
+            all_denied = [
+                {"op_id": uuid.uuid4().hex, "op": "capture",
+                 "args": {"content": "a12 foreign probe all-denied one",
+                          "namespace": _FOREIGN_NS, "capture_mode": "auto",
+                          "type": "fact", "signal": "user",
+                          "confidence": 0.5,
+                          "source_ref": "session:a12probe"},
+                 "depends_on": None, "client_seq": 1},
+                {"op_id": uuid.uuid4().hex, "op": "add",
+                 "args": {"content": "a12 foreign probe all-denied two",
+                          "namespace": _FOREIGN_NS, "type": "fact"},
+                 "depends_on": None, "client_seq": 2},
+            ]
+            all_denied_payload = asyncio.run(apply_ops(
+                ops=all_denied, principal="a12-probe-machine",
+                deadline_ms=30000))
+            if not all_denied_payload.get("ok"):
+                self.fail(
+                    "hub refused an ALL-denied batch whole with no per-op "
+                    f"receipts: ok={all_denied_payload.get('ok')} "
+                    f"error={all_denied_payload.get('error')} (every op "
+                    "out of scope must still yield one refused receipt "
+                    "per op, not a receipt-less whole-batch refusal)")
+            denied_receipts = all_denied_payload.get("receipts") or []
+            self.assertEqual(len(denied_receipts), 2, all_denied_payload)
+            self.assertEqual(
+                {r.get("op_id") for r in denied_receipts},
+                {all_denied[0]["op_id"], all_denied[1]["op_id"]},
+                all_denied_payload)
+            for r in denied_receipts:
+                self.assertEqual(r.get("status"), "rejected",
+                                 all_denied_payload)
+                self.assertEqual(r.get("error"), "namespace_not_allowed",
+                                 all_denied_payload)
+                self.assertFalse(
+                    r.get("canonical_id"),
+                    "a denied receipt must not reveal a canonical id: "
+                    f"{r}")
+            self.assertEqual(
+                self._foreign_rows(), 0,
+                "an ALL-denied batch stores nothing for the foreign "
+                "namespace")
+
+            # IR-2 (implementation review r1 survivor #2): FAILURE-SHAPE
+            # PURITY. Denied receipts ride ONLY ok:True envelopes — a
+            # store_failure envelope from the engine seam must come back
+            # UNCHANGED with NO receipts key (the client resends the whole
+            # batch on a failure; a denied receipt riding it would mark
+            # ops against a transport that may have committed nothing).
+            # Only the engine seam is mocked; the guard and the merge are
+            # real code.
+            purity_mod = _load_server(
+                f"zmem_a12_purity_{uuid.uuid4().hex[:8]}")
+            purity_server = purity_mod.build_server(
+                host="127.0.0.1", port=0, use_tls=False)
+            guarded_ops = purity_server._tools["apply_ops"]
+            engine_stub = mock.AsyncMock(return_value={
+                "ok": False, "error": "store_failure",
+                "detail": "injected"})
+            with mock.patch.object(purity_mod, "_run_store_async",
+                                   engine_stub):
+                failure_payload = asyncio.run(guarded_ops(
+                    ops=self._batch(), principal="a12-probe-machine",
+                    deadline_ms=30000))
+            self.assertIs(failure_payload.get("ok"), False, failure_payload)
+            self.assertEqual(failure_payload.get("error"), "store_failure",
+                             failure_payload)
+            self.assertNotIn(
+                "receipts", failure_payload,
+                "denied receipts must never ride a store_failure failure "
+                f"envelope: {failure_payload}")
         finally:
             self._restore()
 
@@ -362,6 +442,84 @@ class DeniedOpIsNotAnOracleTest(_HubGuardBase):
                         r.get("deduped"),
                         "a denied receipt must not reveal replay existence: "
                         f"{r}")
+            # PC-9 (implementation review r1): EQUAL-CONTENT controls. The
+            # ABSENT leg above ran against an empty foreign namespace. Now
+            # seed the SAME content in the foreign namespace DIRECTLY
+            # through the engine — an unscoped default principal is the
+            # legitimate namespace owner, so bypassing the hub guard is
+            # the control's point — then re-run the SAME foreign op
+            # through the hub and require the denial to be IDENTICAL: the
+            # namespace check must stay ahead of any replay/dedup lookup,
+            # so existing equal content must neither change the denial nor
+            # leak canonical_id/deduped, and the denied op must not write
+            # a second row.
+            absent_denial = self._committed_for(payload, batch[0]["op_id"])
+            if absent_denial is None:
+                self.fail(
+                    "the ABSENT leg produced no per-op denial receipt for "
+                    f"the foreign op: ok={payload.get('ok')} "
+                    f"error={payload.get('error')} (PC-9 identity controls "
+                    "need the ABSENT denial receipt to compare against)")
+            saved_modules = {k: v for k, v in list(sys.modules.items())
+                             if k == "storelib"
+                             or k.startswith("storelib.")}
+            for k in saved_modules:
+                del sys.modules[k]
+            try:
+                import storelib  # noqa: PLC0415 - fresh, env-pinned load
+                import storelib.ops as ops_mod  # noqa: PLC0415
+                conn = storelib.connect()
+                storelib.init_db(conn)
+                storelib.migrate(conn)  # idempotent on the hub's store
+                try:
+                    seeded = ops_mod.apply_ops(conn, [{
+                        "op_id": uuid.uuid4().hex, "op": "capture",
+                        "args": {"content": "a12 foreign probe",
+                                 "namespace": _FOREIGN_NS,
+                                 "type": "fact"},
+                    }])
+                finally:
+                    conn.close()
+            finally:
+                for k in [k for k in list(sys.modules)
+                          if k == "storelib" or k.startswith("storelib.")]:
+                    del sys.modules[k]
+                sys.modules.update(saved_modules)
+            seed_receipts = seeded.get("receipts") or []
+            self.assertEqual(len(seed_receipts), 1, seeded)
+            self.assertEqual(seed_receipts[0].get("status"), "committed",
+                             seeded)
+            self.assertEqual(
+                self._foreign_rows(), 1,
+                "the engine seed must create exactly one foreign row (the "
+                "PRESENT control's baseline)")
+            present_batch = self._batch()
+            present_payload = asyncio.run(apply_ops(
+                ops=present_batch, principal="a12-probe-machine",
+                deadline_ms=30000))
+            present_denial = self._committed_for(
+                present_payload, present_batch[0]["op_id"])
+            if present_denial is None:
+                self.fail(
+                    "the hub produced no per-op denial receipt for the "
+                    "foreign op even though EQUAL content already exists "
+                    f"there: ok={present_payload.get('ok')} "
+                    f"error={present_payload.get('error')} (PC-9: the "
+                    "denial must stay per-op and identical to the ABSENT "
+                    "leg, never an existence oracle)")
+
+            def _sans_op_id(receipt):
+                return {k: v for k, v in receipt.items() if k != "op_id"}
+
+            self.assertEqual(
+                _sans_op_id(present_denial), _sans_op_id(absent_denial),
+                "PC-9: the denial for an op whose EQUAL content already "
+                "exists in the foreign namespace must be field-identical "
+                "to the ABSENT-leg denial (same status/error, no "
+                "canonical_id/deduped disclosure)")
+            self.assertEqual(
+                self._foreign_rows(), 1,
+                "PC-9: the denied op must not write a second foreign row")
         finally:
             self._restore()
 

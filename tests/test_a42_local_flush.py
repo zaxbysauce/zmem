@@ -141,6 +141,55 @@ class PartialFailureTest(LocalFlushBase):
     """AC10 (issue #705): a failing second chunk keeps the first chunk's
     receipts and leaves only the rest waiting."""
 
+    def _fake_chunked_run(self, scenario):
+        """A subprocess.run stand-in shaped by CALL INDEX (the fixed CLI
+        chunks to 256 ops): call 1 returns 256 committed receipts; call 2
+        injects the CURRENT limb's failure (``timeout`` raises
+        TimeoutExpired, ``malformed`` returns exit 0 with unparseable
+        stdout). The >256-op guard runs FIRST so a base (non-chunking)
+        whole-batch call still fails like the real apply-ops boundary."""
+        def fake_run(argv, **kw):
+            payload_lines = str(kw.get("input", "")).splitlines()
+            if len(payload_lines) > 256:
+                return mock.Mock(
+                    returncode=2, stdout="",
+                    stderr="[zmem] apply-ops: batch exceeds the 256-op limit")
+            fake_run.calls = getattr(fake_run, "calls", 0) + 1
+            payload_ids = [json.loads(l).get("op_id")
+                           for l in payload_lines]
+            if fake_run.calls == 1:
+                receipts = [{"op_id": oid, "op": "capture",
+                             "status": "committed"} for oid in payload_ids]
+                out = io.StringIO(json.dumps(
+                    {"ok": True, "count": len(receipts),
+                     "receipts": receipts}) + "\n")
+                return mock.Mock(returncode=0,
+                                 stdout=out.getvalue(), stderr="")
+            if scenario == "timeout":
+                raise subprocess.TimeoutExpired("apply-ops", 120)
+            return mock.Mock(returncode=0, stdout="not-json-at-all",
+                             stderr="")
+        return fake_run
+
+    def _reset_queue(self):
+        """Drop the queue + expired journal so each injected-failure limb
+        starts from a fresh 300-op backlog (the returncode-1 leg's state
+        must not contaminate the later limbs' counts; the per-queue lock
+        sidecar is never deleted by design and reads nothing)."""
+        queue_file = self.opqueue.queue_path("local", self.env)
+        queue_file.unlink(missing_ok=True)
+        queue_file.with_name(queue_file.name.replace(
+            ".jsonl", ".expired.jsonl")).unlink(missing_ok=True)
+
+    def _committed_among(self, ids):
+        """Committed statuses among THIS limb's op_ids (later legs share
+        the queue with earlier legs' terminal history)."""
+        entries = self.opqueue._read_entries(
+            self.opqueue.queue_path("local", self.env))
+        wanted = set(ids)
+        return {e["op_id"] for e in entries
+                if e.get("status") == "committed" and e["op_id"] in wanted}
+
     def test_partial_failure(self):
         ids = self._enqueue(300)
         from storelib import cli as cli_mod
@@ -188,6 +237,50 @@ class PartialFailureTest(LocalFlushBase):
                      if e.get("status") == "committed"}
         self.assertEqual(len(committed), 256,
                          "the first chunk's receipts must be marked")
+
+        # PC-10 limb (a) — TIMEOUT: the second chunk's subprocess call
+        # raises TimeoutExpired. The CLI must treat it as a chunk failure
+        # (exit 1) with the FIRST chunk's 256 receipts marked and only the
+        # remaining 44 waiting.
+        self._reset_queue()
+        timeout_ids = self._enqueue(300)
+        self.assertEqual(len(self._pending_ids()), 300, timeout_ids)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with mock.patch("subprocess.run", side_effect=None) as patched:
+                patched.side_effect = self._fake_chunked_run("timeout")
+                rc = cli_mod._cmd_ops_flush(None, mock.Mock(local=True))
+        if len(self._pending_ids()) != 44:
+            self.fail(
+                "TIMEOUT limb lost the first chunk's receipts "
+                f"(still waiting={len(self._pending_ids())}; AC10/PC-10 "
+                "requires a TimeoutExpired second chunk to keep the first "
+                "chunk's 256 receipts marked and leave only 44 waiting)")
+        self.assertEqual(rc, 1, "a timed-out chunk must exit non-zero")
+        self.assertEqual(len(self._committed_among(timeout_ids)), 256,
+                         "TIMEOUT limb: the first chunk's receipts must be "
+                         "marked before the failure")
+
+        # PC-10 limb (b) — MALFORMED: the second chunk exits 0 but its
+        # stdout is not JSON. Unparseable output IS a chunk failure: exit
+        # 1, first chunk's 256 receipts marked, the rest waiting.
+        self._reset_queue()
+        malformed_ids = self._enqueue(300)
+        self.assertEqual(len(self._pending_ids()), 300, malformed_ids)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with mock.patch("subprocess.run", side_effect=None) as patched:
+                patched.side_effect = self._fake_chunked_run("malformed")
+                rc = cli_mod._cmd_ops_flush(None, mock.Mock(local=True))
+        if len(self._pending_ids()) != 44:
+            self.fail(
+                "MALFORMED limb lost the first chunk's receipts "
+                f"(still waiting={len(self._pending_ids())}; AC10/PC-10 "
+                "requires unparseable second-chunk output to be a chunk "
+                "failure that keeps the first chunk's 256 receipts marked "
+                "and leaves only 44 waiting)")
+        self.assertEqual(rc, 1, "malformed chunk output must exit non-zero")
+        self.assertEqual(len(self._committed_among(malformed_ids)), 256,
+                         "MALFORMED limb: the first chunk's receipts must "
+                         "be marked before the failure")
 
 
 class OneBatchTest(LocalFlushBase):

@@ -4864,12 +4864,13 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 stderr_line = result["stderr"].strip().splitlines()[-1][:200]
             return {"ok": False, "error": "store_failure",
                     "detail": stderr_line or "no receipts in store output"}
-        # Issue #702: the per-op refusals ride the success envelope in
-        # engine receipt order (denied ops came first in the batch). The
-        # failure shapes above (deadline, store_failure) return UNCHANGED
-        # — the client resends the whole batch and the denied receipts are
-        # recomputed next flush (no partial marking of a failed transport
-        # call).
+        # Issue #702: the per-op refusals ride the success envelope —
+        # denied receipts are PREPENDED ahead of the engine's receipts
+        # (which keep their own batch order; denied ops may sit at ANY
+        # batch position). The failure shapes above (deadline,
+        # store_failure) return UNCHANGED — the client resends the whole
+        # batch and the denied receipts are recomputed next flush (no
+        # partial marking of a failed transport call).
         if denied_receipts:
             receipts = [*denied_receipts, *receipts]
         return {"ok": True, "receipts": receipts}

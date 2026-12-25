@@ -211,11 +211,14 @@ def _delegation_prompt(payload: Mapping[str, Any]) -> str:
 
 
 def _data_dir() -> Path:
-    """The broker's data directory: the resolved store path's parent (the
-    same chain the hooks document: ZMEM_STORE > ZMEM_DATA > plugin data >
-    ~/.zmem)."""
-    import host  # noqa: PLC0415 - lazy: reads env at call time
-    return Path(host.resolve_store_path()).expanduser().parent
+    """The broker's data directory: the SAME data-dir limb opqueue.queue_dir
+    applies to the queue/journal home (ZMEM_DATA > CLAUDE_PLUGIN_DATA >
+    ZCODE_PLUGIN_DATA), with the resolved store path's parent as the
+    FALLBACK (issue #703 alignment: a ZMEM_STORE co-set with a data limb at
+    a different path keeps the broker log beside the queue it diagnoses
+    instead of splitting the diagnostics across two directories)."""
+    from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+    return opqueue.queue_dir().parent
 
 
 def _log_record(record: dict[str, Any]) -> None:
@@ -681,8 +684,9 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
 # --- Tier 0 (hub-owned core.md) ----------------------------------------
 
 def _tier0_cache_paths() -> tuple[Path, Path]:
-    # Under the resolved data dir (the ZMEM_STORE > ZMEM_DATA > plugin data
-    # > ~/.zmem chain), NOT Path.home() — a reconfigured box would otherwise
+    # Under the resolved data dir (_data_dir: the opqueue data-dir limb
+    # ZMEM_DATA > plugin data, store parent as the fallback — issue #703
+    # alignment), NOT Path.home() — a reconfigured box would otherwise
     # keep the cache outside its configured store and share it across
     # distinct stores.
     return _data_dir() / "broker" / "core.md", \

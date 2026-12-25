@@ -6782,7 +6782,27 @@ def _check_fleet_op_queue(resolved_store: Path,
     all zero (receipts flip status in place — history is not backlog)."""
     import json as _json
 
-    queue_dir = resolved_store.parent / "queue"
+    # Issue #703 alignment: the runtime queue/journal home follows
+    # opqueue.queue_dir's data-dir-limb rule (ZMEM_DATA >
+    # CLAUDE_PLUGIN_DATA > ZCODE_PLUGIN_DATA, the store parent only the
+    # FALLBACK) — inspect the SAME directory the runtime queues into.
+    # A ZMEM_STORE co-set with a data limb at a DIFFERENT path otherwise
+    # makes this check read an empty store-parent directory while the
+    # real queue (and its expired journals) live under the data limb —
+    # the #703 visibility defect recurs for exactly that config. The
+    # store path is injected so the fallback limb resolves THIS check's
+    # store (a --store override resolves identically).
+    from fleet import opqueue  # noqa: PLC0415 - lazy: the runtime rule
+    _queue_env = dict(os.environ)
+    _queue_env["ZMEM_STORE"] = str(resolved_store)
+    try:
+        queue_dir = opqueue.queue_dir(_queue_env)
+    except Exception:  # noqa: BLE001 - a refused data limb (an existing
+        # FILE behind a ZMEM_STORE-only config) keeps the pre-alignment
+        # store-parent inspection instead of crashing the --fleet report
+        # (the store-resolution refusal path degrades to skip rows the
+        # same way).
+        queue_dir = resolved_store.parent / "queue"
     depth = 0
     retired = 0
     refused = 0
