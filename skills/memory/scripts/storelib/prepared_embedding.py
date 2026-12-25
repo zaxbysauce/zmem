@@ -34,6 +34,9 @@ class EmbeddingLeaseDenied(VectorPreparationUnavailable):
 
 # Besides PermissionError: read-only file system, not a folder, symlink loop.
 _PERMANENT_ERRNOS = (errno.EROFS, errno.ENOTDIR, errno.ELOOP)
+# Not ready, data error, device failure: a PermissionError in Python, but a
+# drive fault that can pass.
+_DEVICE_WINERRORS = (21, 23, 31)
 
 
 class StalePreparedEmbedding(ValueError):
@@ -134,7 +137,9 @@ class _LocalInferenceLease:
                 if not _lock_busy(exc):
                     # Checked after _lock_busy: Windows sharing and lock
                     # violations are PermissionError too.
-                    if isinstance(exc, PermissionError) or exc.errno in _PERMANENT_ERRNOS:
+                    if getattr(exc, "winerror", None) not in _DEVICE_WINERRORS and (
+                            isinstance(exc, PermissionError)
+                            or exc.errno in _PERMANENT_ERRNOS):
                         refused = getattr(exc, "refused_path", path)
                         raise EmbeddingLeaseDenied(refused, exc) from exc
                     raise VectorPreparationUnavailable("local inference lease unavailable") from exc

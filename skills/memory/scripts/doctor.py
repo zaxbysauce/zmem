@@ -4039,7 +4039,7 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         "pass",
         "All registered Codex pre-approval hooks have a recorded approval. "
         "doctor does not compute Codex's hash, so an approval can be for "
-        "older hook text.",
+        "older plugin contents. Reapprove the hooks after every upgrade.",
         manifest_path=_display_path(manifest_path),
         config_path=_display_path(config_path),
         registered=compared,

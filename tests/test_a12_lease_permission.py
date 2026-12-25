@@ -174,6 +174,22 @@ def test_errno_classification(tmp_path, monkeypatch, code, denied):
     assert isinstance(caught.value, prepared.EmbeddingLeaseDenied) is denied
 
 
+@pytest.mark.parametrize("winerror,denied", [
+    (5, True), (19, True), (21, False), (23, False), (31, False),
+])
+def test_a_windows_drive_fault_is_retryable(tmp_path, monkeypatch, winerror, denied):
+    def fail(self):
+        exc = PermissionError(errno.EACCES, "injected")
+        exc.winerror = winerror
+        raise exc
+
+    monkeypatch.setattr(prepared, "_lease_path", lambda: tmp_path / "lease")
+    monkeypatch.setattr(prepared.RuntimeDirectory, "__enter__", fail)
+    with pytest.raises(prepared.VectorPreparationUnavailable) as caught:
+        prepared._LocalInferenceLease(timeout=0.1).__enter__()
+    assert isinstance(caught.value, prepared.EmbeddingLeaseDenied) is denied
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor mode check")
 def test_the_refusing_parent_is_named(tmp_path, monkeypatch):
     parent = tmp_path / "shared"

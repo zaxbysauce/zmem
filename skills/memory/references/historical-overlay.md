@@ -143,7 +143,7 @@ store or host config. Checks:
   the pre-approval events the repo manifest registers (SessionStart,
   PreToolUse) with the per-handler `hooks.state` entries the Codex config
   keeps for the `zmem` plugin or this repo's hook file (the approval hash is
-  not verified, so a pass can cover older hook text). Unapproved or disabled
+  not verified, so a pass can cover older plugin contents). Unapproved or disabled
   events warn `untrusted-hook <ids>`; reapproval is always manual
 - orphan-store inventory (issue #185): warns with `schema=`/`rows=` for
   every non-canonical SQLite store on the known host paths (plugin-data env

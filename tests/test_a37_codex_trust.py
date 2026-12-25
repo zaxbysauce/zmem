@@ -69,6 +69,7 @@ def test_real_shape_passes(tmp_path):
     assert check["details"]["trusted"] == ["pre_tool_use", "session_start"], check
     # doctor cannot tell whether the approval covers the present hook text.
     assert "does not compute" in check["summary"], check
+    assert "after every upgrade" in check["summary"], check
 
 
 def test_hooks_file_path_source_passes(tmp_path):

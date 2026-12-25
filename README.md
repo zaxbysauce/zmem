@@ -899,10 +899,11 @@ store directory the plugin hosts use.
    broker that owns the store.
 3. Use `ZMEM_TIER0=native` for Codex cutover: keep Codex project instructions
    as the host's native Tier 0 and let zmem own the shared Tier 2 store.
-4. After an upgrade, re-approve the shipped hooks in the Codex TUI (`/hooks`)
-   when the manifest changes: trust the project, then reapprove the events the
-   manifest registers. Codex records each approval as a `trusted_hash` under
-   `hooks.state` in `config.toml`, and `untrusted-hook` stops warning when the
+4. After every upgrade, re-approve the shipped hooks in the Codex TUI
+   (`/hooks`), also when the hook manifest did not change: trust the project,
+   then reapprove the events the manifest registers. Codex stops the hooks when
+   any content of the plugin changed, and doctor cannot see that. Codex records
+   each approval as a `trusted_hash` under `hooks.state` in `config.toml`, and `untrusted-hook` stops warning when the
    SessionStart and PreToolUse handlers each have one.
 
 #### Doctor install-skew and orphan-store checks (issue #185)
@@ -931,8 +932,8 @@ store directory the plugin hosts use.
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
   not count. A handler with no `trusted_hash`, or with
   `enabled = false`, warns `untrusted-hook <ids>`. Doctor does not compute
-  Codex's hash, so a pass can be an approval of older hook text. Reapproval is
-  always manual.
+  Codex's hash, so a pass can be an approval of older plugin contents.
+  Reapproval is always manual.
 - **`plugin-registries`** (issue #127) — read-only plugin-registry
   diagnostics: every Claude/ZCode registry entry is validated for `name`,
   `version`, and `install_path`, and a **dangling install path** (the
