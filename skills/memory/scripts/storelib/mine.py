@@ -1931,8 +1931,12 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
         if clear_all:
             # Report the atomic clear operation's result. A separate pre-count
             # races with concurrent writers and can misreport the removed count.
-            removed = _cq.clear_queue(namespace)
+            deleted: list = []
+            removed = _cq.clear_queue(namespace, deleted_corrupt=deleted)
             print("[zmem] queue-clear: cleared %s (%d item(s))" % (namespace, removed))
+            if deleted:
+                print("[zmem] queue-clear: deleted %d corrupt queue file(s)"
+                      % len(deleted))
             return 0
         removed = _cq.clear_queue(namespace, ids=ids or None, drop_stale=drop_stale)
         print("[zmem] queue-clear: removed %d item(s) from %s" % (removed, namespace))
@@ -1942,12 +1946,15 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
               "retry after the active writer finishes")
         return 2
     except OSError as exc:
-        print("[zmem] queue-clear: write failed; no items were removed; "
-              "retry after checking storage (%s)" % _sanitize_exc_text(str(exc)))
+        what = ("read failed" if type(exc).__name__ == "QueueReadError"
+                else "write failed")
+        print("[zmem] queue-clear: %s; no items were removed; "
+              "retry after checking storage (%s)"
+              % (what, _sanitize_exc_text(str(exc))))
         return 2
     except Exception:
         print("[zmem] queue-clear: failed (queue untouched)")
-        return 0
+        return 2
 
 
 # Issue #260: queue-add stamps a source distinct from make_item's hard-coded

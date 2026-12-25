@@ -12,8 +12,8 @@ import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
 import { noteRegistryFailure } from "./diagnostics.mjs";
-import { classifyUserCorrection, classifyToolOutcome, retainPayload }
-  from "./capture.mjs";
+import { classifyUserCorrection, classifyToolOutcome, ownSessionEvents,
+  runRetention } from "./capture.mjs";
 import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
@@ -28,12 +28,18 @@ const SOURCE_KIND = "zmem";
 // assertions (sourceKind === "zmem") untouched under default-off.
 const POLICY_SOURCE_KIND = "zmem-policy";
 const CAPTURE_OFF = () =>
-  (process.env.ZMEM_CAPTURE || "") === "0" ||
+  (process.env.ZMEM_CAPTURE || "").trim() === "0" ||
   (process.env.ZMEM_INJECT || "") === "0";
 // Kill-switch parity: ZMEM_CAPTURE gates capture/state-mutation only;
 // passive recall delivery gates on ZMEM_INJECT alone, so an operator
 // disabling capture does not silently disable recall.
 const INJECT_OFF = () => (process.env.ZMEM_INJECT || "") === "0";
+// Waits for `promise` unless the host cancels first.
+const untilAbort = (promise, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  signal?.addEventListener("abort", resolve, { once: true });
+  promise.then(resolve, resolve);
+});
 
 function statePath() {
   return process.env.ZMEM_DEEPSEEK_STATE || "";
@@ -473,19 +479,21 @@ export function plugin(ctx, config = {}) {
     // construction).
     if (CAPTURE_OFF()) return;
     // Auto-retain (issue #718) runs on every turn when enabled, like the
-    // other hosts' Stop: the reflect hook's retention stage reads the
-    // session events from stdin.
-    let reflected = false;
-    if (state.autoRetainEffective) {
+    // other hosts' Stop.
+    const signal = payload.signal;
+    if (state.autoRetainEffective && process.env.ZMEM_REFLECT !== "0") {
       try {
+        await untilAbort(Promise.allSettled([...pendingCaptures]), signal);
         const { ident } = sessionOf(payload.agent);
-        await backend.runReflect(ident.session, ident.namespace, {
-          stdin: retainPayload(ident.session,
-            payload.agent.session.snapshotEvents()),
-        });
-        reflected = true;
+        const result = await runRetention(ident.session,
+          ownSessionEvents(payload.agent.session), { signal });
+        if (result) {
+          state.lastRetainResult = result;
+          writeState();
+        }
       } catch { /* fail-open */ }
     }
+    if (signal?.aborted) return;
     if (state.nudgeCount >= state.nudgeBound) return;
     try {
       // Drain this process's in-flight captures first: eligibility must
@@ -510,9 +518,10 @@ export function plugin(ctx, config = {}) {
       // exit status is fail-open by contract and not part of the claim.
       state.reflectHookRan = true;
       try {
-        if (!reflected) {
-          await backend.runReflect(ident.session, ident.namespace);
-        }
+        // Retention ran above with the records; the hook's own stage has
+        // none and no resolved namespace.
+        await backend.runReflect(ident.session, ident.namespace,
+          { env: { ZMEM_AUTO_RETAIN: "0" }, signal });
       } catch { /* fail-open */ }
       let once = false;
       // Host-managed tmpdir, never the process CWD: with no plugin-data

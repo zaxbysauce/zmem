@@ -4,6 +4,7 @@
 // zmem-capture-correction.sh" clause of the interface freeze. This module
 // only classifies WHAT to send (original user text vs plugin/context vs
 // tool outcome) and forwards.
+import path from "node:path";
 import * as backend from "./launcher.mjs";
 
 export function classifyUserCorrection(message) {
@@ -17,21 +18,60 @@ export function classifyUserCorrection(message) {
   return { kind: "correction", text };
 }
 
-// Bound on the events handed to auto-retain per turn: the newest ones;
-// earlier turns already offered the older ones.
+// Bounds on what auto-retain gets per turn: the newest events, then the newest
+// bytes. Older records are dropped (earlier turns already offered them); a
+// single record larger than the byte cap is skipped.
 const RETAIN_EVENT_LIMIT = 200;
+export const RETAIN_MAX_BYTES = 1024 * 1024;
 
-// stdin for the reflect hook's retention stage (issue #718): the session id
-// plus the events retain.py's deepseek adapter reads. ASCII-escaped so the
-// hook's locale-decoded stdin read cannot mangle the text.
+const asciiJson = (value) => JSON.stringify(value)
+  .replace(/[\u0080-\uffff]/g,
+    (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+
+// stdin for the retention driver (issue #718): the session id plus the events
+// retain.py's deepseek adapter reads. ASCII, so length is the byte count.
 export function retainPayload(session, events) {
-  const messages = (events || []).filter((e) =>
+  const wanted = (events || []).filter((e) =>
     (e?.type === "user/message" && e.data?.source?.kind === "user") ||
     (e?.type === "tool/result" && e.data?.error))
     .slice(-RETAIN_EVENT_LIMIT);
-  return JSON.stringify({ session_id: session || "", messages })
-    .replace(/[\u0080-\uffff]/g,
-      (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const head = `{"session_id":${asciiJson(session || "")},"messages":[`;
+  const kept = [];
+  let size = head.length + 2;
+  for (let i = wanted.length - 1; i >= 0; i--) {
+    const record = asciiJson(wanted[i]);
+    if (head.length + record.length + 2 > RETAIN_MAX_BYTES) continue;
+    if (size + record.length + 1 > RETAIN_MAX_BYTES) break;
+    size += record.length + 1;
+    kept.unshift(record);
+  }
+  return head + kept.join(",") + "]}";
+}
+
+// This session's own events: a fork also holds its parent's, which the parent
+// already offered. ownEvents() and snapshotEvents() are both marked deprecated
+// in dsh-session 0.2.1-rc.2.
+export function ownSessionEvents(session) {
+  if (typeof session.ownEvents === "function") return session.ownEvents();
+  const inherited = session.inheritedEventCount;
+  if (typeof inherited === "number") return session.snapshotEvents(inherited);
+  // A fork whose prefix length is unknown: offer nothing.
+  return session.header?.parentSession ? [] : session.snapshotEvents();
+}
+
+// The retention driver alone, not the whole reflect hook. The driver keeps the
+// opt-in gate, its store children the capture kill switch and the redaction;
+// the caller keeps the hook's ZMEM_REFLECT switch.
+export async function runRetention(session, events, { signal } = {}) {
+  const cwd = process.env.ZMEM_CWD || "";
+  const r = await backend.run(["python", "-X", "utf8",
+    path.join(backend.ROOT, "hooks", "lib", "zmem-retain-process.py"),
+    "--host", "deepseek", "--session", session,
+    "--namespace", process.env.ZMEM_NAMESPACE || "",
+    "--cwd", path.isAbsolute(cwd) ? path.resolve(cwd) : "",
+    "--transcript", "-"],
+  { timeoutMs: 12000, stdin: retainPayload(session, events), signal });
+  return backend.lastJson(r.out);
 }
 
 export function classifyToolOutcome(exec, result) {

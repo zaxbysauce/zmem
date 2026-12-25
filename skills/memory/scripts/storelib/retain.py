@@ -348,7 +348,11 @@ def _build_item(*, cls: str, legacy: tuple[str, str, float, str, int],
     # Replace the random uuid with the stable key and make_item's wall-clock
     # timestamp with the earliest normalized evidence timestamp, then add the
     # retention provenance fields (issue #177 Design step 2).
-    item["id"] = _stable_id(namespace, session, cls, stored_text, evidence_ids)
+    # An outcome group grows with new errors and shrinks with the host's
+    # window, so its identity is the message alone; otherwise every change
+    # queued it again, reviewed or not.
+    item["id"] = _stable_id(namespace, session, cls, stored_text,
+                            [] if cls == "outcome" else evidence_ids)
     item["timestamp"] = timestamp
     item["evidence_timestamp"] = timestamp
     item["class"] = cls
@@ -514,8 +518,12 @@ def normalize_host_payload(payload: Iterable[dict[str, Any]], *, host: str,
             text = _codex_user_text(message)
             if not text:
                 continue
+            if not evidence_id:  # older rollouts carry no message id
+                evidence_id = "codex-" + hashlib.sha256(
+                    ("%s\0%s" % (timestamp, text)).encode("utf-8")
+                ).hexdigest()[:32]
             ok = (
-                isinstance(evidence_id, str) and evidence_id
+                isinstance(evidence_id, str)
                 and isinstance(timestamp, str) and timestamp
             )
         elif host == "codex":

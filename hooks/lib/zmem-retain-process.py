@@ -100,6 +100,21 @@ def _resolve_store_py() -> Path:
     return root / "skills" / "memory" / "scripts" / "store.py"
 
 
+def _project_namespace(cwd: str) -> str:
+    """The project namespace of `cwd`, or "" — never user:global. Same rule as
+    hooks/lib/zmem-capture-entry.py."""
+    try:
+        if not cwd or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            return ""
+        sys.path.insert(0, str(_resolve_store_py().parent))
+        import host
+
+        namespace = host.resolve_namespace(cwd)
+    except (OSError, ValueError, TypeError, ImportError):
+        return ""
+    return "" if namespace == "user:global" else namespace or ""
+
+
 def _read_stdin_utf8() -> str:
     """Read stdin as UTF-8.
 
@@ -218,7 +233,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--session", dest="session", required=True,
                         help="session id for provenance")
     parser.add_argument("--namespace", dest="namespace", required=True,
-                        help="queue namespace")
+                        help="queue namespace; empty resolves it from --cwd")
+    parser.add_argument("--cwd", dest="cwd", default="",
+                        help="project directory, used when --namespace is empty")
     parser.add_argument("--transcript", dest="transcript", default="-",
                         help="raw payload path; - reads stdin")
     args = parser.parse_args(argv)
@@ -229,6 +246,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.buffer.write(b'{"count":0,"ok":true}\n')
             sys.stdout.buffer.flush()
             return 0
+        if not args.namespace.strip():
+            args.namespace = _project_namespace(args.cwd)
+            if not args.namespace:
+                message = ("[zmem] retain: namespace unresolved; set ZMEM_CWD "
+                           "to the project directory or ZMEM_NAMESPACE")
+                _log_diagnostic(message)
+                sys.stderr.buffer.write((message + "\n").encode("utf-8"))
+                sys.stdout.buffer.write(
+                    b'{"count":0,"ok":false,"reason":"namespace_unresolved"}\n')
+                sys.stdout.buffer.flush()
+                return 0
         store_py = str(_resolve_store_py())
         payload = (
             _read_stdin_utf8()

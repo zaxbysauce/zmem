@@ -3102,7 +3102,11 @@ still exits 0. When `retain` receives no readable evidence row it adds
 Candidates that `queue-clear` removes are remembered (up to 1000 ids per
 namespace, in `queue/<namespace>.handled`) and are not queued again. A queue
 file that cannot be read is left unchanged and the write is refused
-(`queue_unreadable`); a corrupt one is kept as `<name>.corrupt-<hex>`.
+(`queue_unreadable`); a corrupt one is kept as `<name>.corrupt-<hex>` until
+`queue-clear --all` deletes it with the queue. An outcome candidate keeps one id
+per session and message, however many errors it covers. DeepSeek runs the
+retention driver on each turn; with no `ZMEM_NAMESPACE` it resolves the
+namespace from `ZMEM_CWD`, else reports `namespace_unresolved`.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex

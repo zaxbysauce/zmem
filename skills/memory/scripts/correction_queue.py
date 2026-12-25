@@ -286,18 +286,32 @@ def _load_raw(path: Path) -> List[dict]:
         return []
 
 
+class QueueReadError(OSError):
+    """A queue or record file exists but its bytes cannot be read."""
+
+
 def _load_for_write(path: Path) -> list:
     """Read ahead of a write (caller holds queue_lock). A corrupt file is kept
     under another name; raises OSError when the bytes cannot be read or moved."""
     try:
         return _read_list(path)
-    except ValueError:
-        kept = path.with_name(path.name + ".corrupt-" + uuid.uuid4().hex)
-        os.replace(str(path), str(kept))
-        _harden(kept)
-        import sys
-        print("zmem: corrupt queue file kept as %s" % kept.name, file=sys.stderr)
-        return []
+    except (ValueError, RecursionError):  # RecursionError: very deep JSON
+        pass
+    except OSError as exc:
+        raise QueueReadError(str(exc)) from exc
+    kept = path.with_name(path.name + ".corrupt-" + uuid.uuid4().hex)
+    os.replace(str(path), str(kept))
+    _harden(kept)
+    import sys
+    print("zmem: corrupt queue file kept as %s" % kept.name, file=sys.stderr)
+    return []
+
+
+def _corrupt_copies(path: Path) -> List[Path]:
+    """The copies _load_for_write set aside for exactly this file."""
+    prefix = path.name + ".corrupt-"
+    return [p for p in path.parent.glob(prefix + "*")
+            if re.fullmatch(r"[0-9a-f]{32}", p.name[len(prefix):])]
 
 
 def _now_epoch() -> float:
@@ -506,19 +520,37 @@ def _clear_queue_locked(
     ids: Optional[list] = None,
     drop_stale: bool = False,
     queue_dir: Optional[Path] = None,
+    deleted_corrupt: Optional[list] = None,
 ) -> int:
     """Remove items from a namespace's queue. Returns the number removed.
     - ids set  -> remove items whose `id` is in ids.
     - drop_stale True -> also remove stale items with confidence < 0.6
       (low-confidence manual candidates past their decay window).
-    - ids None and not drop_stale -> clear the whole queue (removes the file).
+    - ids None and not drop_stale -> clear the whole queue: removes the file,
+      corrupt or not, and the corrupt copies set aside earlier. Their names are
+      appended to `deleted_corrupt`.
     Writes are atomic. An unsuccessful read or write raises OSError."""
     if ids is None and not drop_stale:
         # Count what is being removed for a symmetric API (whole-queue clear
         # returns the number of items cleared, like the id/stale path).
-        before = load_queue_for_write(namespace, queue_dir)
+        path = queue_path_for(namespace, queue_dir)
+        corrupt = False
+        try:
+            before = [it for it in _read_list(path) if isinstance(it, dict)]
+        except (ValueError, RecursionError):
+            before, corrupt = [], True
+        except OSError as exc:
+            raise QueueReadError(str(exc)) from exc
         _record_handled(namespace, before, queue_dir)
-        queue_path_for(namespace, queue_dir).unlink(missing_ok=True)
+        # An explicit clear really deletes the text, earlier copies included.
+        doomed = (_corrupt_copies(path)
+                  + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
+        for target in doomed + [path]:
+            target.unlink(missing_ok=True)
+        if corrupt:
+            doomed.append(path)
+        if deleted_corrupt is not None:
+            deleted_corrupt.extend(p.name for p in doomed)
         return len(before)
 
     items = load_queue_for_write(namespace, queue_dir)
@@ -545,12 +577,14 @@ def _clear_queue_locked(
 
 
 def clear_queue(namespace: str, ids: Optional[list] = None, drop_stale: bool = False,
-                queue_dir: Optional[Path] = None) -> int:
+                queue_dir: Optional[Path] = None,
+                deleted_corrupt: Optional[list] = None) -> int:
     """Remove queue items while holding the same lock used by admissions."""
     with queue_lock(namespace, queue_dir) as acquired:
         if not acquired:
             raise TimeoutError("queue lock held; retry clearing the queue")
-        return _clear_queue_locked(namespace, ids, drop_stale, queue_dir)
+        return _clear_queue_locked(namespace, ids, drop_stale, queue_dir,
+                                   deleted_corrupt)
 
 
 # ---------------------------------------------------------------------------
