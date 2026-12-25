@@ -401,6 +401,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- DeepSeek supersede with replacement text now stores a successor. Older queued
+  raw supersede operations that include content are rejected with `bad_op`,
+  leaving the target memory live. (#707)
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after
