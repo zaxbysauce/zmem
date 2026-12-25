@@ -4022,7 +4022,7 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         if unapproved:
             # A plugin that is listed but no longer installed cannot be
             # approved; its name tells the user which entry to remove.
-            summary += f" (plugins without approval: {','.join(sorted(unapproved))})"
+            summary += f" (plugins to approve or enable: {','.join(sorted(unapproved))})"
         return _check(
             "untrusted-hook",
             "warn",
