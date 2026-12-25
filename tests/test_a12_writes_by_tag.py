@@ -202,7 +202,7 @@ def test_remote_mode_refuses():
                       ZMEM_REMOTE_URL="http://127.0.0.1:9")
         assert result.returncode == 2, result.stdout
         assert "at-start" not in result.stdout + result.stderr
-        assert "remote mode" in result.stderr, result.stderr
+        assert "runs on the hub" in result.stderr, result.stderr
         assert _listing(data) == before
 
 
