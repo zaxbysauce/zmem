@@ -148,30 +148,102 @@ def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_pat
                         env=env, dedup_key="same-key")
     assert queue_file.read_bytes() == original_bytes
 
-    def fail_sync(_fd):
-        raise OSError("queue fsync failed")
+    # PC-5 (planned, disclosed amendment for #703): the old global fsync
+    # COUNT ([False, True]) cannot name WHICH file each sync targeted now
+    # that the expiry journal fsyncs BEFORE the queue rewrite. The sync
+    # targets are identified by inode instead: the journal file is fsynced
+    # BEFORE the queue tmp file, and the queue tmp file BEFORE the parent
+    # directory; a JOURNAL or QUEUE-FILE fsync failure leaves the queue
+    # byte-for-byte unchanged; the directory-fsync commit-with-warning
+    # contract stays pinned by
+    # test_directory_fsync_failure_keeps_committed_prune_and_append below.
+    journal_file = queue_file.with_name(
+        queue_file.name.replace(".jsonl", ".expired.jsonl"))
+
+    def sync_target(fd):
+        """TARGET-IDENTIFYING classification of one fsync fd: directory,
+        expired journal, queue tmp file, or another queue regular file."""
+        st = opqueue.os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return "directory"
+        try:
+            jst = journal_file.stat()
+            if (st.st_dev, st.st_ino) == (jst.st_dev, jst.st_ino):
+                return "journal"
+        except OSError:
+            pass
+        try:
+            for tmp in queue_file.parent.glob(queue_file.name + ".tmp.*"):
+                tst = tmp.stat()
+                if (st.st_dev, st.st_ino) == (tst.st_dev, tst.st_ino):
+                    return "queue-tmp"
+        except OSError:
+            pass
+        return "queue-file"
+
+    real_sync = opqueue.os.fsync
+
+    # A JOURNAL-file fsync failure refuses the enqueue loudly: the queue
+    # stays byte-for-byte unchanged (the expiry evidence must be durable
+    # before any removal).
+    def fail_journal_sync(fd):
+        if sync_target(fd) == "journal":
+            raise OSError("journal fsync failed")
+        return real_sync(fd)
 
     with monkeypatch.context() as write:
-        write.setattr(opqueue.os, "fsync", fail_sync)
-        with pytest.raises(OSError, match="queue fsync failed"):
+        write.setattr(opqueue.os, "fsync", fail_journal_sync)
+        with pytest.raises(OSError, match="journal fsync failed"):
             opqueue.enqueue("local", "capture", args, env=env, dedup_key="same-key")
     assert queue_file.read_bytes() == original_bytes
 
+    # A QUEUE-FILE fsync failure refuses the enqueue loudly too: the row
+    # staged by the failed journal sync above is DEDUPLICATED away (no
+    # second journal fsync, no duplicate journal row) and the tmp sync
+    # fails; the queue stays byte-for-byte unchanged.
+    seen = []
+
+    def fail_queue_file_sync(fd):
+        target = sync_target(fd)
+        seen.append(target)
+        if target in ("queue-tmp", "queue-file"):
+            raise OSError("queue fsync failed")
+        return real_sync(fd)
+
+    with monkeypatch.context() as write:
+        write.setattr(opqueue.os, "fsync", fail_queue_file_sync)
+        with pytest.raises(OSError, match="queue fsync failed"):
+            opqueue.enqueue("local", "capture", args, env=env, dedup_key="same-key")
+    assert queue_file.read_bytes() == original_bytes
+    assert "journal" not in seen, (
+        f"the staged journal row must be deduplicated (saw syncs: {seen})")
+
+    # The fresh-journal continuation (the staged row above was lost with
+    # its file): the accepted enqueue journals the expiry AGAIN, with the
+    # target-identifying fsync sequence — journal BEFORE queue tmp BEFORE
+    # parent directory — and records the expiry exactly once.
+    journal_file.unlink(missing_ok=True)
     syncs = []
-    sync = opqueue.os.fsync
 
     def record_sync(fd):
-        syncs.append(stat.S_ISDIR(opqueue.os.fstat(fd).st_mode))
-        sync(fd)
+        syncs.append(sync_target(fd))
+        return real_sync(fd)
 
     with monkeypatch.context() as write:
         write.setattr(opqueue.os, "fsync", record_sync)
         accepted = opqueue.enqueue("local", "capture", args,
                                    env=env, dedup_key="same-key")
-    assert syncs == ([False, True] if hasattr(opqueue.os, "O_DIRECTORY") else [False])
+    assert syncs == (["journal", "queue-tmp", "directory"]
+                     if hasattr(opqueue.os, "O_DIRECTORY")
+                     else ["journal", "queue-tmp"]), syncs
     assert accepted["client_seq"] == 11
     assert [entry["op_id"] for entry in opqueue._read_entries(queue_file)] == [
         accepted["op_id"]]
+    journal_rows = [json.loads(l) for l in
+                    journal_file.read_text(encoding="utf-8").splitlines()
+                    if l.strip()]
+    assert [r.get("op_id") for r in journal_rows].count(
+        expired["op_id"]) == 1, journal_rows
 
 
 def test_live_dedup_does_not_prune_later_expired_sequence_until_append(tmp_path, monkeypatch):

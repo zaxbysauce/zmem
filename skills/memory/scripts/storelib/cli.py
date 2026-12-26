@@ -1187,8 +1187,19 @@ def _cmd_ops_enqueue(args) -> int:
     Remote mode: remote_gate routes this as an ALLOW-LOCAL sidecar write
     and the caller receives the pending receipt. --dedup-key (64-hex)
     maps verbatim to opqueue.enqueue's dedup_key replay suppression.
+    Issue #704: a non-local --principal is REFUSED (exit 2, nothing
+    queued) — every shipped flush drains ops-local.jsonl only, so the
+    flag must not keep creating an unreachable data sink; it stays for
+    future use with the refusal documenting the contract.
     """
     import json as _json
+    principal = args.principal or "local"
+    if principal != "local":
+        print('[zmem] ops-enqueue: refusing principal "%s" — every shipped '
+              'flush reads ops-local.jsonl (broker flush and ops-flush '
+              '--local both drain "local" only); queue nothing' % principal,
+              file=sys.stderr)
+        return 2
     from fleet import opqueue as _opqueue
     try:
         op_args = _json.loads(args.args_json)
@@ -1205,17 +1216,31 @@ def _cmd_ops_enqueue(args) -> int:
             return 2
     else:
         dk = None
-    entry = _opqueue.enqueue(args.principal or "local", args.op, op_args,
+    entry = _opqueue.enqueue(principal, args.op, op_args,
                              env=dict(os.environ), dedup_key=dk)
     out = {"ok": True, "op_id": entry.get("op_id"), "op": args.op,
-           "status": entry.get("status", "pending"), "queue": "ops"}
+           "status": entry.get("status", "pending"), "queue": "ops",
+           "expired_dropped": entry.get("expired_dropped", 0)}
     sys.stdout.write(_json.dumps(out) + chr(10))
     return 0
 
 
+# Issue #705: the local flush shares the base single-call subprocess
+# budget (120 s) across its apply-ops chunks; each chunk gets
+# min(chunk cap, remaining whole-flush budget). The DeepSeek caller's
+# 60-second flushLocal bound is caller-side: a caller kill loses only the
+# in-flight chunk, and per-chunk receipt marking bounds that loss.
+_FLUSH_BUDGET_S = 120.0
+_FLUSH_CHUNK_TIMEOUT_S = 120.0
+
+
 def _cmd_ops_flush(conn, args) -> int:
-    """Apply pending queued operations to the LOCAL store and mark their
-    queue receipts (issue #374). No entry is left permanently pending."""
+    """Apply pending queued operations to the LOCAL store in
+    _FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
+    (issue #374, #705). A failing chunk keeps the earlier chunks' receipts
+    marked and leaves the rest pending; the aggregate JSON carries
+    ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
+    the durable expired-journal rows no longer pending."""
     import json as _json
     from fleet import opqueue as _opqueue
     if not getattr(args, "local", False):
@@ -1224,34 +1249,65 @@ def _cmd_ops_flush(conn, args) -> int:
         return 2
     env = dict(os.environ)
     pending = _opqueue.pending("local", env)
+    # The staged-row exclusion is pinned to the pending state THIS flush
+    # observed (issue #703 PC-4): a staged row (journalled but still
+    # pending) whose op this flush commits has recovered — computing
+    # after the receipt marking would wrongly count it expired.
+    flushed_ids = {e.get("op_id") for e in pending}
     if not pending:
-        sys.stdout.write(_json.dumps({"ok": True, "receipts": [],
-                                      "count": 0}) + chr(10))
+        sys.stdout.write(_json.dumps(
+            {"ok": True, "receipts": [], "count": 0,
+             "expired_total": _opqueue._expired_total("local", env,
+                                                      flushed_ids)}) + chr(10))
         return 0
-    batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
-              "args": e.get("args", {})} for e in pending]
-    payload = chr(10).join(_json.dumps(op) for op in batch)
-    import subprocess as _sp
     store_py = Path(__file__).resolve().parents[1] / "store.py"
-    r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
-                 "apply-ops", "--in", "-", "--json"],
-                input=payload, capture_output=True, text=True,
-                cwd=str(store_py.parent), timeout=120)
-    if r.returncode != 0:
-        print("[zmem] ops-flush: apply-ops failed: %s"
-              % (r.stderr or "").strip()[:200], file=sys.stderr)
-        return 1
-    try:
-        result = _json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        print("[zmem] ops-flush: unparseable apply-ops output",
-              file=sys.stderr)
-        return 1
-    receipts = result.get("receipts", [])
-    _opqueue.mark_receipts("local", receipts, env)
-    sys.stdout.write(_json.dumps({"ok": True, "count": len(receipts),
-                                  "receipts": receipts}) + chr(10))
-    return 0
+    import subprocess as _sp
+    flush_started = time.monotonic()
+    all_receipts: list = []
+    chunk_index = 0
+    ok = True
+    for start in range(0, len(pending), _opqueue._FLUSH_CHUNK):
+        chunk = pending[start:start + _opqueue._FLUSH_CHUNK]
+        chunk_index += 1
+        batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
+                  "args": e.get("args", {})} for e in chunk]
+        payload = chr(10).join(_json.dumps(op) for op in batch)
+        remaining_s = _FLUSH_BUDGET_S - (time.monotonic() - flush_started)
+        chunk_timeout = max(1.0, min(_FLUSH_CHUNK_TIMEOUT_S, remaining_s))
+        try:
+            r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
+                         "apply-ops", "--in", "-", "--json"],
+                        input=payload, capture_output=True, text=True,
+                        cwd=str(store_py.parent), timeout=chunk_timeout)
+        except _sp.TimeoutExpired:
+            print("[zmem] ops-flush: apply-ops chunk %d timed out "
+                  "(earlier chunks stay marked; the rest stays pending)"
+                  % chunk_index, file=sys.stderr)
+            ok = False
+            break
+        if r.returncode != 0:
+            print("[zmem] ops-flush: apply-ops failed: %s"
+                  % (r.stderr or "").strip()[:200], file=sys.stderr)
+            ok = False
+            break
+        try:
+            result = _json.loads(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            print("[zmem] ops-flush: unparseable apply-ops output",
+                  file=sys.stderr)
+            ok = False
+            break
+        chunk_receipts = result.get("receipts", [])
+        # AC10: mark THIS chunk before the next one runs — a failing later
+        # chunk keeps the earlier receipts marked and leaves the rest
+        # pending.
+        _opqueue.mark_receipts("local", chunk_receipts, env)
+        all_receipts.extend(chunk_receipts)
+    expired_total = _opqueue._expired_total("local", env, flushed_ids)
+    sys.stdout.write(_json.dumps(
+        {"ok": ok, "count": len(all_receipts), "receipts": all_receipts,
+         "expired_total": expired_total}) + chr(10))
+    return 0 if ok else 1
 
 def cmd_hermes_reflect(*, payload: object) -> int:
     """Capture one Hermes payload and return one prepare result as JSON.
