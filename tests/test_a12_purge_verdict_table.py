@@ -122,10 +122,6 @@ CASES = {
                  sql("INSERT OR REPLACE INTO meta VALUES "
                      "('last_successful_index', '1')"), 5, 0,
                  "a fixed key of the store"),
-    "migration_key": ("The zebraquux migration checklist",
-                      sql("INSERT OR REPLACE INTO meta VALUES "
-                          "('ns_migration_v5', '{}')"), 5, 0,
-                      "a fixed key of the store"),
     "sidecar_field": ("The zebraquux citation checklist",
                       sidecar({"citations": []}), 5, 0,
                       "a field name of the delivery files"),
@@ -156,10 +152,6 @@ CASES = {
         SEVERAL, both(row("bravocharlies stay here"),
                       evidence("hunterbluefins stay here")), 5, 0,
         "one longer word in each of two kept rows"),
-    "percent_sign": (SHARED, row("50% of the databases, 100 %"), 5, 0,
-                     "a percent sign that is not an escape"),
-    "readable_escape": (SHARED, row("f%C3%BCr a%20b\\tc: two databases"), 5, 0,
-                        "an escape that purge can read"),
     # -- residue: several different words of the text in one kept row
     "several_words_in_cell": (
         SEVERAL, row("bravocharlie, hunterbluefin."), 5, 5, ""),
@@ -213,7 +205,49 @@ CASES = {
     "url_encoded_pair": (
         "Meet zebraquux at noon today",
         evidence("q=zebraquux%20at%20noon&x=1"), 5, 5, ""),
-    # Escapes hide the words beside the word: it must not be excused.
+    # Not plain text: the words beside the word are not known for certain.
+    "percent_sign": (SHARED, row("50% of the databases"), 5, 5, ""),
+    "code_in_text": (SHARED, row("two `databases` stay here"), 5, 5, ""),
+    "migration_key": (  # the client stores JSON under this key
+        "The zebraquux migration checklist",
+        sql("INSERT OR REPLACE INTO meta VALUES ('ns_migration_v5', '{}')"),
+        5, 5, ""),
+    "json_in_sidecar": ("The zebraquux citation checklist",
+                        sidecar({"citations": ["a&uuml;b"]}), 5, 5, ""),
+    "entity_in_purged_text": (
+        "kennwort f&uuml;r", evidence('"kennwort für"'), 5, 5, ""),
+    "sign_in_purged_text": (
+        "kennwort &amp; geld", evidence('"kennwort & geld"'), 5, 5, ""),
+    "python_long_escape": (
+        UMLAUT, evidence('"kennwort f\\U000000fcr"'), 5, 5, ""),
+    "python_name_escape": (UMLAUT, evidence(
+        '"kennwort f\\N{LATIN SMALL LETTER U WITH DIAERESIS}r"'), 5, 5, ""),
+    "half_letter": (UMLAUT, evidence('"kennwort f\\udcfcr"'), 5, 5, ""),
+    "html_without_end": (UMLAUT, evidence('"kennwort f&uumlr"'), 5, 5, ""),
+    "escape_cut_at_front": (UMLAUT, evidence('00fcr kennwort"'), 5, 5, ""),
+    "perl_escape": (UMLAUT, evidence('"kennwort f\\x{fc}r"'), 5, 5, ""),
+    "mark_that_does_not_join": ("kennwort menü heute", evidence(
+        "kennworter menu\u034f\u0308 heute"), 5, 5, ""),
+    "markup": (UMLAUT, evidence('"kennwort <b>für</b>"'), 5, 5, ""),
+    "html_in_tags": (UMLAUT, both(
+        row("kennworter hier"), row("f&uuml;r b&uuml;ro", "tags")), 5, 5, ""),
+    "html_in_backup": (UMLAUT, in_backup(both(
+        row("kennworter hier"), evidence("f&uuml;r b&uuml;ro"))), 6, 6, ""),
+    # The decoded pair is in a row that is not attached to the memory.
+    "url_pair_elsewhere": (
+        NOON, both(row("zebraquuxes here"),
+                   sql("INSERT INTO meta VALUES ('x', 'q=1%20at%20noon')")),
+        5, 5, ""),
+    "utf8_pair_elsewhere": (
+        UMLAUT, both(row("kennworter hier"), sql(
+            "INSERT INTO meta VALUES ('x', 'f%C3%BCr%FF%20b%C3%BCro')",
+            "INSERT INTO meta VALUES ('y', 'x%20f%C3%BCr%20b%C3%BCro')")),
+        5, 5, ""),
+    "json_pair_elsewhere": (
+        NOON, both(row("zebraquuxes here"),
+                   sql("INSERT INTO meta VALUES ('x', '\"at\\nnoon\"')")),
+        5, 5, ""),
+    # Escapes beside the word.
     "percent_encoded_letters": (
         UMLAUT, evidence("kennwort%20f%C3%BCr%20b%C3%BCro"), 5, 5, ""),
     "percent_encoded_bad_byte": (
@@ -267,13 +301,19 @@ CASES = {
         "zebraquux für alle heute", row(unicodedata.normalize(
             "NFD", '"zebraquux für" jetzt')), 5, 5, ""),
     "cut_copy": (PHRASE, evidence('{"c":"zebraquux marzipane'), 5, 5, ""),
-    "cut_in_second_word": (PHRASE, evidence('{"c":"zebraquux marz'),
+    "cut_in_second_word": (PHRASE, evidence('He said "zebraquux marz'),
                            5, 5, ""),
     "cut_in_first_word": ("the zebraquux marzipane",
-                          evidence('quux marzipane"}'), 5, 5, ""),
+                          evidence('quux marzipane.'), 5, 5, ""),
     "copy_of_codes": (
         "The zebraquux checklist has 8f3k 2j9d 7x1m",
         row('zebraquuxes "8f3k 2j9d"'), 5, 5, ""),
+    "copy_of_numbers": (
+        "The zebraquux order is 48213 77310",
+        row('zebraquuxes "48213 77310"'), 5, 5, ""),
+    "number_in_longer_number": (
+        "The account number is 48213077 today", row("call 482130775 now"),
+        5, 5, ""),
     "copy_without_the_word": (
         "staging alice logs the database",
         both(row("two databases stay here"),
@@ -344,10 +384,9 @@ CASES = {
 EXCUSED = {
     "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
     "entity_name", "namespace", "row_type", "schema_word", "meta_key",
-    "migration_key",
     "sidecar_field", "date_in_text", "backup_word", "singular_and_plural",
     "word_and_namespace", "namespace_pair", "meta_key_pair",
-    "words_in_two_rows", "percent_sign", "readable_escape"}
+    "words_in_two_rows"}
 WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
                     "name_before_punctuation", "name_in_markdown",
                     "credential_in_other_quotes", "part_in_row",

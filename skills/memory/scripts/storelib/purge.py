@@ -34,6 +34,7 @@ import hashlib
 import itertools
 import json
 import fnmatch
+import functools
 import os
 import re
 import sqlite3
@@ -740,7 +741,10 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
 #   4. no cell of the store holds two consecutive words of the purged text,
 #      and the kept row that holds it has no other long word of that text. A
 #      namespace or a fixed word of the store is not part of the row's text;
-#   5. the excuse is printed, for the store and for each snapshot.
+#   5. the purged text, the whole row that holds the word and every row that is
+#      attached to the same memory are plain text (``_is_plain``). Condition 4
+#      proves nothing about a text that purge cannot read;
+#   6. the excuse is printed, for the store and for each snapshot.
 # One case is older than this rule: ``_needles`` does not search for a word
 # that a kept row holds as a whole word. Such a name or credential is WATCHED:
 # it does not fail the purge, but the output names every place that holds it.
@@ -798,15 +802,20 @@ _MAX_JSON_LISTED = 200
 _WORD_RE = re.compile(r"[^\W_]+")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
 _ESCAPE_RE = re.compile(  # each run of backslashes is tried once
-    r'(?:(?<!\\)\\+|%)u([0-9a-f]{4})|(?<!\\)\\+[nrtbf"/]'
-    r'|((?:(?:%|(?<!\\)\\+x)[0-9a-f]{2})+)')
-_ESCAPE_LAYERS = 3
-# What can still hide a letter after that: a deeper layer, an octal or HTML
-# escape, or an escape that is cut off at the end.
-_UNREAD_RE = re.compile(
-    r"%u?[0-9a-f]{2}|\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|u\{|[0-3][0-7]{2})"
-    r"|&(?:#x?[0-9a-f]+|[a-z][a-z0-9]*);"
-    r"|(?:%u?[0-9a-f]|\\(?:u[0-9a-f]{0,3}|x[0-9a-f]?|[0-3][0-7]?))$")
+    r'(?<!\\)\\+(?:u([0-9a-f]{4})|[nrtbf"/])|((?:%[0-9a-f]{2})+)')
+# Condition 5. Signs that may stand in prose, and in one name without a space.
+_PROSE_SIGNS = frozenset(" \n\t.,;:!?'\"()-\u2018\u2019\u201a\u201c\u201d"
+                         "\u201e\u00ab\u00bb\u2013\u2014\u2026")
+_NAME_SIGNS = frozenset("_.:/-")
+# A sign inside a word can stand for a letter (f"ur), and so can two signs, a
+# line break, or a digit (00fcr is the end of an escape).
+_JOINED_RE = re.compile(
+    "[^\\W\\d_](?:[^\\w\\s.'\u2019\u2013\u2014-]|[^\\w\\s]{2,})[^\\W\\d_]"
+    "|[^\\W\\d_]-\n|\\d[^\\W\\d_]|[^\\W\\d_]\\d")
+# (table, its memory column, label of the attached row, its id column)
+_LINKS = (("memory_evidence", "memory_id", "evidence", "evidence_id"),
+          ("memory_entity", "memory_id", "entity", "entity_id"),
+          ("belief_head_source", "source_id", "belief head", "head_id"))
 
 
 class _Excusable(NamedTuple):
@@ -826,35 +835,35 @@ def _fold(text: str) -> str:
     return text.casefold()
 
 
-def _views(folded: str) -> tuple[list[str], bool]:
-    """The text, the text without each layer of its JSON or URL escapes, and
-    True when an escape can still hide a letter: the words beside a word are
-    then not known, so that word must not be excused."""
-    views, unsure = [folded], False
-    if not any(mark in folded for mark in "\\%&"):
-        return views, unsure
+def _views(folded: str) -> list[str]:
+    """The text, and the text without its JSON or URL escapes. This finds more
+    copies, but no excuse depends on it: see ``_is_plain``."""
+    if "\\" not in folded and "%" not in folded:
+        return [folded]
 
     def plain(match):
-        nonlocal unsure
-        if not match.group(2):
-            return chr(int(match.group(1) or "20", 16))
-        # One run: a letter can have several bytes.
-        raw = bytes.fromhex(re.sub(r"[%\\x]", "", match.group(2)))
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError:  # Latin-1 is only the best guess
-            unsure = True
-            return raw.decode("latin-1")
+        if match.group(2):  # one run: a letter can have several bytes
+            return bytes.fromhex(match.group(2).replace("%", "")).decode(
+                "utf-8", "replace")
+        return chr(int(match.group(1) or "20", 16))
 
-    for _ in range(_ESCAPE_LAYERS):
-        text = _ESCAPE_RE.sub(plain, views[-1])
-        # JSON writes some letters as two halves.
-        text = _fold(text.encode("utf-16", "surrogatepass").decode(
-            "utf-16", "replace"))
-        if text == views[-1]:
-            break
-        views.append(text)
-    return views, unsure or _UNREAD_RE.search(views[-1]) is not None
+    return [folded, _fold(_ESCAPE_RE.sub(plain, folded))]
+
+
+@functools.lru_cache(maxsize=4096)
+def _is_letter_or_digit(ch: str) -> bool:
+    """Not a combining mark, an invisible letter or a look-alike form."""
+    return (unicodedata.category(ch) in ("Lu", "Ll", "Lt", "Lm", "Lo", "Nd")
+            and unicodedata.normalize("NFKC", ch) == ch
+            and ch not in "\u115f\u1160")
+
+
+def _is_plain(folded: str) -> bool:
+    """Whether the text is certainly what it looks like. A list of escapes is
+    never complete, so this is a list of what is allowed."""
+    signs = {ch for ch in set(folded) if not _is_letter_or_digit(ch)}
+    return signs <= _NAME_SIGNS or (
+        signs <= _PROSE_SIGNS and _JOINED_RE.search(folded) is None)
 
 
 def _pairs(text: str) -> set[tuple[str, str]]:
@@ -898,16 +907,17 @@ def _credential_words(contents) -> set[str]:
 def _excusable(needles: list[str], contents) -> _Excusable:
     """Conditions 1 and 2, the word pairs for condition 4, and what to
     report although it is not searched as residue."""
+    plain = all(_is_plain(_fold(text)) for text in contents)
     whole = {_fold(text).strip() for text in contents}
     secret = {_fold(word) for word in _credential_words(contents)}
     words = {
         n: _fold(n) for n in needles
-        if _is_plain_word(n) and _fold(n) not in whole
+        if plain and _is_plain_word(n) and _fold(n) not in whole
         and _fold(n) not in secret}
     pairs: set[tuple[str, str]] = set()
     long: set[str] = set()
     for text in contents:
-        for view in _views(_fold(text))[0]:
+        for view in _views(_fold(text)):
             pairs.update(_pairs(view))
             long.update(w for w in _WORD_RE.findall(view)
                         if len(w) >= _MIN_TOKEN_LEN)
@@ -1001,6 +1011,10 @@ class _CellSearch:
                        for form in texts] + [
             *self.words.values(), *self.watched]
         self._live_terms: dict[tuple[int, str], set[str]] = {}
+        # Condition 5: rows that are not plain, and the excuses to check.
+        self._unclear: set[tuple[str, Any]] = set()
+        self._excuses: dict[tuple[str, Any], list[tuple[str, str]]] = {}
+        self._row: list[tuple[str, str]] = []
 
     def run(self, store_path: Path) -> None:
         conn = _open_existing(store_path)
@@ -1013,6 +1027,7 @@ class _CellSearch:
                 if kind == "table" and not (sql or "").upper().startswith(
                         "CREATE VIRTUAL"):
                     self._table(conn, name)
+            self._check_context(conn, {name for _, name, _, _ in schema})
             text = _fold(" ".join(cell or "" for row in schema for cell in row))
             for n, word in self.words.items():
                 if word in text:
@@ -1021,6 +1036,24 @@ class _CellSearch:
                 self._index(conn)
         finally:
             conn.close()
+
+    def _check_context(self, conn, tables) -> None:
+        """Condition 5 for a memory and all that is attached to it."""
+        links = [(("row", memory), (label, item))
+                 for table, left, label, right in _LINKS if table in tables
+                 for memory, item in conn.execute(
+                     "SELECT %s, %s FROM %s" % (left, right, table))
+                 ] if self._excuses else []
+        unclear = self._unclear | {
+            memory for memory, item in links if item in self._unclear}
+        unclear |= {item for memory, item in links if memory in unclear}
+        for key, excuses in self._excuses.items():
+            if key in unclear:
+                self._refuse(excuses)
+
+    def _refuse(self, excuses) -> None:
+        for n, place in excuses:
+            self.places[n][place] = False
 
     def _parts(self, word: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """The needles in one word of a cell, and the different long words of
@@ -1049,9 +1082,13 @@ class _CellSearch:
         for row in rows:
             row_id = row[id_at] if id_at is not None else None
             excused = False
+            plain = True
+            self._row = []
             row_words: set[str] = set()
             for column, cell in zip(names, row):
+                is_vector = False
                 if isinstance(cell, bytes):
+                    is_vector = (table, column) == ("memory", "embedding")
                     cell = cell.decode("utf-8", "replace")
                 elif not isinstance(cell, str):
                     continue
@@ -1066,8 +1103,16 @@ class _CellSearch:
                     if column in _KEPT_TEXT.get(table, ()):
                         excused = excused or holds
                         row_words |= words
+                    if self.words and plain and not is_vector:
+                        plain = _is_plain(text)
             if excused and len(row_words) > 1:
                 self.copies[self._place(table, label, "", row_id)] = None
+            if self._row and label:
+                self._excuses.setdefault((label, row_id), []).extend(self._row)
+            elif self._row and not plain:
+                self._refuse(self._row)
+            if label and not plain:
+                self._unclear.add((label, row_id))
             if size > self._CHUNK:
                 self._strict(table, label, cells, owners)
                 cells, owners, size = [], [], 0
@@ -1081,8 +1126,7 @@ class _CellSearch:
         long_words: set[str] = set()
         copied = quoted = False
         is_time = _TIME_RE.fullmatch(text) is not None
-        views, unsure = _views(text)
-        for view in views:
+        for view in _views(text):
             words = _WORD_RE.findall(view)
             here: set[str] = set()
             for word in set(words) if self.words else ():
@@ -1110,14 +1154,14 @@ class _CellSearch:
                       and len({self.words[n] for n in holds}) > 1)
         else:
             kept = in_text
-        if unsure:
-            kept = False
         if quoted:
             self.quoted[place] = None
         if copied:
             self.copies[self._place(table, label, column, row_id)] = None
         for n in holds:
             self.places[n][place] = kept and self.places[n].get(place, True)
+            if kept:
+                self._row.append((n, place))
         if holds and table == "memory" and column in (
                 "content", "tags", "namespace"):
             plain = [self.plain[n] for n in holds]
@@ -1915,8 +1959,8 @@ def _only_a_field_name(word: str, text: tuple[str, list[str]] | None,
                        pairs: frozenset[tuple[str, str]]) -> bool:
     if text is None or word not in text[0]:
         return False
-    return not any(word in view or not pairs.isdisjoint(_pairs(view))
-                   for item in text[1] for view in _views(item)[0])
+    return all(_is_plain(item) and word not in item
+               and pairs.isdisjoint(_pairs(item)) for item in text[1])
 
 
 def _verify_ledgers_clean(

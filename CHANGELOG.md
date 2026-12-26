@@ -424,12 +424,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-<<<<<<< HEAD
 - `purge` now follows a row that was moved to another namespace and removes its
   superseded versions there too. (#710)
 - `purge` no longer fails because one plain word of the purged text is inside a
   longer word of a kept row or of the store's own schema. It reports each such
-  word and does not call the store clean. A kept row that holds several
+  word and does not call the store clean. This applies only when the purged
+  text and the kept row, with all that is attached to it, are plain text
+  without code, markup or escapes. A kept row that holds several
   different words of the text, or two consecutive ones, is still residue, so the
   purge of a long text can still stop with exit 5 because another row has the
   same common words. Purge now fails for a whole copy that it missed before (a
@@ -437,13 +438,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   failure. An installed procedure that could not be retired gives exit 6, and an
   edited one that is kept gives a WARNING. The advice no longer tells you to
   clear the deny-list. (#711)
-=======
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a
   memory of any capture in its scope is ineligible now; export again with a new
   `--snapshot-id`. (#736)
->>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if

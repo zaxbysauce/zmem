@@ -2951,11 +2951,16 @@ excused (`database` inside `databases`) only when all of this is true:
   not escaped or cut off (a cell that is only a time, a namespace or a fixed
   word of the store does not count, but a namespace that holds two different
   words to excuse does);
-- no escape in that cell can hide a letter. Purge reads JSON, `\x` and percent
-  escapes, up to three layers. A cell that has a deeper layer, percent-encoded
-  bytes that are not UTF-8, an octal or HTML escape, or an escape that is cut
-  off is not excused. The cost: a purge can stop with exit 5 only because a
-  kept row has `&amp;` or `%FC` in it;
+- the purged text, the whole row that holds the word, and every evidence,
+  entity and belief-head row that is attached to the same memory are plain
+  text. Plain text has only letters, digits, spaces, line breaks and the signs
+  `. , ; : ! ? ' " ( ) -`, typographic quotes, dashes and the ellipsis. A cell
+  without spaces (a path, a namespace, an id) can also have `/` and `_`. With
+  any other sign, a combining mark, or an invisible or look-alike letter,
+  purge cannot tell and stops with exit 5. In a text with spaces the same is
+  true for a line break, two signs, or one sign other than `. ' -` or a dash
+  between two letters, and for a digit beside a letter (`00fcr`, `v5`). The
+  cost: a row with code, a URL query, markup or JSON is never excused;
 - the kept row that holds it has no other word of 8 letters or more of the
   purged text, in any of its text columns. Its namespace does not count, and
   two rows that hold one word each are not a copy. Common words and pairs count
@@ -2975,7 +2980,11 @@ this way. The exit code stays 0, so read the WARNING lines. A purely alphabetic
 word that a kept row holds as a whole word gives NO warning, and neither do
 several of them that do not stand together. A copy that
 was cut so short that no word of 8 letters is left whole is not found, and
-neither is a UTF-16 copy.
+neither is a UTF-16 copy. Purge also cannot know that plain letters stand for
+other letters (`fuer` for `für`, a translation, the end `fcr` of a cut escape,
+or hex, base64 or `fu:r` as the only text of a cell, which looks like an id),
+and it does not compare an excused word with rows that are not attached to the
+same memory, except for two consecutive words of the purged text.
 
 The verdict lines name the row, column or table, not
 the word. One exception: when an installed procedure cannot be retired, its
