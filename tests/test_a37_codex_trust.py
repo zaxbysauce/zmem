@@ -264,19 +264,47 @@ def test_an_installed_plugin_that_is_not_listed_needs_approval(tmp_path, plugins
     check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
     assert check["status"] == "warn", check
     assert check["details"]["missing"] == BOTH, check
-    assert "to approve or enable: zmem@new)" in check["summary"], check
+    assert ("(in the Codex plugin cache but not in config.toml: zmem@new; "
+            "approve it, or remove the folder if it is a leftover)"
+            in check["summary"]), check
+    # Never tell the user to enable a folder that can be a leftover.
+    assert "enable" not in check["summary"], check
     state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE)}
     assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
 
 
 @pytest.mark.parametrize("plugins", [
     {"zmem@old": ON, "zmem@new": OFF},
-    {"zmem@old": ON, "_default": OFF},
+    {"zmem@old": ON, "zmem@new": OFF, "_default": OFF},
 ])
 def test_an_installed_plugin_that_is_off_is_not_required(tmp_path, plugins):
     _cache(tmp_path, "new")
     check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
     assert check["status"] == "pass", check
+
+
+@pytest.mark.parametrize("new", [{}, {"zmem@new": {}}])
+def test_an_installed_plugin_that_is_off_only_by_default(tmp_path, new):
+    """Another configuration layer can enable it, and doctor cannot see that."""
+    _cache(tmp_path, "new")
+    plugins = {"_default": OFF, "zmem@old": ON, **new}
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["status"] == "warn", check
+    assert check["details"]["missing"] == BOTH, check
+    assert ("(off only by plugins._default in the user config.toml, the only "
+            "configuration that doctor reads: zmem@new; approve it if another "
+            "configuration layer enables it, or remove the folder if it is a "
+            "leftover)" in check["summary"]), check
+    assert "to approve or enable" not in check["summary"], check
+    state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE)}
+    assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
+
+
+def test_each_plugin_is_named_with_its_own_advice(tmp_path):
+    _cache(tmp_path, "left")
+    check = _check(tmp_path, {}, plugins={"zmem@old": ON})
+    assert "(plugins to approve or enable: zmem@old)" in check["summary"], check
+    assert "not in config.toml: zmem@left;" in check["summary"], check
 
 
 def test_the_plugin_default_turns_off_a_plugin_that_is_not_listed(tmp_path):

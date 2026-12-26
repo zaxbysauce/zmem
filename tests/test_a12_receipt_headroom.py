@@ -182,6 +182,65 @@ def test_an_unreadable_queue_is_not_a_pass(tmp_path, small_limit, damage):
     assert "could not be counted" in check["summary"], check
 
 
+@pytest.mark.parametrize("op_id", [None, b"\x00\xff"])
+def test_a_queued_id_of_the_wrong_type_is_a_warning(tmp_path, op_id):
+    path = _store(tmp_path)
+    _enqueue(path, _legacy_ids(1))
+    queue, = tmp_path.glob(".capture-backlog-*/queue.sqlite3")
+    conn = sqlite3.connect(queue)
+    conn.execute("UPDATE captures SET op_id=?", (op_id,))
+    conn.commit()
+    conn.close()
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "warn", check
+    assert "could not be counted" in check["summary"], check
+
+
+def test_a_capture_applied_between_the_reads_is_counted(tmp_path, small_limit,
+                                                        monkeypatch):
+    ids = _legacy_ids(8)
+    path = _store(tmp_path, ids[:5], wal=True)
+    _enqueue(path, ids[5:])
+    queue, = tmp_path.glob(".capture-backlog-*/queue.sqlite3")
+    writer = sqlite3.connect(path)
+    # Uncheckpointed rows make doctor read a private copy of the store.
+    writer.execute("INSERT INTO meta VALUES ('other', '1')")
+    writer.commit()
+    real, opened = doctor._open_store_ro, []
+
+    def replay_before_the_second_open(target, *args, **kwargs):
+        opened.append(target)
+        if len(opened) == 2:
+            writer.executemany("INSERT INTO meta VALUES (?, '{}')",
+                               [(PREFIX + item,) for item in ids[5:]])
+            writer.commit()
+            conn = sqlite3.connect(queue)
+            conn.execute("UPDATE captures SET state='applied'")
+            conn.commit()
+            conn.close()
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(doctor, "_open_store_ro", replay_before_the_second_open)
+    try:
+        check = doctor._check_capture_receipts(path)
+    finally:
+        writer.close()
+    assert len(opened) == 2, opened
+    assert check["status"] == "warn", check
+    assert check["details"]["legacy_count"] == 8, check
+    assert check["details"]["legacy_reserved"] == 0, check
+
+
+def test_a_damaged_queue_without_a_store_is_skipped(tmp_path):
+    path = _store(tmp_path)
+    _enqueue(path, _legacy_ids(1))
+    queue, = tmp_path.glob(".capture-backlog-*/queue.sqlite3")
+    queue.unlink()
+    path.unlink()
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "skip", check
+
+
 def test_a_queue_that_was_never_ready_holds_nothing(tmp_path):
     path = _store(tmp_path)
     _enqueue(path, _legacy_ids(1))
