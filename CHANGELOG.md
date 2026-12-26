@@ -424,7 +424,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-<<<<<<< HEAD
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of
@@ -439,13 +438,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   now read (auto-retain found nothing in real Codex rollouts before).
   When the project is unknown, auto-retain queues nothing (the Hermes provider
   still files to its `user:global` default).
-=======
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a
   memory of any capture in its scope is ineligible now; export again with a new
   `--snapshot-id`. (#736)
->>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
