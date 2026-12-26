@@ -1872,17 +1872,20 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     correction_queue, never the ZMem store, so it is dispatched BEFORE
     connect() — a bad/locked/missing store can never block closeout review
     (same policy as `failures`/`corrections`/`sweep`). Fail-open: an unreadable
-    queue yields {"count": 0, "items": []} without raising.
+    queue yields no items without raising, and is named (`unreadable`), as are
+    damaged copies kept aside (`kept_copies`), so it never looks empty.
 
     The emitted `items[]` shape is a superset of cmd_corrections' item (it adds
     schema_version/id/timestamp/session/namespace/host/source), so the closeout
     Step 0.5 review rubric is identical to transcript mining.
     """
+    hidden: dict = {}
     try:
         import correction_queue as _cq
-        items = _cq.load_queue(namespace)
+        items = _cq.load_queue(namespace, report=hidden)
     except Exception:
         items = []
+    unreadable, kept = hidden.get("unreadable"), hidden.get("kept")
     if items:
         from redaction import REDACTED_SECRET, redact_secret_like_text
 
@@ -1904,10 +1907,25 @@ def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
             print("[zmem] queue-list: some messages could not be checked and were hidden",
                   file=sys.stderr)
     if as_json:
-        print(json.dumps({"count": len(items), "items": items}))
+        report = {"count": len(items), "items": items}
+        if unreadable:
+            report["unreadable"] = unreadable
+        if kept:
+            report["kept_copies"] = {"count": len(kept), "files": kept}
+        print(json.dumps(report))
         return 0
+    if unreadable:
+        print("[zmem] queue-list: the queue cannot be read: %s" % unreadable)
+    if kept:
+        print("[zmem] queue-list: %d damaged queue file(s) kept aside: %s; "
+              "queue-clear --all deletes them AND every pending item"
+              % (len(kept), ", ".join(kept)))
+        if any(".handled.corrupt-" in name for name in kept):
+            print("[zmem] queue-list: the record of reviewed candidates was "
+                  "damaged; candidates already reviewed can be offered again")
     if not items:
-        print("(no correction candidates pending)")
+        if not unreadable:
+            print("(no correction candidates pending)")
         return 0
     for it in items:
         flag = "[stale] " if it.get("stale") else ""
@@ -1924,15 +1942,20 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
     --all empties the whole namespace queue; --drop-stale prunes stale items
     with confidence < 0.6. The three are mutually exclusive (argparse group),
     so --all is never silently dropped. Contention and write failures return
-    a retryable error without reporting removals.
+    a retryable error without reporting removals; a failed --all names the
+    damaged copies it had already deleted.
     """
+    deleted: list = []
     try:
         import correction_queue as _cq
         if clear_all:
             # Report the atomic clear operation's result. A separate pre-count
             # races with concurrent writers and can misreport the removed count.
-            removed = _cq.clear_queue(namespace)
+            removed = _cq.clear_queue(namespace, deleted_corrupt=deleted)
             print("[zmem] queue-clear: cleared %s (%d item(s))" % (namespace, removed))
+            if deleted:
+                print("[zmem] queue-clear: deleted %d corrupt queue file(s)"
+                      % len(deleted))
             return 0
         removed = _cq.clear_queue(namespace, ids=ids or None, drop_stale=drop_stale)
         print("[zmem] queue-clear: removed %d item(s) from %s" % (removed, namespace))
@@ -1942,12 +1965,18 @@ def cmd_queue_clear(*, namespace: str, ids, clear_all: bool, drop_stale: bool) -
               "retry after the active writer finishes")
         return 2
     except OSError as exc:
-        print("[zmem] queue-clear: write failed; no items were removed; "
-              "retry after checking storage (%s)" % _sanitize_exc_text(str(exc)))
+        what = ("read failed" if type(exc).__name__ == "QueueReadError"
+                else "write failed")
+        print("[zmem] queue-clear: %s; no items were removed; "
+              "retry after checking storage (%s)"
+              % (what, _sanitize_exc_text(str(exc))))
+        if deleted:
+            print("[zmem] queue-clear: partly done: %d damaged queue file(s) "
+                  "already deleted: %s" % (len(deleted), ", ".join(deleted)))
         return 2
     except Exception:
         print("[zmem] queue-clear: failed (queue untouched)")
-        return 0
+        return 2
 
 
 # Issue #260: queue-add stamps a source distinct from make_item's hard-coded
@@ -1976,7 +2005,7 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
     this path (the hook derives them from a bounded detector), so they are
     redacted here before make_item sees them and flag secret_warning when
     redaction fired. A failed append is reported honestly with rc 1 —
-    unlike queue-clear's rc-0 fail-open (a destructive maintenance op), the
+    as queue-clear reports its own failures with rc 2; the
     caller RELIES on this write having landed.
     """
     if not (message or "").strip():
