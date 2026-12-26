@@ -599,6 +599,46 @@ subcommand into four bands — no split-brain local store on a remote box:
   empty envelope, no store creation — strictly better than base, which
   created a local store on those paths.
 
+Op-queue loss visibility (issues #702–#705): a terminal queue outcome is
+never swallowed or reported at the wrong granularity.
+
+- **Hub refusals are per-op receipts.** The hub's `apply_ops` answers a
+  batch that contains out-of-scope ops with `ok: true` and one `rejected`
+  `namespace_not_allowed` receipt per refused op (the engine's receipt
+  shape) while the allowed ops still commit; a batch with nothing left
+  returns those receipts without an engine call. Transport-failure shapes
+  (deadline, `store_failure`) are unchanged, so a failed call is still
+  resent whole.
+- **Expiry is journalled, never silent.** The age prune records every
+  aged PENDING row in `queue/ops-<principal>.expired.jsonl` — the
+  fsynced, op_id-deduplicated append lands BEFORE the queue rewrite, and
+  a journal overflow refuses the enqueue with the queue byte-for-byte
+  unchanged — and the enqueue result carries the additive
+  `expired_dropped` count. Aged non-pending rows are dropped without
+  expiry reclassification (the hub's applied-ops ledger is the
+  authoritative receipt history). Rows journalled but still pending after
+  a crash (STAGED) are excluded from every expired count. Both flush
+  surfaces report the durable total as the additive `expired_total` key
+  (the remote `opqueue.flush` result and the local
+  `ops-flush --local --json` aggregate).
+- **Refused and expired ops are visible to the operator.** `doctor
+  --fleet`'s `fleet-op-queue` check warns with numeric `refused` and
+  `expired` counts plus short sample lists; `pass` requires zero pending,
+  refused AND expired entries. The `[PENDING]` overlay shows the NEWEST
+  five pending ops plus one exact `+<n> more queued op(s) not shown`
+  line when more are hidden.
+- **The local flush chunks.** `ops-flush --local` applies the pending
+  list in 256-op apply-ops chunks, marks each chunk's receipts BEFORE the
+  next chunk runs, and exits 1 after a failing chunk with the earlier
+  chunks kept marked (`ok: false` in the aggregate JSON); a caller-side
+  kill loses only the in-flight chunk.
+- **`ops-enqueue --principal` refuses non-local values** (exit 2, stderr
+  refusal, nothing queued): every shipped flush drains
+  `ops-local.jsonl` only, so the flag no longer creates an unreachable
+  data sink. The broker log's read-modify-write holds the opqueue
+  inter-process lock, so concurrent hook processes can no longer erase
+  each other's log lines.
+
 Configuration error: `ZMEM_STORE` set together with `ZMEM_REMOTE_URL`
 exits 2 naming `ZMEM_STORE`, `ZMEM_DATA` and `ZMEM_REMOTE_URL`. `ZMEM_DATA`
 ALONE is legal in remote mode — it names the local data dir (op queue,
@@ -791,7 +831,8 @@ Surfaces shipped with the fleet-operations release (under
   validate with a fresh child asserting the transport resolves mcp BEFORE
   persisting the configuration.
 - **Health**: `doctor --fleet` reports seven checks (hub reachable, hello
-  compatible, principal, op-queue backlog with oldest age, snapshot age,
+  compatible, principal, op-queue backlog with oldest age plus refused and
+  expired counts, snapshot age,
   stray local core.md, full-disk encryption while a complete snapshot
   pair exists). `ZMEM_FLEET_FDE_PROBE` (`on`/`off`) overrides the
   encryption probe for operators and tests.

@@ -211,33 +211,42 @@ def _delegation_prompt(payload: Mapping[str, Any]) -> str:
 
 
 def _data_dir() -> Path:
-    """The broker's data directory: the resolved store path's parent (the
-    same chain the hooks document: ZMEM_STORE > ZMEM_DATA > plugin data >
-    ~/.zmem)."""
-    import host  # noqa: PLC0415 - lazy: reads env at call time
-    return Path(host.resolve_store_path()).expanduser().parent
+    """The broker's data directory: the SAME data-dir limb opqueue.queue_dir
+    applies to the queue/journal home (ZMEM_DATA > CLAUDE_PLUGIN_DATA >
+    ZCODE_PLUGIN_DATA), with the resolved store path's parent as the
+    FALLBACK (issue #703 alignment: a ZMEM_STORE co-set with a data limb at
+    a different path keeps the broker log beside the queue it diagnoses
+    instead of splitting the diagnostics across two directories)."""
+    from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+    return opqueue.queue_dir().parent
 
 
 def _log_record(record: dict[str, Any]) -> None:
     """Append one JSON line to ``<data_dir>/broker-log.jsonl`` (append-only,
     line-capped ring; every write failure is swallowed — logging must never
-    break the fail-open hook contract)."""
+    break the fail-open hook contract). The read-modify-write-replace holds
+    the opqueue inter-process lock over the log path (issue #704b — the
+    codebase's own queue-race primitive, sibling reuse): two concurrent hook
+    processes otherwise interleave read/write and the last os.replace erases
+    the other's line."""
     try:
         directory = _data_dir()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / _BROKER_LOG_NAME
         line = json.dumps(record, ensure_ascii=False, sort_keys=True)
-        try:
-            existing = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            existing = ""
-        lines = [l for l in existing.splitlines() if l.strip()]
-        lines.append(line)
-        if len(lines) > _BROKER_LOG_MAX_LINES:
-            lines = lines[-_BROKER_LOG_MAX_LINES:]
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+        with opqueue._queue_lock(path):
+            try:
+                existing = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+            lines = [l for l in existing.splitlines() if l.strip()]
+            lines.append(line)
+            if len(lines) > _BROKER_LOG_MAX_LINES:
+                lines = lines[-_BROKER_LOG_MAX_LINES:]
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
     except Exception:  # noqa: BLE001 - fail-open logging
         pass
 
@@ -664,8 +673,9 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
 # --- Tier 0 (hub-owned core.md) ----------------------------------------
 
 def _tier0_cache_paths() -> tuple[Path, Path]:
-    # Under the resolved data dir (the ZMEM_STORE > ZMEM_DATA > plugin data
-    # > ~/.zmem chain), NOT Path.home() — a reconfigured box would otherwise
+    # Under the resolved data dir (_data_dir: the opqueue data-dir limb
+    # ZMEM_DATA > plugin data, store parent as the fallback — issue #703
+    # alignment), NOT Path.home() — a reconfigured box would otherwise
     # keep the cache outside its configured store and share it across
     # distinct stores.
     return _data_dir() / "broker" / "core.md", \
