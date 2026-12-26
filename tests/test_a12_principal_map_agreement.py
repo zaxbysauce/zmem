@@ -1,8 +1,8 @@
 """Issue #712: the hub and the engine must agree about the principal map.
 
 The hub keeps its last good map while the file is unreadable. The engine reads
-the same file again for each batch. When it could not read the file, it
-answered with a final refusal per op, and the client dropped the ops for good.
+the same file again for each batch. A file that it cannot use is a retryable
+refusal of the whole batch, so the client keeps every op.
 
     python -X utf8 -m pytest -q tests/test_a12_principal_map_agreement.py
 """
@@ -12,6 +12,7 @@ import _store_guard  # noqa: F401  (issue #244 isolation guard)
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -286,8 +287,74 @@ def test_an_account_without_a_home_can_use_an_absolute_path():
         a12.write_map(tokens, GOOD_MAP)
         with patch.dict(sys.modules), patch.object(
                 Path, "home", side_effect=RuntimeError("a12: no home")):
-            sys.modules.pop("doctor", None)  # its import must run here
+            # The import of the validator must run here.
+            sys.modules.pop("fleet.principal_map", None)
             assert _state(tokens) == "usable"
+
+
+def test_the_write_path_does_not_import_doctor():
+    """Every module that a mapped ``apply-ops`` process imports."""
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        env = a12.clean_env(root, ZMEM_STORE=Path(root) / "store.sqlite",
+                            ZMEM_DATA=root, ZMEM_MCP_TOKENS_FILE=tokens,
+                            PYTHONPROFILEIMPORTTIME="1")
+        result = _apply(env, _batch_of_every_kind()[:1],
+                        "--principal", a12.PRINCIPAL)
+        assert result.returncode == 0, result.stderr[-600:]
+        receipt = json.loads(result.stdout)["receipts"][0]
+        assert receipt["status"] == "committed", receipt
+        imported = {line.rpartition("|")[2].strip()
+                    for line in result.stderr.splitlines()
+                    if line.startswith("import time:")}
+        assert "storelib.ops" in imported, "the import list is missing"
+        assert "doctor" not in imported, "a write imports doctor.py"
+        assert "fleet.principal_map" in imported
+
+
+def test_doctor_uses_the_shared_validator():
+    # A child process: other test files replace these modules.
+    code = ("import doctor; from fleet import principal_map as shared; "
+            "assert doctor._fleet_principal_map_problems "
+            "is shared.principal_map_problems")
+    with a12.scratch() as root:
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", code],
+            env=a12.clean_env(root, PYTHONPATH=a12.SCRIPTS_DIR),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120)
+        assert result.returncode == 0, result.stderr[-600:]
+
+
+def test_the_hub_loads_no_map_that_the_shared_validator_refuses():
+    """The hub never serves a map with which the engine refuses every write."""
+    good = json.dumps(GOOD_MAP)
+    misspelled = json.dumps({a12.TOKEN: a12.entry(namespace=["project:a12"])})
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        with a12.hub(root, str(tokens)) as hub:
+
+            def loads(raw):
+                try:
+                    return bool(hub.auth._parse_principal_map(raw, "probe"))
+                except SystemExit as exc:
+                    assert exc.code == 2, exc.code
+                    return False
+
+            shared = getattr(hub.auth, "_MAP_PROBLEMS", None)
+            assert shared is not None, "the hub does not load the validator"
+            assert (a12.SCRIPTS_DIR / "fleet" / "principal_map.py").samefile(
+                shared.__code__.co_filename)
+            assert loads(good) and not loads(misspelled)
+            with patch.object(hub.auth, "_MAP_PROBLEMS",
+                              lambda *_args: (["a12 refusal"], 1)):
+                assert not loads(good), "the hub ignores the shared verdict"
+            # An older checkout has no shared validator. The hub's own rules
+            # stay complete.
+            with patch.object(hub.auth, "_MAP_PROBLEMS", None):
+                assert loads(good) and not loads(misspelled)
 
 
 if __name__ == "__main__":

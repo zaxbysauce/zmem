@@ -19,9 +19,16 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import a12_hub as a12  # noqa: E402
+
+if str(a12.SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(a12.SCRIPTS_DIR))
+from fleet import opqueue, transport  # noqa: E402
+from storelib import remote_gate  # noqa: E402
 
 _FAKE_CLIENT = '''
 import asyncio, json, os
@@ -183,7 +190,7 @@ def test_unsupported_write_is_refused():
 
 
 def test_offline_write_still_queues():
-    """#713 AC2: an unreachable hub neither refuses nor delays a write."""
+    """#713 AC2: an unreachable hub does not refuse a write."""
     with a12.scratch() as root:
         client = Client(root, "down")
         for count, command in enumerate(WRITES.values(), 1):
@@ -277,7 +284,60 @@ def test_an_old_refusal_does_not_block_an_offline_write():
         _assert_queued(client, WRITES["update"], 1)
 
 
+def _ask_with_a_fake_clock(root, import_s, import_ends):
+    """Ask once. Return the answer, the time limit of the SDK import, and the
+    time limit plus the grace of each ``hello``."""
+    clock = SimpleNamespace(now=100.0)
+    joins, waits = [], []
+
+    class Import:
+        def __init__(self, target, daemon):
+            assert daemon, "a blocked import would hold the process"
+
+        def start(self):
+            pass
+
+        def join(self, timeout=None):
+            joins.append(timeout)
+            clock.now += import_s
+
+        def is_alive(self):
+            return not import_ends
+
+    class Executor:
+        def run(self, operation, deadline_s):
+            waits.append((deadline_s, operation.cancel_grace_s))
+            return SQLITE_HELLO
+
+    url = "http://hub.invalid/mcp"
+    hub = transport.McpHttp(url=url, token=a12.TOKEN, executor=Executor(),
+                            deadline_s=60.0)
+    env = a12.clean_env(root, ZMEM_DATA=root, ZMEM_REMOTE_URL=url)
+    with patch.dict(os.environ, env, clear=True), patch.multiple(
+            remote_gate,
+            _import_fleet=lambda: (opqueue, transport),
+            _hub=lambda _transport: hub,
+            threading=SimpleNamespace(Thread=Import),
+            time=SimpleNamespace(monotonic=lambda: clock.now,
+                                 time=time.time)):
+        return remote_gate._hub_offers_apply_ops(), joins, waits
+
+
+def test_the_question_has_one_budget_of_three_seconds():
+    """docs/FLEET.md: at most 3 seconds, SDK import and hub call together."""
+    for import_s, import_ends, expected in (
+            (0.0, True, (True, [3.0], [(3.0, 0.0)])),
+            (1.25, True, (True, [3.0], [(1.75, 0.0)])),
+            (3.0, True, (None, [3.0], [])),
+            (3.0, False, (None, [3.0], []))):
+        with a12.scratch() as root:
+            result = _ask_with_a_fake_clock(root, import_s, import_ends)
+            assert result == expected, (import_s, import_ends, result)
+
+
 def test_a_slow_hub_does_not_hold_a_write():
+    """End to end. The wide limit only catches a hang on a slow machine. The
+    test above pins the budget."""
     with a12.scratch() as root:
         client = Client(root, "slow")
         started = time.monotonic()
