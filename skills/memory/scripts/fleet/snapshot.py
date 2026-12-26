@@ -16,24 +16,43 @@ memory rows that the broker serves ONLY while the hub is unreachable:
 - ``_serve_offline_read`` runs the SAME selector over the snapshot and
   prefixes the rendered fence with the ``[OFFLINE SNAPSHOT r<rev>,
   <age> old]`` header line — broker-emitted, never row content.
-- ``_maybe_refresh`` pulls a fresh snapshot from the hub's ``snapshot``
-  MCP tool when none exists, when the last one is older than the
-  hourly cadence, or when the persisted ``hub-unreachable.stamp``
-  records an unreachable-to-reachable TRANSITION (every production
-  broker moment is a fresh subprocess — only a persisted marker can
-  observe the transition; the stamp clears ONLY when a refresh
-  completes, so a skipped refresh re-arms for the next moment).
+- A refresh pulls a fresh snapshot from the hub's ``snapshot`` MCP tool
+  when none exists, when the last one is older than the hourly cadence,
+  or when the persisted ``hub-unreachable.stamp`` records an
+  unreachable-to-reachable TRANSITION (every production broker moment is
+  a fresh subprocess — only a persisted marker can observe the
+  transition; the stamp clears ONLY when a refresh completes, so a
+  skipped refresh re-arms for the next moment).
+- ``_start_refresh`` runs that refresh in a detached process (this file
+  as a script), so no hook waits for the download (issue #715).
+
+Invariants of the published pair (issue #714):
+
+- Each build works in its own scratch directory. One refresh runs at a
+  time per data directory; the lock also covers the download, so an older
+  answer cannot replace a newer one and bring back revoked rows.
+- ``snapshot.sqlite`` carries its own metadata, and its atomic replace is
+  the commit point. ``snapshot.meta.json`` is a copy that a reader ignores
+  when it belongs to another build.
+- A file whose row count differs from its payload is never published. A
+  payload with zero rows is valid: that is how a client loses revoked rows.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 DEFAULT_TTL_S = 72 * 3600
 REFRESH_INTERVAL_S = 3600
@@ -41,6 +60,19 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 GLOBAL_NAMESPACE = "user:global"
 ACTIVITY_WINDOW_S = 30 * 24 * 3600
 STAMP_NAME = "hub-unreachable.stamp"
+# The detached refresh: time for the hub call, and for the whole process.
+REFRESH_DEADLINE_S = 120.0
+WORKER_LIMIT_S = 300.0
+# Windows refuses to replace a file while a reader has it open.
+REPLACE_WAIT_S = 10.0
+# A refresh removes the scratch directories of dead processes: at once when
+# it holds the lock, else when they are older than any refresh can be. After
+# a day it also removes those whose pid is in use again.
+SCRATCH_DEAD_S = 2 * WORKER_LIMIT_S
+SCRATCH_MAX_S = 24 * 3600
+# False in the detached refresh: a data directory that is removed while it
+# runs stays removed.
+_create_dirs = True
 
 _SNAPSHOT_COLUMNS = (
     "id, namespace, type, content, tags, source_ref, confidence, signal, "
@@ -80,7 +112,8 @@ def _data_dir(env: dict[str, str]) -> Path:
 
 def _broker_dir(env: dict[str, str]) -> Path:
     d = _data_dir(env) / "broker"
-    d.mkdir(parents=True, exist_ok=True)
+    if _create_dirs:
+        d.mkdir(parents=True, exist_ok=True)
     return d
 
 
@@ -91,6 +124,75 @@ def _snapshot_paths(env: dict[str, str]) -> tuple[Path, Path]:
 
 def _stamp_path(env: dict[str, str]) -> Path:
     return _broker_dir(env) / STAMP_NAME
+
+
+class _Refusal(ValueError):
+    """A build that is refused. ``detail`` is stored and shown by doctor, so
+    it must not hold memory text; it is the message unless that does."""
+
+    def __init__(self, message: str, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.detail = message if detail is None else detail
+
+
+@contextlib.contextmanager
+def _scratch_dir(parent: Path) -> Iterator[Path]:
+    """A private, owner-only directory on the volume of the snapshot. The
+    pid in its name lets ``_sweep_scratch`` find what a crash left."""
+    root = parent / "payload-src"
+    root.mkdir(exist_ok=True)
+    # Not tempfile.mkdtemp: on Windows it tries again without end when the
+    # directory is denied, and the hook is one of the callers.
+    path = root / f"{os.getpid()}-{uuid.uuid4().hex}"
+    os.mkdir(path, 0o700)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _sweep_scratch(broker_dir: Path, locked: bool) -> None:
+    """Remove scratch files of crashed refreshes; they hold memory text.
+    Without the lock a young directory stays: its process can be alive on
+    another machine or in another container that shares the volume."""
+    from host import process_alive  # noqa: PLC0415 - lazy
+
+    def age(path: Path) -> float:
+        try:
+            return time.time() - path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    root = broker_dir / "payload-src"
+    for path in root.glob("*-*"):
+        old = age(path)
+        if old > SCRATCH_MAX_S or (
+                (locked or old > SCRATCH_DEAD_S)
+                and process_alive(path.name.split("-")[0]) is False):
+            shutil.rmtree(path, ignore_errors=True)
+    # Older releases worked under fixed names, and their crashes left memory
+    # text there too.
+    for path in (*root.glob("src.sqlite*"),
+                 *broker_dir.glob("snapshot.sqlite.tmp*"),
+                 broker_dir / "snapshot.meta.json.tmp",
+                 broker_dir / "snapshot.prev.sqlite"):
+        if age(path) > SCRATCH_DEAD_S:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def _replace(src: Path, dst: Path, wait_s: float | None = None) -> None:
+    """``os.replace`` that waits for readers which have ``dst`` open."""
+    deadline = time.monotonic() + (
+        REPLACE_WAIT_S if wait_s is None else wait_s)
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def _activity_namespaces(conn: sqlite3.Connection,
@@ -142,15 +244,19 @@ def build_snapshot(*, source_store: str | None = None,
                    authorized_namespaces: frozenset | set | None = None,
                    principal: str = "local",
                    env: dict[str, str] | None = None,
-                   revision: int | None = None) -> Path:
+                   revision: int | None = None,
+                   payload_rows: int | None = None) -> Path:
     """Build the scoped snapshot pair from a local source store.
 
     The PUBLIC build seam (issue #290 AC5 — the only ``…snapshot…``
     public callable in fleet).  Aliases collapse to (source store,
-    destination, scope, principal, env, revision).  Writes
-    ``snapshot.sqlite`` (atomic, owner-only, <= 64 MB) THEN the meta
-    sidecar (72 h expiry); a meta failure after a successful sqlite
-    replace restores the previous pair from ``snapshot.prev.sqlite``.
+    destination, scope, principal, env, revision).  Publishes
+    ``snapshot.sqlite`` (atomic, owner-only, <= 64 MB, 72 h expiry), which
+    carries its own metadata, THEN the ``snapshot.meta.json`` copy.
+
+    ``payload_rows`` is the row count of the hub payload that the source
+    store was filled from.  The hub has applied the scope law to it, with
+    activity data that it does not ship, so every row is kept.
     """
     src = Path(source_store or store_path or store or source or "").expanduser()
     if not src.is_file():
@@ -161,7 +267,8 @@ def build_snapshot(*, source_store: str | None = None,
         snap.parent.mkdir(parents=True, exist_ok=True)
     elif data_dir or snapshot_dir:
         base = Path(snapshot_dir or data_dir).expanduser()  # type: ignore[arg-type]
-        base.mkdir(parents=True, exist_ok=True)
+        if _create_dirs:
+            base.mkdir(parents=True, exist_ok=True)
         snap = base / "snapshot.sqlite"
     else:
         snap, _meta = _snapshot_paths(e)
@@ -178,7 +285,9 @@ def build_snapshot(*, source_store: str | None = None,
                                timeout=5.0)
     src_conn.execute("PRAGMA query_only=1")
     try:
-        where, params = _scope_clause(scope_ns, src_conn, now)
+        where, params = (
+            ("1=1", []) if payload_rows is not None
+            else _scope_clause(scope_ns, src_conn, now))
         live_count = src_conn.execute(
             f"SELECT COUNT(*) FROM memory "
             f"WHERE {where} AND superseded_at IS NULL", params).fetchone()[0]
@@ -188,15 +297,58 @@ def build_snapshot(*, source_store: str | None = None,
     finally:
         src_conn.close()
 
+    rev = int(revision) if revision is not None else (live_count + len(revoked))
+    meta = {
+        "snapshot_revision": rev,
+        "issued_at": now,
+        "expires_at": now + DEFAULT_TTL_S,
+        "row_count": live_count,
+        "revoked_count": len(revoked),
+        "principal": principal,
+        "revocations": [r[0] if isinstance(r, tuple) else r
+                        for r in revoked],
+        "build_id": uuid.uuid4().hex,
+    }
+    meta_text = json.dumps(meta, indent=1)
+
+    with _scratch_dir(snap.parent) as scratch:
+        tmp = scratch / "snapshot.sqlite"
+        expected_rows = _copy_scope(src, tmp, where, params, meta_text)
+        if payload_rows is not None:
+            expected_rows = payload_rows
+        if tmp.stat().st_size > MAX_SNAPSHOT_BYTES:
+            raise _Refusal(
+                "snapshot exceeds the 64 MB cap; the previous snapshot is kept")
+        # Count in the finished file, not in the connection that wrote it.
+        with contextlib.closing(sqlite3.connect(
+                f"file:{tmp.resolve()}?mode=ro", uri=True)) as check:
+            built_rows = check.execute(
+                "SELECT COUNT(*) FROM memory").fetchone()[0]
+        if built_rows != expected_rows:
+            raise _Refusal(
+                f"built snapshot holds {built_rows} of {expected_rows} rows; "
+                "the previous snapshot is kept")
+        # Write both files before the first replace, so that a full disk
+        # cannot stop the publish in the middle.
+        meta_tmp = scratch / "snapshot.meta.json"
+        meta_tmp.write_text(meta_text, encoding="utf-8")
+        os.chmod(meta_tmp, 0o600)
+        _replace(tmp, snap)
+        # From here on readers get the new snapshot; until the next replace
+        # they take the metadata from inside it.
+        _replace(meta_tmp, snap.with_name("snapshot.meta.json"))
+    return snap
+
+
+def _copy_scope(src: Path, tmp: Path, where: str, params: list,
+                meta_text: str) -> int:
+    """Copy the rows of ``src`` that match ``where`` into a new file at
+    ``tmp``, together with the metadata; returns how many rows matched."""
     # Copy the FULL source schema (the selector reads memory,
     # memory_fts, memory_expiry, episode tables and more — a hand-built
     # subset starves it into empty envelopes), then delete out-of-scope
     # rows in place.
-    tmp = snap.with_suffix(snap.suffix + ".tmp")
-    if tmp.exists():
-        tmp.unlink()
     out = sqlite3.connect(str(tmp))
-    prepared = False
     try:
         os.chmod(tmp, 0o600)
         out.execute("PRAGMA foreign_keys=OFF")
@@ -207,6 +359,9 @@ def build_snapshot(*, source_store: str | None = None,
             out.commit()
         finally:
             src_copy.close()
+        # A copy of a WAL store is a WAL store: its readers would create
+        # sidecar files that do not belong to the next snapshot.
+        out.execute("PRAGMA journal_mode=DELETE")
         # Procedure metadata is local to the installing host and may contain
         # artifact paths or titles from namespaces outside this snapshot's
         # scope. Scrub the drop operations and compact the freelist below.
@@ -216,10 +371,10 @@ def build_snapshot(*, source_store: str | None = None,
         for table in PROCEDURE_TABLES:
             out.execute(f'DROP TABLE IF EXISTS "{table}"')
 
-        placeholders = ",".join("?" * len(params))
-        out.execute(
-            f"DELETE FROM memory WHERE namespace NOT IN ({placeholders})",
-            params)
+        in_scope = out.execute(
+            f"SELECT COUNT(*) FROM memory WHERE {where}",
+            params).fetchone()[0]
+        out.execute(f"DELETE FROM memory WHERE NOT ({where})", params)
         try:
             out.execute(
                 "DELETE FROM memory_expiry WHERE memory_id NOT IN "
@@ -277,7 +432,7 @@ def build_snapshot(*, source_store: str | None = None,
             try:
                 load_vec_extension(out)
             except Exception as exc:
-                raise ValueError(
+                raise _Refusal(
                     "snapshot vector schema could not be loaded for compaction") from exc
             # sqlite-vec can leave deleted embeddings in its live chunk BLOBs,
             # even after VACUUM. Recreate the original virtual table using only
@@ -297,62 +452,18 @@ def build_snapshot(*, source_store: str | None = None,
                 out.execute("DROP TABLE snapshot_vectors")
                 out.commit()
             except sqlite3.Error as exc:
-                raise ValueError("snapshot vector scope rebuild failed") from exc
+                raise _Refusal("snapshot vector scope rebuild failed") from exc
+        out.execute("DROP TABLE IF EXISTS snapshot_build")
+        out.execute("CREATE TABLE snapshot_build (meta TEXT NOT NULL)")
+        out.execute("INSERT INTO snapshot_build VALUES (?)", (meta_text,))
+        out.commit()
         try:
             out.execute("VACUUM")
         except sqlite3.Error as exc:
-            raise ValueError("snapshot compaction failed") from exc
-        prepared = True
+            raise _Refusal("snapshot compaction failed") from exc
+        return in_scope
     finally:
         out.close()
-        if not prepared:
-            tmp.unlink(missing_ok=True)
-    if tmp.stat().st_size > MAX_SNAPSHOT_BYTES:
-        tmp.unlink()
-        raise ValueError(
-            "snapshot exceeds the 64 MB cap; the previous snapshot is kept")
-
-    prev = snap.with_name("snapshot.prev.sqlite")
-    if snap.exists():
-        if prev.exists():
-            prev.unlink()
-        os.replace(snap, prev)
-    try:
-        os.replace(tmp, snap)
-    except OSError:
-        if prev.exists():
-            os.replace(prev, snap)
-        raise
-    os.chmod(snap, 0o600)
-
-    rev = int(revision) if revision is not None else (live_count + len(revoked))
-    meta = {
-        "snapshot_revision": rev,
-        "issued_at": now,
-        "expires_at": now + DEFAULT_TTL_S,
-        "row_count": live_count,
-        "revoked_count": len(revoked),
-        "principal": principal,
-        "revocations": [r[0] if isinstance(r, tuple) else r
-                        for r in revoked],
-    }
-    meta_path = snap.with_name("snapshot.meta.json")
-    meta_tmp = meta_path.with_suffix(".json.tmp")
-    try:
-        meta_tmp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-        os.replace(meta_tmp, meta_path)
-    except OSError:
-        # Meta failed after the sqlite replace: restore the previous pair.
-        snap.unlink(missing_ok=True)
-        if prev.exists():
-            os.replace(prev, snap)
-        raise
-    os.chmod(meta_path, 0o600)
-    # The rollback copy is only needed until the new sqlite + metadata pair
-    # has committed. Retaining it would preserve a prior snapshot's sensitive
-    # rows (and its freelist) outside the scoped, compacted pair.
-    prev.unlink(missing_ok=True)
-    return snap
 
 
 def _load(env: dict[str, str]) -> tuple[sqlite3.Connection | None, dict]:
@@ -364,29 +475,54 @@ def _load(env: dict[str, str]) -> tuple[sqlite3.Connection | None, dict]:
     serve a silent empty envelope with no hub-unreachable record, so the
     state stays ``none`` and the caller keeps the error contract.
     """
-    snap, meta_path = _snapshot_paths(env)
+    paths = _snapshot_paths(env)
+    for _attempt in range(5):
+        try:
+            return _load_pair(*paths)
+        except (sqlite3.OperationalError, OSError) as exc:
+            if "locked" in str(exc):
+                break  # sqlite has already waited for the lock
+            # On Windows an open can fail while a publish replaces the file.
+            time.sleep(0.02)
+    return None, {}
+
+
+def _load_pair(snap: Path, meta_path: Path
+               ) -> tuple[sqlite3.Connection | None, dict]:
     meta: dict = {}
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except ValueError:
             meta = {}
-    if not snap.is_file() or not meta:
+        if not isinstance(meta, dict):
+            meta = {}
+    if not snap.is_file():
         return None, meta
     conn = sqlite3.connect(f"file:{snap.resolve()}?mode=ro", uri=True,
                            timeout=2.0)
     try:
-        has_memory = conn.execute(
+        tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name = 'memory'").fetchone()
-        if has_memory is None:
+            "AND name IN ('memory', 'snapshot_build')")}
+        if "snapshot_build" in tables:
+            embedded = json.loads(conn.execute(
+                "SELECT meta FROM snapshot_build").fetchone()[0])
+            if embedded["build_id"] != meta.get("build_id"):
+                # The sidecar is missing or belongs to another build: a
+                # publish is between its two replaces, or ended there.
+                meta = embedded
+        if "memory" not in tables or not meta:
             conn.close()
             return None, meta
-    except sqlite3.Error:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=1")
+    except sqlite3.OperationalError:
+        conn.close()
+        raise
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
         conn.close()
         return None, meta
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only=1")
     return conn, meta
 
 
@@ -465,7 +601,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
             # Older hubs omit the trailing revision field.
             row.append(0)
         elif type(row[-1]) is not int or not 0 <= row[-1] <= STATE_REV_MAX:
-            raise ValueError("fleet snapshot payload state_rev is not a non-negative SQLite integer")
+            raise _Refusal("fleet snapshot payload state_rev is not a non-negative SQLite integer")
         marker = row[model_idx]
         if isinstance(marker, str) and marker.startswith(MANAGED_EMBEDDING_MARKER_PREFIX):
             row[embedding_idx] = row[model_idx] = None
@@ -479,9 +615,11 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
     # _refresh's designed degrade (keep the previous pair) — and never
     # with TypeError/IndexError/OverflowError, which would escape that
     # degrade and crash the broker moment.
-    rows = payload.get("rows", [])
+    # A missing key is a malformed answer. An empty list is an answer: the
+    # client may see nothing (any more), and its old rows must go.
+    rows = payload.get("rows")
     if not isinstance(rows, (list, tuple)):
-        raise ValueError(
+        raise _Refusal(
             "fleet snapshot payload rows is not a list: "
             f"{type(rows).__name__}")
     # Implementation-review round 1: the SCALAR control fields are
@@ -501,42 +639,50 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
             # OverflowError: JSON 1e400 decodes to float inf, and
             # int(inf) overflows (review round 2) — refuse, never
             # escape the degrade.
-            raise ValueError(
-                f"fleet snapshot payload {_field} is not an integer: "
-                f"{_value!r}") from None
+            message = f"fleet snapshot payload {_field} is not an integer"
+            raise _Refusal(f"{message}: {_value!r}", message) from None
     prepared = []
     for i, row in enumerate(rows):
         if (not isinstance(row, (list, tuple))
                 or len(row) not in (legacy_ncols, ncols)):
-            raise ValueError(
-                f"fleet snapshot payload row {i} is not a "
-                f"{legacy_ncols}- or {ncols}-column sequence: {row!r}")
+            message = (f"fleet snapshot payload row {i} is not a "
+                       f"{legacy_ncols}- or {ncols}-column sequence")
+            raise _Refusal(f"{message}: {row!r}", message)
         mid = row[0]
         if not isinstance(mid, str):
-            raise ValueError(
-                f"fleet snapshot payload row {i} id is not a string: "
-                f"{mid!r}")
+            message = f"fleet snapshot payload row {i} id is not a string"
+            raise _Refusal(f"{message}: {mid!r}", message)
         if not _INGEST_ID_RE.fullmatch(mid):
-            raise ValueError(
-                f"fleet snapshot payload row {i} id is not "
-                f"UUID-shaped: {mid!r}")
+            message = f"fleet snapshot payload row {i} id is not UUID-shaped"
+            raise _Refusal(f"{message}: {mid!r}",
+                           f"{message}: {mid[:_DETAIL_ID_CHARS]!a}")
         prepared.append(_decode(row))
 
-    tmp_dir = _broker_dir(env) / "payload-src"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    src = tmp_dir / "src.sqlite"
-    if src.exists():
-        src.unlink()
+    # Review D: the scratch holds the decoded payload (raw embedding
+    # blobs). It is owner-only from creation and removed after the build.
+    with _scratch_dir(_broker_dir(env)) as scratch:
+        src = scratch / "src.sqlite"
+        _fill_source(src, payload, prepared)
+        return build_snapshot(
+            source_store=str(src), data_dir=str(_broker_dir(env)),
+            principal=str(payload.get("principal", "local")),
+            env=env, revision=payload.get("snapshot_revision"),
+            payload_rows=len(prepared))
+
+
+def _fill_source(src: Path, payload: dict, prepared: list[tuple]) -> None:
+    """Write the decoded payload rows into a new store at ``src``."""
+    ncols = len(_SNAPSHOT_COLUMNS.split(","))
     out = sqlite3.connect(str(src))
-    os.chmod(src, 0o600)  # owner-only (review D: the scratch holds the decoded payload)
+    os.chmod(src, 0o600)
     try:
         from storelib.schema import (  # noqa: PLC0415 - lazy
             STATE_EXPIRY_CLASSES, _clear_content_norm_dirty, _normalize_content, init_db, migrate)
         # init_db creates the base tables; migrate() brings the LATER
         # columns the selector reads (supersede_reason, embedding, …) —
         # the same pair connect()/_prepare_store runs on a real store.
-        # The schema lock is unnecessary here: payload-src is a private
-        # single-writer scratch, never a shared store.
+        # The schema lock is unnecessary here: the scratch directory
+        # belongs to this build alone, it is never a shared store.
         init_db(out)
         migrate(out)
         try:
@@ -548,7 +694,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
             # A right-shaped row with an out-of-range integer (e.g.
             # 1 << 100 in an INTEGER column) overflows at sqlite bind
             # time — outside the ValueError degrade, so translate it.
-            raise ValueError(
+            raise _Refusal(
                 "fleet snapshot payload row value is out of range for "
                 f"the store schema: {exc}") from exc
         # Issue #489: _SNAPSHOT_COLUMNS deliberately omits the derived
@@ -592,7 +738,7 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
         expiry_rows = []
         expiry_raw = payload.get("expiry")
         if expiry_raw is not None and not isinstance(expiry_raw, list):
-            raise ValueError("payload expiry family is not a list")
+            raise _Refusal("payload expiry family is not a list")
         for triplet in expiry_raw or []:
             # Issue #414 review F5: strict restore — shape, shipped
             # membership, LIVE-STATE parent (the dataset.py/mine.py
@@ -604,25 +750,25 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
             # gate would withhold forever).
             if not (isinstance(triplet, (list, tuple)) and len(triplet) == 3
                     and all(isinstance(v, str) for v in triplet)):
-                raise ValueError("payload expiry triplet is malformed")
+                raise _Refusal("payload expiry triplet is malformed")
             mid, inject_until, expiry_class = triplet
             if mid not in shipped:
-                raise ValueError(
+                raise _Refusal(
                     "payload expiry triplet names an unshipped row")
             live_state = out.execute(
                 "SELECT 1 FROM memory WHERE id=? AND type='state' "
                 "AND superseded_at IS NULL", (mid,)).fetchone()
             if live_state is None:
-                raise ValueError(
+                raise _Refusal(
                     "payload expiry triplet names a non-live-state parent")
             from storelib.state_expiry import validate_inject_until  # noqa: PLC0415
             try:
                 inject_until = validate_inject_until(inject_until)
             except ValueError:
-                raise ValueError(
+                raise _Refusal(
                     "payload expiry triplet has a malformed inject_until")
             if expiry_class not in STATE_EXPIRY_CLASSES:
-                raise ValueError(
+                raise _Refusal(
                     "payload expiry triplet has an unknown expiry_class")
             expiry_rows.append((mid, inject_until, expiry_class))
         if expiry_rows:
@@ -633,23 +779,14 @@ def _build_from_payload(payload: dict, env: dict[str, str]) -> Path:
         out.commit()
     finally:
         out.close()
-    # Review D: the scratch holds the decoded payload (raw embedding
-    # blobs) — remove it once the build has consumed it (success or
-    # failure); the file is owner-only from creation.
-    try:
-        result = build_snapshot(
-            source_store=str(src), data_dir=str(_broker_dir(env)),
-            principal=str(payload.get("principal", "local")),
-            env=env, revision=payload.get("snapshot_revision"))
-    finally:
-        try:
-            os.unlink(src)
-        except OSError:
-            pass
-    return result
-
 
 _REFUSAL_LINE_CHARS = 200
+# A malformed id is named up to the length of a well-formed one.
+_DETAIL_ID_CHARS = 36
+# Primary sqlite result codes that blame the disk or the file, not the
+# payload: PERM, BUSY, LOCKED, READONLY, IOERR, CORRUPT, FULL, CANTOPEN,
+# NOTADB.
+_SQLITE_STORAGE_CODES = frozenset({3, 5, 6, 8, 10, 11, 13, 14, 26})
 
 _DECISION_LOG_NAME = "zmem-decisions.log"
 
@@ -670,7 +807,8 @@ def _log_refusal_decision(env, refusal_class: str) -> None:
     try:
         effective_env = dict(os.environ) if env is None else env
         data_dir = _data_dir(effective_env)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        if _create_dirs:
+            data_dir.mkdir(parents=True, exist_ok=True)
         log_path = data_dir / _DECISION_LOG_NAME
         try:
             # Lazy import: the hermes provider loads this module by file
@@ -688,6 +826,27 @@ def _log_refusal_decision(env, refusal_class: str) -> None:
                 % (int(time.time()), refusal_class))
     except Exception:
         pass
+
+
+def _is_storage_error(exc: BaseException | None) -> bool:
+    return isinstance(exc, OSError) or (
+        isinstance(exc, sqlite3.Error)
+        and getattr(exc, "sqlite_errorcode", 0) & 0xff
+        in _SQLITE_STORAGE_CODES)
+
+
+def _stored_detail(exc: BaseException) -> str:
+    """What the marker may keep of ``exc``: the text of a ``_Refusal``, else
+    its type and error code. Any other message can quote a row or a path."""
+    if isinstance(exc, _Refusal):
+        text = exc.detail
+    else:
+        code = (getattr(exc, "sqlite_errorname", None)
+                or errno.errorcode.get(getattr(exc, "errno", None) or 0))
+        text = " ".join(filter(None, (type(exc).__name__, code)))
+    cause = exc.__cause__
+    return f"{text} ({_stored_detail(cause)})" if _is_storage_error(cause) \
+        else text
 
 
 def _refuse_refresh(refusal_class: str, detail: object,
@@ -719,28 +878,102 @@ def _refuse_refresh(refusal_class: str, detail: object,
 
 _BACKOFF_KIND_TRANSPORT = "transport"
 _BACKOFF_KIND_REFUSED = "refused"
+_BACKOFF_KIND_TIME_LIMIT = "time-limit"
+# Written before the refresh process starts. It stays when that process
+# dies, so a crash is reported and not repeated at every prompt.
+_BACKOFF_KIND_UNFINISHED = "unfinished"
+# This machine could not run the refresh, or could not store its result.
+_BACKOFF_KIND_WORKER = "worker"
+# The snapshot could not be built from the payload.
+_BACKOFF_KIND_BUILD = "build"
 
 
-def _write_backoff_marker(env: dict[str, str], kind: str) -> None:
+def _write_backoff_marker(env: dict[str, str], kind: str,
+                          reason: str = "", detail: str = "") -> bool:
     """Best-effort failure marker for the refresh backoff (issue #437);
-    never raises, never blocks the ladder."""
+    never raises, never blocks the ladder. Returns whether it was written.
+    ``reason`` (the refusal class) and ``detail`` are for ``doctor --fleet``;
+    ``detail`` must come from ``_stored_detail`` or hold no memory text."""
     try:
         marker = _snapshot_paths(env)[1].parent / "refresh-backoff.json"
-        marker.write_text(
-            json.dumps({"failed_at": time.time(), "kind": kind}),
-            encoding="utf-8")
+        # A write that fails half-way (a full disk) keeps the old marker.
+        with _scratch_dir(marker.parent) as scratch:
+            tmp = scratch / marker.name
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(fd, "w", encoding="utf-8") as handle:
+                json.dump({"failed_at": time.time(), "kind": kind,
+                           "reason": reason or kind,
+                           "detail": detail[:_REFUSAL_LINE_CHARS]}, handle)
+            _replace(tmp, marker, wait_s=1.0)  # the hook can be the caller
+        return True
     except OSError:
-        pass
+        return False
 
 
-def _refresh(http: Any, env: dict[str, str],
-             deadline_ms: int | None) -> bool:
-    """Pull a fresh snapshot from the hub's `snapshot` tool."""
+@contextlib.contextmanager
+def _refresh_lock(env: dict[str, str]) -> Iterator[bool | None]:
+    """Yields True with the lock and False when another refresh holds it.
+    The kernel frees it when its process ends. A volume without byte locks
+    yields None, and the refresh runs: the private scratch and the atomic
+    publish still protect the snapshot."""
+    import sidecar_lock  # noqa: PLC0415 - lazy
+    try:
+        fd = os.open(_broker_dir(env) / "refresh.lock",
+                     os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield None
+        return
+    try:
+        try:
+            locked = sidecar_lock.try_lock_nb(fd)
+        except sidecar_lock.LockError:
+            locked = None
+        yield locked
+    finally:
+        os.close(fd)
+
+
+def _refresh(http: Any, env: dict[str, str], deadline_ms: int | None,
+             clear: bool = False) -> bool:
+    """Pull a fresh snapshot from the hub's `snapshot` tool. False without
+    a message when another refresh is running. ``clear``: see
+    ``_refresh_and_clear``."""
+    with _refresh_lock(env) as locked:
+        if locked is False:
+            return False
+        try:
+            _sweep_scratch(_broker_dir(env), locked is True)
+        except OSError:
+            pass
+        if clear:
+            # The refresh that had the lock before this one may have removed
+            # the marker that _start_refresh wrote for this one.
+            _write_backoff_marker(
+                env, _BACKOFF_KIND_UNFINISHED, "unfinished")
+        # Before the lock is free: the next marker is not ours.
+        try:
+            done = _refresh_locked(http, env, deadline_ms)
+            if done and clear:
+                clear_stamp(env)
+                with contextlib.suppress(OSError):
+                    (_broker_dir(env) / "refresh-backoff.json").unlink()
+            return done
+        except Exception as exc:  # noqa: BLE001 - reported in the marker
+            if not clear:
+                raise
+            _write_backoff_marker(env, _BACKOFF_KIND_WORKER, "worker-error",
+                                  _stored_detail(exc))
+            return False
+
+
+def _refresh_locked(http: Any, env: dict[str, str],
+                    deadline_ms: int | None) -> bool:
     try:
         payload = http.snapshot(deadline_ms=deadline_ms)
     except Exception as exc:  # noqa: BLE001 - refresh is best-effort
         _refuse_refresh("hub-unreachable", exc, env)
-        _write_backoff_marker(env, _BACKOFF_KIND_TRANSPORT)
+        _write_backoff_marker(env, _BACKOFF_KIND_TRANSPORT, "hub-unreachable",
+                              _stored_detail(exc))
         return False
     # Affirmative-success gate: every hub-ANSWERED refusal ({error: ...}
     # from the 64 MB cap, an unreadable store, a deadline response, or a
@@ -763,12 +996,29 @@ def _refresh(http: Any, env: dict[str, str],
     # transport reason) is kind=refused.
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         failure_reason = payload.get("reason") if isinstance(payload, dict) else None
+        if failure_reason == "time-limit":
+            # Not "hub-unreachable", which would send the operator to the
+            # wrong place: the hub may be up and only slow. A kind of its
+            # own, because that one is retried at every prompt, and each try
+            # would download for the whole limit again.
+            _refuse_refresh(
+                "time-limit", "the hub did not send the snapshot in time",
+                env)
+            _write_backoff_marker(
+                env, _BACKOFF_KIND_TIME_LIMIT, "time-limit")
+            return False
         if isinstance(failure_reason, str) and failure_reason:
             _refuse_refresh("hub-unreachable", failure_reason, env)
-            _write_backoff_marker(env, _BACKOFF_KIND_TRANSPORT)
+            # "empty-pool" is the one other transport reason: a call that
+            # failed without a connection error, such as a missing mcp
+            # package. Any other text here comes from the hub's own answer
+            # and is not stored.
+            _write_backoff_marker(
+                env, _BACKOFF_KIND_TRANSPORT, "hub-unreachable",
+                failure_reason if failure_reason == "empty-pool" else "")
             return False
         _refuse_refresh("hub-refused", "hub answered without ok=True", env)
-        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED)
+        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED, "hub-refused")
         return False
     # Implementation-review round 1: a non-int-like payload_bytes raised
     # TypeError HERE — outside the _build_from_payload ValueError gate and
@@ -778,45 +1028,49 @@ def _refresh(http: Any, env: dict[str, str],
         _payload_bytes = int(payload.get("payload_bytes", 0))
     except (TypeError, ValueError, OverflowError) as exc:
         _refuse_refresh("payload-invalid", exc, env)
-        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED)
+        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED, "payload-invalid",
+                              "payload_bytes is not an integer")
         return False  # hub-answered nonsense: operator/hub condition
     if _payload_bytes > MAX_SNAPSHOT_BYTES:
-        _refuse_refresh(
-            "payload-invalid",
-            "payload_bytes %d over cap %d" % (_payload_bytes,
-                                              MAX_SNAPSHOT_BYTES),
-            env)
-        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED)
+        detail = "payload_bytes %d over cap %d" % (_payload_bytes,
+                                                  MAX_SNAPSHOT_BYTES)
+        _refuse_refresh("payload-invalid", detail, env)
+        _write_backoff_marker(env, _BACKOFF_KIND_REFUSED, "payload-invalid",
+                              detail)
         return False
     try:
         _build_from_payload(payload, env)
         return True
     except (ValueError, OSError, sqlite3.Error) as exc:
         # The id-gate ValueError text already names the offending row
-        # index and id value (issue #437 AC6). A BUILD failure is a
+        # index and id value (issue #437 AC6). A BUILD failure can be a
         # transient LOCAL condition (torn scratch, locked db — PRR-010f):
-        # transport kind, so recovery is retried at the next moment
-        # instead of suppressing refresh for the whole interval.
-        _refuse_refresh("payload-invalid", exc, env)
-        _write_backoff_marker(env, _BACKOFF_KIND_TRANSPORT)
+        # beside a fresh pair it does not suppress refresh for the whole
+        # interval. But it waits as long as a failed process does: each
+        # attempt downloads the whole snapshot again.
+        storage = _is_storage_error(exc) or _is_storage_error(exc.__cause__)
+        refusal_class = "storage-error" if storage else "payload-invalid"
+        _refuse_refresh(refusal_class, exc, env)
+        _write_backoff_marker(
+            env,
+            _BACKOFF_KIND_WORKER if storage else _BACKOFF_KIND_BUILD,
+            refusal_class, _stored_detail(exc))
         return False
 
 
-def _maybe_refresh(http: Any, env: dict[str, str],
-                   budget_ms: int | None = None) -> bool:
-    """Refresh ONLY on: none | stale | the persisted transition.
-
-    Ordering: stamp check -> refresh attempt -> clear ONLY on completion
-    (a skipped/failed refresh leaves the stamp armed for the next
-    moment — the per-moment subprocess model has no other memory).
-    """
-    _snap, meta_path = _snapshot_paths(env)
-    meta: dict = {}
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            meta = {}
+def _refresh_due(env: dict[str, str]) -> bool:
+    """Refresh ONLY on: none | stale | the persisted transition."""
+    # A connected moment never opens snapshot.sqlite (issue #290): the check
+    # runs at every prompt, and a locked file would hold up the hook. A
+    # sidecar that a dead publish left behind is old at worst, so the
+    # refresh comes earlier.
+    snap, meta_path = _snapshot_paths(env)
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict) or not snap.is_file():
+        meta = {}
     try:
         interval = float(env.get("ZMEM_SNAPSHOT_REFRESH_S", "")
                          or REFRESH_INTERVAL_S)
@@ -838,11 +1092,16 @@ def _maybe_refresh(http: Any, env: dict[str, str],
     # backoff suppresses re-fetches when the broker has NO usable pair
     # (fresh fetches are the expensive scratch-schema rebuilds) or when
     # the hub ANSWERED but the payload was refused (a poisoned row is an
-    # operator condition, not an outage that recovers on retry). The
-    # marker is best-effort and fail-open: malformed or future-stamped
-    # data fails the bounds check below and the refresh attempts
-    # normally — a bad marker can never wedge the broker offline.
-    marker = _snapshot_paths(env)[1].parent / "refresh-backoff.json"
+    # operator condition, not an outage that recovers on retry). The same
+    # holds after a time limit: the next try would probably need as long.
+    # One that is unfinished, or that this machine could not run, blocks
+    # the next one only for as long as a refresh can run: after that its
+    # process is dead, and the hub has refused nothing. A payload that
+    # cannot be built waits as long beside a fresh pair. The marker is
+    # best-effort and fail-open: malformed or future-stamped data fails
+    # the bounds check below and the refresh attempts normally — a bad
+    # marker can never wedge the broker offline.
+    marker = _broker_dir(env) / "refresh-backoff.json"
     try:
         backoff = json.loads(marker.read_text(encoding="utf-8"))
         if not isinstance(backoff, dict):
@@ -863,20 +1122,109 @@ def _maybe_refresh(http: Any, env: dict[str, str],
         failure_kind = ""
     pair_is_fresh = bool(meta) and (
         now - float(meta.get("issued_at", 0) or 0) <= interval)
-    suppress = (
+    if failure_kind in (_BACKOFF_KIND_UNFINISHED, _BACKOFF_KIND_WORKER) or (
+            failure_kind == _BACKOFF_KIND_BUILD and pair_is_fresh):
+        return not 0.0 <= now - failed_at < WORKER_LIMIT_S
+    return not (
         0.0 <= now - failed_at < interval
         and (not pair_is_fresh
-             or failure_kind == _BACKOFF_KIND_REFUSED))
-    if suppress:
-        return False
-    if _refresh(http, env, budget_ms):
-        clear_stamp(env)
-        try:
-            marker.unlink()
-        except OSError:
-            pass
-        return True
-    return False
+             or failure_kind in (_BACKOFF_KIND_REFUSED,
+                                 _BACKOFF_KIND_TIME_LIMIT)))
+
+
+def _refresh_and_clear(http: Any, env: dict[str, str],
+                       deadline_ms: int | None) -> bool:
+    """Clear the stamp and the marker ONLY on completion: a skipped or
+    failed refresh leaves the stamp armed for the next moment — the
+    per-moment subprocess model has no other memory."""
+    return _refresh(http, env, deadline_ms, clear=True)
+
+
+def _maybe_refresh(http: Any, env: dict[str, str],
+                   budget_ms: int | None = None) -> bool:
+    """Refresh in this process when one is due. Only tests call it, to run
+    the due check and the refresh together; the hooks use _start_refresh."""
+    return _refresh_due(env) and _refresh_and_clear(http, env, budget_ms)
+
+
+def _start_refresh(env: dict[str, str]) -> subprocess.Popen | None:
+    """Start a detached process for the refresh when one is due.
+
+    The hook calls this after its answer is out. It costs the hook one
+    process start; the new process alone waits for the hub, for at most
+    ``REFRESH_DEADLINE_S``, and ends after ``WORKER_LIMIT_S``. It shares no
+    pipe with the hook, because the launcher waits until those are closed.
+    """
+    if not _refresh_due(env):
+        return None
+    # Before the start: the next prompt must not start a second process,
+    # and a process that dies early must leave a trace for doctor. Where
+    # the marker cannot be written, a snapshot cannot be stored either.
+    if not _write_backoff_marker(
+            env, _BACKOFF_KIND_UNFINISHED, "unfinished"):
+        return None
+    # The process runs in a root directory: the hook runs in the plugin
+    # directory, which Windows cannot replace while a process is in it.
+    child_env = dict(env)
+    for key in ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
+                "ZCODE_PLUGIN_DATA", "ZMEM_MCP_TOKEN_FILE",
+                "SSL_CERT_FILE"):
+        value = (child_env.get(key) or "").strip()
+        if value and not value.startswith("~"):
+            child_env[key] = os.path.abspath(value)
+    # Lists. An empty entry means the current directory in PYTHONPATH only.
+    for key in ("SSL_CERT_DIR", "PYTHONPATH"):
+        if child_env.get(key):
+            child_env[key] = os.pathsep.join(
+                os.path.abspath(entry)
+                for entry in child_env[key].split(os.pathsep)
+                if entry or key == "PYTHONPATH")
+    kwargs: dict[str, Any] = {"cwd": Path(sys.executable).anchor or None}
+    if os.name == "nt":
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: a hidden console of
+        # its own. With DETACHED_PROCESS it would have none, and the real
+        # interpreter that a venv's python.exe starts would open a window.
+        kwargs["creationflags"] = 0x08000000 | 0x00000200
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        return subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve())], env=child_env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True, **kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _write_backoff_marker(env, _BACKOFF_KIND_WORKER, "start-failed",
+                              _stored_detail(exc))
+        return None
+
+
+def _run_refresh_worker() -> int:
+    """The body of the detached process."""
+    global _create_dirs
+    _create_dirs = False
+    # The limit covers what no timeout reaches (a stalled disk). The marker
+    # that _start_refresh wrote stays. So does the scratch directory, with
+    # decoded memory text, until another refresh runs and sweeps it.
+    limit = threading.Timer(WORKER_LIMIT_S, os._exit, (1,))
+    limit.daemon = True
+    limit.start()
+    env = dict(os.environ)
+    try:
+        if not _broker_dir(env).is_dir():
+            return 0  # removed since the start
+        from fleet import transport  # noqa: PLC0415
+        http = transport.McpHttp(
+            url=(env.get("ZMEM_REMOTE_URL", "") or "").strip(),
+            executor=transport.DeadlineExecutor(),
+            deadline_s=REFRESH_DEADLINE_S)
+        done = _refresh_and_clear(http, env, int(REFRESH_DEADLINE_S * 1000))
+        return 0 if done else 1
+    except Exception as exc:  # noqa: BLE001 - nobody reads this stderr
+        # This process never had the lock: _refresh reports its own errors.
+        # A refresh that has it replaces or removes this marker at its end.
+        _write_backoff_marker(env, _BACKOFF_KIND_WORKER, "worker-error",
+                              _stored_detail(exc))
+        return 1
 
 
 def offline_label(env: dict[str, str]) -> str | None:
@@ -1057,3 +1405,9 @@ def _serve_offline_read(env: dict[str, str], *, query: str,
     if isinstance(context, str) and context:
         envelope["context"] = label + "\n" + context
     return envelope, state
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from fleet import snapshot as _module
+    sys.exit(_module._run_refresh_worker())

@@ -531,21 +531,10 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     if observation is not None and not has_rendered_memory:
         observation["reason"] = "empty-retrieval"
     _flush_queue(http, env, started)
-    # Issue #290 (T-11): a successful hub contact is a (re)connection —
-    # best-effort snapshot refresh under a bounded slice AFTER the live
-    # result was chosen (never blocks the moment).  _maybe_refresh fires
-    # only on none/stale/the persisted transition, and clears the stamp
-    # only when a refresh completed.
-    from fleet import snapshot as fleet_snapshot  # noqa: PLC0415
-    try:
-        # Recompute the slice AFTER the live read: the entry-time
-        # remaining_ms is stale by the hub call's duration and would let
-        # the refresh run past the moment's own deadline.
-        fleet_snapshot._maybe_refresh(  # noqa: SLF001
-            http, env,
-            budget_ms=max(1, min(2000, _remaining_ms(started, env) // 4)))
-    except Exception:  # noqa: BLE001 - refresh is best-effort, never fatal
-        pass
+    # Issue #290 (T-11): a successful hub contact is a (re)connection, so
+    # _finish_read may refresh the offline snapshot once the answer is out.
+    if observation is not None:
+        observation["hub_answered"] = "yes"
     if overlay:
         base_text = result.get("additionalContext", "")
         result = {"additionalContext": _neutralize(
@@ -853,12 +842,25 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
         except Exception:
             pass
 
+    def after_output() -> None:
+        record_observation()
+        if observation.get("hub_answered"):
+            # Only now, because even the start of a process would delay the
+            # answer. The download can take minutes, so the hook leaves it to
+            # that process and ends.
+            from fleet import snapshot as fleet_snapshot  # noqa: PLC0415
+            try:
+                fleet_snapshot._start_refresh(dict(source))  # noqa: SLF001
+            except Exception:  # noqa: BLE001 - refresh is best-effort
+                pass
+
     if defer_observation is None:
         # Direct broker callers own their output lifecycle. The CLI supplies
         # defer_observation so it can persist only after its envelope flush.
+        # Without it nothing says when the answer is out: no refresh starts.
         record_observation()
     else:
-        defer_observation(record_observation)
+        defer_observation(after_output)
     return result
 
 
