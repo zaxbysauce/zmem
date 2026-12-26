@@ -424,7 +424,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-<<<<<<< HEAD
 - Four operator messages now name the real cause (#731, #732, #733, #734). An
   `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
   that cannot use the embedding lease folder exit 77 with
@@ -433,13 +432,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `untrusted-hook` check reads the per-handler approvals that Codex really
   writes, reports disabled hooks, and no longer accepts the approval of another
   repository. `rekey` closes its lock file after a fatal lock error.
-=======
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a
   memory of any capture in its scope is ineligible now; export again with a new
   `--snapshot-id`. (#736)
->>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
