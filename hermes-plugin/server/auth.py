@@ -658,9 +658,14 @@ def _parse_principal_map(raw: str, source: str) -> dict:
     if _MAP_PROBLEMS is not None:
         # The write engine asks the same function for each batch. The hub must
         # not serve a map with which the engine would refuse every write.
-        problems = _MAP_PROBLEMS(raw, _valid_scope_namespace)[0]
-        if problems:
-            _fail_map(f"{source}: {problems[0]}")
+        try:
+            problem = next(
+                iter(_MAP_PROBLEMS(raw, _valid_scope_namespace)[0]), None)
+        except Exception:  # noqa: BLE001 - an unchecked map is refused
+            # Fixed text: the exception can quote the map.
+            problem = "the shared map validator failed, so the map is refused"
+        if problem is not None:
+            _fail_map(f"{source}: {problem}")
     entries["__by_id__"] = by_id
     return entries
 
@@ -1107,6 +1112,11 @@ def load_principal_map(path: Optional[str] = None) -> PrincipalMap:
     except OSError as exc:
         _fail_map(f"ZMEM_MCP_TOKENS_FILE ({tok_file}) unreadable: {exc}")
     entries = _parse_principal_map(raw, f"ZMEM_MCP_TOKENS_FILE ({tok_file})")
+    if _MAP_PROBLEMS is None:
+        sys.stderr.write(
+            "zmem-mcp: zmem_mcp_principal_map_validator_missing the shared map "
+            f"validator {_PRINCIPAL_MAP_REL.as_posix()} was not loaded; the "
+            "hub uses its own rules" + chr(10))
     return PrincipalMap(p, entries)
 
 

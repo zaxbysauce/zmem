@@ -475,6 +475,13 @@ retryable: true}` and the client keeps every op pending. Reads continue with
 the hub's previous map. A readable map stays the authority: an unknown or
 revoked principal gets a final `rejected` receipt for every op. A leading `~`
 in the path means the hub account's home directory, for hub and engine.
+Hub, engine and doctor check the map with `fleet/principal_map.py` of the
+checkout. When that file is missing or damaged, the engine refuses each batch
+as `principal_map_unavailable`, doctor fails the map checks as "cannot be
+checked", and the hub uses its own rules and logs
+`zmem_mcp_principal_map_validator_missing` once at startup. When the validator
+loads but raises, the hub refuses the map: exit 2 at startup, and the previous
+map stays on a reload.
 
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,

@@ -176,8 +176,11 @@ def principal_lookup_from_env(env=None):
         if principal_map_problems(text)[0]:
             raise PrincipalMapUnavailable
         raw = _json.loads(text)
-    except (OSError, ValueError, RecursionError, RuntimeError) as exc:
-        # RuntimeError: expanduser() finds no home directory.
+    except PrincipalMapUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - no verdict without a checked map
+        # An unreadable file, no home directory for ``~``, or a validator that
+        # is missing, damaged or raises: the map is not checked.
         raise PrincipalMapUnavailable from exc
     return _PrincipalIndex(raw)
 

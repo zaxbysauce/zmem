@@ -73,8 +73,13 @@ except ImportError:
     )
 
 # The rules for the principal map. The hub and the write engine use the same
-# file. Without it (a partial deployment tree) doctor still reports, and the map
+# file. Without it (a partial or damaged tree) doctor still reports, and the map
 # checks fail: an unchecked map must never read as valid.
+_FLEET_MAP_UNCHECKED = (
+    "cannot be checked: the shared map validator fleet/principal_map.py is "
+    "missing or damaged in this install. The hub checks the map with its own "
+    "rules, but the write engine of this install refuses every write of a "
+    "mapped principal. Restore the file.")
 try:
     from fleet.principal_map import (
         ALLOWED_FIELDS as _FLEET_PRINCIPAL_ALLOWED_FIELDS,
@@ -90,10 +95,8 @@ try:
         MAX_TOKEN_UTF8_BYTES as _FLEET_MAX_TOKEN_UTF8_BYTES,
         principal_map_problems as _fleet_principal_map_problems,
     )
-except ImportError:
-    def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
-        return (["fleet/principal_map.py is missing from this install, so the "
-                 "map cannot be checked"], 0)
+except Exception:  # noqa: BLE001 - a damaged file must not stop doctor
+    _fleet_principal_map_problems = None  # type: ignore[assignment]
 
 
 try:
@@ -1688,6 +1691,11 @@ def _check_mcp_token() -> dict:
                 "diagnostic read cap.",
                 mode="principal-map", source="ZMEM_MCP_TOKENS_FILE",
             )
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) {_FLEET_MAP_UNCHECKED}",
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         try:
             problems, principal_count = _fleet_principal_map_problems(raw)
             if problems:
@@ -6579,6 +6587,11 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
             return _check("fleet-principal", "fail",
                           f"ZMEM_MCP_TOKENS_FILE ({str(path)}) exceeds the "
                           "4 MiB diagnostic read cap.")
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) {_FLEET_MAP_UNCHECKED}",
+                principal_count=0)
         # PRR-015 (swarm-pr-review): the validator encodes token keys to
         # UTF-8 and can raise on escaped-surrogate keys — contain it to a
         # structured verdict like the mcp-token branch does (the hub's own
