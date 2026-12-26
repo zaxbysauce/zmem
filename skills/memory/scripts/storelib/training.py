@@ -345,9 +345,21 @@ def _load_snapshot_rows(conn: sqlite3.Connection, namespace: str | None,
     return snapshot_rows
 
 
+def _ineligible_reasons(conn: sqlite3.Connection,
+                        memory_rows: Sequence[sqlite3.Row],
+                        now_epoch: float | None) -> list[str | None]:
+    """Apply the derived-lane eligibility rule; None reads the live clock."""
+    from storelib.recall import _annotate_expiry, derived_lane_ineligible
+    eligibility_rows = [dict(memory) for memory in memory_rows]
+    _annotate_expiry(conn, eligibility_rows)
+    return [derived_lane_ineligible(memory, now_epoch=now_epoch)
+            for memory in eligibility_rows]
+
+
 def _selection_fingerprint(conn: sqlite3.Connection,
                            snapshot_rows: Sequence[Mapping[str, Any]],
-                           namespace: str | None) -> str:
+                           namespace: str | None, *,
+                           now_epoch: float) -> str:
     """Hash every source input that can affect selection, labels or provenance."""
     rows: list[dict[str, object]] = []
     for item in snapshot_rows:
@@ -422,10 +434,15 @@ def _selection_fingerprint(conn: sqlite3.Connection,
             # Keep the fingerprint bounded and avoid touching persisted
             # embedding/vector columns; semantic dedup is text-only and
             # vectors are never an exporter input.
+            # Eligibility can change while the fields above do not (taint,
+            # expiry time), so hash the rule's result. The key is absent for
+            # an eligible memory, which keeps existing hashes.
             "memories": [
-                {key: memory[key] for key in memory_fingerprint_fields
-                 if key in memory.keys()}
-                for memory in memories
+                {**{key: memory[key] for key in memory_fingerprint_fields
+                    if key in memory.keys()},
+                 **({"ineligible": reason} if reason else {})}
+                for memory, reason in zip(
+                    memories, _ineligible_reasons(conn, memories, now_epoch))
             ],
             "predecessors": [
                 {key: memory[key] for key in memory_fingerprint_fields
@@ -755,7 +772,8 @@ def _deduplicate(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
 
 def _candidate_rows(conn: sqlite3.Connection, *, namespace: str | None,
                     snapshot_id: str, quarantine_raw: bool = False,
-                    split_salt: str | None = None) -> tuple[list[dict[str, Any]], Counter, list[dict[str, Any]]]:
+                    split_salt: str | None = None,
+                    now_epoch: float | None = None) -> tuple[list[dict[str, Any]], Counter, list[dict[str, Any]]]:
     if not isinstance(snapshot_id, str) or not snapshot_id.strip():
         raise ValueError("snapshot_id must be a non-empty string")
     completion_columns = {
@@ -898,11 +916,7 @@ def _candidate_rows(conn: sqlite3.Connection, *, namespace: str | None,
         label_status = None
         exclusion_reason = reason
         if reason is None:
-            from storelib.recall import _annotate_expiry, derived_lane_ineligible
-            eligibility_rows = [dict(memory) for memory in memory_rows]
-            _annotate_expiry(conn, eligibility_rows)
-            ineligible_reasons = [derived_lane_ineligible(memory)
-                                  for memory in eligibility_rows]
+            ineligible_reasons = _ineligible_reasons(conn, memory_rows, now_epoch)
             if "expired" in ineligible_reasons:
                 label_status, exclusion_reason = None, "expired"
             elif "taint" in ineligible_reasons:
@@ -986,11 +1000,13 @@ def _materialize_sft(item: Mapping[str, Any]) -> dict[str, Any]:
 
 def _build_rows(conn: sqlite3.Connection, *, namespace: str | None,
                 snapshot_id: str, quarantine_raw: bool = False,
-                split_salt: str | None = None) -> tuple[list[dict[str, Any]], Counter, list[dict[str, str]], list[dict[str, Any]]]:
+                split_salt: str | None = None,
+                now_epoch: float | None = None) -> tuple[list[dict[str, Any]], Counter, list[dict[str, str]], list[dict[str, Any]]]:
     candidates, excluded, snapshot_rows = _candidate_rows(
         conn, namespace=namespace, snapshot_id=snapshot_id,
         quarantine_raw=quarantine_raw,
         split_salt=split_salt,
+        now_epoch=now_epoch,
     )
     deduped, deletion_map = _deduplicate(candidates)
     _assign_stable_splits(deduped)
@@ -1079,13 +1095,15 @@ def _preference_from_sft_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:
 def _build_preference_rows(conn: sqlite3.Connection, *, namespace: str | None,
                            snapshot_id: str,
                            reviewer_confirmed: bool = False,
-                           split_salt: str | None = None) -> list[dict]:
+                           split_salt: str | None = None,
+                           now_epoch: float | None = None) -> list[dict]:
     _require_confirmation(reviewer_confirmed)
     # Preference generation shares the exact eligibility and dedup pass.  Add
     # predecessor provenance only after all canonical source rows are read.
     candidates, _, _ = _candidate_rows(conn, namespace=namespace,
                                        snapshot_id=snapshot_id,
-                                       split_salt=split_salt)
+                                       split_salt=split_salt,
+                                       now_epoch=now_epoch)
     groups = _lineage_groups(candidates) if candidates else {}
     for index, item in enumerate(candidates):
         item["lineage_group"] = groups[index]
@@ -1277,7 +1295,8 @@ def _bind_export_snapshot(conn: sqlite3.Connection, *, snapshot_id: str,
             str(row["binding_sha256"]), binding_sha256
         ):
             raise TrainingExportError(
-                "snapshot_id is already bound to different export inputs"
+                "snapshot_id is already bound to different export inputs; "
+                "retry with a new snapshot_id"
             )
         if owns_tx:
             conn.commit()
@@ -1381,16 +1400,25 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
         # capture-set growth.  Keep the argument for source compatibility but
         # record the fixed contract value in every manifest.
         effective_split_salt = FIXED_SPLIT_SALT
+        # One time for both selection passes and the first fingerprint, so the
+        # fingerprint describes the selected rows. Later checks read the clock
+        # again to see an expiry that passed during the export.
+        from storelib.recall import _now_epoch
+        selection_epoch = _now_epoch()
         sft_rows, excluded, deletion_map, snapshot_rows = _build_rows(
             conn, namespace=namespace, snapshot_id=snapshot_id,
             quarantine_raw=quarantine_raw,
             split_salt=effective_split_salt,
+            now_epoch=selection_epoch,
         )
         preference_rows = _build_preference_rows(
             conn, namespace=namespace, snapshot_id=snapshot_id,
             reviewer_confirmed=True, split_salt=effective_split_salt,
+            now_epoch=selection_epoch,
         )
-        source_fingerprint = _selection_fingerprint(conn, snapshot_rows, namespace)
+        source_fingerprint = _selection_fingerprint(
+            conn, snapshot_rows, namespace, now_epoch=selection_epoch
+        )
         if read_transaction_started:
             conn.commit()
             read_transaction_started = False
@@ -1448,7 +1476,8 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
                     conn, namespace, limit=_max_export_rows()
                 )
                 current_fingerprint = _selection_fingerprint(
-                    conn, current_snapshot_rows, namespace
+                    conn, current_snapshot_rows, namespace,
+                    now_epoch=_now_epoch(),
                 )
                 if current_fingerprint != source_fingerprint:
                     raise TrainingExportError("training source changed during export")
@@ -1521,7 +1550,9 @@ def _write_training_views_unlocked(conn: sqlite3.Connection, *, out_dir: str,
             conn.execute("BEGIN IMMEDIATE")
             try:
                 publication_rows = _load_snapshot_rows(conn, namespace, limit=_max_export_rows())
-                if _selection_fingerprint(conn, publication_rows, namespace) != source_fingerprint:
+                if _selection_fingerprint(
+                    conn, publication_rows, namespace, now_epoch=_now_epoch()
+                ) != source_fingerprint:
                     raise TrainingExportError(
                         "training source changed after snapshot binding; retry with a new snapshot_id"
                     )
