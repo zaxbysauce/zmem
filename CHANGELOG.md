@@ -424,6 +424,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A training export stops when a selected memory gets the `untrusted_web` label
+  or passes its expiry date while the export runs, and a snapshot name is bound
+  to that eligibility. A name that an earlier version bound is refused if a
+  memory of any capture in its scope is ineligible now; export again with a new
+  `--snapshot-id`. (#736)
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after
