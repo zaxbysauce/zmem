@@ -3099,11 +3099,44 @@ declining, because the shell cannot read the store-side config without one.
 Both retention verbs answer with `{"count":N,"ok":bool}` on stdout. `ok` is
 false on a partial write, a classify failure or an invalid override, so a
 caller can tell a successful no-op from a failure even though every hook path
-still exits 0.
+still exits 0. When `retain` receives no readable evidence row it adds
+`"reason":"no_readable_records"`, so that case differs from "nothing to keep".
+When another writer holds the queue it writes nothing and answers `"ok":true`
+with `"reason":"queue_busy"`; a later run can offer them again while their
+records are still in the transcript window.
+
+Candidates that `queue-clear` removes are remembered (up to 1000 ids per
+namespace, in `queue/<namespace>.handled`) and are not queued again. A queue
+file that cannot be read is left unchanged and the write is refused
+(`queue_unreadable`); a corrupt one is kept as `<name>.corrupt-<hex>` until
+`queue-clear --all` deletes it with the queue. When the `.handled` record itself
+was corrupt, reviewed candidates can be offered again; the text form of
+`queue-list` says so. An outcome candidate keeps one id per session and
+message, however many errors it covers. DeepSeek runs the retention driver on
+each turn; with no `ZMEM_NAMESPACE` it resolves the
+namespace from `ZMEM_CWD`, else reports `namespace_unresolved`. Its last result
+can carry `dropped` (records over 1 MiB), `trimmed` (records past the newest
+200 or the 1 MiB total) and the reasons `records_too_large` or
+`retain_error:<class|no_result>`. `queue-list --json` adds `unreadable` (file
+name) and `kept_copies` (`count`, `files`) when they apply.
+
+In a Stop, SessionEnd or Hermes hook run whose project is unknown, auto-retain
+queues nothing and logs `namespace unresolved`. The Hermes hook's live
+correction capture is separate: it still files under `user:global`. The launcher
+marks an unknown project with
+`ZMEM_NAMESPACE_FALLBACK=1`. On the launcher hosts (Claude Code, Codex, ZCode) a
+configured `ZMEM_NAMESPACE=user:global` files to the global queue only when the
+project is unknown, because a known project replaces it. The Hermes provider is
+different: its auto-retain files to the documented `user:global` default.
+
+When a waiting outcome item cannot be updated, `retain` answers `"ok":false`. A
+required Hermes checkpoint then raises although the older item stays queued,
+because the newer evidence is not saved yet; a retry repeats the update.
 
 `retain-adapt` normalizes a raw host payload (Claude transcript records —
 `isMeta` may be absent and `message.content` may be block-form —, Codex
-`id`/`timestamp`/`role`/`content` records, ZCode
+rollout `response_item` user messages or flat
+`id`/`timestamp`/`role`/`content` records, DeepSeek session events, ZCode
 `event_id`/`ts`/`role`/`text` records, or a Hermes payload) into evidence rows
 stamped with the CLI provenance triple. Timestamps are accepted with or
 without millisecond precision and canonicalized to `...THH:MM:SSZ`.
