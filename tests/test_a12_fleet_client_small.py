@@ -1,4 +1,4 @@
-﻿"""Acceptance checks for issue #704 (AC7-AC8) â€” no unreachable queues, no
+"""Acceptance checks for issue #704 (AC7-AC8) â€” no unreachable queues, no
 lost broker-log lines.
 
 AC7 is RED at base, GREEN after the fix: at base `ops-enqueue --principal

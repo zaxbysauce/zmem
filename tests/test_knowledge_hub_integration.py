@@ -847,16 +847,33 @@ class ScopedHubNamespaceAuthzTest(unittest.TestCase):
         http = _transport(self.hub.url, self.token)
         op = self._knowledge_op("it-authz-deny-" + uuid.uuid4().hex,
                                 "project:other")
-        # Exact hub verdict (direct client call): the structured refusal.
-        with self.assertRaises(Exception) as ctx:
-            _call_tool(self.hub.url, self.token, "apply_ops",
-                       {"ops": [op]})
-        self.assertIn("namespace_not_allowed", str(ctx.exception))
-        # Through the transport wrapper the same refusal fails CLOSED.
+        # Exact hub verdict (direct client call): issue #702 made the
+        # namespace guard PER-OP — an all-denied batch rides the success
+        # envelope with ONE refused receipt and no engine call (AC1/IR-1,
+        # tests/test_a12_queue_denied_op.py).
+        verdict = _call_tool(self.hub.url, self.token, "apply_ops",
+                             {"ops": [op]})
+        self.assertTrue(verdict.get("ok"), verdict)
+        receipts = verdict.get("receipts") or []
+        self.assertEqual(len(receipts), 1, verdict)
+        denial = receipts[0]
+        self.assertEqual(denial.get("op_id"), op["op_id"], verdict)
+        self.assertEqual(denial.get("status"), "rejected", verdict)
+        self.assertEqual(denial.get("error"), "namespace_not_allowed",
+                         verdict)
+        # No oracle in the refusal itself: no canonical row id and no
+        # replay-existence disclosure (AC3).
+        self.assertFalse(denial.get("canonical_id"), verdict)
+        self.assertFalse(denial.get("deduped"), verdict)
+        # Through the transport wrapper the same verdict rides the
+        # envelope unchanged: the per-op receipt IS the refusal the
+        # delivery lane drains (a denied op is never requeued as a
+        # transport failure).
         result = http.apply_knowledge_ops([op])
-        self.assertFalse(result.get("ok"), result)
-        # No pointer oracle: the denied namespace gained NO row, and the
-        # denial string carries no canonical row id.
+        self.assertTrue(result.get("ok"), result)
+        self.assertEqual(result.get("receipts"), verdict.get("receipts"),
+                         (verdict, result))
+        # No pointer oracle: the denied namespace gained NO row.
         self.assertEqual(self._hub_pointer_rows("project:other"), 0)
 
     def test_scoped_replay_same_op_id_denied_ns_no_canonical_leak(self):
@@ -867,16 +884,27 @@ class ScopedHubNamespaceAuthzTest(unittest.TestCase):
         self.assertTrue(first.get("ok"), first)
         canonical = first["receipts"][0].get("canonical_id")
         self.assertTrue(canonical, first)
-        # Same op_id, now carrying a DENIED namespace: must NOT answer the
-        # committed 'duplicate' receipt (that would disclose the authorized
-        # commit's canonical id against the denied-namespace attempt).
+        # Same op_id, now carrying a DENIED namespace: the per-op guard
+        # answers BEFORE the replay lookup (the engine gate-ordering law
+        # EngineKnowledgeGateOrderingTest pins) — the refused receipt must
+        # never answer the committed 'duplicate' receipt, which would
+        # disclose the authorized commit's canonical id against the
+        # denied-namespace attempt.
         bad = self._knowledge_op(op_id, "project:other")
-        with self.assertRaises(Exception) as ctx:
-            _call_tool(self.hub.url, self.token, "apply_ops",
-                       {"ops": [bad]})
-        message = str(ctx.exception)
-        self.assertIn("namespace_not_allowed", message)
-        self.assertNotIn(canonical, message)
+        denied = _call_tool(self.hub.url, self.token, "apply_ops",
+                            {"ops": [bad]})
+        self.assertTrue(denied.get("ok"), denied)
+        receipts = denied.get("receipts") or []
+        self.assertEqual(len(receipts), 1, denied)
+        refusal = receipts[0]
+        self.assertEqual(refusal.get("op_id"), op_id, denied)
+        self.assertEqual(refusal.get("status"), "rejected", denied)
+        self.assertEqual(refusal.get("error"), "namespace_not_allowed",
+                         denied)
+        self.assertFalse(refusal.get("canonical_id"), denied)
+        self.assertFalse(refusal.get("deduped"), denied)
+        # The whole envelope stays canonical-free (no leak anywhere).
+        self.assertNotIn(canonical, json.dumps(denied), denied)
         # Authorized replay still idempotent: the good op replays duplicate.
         replay = http.apply_knowledge_ops([good])
         self.assertTrue(replay.get("ok"), replay)
