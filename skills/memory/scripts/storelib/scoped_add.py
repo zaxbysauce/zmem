@@ -68,20 +68,25 @@ def sqlite_candidates(conn, namespace, *, include_expiry: bool = False,
 
     With ``live_at``, a state row whose deadline has passed is marked expired.
     """
-    from storelib.write import _expired_state_row
+    from storelib.write import deadline_passed
 
     expiry_projection = (
         ", EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring"
         if include_expiry else ""
     )
+    if live_at is not None:
+        expiry_projection += (
+            ", (SELECT inject_until FROM memory_expiry WHERE memory_id=memory.id) AS inject_until")
     for row in conn.execute(
         "SELECT rowid AS ordinal, id, content, embedding, source_ref, tags, type, "
         f"confidence, signal, taint, trust_score, ingestion_ts{expiry_projection} FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
-        if live_at is not None and record["type"] == "state":
-            record["expired"] = _expired_state_row(conn, record["id"], live_at)
+        if live_at is not None:
+            inject_until = record.pop("inject_until")
+            if record["type"] == "state":
+                record["expired"] = deadline_passed(inject_until, live_at)
         yield {"order": record.pop("ordinal"), "id": record.pop("id"),
                "content": record.pop("content"), "embedding": record.pop("embedding"),
                "projection": record}

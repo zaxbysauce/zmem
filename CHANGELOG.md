@@ -426,7 +426,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - An expired state fact that is added again with a live expiry is renewed, also
   through `apply-ops`; an expiry that is not applied gives a JSON warning.
-  `store.py renew` keeps a true state fact alive, and `doctor.py --expiring`
+  `store.py renew` keeps a true state fact alive, with its usage counters and its
+  open contradictions, or a `contradiction_not_carried` warning when the other
+  memory moved to another namespace. `doctor.py --expiring`
   without a value lists the candidates. Tags of one row stay within 4,096
   characters: safety markers stay first, then the tags of the kept row, then the
   new ones. Import trims a larger row in its stored, usually alphabetical, order.

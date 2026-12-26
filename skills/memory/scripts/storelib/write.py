@@ -66,17 +66,18 @@ def _resolve_expiry(
     return None, None
 
 
-def _expired_state_row(conn: sqlite3.Connection, memory_id: str, tx_now: str) -> bool:
-    """True for a state row that recall withholds because its deadline passed.
+def deadline_passed(inject_until: str | None, tx_now: str) -> bool:
+    """Recall's expiry rule: no deadline means live, an unreadable one is over."""
+    return bool(inject_until) and (
+        _parse_iso_to_epoch(inject_until) <= _parse_iso_to_epoch(tx_now))
 
-    Same rule as recall's expiry gate: no deadline means live, and a deadline
-    that cannot be read counts as passed.
-    """
+
+def _expired_state_row(conn: sqlite3.Connection, memory_id: str, tx_now: str) -> bool:
+    """True for a state row that recall withholds because its deadline passed."""
     row = conn.execute(
         "SELECT e.inject_until FROM memory m JOIN memory_expiry e ON e.memory_id=m.id "
         "WHERE m.id=? AND m.type='state'", (memory_id,)).fetchone()
-    return bool(row and row[0]) and (
-        _parse_iso_to_epoch(row[0]) <= _parse_iso_to_epoch(tx_now))
+    return row is not None and deadline_passed(row[0], tx_now)
 
 
 def _renew_expired_keeper(conn: sqlite3.Connection, memory_id: str, *,
@@ -97,11 +98,19 @@ def _renew_expired_keeper(conn: sqlite3.Connection, memory_id: str, *,
 
 
 def carry_feedback(conn: sqlite3.Connection, old, successor: str) -> None:
-    """Keep the trust and the usage history of a row on its renewed copy."""
+    """Keep the trust and the usage history of a row on its renewed copy.
+
+    `consolidate` reads the exposure counters: with a zero, `--prune` would take
+    a fact that was used for one that nobody ever saw. A count and its time go
+    together, because prune never takes a surfaced row without a time.
+    """
     conn.execute(
         "UPDATE memory SET trust_score=MIN(trust_score, ?), applied_count=?, "
-        "violated_count=? WHERE id=?",
-        (old["trust_score"], old["applied_count"], old["violated_count"], successor))
+        "violated_count=?, retrieval_count=?, last_retrieved=?, surfaced_count=?, "
+        "last_surfaced=? WHERE id=?",
+        (old["trust_score"], old["applied_count"], old["violated_count"],
+         old["retrieval_count"], old["last_retrieved"], old["surfaced_count"],
+         old["last_surfaced"], successor))
 
 
 def _clear_expiry(conn: sqlite3.Connection, memory_id: str) -> None:
@@ -527,6 +536,9 @@ def _check_secrets(content: str, source_ref: str, tags: str = "",
 # (issue #722), so every write that joins or stores tags keeps to it.
 MAX_TAGS_CHARS = 4096
 _ORDINARY_TAG = 3
+# The capture policy adds these and readers match them exactly. They go before
+# every other tag, also before the structure markers that a caller can send.
+_SAFETY_TAGS = ("prompt-injection-risk", "auto-redacted")
 
 
 def _tag_rank(tag: str) -> int:
@@ -551,8 +563,9 @@ def join_tags(*tag_sets: str) -> tuple[str, int]:
     """Union tag sets, the kept row's set first, within ``MAX_TAGS_CHARS``.
 
     Returns the sorted tags and the number left out. A tag is kept whole or
-    left out. Safety and structure markers of any set stay first, then the tags
-    of each set in turn, so incoming tags cannot push out those of the kept row.
+    left out. The safety markers of any set stay first, then its structure
+    markers, then the tags of each set in turn, so incoming tags cannot push out
+    those of the kept row.
     Inside one set and rank the given order decides; stored tags are sorted by
     name, so that order does not show which of them is older.
     """
@@ -574,9 +587,9 @@ def join_tags(*tag_sets: str) -> tuple[str, int]:
         for piece in tokens if split else [tag]:
             pieces.setdefault(piece, index)
 
-    def order(tag: str) -> tuple[int, int]:
+    def order(tag: str) -> tuple[bool, int, int]:
         rank = _tag_rank(tag)
-        return (pieces[tag] + 1 if rank else 0, rank)
+        return (tag not in _SAFETY_TAGS, pieces[tag] + 1 if rank else 0, rank)
 
     kept: list[str] = []
     room = MAX_TAGS_CHARS + 1  # the first tag needs no comma
@@ -612,6 +625,16 @@ def report_left_out_tags(left_out: int, memory_id: str = "") -> None:
 
 def _merge_tag_strings(*tag_sets: str) -> str:
     return join_tags(*tag_sets)[0]
+
+
+def _with_policy_marker(tags: str, marker: str) -> str:
+    """Add a marker of the capture policy without a limit.
+
+    The caller stores the row, so it bounds the tags with ``fit_tags`` and
+    reports the loss. A cut here would hide that loss from it (issue #722).
+    """
+    return ",".join(sorted({t.strip() for t in (tags or "").split(",") if t.strip()} | {marker}))
+
 
 def _has_injection_risk_tag(tags: str) -> bool:
     """True if the comma-separated `tags` string carries the
@@ -924,7 +947,7 @@ def apply_capture_policy(
                 "the stored memory before trusting it"
             ),
         }]
-        out_tags = _merge_tag_strings(out_tags, "auto-redacted")
+        out_tags = _with_policy_marker(out_tags, "auto-redacted")
     else:
         warnings = [
             {"type": "advisory", "message": w} for w in secret_hits
@@ -940,7 +963,7 @@ def apply_capture_policy(
     # recall, so injection text confined to tags must also be tagged. (Symmetric
     # with _check_secrets, which already scans all three for secrets.)
     if _has_prompt_injection_risk(out_content, out_source_ref, out_tags):
-        out_tags = _merge_tag_strings(out_tags, "prompt-injection-risk")
+        out_tags = _with_policy_marker(out_tags, "prompt-injection-risk")
     if allowlist_warning is not None:
         warnings.append(allowlist_warning)
     return out_content, out_source_ref, out_tags, warnings

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 from time import time
 
 from storelib import capture_backlog, generation, links, write
@@ -199,23 +200,44 @@ def _renewable(conn: sqlite3.Connection, mid: str):
     return row
 
 
-def _carry_disputes(conn: sqlite3.Connection, old_id: str, new_id: str) -> None:
-    """Copy open contradictions. Each one already had its effect on trust."""
+def _carry_disputes(conn: sqlite3.Connection, old_id: str, new_id: str) -> list[dict]:
+    """Copy open contradictions; return a warning for each one that cannot go along.
+
+    Each one already had its effect on trust. An import can leave a pair with
+    one direction, and recall reads an edge from both ends, so an edge that only
+    comes in counts too. A namespace map can move one end of a pair. A link never
+    crosses namespaces, so the old row keeps such an edge as history: it must not
+    block the renewal, and it must not vanish without a word.
+    """
     links._ensure_contradiction_authority(conn)
-    for edge in links.links_for_memory(conn, old_id):
-        other = edge["other"]
-        if edge["relation"] != "contradicts" or edge["direction"] != "out" or conn.execute(
-                "SELECT 1 FROM memory WHERE id=? AND superseded_at IS NULL", (other,)).fetchone() is None:
+    namespace = conn.execute("SELECT namespace FROM memory WHERE id=?", (new_id,)).fetchone()[0]
+    disputes: dict[str, float] = {}
+    for edge in links.links_for_memory(conn, old_id):  # highest score first
+        if edge["relation"] == "contradicts":
+            disputes.setdefault(edge["other"], edge["score"])
+    not_carried = []
+    for other, score in disputes.items():
+        rival = conn.execute(
+            "SELECT namespace FROM memory WHERE id=? AND superseded_at IS NULL", (other,)).fetchone()
+        if rival is None:
+            continue
+        if rival[0] != namespace:
+            not_carried.append({
+                "type": "contradiction_not_carried", "memory": other,
+                "message": f"the contradiction with memory {other} was not carried to {new_id}: "
+                           f"that memory is now in namespace {rival[0]}, and links never cross "
+                           "namespaces"})
             continue
         pending = conn.execute(
             "SELECT 1 FROM contradiction_authority WHERE a=? AND b=? AND state='pending'",
             tuple(sorted((old_id, other)))).fetchone() is not None
         if pending:
-            links.add_link_pair(conn, new_id, other, "contradicts", edge["score"],
+            links.add_link_pair(conn, new_id, other, "contradicts", score,
                                 apply_trust=False, inferred=True)
         else:
             for src, dst in ((new_id, other), (other, new_id)):
-                links.add_link(conn, src, dst, "contradicts", edge["score"], _imported=True)
+                links.add_link(conn, src, dst, "contradicts", score, _imported=True)
+    return not_carried
 
 
 def renew_state(
@@ -226,7 +248,8 @@ def renew_state(
 
     Returns the successor and its deadline. The successor keeps the taint, the
     trust score, the usage counters, the evidence and the open contradictions,
-    so a renewal never makes a fact look better than it was (issue #721).
+    so a renewal never makes a fact look better than it was (issue #721). A
+    contradiction that cannot be copied is named in the warnings of the result.
     """
     if conn.in_transaction:
         raise RuntimeError("renewal requires its own write transaction")
@@ -265,7 +288,7 @@ def renew_state(
         if not created_new:
             raise RuntimeError("a renewal must create a successor")
         successor = str(result)
-        _carry_disputes(conn, mid, successor)
+        not_carried = _carry_disputes(conn, mid, successor)
         write.carry_feedback(conn, old, successor)
         generation.bump_mutation_generation(conn)
         from storelib.evidence import attach_memory_evidence
@@ -274,6 +297,9 @@ def renew_state(
                 "SELECT evidence_id FROM memory_evidence WHERE memory_id=?", (mid,)).fetchall():
             attach_memory_evidence(conn, memory_id=successor, evidence_ids=[evidence[0]])
         _commit(conn)
+        result.warnings.extend(not_carried)
+        for warning in not_carried:
+            print(f"[zmem] WARNING: {warning['message']}", file=sys.stderr)
         return result, deadline
     except BaseException:
         if conn.in_transaction:
