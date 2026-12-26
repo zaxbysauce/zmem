@@ -1980,6 +1980,107 @@ def _valid_mcp_namespace(namespace: str) -> bool:
     return bool(_NAMESPACE_VALIDATOR and _NAMESPACE_VALIDATOR(ns))
 
 
+# Issue #699: absolute paths inside failure text. A regular expression, an
+# escaped line break and a relative path are ordinary text. When one text can
+# be both, the path wins.
+_BACKSLASH_START = r"(?:(?<![\w.\\/+*?}])|(?<=\\[nrt]))"
+_SLASH_START = r"(?:(?<![\w.\\/*<@#])|(?<=\\[nrt]))"
+_QUOTED_START = r"""(?:^|(?<=[\s"'`(=[<{|@]))"""
+_NO_CODE = r"(?!x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|\d{1,3}(?![\w.]))"
+_EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
+    # C:\x, C:/x, C:x\y and file:/x. "Error:\n" and "port:\d+" have no drive.
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))[A-Za-z]:"
+    r"(?:[\\/]|[\w.$~-]+(?:[\\/]|(?: [\w.$~()-]+){1,3}\\))",
+    r"(?i:file:/)",
+    # %USERPROFILE%\x, $env:TEMP\x, ~/x.
+    r"(?i:%\w+%|\$env:\w+|\$\{?home\}?|(?<![\w.])~)[\\/]",
+    # \\srv and \\srv\share. In \\d+ the name has one letter.
+    _BACKSLASH_START + r"\\{2,}" + _NO_CODE
+    + r"(?![nrtb])[A-Za-z0-9](?:\w[\w.-]*|[\w.-]*\\+\w{2})",
+    _QUOTED_START + r"\\{2,}[nrtb]\w+(?!\w|\\+[nrtb](?!\w))",
+    # Two backslashes and then one: a server, not an escaped escape.
+    _BACKSLASH_START + r"\\\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[\w.-]",
+    r"\\\\[.?]\\\w",
+    # A usual root directory, and a text that is one rooted name.
+    r"(?<![\w.\\/])\\+(?i:users|windows|program files|programdata|te?mp)\\",
+    r"^\s*\\+" + _NO_CODE + r"\w[\w.$~ -]+$",
+    # \Users and \secret.txt. A name that starts with n, r, t or b can be an
+    # escape and a word, so it needs more evidence.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[^\W_]\w{2,}",
+    _BACKSLASH_START + r"\\(?i:te?mp)\b",
+    _QUOTED_START + r"\\[nrtb][\w-]*(?:\.[\w-]+)*\.(?:bak|bat|c|cfg|cmd|conf"
+    r"|cpp|cs|csv|db|dll|docx?|env|exe|go|h|html?|ini|java|js|json|jsx|key"
+    r"|lock|log|md|mjs|pdf|pem|pfx|php|ps1|py|rb|rs|sh|sql|sqlite|tmp|toml"
+    r"|tsx?|txt|xlsx?|xml|ya?ml|zip)(?![\w(])",
+    r"(?<=\s)\\+[rtb][\w-]{3,}(?=\s|$)",
+    # \x\name, \.name\name and \name\name.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrt])\w\\\w{2}",
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[A-Za-z0-9]\w"
+    r"[\w.$~-]*\\\w",
+    _BACKSLASH_START + r"\\[.$~]\w[\w.$~-]*\\[\w-]{2}",
+    _BACKSLASH_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}"
+    r"\\(?:(?![nrt]|b(?!\w)|[dswDSW][+*?{])\w|[.-]\w)",
+    _QUOTED_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[nrt]\w",
+    # /srv/app/x. A route after an HTTP method is not a path, unless it starts
+    # with a usual root directory.
+    _SLASH_START + "".join(r"(?<!\b%s )" % method for method in (
+        "GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS"))
+    + r"/(?:[\w~$@][\w.~$@-]|\w/[\w.-]|\.\w)",
+    r"^\s*/\w",
+    r"(?:(?<![A-Za-z0-9_.\\/*])|(?<=\\[nrt]))/(?:Users|home|private|tmp|var"
+    r"|workspaces?|mnt|opt|root|etc|srv|usr|Volumes)/",
+    r"(?<![\w:/.])//[\w.-]+/\w",
+    r"</[\w.-]+/",
+    r"(?:^|\s)--?[A-Za-z]/\w",
+    # The client's redaction stops at a space, so "C:\data\J Doe\x" arrives
+    # as "[REDACTED_PATH] Doe\x".
+    r"\[REDACTED_PATH\][^\s\\/:,;\"']*(?: +(?!line \d)[^\s\\/:,;\"']+){0,8}"
+    r"[\\/]\w",
+    r"^\.\.$|/\.\./|\\\.\.\\",
+))
+_EVIDENCE_SCAN_CHARS = 4000
+_evidence_functions = None
+
+
+def _load_evidence_functions():
+    """The store checkout's evidence redaction, cached (issue #699)."""
+    global _evidence_functions
+    if _evidence_functions is None:
+        saved_path = sys.path[:]
+        sys.path.insert(0, str(_resolve_store_py().parent))
+        try:
+            from redaction import (  # noqa: PLC0415
+                redact_evidence_text, strip_terminal_codes)
+            _evidence_functions = (redact_evidence_text, strip_terminal_codes)
+        finally:
+            sys.path[:] = saved_path
+    return _evidence_functions
+
+
+def _path_free_evidence(value: object) -> str:
+    """The redacted text, or only a marker when it holds an absolute path.
+
+    The whole field goes, because the end of a path with spaces is unknown.
+    Call this before the length cap, which can cut a path in two.
+    """
+    try:
+        redact, strip_codes = _load_evidence_functions()
+        shown = redact(str(value), _EVIDENCE_SCAN_CHARS)
+        text = strip_codes(str(value)[:_EVIDENCE_SCAN_CHARS])
+    except (Exception, SystemExit) as exc:
+        # An older store checkout. Without this step a path can stay hidden.
+        logger.warning("stop evidence text withheld: %s", type(exc).__name__)
+        return "[REDACTED_PATH]"
+    # JSON doubles a backslash and can escape a slash. A nested code still
+    # hides a path in the first text, so search both.
+    forms = {form for item in (text, shown)
+             for form in (item, re.sub(r"\\([\\/])", r"\1", item))}
+    if any(pattern.search(form) for form in forms
+           for pattern in _EVIDENCE_PATH_RES):
+        return "[REDACTED_PATH]"
+    return shown
+
+
 def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
     """Parse store.py's ``--json`` stdout envelope (issue #65, 10.8).
 
@@ -4860,11 +4961,13 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
 
         The client (fleet broker) extracts failed tool calls from its OWN
         transcript, caps and redacts them (secrets AND paths), and sends
-        them here as DATA. The hub NEVER opens a client-supplied path: any
-        string in the payload that is path-shaped (drive root, absolute or
-        UNC root, a backslash, or a ``..`` segment) is refused BEFORE any
-        store write with ``{"ok": False, "error": "path-shaped-field",
-        "field": <name>}``. Accepted evidence is namespace-guarded like
+        them here as DATA. The hub NEVER opens a client-supplied path. A
+        path-shaped ``namespace``, ``session_id`` or ``agent_id`` (drive root,
+        absolute or UNC root, a backslash, or a ``..`` segment) is refused
+        BEFORE any store write with ``{"ok": False, "error":
+        "path-shaped-field", "field": <name>}``. A detail field that holds an
+        absolute path is replaced by a marker and the rest of the report is
+        kept (issue #699). Accepted evidence is namespace-guarded like
         every mutating tool and recorded as a capture-policy-``auto``
         lesson row (network writes force auto — the #288 AC6 intent
         contract). Parent reports with a colon-free session ID use the
@@ -4882,25 +4985,6 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
 
-        def _field_strings() -> list[tuple[str, str]]:
-            out = [("namespace", namespace or ""),
-                   ("session_id", session_id or ""),
-                   ("agent_id", agent_id or "")]
-            details_list = details or []
-            if not isinstance(details_list, list):
-                details_list = [str(details_list)]
-            for idx, detail in enumerate(details_list):
-                name = f"details[{idx}]"
-                if isinstance(detail, dict):
-                    for key, value in detail.items():
-                        if isinstance(key, str):
-                            out.append((f"{name}.{key}", key))
-                        if isinstance(value, str):
-                            out.append((f"{name}.{key}", value))
-                elif isinstance(detail, str):
-                    out.append((name, detail))
-            return out
-
         import re as _re
         _drive_root = _re.compile(r"^[A-Za-z]:[\\/]")
         _abs_root = _re.compile(r"^[\\/]")
@@ -4914,7 +4998,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return True
             return False
 
-        for field, value in _field_strings():
+        for field, value in (("namespace", namespace),
+                             ("session_id", session_id),
+                             ("agent_id", agent_id)):
             if value and _is_path_shaped(value):
                 return {
                     "ok": False,
@@ -4935,11 +5021,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         bounded: list[dict[str, str]] = []
         for detail in (details or [])[:5]:
             if isinstance(detail, dict):
-                tool = str(detail.get("tool", "?"))[:100]
-                error_text = str(detail.get("error", ""))[:200]
+                tool = _path_free_evidence(detail.get("tool", "?"))[:100]
+                error_text = _path_free_evidence(detail.get("error", ""))[:200]
                 bounded.append({"tool": tool, "error": error_text})
             elif isinstance(detail, str):
-                bounded.append({"tool": "?", "error": detail[:200]})
+                bounded.append({"tool": "?",
+                                "error": _path_free_evidence(detail)[:200]})
         total = count if isinstance(count, int) and count >= 0 else len(bounded)
         source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
         if sid and (aid or ":" in sid):

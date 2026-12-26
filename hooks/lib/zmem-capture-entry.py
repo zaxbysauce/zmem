@@ -119,6 +119,10 @@ def main() -> int:
     key = hashlib.sha256(chr(0).join((namespace, identity)).encode("utf-8")).hexdigest()
     if (os.environ.get("ZMEM_REMOTE_URL", "") or "").strip():
         try:
+            # The same opt-out as in hooks/zmem-capture-correction.sh.
+            from capture_quality import remote_capture_enabled
+            if not remote_capture_enabled():
+                return 0
             sys.path.insert(
                 0, os.path.join(_store_scripts_dir(), "fleet"))
             # fleet package lives as sibling modules; import via path
@@ -134,6 +138,11 @@ def main() -> int:
                  "content": redacted, "capture_mode": "auto",
                  "session": session, "kind": kind},
                 env=dict(os.environ), dedup_key=key, legacy_dedup_key=identity)
+            if entry.get("status") == "rejected":
+                print(json.dumps({"ok": False, "retryable": False,
+                                  "reason": entry.get("error"),
+                                  "hint": "Set ZMEM_NAMESPACE to another project name."}))
+                return 0
             print(json.dumps({"ok": True, "op_id": entry.get("op_id"),
                               "status": "pending", "queue": "ops",
                               "namespace": namespace, "text": redacted[:120]}))

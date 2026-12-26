@@ -50,3 +50,5 @@ export function boundCaptureQueue(queue, cap, currentSession) {
   }
   return out;
 }
+
+export { maskSecrets } from "./mask-secrets.cjs";

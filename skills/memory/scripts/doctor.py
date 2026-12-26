@@ -6275,10 +6275,9 @@ def _fleet_hello_once() -> tuple[str, str, dict]:
     the transport's ACTUAL envelopes: the hub's SUCCESS payload carries
     negotiation fields with NO ``ok`` member (detected by shape), connect
     failures collapse to ``{'ok': False, 'reason': 'hub-unreachable'}``
-    (skip — fleet-hub-reachable owns that verdict), and EVERY other
-    reachable-but-unsuccessful result — including the 401-collapsed
-    ``empty-pool`` — is a FAIL: the transport cannot distinguish auth
-    failure, so a failed authenticated hello is a compatibility failure
+    (skip — fleet-hub-reachable owns that verdict), rejected credentials
+    are ``authorization_denied`` (FAIL, naming the token settings — issue
+    #700), and EVERY other reachable-but-unsuccessful result is a FAIL
     (the plan-critic round-3 taxonomy).
     """
     try:
@@ -6318,6 +6317,10 @@ def _fleet_hello_once() -> tuple[str, str, dict]:
     details["elapsed_s"] = round(_hello_elapsed, 2)
     if reason == fleet_transport.REASON_HUB_UNREACHABLE:
         return ("skip", "Hub unreachable (see fleet-hub-reachable).", details)
+    if reason == "authorization_denied":
+        return ("fail", "The hub rejected the token (HTTP 401 or 403). Check "
+                "ZMEM_MCP_TOKEN or ZMEM_MCP_TOKEN_FILE on this machine.",
+                details)
     if reason == fleet_transport.REASON_EMPTY_POOL and (
             _hello_elapsed >= deadline_s * 0.95):
         # DeadlineExecutor returns None on a deadline hit and hello maps a

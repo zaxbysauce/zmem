@@ -161,7 +161,7 @@ def release_surface_problems(repo_root: Path, plugin_dir: Path,
     for name in ("plugin.json", "package.json", "package-lock.json",
                  "index.mjs", "launcher.mjs", "identity.mjs", "tools.mjs",
                  "capture.mjs", "canary.mjs", "report-scrub.mjs",
-                 "diagnostics.mjs"):
+                 "diagnostics.mjs", "state.mjs", "mask-secrets.cjs"):
         if not (plugin_dir / name).is_file():
             problems.append(f"deepseek-plugin/{name} is missing from the "
                             f"committed surface")

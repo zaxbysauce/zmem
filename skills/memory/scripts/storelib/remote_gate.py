@@ -392,6 +392,8 @@ def _enqueue_write(cmd: str, args: Any) -> None:
         if getattr(args, "inject_until", None):
             op_args["inject_until"] = args.inject_until
     entry = opqueue.enqueue("local", cmd, op_args, env=dict(os.environ))
+    if entry.get("status") == "rejected":
+        _refuse(opqueue.NAMESPACE_REFUSAL)
     queue_path = opqueue.queue_path("local", env=dict(os.environ))
     print(json.dumps({
         "ok": True,
@@ -797,9 +799,9 @@ def _route_read(cmd: str, args: Any) -> None:
         print(json.dumps(result, indent=2))
         sys.exit(0)
     if result.get("ok") is False or not _expected_read_keys(cmd, result):
-        reason = ("hub-unreachable"
-                  if result.get("reason") == "hub-unreachable"
-                  else "hub-response-invalid")
+        reason = result.get("reason")
+        if reason not in ("hub-unreachable", "authorization_denied"):
+            reason = "hub-response-invalid"
         if reason == "hub-unreachable":
             # Issue #290 (T-11): a valid unexpired snapshot answers with
             # the live envelope key set + exactly one offline_snapshot

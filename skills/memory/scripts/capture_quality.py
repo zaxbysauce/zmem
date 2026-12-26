@@ -50,6 +50,17 @@ def capture_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return str(values.get("ZMEM_CAPTURE", "1")).strip() != "0"
 
 
+def remote_capture_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether a captured text may go to the shared hub (issue #698).
+
+    ``ZMEM_CAPTURE_MODE=off`` is an opt-out here too.
+    """
+
+    values = os.environ if environ is None else environ
+    mode = str(values.get("ZMEM_CAPTURE_MODE", "")).strip().lower()
+    return capture_enabled(values) and mode != "off"
+
+
 def infer_signal(command: str, *, exit_code: int | None = None) -> str:
     """Map an exact recognized command prefix to its evidence signal.
 

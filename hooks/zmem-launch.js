@@ -499,6 +499,17 @@ function appendCheapReadDecision(meta, env = process.env) {
     } catch { /* Best-effort logging cannot change hook admission. */ }
 }
 
+// A namespace can hold a credential (issue #698). Without the mask the name
+// is hidden as a whole.
+function maskedNamespace(namespace) {
+    try {
+        const { maskSecrets } = require("../deepseek-plugin/mask-secrets.cjs");
+        return maskSecrets(namespace);
+    } catch {
+        return namespace ? "[REDACTED_SECRET]" : "";
+    }
+}
+
 // Append the launcher-side outer-timeout decision record. Returns the
 // structured record (the tests/fixtures/timeout/expected_timeout.json shape);
 // a log-write failure fails open (the record is still returned, the hook
@@ -506,7 +517,7 @@ function appendCheapReadDecision(meta, env = process.env) {
 function appendOuterTimeoutDecision(env, hookName, stage, fields = {}) {
     const e = env || {};
     const record = {
-        namespace: e.ZMEM_NAMESPACE || "",
+        namespace: maskedNamespace(e.ZMEM_NAMESPACE),
         outer_timeout: 1,
         reason: "omitted",
         stage: stage || "launcher",

@@ -424,6 +424,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- In remote mode, corrections that you type now reach the shared hub, and
+  without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
+  or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
+  failure reports at Stop; `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` does. Corrections
+  that still wait in the queue of an older client are now stored, unless their
+  namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
+  Project names arrive unchanged, and a name that looks like a credential is refused with a message.
+  Failure reports with a regular expression or a relative path are kept, while
+  a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
+  token is reported as `authorization_denied`, and Hermes remote mode from the
+  config file no longer writes local evidence. (#698, #699, #700, #701)
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of

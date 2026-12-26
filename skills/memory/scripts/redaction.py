@@ -524,6 +524,26 @@ def redact_secret_like_text(
     return redacted, count
 
 
+def has_credential_shape(text: str) -> bool:
+    """True for an explicit credential, command or URL password shape.
+
+    The generic hex and base64 runs do not count, because an identifier (a
+    namespace, a checksum) can have that shape.
+    """
+    return any(pattern.search(text or "") for pattern in
+               SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
+               + SECRET_REFUSAL_PATTERNS)
+
+
+def is_hex_session_ref(value: str) -> bool:
+    """True for ``session:`` and a 32-character hex session ID, nothing else.
+
+    A host that uses such IDs would otherwise get one shared, redacted
+    source_ref for all its sessions (issue #698).
+    """
+    return re.fullmatch(r"session:[0-9a-fA-F]{32}", value or "") is not None
+
+
 # Email (issue #523): the pre-#523 pattern was ASCII-only in its local-part
 # class AND used Unicode-aware ``\b`` at both ends, so a non-ASCII letter
 # anywhere in or adjacent to the address defeated the match. The local part is
@@ -588,6 +608,37 @@ _QUOTED_PATH_RE = re.compile(
     rf'''(?P<quote>["'])(?P<path>(?:[A-Za-z]:[\\/][^\r\n"']+|\\\\[^\s\\"']+\\[^\\\r\n"']+(?:\\[^\r\n"']+)*|/(?:{_POSIX_ROOTS})(?=/|\s|"|'|<|>|$)[^\r\n"']*))(?P=quote)'''
 )
 
+# Terminal codes: CSI (color, cursor), OSC (title, hyperlink) and the short ESC
+# forms, also as escaped text, and a CSI color that lost its ESC before a path.
+# The first form is a code whose end is already inside a redaction marker.
+_TERMINAL_CODE_RE = re.compile(
+    r"(?:(?:\x1b|\\x1[bB]|\\u001[bB]|\\033)(?:"
+    r"(?:\[[0-?]*+)?(?=\[REDACTED_)"
+    r"|\[(?:[0-?]+[ -.]*(?:[@-\[\]-~]|(?=[\\/]))|[@-\[\]-~](?!:[\\/]))"
+    r"|\][^\\\x07\x1b\x9c]*(?:\x07|\x9c|\\x07|\\u0007"
+    r"|(?:\x1b|\\x1[bB]|\\u001[bB]|\\033)\\{1,2}))"
+    r"|\x1b[ -.]{0,3}[0-Z^-~](?!:[\\/])"
+    r"|\x9b(?:[0-?]*+(?=\[REDACTED_)|[0-?]*[ -.]*[@-\[\]-~])"
+    r"|\[[0-9;]{1,20}m(?=\[[0-9;]|[\\/]|[A-Za-z]:[\\/]))++")
+
+
+def strip_terminal_codes(text: str, gap: str = "") -> str:
+    """Remove terminal codes, which hide a path or a token from a pattern.
+
+    In ``ESC[4m/srv/x`` the letter ``m`` stands before the slash (issue #699).
+    ``gap`` is put in place of each code. For failure evidence only: use
+    ``redact_evidence_text``, because a code can also end a token.
+    """
+    def separator(match: re.Match[str]) -> str:
+        # The path after a code must not join the word before the code.
+        whole, start, end = match.string, match.start(), match.end()
+        if whole[end:end + 1] == "\\":
+            return gap if whole[start - 1:start] == ":" else " " + gap
+        return (" " if re.match(r"/|[A-Za-z]:[\\/]", whole[end:end + 3])
+                else "") + gap
+
+    return _TERMINAL_CODE_RE.sub(separator, text)
+
 
 def redact_training_text(value: str) -> tuple[str, int]:
     """Apply secret, email, and filesystem path redaction for training data."""
@@ -605,3 +656,26 @@ def redact_training_text(value: str) -> tuple[str, int]:
         redacted, changed = pattern.subn(replacement, redacted)
         count += changed
     return redacted, count
+
+
+def redact_evidence_text(value: str, cap: int) -> str:
+    """Redact the first ``cap`` characters and remove the terminal codes.
+
+    A code can end a token, stand before one or split one, so redact three
+    readings: with the codes, with a gap for each code, and joined. When the
+    results differ, a secret can be left in one of them: withhold the text.
+    """
+    text = value[:cap]
+    joined = strip_terminal_codes(text)
+    shown = {strip_terminal_codes(redact_training_text(text)[0])}
+    if joined != text:
+        shown = set()
+        for reading in (text, strip_terminal_codes(text, "\0"), joined):
+            masked = strip_terminal_codes(redact_training_text(reading)[0])
+            shown.add(strip_terminal_codes(
+                redact_training_text(masked.replace("\0", ""))[0]))
+        if len(value) > cap:
+            # The cut can leave the start of a token as the last word.
+            shown = {item.rsplit(None, 1)[0] if len(item.split()) > 1
+                     else REDACTED_SECRET for item in shown}
+    return shown.pop() if len(shown) == 1 else REDACTED_SECRET

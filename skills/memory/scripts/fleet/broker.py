@@ -482,6 +482,17 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     # compose — the overlay is what the operator queued and every line is
     # neutralized, so the hub being unreachable never suppresses it.
     overlay = pending_overlay("local", env)
+    if envelope.get("reason") == transport.REASON_AUTHORIZATION_DENIED:
+        # Issue #700: the hub is up and refused this client. The offline
+        # snapshot must not stand in for that answer, and a flush would be
+        # refused too.
+        if observation is not None:
+            observation["reason"] = "provider-unavailable"
+        denied = _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                            "the hub rejected the client token", started)
+        if overlay:
+            denied["additionalContext"] = _neutralize(overlay)
+        return denied
     if envelope.get("reason") == transport.REASON_HUB_UNREACHABLE:
         if observation is not None:
             observation["reason"] = "provider-unavailable"
@@ -583,10 +594,10 @@ def _extract_evidence(payload: Mapping[str, Any], *,
         # prefix (the secret patterns need the full token shape). The raw
         # text is bounded at a generous read cap first so redaction cost
         # stays bounded.
-        error_text, _count = redaction.redact_training_text(
-            str(detail.get("error", ""))[:_RAW_EVIDENCE_CAP])
-        tool_text, _tool_count = redaction.redact_training_text(
-            str(detail.get("tool", "?"))[:_RAW_EVIDENCE_CAP])
+        error_text = redaction.redact_evidence_text(
+            str(detail.get("error", "")), _RAW_EVIDENCE_CAP)
+        tool_text = redaction.redact_evidence_text(
+            str(detail.get("tool", "?")), _RAW_EVIDENCE_CAP)
         bounded.append({"tool": _clean_field(tool_text),
                         "error": _clean_field(error_text)})
     return bounded, len(details)
@@ -640,6 +651,10 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
                 transport.REASON_HUB_UNREACHABLE):
             return _fail_open(event, transport.REASON_HUB_UNREACHABLE,
                               "stop_evidence unreachable", started)
+        if isinstance(result, dict) and result.get("reason") == (
+                transport.REASON_AUTHORIZATION_DENIED):
+            return _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                              "the hub rejected the client token", started)
         # A structured hub refusal (path-shaped field, namespace guard,
         # deadline, protocol): log it loudly but never block the hook.
         detail = str(result.get("error") or result.get("reason")

@@ -345,16 +345,56 @@ SubagentStop. Stop/SubagentStop send bounded, redacted failure EVIDENCE
 never opened) to the hub's `stop_evidence` tool as data: count plus at most
 5 details, each whitespace-collapsed and capped at 200 chars, with secrets
 AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
-rejects any path-shaped string in the payload before any store write — the
-hub never opens a client-supplied path.
+never opens a client-supplied path. It refuses the call when the namespace,
+session ID or agent ID is path-shaped. When the tool or error text of a detail
+still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
+place of that whole text and keeps the rest of the report (issue #699). The
+client and the hub remove terminal codes (color, cursor, hyperlink, also written
+as text such as `\033[31m`) from this evidence, and only from it: corrections and
+explicit writes keep them. They search for secrets before and after that step.
+When the results differ, the whole text becomes `[REDACTED_SECRET]`, which can
+also hide a harmless colored text. The path search is a pattern check. Common
+regular expressions, escaped line breaks and relative paths stay as they are,
+but a text that can be both counts as a path (for example `/help` or `\server`).
+Known gaps, which stay in the text, include:
+
+- a route after an HTTP method that is really a path (`GET /data/x`);
+- a slash path directly after `*`, and one directly after `<`, `@` or `#`
+  (`@/data/x`) unless it starts with a usual root directory such as `/etc/`;
+- a rooted Windows name or server name that also reads as an escape and a word
+  (`open \new`, `cwd:\backup`, `cwd:\nas\temp`, `cwd:\\nas`);
+- a rooted Windows name of one or two characters (`open \hr`);
+- a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
+  unless it starts with a usual root directory such as `\Windows\`.
 
 Disclosed divergences from the local path (all deliberate):
 
-- **Capture moments stay local.** `capture-correction`,
-  `capture-failure`, and `convention-capture` keep their local behavior in
-  remote mode (their queue writes land in the local correction queue);
-  routing those writes through the durable typed operation queue is T-09
-  (issue #288).
+- **Corrections go to the hub; other capture moments stay local.** In
+  remote mode `capture-correction` redacts the user's text and puts it in the
+  durable operation queue (issue #288). The hub stores it as an untrusted
+  `lesson` with a `correction-<class>` tag, for example `correction-explicit`
+  (issue #698). **These corrections reach the shared hub without closeout
+  review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
+  stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
+  The hook then writes nothing, on this machine or on the hub. The DeepSeek
+  capture entry (corrections and failures) has the same rule.
+  `ZMEM_CAPTURE_MODE=off` does not stop the Stop and SubagentStop failure
+  reports. Only `ZMEM_CAPTURE` or `ZMEM_REFLECT` (`0`, `false` or `off`) keeps
+  those from the hub. Operations that are already in the queue are still sent,
+  also corrections that an older client queued: they now arrive as a `lesson`.
+  When their namespace was masked, or `ZMEM_CAPTURE=0` or
+  `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
+  the hub refuses them as before. The hub stores the namespace exactly
+  as the client named it. When a namespace looks like a credential, the
+  write is refused: it is not queued or sent. The DeepSeek state file and the
+  hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
+  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  a message, the CLI exits 2, and DeepSeek writes one stderr line per session
+  and sets `lastCaptureResult`. The way out is
+  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
+  git remote or folder name for the hook, which does not read a
+  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
+  keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
   precedence; hub-side ledger hygiene is owned by T-05 acks plus lazy
@@ -401,11 +441,14 @@ before the launcher watchdog — and reports the DISTINCT reason
 `hub-unreachable` in one JSON line appended to
 `<data_dir>/broker-log.jsonl` and in `zmem doctor`'s remote surface check
 (which reports the record's age), never the honest empty-store
-`empty-pool` (issue #287 claim 5). A structured hub refusal (path-shaped
-field, namespace guard, store-write failure) is logged as `hub-refused`;
-a LOCAL misconfiguration (missing `mcp` package, malformed token file)
-keeps the historical `empty-pool` — only a connect-level failure claims
-an outage.
+`empty-pool` (issue #287 claim 5). A structured hub refusal of a report
+(path-shaped identity field, namespace guard, store-write failure) is logged
+as `hub-refused`. HTTP 401 or 403 is `authorization_denied` (issue #700): the
+hook stays silent, the broker log and `doctor --fleet` name the rejected
+token, the offline snapshot is not served, and queued operations stay
+pending. The cached Tier 0 `core.md` is still injected, as before. A LOCAL
+misconfiguration (missing `mcp` package, malformed token file) keeps the
+historical `empty-pool` — only a connect-level failure claims an outage.
 
 Host-gate evidence (AC7, HOST_ONLY): CAPTURED 2026-10-24 — the operator
 ran the T-01 harnesses against the vsan hub (http://<hub-host>:<port>/mcp,
@@ -474,8 +517,10 @@ exactly when an operator needs to see their un-landed write) — and a
 fire-and-forget flush sends the batch in chunks under the remaining
 deadline. The local correction-queue feed reroutes to this queue in
 remote mode (capture intent = `auto`), carrying the candidate's
-namespace, type and confidence, and FALLS BACK to the local correction
-queue when the enqueue itself fails (never a silent drop).
+namespace, detector class (as a tag) and confidence, and FALLS BACK to the
+local correction queue when the enqueue itself fails (never a silent drop).
+A repeat of a pending or applied correction is not queued again. A repeat of
+a refused one is.
 
 Capture mode is chosen by INTENT, identically on both routes (issue AC6):
 explicit agent/user tool writes (`add`/`update` — CLI defaults included)
@@ -573,6 +618,7 @@ subcommand into four bands — no split-brain local store on a remote box:
   for get) is refused with exit 2.
   Failures print `{"ok": false, "reason": <r>}` and exit 1:
   `hub-unreachable` for connect-level failures ONLY,
+  `authorization_denied` when the hub rejects the token,
   `hub-response-invalid` for a reachable-but-degraded hub response, and
   (the `get` route only) `hub-refused` for hub-ANSWERED refusals
   (not found / namespace-guard denial) — the transport's reason is
@@ -618,6 +664,8 @@ note to the hub `add` tool. A transport failure returns a structured
 agent-visible error, never a silent success. Local-maintenance legs skip
 in MCP mode with a log line (session-end `organize`/`backup`; the native
 and delegation evidence writes — evidence rows live in the hub's store).
+The evidence writes skip whether MCP mode comes from the environment or from
+the provider's config file.
 The compat hooks (`zmem-hermes-reflect.py`, `zmem-hermes-convention.py`)
 carry per-call remote guards: only the memory-table calls skip
 (ack-failure, hermes-convention, the evidence writes, the MCP-url-less

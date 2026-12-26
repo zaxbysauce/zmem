@@ -11,10 +11,12 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
-import { noteRegistryFailure, noteRetainFailure } from "./diagnostics.mjs";
+import { noteCaptureRefusal, noteRegistryFailure, noteRetainFailure }
+  from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome, ownSessionEvents,
   runRetention } from "./capture.mjs";
-import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
+import { CAPS, boundReceipts, boundCaptureQueue, maskSecrets }
+  from "./state.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
 const COMPACTION_EVENTS = new Set(["compaction/start", "compaction/end",
@@ -101,7 +103,12 @@ export function plugin(ctx, config = {}) {
     // disclosed here at the state-file write site.
     if (!statePath()) return;
     try {
-      fs.writeFileSync(statePath(), JSON.stringify(state, null, 1));
+      // The backend refuses a namespace that holds a credential, but that
+      // answer comes after the first write here, or never (capture off). So
+      // every string is masked on its way to disk (issue #698).
+      fs.writeFileSync(statePath(), JSON.stringify(state,
+        (_key, value) =>
+          typeof value === "string" ? maskSecrets(value) : value, 1));
     } catch { /* fail-open observability */ }
   };
   const recordCaptureSuccess = (result) => {
@@ -110,6 +117,18 @@ export function plugin(ctx, config = {}) {
     if (typeof result.op_id === "string") status.op_id = result.op_id;
     if (typeof result.evicted_id === "string") status.evicted_id = result.evicted_id;
     state.lastCaptureResult = status;
+  };
+  const captureRefusalNoted = new Set();
+  const recordCaptureRefusal = (sid, result) => {
+    const reason = String(result.reason || "capture_refused").slice(0, 64);
+    state.lastCaptureResult = { ok: false, retryable: false, reason,
+      hint: String(result.hint || "").slice(0, 200) };
+    // A quoted example is an ordinary refusal and needs no line.
+    if (reason === "namespace_secret_like" && !captureRefusalNoted.has(sid)) {
+      captureRefusalNoted.add(sid);
+      noteCaptureRefusal(sid, reason);
+    }
+    writeState();
   };
   // Effective auto-retain (issue #375 AC2), mirroring retain.py's
   // _retention_enabled + _config_gate_value semantics: exact env "0"/"1"
@@ -268,6 +287,8 @@ export function plugin(ctx, config = {}) {
                 reason: String(r.result.reason || "capture_unavailable"),
                 hint: String(r.result.hint || "") };
               writeState();
+            } else if (r.result && r.result.ok === false) {
+              recordCaptureRefusal(sid, r.result);
             }
           }).catch(() => { /* fail-open */ });
         }
@@ -329,8 +350,11 @@ export function plugin(ctx, config = {}) {
       if (!envelope) {
         state.reason = "no-envelope: code=%s out=%s err=%s".replace(
           "code=%s", "code=" + moment.raw.code)
-          .replace("out=%s", "out=" + (moment.raw.out || "").slice(0, 200))
-          .replace("err=%s", "err=" + (moment.raw.err || "").slice(0, 300));
+          // Mask before the cut: a cut token no longer matches a pattern.
+          .replace("out=%s",
+            "out=" + maskSecrets(moment.raw.out, 200))
+          .replace("err=%s",
+            "err=" + maskSecrets(moment.raw.err, 300));
       }
       const rendered = envelope && envelope.rendered;
       state.envelopeKeys = envelope ? Object.keys(envelope).sort() : [];
@@ -349,9 +373,10 @@ export function plugin(ctx, config = {}) {
       const text = rendered.length > bound
         ? rendered.slice(0, bound) : rendered;
       state.bounded = rendered.length > bound;
-      state.deliveredText = text;
+      // The model gets ``text``; the state keeps a masked copy.
+      state.deliveredText = maskSecrets(rendered, bound);
       state.acked = false;
-      entry.deliveredText = text;
+      entry.deliveredText = state.deliveredText;
       entry.acked = false;
       state.pendingMsgId = null;
       const msg = createUserMessage({
@@ -468,6 +493,8 @@ export function plugin(ctx, config = {}) {
           reason: String(r.result.reason || "capture_unavailable"),
           hint: String(r.result.hint || "") };
         writeState();
+      } else if (r.result && r.result.ok === false) {
+        recordCaptureRefusal(sid, r.result);
       }
     }).catch(() => { /* fail-open */ });
   });
@@ -622,7 +649,7 @@ export function plugin(ctx, config = {}) {
   try {
     registerTools(ctx, {
       onToolsError: (err) => {
-        state.toolsError = String((err && err.message) || err).slice(0, 300);
+        state.toolsError = maskSecrets((err && err.message) || err, 300);
         writeState();
       },
       onReceipt: (receipt) => {
@@ -652,7 +679,7 @@ export function plugin(ctx, config = {}) {
       },
     });
   } catch (err) {
-    state.toolsError = String((err && err.message) || err).slice(0, 300);
+    state.toolsError = maskSecrets((err && err.message) || err, 300);
     writeState();
   }
 }

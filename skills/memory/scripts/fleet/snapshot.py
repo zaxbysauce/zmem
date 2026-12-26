@@ -996,6 +996,11 @@ def _refresh_locked(http: Any, env: dict[str, str],
     # transport reason) is kind=refused.
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         failure_reason = payload.get("reason") if isinstance(payload, dict) else None
+        if failure_reason == "authorization_denied":
+            _refuse_refresh(failure_reason, "hub rejected the client token",
+                            env)
+            _write_backoff_marker(env, _BACKOFF_KIND_REFUSED, failure_reason)
+            return False
         if failure_reason == "time-limit":
             # Not "hub-unreachable", which would send the operator to the
             # wrong place: the hub may be up and only slow. A kind of its
