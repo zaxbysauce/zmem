@@ -13,6 +13,7 @@ from _purge_cli_support import holds, purge_store, run_checks
 FIRST = "quibbleflux first wording of the moved note"
 SECOND = "snorkelwump second wording of the moved note"
 THIRD = "tanglefrost third wording of the moved note"
+FLAG = "--allow-cross-namespace"
 WORDS = ("quibbleflux", "snorkelwump", "tanglefrost")
 
 
@@ -24,11 +25,22 @@ def _moved(box):
     return first, second, third
 
 
+def _purge_moved(box, mid, extra=()):
+    """Without the flag purge refuses and keeps every row; then use it."""
+    before = box.ids()
+    result = box.purge(mid, extra=extra)
+    assert result.returncode == 4, (result.returncode, result.stderr)
+    assert FLAG in result.stderr and "project:x" in result.stderr
+    assert box.ids() == before
+    assert box.sql("SELECT id FROM purged_id") == []
+    return box.purge(mid, extra=[FLAG, *extra])
+
+
 def test_purge_moved_row():
     with purge_store() as box:
         chain = _moved(box)
         other = box.add("an unrelated note that stays")
-        result = box.purge(chain[-1], extra=["--json"])
+        result = _purge_moved(box, chain[-1], ["--json"])
         assert result.returncode == 0, result.stderr
         assert box.ids() == {other}
         for word in WORDS:
@@ -51,7 +63,7 @@ def test_notice_counts_derived_summaries():
         for mid in chain[:2]:
             box.sql("INSERT INTO episode_memory (episode_id, memory_id) "
                     "VALUES ('ep', ?)", (mid,))
-        result = box.purge(chain[-1])
+        result = _purge_moved(box, chain[-1])
         assert result.returncode == 0, result.stderr
         assert box.ids() == set()
         (notice,) = [line for line in result.stderr.splitlines()
@@ -68,7 +80,7 @@ def test_purge_row_moved_by_rekey():
                "--confirm")
         assert dict(box.sql("SELECT id, namespace FROM memory")) == {
             first: "project:x", second: "project:y"}
-        result = box.purge(second)
+        result = _purge_moved(box, second)
         assert result.returncode == 0, result.stderr
         assert box.ids() == set()
 
@@ -77,7 +89,7 @@ def test_purge_moved_row_in_backup():
     with purge_store() as box:
         chain = _moved(box)
         snapshot = box.backup("store-1.sqlite")
-        result = box.purge(chain[-1], extra=[
+        result = _purge_moved(box, chain[-1], [
             "--scrub-backups", "--out-dir", str(box.backups)])
         assert result.returncode == 0, result.stderr
         assert box.ids(snapshot) == set()
@@ -91,7 +103,7 @@ def test_other_history_in_the_old_namespace_is_kept():
         chain = _moved(box)
         stranger = box.add("gribblenock wording of a stranger")
         successor = box.update(stranger, "marzipane wording of a stranger")
-        result = box.purge(chain[-1])
+        result = _purge_moved(box, chain[-1])
         assert result.returncode == 0, result.stderr
         assert box.ids() == {stranger, successor}
 
