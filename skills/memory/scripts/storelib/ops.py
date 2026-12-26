@@ -22,7 +22,9 @@ revision 2 in the trace):
   changes no memory (frozen C2 pins the store bytes unchanged on the
   all-duplicate path). It may finish retiring a stale installed procedure
   that the first delivery left behind (#726). Only a replayed mutating kind
-  reports on that retirement.
+  reports the result on its receipt. A replayed add or capture does not, and
+  the queue routes discard the stderr line: ``procedure reconcile --confirm``
+  shows the outcome.
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
