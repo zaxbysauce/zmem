@@ -452,6 +452,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   an empty contested override, and prevent a failed cluster from immediately
   retrying under a lower-ranked keeper. (#716)
 
+- The offline fleet snapshot is stored complete, or the previous one stays.
+  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
+  A separate process downloads it with 120 seconds for the hub, so no prompt
+  waits for it and a slow hub still gets its snapshot stored. A refresh that
+  runs out of time is reported as `time-limit` and a disk or database error as
+  `storage-error`, and `doctor --fleet` shows the last failure (#715).
+
 - The Windows doctor UNC-path test fixture now fails closed instead of
   letting an unrecognized share root reach the real `os.stat` (#680).
 - `stats` pins its multi-SELECT census read (totals, namespaces, signals,

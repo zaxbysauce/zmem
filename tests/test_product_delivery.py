@@ -111,14 +111,16 @@ def _event(transport: FakeTransport, output_callback: object) -> dict[str, str]:
         mock.patch.object(broker, "_http", return_value=transport),
         mock.patch.object(broker, "pending_overlay", return_value=""),
         mock.patch.object(broker, "_flush_queue", return_value=None),
-        mock.patch.object(snapshot, "_maybe_refresh", return_value=None),
+        mock.patch.object(snapshot, "_start_refresh", return_value=None) as start,
     ):
-        return broker.handle_event(
+        result = broker.handle_event(
             "UserPromptSubmit",
             {"session_id": "delivery-session", "prompt": "private prompt body"},
             env=env,
             output_callback=output_callback,
         )
+    start.assert_not_called()  # only a caller that defers the observation
+    return result
 
 
 def _doctor_receipt(host: str = "claude") -> dict[str, object]:
