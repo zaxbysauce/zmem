@@ -930,9 +930,12 @@ store directory the plugin hosts use.
   plugin or this repository's `hooks/hooks.codex.json`; other files and
   plugins do not count. When `config.toml` lists `zmem` plugins under
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
-  not count. A `zmem` plugin in `~/.codex/plugins/cache` that `config.toml` does
-  not list needs approval too, because Codex can load it from another
-  configuration layer or a remote install; remove a leftover folder. A handler
+  not count. Doctor reads only the user-level `~/.codex/config.toml`, but Codex
+  also uses other configuration layers and remote installs. So a `zmem` plugin
+  in `~/.codex/plugins/cache` needs approval too when `config.toml` does not
+  list it, or turns it off only through `[plugins._default]`; remove a leftover
+  folder. Only `enabled = false` for the plugin itself exempts it. Doctor does
+  not see another layer that enables such a plugin again. A handler
   with no `trusted_hash`, or with `enabled = false`, warns
   `untrusted-hook <ids>`. Doctor does not compute Codex's hash, so a pass can
   be an approval of older plugin contents.

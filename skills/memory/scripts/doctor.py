@@ -3133,10 +3133,11 @@ def _snake_event(name: str) -> str:
 
 
 def _norm_key(path: str | Path) -> str:
-    """Platform-normalized comparison key for hooks file paths.
+    """Comparison key for hooks file paths.
 
-    Codex looks the path up exactly, so only Windows ignores case here: on
-    POSIX, paths that differ in case can be different files.
+    ``Path`` collapses ``//`` and ``/./``; ``normcase`` folds case and slashes
+    on Windows only. This is looser than Codex, which compares the exact text,
+    so doctor can accept another spelling of the same path that Codex does not.
     """
     return os.path.normcase(str(Path(path)))
 
@@ -3879,12 +3880,27 @@ def _codex_cached_plugins(home: Path) -> set[str]:
     return found
 
 
-def _codex_zmem_plugins(cfg, cached: set[str]) -> set[str] | None:
-    """``zmem@*`` ids that Codex can load; None if the config does not tell.
+# Why a zmem plugin needs approval, with the advice for the user.
+_CODEX_PLUGIN_ADVICE = {
+    # The plugin can also be uninstalled; its name tells which entry to remove.
+    "listed": "plugins to approve or enable: %s",
+    "unlisted": "in the Codex plugin cache but not in config.toml: %s; approve "
+                "it, or remove the folder if it is a leftover",
+    "default_off": "off only by plugins._default in the user config.toml, the "
+                   "only configuration that doctor reads: %s; approve it if "
+                   "another configuration layer enables it, or remove the "
+                   "folder if it is a leftover",
+}
 
-    Codex's rule: an explicit ``enabled``, else ``[plugins._default]``, else on.
-    A cached plugin that this config does not list counts too: Codex also
-    loads plugins from other config layers and from remote installs.
+
+def _codex_zmem_plugins(cfg, cached: set[str]) -> dict[str, str] | None:
+    """``zmem@*`` ids that Codex can load, each with its _CODEX_PLUGIN_ADVICE key.
+
+    None if the config does not tell. Codex's rule: an explicit ``enabled``,
+    else ``[plugins._default]``, else on. Codex applies it to all its config
+    layers and remote installs, but doctor reads only the user's config.toml.
+    So a cached plugin counts unless this file turns it off by name. Known
+    limit: another layer can enable even a plugin that is off by name here.
     """
     plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
     if not isinstance(plugins, dict):
@@ -3893,15 +3909,21 @@ def _codex_zmem_plugins(cfg, cached: set[str]) -> set[str] | None:
     default_on = default.get("enabled", True) if isinstance(default, dict) else True
     listed = {name: entry for name, entry in plugins.items()
               if name.startswith("zmem@") and isinstance(entry, dict)}
-    unlisted = cached - listed.keys() if default_on is not False else set()
-    if not listed and not unlisted:
-        return None if default_on is not False else set()
-    return unlisted | {name for name, entry in listed.items()
-                       if entry.get("enabled", default_on) is True}
+    found: dict[str, str] = {}
+    for name in listed.keys() | cached:
+        entry = listed.get(name, {})
+        enabled = entry.get("enabled", default_on)
+        if name in cached and "enabled" not in entry and enabled is False:
+            found[name] = "default_off"
+        elif enabled is True or (name in cached and enabled is not False):
+            found[name] = "listed" if name in listed else "unlisted"
+    if not listed and not found and default_on is not False:
+        return None
+    return found
 
 
 def _codex_hook_state(cfg, hooks_files: list[Path],
-                      plugins: set[str] | None) -> tuple[dict, dict]:
+                      plugins: dict[str, str] | None) -> tuple[dict, dict]:
     """Approved and disabled handlers of this repo's hook file, per source.
 
     Codex keys hooks.state per handler: ``{source}:{event}:{group}:{handler}``,
@@ -4053,10 +4075,10 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         summary = f"untrusted-hook {','.join(missing)}"
         if off:
             summary += f" (disabled in Codex: {','.join(off)})"
-        if unapproved:
-            # A plugin that is only listed or only left in the cache cannot be
-            # approved; its name tells the user which one to remove.
-            summary += f" (plugins to approve or enable: {','.join(sorted(unapproved))})"
+        for why, advice in _CODEX_PLUGIN_ADVICE.items():
+            names = sorted(name for name in unapproved if plugins[name] == why)
+            if names:
+                summary += f" ({advice % ','.join(names)})"
         return _check(
             "untrusted-hook",
             "warn",
@@ -7250,6 +7272,16 @@ def _check_capture_receipts(resolved_store: Path) -> dict:
     are retired when the total limit is reached. Queued captures reserve a
     slot each, so they count as the write path counts them.
     """
+    # TypeError: a queued ID that is not text.
+    errors = (ImportError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
+    queued: set[str] = set()
+    queue_error = None
+    # The queue is read first: a capture that is applied between the two reads
+    # is then in both, and counted once, instead of in neither.
+    try:
+        queued = _queued_capture_ids(resolved_store)
+    except errors as exc:
+        queue_error = exc
     conn = _open_store_ro(resolved_store)
     if conn is None:
         return _check(
@@ -7262,12 +7294,13 @@ def _check_capture_receipts(resolved_store: Path) -> dict:
                         "AND name='meta'").fetchone() is None:
             return _check("capture-receipts", "skip",
                           "No meta table; skipped capture receipt headroom check.")
+        if queue_error is not None:
+            raise queue_error
         from storelib import capture_write
 
         status = capture_write.receipt_status(conn)
-        reserved = capture_write.legacy_reserved(
-            conn, _queued_capture_ids(resolved_store))
-    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        reserved = capture_write.legacy_reserved(conn, queued)
+    except errors as exc:
         return _check(
             "capture-receipts",
             "warn",

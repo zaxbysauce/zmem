@@ -431,9 +431,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   when capture receipts without a timestamp reach 80% of their limit, and it
   counts the receipts that queued captures reserve. The `untrusted-hook` check
   reads the per-handler approvals that Codex really writes, reports disabled
-  hooks, requires an approval for each installed `zmem` plugin that is not
-  disabled, and no longer accepts the approval of another repository. `rekey`
-  closes its lock file after a fatal lock error.
+  hooks, requires an approval for each installed `zmem` plugin that the user
+  configuration does not disable by name, and no longer accepts the approval of
+  another repository. `rekey` closes its lock file after a fatal lock error.
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
