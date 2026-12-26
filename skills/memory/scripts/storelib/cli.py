@@ -6697,7 +6697,7 @@ def main():
                 check_conn = open_readonly_store(STORE_PATH)
             assert_store_schema_compatible(check_conn, STORE_PATH)
             load_vec_extension(check_conn)
-            declared_dim = _declared_vec0_dim(check_conn)
+            declared_dim = _declared_vec0_dim(check_conn, strict_probe=True)
             if declared_dim is None:
                 if as_json:
                     # Issue #558 census contract: the native index being
