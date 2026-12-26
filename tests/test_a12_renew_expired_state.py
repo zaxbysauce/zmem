@@ -207,6 +207,56 @@ def test_scoped_add_renews_expired_keeper():
         assert store.deadline(first["id"]) == (later, "endpoint"), store.deadline(first["id"])
 
 
+# Counts the statements of the scoped add plan and prints the expired marks.
+SCOPED_READS = r"""
+import json, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from storelib.scoped_add import sqlite_candidates
+
+conn = sqlite3.connect(sys.argv[2])
+conn.row_factory = sqlite3.Row
+reads = []
+conn.set_trace_callback(reads.append)
+rows = list(sqlite_candidates(conn, "project:a12-renew-expired", live_at=sys.argv[3]))
+count = len(reads)
+plain = list(sqlite_candidates(conn, "project:a12-renew-expired"))
+print(json.dumps({
+    "reads": count,
+    "expired": {row["id"]: row["projection"].get("expired") for row in rows},
+    "added": sorted(set(rows[0]["projection"]) - set(plain[0]["projection"])),
+}))
+"""
+
+
+def test_scoped_add_reads_deadlines_once():
+    """One read marks the expired rows, by the rule that recall uses."""
+    now = "2099-01-02T00:00:00Z"
+    with _store() as store:
+        cases = {}
+        for number, (until, expired) in enumerate((
+                ("2099-01-02T00:00:00Z", True), ("2099-01-02T00:00:01Z", False),
+                ("not a date", True), ("", False), (None, False))):
+            memory_id = store.json(
+                "add", "--namespace", NS, "--type", "state", "--content",
+                f"{FACT} at site {number}", "--signal", "test", "--expiry-class", "endpoint",
+                "--inject-until", "2099-06-01T00:00:00Z", "--no-dedup", "--json")["id"]
+            if until is None:
+                store.sql("DELETE FROM memory_expiry WHERE memory_id=?", (memory_id,))
+            else:
+                store.sql("UPDATE memory_expiry SET inject_until=? WHERE memory_id=?",
+                          (until, memory_id))
+            cases[memory_id] = expired
+        fact = store.json("add", "--namespace", NS, "--type", "fact", "--content",
+                          "Pears ripen after the first frost", "--signal", "test", "--json")["id"]
+        done = store.python("-c", SCOPED_READS, str(SCRIPTS), str(store.path), now)
+        assert done.returncode == 0, done.stderr[-1500:]
+        out = json.loads(done.stdout)
+        assert not out["expired"].pop(fact), out
+        assert out["expired"] == cases, (out, cases)
+        assert out["added"] == ["expired"], out
+        assert out["reads"] == 1, out["reads"]
+
+
 def test_queued_add_renews_expired_keeper():
     """`apply-ops` must not report success and leave the fact expired."""
     with _store() as store:

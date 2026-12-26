@@ -221,6 +221,138 @@ def test_renew_never_raises_trust():
         assert store.row(rival)["trust_score"] == rival_trust
 
 
+def _contradict(store, first, second):
+    done = store.run("store.py", "contradict", "--id", first, "--id", second,
+                     "--reason", "they disagree")
+    assert done.returncode == 0, done.stderr[-800:]
+
+
+def _disputes(store, memory_id):
+    """The contradiction edges of one row, as (source, target) pairs."""
+    return {(r["src_id"], r["dst_id"]) for r in store.sql(
+        "SELECT src_id, dst_id FROM memory_link WHERE relation='contradicts' "
+        "AND ? IN (src_id, dst_id)", (memory_id,))}
+
+
+def test_renew_carries_an_incoming_dispute():
+    """An import can leave a dispute with one direction; recall reads both."""
+    with _store() as source, _store() as target:
+        old_id, _ = source.add_state(FACT, 3)
+        rival, _ = source.add_state("Pears ripen beside copper wire", 20)
+        _contradict(source, old_id, rival)
+        path = source.root / "export.jsonl"
+        done = source.run("store.py", "export-jsonl", "--out", str(path))
+        assert done.returncode == 0, done.stderr[-800:]
+        lines = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            if record.get("id") == old_id:
+                assert record.pop("links"), record
+            lines.append(json.dumps(record))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        done = target.run("store.py", "ingest-jsonl", "--in", str(path))
+        assert done.returncode == 0, done.stderr[-800:]
+        assert _disputes(target, old_id) == {(rival, old_id)}
+
+        def opposing(memory_id):
+            rows = target.json("recall", "--query", FACT, "--namespace", NS, "--json")["results"]
+            assert memory_id in [row["id"] for row in rows], rows
+            return [(row["id"], row["link_of"]) for row in rows if row.get("contested_link")]
+
+        assert opposing(old_id) == [(rival, old_id)]
+        trust = [target.row(i)["trust_score"] for i in (old_id, rival)]
+
+        new_id = target.json("renew", "--id", old_id, "--json")["id"]
+
+        assert opposing(new_id) == [(rival, new_id)]
+        assert _disputes(target, new_id) == {(new_id, rival), (rival, new_id)}
+        assert [target.row(i)["trust_score"] for i in (new_id, rival)] == trust
+
+
+def test_renew_keeps_an_incoming_dispute_unconfirmed():
+    """A dispute that nobody confirmed stays open, and its one charge stays due."""
+    with _store() as store:
+        old_id, _ = store.add_state(FACT, 3)
+        rival, _ = store.add_state("Pears ripen beside copper wire", 20)
+        _contradict(store, old_id, rival)
+        store.sql("DELETE FROM memory_link WHERE src_id=?", (old_id,))
+        store.sql("UPDATE contradiction_authority SET state='pending'")
+        store.sql("UPDATE memory SET trust_score=1.0")
+
+        new_id = store.json("renew", "--id", old_id, "--json")["id"]
+
+        assert _disputes(store, new_id) == {(new_id, rival), (rival, new_id)}
+        states = [r["state"] for r in store.sql(
+            "SELECT state FROM contradiction_authority WHERE ? IN (a, b)", (new_id,))]
+        assert states == ["pending"], states
+        assert [store.row(i)["trust_score"] for i in (new_id, rival)] == [1.0, 1.0]
+        _contradict(store, new_id, rival)
+        assert [store.row(i)["trust_score"] for i in (new_id, rival)] == [0.9, 0.9]
+
+
+def test_renew_after_a_namespace_map():
+    """A map can move one end of a dispute; that must not block a renewal."""
+    with _store() as store:
+        store.env["ZMEM_BACKUP_DIR"] = str(store.root / "backups")
+        old_id, _ = store.add_state(FACT, -2)
+        near, _ = store.add_state("Pears ripen beside copper wire", 20)
+        moved, _ = store.add_state("Kettles need a dry shelf", 20,
+                                   "--source-ref", "db:a12-moved:1")
+        text, _ = store.add_state("Slate roofs last for a century", 20,
+                                  "--source-ref", "db:a12-moved:2")
+        for rival in (near, moved, text):
+            _contradict(store, old_id, rival)
+        trust = store.row(old_id)["trust_score"]
+        namespaces = store.root / "map.yaml"
+        namespaces.write_text('"db:a12-moved": "host:a12-elsewhere"\n', encoding="utf-8")
+        done = store.run("store.py", "rekey-namespace", "--map", str(namespaces), "--confirm")
+        assert done.returncode == 0, done.stderr[-800:]
+        assert store.row(moved)["namespace"] == "host:a12-elsewhere"
+        assert len(_disputes(store, old_id)) == 6
+
+        # The end that moved. Without --json the notice goes to stderr.
+        done = store.run("store.py", "renew", "--id", text, "--inject-until",
+                         future_timestamp(days=200))
+        assert done.returncode == 0, (done.stdout, done.stderr[-800:])
+        assert "not carried" in done.stderr and old_id in done.stderr, done.stderr[-800:]
+
+        # The end that stayed.
+        renewed = store.json("renew", "--id", old_id, "--json")
+        notices = [w for w in renewed["warnings"] if w["type"] == "contradiction_not_carried"]
+        assert [w["memory"] for w in notices] == [moved], renewed
+        assert moved in notices[0]["message"], notices
+        # The other dispute, and the trust that they all cost, are carried.
+        assert _disputes(store, renewed["id"]) == {
+            (renewed["id"], near), (near, renewed["id"])}
+        assert store.row(renewed["id"])["trust_score"] == trust
+
+
+def test_renew_keeps_the_exposure_history():
+    """`consolidate --prune` must not take a renewed fact for an unused one."""
+    with _store() as store:
+        old_id, _ = store.add_state(FACT, -2)
+        used = {"retrieval_count": 2, "surfaced_count": 5,
+                "last_retrieved": future_timestamp(days=-9),
+                "last_surfaced": future_timestamp(days=-8)}
+        store.sql("UPDATE memory SET signal='none', confidence=0.2, retrieval_count=?, "
+                  "surfaced_count=?, last_retrieved=?, last_surfaced=? WHERE id=?",
+                  (*used.values(), old_id))
+
+        new_id = store.json("renew", "--id", old_id, "--json")["id"]
+
+        row = store.row(new_id)
+        kept = {field: row[field] for field in used}
+        unused, _ = store.add_state("Slate roofs last for a century", 20)
+        # The prune window has passed since the renewal.
+        store.sql("UPDATE memory SET signal='none', confidence=0.2, ingestion_ts=? "
+                  "WHERE superseded_at IS NULL", (future_timestamp(days=-100),))
+        done = store.run("store.py", "consolidate", "--prune", "--namespace", NS)
+        assert done.returncode == 0, done.stderr[-800:]
+        assert store.row(unused)["superseded_at"], done.stdout[-800:]
+        assert store.row(new_id)["superseded_at"] is None, done.stdout[-800:]
+        assert kept == used, kept
+
+
 def test_renew_refusals_change_nothing():
     """Wrong type, dead rows, unknown rows and bad dates are refused."""
     with _store() as store:
