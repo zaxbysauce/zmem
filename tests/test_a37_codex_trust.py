@@ -6,6 +6,7 @@ source is the hooks file path (openai/codex ``hook_key`` and
 ``plugin_hook_key_source``).
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -238,6 +239,58 @@ def test_hooks_file_counts_when_no_listed_plugin_is_enabled(tmp_path):
 def test_other_plugins_listed_keeps_the_source_rule(tmp_path):
     check = _check(tmp_path, _all(PLUGIN_SOURCE), plugins={"other@mk": ON})
     assert check["status"] == "pass", check
+
+
+def _cache(tmp_path, marketplace):
+    (tmp_path / ".codex" / "plugins" / "cache" / marketplace / "zmem" / "1.0.0"
+     ).mkdir(parents=True)
+
+
+def test_a_path_that_differs_in_case_is_another_file(tmp_path):
+    hooks_file = tmp_path / "Repo" / "hooks" / "hooks.codex.json"
+    hooks_file.parent.mkdir(parents=True)
+    hooks_file.write_bytes(MANIFEST.read_bytes())
+    other = tmp_path / "repo" / "hooks" / "hooks.codex.json"
+    check = _check(tmp_path / "home", _all(str(other)), tmp_path / "Repo")
+    # Only Windows treats the two spellings as the same file.
+    same_file = os.path.normcase("A") != "A"
+    assert check["status"] == ("pass" if same_file else "warn"), check
+    assert check["details"]["missing"] == ([] if same_file else BOTH), check
+
+
+@pytest.mark.parametrize("plugins", [{"zmem@old": ON}, {"zmem@old": OFF}, None])
+def test_an_installed_plugin_that_is_not_listed_needs_approval(tmp_path, plugins):
+    _cache(tmp_path, "new")
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["status"] == "warn", check
+    assert check["details"]["missing"] == BOTH, check
+    assert "to approve or enable: zmem@new)" in check["summary"], check
+    state = {**_all(OLD_SOURCE), **_all(NEW_SOURCE)}
+    assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
+
+
+@pytest.mark.parametrize("plugins", [
+    {"zmem@old": ON, "zmem@new": OFF},
+    {"zmem@old": ON, "_default": OFF},
+])
+def test_an_installed_plugin_that_is_off_is_not_required(tmp_path, plugins):
+    _cache(tmp_path, "new")
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["status"] == "pass", check
+
+
+def test_an_unreadable_plugin_cache_is_not_a_pass(tmp_path, monkeypatch):
+    real = os.listdir
+
+    def deny(path="."):
+        if Path(path).name == "cache":
+            raise PermissionError("denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", deny)
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins={"zmem@old": ON})
+    assert check["status"] == "warn", check
+    assert "plugin cache" in check["summary"], check
 
 
 if __name__ == "__main__":

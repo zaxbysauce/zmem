@@ -14,6 +14,7 @@ import _store_guard  # noqa: F401
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import doctor  # noqa: E402
+from storelib import capture_backlog, capture_write  # noqa: E402
 
 PREFIX = "capture_backlog_receipt:"
 # 80% of the 4096 legacy limit is 3276.8.
@@ -103,6 +104,106 @@ def test_doctor_report_includes_the_check(tmp_path):
     report = json.loads(result.stdout)
     checks = [c for c in report["checks"] if c["id"] == "capture-receipts"]
     assert [c["status"] for c in checks] == ["warn"], (checks, result.stderr)
+
+
+def _enqueue(path, ids):
+    """Queue captures the way the product does."""
+    conn = sqlite3.connect(path)
+    try:
+        for item in ids:
+            capture_backlog.enqueue(conn, item, {"content": item})
+    finally:
+        conn.close()
+
+
+def _tree(root):
+    return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+@pytest.fixture
+def small_limit(monkeypatch):
+    monkeypatch.setattr(capture_write, "MAX_LEGACY_RECEIPTS", 10)
+
+
+def test_queued_captures_count_against_the_limit(tmp_path, small_limit):
+    ids = _legacy_ids(8)
+    path = _store(tmp_path, ids[:5])
+    _enqueue(path, ids[5:7])
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "pass", check
+    assert check["details"]["legacy_reserved"] == 2, check
+    _enqueue(path, ids[7:])
+    before = _tree(tmp_path)
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "warn", check
+    assert "reserve 3" in check["summary"], check
+    assert check["details"]["legacy_count"] == 5, check
+    assert _tree(tmp_path) == before
+
+
+def test_queue_is_found_while_a_writer_holds_the_store(tmp_path, small_limit):
+    ids = _legacy_ids(8)
+    path = _store(tmp_path, ids[:5], wal=True)
+    _enqueue(path, ids[5:])
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute("INSERT INTO meta VALUES ('other', '1')")
+        writer.commit()
+        assert Path(str(path) + "-wal").stat().st_size
+        check = doctor._check_capture_receipts(path)
+    finally:
+        writer.close()
+    assert check["status"] == "warn", check
+    assert check["details"]["legacy_reserved"] == 3, check
+
+
+def test_queued_captures_that_need_no_new_slot(tmp_path, small_limit):
+    ids = _legacy_ids(7)
+    path = _store(tmp_path, ids)
+    stamped = [f"01900000-0000-7000-8000-{i:012x}" for i in range(3)]
+    # The first queued capture already has its receipt.
+    _enqueue(path, [ids[0], *stamped])
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "pass", check
+    assert check["details"]["legacy_reserved"] == 0, check
+
+
+@pytest.mark.parametrize("damage", ["garbage", "missing"])
+def test_an_unreadable_queue_is_not_a_pass(tmp_path, small_limit, damage):
+    path = _store(tmp_path)
+    _enqueue(path, _legacy_ids(1))
+    queue, = tmp_path.glob(".capture-backlog-*/queue.sqlite3")
+    if damage == "garbage":
+        queue.write_bytes(b"not a database" * 100)
+    else:
+        queue.unlink()
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "warn", check
+    assert "could not be counted" in check["summary"], check
+
+
+def test_a_queue_that_was_never_ready_holds_nothing(tmp_path):
+    path = _store(tmp_path)
+    _enqueue(path, _legacy_ids(1))
+    directory, = tmp_path.glob(".capture-backlog-*")
+    for name in ("queue.ready", "queue.sqlite3"):
+        (directory / name).unlink()
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "pass", check
+
+
+@pytest.mark.parametrize("stored,queued,refused", [(8, 0, False), (10, 0, True),
+                                                   (7, 3, True)])
+def test_the_warning_says_when_captures_are_refused(tmp_path, small_limit,
+                                                    stored, queued, refused):
+    ids = _legacy_ids(stored + queued)
+    path = _store(tmp_path, ids[:stored])
+    _enqueue(path, ids[stored:])
+    check = doctor._check_capture_receipts(path)
+    assert check["status"] == "warn", check
+    assert ("are refused now" in check["summary"]) is refused, check
+    assert ("will be refused once the limit is reached"
+            in check["summary"]) is not refused, check
 
 
 if __name__ == "__main__":
