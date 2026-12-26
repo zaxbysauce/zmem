@@ -23,9 +23,9 @@ Design rules (zmem invariants):
   - The queue is a local plaintext file like the store; the write-time secret
     scan is ADVISORY only (never blocks; redacts in `auto`, annotates
     `secret_warning` in `manual`).
-  - Every operation is fail-open: a corrupt/missing file loads as [], a write
-    failure is swallowed, an unwritable/refused location disables the queue with
-    a single stderr line rather than raising.
+  - Reads are fail-open: a corrupt/unreadable/missing file loads as []. Writes
+    never rest on that answer (issue #717): an unreadable file is left alone and
+    a corrupt one is moved aside before a new queue starts.
 
 This module is named `correction_queue` (NOT `queue`) specifically to avoid
 shadowing Python's stdlib `queue` module. The secret pattern registry lives
@@ -71,6 +71,9 @@ QUEUE_DIR_NAME = "queue"
 
 # Namespace filename suffix.
 QUEUE_EXTENSION = ".json"
+
+# Bound on the per-namespace record of reviewed auto-retain ids (issue #719).
+HANDLED_IDS_MAX = 1000
 
 # Item schema version, so the consumer (closeout) can branch if the shape ever
 # changes without silently mis-reading an old file.
@@ -261,18 +264,45 @@ def _harden(path: Path) -> None:
         pass
 
 
-def _load_raw(path: Path) -> List[dict]:
-    """Read + parse a queue file. Fail-open: missing/corrupt/non-list -> []."""
+def _read_list(path: Path) -> list:
+    """Read a JSON list. Missing -> []; unreadable raises OSError; bytes that
+    are not a JSON list raise ValueError."""
     try:
-        if not path.exists():
-            return []
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, list):
-            return []
-        return data
-    except Exception:
+    except FileNotFoundError:
         return []
+    if not isinstance(data, list):
+        raise ValueError("not a JSON list")
+    return data
+
+
+class QueueReadError(OSError):
+    """A queue or record file exists but its bytes cannot be read."""
+
+
+def _load_for_write(path: Path) -> list:
+    """Read ahead of a write (caller holds queue_lock). A corrupt file is kept
+    under another name; raises OSError when the bytes cannot be read or moved."""
+    try:
+        return _read_list(path)
+    except (ValueError, RecursionError):  # RecursionError: very deep JSON
+        pass
+    except OSError as exc:
+        raise QueueReadError(str(exc)) from exc
+    kept = path.with_name(path.name + ".corrupt-" + uuid.uuid4().hex)
+    os.replace(str(path), str(kept))
+    _harden(kept)
+    import sys
+    print("zmem: corrupt queue file kept as %s" % kept.name, file=sys.stderr)
+    return []
+
+
+def _corrupt_copies(path: Path) -> List[Path]:
+    """The copies _load_for_write set aside for exactly this file."""
+    prefix = path.name + ".corrupt-"
+    return [p for p in path.parent.glob(prefix + "*")
+            if re.fullmatch(r"[0-9a-f]{32}", p.name[len(prefix):])]
 
 
 def _now_epoch() -> float:
@@ -313,14 +343,96 @@ def _flag_stale(items: List[dict], now: float | None = None) -> List[dict]:
     return items
 
 
-def load_queue(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:
+def load_queue(namespace: str, queue_dir: Optional[Path] = None,
+               report: Optional[dict] = None) -> List[dict]:
     """Load a namespace's queue items (stale-flagged). Fail-open: missing/corrupt
-    -> []."""
+    -> []. `report` receives what that hides, from the same read: `unreadable`
+    (name of a queue file that cannot be read) and `kept` (names of the damaged
+    copies kept aside); file names, never content. Read-only: never write a
+    queue back from this answer."""
     path = queue_path_for(namespace, queue_dir)
-    items = _load_raw(path)
+    try:
+        items = _read_list(path)
+    except Exception:
+        items = []
+        if report is not None:
+            report["unreadable"] = path.name
+    if report is not None:
+        try:
+            report["kept"] = sorted(
+                p.name for p in _corrupt_copies(path)
+                + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
+        except OSError:
+            pass
     # Defensive: only dict items are valid queue entries.
     items = [it for it in items if isinstance(it, dict)]
     return _flag_stale(items)
+
+
+def load_queue_for_write(namespace: str, queue_dir: Optional[Path] = None) -> List[dict]:
+    """load_queue for a caller that will write (holds queue_lock): raises
+    OSError instead of reading an unreadable queue as empty."""
+    items = _load_for_write(queue_path_for(namespace, queue_dir))
+    return _flag_stale([it for it in items if isinstance(it, dict)])
+
+
+def refresh_queued_locked(namespace: str, newer: dict,
+                          queue_dir: Optional[Path] = None) -> bool:
+    """Bring queued group items up to date (caller holds queue_lock). Only
+    items still queued change, so a reviewed one stays gone, and a smaller
+    count (a shorter transcript window) never replaces a larger one."""
+    try:
+        items = load_queue_for_write(namespace, queue_dir)
+    except OSError:
+        return False
+    changed = False
+    for item in items:
+        update = newer.get(item.get("id"))
+        if not update or update["occurrences"] < item.get("occurrences", 0):
+            continue
+        for key in ("occurrences", "review_priority", "evidence_ids"):
+            if item.get(key) != update[key]:
+                item[key] = update[key]
+                changed = True
+    return not changed or _atomic_write(
+        queue_path_for(namespace, queue_dir), items)
+
+
+def _handled_path_for(namespace: str, queue_dir: Optional[Path] = None) -> Path:
+    return queue_path_for(namespace, queue_dir).with_suffix(".handled")
+
+
+def load_handled_ids(namespace: str, queue_dir: Optional[Path] = None) -> set:
+    """Ids of auto-retain candidates already reviewed (caller holds queue_lock).
+    Raises OSError when the record cannot be read."""
+    ids = _load_for_write(_handled_path_for(namespace, queue_dir))
+    return {i for i in ids if isinstance(i, str)}
+
+
+def _record_handled(namespace: str, items: List[dict],
+                    queue_dir: Optional[Path] = None) -> Optional[list]:
+    """Remember the auto-retain ids among `items` (they carry retain_hash), so
+    a later run over the same evidence does not queue them again. Returns the
+    record as it was, or None when nothing changed. Raises OSError on
+    failure."""
+    new = [it["id"] for it in items
+           if it.get("retain_hash") and isinstance(it.get("id"), str)]
+    if not new:
+        return None
+    path = _handled_path_for(namespace, queue_dir)
+    before = _load_for_write(path)
+    kept = [i for i in before if i not in new]
+    if not _atomic_write(path, (kept + new)[-HANDLED_IDS_MAX:]):
+        raise OSError("handled-id record write failed")
+    return before
+
+
+def _undo_handled(namespace: str, before: Optional[list],
+                  queue_dir: Optional[Path] = None) -> None:
+    """Put the record back after a clear that left its items queued: they are
+    not reviewed, and older ids must not be evicted for them. Best effort."""
+    if before is not None:
+        _atomic_write(_handled_path_for(namespace, queue_dir), before)
 
 
 def _atomic_write(path: Path, items: List[dict]) -> bool:
@@ -388,7 +500,10 @@ def _append_queue_locked(namespace: str, item: dict, queue_dir: Optional[Path] =
     """Admit under queue_lock; protect explicit instructions from eviction."""
     if not isinstance(item.get("id"), str) or not item["id"]:
         return {"ok": False, "retryable": True, "reason": "identity_unavailable"}
-    items = load_queue(namespace, queue_dir)
+    try:
+        items = load_queue_for_write(namespace, queue_dir)
+    except Exception:
+        return {"ok": False, "retryable": True, "reason": "queue_unreadable"}
     key = item.get("dedup_key")
     if key:
         for existing in items:
@@ -445,25 +560,47 @@ def _clear_queue_locked(
     ids: Optional[list] = None,
     drop_stale: bool = False,
     queue_dir: Optional[Path] = None,
+    deleted_corrupt: Optional[list] = None,
 ) -> int:
     """Remove items from a namespace's queue. Returns the number removed.
     - ids set  -> remove items whose `id` is in ids.
     - drop_stale True -> also remove stale items with confidence < 0.6
       (low-confidence manual candidates past their decay window).
-    - ids None and not drop_stale -> clear the whole queue (removes the file).
-    Writes are atomic. An unsuccessful write raises OSError."""
+    - ids None and not drop_stale -> clear the whole queue: removes the file,
+      corrupt or not, and the corrupt copies set aside earlier. Their names are
+      appended to `deleted_corrupt` as each one goes, so after an OSError it
+      says what is already gone; the queue itself goes last.
+    Writes are atomic. An unsuccessful read or write raises OSError."""
     if ids is None and not drop_stale:
-        path = queue_path_for(namespace, queue_dir)
         # Count what is being removed for a symmetric API (whole-queue clear
         # returns the number of items cleared, like the id/stale path).
-        before = len([it for it in _load_raw(path) if isinstance(it, dict)])
-        path.unlink(missing_ok=True)
-        return before
+        path = queue_path_for(namespace, queue_dir)
+        corrupt = False
+        try:
+            before = [it for it in _read_list(path) if isinstance(it, dict)]
+        except (ValueError, RecursionError):
+            before, corrupt = [], True
+        except OSError as exc:
+            raise QueueReadError(str(exc)) from exc
+        reviewed = _record_handled(namespace, before, queue_dir)
+        try:
+            # An explicit clear really deletes the text, earlier copies
+            # included; listed here because _record_handled can set one aside.
+            doomed = (_corrupt_copies(path)
+                      + _corrupt_copies(_handled_path_for(namespace, queue_dir)))
+            for target in doomed + [path]:
+                target.unlink(missing_ok=True)
+                if deleted_corrupt is not None and (corrupt or target != path):
+                    deleted_corrupt.append(target.name)
+        except OSError:
+            _undo_handled(namespace, reviewed, queue_dir)
+            raise
+        return len(before)
 
-    items = load_queue(namespace, queue_dir)
+    items = load_queue_for_write(namespace, queue_dir)
     id_set = set(ids or [])
     kept = []
-    removed = 0
+    removed = []
     for it in items:
         drop_by_id = id_set and it.get("id") in id_set
         drop_by_stale = (
@@ -472,21 +609,27 @@ def _clear_queue_locked(
             and (it.get("confidence") if isinstance(it.get("confidence"), (int, float)) else 0) < 0.6
         )
         if drop_by_id or drop_by_stale:
-            removed += 1
+            removed.append(it)
         else:
             kept.append(it)
-    if removed and not _atomic_write(queue_path_for(namespace, queue_dir), kept):
-        raise OSError("queue update failed; no items removed")
-    return removed
+    if removed:
+        # Record first: a failure here leaves the items queued.
+        reviewed = _record_handled(namespace, removed, queue_dir)
+        if not _atomic_write(queue_path_for(namespace, queue_dir), kept):
+            _undo_handled(namespace, reviewed, queue_dir)
+            raise OSError("queue update failed; no items removed")
+    return len(removed)
 
 
 def clear_queue(namespace: str, ids: Optional[list] = None, drop_stale: bool = False,
-                queue_dir: Optional[Path] = None) -> int:
+                queue_dir: Optional[Path] = None,
+                deleted_corrupt: Optional[list] = None) -> int:
     """Remove queue items while holding the same lock used by admissions."""
     with queue_lock(namespace, queue_dir) as acquired:
         if not acquired:
             raise TimeoutError("queue lock held; retry clearing the queue")
-        return _clear_queue_locked(namespace, ids, drop_stale, queue_dir)
+        return _clear_queue_locked(namespace, ids, drop_stale, queue_dir,
+                                   deleted_corrupt)
 
 
 # ---------------------------------------------------------------------------

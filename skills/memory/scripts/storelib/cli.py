@@ -60,7 +60,8 @@ from storelib.recall import (_reembed, cross_project_surface_enabled,
                              recall_memory, recent_memory, stats)
 from storelib import fts_maintenance
 from storelib.retain import (RETAIN_HOSTS, _retention_enabled,
-                             extract_candidates, normalize_host_payload,
+                             extract_candidates, is_evidence_row,
+                             normalize_host_payload,
                              write_candidates)
 from storelib.inject import (INJECTION_LANES, INJECTION_MOMENTS,
                              _injection_data_dir, inject_recent_floor,
@@ -7410,7 +7411,7 @@ def main():
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
 
-    def _retain_result(count: int, ok: bool) -> None:
+    def _retain_result(count: int, ok: bool, reason: str = "") -> None:
         """Emit the single stdout line both retention verbs return.
 
         ``ok`` is what separates "the gate is off / nothing new to retain"
@@ -7418,7 +7419,9 @@ def main():
         Without it the hook lanes and the Hermes checkpoint v2 caller saw
         empty stdout for every failure and could not tell them apart.
         """
-        _retain_out('{"count":%d,"ok":%s}\n' % (count, "true" if ok else "false"))
+        _retain_out('{"count":%d,"ok":%s%s}\n' % (
+            count, "true" if ok else "false",
+            ',"reason":"%s"' % reason if reason else ""))
 
     def _retain_now_ts() -> str:
         """Current UTC instant in the canonical ``...THH:MM:SSZ`` shape."""
@@ -7565,12 +7568,17 @@ def main():
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
+            if not any(is_evidence_row(row) for row in rows):
+                # Issue #718: "nothing could be read" is not "nothing found".
+                _retain_err("[zmem] retain: no readable records\n")
+                _retain_result(0, True, "no_readable_records")
+                sys.exit(0)
             candidates = extract_candidates(rows)
             if args.dry_run:
                 _retain_result(len(candidates), True)
                 sys.exit(0)
             total = len(candidates)
-            _appended, landed, deferred = write_candidates(
+            _appended, landed, deferred, reviewed = write_candidates(
                 candidates, namespace=args.namespace)
             if deferred:
                 # Ordinary contention: another writer holds this namespace.
@@ -7580,8 +7588,9 @@ def main():
                 # benign contention into a checkpoint-v2 host abort.
                 _retain_err(
                     "[zmem] retain: queue busy, deferred to the next run\n")
-                _retain_result(0, True)
+                _retain_result(0, True, "queue_busy")
                 sys.exit(0)
+            total -= reviewed
             if landed < total:
                 _retain_err(
                     "[zmem] retain: queue write failed; written=%d; total=%d\n"
