@@ -582,15 +582,23 @@ def _with_expired_total(principal: str, env,
                         result: Optional[dict[str, Any]],
                         flushed_ids: Optional[set] = None
                         ) -> Optional[dict[str, Any]]:
-    """Attach the additive ``expired_total`` key (issue #703, PC-4) to a
-    flush result: the durable expiry count after the staged-row
-    exclusion, computed against the pending state the flush OBSERVED
-    (``flushed_ids``) — a staged row the flush commits has recovered and
-    must not be counted expired. ``None`` (nothing was flushed) stays
-    None — the additive key never reshapes the no-flush return the
-    broker reads."""
+    """Return the flush result with the additive ``expired_total`` key
+    attached (issue #703, PC-4): the durable expiry count after the
+    staged-row exclusion, computed against the pending state the flush
+    OBSERVED (``flushed_ids``) — a staged row the flush commits has
+    recovered and must not be counted expired. ``None`` (nothing was
+    flushed) stays None — the additive key never reshapes the no-flush
+    return the broker reads.
+
+    The key rides a COPY: ``result`` is the hub transport's own answer,
+    whose fail-closed envelope (``{"ok": False, "reason":
+    "hub-unreachable"}``) is a pinned transport contract — mutating that
+    object in place would leak the additive key into every holder of the
+    same dict (the t14 reconnect probes observe the transport answer
+    verbatim)."""
     if isinstance(result, dict):
-        result["expired_total"] = _expired_total(principal, env, flushed_ids)
+        return {**result,
+                "expired_total": _expired_total(principal, env, flushed_ids)}
     return result
 
 
