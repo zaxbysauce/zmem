@@ -445,7 +445,9 @@ only a replay. `procedure_retirement_error` means the change committed but an
 installed procedure built on it may still be active; `ops-flush --local`
 prints it, and a remote client keeps it in the entry's `receipt` in
 `queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
-on the hub). The value `edited skill kept active: <name>` means a user edited
+on the hub). A replayed `add` or `capture` finishes a pending retirement but
+does not add this field. The value `edited skill kept active: <name>` means a
+user edited
 that installed skill, so it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub
 actually assigned (within the same batch; a dependency committed by an

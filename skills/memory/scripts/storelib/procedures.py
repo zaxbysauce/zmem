@@ -1060,7 +1060,8 @@ def _reconcile_each(conn: sqlite3.Connection, ids) -> dict[str, list[str]]:
             continue
         for key in result:
             result[key].extend(item[key])
-    for name in kept_active_skills(conn, result):
+    result["kept"] = kept_active_skills(conn, result)
+    for name in result["kept"]:
         print(f"[zmem] edited skill kept active: {name}", file=sys.stderr)
     return result
 
@@ -1099,4 +1100,6 @@ def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, li
     ids = conn.execute(
         "SELECT DISTINCT procedure_id FROM procedure_installation ORDER BY procedure_id"
     ).fetchall()
-    return _reconcile_each(conn, ids)
+    result = _reconcile_each(conn, ids)
+    result.pop("kept")  # operator output keeps its three keys
+    return result

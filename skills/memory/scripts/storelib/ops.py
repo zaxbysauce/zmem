@@ -21,7 +21,8 @@ revision 2 in the trace):
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
   changes no memory (frozen C2 pins the store bytes unchanged on the
   all-duplicate path). It may finish retiring a stale installed procedure
-  that the first delivery left behind (#726).
+  that the first delivery left behind (#726). Only a replayed mutating kind
+  reports on that retirement.
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
@@ -590,13 +591,16 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     receipts: list[dict[str, Any]] = []
     canonical: dict[str, str] = {}
     committed_ids: set[str] = set()
-    # Source id -> receipts of the ops that changed it (#726).
+    # Memory id to reconcile -> receipts that report on it (#726).
     changed_sources: dict[str, list[dict[str, Any]]] = {}
 
-    def _source_changed(receipt: dict[str, Any], *memory_ids: Any) -> None:
+    def _source_changed(receipt: Optional[dict[str, Any]],
+                        *memory_ids: Any) -> None:
         for memory_id in set(memory_ids):
             if memory_id:
-                changed_sources.setdefault(memory_id, []).append(receipt)
+                reporting = changed_sources.setdefault(memory_id, [])
+                if receipt is not None:
+                    reporting.append(receipt)
 
     # The #172 observation gate is re-read by allowed_types() on every
     # call (~428 us); one read per batch is enough — a gate change still
@@ -673,7 +677,11 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                             effective,
                             _target_namespace(conn, recorded) or ""):
                         recorded = None
-                    _source_changed(receipt, target, recorded)
+                    # The ledger cannot tell a folding add from a fresh one,
+                    # so both reconcile, but neither reports.
+                    _source_changed(
+                        receipt if kind in _MUTATING_KINDS else None,
+                        target, recorded)
                 if row["canonical_id"]:
                     canonical[op_id] = row["canonical_id"]
                 committed_ids.add(op_id)
@@ -1015,12 +1023,14 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     if own_transaction and changed_sources:
         from storelib import procedures
 
+        # One receipt can cover several memories (a fold), keyed by id().
+        kept_names: dict[int, list[str]] = {}
         for memory_id in sorted(changed_sources):
             kept: list[str] = []
             try:
                 result = procedures.reconcile_for_memory(conn, memory_id)
                 failed = result["failed"]
-                kept = procedures.kept_active_skills(conn, result)
+                kept = result.get("kept", [])
             except Exception as exc:  # noqa: BLE001 - the batch is committed
                 failed = [str(exc)]
             for failure in failed:
@@ -1035,9 +1045,12 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     receipt["procedure_retirement_error"] = (
                         "procedure_retirement_incomplete")
                 elif kept:
-                    receipt.setdefault(
-                        "procedure_retirement_error",
-                        "edited skill kept active: " + ", ".join(kept))
+                    names = kept_names.setdefault(id(receipt), [])
+                    names.extend(n for n in kept if n not in names)
+                    if (receipt.get("procedure_retirement_error")
+                            != "procedure_retirement_incomplete"):
+                        receipt["procedure_retirement_error"] = (
+                            "edited skill kept active: " + ", ".join(names))
 
     return {"ok": True, "receipts": receipts}
 

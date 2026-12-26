@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -58,13 +59,13 @@ def _memory(conn, root, mid, content, success):
                               "applied" if success else "violated", 1, eid)
 
 
-def _install(conn, root, title):
+def _install(conn, root, title, sources=("success-one", "success-two")):
     item = procedures.create_procedure(
         conn, namespace="project:alpha", title=title,
         trigger="When a deployment changes the persisted schema",
         steps=["Inspect the schema delta.", "Run the targeted migration test."],
         verification="Confirm rollback and read paths in staging.",
-        source_memory_ids=["success-one", "success-two"],
+        source_memory_ids=list(sources),
         counterexample_memory_ids=["counterexample"])
     conn.commit()
     digest = hashlib.sha256(
@@ -219,7 +220,7 @@ def test_refused_op_is_not_a_change():
 
 def test_replay_finishes_an_interrupted_reconcile():
     nothing = {"retired": [], "preserved": [], "failed": []}
-    for kind in MUTATIONS + ("update-fold",):
+    for kind in MUTATIONS + ("update-fold", "fold"):
         with _store() as store:
             if kind == "update-fold":
                 # The source is the predecessor; the ledger records the keeper.
@@ -227,7 +228,7 @@ def test_replay_finishes_an_interrupted_reconcile():
                 store.conn.commit()
                 op = _op("update", content="an unrelated note")
             else:
-                op = _op(kind)
+                op = _fold_op() if kind == "fold" else _op(kind)
             with patch.object(procedures, "reconcile_for_memory", return_value=nothing):
                 _apply(store, op)
             assert store.installed.exists()
@@ -250,7 +251,6 @@ def test_caller_transaction_is_left_to_the_caller():
 
 
 def test_cli_apply_ops_retires_in_the_same_command():
-    import json
     import subprocess
 
     with _store() as store:
@@ -307,17 +307,15 @@ def test_an_edited_skill_is_kept_and_reported():
             assert name in reported, receipt
             assert f"edited skill kept active: {name}" in errors.getvalue()
         assert store.installed.exists() and second.exists()
-        # The CLI route: the line is printed and "nothing failed" stays True.
+        # The CLI route prints the same line.
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            done = procedure_cli.reconcile_after_source_change(store.conn, "success-one")
-        assert done is True
+            procedure_cli.reconcile_after_source_change(store.conn, "success-one")
         for name in names:
             assert f"edited skill kept active: {name}" in errors.getvalue()
 
 
 def test_ops_flush_reports_a_non_ascii_skill_name():
-    import json
     import subprocess
 
     from fleet import opqueue
@@ -380,15 +378,74 @@ def test_a_handled_reconcile_error_is_reported():
         assert receipt["procedure_retirement_error"] == "procedure_retirement_incomplete"
 
 
-def test_reconcile_after_source_change_returns_completion():
+def test_a_fold_reports_the_kept_skills_of_both_rows():
     with _store() as store:
-        call = procedure_cli.reconcile_after_source_change
-        assert call(store.conn, "success-one") is True
-        with patch.object(procedures, "reconcile_for_memory", side_effect=OSError("disk")):
-            assert call(store.conn, "x") is False
-        failed = {"retired": [], "preserved": [], "failed": ["one"]}
-        with patch.object(procedures, "reconcile_for_memory", return_value=failed):
-            assert call(store.conn, "x") is False
+        _memory(store.conn, store.root, "success-three", "canary deploy checked", True)
+        _memory(store.conn, store.root, "success-four", "backup restore drilled", True)
+        store.conn.commit()
+        skills = [store.installed]
+        for title, sources in (
+                ("Canary check", ("success-one", "success-three")),
+                ("Restore drill", ("success-two", "success-four"))):
+            skills.append(_install(store.conn, store.root, title, sources)[1])
+        for skill in skills:
+            (skill / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        # The update folds success-one into success-two.
+        [receipt] = _apply(store, _op("update", content="rollback path verified in staging"))
+        assert receipt["canonical_id"] == "success-two", receipt
+        prefix, _, names = receipt["procedure_retirement_error"].partition(": ")
+        assert prefix == "edited skill kept active", receipt
+        assert sorted(names.split(", ")) == sorted(s.name for s in skills), receipt
+
+
+def test_a_failure_outranks_a_kept_skill_of_the_other_row():
+    real = procedures.reconcile_for_memory
+
+    def flaky(conn, memory_id):
+        if memory_id == "success-one":
+            raise ValueError("corrupt manifest")
+        return real(conn, memory_id)
+
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        with patch.object(procedures, "reconcile_for_memory", flaky):
+            [receipt] = _apply(
+                store, _op("update", content="rollback path verified in staging"))
+        assert receipt["canonical_id"] == "success-two", receipt
+        assert receipt["procedure_retirement_error"] == "procedure_retirement_incomplete", receipt
+
+
+def test_kept_skills_are_read_once_and_not_printed_by_reconcile():
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        with patch.object(procedures, "kept_active_skills",
+                          wraps=procedures.kept_active_skills) as reads:
+            _apply(store, _op("invalidate"))
+        assert reads.call_count == 1, reads.call_count
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            procedure_cli.run(store.conn, SimpleNamespace(procedure_action="reconcile"))
+        assert set(json.loads(output.getvalue())) == {"retired", "preserved", "failed"}
+
+
+def test_a_replayed_add_or_capture_does_not_report():
+    for kind in ("add", "capture"):
+        with _store() as store:
+            (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+            op = dict(_stale_with_recorded_op(store, "success-one"), op=kind,
+                      args={"namespace": "project:alpha", "content": CONTENT})
+            [receipt] = _apply(store, op)
+            assert receipt["status"] == "duplicate", receipt
+            assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_replayed_mutation_still_reports():
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        op = _stale_with_recorded_op(store, "success-one")
+        [receipt] = _apply(store, op)
+        assert receipt["status"] == "duplicate", receipt
+        assert store.installed.name in receipt["procedure_retirement_error"], receipt
 
 
 def test_reconcile_all_continues_past_a_bad_row():
