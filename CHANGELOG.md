@@ -424,7 +424,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-<<<<<<< HEAD
 - An expired state fact that is added again with a live expiry is renewed, also
   through `apply-ops`; an expiry that is not applied gives a JSON warning.
   `store.py renew` keeps a true state fact alive, and `doctor.py --expiring`
@@ -435,13 +434,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   row has expired, and no longer refuses a deadline that has passed.
   `apply-ops` receipts name dropped tags or an expiry that was not applied in
   `warning_codes`, and `tokens_used` counts the rendered text (#720, #721, #722).
-=======
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a
   memory of any capture in its scope is ineligible now; export again with a new
   `--snapshot-id`. (#736)
->>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
