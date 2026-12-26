@@ -182,11 +182,12 @@ invalid input is refused before the store is changed.
 is printed before scrubbing. An explicit directory must be an existing local
 directory.
 
-`store.py purge` returns 4 and deletes nothing if it would also delete a row of
-another namespace than the `--id` row that leads to it: an older version or an
-episode summary, in the store or in a backup that `--scrub-backups` covers. The
+`store.py purge` returns 4 and deletes nothing if it would also change another
+namespace than that of the `--id` row that leads there: delete an older version,
+an episode summary or the evidence of an episode, or remove merged text from a
+kept row. This covers the store, and the backups with `--scrub-backups`. The
 message names the ids and the namespaces. An import can make such a link, so
-check the rows. Then add `--allow-cross-namespace` to delete them too.
+check the rows. Then add `--allow-cross-namespace` to purge them too.
 
 Hygiene reports label commands for the shell that can run them. These
 commands read the target row's own content and proof reference from UTF-8

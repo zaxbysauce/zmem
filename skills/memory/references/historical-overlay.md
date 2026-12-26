@@ -2832,8 +2832,9 @@ What one purge does:
   `memory_id`) and every id-keyed side-table row (`memory_link`, both
   endpoints; `memory_entity`, `episode_memory`, `memory_evidence`,
   `belief_head_source`, `belief_head_evidence`);
-- deletes evidence rows and entity/alias rows the purge orphaned (evidence a
-  surviving row still references is kept);
+- deletes evidence rows and entity/alias rows the purge orphaned (evidence that
+  a surviving memory still cites is kept; a link of an episode alone does not
+  keep it, because the excerpt can quote the purged text);
 - **rewrites, deletes, or refuses** derived copies that carry the text:
   consolidation keepers (the `\n\n--- merged from <id> ---\n` block
   is stripped and entities re-linked), belief heads (rebuilt from surviving
@@ -2871,7 +2872,11 @@ What one purge does:
   trade-off;
 - records the ids in the `purged_id` deny-list so `ingest-jsonl` will not
   re-insert them from a peer export (child records referencing a purged id
-  are skipped or blanked, never fatal);
+  are skipped or blanked, never fatal). `purged_at` is the time of the run and
+  what the id was: `memory`, `flagged` (a memory of another namespace) or
+  `evidence`. The id of deleted evidence does not block a memory with the same
+  id. A version before this one wrote only the time, and each of its ids blocks
+  both;
 - if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
@@ -2919,7 +2924,7 @@ the deletes and the byte verification.
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
 still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
-writer, or a row of another namespace would be deleted); **5** residue remains in the store or ledgers — OR transient
+writer, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
 compaction/scrub step failed, a snapshot disappeared, or an installed procedure
 was not retired. The code is that of the first failure, so 6 can hide a later
@@ -2944,17 +2949,44 @@ purge then deletes nothing, changes no backup, and returns 4. The message gives
 the ids, the namespaces and the flag, and `--json` prints `"result": "refused"`
 with the rows in `cross_namespace_rows`. Check the rows before you use the flag.
 
+The `kind` of a row in `cross_namespace_rows` says what the flag allows:
+
+- `deletion`: the row is a memory (an older version or an episode summary), and
+  it is deleted.
+- `merged_text_edit`: the row is kept, but the text that it absorbed from the
+  purged row is removed. A peer can send an unrelated row with an absorbed id.
+  A kept row that was moved to another namespace after the merge needs the flag
+  too, because the absorbed row stays in the old namespace.
+- `evidence_deletion`: the id is an evidence id. Only the purged rows cite the
+  evidence, but an episode of the given namespace has it. The evidence and its
+  episode links are deleted.
+
 - Each `--id` allows only the rows of its own namespace that it leads to. An
   unrelated `--id` of the other namespace does not help. A row that you name
   yourself needs no flag.
 - The stored namespaces are compared exactly, also upper and lower case.
-- With `--scrub-backups`, every snapshot is checked before the live purge. If a
-  snapshot appears later or cannot be read at that time, the scrub checks it
-  again: it does not change the file, and the exit code is 6.
-- A second run does not need the flag for the ids that the first run removed.
-- The flag is about deleted `memory` rows only. Without it, purge can still
-  clear a link to the purged row, remove the merged text of the purged row from
-  a kept row, and rebuild or delete a belief head, in any namespace.
+- With `--scrub-backups`, every snapshot is checked before the live purge.
+- Purge checks the rows again in the transaction that deletes them. If another
+  process moved a row to another namespace after the first check, purge deletes
+  nothing and returns 4. For a snapshot that changed, appeared later or could
+  not be read, the live purge is complete: the scrub does not change that file,
+  and the exit code is 6.
+- A second run does not need the flag for the memory rows that the first run
+  removed. It needs the flag for all other rows of another namespace that a
+  backup links to them, also if the first run had it. An id of the first run that
+  is a row of the store is ignored, unless you name it.
+- If the first run was made by a version that wrote only the time in
+  `purged_at`, purge cannot tell a memory id from an evidence id. The second run
+  then needs the flag for each row that the first run listed, if the same backup
+  does not hold a named row of that run in the same namespace. Check the row: it
+  can be an unrelated memory that has the id of deleted evidence. In the same
+  namespace, purge cannot see the difference and removes such a row from the
+  backup.
+- Without the flag, purge can still do this in any namespace: clear a link to
+  the purged row (also its place in an episode), rebuild or delete a belief head
+  that has the purged row as a source, delete evidence that only purged rows
+  cite and no episode has, scrub the delivery files, and move an installed
+  procedure that cites the purged row out of use.
 
 A purge that touches more than one namespace prints them and the ids before it
 deletes, and `--json` lists them as `namespaces`.

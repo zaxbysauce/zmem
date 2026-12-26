@@ -429,8 +429,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `--allow-cross-namespace`. Without it, purge names the rows of other
   namespaces that it would delete, deletes nothing, changes no backup, and
   returns 4. An imported row can name an unrelated superseded row as its older
-  version. Purge also refuses now, without the flag, if it would delete an
-  episode summary that is in another namespace than the purged row. (#710)
+  version. Purge also refuses now, without the flag, if it would change another
+  namespace than that of the purged row in one of these ways: delete an episode
+  summary, delete the evidence of an episode, or remove merged text from a kept
+  row. `--json` gives the `kind` of each row. The rows are checked again in the
+  transaction that deletes them. (#710)
+- The id of evidence that `purge` deleted no longer blocks the import of a
+  memory with the same id, and a second run no longer treats it as a purged
+  memory. For this, `purged_at` in the deny-list now also says what the id was.
+  Entries from older versions do not say it: a second run can then ask for
+  `--allow-cross-namespace` before it changes a backup. (#710)
 - `purge` no longer fails because a word of the purged text is part of the
   store's own schema text (the SQL with its comments, or a fixed key), if no
   cell holds that word. It reports the word and does not call the store clean. A
