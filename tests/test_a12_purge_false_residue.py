@@ -730,7 +730,8 @@ def test_two_purges_never_share_a_stamp():
             result = box.purge_with_fault(freeze, mid)
             assert result.returncode == 0, result.stderr
         assert box.sql("SELECT purged_at FROM purged_id ORDER BY 1") == [
-            ("2026-01-01T00:00:59Z",), ("2026-01-01T00:01:00Z",)]
+            ("2026-01-01T00:00:59Z memory",),
+            ("2026-01-01T00:01:00Z memory",)]
 
 
 def test_failed_run_still_names_the_rows_that_quote_the_text():

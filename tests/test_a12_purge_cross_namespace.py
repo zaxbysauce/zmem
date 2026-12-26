@@ -211,7 +211,8 @@ def test_json_reports_the_refusal():
             "result": "refused", "reason": "cross_namespace", "exit_code": 4,
             "purged": [], "override_flag": FLAG}, payload
         assert rows == {
-            mid: {"id": mid, "namespace": B, "found_in": "store.sqlite"}
+            mid: {"id": mid, "namespace": B, "kind": "deletion",
+                  "found_in": "store.sqlite"}
             for mid in (victim, summary)}, rows
 
 
