@@ -279,6 +279,14 @@ def test_an_installed_plugin_that_is_off_is_not_required(tmp_path, plugins):
     assert check["status"] == "pass", check
 
 
+def test_the_plugin_default_turns_off_a_plugin_that_is_not_listed(tmp_path):
+    plugins = {"_default": OFF}
+    check = _check(tmp_path, _all(PLUGIN_SOURCE), plugins=plugins)
+    assert check["details"]["missing"] == BOTH, check
+    # A hooks file is not a plugin, so its approval still counts.
+    assert _check(tmp_path, _all(str(MANIFEST)), plugins=plugins)["status"] == "pass"
+
+
 def test_an_unreadable_plugin_cache_is_not_a_pass(tmp_path, monkeypatch):
     real = os.listdir
 

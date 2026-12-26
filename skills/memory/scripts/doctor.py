@@ -3880,7 +3880,7 @@ def _codex_cached_plugins(home: Path) -> set[str]:
 
 
 def _codex_zmem_plugins(cfg, cached: set[str]) -> set[str] | None:
-    """``zmem@*`` ids that Codex can load; None if none is listed or cached.
+    """``zmem@*`` ids that Codex can load; None if the config does not tell.
 
     Codex's rule: an explicit ``enabled``, else ``[plugins._default]``, else on.
     A cached plugin that this config does not list counts too: Codex also
@@ -3895,7 +3895,7 @@ def _codex_zmem_plugins(cfg, cached: set[str]) -> set[str] | None:
               if name.startswith("zmem@") and isinstance(entry, dict)}
     unlisted = cached - listed.keys() if default_on is not False else set()
     if not listed and not unlisted:
-        return None
+        return None if default_on is not False else set()
     return unlisted | {name for name, entry in listed.items()
                        if entry.get("enabled", default_on) is True}
 
