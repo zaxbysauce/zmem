@@ -430,6 +430,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   patterns across runs (#729). Like `retain`, it reports `files_seen`,
   `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
   (#730).
+
+- A damaged or unreadable correction queue is no longer treated as empty and
+  overwritten, DeepSeek auto-retain now receives the turn's records, and
+  reviewed auto-retain candidates are not queued again, unless the record of
+  reviewed candidates is damaged (#717, #718, #719).
+  Visible changes: a repeated-error candidate has a stable id, and any candidate
+  cleared before the upgrade can return once (one still queued then can appear
+  twice); `queue-list` reports a damaged or
+  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
+  copies, but refuses (exit 2) one that cannot be read, and names the copies
+  that it already deleted when it stops part way; an unexpected `queue-clear`
+  failure now exits 2; Codex messages without an id are
+  now read (auto-retain found nothing in real Codex rollouts before).
+  When the project is unknown, auto-retain queues nothing (the Hermes provider
+  still files to its `user:global` default).
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a
