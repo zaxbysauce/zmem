@@ -6913,15 +6913,13 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
     meta_exists = meta_path.is_file()
     if not snap_exists and not meta_exists:
         return ("absent", {})
-    if snap_exists != meta_exists:
+    if not snap_exists:
         return ("incomplete", {})
-    meta: dict = {}
+    meta = None
     try:
         meta = _json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ("corrupt", {})
-    if not isinstance(meta, dict):
-        return ("corrupt", {})
+        pass
     # The sqlite half must actually BE a snapshot: a truncated or foreign
     # file with no memory table is corrupt, never fresh (PRR-020).
     try:
@@ -6929,15 +6927,25 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
         if _snap_conn is None:
             return ("corrupt", {})
         try:
-            _snap_row = _snap_conn.execute(
+            _tables = {row[0] for row in _snap_conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='memory'").fetchone()
+                "AND name IN ('memory', 'snapshot_build')")}
+            if "snapshot_build" in _tables:
+                # Same rule as fleet.snapshot._load: a publish that ended
+                # between its two files leaves the sidecar of another build.
+                embedded = _json.loads(_snap_conn.execute(
+                    "SELECT meta FROM snapshot_build").fetchone()[0])
+                if (not isinstance(meta, dict)
+                        or meta.get("build_id") != embedded["build_id"]):
+                    meta = embedded
         finally:
             _snap_conn.close()
-        if _snap_row is None:
+        if "memory" not in _tables:
             return ("corrupt", {})
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
         return ("corrupt", {})
+    if not isinstance(meta, dict):
+        return ("corrupt" if meta_exists else "incomplete", {})
     issued = meta.get("issued_at")
     expires = meta.get("expires_at")
     if (not isinstance(issued, (int, float)) or isinstance(issued, bool)
@@ -6950,34 +6958,83 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
     return ("valid", meta)
 
 
+def _fleet_refresh_failure(resolved_store: Path,
+                           now: float) -> tuple[str, str, float]:
+    """(reason, detail, age in seconds) of the last failed snapshot refresh,
+    or ("", "", 0.0). The reason is ``unfinished`` while a refresh runs and
+    after one died."""
+
+    def text(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        if not (value.isascii() and value.isprintable()):
+            value = ascii(value)
+        return value[:200]
+
+    marker = resolved_store.parent / "broker" / "refresh-backoff.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        failed_at = float(data["failed_at"])
+        if not math.isfinite(failed_at):
+            return "", "", 0.0
+        # The marker of an older release has only the kind.
+        reason = text(data.get("reason")) or text(data.get("kind"))
+        return (reason or "unknown", text(data.get("detail")),
+                max(0.0, now - failed_at))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return "", "", 0.0
+
+
 def _check_fleet_snapshot_age(resolved_store: Path,
                               now_epoch: float | None = None) -> dict:
     state, meta = _fleet_snapshot_state(resolved_store)
+    now = now_epoch if now_epoch is not None else time.time()
+    failure, detail, failure_age = _fleet_refresh_failure(resolved_store, now)
+    from fleet.snapshot import WORKER_LIMIT_S
+    running = failure == "unfinished" and failure_age <= WORKER_LIMIT_S
+    failed: dict = {}
+    note = ""
+    if failure and not running:
+        failed = {"last_failure": failure,
+                  "last_failure_age_s": int(failure_age)}
+        if detail:
+            failed["last_failure_detail"] = detail
+        note = (f" The last refresh failed {int(failure_age)}s ago: {failure}"
+                + (f" ({detail})." if detail else "."))
+    if state == "absent" and running:
+        return _check("fleet-snapshot-age", "skip",
+                      "No offline snapshot on this machine yet; a refresh "
+                      "is in progress.")
+    if state == "absent" and failure:
+        return _check("fleet-snapshot-age", "warn",
+                      "No offline snapshot on this machine." + note, **failed)
     if state == "absent":
         return _check("fleet-snapshot-age", "skip",
                       "No offline snapshot on this machine yet.")
     if state == "incomplete":
         return _check("fleet-snapshot-age", "warn",
                       "Incomplete snapshot pair (exactly one of "
-                      "snapshot.sqlite / snapshot.meta.json present).")
+                      "snapshot.sqlite / snapshot.meta.json present)."
+                      + note, **failed)
     if state == "corrupt":
         return _check("fleet-snapshot-age", "warn",
                       "snapshot.meta.json is unparseable or carries "
-                      "non-numeric timestamps.")
-    now = now_epoch if now_epoch is not None else time.time()
+                      "non-numeric timestamps." + note, **failed)
     details = {
         "revision": meta.get("snapshot_revision"),
         "age_s": int(now - float(meta["issued_at"])),
         "expires_in_s": int(float(meta["expires_at"]) - now),
+        **failed,
     }
     if state == "expired":
         return _check("fleet-snapshot-age", "warn",
                       f"Offline snapshot expired (revision "
-                      f"{details['revision']}); offline reads are degraded.",
+                      f"{details['revision']}); offline reads are degraded."
+                      + note,
                       **details)
     return _check("fleet-snapshot-age", "pass",
                   f"Offline snapshot fresh (revision {details['revision']}, "
-                  f"{details['age_s']}s old).", **details)
+                  f"{details['age_s']}s old)." + note, **details)
 
 
 def _check_fleet_tier0_local() -> dict:

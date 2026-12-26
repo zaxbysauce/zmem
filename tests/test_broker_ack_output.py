@@ -44,7 +44,7 @@ def _patch_read(monkeypatch, events: list[tuple[str, object]], rendered: str,
     monkeypatch.setattr(broker, "pending_overlay", lambda *_args: overlay)
     monkeypatch.setattr(broker, "_flush_queue", lambda *_args: None)
     monkeypatch.setattr(broker, "_tier0_section", lambda *_args: "Tier 0")
-    monkeypatch.setattr(snapshot, "_maybe_refresh", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(snapshot, "_start_refresh", lambda *_args, **_kwargs: None)
 
 
 def test_reserved_read_emits_final_context_before_ack_and_skips_empty(monkeypatch):
