@@ -1848,6 +1848,13 @@ the agent-assigned *honest* signal — repeated errors do not auto-qualify as
 Notes:
 - The default source is Claude Code history. Other sources can be selected
   with `--source`; report mode remains available for each supported source.
+- Every `mine-history` report gives `files_seen`, `turns_parsed` and
+  `lines_skipped`. A warning on stderr means files were seen and no turn could
+  be read, so an empty result is not a clean one.
+- For the Claude Code source only: with `--queue --limit`, the corrections over
+  the limit are offered by later runs. A full review queue does the same and
+  gives exit 2. An error pattern below `--min-count` is counted across runs.
+  The other `--source` values keep no checkpoint.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.

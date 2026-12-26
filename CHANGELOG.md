@@ -424,6 +424,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- `mine-history` now finds project folders for paths with a dot, underscore
+  or space (#728). For the Claude Code source it offers every correction once
+  across `--limit`, a full queue and half-written lines, and counts error
+  patterns across runs (#729). Like `retain`, it reports `files_seen`,
+  `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
+  (#730).
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of

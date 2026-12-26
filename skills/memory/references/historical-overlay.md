@@ -3097,14 +3097,20 @@ reads the transcript, so a default install never parses a transcript. The
 Stop/SessionEnd seams still start one interpreter to evaluate the gate before
 declining, because the shell cannot read the store-side config without one.
 
-Both retention verbs answer with `{"count":N,"ok":bool}` on stdout. `ok` is
-false on a partial write, a classify failure or an invalid override, so a
-caller can tell a successful no-op from a failure even though every hook path
-still exits 0. When `retain` receives no readable evidence row it adds
+`retain` answers with `{"count":N,"ok":bool}` on stdout. `ok` is false on a
+partial write, a classify failure or an invalid override, so a caller can tell
+a successful no-op from a failure even though every hook path still exits 0.
+Once it has read input it adds `files_seen`, `turns_parsed` and
+`lines_skipped`. When it receives no readable evidence row it also adds
 `"reason":"no_readable_records"`, so that case differs from "nothing to keep".
-When another writer holds the queue it writes nothing and answers `"ok":true`
-with `"reason":"queue_busy"`; a later run can offer them again while their
-records are still in the transcript window.
+`retain` and `retain-adapt` print one `[zmem] retain: warning:` line when input
+was seen and no turn could be read. Empty input gives the reason and no warning.
+The counts of `retain` cover the rows that it received. Behind `retain-adapt`
+(the hook driver), records that the adapter drops are not in `lines_skipped`,
+except when the adapter returns nothing.
+When another writer holds the queue, `retain` writes nothing and answers
+`"ok":true` with `"reason":"queue_busy"`; a later run can offer them again while
+their records are still in the transcript window.
 
 Candidates that `queue-clear` removes are remembered (up to 1000 ids per
 namespace, in `queue/<namespace>.handled`) and are not queued again. A queue
