@@ -4,7 +4,8 @@
 
 BEFORE is the exit code that commit 6ae6d1c4 gives for the same store. A case
 that failed there and passes now is a word that purge excuses: it needs a
-reason here, and its excuse must be printed.
+reason here, and its excuse must be printed. Only a word that no cell holds
+can be excused, so every row with a kept word keeps its old verdict.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import unicodedata
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 from _purge_cli_support import PurgeStore, purge_store, run_checks
 
-SHARED = "The zebraquux database checklist"  # "databases" explains one word
+SHARED = "The zebraquux database checklist"  # "databases" holds one word
 NAME = "Harbour99-Bluefin"  # no detector knows it
 LOGIN = "The staging login for alice is %s until friday" % NAME
 UMLAUT = "kennwort für büro"
@@ -98,60 +99,86 @@ RECEIPT = (
 
 # name: (purged text, setup, BEFORE, now, reason for a new pass)
 CASES = {
-    # -- excused: one plain word inside kept text or the store's own words
-    "longer_word": (SHARED, row("two databases stay here"), 5, 0,
-                    "a longer word in a live row"),
-    "punctuation": (SHARED, row("one database. stays here"), 5, 0,
-                    "the same word before punctuation in a live row"),
-    "tag": (SHARED, row("databases", "tags"), 5, 0,
-            "a longer word in the tags of a live row"),
-    "source_ref": (SHARED, row("file:databases", "source_ref"), 5, 0,
-                   "a longer word in the source of a live row"),
-    "evidence_word": (SHARED, evidence("two databases stay here"), 5, 0,
-                      "a longer word in kept evidence"),
-    "entity_name": (SHARED, entity, 5, 0,
-                    "a longer word in the name of an entity"),
-    "namespace": (SHARED, row("project:databases", "namespace"), 5, 0,
-                  "a longer word in the namespace of a live row"),
-    "row_type": ("The zebraquux preference checklist",
-                 row("preference", "type"), 5, 0,
-                 "the type of a live row"),
+    # -- excused: only the schema text holds the word
     "schema_word": ("The zebraquux ingestion checklist", sql(), 5, 0,
                     "a word of the schema text only (ingestion_ts)"),
     "meta_key": ("The zebraquux successful checklist",
                  sql("INSERT OR REPLACE INTO meta VALUES "
                      "('last_successful_index', '1')"), 5, 0,
-                 "a fixed key of the store"),
+                 "a fixed key of the store (last_successful_index)"),
+    "migration_key": (  # the client stores JSON under this key
+        "The zebraquux migration checklist",
+        sql("INSERT OR REPLACE INTO meta VALUES ('ns_migration_v5', '{}')"),
+        5, 0, "a fixed key of the store (ns_migration_v5)"),
+    # -- residue: the same words, and a cell holds them too. The old search
+    #    already stopped at the schema of the live store: 5 for a backup
+    "schema_word_in_row": (
+        "The zebraquux ingestion checklist", row("the ingestions stay"),
+        5, 5, ""),
+    "schema_word_in_backup": (
+        "The zebraquux ingestion checklist",
+        in_backup(evidence("the ingestions stay")), 5, 6, ""),
+    "schema_word_in_fixed_value": (  # every row has taint trusted_internal
+        "The zebraquux internal checklist", sql(), 5, 5, ""),
+    "meta_key_and_value": (
+        "The zebraquux successful checklist",
+        sql("INSERT OR REPLACE INTO meta VALUES "
+            "('last_successful_index', 'unsuccessful')"), 5, 5, ""),
+    # -- residue: the purged text is one word, with or without punctuation
+    "one_word_in_schema_and_row": (
+        "ingestion", evidence("x=<b>ingestion</b>;"), 5, 5, ""),
+    "one_word_bullet": (
+        "- ingestion", evidence("x=<b>ingestion</b>;"), 5, 5, ""),
+    "one_word_bullet_json": (
+        "- ingestion", evidence('{"x":"ingestions"} %C3'), 5, 5, ""),
+    "one_word_bullet_in_backup": (
+        "- ingestion", in_backup(evidence("x=<b>ingestion</b>;")), 5, 6, ""),
+    "one_word_full_stop": (
+        "ingestion.", evidence("x=<b>ingestion</b>;"), 0, 5, ""),
+    "one_word_quoted": (
+        '"zebraquux"', evidence("x=<b>zebraquux</b>;"), 0, 5, ""),
+    "column_in_cell": (
+        "The zebraquux namespace checklist", evidence("x=<b>namespace</b>;"),
+        0, 5, ""),
+    "column_in_backup": (
+        "The zebraquux namespace checklist",
+        in_backup(evidence("x=<b>namespace</b>;")), 0, 6, ""),
+    "one_word_that_is_a_column": (
+        "namespace", evidence("x=<b>namespace</b>;"), 0, 5, ""),
+    # -- residue: one word in kept text or in the store's own values
+    "longer_word": (SHARED, row("two databases stay here"), 5, 5, ""),
+    "punctuation": (SHARED, row("one database. stays here"), 5, 5, ""),
+    "tag": (SHARED, row("databases", "tags"), 5, 5, ""),
+    "source_ref": (SHARED, row("file:databases", "source_ref"), 5, 5, ""),
+    "evidence_word": (SHARED, evidence("two databases stay here"), 5, 5, ""),
+    "entity_name": (SHARED, entity, 5, 5, ""),
+    "namespace": (SHARED, row("project:databases", "namespace"), 5, 5, ""),
+    "row_type": ("The zebraquux preference checklist",
+                 row("preference", "type"), 5, 5, ""),
     "sidecar_field": ("The zebraquux citation checklist",
-                      sidecar({"citations": []}), 5, 0,
-                      "a field name of the delivery files"),
+                      sidecar({"citations": []}), 5, 5, ""),
     "date_in_text": (
         "The zebraquux database of 2026-01 checklist",
         both(row("two databases stay here"),
-             row("2026-01-05T00:00:00Z", "ingestion_ts")), 5, 0,
-        "a longer word in a live row; a stored time is not a copy"),
-    "backup_word": (SHARED, in_backup(row("two databases stay here")), 6, 0,
-                    "a longer word in a row that a snapshot keeps"),
+             row("2026-01-05T00:00:00Z", "ingestion_ts")), 5, 5, ""),
+    "backup_word": (SHARED, in_backup(row("two databases stay here")),
+                    6, 6, ""),
     "singular_and_plural": (
         "The zebraquux database of databases",
-        row("two databases. stay here"), 5, 0,
-        "one longer word in a live row, although it explains two words"),
+        row("two databases. stay here"), 5, 5, ""),
     "word_and_namespace": (
         SEVERAL, both(row("hunterbluefins stay here"),
-                      row("project:bravocharlies", "namespace")), 5, 0,
-        "a longer word in a live row; the namespace is not part of its text"),
+                      row("project:bravocharlies", "namespace")), 5, 5, ""),
     "namespace_pair": (
         "The zaxbysauce zmem database",
         both(row("two databases stay here"),
-             row("project:github.com/zaxbysauce/zmem", "namespace")), 5, 0,
-        "a longer word in a live row; a namespace is not a copy"),
+             row("project:github.com/zaxbysauce/zmem", "namespace")), 5, 5, ""),
     "meta_key_pair": (
         "The schema version of the database", row("two databases stay here"),
-        5, 0, "a longer word in a live row; a store key is not a copy"),
+        5, 5, ""),
     "words_in_two_rows": (
         SEVERAL, both(row("bravocharlies stay here"),
-                      evidence("hunterbluefins stay here")), 5, 0,
-        "one longer word in each of two kept rows"),
+                      evidence("hunterbluefins stay here")), 5, 5, ""),
     # -- residue: several different words of the text in one kept row
     "several_words_in_cell": (
         SEVERAL, row("bravocharlie, hunterbluefin."), 5, 5, ""),
@@ -201,17 +228,16 @@ CASES = {
     "decomposed_letters": (
         "zebraquux Übergröße marzipane", row(unicodedata.normalize(
             "NFD", '"zebraquux Übergröße marzipane"')), 5, 5, ""),
-    # One long word each: only the decoded pair shows that it is a copy.
+    "decomposed_word": ("Übergrößen hier", evidence(unicodedata.normalize(
+        "NFD", "(Übergrößen)")), 0, 5, ""),
+    "letters_without_accents": (  # the search index has no accents
+        "zwei Prioritäten hier", row("(prioritaten)"), 0, 5, ""),
     "url_encoded_pair": (
         "Meet zebraquux at noon today",
         evidence("q=zebraquux%20at%20noon&x=1"), 5, 5, ""),
-    # Not plain text: the words beside the word are not known for certain.
+    # Other text beside the word does not matter.
     "percent_sign": (SHARED, row("50% of the databases"), 5, 5, ""),
     "code_in_text": (SHARED, row("two `databases` stay here"), 5, 5, ""),
-    "migration_key": (  # the client stores JSON under this key
-        "The zebraquux migration checklist",
-        sql("INSERT OR REPLACE INTO meta VALUES ('ns_migration_v5', '{}')"),
-        5, 5, ""),
     "json_in_sidecar": ("The zebraquux citation checklist",
                         sidecar({"citations": ["a&uuml;b"]}), 5, 5, ""),
     "entity_in_purged_text": (
@@ -233,7 +259,7 @@ CASES = {
         row("kennworter hier"), row("f&uuml;r b&uuml;ro", "tags")), 5, 5, ""),
     "html_in_backup": (UMLAUT, in_backup(both(
         row("kennworter hier"), evidence("f&uuml;r b&uuml;ro"))), 6, 6, ""),
-    # The decoded pair is in a row that is not attached to the memory.
+    # The rest of the text is in a row that is not attached to the memory.
     "url_pair_elsewhere": (
         NOON, both(row("zebraquuxes here"),
                    sql("INSERT INTO meta VALUES ('x', 'q=1%20at%20noon')")),
@@ -324,7 +350,41 @@ CASES = {
                                   0, 5, ""),
     "long_copy_in_backup": (
         LONG, in_backup(row('He said: "%s"' % LONG)), 6, 6, ""),
-    # -- residue: a place that is not on the list
+    # The letters of the rest are changed, moved or spelled out.
+    "short_secret": ("kennwort lautet 4711 heute", row("kennworter ist 4711"),
+                     5, 5, ""),
+    "other_order": (UMLAUT, row("büro für kennworter"), 5, 5, ""),
+    "spread_over_columns": (UMLAUT, both(
+        row("kennworter hier"), row("für", "tags"),
+        row("büro", "source_ref")), 5, 5, ""),
+    "transliterated": (UMLAUT, row("kennworter fuer buero"), 5, 5, ""),
+    "spelled_with_hyphens": (UMLAUT, row("kennworter f-ü-r b-ü-r-o"),
+                             5, 5, ""),
+    "spelled_with_dots": (UMLAUT, row("kennworter f.ü.r b.ü.r.o"), 5, 5, ""),
+    "spelled_with_spaces": (UMLAUT, row("kennworter f ü r b ü r o"),
+                            5, 5, ""),
+    "line_break_in_word": (UMLAUT, row("kennworter fü\nr bü\nro"), 5, 5, ""),
+    "slug": (UMLAUT, row("kennworter_f_c3_bc_r_b_c3_bc_ro", "source_ref"),
+             5, 5, ""),
+    "decimal_codes": (UMLAUT, row("kennworter 102 252 114"), 5, 5, ""),
+    "look_alike_letters": (UMLAUT, row("kennworter für b\u03cbr\u043e"),
+                           5, 5, ""),
+    "modifier_letters": (UMLAUT, row("kennworter \u1da0\u1d58\u02b3"),
+                         5, 5, ""),
+    "belief_head_evidence": (UMLAUT, both(
+        row("kennworter hier"), sql(
+            "INSERT INTO belief_head (id, namespace, topic_identity, content, "
+            "head_state, head_source_id, support_count, refresh_watermark, "
+            "generator_revision) SELECT 'bbbbbbbb', 'project:x', 't', 'x', "
+            "'active', id, 1, 'w', 'g' FROM memory LIMIT 1",
+            "INSERT INTO evidence (id, session_id, lane, moment, kind, ts, "
+            "hash, excerpt, ref_path, ref_offset) VALUES ('cccccccc', 's', "
+            "'claude', 'user_prompt', 'tool_call', 'x', 'aa', "
+            "'f&uuml;r b&uuml;ro', 'x.py', 1)",
+            "INSERT INTO belief_head_evidence (head_id, source_id, "
+            "evidence_id) SELECT 'bbbbbbbb', id, 'cccccccc' FROM memory "
+            "LIMIT 1")), 5, 5, ""),
+    # -- residue: other places
     "word_in_reason": (SHARED, row("two databases", "supersede_reason"),
                        5, 5, ""),
     "word_in_meta_value": (SHARED, sql(
@@ -337,6 +397,10 @@ CASES = {
     "word_in_unknown_table": (SHARED, sql(
         "CREATE TABLE copied (body TEXT)",
         "INSERT INTO copied VALUES ('two databases')"), 5, 5, ""),
+    "word_in_blob": ("The zebraquux ingestion checklist", sql(
+        "CREATE TABLE copied (body BLOB)",
+        "INSERT INTO copied VALUES (CAST('two ingestions' AS BLOB))"),
+        5, 5, ""),
     "stale_index_term": (SHARED, both(row("two databases stay here"), sql(
         "INSERT INTO memory_fts(rowid, content, tags, namespace) "
         "VALUES (99999, 'database', '', '')")), 5, 5, ""),
@@ -360,6 +424,12 @@ CASES = {
     "credential_in_other_quotes": (
         'password="correcthorse" is set', row("rotate correcthorse, soon"),
         0, 0, ""),
+    "watched_inner_word": (
+        "The staging login=zebraquux; today and so on",
+        row("rotate zebraquux soon"), 0, 0, ""),
+    "watched_joined_name": (
+        "The staging login is (ab-12-cd-34) today",
+        row("rotate ab-12-cd-34 soon"), 0, 0, ""),
     "part_in_row": (
         "zebraquux marzipane gribblenock wobbleton flibberty snorkelwump",
         row("note zebraquux marzipane gribblenock wobbleton"), 0, 0, ""),
@@ -370,28 +440,32 @@ CASES = {
         "zebraquux marzipane gribblenock wobbleton flibberty snorkelwump",
         in_backup(row("note zebraquux marzipane gribblenock wobbleton"),
                   live_too=True), 0, 0, ""),
-    # -- known gap, before and now: no word of 8 letters is left whole
+    "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
+    "same_word_in_evidence": (
+        "The zebraquux namespace checklist", evidence("one namespace stays"),
+        0, 0, ""),
+    # -- passes before and now, and only the schema text holds the word
+    "one_word_that_is_only_a_column": ("namespace", sql(), 0, 0, ""),
+    "column_in_text": ("The zebraquux namespace checklist", sql(), 0, 0, ""),
+    # -- known gap, before and now: the quote makes `marzipane"` another word
     "cut_copy_without_a_whole_word": (
         PHRASE, evidence('quux marzipane"}'), 0, 0, ""),
-    # -- clean before and now. A plain word that a kept row holds as a whole
-    #    word gives no warning
+    # -- clean before and now
     "nothing_left": (SHARED, sql(), 0, 0, ""),
-    "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
     "date_before_punctuation": (
         "The zebraquux release was on 2026-01-05.",
         row("2026-01-05T00:00:00Z", "ingestion_ts"), 0, 0, ""),
 }
-EXCUSED = {
-    "longer_word", "punctuation", "tag", "source_ref", "evidence_word",
-    "entity_name", "namespace", "row_type", "schema_word", "meta_key",
-    "sidecar_field", "date_in_text", "backup_word", "singular_and_plural",
-    "word_and_namespace", "namespace_pair", "meta_key_pair",
-    "words_in_two_rows"}
-WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
-                    "name_before_punctuation", "name_in_markdown",
-                    "credential_in_other_quotes", "part_in_row",
-                    "part_in_row_with_every_long_word",
-                    "part_in_row_with_backup"}
+EXCUSED = {"schema_word", "meta_key", "migration_key"}
+WARNED = EXCUSED | {
+    "name_as_whole_word", "name_as_whole_word_with_backup",
+    "name_before_punctuation", "name_in_markdown", "credential_in_other_quotes",
+    "part_in_row", "part_in_row_with_every_long_word",
+    "part_in_row_with_backup", "same_word_in_row", "same_word_in_evidence",
+    "column_in_text",
+    "one_word_that_is_only_a_column", "watched_inner_word",
+    "watched_joined_name",
+    "cut_copy_without_a_whole_word"}
 
 
 @contextlib.contextmanager
@@ -428,7 +502,7 @@ def test_every_verdict():
                 wrong.append((name, result.returncode, expected, output[-600:]))
             if name in WARNED and not (
                     "WARNING - surviving" in output
-                    or "WARNING - words" in output):
+                    or "WARNING - a word" in output):
                 wrong.append((name, "the excuse is not printed", output))
             clean = ("no residue" if "backup" in name
                      else "byte-verified clean")
@@ -444,10 +518,19 @@ def test_every_verdict():
                 if "byte-verified" in line and "live store" not in line:
                     wrong.append((name, "a clean claim for everything", line))
             for word in ("zebraquux", "harbour99", "hunter42x", "bravocharl",
-                         "hunterbl", "correcthorse", "databas"):
+                         "hunterbl", "correcthorse", "databas", "ab-12-cd"):
                 if word in output.lower():
                     wrong.append((name, "the output quotes the text", output))
     assert not wrong, "\n".join(map(repr, wrong))
+
+
+def test_a_cell_is_never_excused():
+    """A pass must not come from anything but the schema text."""
+    with _template() as template:
+        for name in sorted(EXCUSED):
+            output = _run(template, name).stdout
+            assert "schema text of the store" in output, output
+            assert "surviving" not in output, output
 
 
 def test_every_new_pass_has_a_reason():

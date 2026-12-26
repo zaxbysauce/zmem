@@ -54,21 +54,24 @@ def _installed_procedure(box, memory_id, path, manifest):
 # -- the verdict: nothing is left --------------------------------------------
 
 def test_similar_word_in_live_row():
+    """Purge does not judge a kept row: a longer word in it is residue, and
+    the row is named without the word."""
     for text in ("two databases stay here", "one database. stays here"):
         with purge_store() as box:
             target = box.add(TARGET)
             kept = box.add(text)
             result = box.purge(target, extra=["--json"])
-            assert result.returncode == 0, (text, result.stderr)
+            assert result.returncode == 5, (text, result.stderr)
+            assert "found in: row %s " % kept in result.stderr, result.stderr
+            assert "database" not in result.stderr.lower()
             assert box.ids() == {kept}
-            assert not holds(box.store, "zebraquux")
 
 
 def test_shared_word_is_reported():
-    """The kept row that explains a word is named, without the word."""
+    """A word that a kept row holds whole is no residue; the row is named."""
     with purge_store() as box:
         target = box.add(TARGET)
-        kept = box.add("two databases stay here")
+        kept = box.add("one database stays here")
         result = box.purge(target)
         assert result.returncode == 0, result.stderr
         assert "surviving row %s still quotes" % kept in result.stdout
@@ -76,11 +79,19 @@ def test_shared_word_is_reported():
 
 
 def test_schema_word():
-    with purge_store() as box:
-        target = box.add("The zebraquux internal checklist")
-        box.add("an unrelated note")
-        result = box.purge(target)
-        assert result.returncode == 0, result.stderr
+    """Only the column ``ingestion_ts`` holds the word. But ``internal`` is
+    also in the stored taint value of every kept row."""
+    for word, code in (("ingestion", 0), ("internal", 5)):
+        with purge_store() as box:
+            target = box.add("The zebraquux %s checklist" % word)
+            box.add("an unrelated note")
+            result = box.purge(target)
+            assert result.returncode == code, (word, result.stderr)
+            if code:
+                assert "memory.taint column" in result.stderr, result.stderr
+            else:
+                assert "part of the schema text" in result.stdout
+                assert "clean" not in result.stdout, result.stdout
 
 
 def _store_keys():
@@ -131,41 +142,31 @@ def test_every_fixed_store_key_is_known():
     assert written <= known, written - known
 
 
-def test_type_of_live_row():
-    with purge_store() as box:
-        target = box.add("The zebraquux preference checklist")
-        box.add("an unrelated note", type_="preference")
-        result = box.purge(target)
-        assert result.returncode == 0, result.stderr
-
-
 def test_similar_word_in_backup():
     with purge_store() as box:
         target = box.add(TARGET)
         kept = box.add("two databases stay here")
         snapshot = box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (kept,))
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 6, result.stderr
         assert box.ids(snapshot) == {kept}
         assert not holds(snapshot, "zebraquux")
-        (line,) = [line for line in result.stdout.splitlines()
-                   if "scrubbed store-1.sqlite" in line]
-        assert "row " + kept in line and "no residue" not in line, line
+        assert "found in: row " + kept in result.stderr, result.stderr
 
 
-def test_excuse_in_a_backup_limits_the_clean_claim():
-    """Only the live store is clean here: the output must not say more."""
+def test_word_in_a_backup_limits_the_clean_claim():
     with purge_store() as box:
         target = box.add(TARGET)
-        shared = box.add("two databases stay here")
+        shared = box.add("one database stays here")
         box.backup("store-1.sqlite")
-        box.sql("DELETE FROM memory WHERE id=?", (shared,))
         result = box.purge(target, extra=_backups(box))
         assert result.returncode == 0, result.stderr
-        (claim,) = [line for line in result.stdout.splitlines()
-                    if "clean" in line]
-        assert "live store: compacted and byte-verified clean" in claim
+        (line,) = [line for line in result.stdout.splitlines()
+                   if "scrubbed store-1.sqlite" in line]
+        assert "row " + shared in line and "no residue" not in line, line
         assert "WARNING - 1 snapshot(s)" in result.stdout, result.stdout
+        assert "clean" not in result.stdout, result.stdout
 
 
 def test_namespace_is_reported_once():
@@ -191,19 +192,20 @@ def test_namespace_is_reported_once():
 
 
 def test_sidecar_field_name():
+    """A field name of a delivery file is not in the schema text."""
     with purge_store() as box:
         target = box.add("The zebraquux citation checklist")
         document = {"receipts": [{"cited_ids": [], "citations": []}]}
         receipts = _ops_file(box, "s.session-receipts", document)
         result = box.purge(target)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 5, result.stderr
+        assert "s.session-receipts=" in result.stderr
         assert json.loads(receipts.read_text(encoding="utf-8")) == document
 
 
 # -- the verdict: real residue -----------------------------------------------
 
-def test_residue_beside_a_similar_word():
-    """A shared word excuses the kept row only, never another table."""
+def test_every_place_with_residue_is_named():
     with purge_store() as box:
         target = box.add(TARGET)
         shared = box.add("two databases stay here")
@@ -211,19 +213,22 @@ def test_residue_beside_a_similar_word():
         box.sql("INSERT INTO copied_text VALUES ('c1', 'open the database')")
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        # Only this run knows the word: name both, the certain place first.
-        assert "table copied_text, row " + shared in result.stderr
+        # Only this run knows the word.
+        assert "table copied_text" in result.stderr, result.stderr
+        assert "row " + shared in result.stderr, result.stderr
 
 
 def test_index_term_without_a_live_row():
-    """A schema word that the search index still holds is residue."""
+    """A schema word that the search index still holds is residue. The index
+    stores only the end of a term that starts like the term before it."""
     with purge_store() as box:
-        target = box.add("The zebraquux internal checklist")
-        box.add("an unrelated note")  # its taint column holds the word
+        target = box.add("The zebraquux ingestion checklist")
+        box.add("an unrelated ingest note")
         box.sql("INSERT INTO memory_fts(rowid, content, tags, namespace) "
-                "VALUES (99999, 'internal', '', '')")
+                "VALUES (99999, 'ingestion', '', '')")
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
+        assert "found in: search index" in result.stderr, result.stderr
 
 
 def test_credential_inside_a_live_row():
@@ -275,21 +280,36 @@ def test_sidecar_value_is_residue():
 
 
 def test_unexplained_bytes():
-    """Bytes that no cell explains, or that are in the WAL, are residue."""
-    for path in ("store.sqlite", "store.sqlite-wal"):
+    """Bytes that no cell explains, or that are in the WAL, are residue. The
+    schema text does not explain the WAL."""
+    for path, word in (("store.sqlite", "database"),
+                       ("store.sqlite-wal", "database"),
+                       ("store.sqlite-wal", "ingestion")):
         with purge_store() as box:
-            target = box.add(TARGET)
-            if path.endswith("-wal"):
-                box.add("two databases stay here")  # explains the main file
+            target = box.add("The zebraquux %s checklist" % word)
             result = box.purge_with_fault(
                 "real = purge._byte_hits\n"
                 "def hits(path, forms):\n"
                 "    found = real(path, forms)\n"
                 "    if path.name == %r:\n"
-                "        found['database'] = found.get('database', 0) + 1\n"
+                "        found[%r] = found.get(%r, 0) + 1\n"
                 "    return found\n"
-                "purge._byte_hits = hits" % path, target)
-            assert result.returncode == 5, (path, result.stderr)
+                "purge._byte_hits = hits" % (path, word, word), target)
+            assert result.returncode == 5, (path, word, result.stderr)
+            assert "found in: %s " % path in result.stderr, result.stderr
+
+
+def test_large_tables_are_searched_in_parts():
+    with purge_store() as box:
+        target = box.add("The zebraquux ingestion checklist")
+        rows = [box.add("rotate it soon"), box.add("an unrelated note")]
+        for row in rows:
+            box.sql("UPDATE memory SET supersede_reason=? WHERE id=?",
+                    ("two ingestions", row))
+        result = box.purge_with_fault("purge._CellSearch._CHUNK = 1", target)
+        assert result.returncode == 5, result.stderr
+        for row in rows:
+            assert "row %s, column" % row in result.stderr, result.stderr
 
 
 def test_names_never_echo_the_text():
@@ -308,7 +328,6 @@ def test_names_never_echo_the_text():
 
 def test_every_row_with_residue_is_named():
     with purge_store() as box:
-        # No word pair in the name: a pair names its rows on another path.
         target = box.add("The staging login is Harbour99Bluefin today")
         rows = [box.add("rotate it soon"), box.add("an unrelated note")]
         for row, form in zip(rows, ("rotate %s, soon", "old (%s) note")):
@@ -318,6 +337,21 @@ def test_every_row_with_residue_is_named():
         assert result.returncode == 5, result.stderr
         for row in rows:
             assert "row " + row in result.stderr
+
+
+def test_failing_row_is_not_kept_by_design():
+    """One row is residue, another is only reported: no row is both."""
+    with purge_store() as box:
+        target = box.add("The staging user=zebraquux; checklist")
+        rows = [box.add("rotate it soon"), box.add("an unrelated note")]
+        for row, text in zip(rows, ("(user=zebraquux;)", "old zebraquux note")):
+            box.sql("UPDATE memory SET content=? WHERE id=?", (text, row))
+        result = box.purge(target)
+        assert result.returncode == 5, result.stderr
+        assert "found in: row %s " % rows[0] in result.stderr, result.stderr
+        warned = [line for line in result.stderr.splitlines()
+                  if "surviving" in line]
+        assert len(warned) == 1 and rows[1] in warned[0], result.stderr
 
 
 def test_long_lists_are_capped():
@@ -331,10 +365,17 @@ def test_long_lists_are_capped():
                 "'lesson', 'databases ' || i, 'x', 'x' FROM n" % columns)
         copy = box.backup("store-1.sqlite")
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 0, result.stderr
-        assert "280 more" in result.stdout
-        assert len(result.stdout) < 8000, len(result.stdout)
+        assert result.returncode == 5, result.stderr
+        assert result.stderr.count("280 more") == 2, result.stderr
+        assert len(result.stderr) < 8000, len(result.stderr)
         assert not holds(copy, "zebraquux")
+        # The same limit for the words that are only reported.
+        box.sql("UPDATE memory SET content='marzipane ' || rowid")
+        target = box.add("The marzipane checklist")
+        result = box.purge(target)
+        assert result.returncode == 0, result.stderr
+        assert "281 more" in result.stdout, result.stdout
+        assert len(result.stdout) < 8000, len(result.stdout)
 
 
 def test_retry_knows_a_one_word_text_of_a_backup():
@@ -351,7 +392,7 @@ def test_retry_knows_a_one_word_text_of_a_backup():
 
 
 def test_one_word_text_beside_a_longer_text():
-    """A one-word text is never excused, also in a purge of several rows."""
+    """A one-word text is residue, also in a purge of several rows."""
     with purge_store() as box:
         targets = [box.add("gribblenock"), box.add(TARGET)]
         kept = box.add("an unrelated note")
@@ -360,16 +401,46 @@ def test_one_word_text_beside_a_longer_text():
         assert result.returncode == 5, result.stdout + result.stderr
 
 
-def test_retry_excuses_a_word_in_a_backup():
-    """Only the row in the snapshot shows that the word is one of several."""
+def test_retry_reports_a_word_in_a_backup():
+    """Only the row in the snapshot gives the words to a retry."""
+    for text, code in (("one database stays here", 0),
+                       ("two databases stay here", 6)):
+        with purge_store() as box:
+            target = box.add(TARGET)
+            kept = box.add(text)
+            snapshot = box.backup("store-1.sqlite")
+            box.sql("DELETE FROM memory WHERE id=?", (kept,))
+            assert box.purge(target).returncode == 0
+            result = box.purge(target, extra=_backups(box))
+            output = result.stdout + result.stderr
+            assert result.returncode == code, (text, output)
+            assert "row " + kept in output, (text, output)
+            assert box.ids(snapshot) == {kept}
+
+
+def test_retry_finds_a_column_name_in_a_backup():
     with purge_store() as box:
-        target = box.add(TARGET)
-        kept = box.add("two databases stay here")
-        snapshot = box.backup("store-1.sqlite")
-        assert box.purge(target).returncode == 0
+        target = box.add("The zebraquux namespace checklist")
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, "x=<b>namespace</b>;", kept)
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM evidence")
+        first = box.purge(target)
+        assert first.returncode == 0, first.stderr
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert box.ids(snapshot) == {kept}
+        assert result.returncode == 6, result.stdout + result.stderr
+        assert "evidence " + EVIDENCE in result.stderr, result.stderr
+
+
+def test_column_name_does_not_touch_the_delivery_files():
+    """There the word is a field name, so it is no sign of a copy."""
+    with purge_store() as box:
+        target = box.add("The zebraquux namespace checklist")
+        document = {"receipts": [{"namespace": "project:x"}]}
+        receipts = _ops_file(box, "s.session-receipts", document)
+        result = box.purge(target)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(receipts.read_text(encoding="utf-8")) == document
 
 
 # -- every clean-up step runs ------------------------------------------------
@@ -426,6 +497,15 @@ def test_edited_procedure_name_never_echoes_the_text():
         assert result.returncode == 5, result.stderr  # a table has the path
         assert "installed procedure" in result.stderr, result.stderr
         assert "zebraquux" not in (result.stdout + result.stderr).lower()
+    # Two short words of the text name it too.
+    with purge_store() as box:
+        target = box.add("The oak elm list")
+        skill = box.root.resolve() / "skills" / "zmem-procedure-oak-elm"
+        skill.mkdir(parents=True)
+        _installed_procedure(box, target, skill, "{}")
+        output = box.purge(target).stdout
+        assert "installed procedure" in output, output
+        assert "withheld" in output and "oak" not in output, output
 
 
 def test_retry_reaches_the_procedures_of_an_older_version():
@@ -496,11 +576,6 @@ def test_residue_does_not_skip_later_steps():
 def test_failed_compaction_does_not_skip_later_steps():
     with purge_store() as box:
         target = box.add(TARGET)
-        kept = box.add("an unrelated note")
-        box.sql("UPDATE memory SET content=content || ? WHERE id=?",
-                (" with " + SECRET, target))
-        box.sql("UPDATE memory SET content=? WHERE id=?",
-                ("the old %s stays here" % SECRET, kept))
         ledger = _ops_file(box, "s.ledger", {"entries": [
             {"id": target, "text": TARGET.lower()}]})
         result = box.purge_with_fault(
@@ -510,7 +585,6 @@ def test_failed_compaction_does_not_skip_later_steps():
             "purge.compact_and_verify = broken", target)
         assert result.returncode == 6, result.stderr
         assert "injected" in result.stderr
-        assert "surviving row %s still quotes" % kept in result.stderr
         assert not holds(ledger, "zebraquux")
         assert "byte-verified clean" not in result.stdout
 
@@ -616,7 +690,7 @@ def test_failed_run_still_names_the_rows_that_quote_the_text():
     """The retry has no words to search for, so this run must report them."""
     with purge_store() as box:
         target = box.add(TARGET)
-        shared = box.add("two databases stay here")
+        shared = box.add("one database stays here")
         box.ops.mkdir(exist_ok=True)
         (box.ops / "bad.obligations").write_text("{broken", encoding="utf-8")
         result = box.purge(target)
@@ -625,13 +699,12 @@ def test_failed_run_still_names_the_rows_that_quote_the_text():
         assert "surviving row %s still quotes" % shared in result.stderr
 
 
-def test_failed_run_still_prints_the_excuses_of_a_backup():
+def test_failed_run_still_prints_the_warnings_of_a_backup():
     with purge_store() as box:
         target = box.add(TARGET)
-        shared = box.add("two databases stay here")
-        box.backup("store-1.sqlite")
-        box.sql("DELETE FROM memory WHERE id=?", (shared,))
+        shared = box.add("one database stays here")
         kept = box.add("an unrelated note")
+        box.backup("store-1.sqlite")
         box.share_evidence(EVIDENCE, TARGET, target, kept)  # live residue
         result = box.purge(target, extra=_backups(box))
         assert result.returncode == 5, result.stderr

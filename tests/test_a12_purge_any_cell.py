@@ -1,12 +1,12 @@
-"""Issue #711: purge excuses a word only when all text beside it is plain.
+"""Issue #711: a word of the purged text in any cell is never excused.
 
-    python tests/test_a12_purge_plain_text.py
+    python tests/test_a12_purge_any_cell.py
 
-The kept word "kennworter" contains the purged word "kennwort". Before the
-change every store below was refused because of it. It may be excused only when
-purge can read the rest of the row. The cases are generated: the rest of the
-purged text is written in many encodings and markup forms, some of them cut
-off, and with one sign inside each word. A new escape form needs no new rule.
+The stores are generated. One test puts the word into each column of each
+table that the client creates. The others write the word, and the rest of the
+purged text, in many forms and places. Purge must refuse every store. Two
+kinds of word may pass, and purge reports both: a word that a kept row holds as
+a whole word, and a word that only the schema text holds.
 """
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ import html.entities
 import json
 import quopri
 import sys
-import unicodedata
 from urllib.parse import quote, quote_plus
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
@@ -26,9 +25,8 @@ TEXT = "kennwort für büro"
 REST = "für büro"
 WORD = "kennworter"
 EVIDENCE = "00000000-0000-4000-8000-00000000e11e"
-# Alone in a cell these look like the ids and hashes that every row has.
-LIKE_AN_ID = {"hex", "base64 without end"}
-INSIDE_A_WORD = set(".-'’–—")
+# A part of the column name ingestion_ts, and a whole column name.
+SCHEMA_WORDS = ("ingestion", "namespace")
 
 CHILD = """
 import json, shutil, sqlite3, sys
@@ -36,22 +34,72 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from storelib import purge
 root = Path(sys.argv[2])
-excused = []
+excused = {}
 for name, text, statements in json.loads(
         (root / "cases.json").read_text(encoding="utf-8")):
     copy = root / "case.sqlite"
     shutil.copy(root / "store.sqlite", copy)
     conn = sqlite3.connect(copy)
+    conn.row_factory = sqlite3.Row
     for sql, values in statements:
         conn.execute(sql, values)
     conn.commit()
+    needles = purge._needles(
+        conn, {"chain": ["t"], "rows": {"t": {"content": text}}}, in_cells=True)
     conn.close()
-    needles = sorted({text} | {w for w in text.split() if len(w) >= 8})
-    residue, _, _ = purge.compact_and_verify(
-        copy, needles, purge._excusable(needles, {text}))
+    residue, _, reported = purge.compact_and_verify(
+        copy, needles, frozenset({text}))
     if not residue:
-        excused.append(name)
+        excused[name] = reported
 print(json.dumps(excused))
+"""
+
+EVERY_COLUMN = """
+import json, shutil, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from storelib import purge
+root = Path(sys.argv[2])
+copy = root / "case.sqlite"
+source = sqlite3.connect(root / "store.sqlite")
+tables = [name for name, sql in source.execute(
+    "SELECT name, sql FROM sqlite_schema WHERE type='table'")
+    if not name.startswith(("sqlite_", "memory_fts"))
+    and not sql.upper().startswith("CREATE VIRTUAL")]
+triggers = [name for name, in source.execute(
+    "SELECT name FROM sqlite_schema WHERE type='trigger'")]
+columns = {table: source.execute(
+    'PRAGMA table_info("%s")' % table).fetchall() for table in tables}
+source.close()
+refused, excused, skipped = [], [], []
+for table, info in columns.items():
+    for target in info:
+        name = "%s.%s" % (table, target[1])
+        shutil.copy(root / "store.sqlite", copy)
+        conn = sqlite3.connect(copy)
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        for trigger in triggers:
+            conn.execute('DROP TRIGGER "%s"' % trigger)
+        values = [
+            "x=<b>reingestions</b>;" if column is target
+            else 90000 + n if "INT" in column[2].upper()
+            else "filler%d" % n for n, column in enumerate(info)]
+        try:
+            conn.execute('INSERT INTO "%s" VALUES (%s)' % (
+                table, ",".join("?" * len(info))), values)
+        except sqlite3.IntegrityError as error:
+            conn.close()
+            skipped.append("%s: %s" % (name, error))
+            continue
+        conn.commit()
+        conn.close()
+        text = "The zebraquux ingestion checklist"
+        residue, _, _ = purge.compact_and_verify(
+            copy, [text, "zebraquux", "ingestion", "checklist"],
+            frozenset({text}))
+        (refused if residue else excused).append(name)
+print(json.dumps([refused, excused, skipped]))
 """
 
 
@@ -110,7 +158,7 @@ def _encodings():
         for depth in range(2, 7):
             text = function(text)
             forms["%s x%d" % (name, depth)] = text
-    # The same forms, cut off after each sign that is not plain.
+    # The same forms, cut off after each sign.
     for name in ("url utf-8", "json", "html ;", "long escape", "namereplace"):
         form = forms[name]
         first = next(n for n, ch in enumerate(form) if ch in "%\\&")
@@ -125,13 +173,8 @@ def _signs_in_a_word():
     signs += [chr(n) for n in (
         0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x180E, 0x200B, 0x200C, 0x200D,
         0x200E, 0x202E, 0x2028, 0x2060, 0x20DD, 0x2800, 0x3000, 0x3164,
-        0xFE0F, 0xFEFF, 0xFFA0, 0xFFFD, 0xE0061, 0xE0100)]
-    forms = {"U+%04X" % ord(ch): "f%sür b%süro" % (ch, ch) for ch in signs
-             if ch not in INSIDE_A_WORD and ch not in " \n\t"}
-    # One of these can be in a word (e.g. a hyphen), but not two.
-    for ch in INSIDE_A_WORD:
-        forms["U+%04X twice" % ord(ch)] = "f%sür b%süro" % (ch * 2, ch * 2)
-    return forms
+        0x2019, 0x2014, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFFD, 0xE0061, 0xE0100)]
+    return {"U+%04X" % ord(ch): "f%sür b%süro" % (ch, ch) for ch in signs}
 
 
 def _set(column):
@@ -181,6 +224,13 @@ def _placements(mid):
         "belief head": lambda rest: [word, *_head(rest, mid)],
         "word in entity, rest in evidence": lambda rest: [
             *_entity(WORD, mid), *_evidence(rest, mid)],
+        "belief head evidence": lambda rest: [
+            word, *_head("x", mid), *_evidence(rest, mid)[:1],
+            ["INSERT INTO belief_head_evidence (head_id, source_id, "
+             "evidence_id) VALUES ('bbbbbbbb', ?, ?)", [mid, EVIDENCE]]],
+        "word in meta": lambda rest: [
+            [_set("content"), [rest, mid]],
+            ["INSERT INTO meta VALUES ('x', ?)", [WORD]]],
         "word in namespace": lambda rest: [
             [_set("namespace"), ["project:" + WORD, mid]],
             [_set("content"), [rest, mid]]],
@@ -188,13 +238,13 @@ def _placements(mid):
 
 
 def _excused(cases):
-    """The names of the cases that purge would let pass."""
+    """name -> what purge reports, for the cases that it would let pass."""
     with purge_store() as box:
         mid = box.add("an unrelated note")
         box.sql("PRAGMA wal_checkpoint(TRUNCATE)")
         document = [
             (name, text, statements(mid)) for name, text, statements in cases]
-        excused = set()
+        excused = {}
         for start in range(0, len(document), 100):
             (box.root / "cases.json").write_text(
                 json.dumps(document[start:start + 100]), encoding="utf-8")
@@ -208,53 +258,90 @@ def _case(place, rest):
     return lambda mid: _placements(mid)[place](rest)
 
 
-def test_every_encoding_in_every_place_is_refused():
+def test_a_word_in_every_column_is_refused():
+    """A schema word: without its cell it would be excused."""
+    with purge_store() as box:
+        box.add("an unrelated note")
+        box.sql("PRAGMA wal_checkpoint(TRUNCATE)")
+        result = box._child(["-c", EVERY_COLUMN, str(SCRIPTS), str(box.root)])
+        assert result.returncode == 0, result.stderr[-2000:]
+    refused, excused, skipped = json.loads(result.stdout)
+    assert not excused, excused
+    assert len(refused) > 150, len(refused)
+    for name in ("memory.content", "memory.supersede_reason", "meta.key",
+                 "belief_head.content", "evidence.excerpt", "purged_id.id"):
+        assert name in refused, name
+    # Such a column can hold only a number.
+    assert all("datatype mismatch" in name for name in skipped), skipped
+
+
+def test_the_word_beside_every_form_of_the_rest_is_refused():
+    rests = {**_encodings(), **{
+        "plain": 'im haus (alt): "ja", 3-mal; gut!\nEnde \u2013 e.g. now.',
+        "name": "project:github.com/x_y/a-b.py",
+        "other script": "дом 家 בית",
+        "letters": "fuer buero", "other order": "büro für", "nothing": ""}}
     cases = [("%s / %s" % (place, name), TEXT, _case(place, rest))
-             for name, rest in _encodings().items() for place in _placements("")
-             if place == "same cell" or name not in LIKE_AN_ID and (
-                 " cut at " not in name or place == "evidence")]
+             for name, rest in rests.items() for place in _placements("")
+             if " cut at " not in name or place == "evidence"]
     assert len(cases) > 500, len(cases)
     wrong = _excused(cases)
-    assert not wrong, sorted(wrong)
+    assert not wrong, (len(wrong), sorted(wrong))
 
 
-def test_every_sign_inside_a_word_is_refused():
+def test_the_word_beside_every_sign_is_refused():
     cases = [(name, TEXT, _case("same cell", rest))
              for name, rest in _signs_in_a_word().items()]
     assert len(cases) > 100, len(cases)
     wrong = _excused(cases)
-    assert not wrong, sorted(wrong)
+    assert not wrong, (len(wrong), sorted(wrong))
 
 
-def test_purged_text_that_is_not_plain_is_refused():
-    """Its own words are then not known, so a kept row cannot be compared."""
-    cases = [(name, "kennwort " + rest, _case("same cell", "im haus"))
-             for name, rest in _encodings().items()
-             if rest.split() and not rest.isalpha()]
-    wrong = _excused(cases)
-    assert not wrong, sorted(wrong)
+def test_a_schema_word_in_any_cell_is_refused():
+    """Also when the purged text is only this word, with any punctuation."""
+    texts = ("%s", "- %s", "%s.", '"%s"', "# %s:", "_%s_", "%s now",
+             "The zebraquux %s checklist")
+    cells = ("%s", "x=<b>%s</b>;", '{"x":"%ss"} %%C3', "re%ss", "a_%s_b",
+             "(%s)")
+    pairs = [(text % word, cell % word) for word in SCHEMA_WORDS
+             for text in texts for cell in cells]
+    pairs += [(text % word, "RE" + word.upper()) for word in SCHEMA_WORDS
+              for text in texts]
+    cases = [(json.dumps([place, text, cell]), text,
+              lambda mid, place=place, cell=cell: [
+                  [sql, [value.replace(WORD, cell)
+                         if isinstance(value, str) else value
+                         for value in values]]
+                  for sql, values in _placements(mid)[place]("rest")])
+             for text, cell in pairs for place in _placements("")]
+    assert len(cases) > 1000, len(cases)
+    wrong, whole = [], 0
+    for name, reported in _excused(cases).items():
+        # The old exception: a kept row holds a whole word of a longer text.
+        # Purge must then report the place.
+        _, text, cell = json.loads(name)
+        if (cell in SCHEMA_WORDS and text.endswith((" now", " checklist"))
+                and set(reported) - {"schema text"}):
+            whole += 1
+        else:
+            wrong.append((name, reported))
+    assert not wrong, (len(wrong), sorted(wrong))
+    assert whole, "the exception is not tested"
 
 
-def test_plain_text_is_still_excused():
+def test_only_a_schema_word_is_excused():
     """Without this the tests above would also pass if nothing is excused."""
-    rests = {
-        "prose": 'im haus (alt): "ja", 3-mal; gut!\nEnde \u2013 e.g. now.',
-        "name": "project:github.com/x_y/a-b.py",
-        "letters": unicodedata.normalize("NFD", "schöne Häuser"),
-        "other script": "дом 家 בית",
-    }
-    cases = [("%s / %s" % (place, name), TEXT, _case(place, rest))
-             for name, rest in rests.items() for place in _placements("")
-             if (place, name) != ("same cell", "name")]
-    cases.append(("vector", TEXT, lambda mid: [
-        [_set("content"), [WORD, mid]],
-        ["UPDATE memory SET embedding=x'00ff25' WHERE id=?", [mid]]]))
-    # Another memory does not count.
-    cases.append(("unrelated row", TEXT, lambda mid: [
-        [_set("content"), [WORD, mid]],
-        ["INSERT INTO meta VALUES ('x', '{\"a\": 1}')", []]]))
-    refused = {name for name, _, _ in cases} - _excused(cases)
-    assert not refused, sorted(refused)
+    texts = [form % word for word in SCHEMA_WORDS
+             for form in ("The zebraquux %s checklist", "%s", "- %s")]
+    cases = [(text, text, lambda mid: []) for text in texts]
+    found = _excused(cases)
+    assert found == {text: ["schema text"] for text in texts}, found
+    # The key last_successful_index is schema text; its value is not.
+    key = "INSERT OR REPLACE INTO meta VALUES ('last_successful_index', ?)"
+    found = _excused([
+        (value, "one successful run", lambda mid, value=value: [[key, [value]]])
+        for value in ("1", "unsuccessful")])
+    assert found == {"1": ["schema text"]}, found
 
 
 if __name__ == "__main__":

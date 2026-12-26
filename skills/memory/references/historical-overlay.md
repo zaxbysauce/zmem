@@ -2912,7 +2912,7 @@ consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
-still shared with kept text, or not checked); **2** bad usage; **3** unknown
+still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
 writer); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
@@ -2930,61 +2930,41 @@ in whatever namespace they are: a row that was moved leaves its older versions
 in the old namespace. A purge that touches more than one namespace prints them
 and the ids before it deletes, and `--json` lists them as `namespaces`. A predecessor that
 is still live is refused.
-Purge is also honest about a structural carve-out in the byte
-verification: memory content that is a substring of SQLite's own schema DDL
-text (contrived single-word contents like `namespace`) cannot be
-distinguished from schema bytes, so no needle is scanned for it.
 
-Purge fails when in doubt. It searches the raw files and also every cell, so
-that a long text on several pages is found. One word of the purged text is
-excused (`database` inside `databases`) only when all of this is true:
+Purge fails when in doubt. After the deletion it searches the raw files and
+also every cell of the store and of each snapshot, so that a long text on
+several pages is found. It searches for the whole purged text (as written, with
+collapsed whitespace, without the punctuation around it, and inside a JSON
+string) and for each of its words of 8 characters or more. A searched word in
+ANY cell is residue: exit 5, or 6 for a snapshot. Purge does not judge the row,
+so a longer word (`databases` after a purge of `database`) in an unrelated kept
+row also stops it. The output names the row, column or table. Check it. If the
+word there is harmless, the deletion itself is complete, but the exit code
+stays 5.
 
-- it is one purely alphabetic word, and not the whole purged text. A name with
-  a digit or a hyphen is not excused;
-- it is not part of a credential that the detector recognises;
-- every cell that holds it is a column that purge keeps by design (content,
-  tags and source of a live memory, evidence excerpt and path, entity and
-  alias names, belief-head content and topic), a namespace, a fixed word of
-  the store, or the schema text. In the search index, a live memory cell must
-  have the same whole term. In `<data>/ops`, only a known field name counts;
-- no cell of the store holds two consecutive words of the purged text, also
-  not escaped or cut off (a cell that is only a time, a namespace or a fixed
-  word of the store does not count, but a namespace that holds two different
-  words to excuse does);
-- the purged text, the whole row that holds the word, and every evidence,
-  entity and belief-head row that is attached to the same memory are plain
-  text. Plain text has only letters, digits, spaces, line breaks and the signs
-  `. , ; : ! ? ' " ( ) -`, typographic quotes, dashes and the ellipsis. A cell
-  without spaces (a path, a namespace, an id) can also have `/` and `_`. With
-  any other sign, a combining mark, or an invisible or look-alike letter,
-  purge cannot tell and stops with exit 5. In a text with spaces the same is
-  true for a line break, two signs, or one sign other than `. ' -` or a dash
-  between two letters, and for a digit beside a letter (`00fcr`, `v5`). The
-  cost: a row with code, a URL query, markup or JSON is never excused;
-- the kept row that holds it has no other word of 8 letters or more of the
-  purged text, in any of its text columns. Its namespace does not count, and
-  two rows that hold one word each are not a copy. Common words and pairs count
-  too, so the purge of a long text can stop with exit 5 because of an unrelated
-  row;
-- the excuse is printed as a WARNING, for the store and for each snapshot. The
-  output then does not say "byte-verified clean" of that store or "no residue"
-  of that snapshot. "live store: ... byte-verified clean" is about the live
-  store only.
+One word is excused: a word that only the store's own schema text holds (the
+SQL of its tables and indexes, and the fixed keys of its `meta` table), for
+example `ingestion` in the column name `ingestion_ts`. If one cell also holds
+the word, it is residue. So `internal` still gives exit 5 while the store has
+another row, because `trusted_internal` is a stored value. The same is true
+for namespaces, row types and the field names of the delivery files in
+`<data>/ops`. A WARNING reports the excuse.
 
-Everything else that is searched is residue. One kind of word is not searched
-as residue: a word that a kept row holds as a whole word (`rotate NAME soon`).
-If it is a credential, or is not purely alphabetic, or stands beside another
-word of the purged text, a WARNING names every place that holds it, also
-without the punctuation around it. A part of the text in a kept row is reported
-this way. The exit code stays 0, so read the WARNING lines. A purely alphabetic
-word that a kept row holds as a whole word gives NO warning, and neither do
-several of them that do not stand together. A copy that
-was cut so short that no word of 8 letters is left whole is not found, and
-neither is a UTF-16 copy. Purge also cannot know that plain letters stand for
-other letters (`fuer` for `für`, a translation, the end `fcr` of a cut escape,
-or hex, base64 or `fu:r` as the only text of a cell, which looks like an id),
-and it does not compare an excused word with rows that are not attached to the
-same memory, except for two consecutive words of the purged text.
+One kind of word is not searched as residue: a word that a kept row holds as a
+whole word (`rotate NAME soon`), unless it is the whole purged text. For these
+words, and for the words of 8 characters or more inside a longer purged word, a
+WARNING names every place that holds them. The exit code stays 0, so read the
+WARNING lines. A store or snapshot with a WARNING is not called "byte-verified
+clean" or "no residue". "live store: ... byte-verified clean" is about the live
+store only. In pages and in `<data>/ops`, a whole word of the schema SQL
+(`namespace`) is a field name, and purge does not search for it.
+
+Not found: a copy that is written in another way (another encoding or spelling,
+UTF-16), a copy that was cut so short that no word of 8 characters is left, and
+short words alone. In a longer text, a word with punctuation around it is
+searched with that punctuation; without it, the word is only reported. The
+search index has no accents, so purge can also stop for a kept word that
+differs only by its accents.
 
 The verdict lines name the row, column or table, not
 the word. One exception: when an installed procedure cannot be retired, its

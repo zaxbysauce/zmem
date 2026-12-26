@@ -426,16 +426,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `purge` now follows a row that was moved to another namespace and removes its
   superseded versions there too. (#710)
-- `purge` no longer fails because one plain word of the purged text is inside a
-  longer word of a kept row or of the store's own schema. It reports each such
-  word and does not call the store clean. This applies only when the purged
-  text and the kept row, with all that is attached to it, are plain text
-  without code, markup or escapes. A kept row that holds several
-  different words of the text, or two consecutive ones, is still residue, so the
-  purge of a long text can still stop with exit 5 because another row has the
-  same common words. Purge now fails for a whole copy that it missed before (a
-  long row, or a copy inside JSON). Every clean-up step runs after an earlier
-  failure. An installed procedure that could not be retired gives exit 6, and an
+- `purge` no longer fails because a word of the purged text is part of the
+  store's own schema text (a table, column or fixed key name), if no cell holds
+  that word. It reports the word and does not call the store clean. A word in a
+  kept row, also inside a longer word, still gives exit 5. Purge now also fails
+  for text that it missed before: a long row, a copy inside JSON, a text of one
+  word that is written with other punctuation, and a word such as `namespace`
+  that a cell holds as a part of other text. Every clean-up step runs
+  after an earlier failure, and the output names each row that still holds a
+  word. An installed procedure that could not be retired gives exit 6, and an
   edited one that is kept gives a WARNING. The advice no longer tells you to
   clear the deny-list. (#711)
 - A training export stops when a selected memory gets the `untrusted_web` label
