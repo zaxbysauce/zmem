@@ -467,6 +467,15 @@ newline-separated allow-list the hub forwards from the token config;
 it can only narrow the legacy identity, refuses an explicit empty
 value, and is mutually exclusive with `--principal`.
 
+The engine reads `ZMEM_MCP_TOKENS_FILE` again for each batch of a mapped
+principal (issue #712). When the file is missing, unreadable, or one that the
+hub would refuse to load, the engine refuses the whole batch before it applies
+an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
+retryable: true}` and the client keeps every op pending. Reads continue with
+the hub's previous map. A readable map stays the authority: an unknown or
+revoked principal gets a final `rejected` receipt for every op. A leading `~`
+in the path means the hub account's home directory, for hub and engine.
+
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,
 including while the hub is unreachable (the offline-recall scenario is
@@ -559,6 +568,24 @@ subcommand into four bands — no split-brain local store on a remote box:
   REFUSED with exit 2 naming the flag rather than silently dropped.
   `--content -` reads stdin before enqueue; capture-mode resolves the
   `ZMEM_CAPTURE_MODE` intent exactly like the local dispatch.
+  Only the hub's `apply_ops` tool can empty this queue, and a PostgreSQL hub
+  does not have it. When `hello` lists the hub's tools without `apply_ops`,
+  these commands and `ops-enqueue` exit 2, name the missing tool, and queue
+  nothing (issue #713). `add` is refused too. The hub's own `add` tool cannot
+  carry the CLI's capture mode, and the CLI keeps no operation id with which
+  it could resolve a lost response. The answer of the hub is kept in
+  `<data dir>/queue/hub-tools.json`, for one hub URL: 1 hour when the tool is
+  there, 5 minutes when it is not, and 1 minute when the hub did not answer.
+  The question takes at most 3 seconds. Without a valid kept answer, a write
+  to an unreachable hub queues as before. After a hub changes to PostgreSQL,
+  a client can still queue writes for up to 1 hour. Ops that are already
+  queued for such a hub are not deleted. They stay pending until they expire.
+  Automatic captures do not ask this question. The correction hook
+  (`hooks/zmem-capture-correction.sh`) and the capture entry
+  (`hooks/lib/zmem-capture-entry.py`), which the DeepSeek plugin uses for
+  corrections and failures, still queue directly. On a PostgreSQL hub these
+  captures never arrive and expire. DeepSeek's explicit memory tools use
+  `ops-enqueue`, so they are refused.
 - **ROUTE-READ** (`recall`, `search`, `recent`, `list`, `get`): call the
   hub's MCP tools (`recall`/`search`/`recent` exist; the new
   `list_memories`/`get_memory` tools serve list/get, backed by the new
@@ -1067,7 +1094,8 @@ The `recent` tool prepares its response and records retrieval credit in a databa
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
-to see its supported tools. Standalone
+to see its supported tools. It has no `apply_ops` tool, so it cannot accept
+queued fleet writes: see ROUTE-WRITE above. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 ### Check stored embedding coverage on PostgreSQL

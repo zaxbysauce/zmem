@@ -727,7 +727,20 @@ def _cmd_apply_ops(conn, args) -> int:
         default_principal = opslib.LegacyPrincipal()
         default_principal.namespaces = frozenset(scopes)
         default_principal.scoped = True
-    lookup = opslib.principal_lookup_from_env()
+    lookup = None
+    if args.principal:
+        try:
+            lookup = opslib.principal_lookup_from_env()
+        except opslib.PrincipalMapUnavailable as exc:
+            # Issue #712: refuse the whole batch before any op is applied.
+            # Per-op receipts are final, and the client would drop the ops.
+            # No path and no parser text: the hub forwards this line.
+            print("[zmem] apply-ops: the principal map is not usable now;"
+                  " nothing was applied, retry later", file=_sys.stderr)
+            if args.json:
+                print(_json.dumps({"ok": False, "reason": exc.reason,
+                                   "retryable": True}))
+            return 1
     if len(parsed) > 256:
         print("[zmem] apply-ops: batch exceeds the 256-op limit",
               file=_sys.stderr)

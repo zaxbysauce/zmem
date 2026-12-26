@@ -97,14 +97,18 @@ ORPHAN_STORE_ENV_VARS = ("ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA")
 CODEX_PRE_APPROVAL_EVENTS = frozenset({"session_start", "pre_tool_use"})
 
 STATUS_ORDER = {"fail": 3, "warn": 2, "pass": 1, "skip": 0}
-WINDOWS_BASH_CANDIDATES = (
-    Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
-    Path(r"C:\Program Files\Git\bin\bash.exe"),
-    Path.home() / "AppData" / "Local" / "Programs" / "Git" / "usr" / "bin" / "bash.exe",
-    Path.home() / "AppData" / "Local" / "Programs" / "Git" / "bin" / "bash.exe",
-    Path(r"C:\Program Files (x86)\Git\usr\bin\bash.exe"),
-    Path(r"C:\Program Files (x86)\Git\bin\bash.exe"),
-)
+
+
+def _windows_bash_candidates() -> list[Path]:
+    """Not a constant: the op engine imports this module (issue #712), and a
+    service account can have no home directory."""
+    roots = [Path(r"C:\Program Files\Git"), Path(r"C:\Program Files (x86)\Git")]
+    try:
+        roots.insert(1, Path.home() / "AppData" / "Local" / "Programs" / "Git")
+    except RuntimeError:
+        pass
+    return [root / folder / "bash.exe"
+            for root in roots for folder in ("usr/bin", "bin")]
 
 
 def _prefix() -> str:
@@ -1062,7 +1066,7 @@ def _find_windows_bash() -> tuple[Path | None, str]:
         if p.exists():
             return p, "ZMEM_BASH_PATH"
 
-    for candidate in WINDOWS_BASH_CANDIDATES:
+    for candidate in _windows_bash_candidates():
         if candidate.exists():
             return candidate, "known-path"
         for suffix in (".cmd", ".bat"):
@@ -6638,6 +6642,9 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
     normalized-token collisions, count limits, per-namespace and aggregate
     namespace UTF-8 byte budgets). A supp test pins this rule set against
     the server parser's constants. Token VALUES never leave this function.
+
+    The op engine uses the same verdict (storelib/ops.py, issue #712). A rule
+    that is stricter than the hub's would stop every queued write.
     """
     import hashlib
     import json as _json
@@ -6663,7 +6670,7 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
         if not isinstance(token, str) or not token.strip():
             problems.append("map keys must be non-empty token strings")
             continue
-        if len(token.encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
+        if len(token.strip().encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
             problems.append(
                 f"a token exceeds {_FLEET_MAX_TOKEN_UTF8_BYTES} UTF-8 bytes")
         norm = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
@@ -6710,8 +6717,7 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
                         f"'{field}' must match "
                         "[A-Za-z0-9][A-Za-z0-9._-]* and be at most "
                         f"{_FLEET_MAX_TAG_VALUE_CHARS} characters")
-        revoked = entry.get("revoked")
-        if revoked is not None and not isinstance(revoked, bool):
+        if not isinstance(entry.get("revoked", False), bool):
             problems.append("'revoked' must be a boolean when present")
         namespaces = entry.get("namespaces")
         if namespaces is not None:
@@ -6738,7 +6744,8 @@ def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
                         problems.append(
                             f"a namespace exceeds {_FLEET_MAX_NS_UTF8_BYTES} "
                             "UTF-8 bytes")
-                    entry_ns_bytes += ns_bytes
+                    # The hub counts the normalized names here.
+                    entry_ns_bytes += len(ns.strip().encode("utf-8"))
         if entry_ns_bytes > _FLEET_MAX_NS_TOTAL_UTF8_BYTES:
             problems.append(
                 f"an entry's namespaces exceed the per-entry aggregate of "

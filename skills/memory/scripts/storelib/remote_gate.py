@@ -5,7 +5,7 @@ route through the fleet backend instead of a local store — no split brain:
 
 - ROUTE-WRITE (``add``/``update``/``supersede``/``invalidate``): enqueue a
   T-09 typed op (``fleet.opqueue``) and print a receipt; never open a local
-  store.
+  store.  Refused when the hub answered that it has no ``apply_ops`` tool.
 - ROUTE-READ (``recall``/``search``/``recent``/``list``/``get``): call the
   hub's MCP tools through ``fleet.transport.McpHttp``, print the envelope
   plus the pre-flush pending overlay.
@@ -30,6 +30,7 @@ caller continues on the unchanged local path.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -815,6 +816,76 @@ def _route_read(cmd: str, args: Any) -> None:
     sys.exit(0)
 
 
+# Issue #713: only the hub's ``apply_ops`` tool can empty the op queue. A
+# PostgreSQL hub does not have it. The hub's answer is kept in the queue
+# directory, for this many seconds: it has the tool, it does not, no answer.
+_HUB_TOOLS_FILE = "hub-tools.json"
+_HUB_TOOLS_TTL_S = {True: 3600, False: 300, None: 60}
+_HUB_TOOLS_BUDGET_S = 3.0
+
+
+def _apply_ops_offered(hello: Any) -> Optional[bool]:
+    """Read one ``hello`` answer. None: it holds no usable tool list."""
+    if not isinstance(hello, dict):
+        return None
+    operations = hello.get("operations")
+    if isinstance(operations, dict) and "hello" in operations:
+        return "apply_ops" in operations
+    capabilities = hello.get("capabilities")  # hubs before ``operations``
+    if isinstance(capabilities, list) and capabilities:
+        return "apply-ops" in capabilities
+    return None
+
+
+def _hub_offers_apply_ops() -> Optional[bool]:
+    """The cached or fresh answer of this hub; None when it is not known.
+
+    The question has one small time budget, SDK import included. No text of
+    the hub is stored or returned.
+    """
+    opqueue, transport = _import_fleet()
+    env = dict(os.environ)
+    hub = hashlib.sha256(
+        env[REMOTE_URL_ENV].strip().encode("utf-8", "replace")).hexdigest()
+    cache = opqueue.queue_dir(env) / _HUB_TOOLS_FILE
+    try:
+        with cache.open("rb") as handle:
+            known = json.loads(handle.read(4096))
+        age = time.time() - known["asked_at"]
+        if (known["hub"] == hub
+                and 0 <= age < _HUB_TOOLS_TTL_S[known["apply_ops"]]):
+            return known["apply_ops"]
+    except Exception:  # noqa: BLE001 - missing or damaged in any way: ask
+        pass
+
+    deadline = time.monotonic() + _HUB_TOOLS_BUDGET_S
+    preparation = threading.Thread(target=_prepare_mcp_client, daemon=True)
+    preparation.start()
+    preparation.join(_HUB_TOOLS_BUDGET_S)
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    offered = None
+    if not preparation.is_alive() and remaining_ms > 0:
+        try:
+            offered = _apply_ops_offered(
+                _hub(transport).hello(deadline_ms=remaining_ms))
+        except Exception:  # noqa: BLE001 - unknown, the write still queues
+            pass
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        opqueue._harden(cache.parent, 0o700)  # noqa: SLF001 - as enqueue does
+        opqueue._write_entries(cache, [{  # noqa: SLF001 - atomic and private
+            "hub": hub, "apply_ops": offered, "asked_at": time.time()}])
+    except OSError:
+        pass  # the next write asks again
+    return offered
+
+
+def _refuse_undeliverable_write() -> None:
+    if _hub_offers_apply_ops() is False:
+        _refuse("the hub does not offer the apply_ops tool, so a queued "
+                "write could never reach it; nothing was queued")
+
+
 def handle_remote(args: Any) -> None:
     """Route a parsed ``store.py`` invocation in remote mode.
 
@@ -836,9 +907,12 @@ def handle_remote(args: Any) -> None:
             if action not in _HERMES_CONTEXT_ALLOWED_ACTIONS:
                 # ack-failure deletes memory meta rows — hub-side only.
                 _refuse(REFUSAL_MESSAGE)
+        if cmd == "ops-enqueue":
+            _refuse_undeliverable_write()
         return
     if cmd in _ROUTE_WRITE:
         _refuse_write_flags(cmd, args)
+        _refuse_undeliverable_write()
         _enqueue_write(cmd, args)
         return
     if cmd == "prefetch":

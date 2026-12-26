@@ -2,7 +2,9 @@
 rebuild in ``ops._PrincipalIndex.__call__`` (trace 414-416 supplement).
 
 Every leg drives the REAL ``principal_lookup_from_env`` (temp
-``ZMEM_MCP_TOKENS_FILE``) and ``storelib.ops.apply_ops`` in-process:
+``ZMEM_MCP_TOKENS_FILE``) and ``storelib.ops.apply_ops`` in-process. The file
+loader refuses the malformed maps of (c), (d) and (e) as a whole (issue #712),
+so these legs also build the lookup directly:
 
 - (a) ABSENT ``namespaces`` key -> UNSCOPED legacy entry: an omitted-
   namespace add commits into ``user:global`` (legacy behavior STAYS);
@@ -122,10 +124,14 @@ def _entry(principal: str, **overrides) -> dict:
     return entry
 
 
+def _token_map(entries: list[dict]) -> dict:
+    """The one file shape that the hub loads: token to entry."""
+    return {f"token-{n}": entry for n, entry in enumerate(entries)}
+
+
 def _write_map(tmp: str, entries: list[dict]) -> str:
     path = Path(tmp) / "tokens-supp.json"
-    path.write_text(json.dumps({"principals": entries}),
-                    encoding="utf-8")
+    path.write_text(json.dumps(_token_map(entries)), encoding="utf-8")
     return str(path)
 
 
@@ -149,6 +155,14 @@ class ScopedPrincipalMatrixTest(unittest.TestCase):
         lookup = ops.principal_lookup_from_env()
         self.assertIsNotNone(lookup, "tokens map must load")
         return lookup
+
+    def _install_malformed(self, entry):
+        """A file with a malformed entry is refused as a whole (issue #712).
+        The rebuild below it must still fail closed for that entry."""
+        os.environ["ZMEM_MCP_TOKENS_FILE"] = _write_map(self.tmp, [entry])
+        with self.assertRaises(ops.PrincipalMapUnavailable):
+            ops.principal_lookup_from_env()
+        return ops._PrincipalIndex(_token_map([entry]))
 
     def _apply(self, ops_list, principal, lookup):
         buf_out, buf_err = io.StringIO(), io.StringIO()
@@ -244,7 +258,7 @@ class ScopedPrincipalMatrixTest(unittest.TestCase):
                          "like an absent key (unscoped legacy entry)")
 
     def test_leg_c_empty_namespaces_list_fails_closed_every_kind(self):
-        lookup = self._install([_entry("p-empty", namespaces=[])])
+        lookup = self._install_malformed(_entry("p-empty", namespaces=[]))
         seed = self._apply([self._add(namespace="project:allowed")],
                            "", lookup)["receipts"][0]
         self.assertEqual(seed["status"], "committed")
@@ -284,8 +298,8 @@ class ScopedPrincipalMatrixTest(unittest.TestCase):
         self.assertEqual(live, 1, "leg c: nothing but the seed row exists")
 
     def test_leg_d_string_namespaces_fails_closed(self):
-        lookup = self._install([_entry("p-string",
-                                       namespaces="project:allowed")])
+        lookup = self._install_malformed(
+            _entry("p-string", namespaces="project:allowed"))
         self.assertIsNone(lookup("p-string"),
                            "leg d: a WRONG-TYPE namespaces value (a string) "
                            "must resolve to NOTHING, never to an unscoped "
@@ -299,8 +313,8 @@ class ScopedPrincipalMatrixTest(unittest.TestCase):
                       "leg d: wrong refusal class")
 
     def test_leg_e_empty_capabilities_denies_mutate_keeps_scope(self):
-        lookup = self._install([_entry("p-caps", capabilities=[],
-                                       namespaces=["project:allowed"])])
+        lookup = self._install_malformed(_entry(
+            "p-caps", capabilities=[], namespaces=["project:allowed"]))
         in_scope = self._apply([self._add(namespace="project:allowed")],
                                "p-caps", lookup)["receipts"][0]
         self.assertEqual(in_scope["status"], "committed",
