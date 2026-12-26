@@ -1,10 +1,10 @@
 """Tracked regression tests for the #558 provider-space surfaces (FC-5).
 
-Runs in the CI generic loop WITHOUT the mcp SDK: every surface here is
-testable through the store/doctor CLIs and storelib directly. The hub
-descriptor (mcp_server surfaces) and the snapshot payload-cap boundary are
-exercised by the frozen trace checks; their tracked-regression coverage is
-recorded as a residual in the PR body.
+The generic CI loop installs the MCP SDK and sqlite-vec. These checks use
+the store and doctor CLIs and storelib. The vector-backed cases skip when
+sqlite-vec is absent.
+The Hermes hub descriptor is covered in test_hermes_provider_space_descriptor.py.
+The offline snapshot payload limit is covered in test_t11_offline_snapshot_supp.py.
 """
 import _store_guard  # noqa: F401  (import runs the guard)
 import json
