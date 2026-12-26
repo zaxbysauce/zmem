@@ -797,7 +797,16 @@ _MAX_JSON_LISTED = 200
 
 _WORD_RE = re.compile(r"[^\W_]+")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
-_ESCAPE_RE = re.compile(r'\\+(?:u([0-9a-f]{4})|[nrtbf"/])|((?:%[0-9a-f]{2})+)')
+_ESCAPE_RE = re.compile(  # each run of backslashes is tried once
+    r'(?:(?<!\\)\\+|%)u([0-9a-f]{4})|(?<!\\)\\+[nrtbf"/]'
+    r'|((?:(?:%|(?<!\\)\\+x)[0-9a-f]{2})+)')
+_ESCAPE_LAYERS = 3
+# What can still hide a letter after that: a deeper layer, an octal or HTML
+# escape, or an escape that is cut off at the end.
+_UNREAD_RE = re.compile(
+    r"%u?[0-9a-f]{2}|\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|u\{|[0-3][0-7]{2})"
+    r"|&(?:#x?[0-9a-f]+|[a-z][a-z0-9]*);"
+    r"|(?:%u?[0-9a-f]|\\(?:u[0-9a-f]{0,3}|x[0-9a-f]?|[0-3][0-7]?))$")
 
 
 class _Excusable(NamedTuple):
@@ -817,18 +826,35 @@ def _fold(text: str) -> str:
     return text.casefold()
 
 
-def _views(folded: str) -> list[str]:
-    """The text, and the text without its JSON or URL escapes."""
-    if "\\" not in folded and "%" not in folded:
-        return [folded]
+def _views(folded: str) -> tuple[list[str], bool]:
+    """The text, the text without each layer of its JSON or URL escapes, and
+    True when an escape can still hide a letter: the words beside a word are
+    then not known, so that word must not be excused."""
+    views, unsure = [folded], False
+    if not any(mark in folded for mark in "\\%&"):
+        return views, unsure
 
     def plain(match):
-        if match.group(2):  # one run: a letter can have several bytes
-            return bytes.fromhex(match.group(2).replace("%", "")).decode(
-                "utf-8", "replace")
-        return chr(int(match.group(1) or "20", 16))
+        nonlocal unsure
+        if not match.group(2):
+            return chr(int(match.group(1) or "20", 16))
+        # One run: a letter can have several bytes.
+        raw = bytes.fromhex(re.sub(r"[%\\x]", "", match.group(2)))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:  # Latin-1 is only the best guess
+            unsure = True
+            return raw.decode("latin-1")
 
-    return [folded, _fold(_ESCAPE_RE.sub(plain, folded))]
+    for _ in range(_ESCAPE_LAYERS):
+        text = _ESCAPE_RE.sub(plain, views[-1])
+        # JSON writes some letters as two halves.
+        text = _fold(text.encode("utf-16", "surrogatepass").decode(
+            "utf-16", "replace"))
+        if text == views[-1]:
+            break
+        views.append(text)
+    return views, unsure or _UNREAD_RE.search(views[-1]) is not None
 
 
 def _pairs(text: str) -> set[tuple[str, str]]:
@@ -881,7 +907,7 @@ def _excusable(needles: list[str], contents) -> _Excusable:
     pairs: set[tuple[str, str]] = set()
     long: set[str] = set()
     for text in contents:
-        for view in _views(_fold(text)):
+        for view in _views(_fold(text))[0]:
             pairs.update(_pairs(view))
             long.update(w for w in _WORD_RE.findall(view)
                         if len(w) >= _MIN_TOKEN_LEN)
@@ -1055,7 +1081,8 @@ class _CellSearch:
         long_words: set[str] = set()
         copied = quoted = False
         is_time = _TIME_RE.fullmatch(text) is not None
-        for view in _views(text):
+        views, unsure = _views(text)
+        for view in views:
             words = _WORD_RE.findall(view)
             here: set[str] = set()
             for word in set(words) if self.words else ():
@@ -1083,6 +1110,8 @@ class _CellSearch:
                       and len({self.words[n] for n in holds}) > 1)
         else:
             kept = in_text
+        if unsure:
+            kept = False
         if quoted:
             self.quoted[place] = None
         if copied:
@@ -1887,7 +1916,7 @@ def _only_a_field_name(word: str, text: tuple[str, list[str]] | None,
     if text is None or word not in text[0]:
         return False
     return not any(word in view or not pairs.isdisjoint(_pairs(view))
-                   for item in text[1] for view in _views(item))
+                   for item in text[1] for view in _views(item)[0])
 
 
 def _verify_ledgers_clean(

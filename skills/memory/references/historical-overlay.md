@@ -2951,6 +2951,11 @@ excused (`database` inside `databases`) only when all of this is true:
   not escaped or cut off (a cell that is only a time, a namespace or a fixed
   word of the store does not count, but a namespace that holds two different
   words to excuse does);
+- no escape in that cell can hide a letter. Purge reads JSON, `\x` and percent
+  escapes, up to three layers. A cell that has a deeper layer, percent-encoded
+  bytes that are not UTF-8, an octal or HTML escape, or an escape that is cut
+  off is not excused. The cost: a purge can stop with exit 5 only because a
+  kept row has `&amp;` or `%FC` in it;
 - the kept row that holds it has no other word of 8 letters or more of the
   purged text, in any of its text columns. Its namespace does not count, and
   two rows that hold one word each are not a copy. Common words and pairs count
@@ -2972,8 +2977,10 @@ several of them that do not stand together. A copy that
 was cut so short that no word of 8 letters is left whole is not found, and
 neither is a UTF-16 copy.
 
-The output names the row, column or table, never
-the word, and prints at most 20 places and a count. Surviving
+The verdict lines name the row, column or table, not
+the word. One exception: when an installed procedure cannot be retired, its
+path is printed as it is, and a skill name can contain a word of the purged
+text. The output prints at most 20 places and a count. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
 successor, kept by design) are listed as WARNINGs in the summary, also when a
 clean-up step failed. Exit **5**

@@ -21,6 +21,8 @@ from _purge_cli_support import PurgeStore, purge_store, run_checks
 SHARED = "The zebraquux database checklist"  # "databases" explains one word
 NAME = "Harbour99-Bluefin"  # no detector knows it
 LOGIN = "The staging login for alice is %s until friday" % NAME
+UMLAUT = "kennwort für büro"
+NOON = "Meet zebraquux at noon today"
 PHRASE = 'zebraquux "marzipane"\nsnorkelwump gribblenock'
 LONG = "zebraquux %s snorkelwump" % " ".join(
     "lex%05dword" % n for n in range(700))
@@ -154,6 +156,10 @@ CASES = {
         SEVERAL, both(row("bravocharlies stay here"),
                       evidence("hunterbluefins stay here")), 5, 0,
         "one longer word in each of two kept rows"),
+    "percent_sign": (SHARED, row("50% of the databases, 100 %"), 5, 0,
+                     "a percent sign that is not an escape"),
+    "readable_escape": (SHARED, row("f%C3%BCr a%20b\\tc: two databases"), 5, 0,
+                        "an escape that purge can read"),
     # -- residue: several different words of the text in one kept row
     "several_words_in_cell": (
         SEVERAL, row("bravocharlie, hunterbluefin."), 5, 5, ""),
@@ -207,12 +213,53 @@ CASES = {
     "url_encoded_pair": (
         "Meet zebraquux at noon today",
         evidence("q=zebraquux%20at%20noon&x=1"), 5, 5, ""),
+    # Escapes hide the words beside the word: it must not be excused.
     "percent_encoded_letters": (
-        "kennwort für büro", evidence("kennwort%20f%C3%BCr%20b%C3%BCro"),
-        5, 5, ""),
-    # Bytes that are not UTF-8 do not stop the search or join two words.
+        UMLAUT, evidence("kennwort%20f%C3%BCr%20b%C3%BCro"), 5, 5, ""),
     "percent_encoded_bad_byte": (
-        "kennwort für büro", evidence("kennwort%FFf%C3%BCr"), 5, 5, ""),
+        UMLAUT, evidence("kennwort%FFf%C3%BCr"), 5, 5, ""),
+    "percent_encoded_latin1": (
+        UMLAUT, evidence("kennwort%20f%FCr%20b%FCro"), 5, 5, ""),
+    "percent_encoded_other_charset": (
+        "kennwort \u3042\u304b", evidence("kennwort%20%82%A0%82%A9"),
+        5, 5, ""),
+    "percent_encoded_twice": (
+        NOON, evidence("q=zebraquux%2520at%2520noon"), 5, 5, ""),
+    "percent_encoded_three_times": (
+        NOON, evidence("q=zebraquux%252520at%252520noon"), 5, 5, ""),
+    "percent_encoded_four_times": (
+        NOON, evidence("q=zebraquux%25252520at%25252520noon"), 5, 5, ""),
+    "percent_u_letters": (
+        UMLAUT, evidence("kennwort%20f%u00FCr"), 5, 5, ""),
+    "percent_cut": (UMLAUT, evidence("kennwort%20f%C"), 5, 5, ""),
+    "json_escaped_letters": (
+        UMLAUT, evidence(json.dumps(json.dumps("kennwort für"))), 5, 5, ""),
+    "json_surrogates": (
+        "kennwort \U00020bb7 heute",
+        evidence(json.dumps("kennwort \U00020bb7")), 5, 5, ""),
+    "json_cut": (UMLAUT, evidence('"kennwort f\\u00f'), 5, 5, ""),
+    "python_escapes": (UMLAUT, evidence('"kennwort f\\xfcr"'), 5, 5, ""),
+    "octal_escapes": (
+        UMLAUT, evidence('"kennwort f\\303\\274r"'), 5, 5, ""),
+    "html_escapes": (
+        UMLAUT, evidence("<b>kennwort&nbsp;f&uuml;r</b>"), 5, 5, ""),
+    # The word is in one row and the escaped rest of the text in another.
+    "latin1_rest_elsewhere": (
+        UMLAUT, both(row("kennworter hier"), evidence("f%FCr%20b%FCro")),
+        5, 5, ""),
+    "percent_u_rest_elsewhere": (
+        UMLAUT, both(row("kennworter hier"), evidence("f%u00FCr%20b%u00FCro")),
+        5, 5, ""),
+    "python_rest_elsewhere": (
+        UMLAUT, both(row("kennworter hier"), evidence("f\\xfcr b\\xfcro")),
+        5, 5, ""),
+    "twice_encoded_rest_elsewhere": (
+        UMLAUT, both(row("kennworter hier"),
+                     evidence("f%25C3%25BCr%2520b%25C3%25BCro")), 5, 5, ""),
+    "three_times_encoded_rest_elsewhere": (
+        UMLAUT, both(row("kennworter hier"),
+                     evidence("f%2525C3%2525BCr%252520b%2525C3%2525BCro")),
+        5, 5, ""),
     "json_encoded_pair": (
         "Meet zebraquux\nat noon today",
         evidence(json.dumps({"c": "zebraquux\nat noon"})), 5, 5, ""),
@@ -300,7 +347,7 @@ EXCUSED = {
     "migration_key",
     "sidecar_field", "date_in_text", "backup_word", "singular_and_plural",
     "word_and_namespace", "namespace_pair", "meta_key_pair",
-    "words_in_two_rows"}
+    "words_in_two_rows", "percent_sign", "readable_escape"}
 WARNED = EXCUSED | {"name_as_whole_word", "name_as_whole_word_with_backup",
                     "name_before_punctuation", "name_in_markdown",
                     "credential_in_other_quotes", "part_in_row",
