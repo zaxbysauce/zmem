@@ -141,11 +141,10 @@ store or host config. Checks:
   skip and malformed ones warn — doctor never edits host state
 - Codex manifest hook trust (`untrusted-hook` check, issue #185): compares
   the pre-approval events the repo manifest registers (SessionStart,
-  PreToolUse) with the events the Codex config records trusted for the repo
-  (falling back to the box-wide union when no entry names this repo — on a
-  multi-repo box another repo's approval can stand in, so treat a pass as
-  inventory, not proof). Missing registered events warn
-  `untrusted-hook <ids>`; reapproval is always manual
+  PreToolUse) with the per-handler `hooks.state` entries the Codex config
+  keeps for the `zmem` plugin or this repo's hook file (the approval hash is
+  not verified, so a pass can cover older plugin contents). Unapproved or disabled
+  events warn `untrusted-hook <ids>`; reapproval is always manual
 - orphan-store inventory (issue #185): warns with `schema=`/`rows=` for
   every non-canonical SQLite store on the known host paths (plugin-data env
   dirs, `~/.zcode/memory/store.sqlite`); inspect then merge with

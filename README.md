@@ -899,10 +899,12 @@ store directory the plugin hosts use.
    broker that owns the store.
 3. Use `ZMEM_TIER0=native` for Codex cutover: keep Codex project instructions
    as the host's native Tier 0 and let zmem own the shared Tier 2 store.
-4. After an upgrade, re-approve the shipped hooks in the Codex TUI (`/hooks`)
-   when the manifest changes, and refresh the `hooks.state` hash so
-   `untrusted-hook` stops warning: trust the project, then reapprove the
-   events the manifest registers.
+4. After every upgrade, re-approve the shipped hooks in the Codex TUI
+   (`/hooks`), also when the hook manifest did not change: trust the project,
+   then reapprove the events the manifest registers. Codex stops the hooks when
+   any content of the plugin changed, and doctor cannot see that. Codex records
+   each approval as a `trusted_hash` under `hooks.state` in `config.toml`, and `untrusted-hook` stops warning when the
+   SessionStart and PreToolUse handlers each have one.
 
 #### Doctor install-skew and orphan-store checks (issue #185)
 
@@ -923,12 +925,15 @@ store directory the plugin hosts use.
   `Edit|Write|MultiEdit|NotebookEdit|Bash|apply_patch`, Stop, SubagentStart,
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
   subset of those (SessionStart, PreToolUse — the events that can execute
-  code before you approve) with the hook-trust state recorded for your
-  repo; missing pre-approval events warn
-  `untrusted-hook <ids>`. When no config entry names this repo, the
-  box-wide union of trusted events is used as a read-only inventory
-  fallback — on a multi-repo box another repo's approval can stand in, so
-  treat a pass as inventory rather than proof. Reapproval is always manual.
+  code before you approve) with the `hooks.state` entry Codex keeps for each
+  handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
+  plugin or this repository's `hooks/hooks.codex.json`; other files and
+  plugins do not count. When `config.toml` lists `zmem` plugins under
+  `[plugins."<id>"]`, each enabled one needs its own approval and the others do
+  not count. A handler with no `trusted_hash`, or with
+  `enabled = false`, warns `untrusted-hook <ids>`. Doctor does not compute
+  Codex's hash, so a pass can be an approval of older plugin contents.
+  Reapproval is always manual.
 - **`plugin-registries`** (issue #127) — read-only plugin-registry
   diagnostics: every Claude/ZCode registry entry is validated for `name`,
   `version`, and `install_path`, and a **dangling install path** (the

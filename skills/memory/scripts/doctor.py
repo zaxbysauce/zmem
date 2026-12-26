@@ -3847,32 +3847,72 @@ def _codex_manifest_hook_ids(path: Path) -> set[str]:
     return {_snake_event(str(name)) for name in events.keys()}
 
 
-def _codex_trusted_events(cfg, repo_root: Path) -> set[str]:
-    """Snake-cased event names trusted for repo_root in the Codex config.
+def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]]:
+    """(event label, group, handler) for each handler registered for event."""
+    found: set[tuple[str, str, str]] = set()
+    for name, groups in manifest.get("hooks", manifest).items():
+        if _snake_event(str(name)) != event or not isinstance(groups, list):
+            continue
+        for g, group in enumerate(groups):
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(handlers, list):
+                found.update((event, str(g), str(h)) for h in range(len(handlers)))
+    return found
 
-    Repo-specific first (normalized exact match on the hooks.state key);
-    when no entry names this repo, fall back to the union across all
-    entries — read-only inventory so a path-spelling change does not mask
-    an otherwise-trusted surface. Documented trade-off: on a multi-repo box
-    the union can let another repo's approval stand in for this repo's.
+
+def _codex_zmem_plugins(cfg) -> set[str] | None:
+    """Enabled ``zmem@*`` ids from ``[plugins."<id>"]``; None if none is listed.
+
+    Codex's rule: an explicit ``enabled``, else ``[plugins._default]``, else on.
+    """
+    plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
+    if not isinstance(plugins, dict):
+        return None
+    default = plugins.get("_default")
+    default_on = default.get("enabled", True) if isinstance(default, dict) else True
+    listed = {name: entry for name, entry in plugins.items()
+              if name.startswith("zmem@") and isinstance(entry, dict)}
+    if not listed:
+        return None
+    return {name for name, entry in listed.items()
+            if entry.get("enabled", default_on) is True}
+
+
+def _codex_hook_state(cfg, hooks_files: list[Path],
+                      plugins: set[str] | None) -> tuple[dict, dict]:
+    """Approved and disabled handlers of this repo's hook file, per source.
+
+    Codex keys hooks.state per handler: ``{source}:{event}:{group}:{handler}``,
+    where source is ``{plugin_id}:{path in plugin}`` for a plugin and the hooks
+    file path otherwise. Other files and plugins never count, nor does a zmem
+    plugin outside ``plugins`` when that set is given.
     """
     hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
     state = hooks.get("state") if isinstance(hooks, dict) else None
+    approved: dict[str, set] = {}
+    disabled: dict[str, set] = {}
     if not isinstance(state, dict):
-        return set()
-    target = _norm_key(repo_root)
-    has_repo_entry = False
-    matched: set[str] = set()
-    union: set[str] = set()
+        return approved, disabled
+    targets = {_norm_key(p) for f in hooks_files for p in (f, f.absolute())}
     for key, entry in state.items():
-        if not isinstance(entry, dict):
+        parts = str(key).rsplit(":", 3)
+        if len(parts) != 4 or not isinstance(entry, dict):
             continue
-        events = {_snake_event(str(name)) for name in entry.keys()}
-        union |= events
-        if _norm_key(key) == target:
-            has_repo_entry = True
-            matched |= events
-    return matched if has_repo_entry else union
+        source = parts[0]
+        plugin_id, _, relative = source.partition(":")
+        from_plugin = (plugin_id.startswith("zmem@")
+                       and (plugins is None or plugin_id in plugins)
+                       and relative == "hooks/hooks.codex.json")
+        if not from_plugin and _norm_key(source) not in targets:
+            continue
+        handler = tuple(parts[1:])
+        enabled = entry.get("enabled", True)
+        if enabled is False:
+            disabled.setdefault(source, set()).add(handler)
+        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
+                and entry["trusted_hash"]):
+            approved.setdefault(source, set()).add(handler)
+    return approved, disabled
 
 
 def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
@@ -3950,28 +3990,62 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         )
     registered_all = _codex_manifest_hook_ids(manifest_path)
     compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
-    trusted = _codex_trusted_events(cfg, repo_root)
-    missing = sorted(set(compared) - trusted)
+    plugins = _codex_zmem_plugins(cfg)
+    approved, disabled = _codex_hook_state(
+        cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
+    # Codex loads every enabled plugin, so each of them needs its own approval.
+    required = [f"{name}:hooks/hooks.codex.json" for name in sorted(plugins or ())]
+    trusted: list[str] = []
+    missing: list[str] = []
+    off: list[str] = []
+    unapproved: set[str] = set()
+    for event in compared:
+        handlers = _codex_hook_handlers(manifest_data, event)
+        # A source must approve every handler; an event with none never passes.
+        if required:
+            trust = all(handlers <= approved.get(name, set()) for name in required)
+        else:
+            trust = any(handlers <= seen for seen in approved.values())
+        if handlers and trust:
+            trusted.append(event)
+            continue
+        missing.append(event)
+        unapproved.update(name for name in plugins or ()
+                          if not handlers <= approved.get(
+                              f"{name}:hooks/hooks.codex.json", set()))
+        if any(handlers & disabled.get(name, set()) for name in required or disabled):
+            off.append(event)
     if missing:
+        summary = f"untrusted-hook {','.join(missing)}"
+        if off:
+            summary += f" (disabled in Codex: {','.join(off)})"
+        if unapproved:
+            # A plugin that is listed but no longer installed cannot be
+            # approved; its name tells the user which entry to remove.
+            summary += f" (plugins to approve or enable: {','.join(sorted(unapproved))})"
         return _check(
             "untrusted-hook",
             "warn",
-            f"untrusted-hook {','.join(missing)}",
+            summary,
             manifest_path=_display_path(manifest_path),
             config_path=_display_path(config_path),
             registered=compared,
-            trusted=sorted(trusted),
+            trusted=trusted,
             missing=missing,
+            disabled=off,
         )
     return _check(
         "untrusted-hook",
         "pass",
-        "All registered Codex hook events are trusted.",
+        "All registered Codex pre-approval hooks have a recorded approval. "
+        "doctor does not compute Codex's hash, so an approval can be for "
+        "older plugin contents. Reapprove the hooks after every upgrade.",
         manifest_path=_display_path(manifest_path),
         config_path=_display_path(config_path),
         registered=compared,
-        trusted=sorted(trusted),
+        trusted=trusted,
         missing=[],
+        disabled=[],
     )
 
 
@@ -5137,8 +5211,8 @@ def _recommendations(checks: list[dict]) -> list[str]:
         )
     if by_id.get("untrusted-hook", {}).get("status") == "warn":
         notes.append(
-            "Codex has not approved every registered hook event; reapprove "
-            "the listed events in Codex so each hook runs with explicit, "
+            "A registered Codex hook is not approved or is disabled; approve "
+            "or enable the listed events in Codex so each runs with explicit, "
             "reviewable consent (issue #185)."
         )
     orphan = by_id.get("orphan-store", {})
@@ -7110,6 +7184,48 @@ def _parse_now_epoch(now: str | None) -> float | None:
         return None
 
 
+def _check_capture_receipts(resolved_store: Path) -> dict:
+    """Issue #732: headroom under the capture receipt limit (read-only).
+
+    Only untimed (legacy) receipts warn: they never age out. Time-stamped ones
+    are retired when the total limit is reached.
+    """
+    conn = _open_store_ro(resolved_store)
+    if conn is None:
+        return _check(
+            "capture-receipts",
+            "skip",
+            "Store not available; skipped capture receipt headroom check.",
+        )
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='meta'").fetchone() is None:
+            return _check("capture-receipts", "skip",
+                          "No meta table; skipped capture receipt headroom check.")
+        from storelib.capture_write import receipt_status
+
+        status = receipt_status(conn)
+    except (ImportError, sqlite3.Error) as exc:
+        return _check(
+            "capture-receipts",
+            "warn",
+            f"Capture receipts could not be counted: {type(exc).__name__}: {exc}",
+        )
+    finally:
+        conn.close()
+    count, limit = status["legacy_count"], status["legacy_limit"]
+    summary = f"Capture receipts without a timestamp: {count} of {limit} used."
+    if count * 100 < limit * 80:
+        return _check("capture-receipts", "pass", summary, **status)
+    return _check(
+        "capture-receipts",
+        "warn",
+        summary + " At the limit, new captures with such operation IDs (for "
+        "example from Hermes) are refused.",
+        **status,
+    )
+
+
 def build_report(
     project: Path,
     repo_root: Path,
@@ -7263,6 +7379,8 @@ def build_report(
     checks.append(_check_ns_migration(resolved_store))
     # v13 (issue #65, 10.7/10.10): episode storage + MCP token scope.
     checks.append(_check_episode_tables(resolved_store))
+    # Issue #732: capture receipt headroom.
+    checks.append(_check_capture_receipts(resolved_store))
     checks.append(_check_mcp_token())
     # Issue #94: the miss-rate join — OPT-IN only (--miss-rate). Without the
     # flag doctor's behavior is byte-identical to pre-#94. The check refuses
