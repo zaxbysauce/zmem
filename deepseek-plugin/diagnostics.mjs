@@ -8,6 +8,13 @@ function safeField(value, limit) {
   return cleaned.slice(0, limit) || "-";
 }
 
+export function noteRetainFailure(sessionId, reason) {
+  try {
+    console.error("[zmem] auto-retain failed session="
+      + safeField(sessionId, 128) + " reason=" + safeField(reason, 64));
+  } catch { /* fail-open */ }
+}
+
 export function noteRegistryFailure(sessionId, detail = "") {
   try {
     console.error("[zmem] session identity registration failed session="
