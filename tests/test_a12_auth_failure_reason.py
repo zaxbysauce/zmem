@@ -151,14 +151,21 @@ def test_broker_names_the_failure_and_serves_no_snapshot():
         raise AssertionError("an offline copy was served to a denied client")
 
     for event in EVENTS:
+        deferred = []
         with _remote_env(_reject()) as data, \
                 mock.patch.object(snapshot, "_serve_offline_read", offline), \
-                mock.patch.object(snapshot, "_maybe_refresh", offline):
+                mock.patch.object(snapshot, "_start_refresh") as start:
             opqueue.enqueue("local", "capture", {
                 "content": "queued while denied", "namespace": NS,
                 "type": "lesson"})
-            result = broker.handle_event(event, _payload())
+            result = broker.handle_event(
+                event, _payload(), defer_observation=deferred.append)
+            # A refresh can start only here, and the broker would hide an
+            # error from it. So the calls are counted.
+            assert len(deferred) == 1, deferred
+            deferred[0]()
             log = _broker_log(data)
+        start.assert_not_called()
         # The user still sees what is queued.
         assert "queued while denied" in result["additionalContext"], result
         assert [row["reason"] for row in log
