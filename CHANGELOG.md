@@ -424,6 +424,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A queued `update`, `supersede` or `invalidate` now retires installed
+  procedures built on the changed memory in the same batch, and reports
+  `procedure_retirement_error` on the receipt when it cannot (#726). The new
+  read-only `writes-by-tag` command lists the memories that carry a tag and were
+  created since a time (#727).
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of

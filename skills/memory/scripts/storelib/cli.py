@@ -1235,8 +1235,8 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
                  "apply-ops", "--in", "-", "--json"],
-                input=payload, capture_output=True, text=True,
-                cwd=str(store_py.parent), timeout=120)
+                input=payload, capture_output=True, encoding="utf-8",
+                errors="replace", cwd=str(store_py.parent), timeout=120)
     if r.returncode != 0:
         print("[zmem] ops-flush: apply-ops failed: %s"
               % (r.stderr or "").strip()[:200], file=sys.stderr)
@@ -5908,6 +5908,15 @@ def main():
     p_convention_drift.add_argument("--json", action="store_true",
                                     help="emit {\"candidates\": [{\"id\": ...}]}")
 
+    p_by_tag = _add_parser(
+        "writes-by-tag",
+        help="list the memories that carry a tag and were created since a time "
+             "(read-only; tags are claims, not proof)")
+    p_by_tag.add_argument("--tag", required=True, help="one tag, matched exactly")
+    p_by_tag.add_argument("--since", required=True,
+                          help="UTC start time, YYYY-MM-DDTHH:MM:SSZ (inclusive)")
+    p_by_tag.add_argument("--json", action="store_true", help="emit JSON")
+
     p_source_exists = _add_parser(
         "source-exists", help="check whether a live source reference exists")
     p_source_exists.add_argument("--namespace", dest="namespace", required=True,
@@ -6847,6 +6856,11 @@ def main():
     # before every normal connect/migration/lease/rekey path.
     if args.cmd == "page":
         _dispatch_page(ap, args)
+
+    if args.cmd == "writes-by-tag":
+        from storelib import tag_review
+        sys.exit(tag_review.run(args, STORE_PATH, assert_store_schema_compatible,
+                                _schema_host))
 
     if args.cmd == "convention-drift":
         drift_handle = None

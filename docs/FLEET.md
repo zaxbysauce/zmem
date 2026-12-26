@@ -439,8 +439,14 @@ transaction, idempotently by `(op_id, principal)` (the schema-19
 per principal, so one caller cannot pre-claim or disclose another's
 canonical id), returning per-op receipts
 `{op_id, op, status: committed|rejected|duplicate|blocked, canonical_id,
-deduped}` — a dedup FOLD is `committed` + `deduped: true`; `duplicate` is
-only a replay. A dependent op names `id_or_dep` = an op_id, resolved
+deduped, procedure_retirement_error?}` — a dedup FOLD is `committed` +
+`deduped: true`; `duplicate` is
+only a replay. `procedure_retirement_error` means the change committed but an
+installed procedure built on it may still be active; `ops-flush --local`
+prints it, and a remote client keeps it in the entry's `receipt` in
+`queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
+on the hub). The value `edited skill kept active: <name>` means a user edited
+that installed skill, so it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub
 actually assigned (within the same batch; a dependency committed by an
 EARLIER batch is `blocked`, and the queue entry is retired with that
