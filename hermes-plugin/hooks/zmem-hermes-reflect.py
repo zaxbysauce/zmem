@@ -199,6 +199,17 @@ def _resolve_hook_namespace() -> str:
         return "user:global"
 
 
+def _is_unknown_project(namespace: str) -> bool:
+    """True when ``user:global`` is only the resolver's fallback, not a
+    configured namespace. ZMEM_NAMESPACE_FALLBACK=1 comes from an outer
+    launcher whose ZMEM_NAMESPACE was that same fallback."""
+    if namespace != "user:global" or os.environ.get(
+            "ZMEM_MCP_NAMESPACE", "").strip():
+        return False
+    return (not os.environ.get("ZMEM_NAMESPACE", "").strip()
+            or os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
+
+
 def _run_hermes_reflect(payload: dict) -> dict:
     """Run the one-payload ``hermes-reflect`` capture/prepare bridge.
 
@@ -520,6 +531,13 @@ def _retain_compatibility_payload(
     install costs nothing on this lane either.
     """
     if not _auto_retain_enabled():
+        return
+    if _is_unknown_project(namespace):
+        # Auto-retain never files an unknown project as global (issue #718).
+        # The live correction capture in main() keeps its fallback.
+        sys.stderr.write(
+            "[zmem] retain: namespace unresolved; auto-retain skipped (live "
+            "correction capture is separate and files under user:global)\n")
         return
     scripts = _scripts_dir()
     if scripts is None:
