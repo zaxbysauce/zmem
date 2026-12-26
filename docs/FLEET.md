@@ -638,9 +638,17 @@ counts, so a remote read prints the same key set as its local twin.
 ## T-11 delivery: declared offline mode — the revisioned, expiring, revocable broker snapshot (issue #290)
 
 `skills/memory/scripts/fleet/snapshot.py` owns the offline artifacts under
-`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json`. The local-store
-builder keeps `snapshot.prev.sqlite` until it publishes the new metadata.
-A metadata write failure restores the previous pair. The PUBLIC build seam is
+`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json`. The sqlite file
+also carries the metadata, and its atomic replace is the commit point: a
+reader ignores a `snapshot.meta.json` whose `build_id` belongs to another
+build, so it never sees a missing or mixed pair. Each build works in its own
+owner-only directory below `payload-src/` and is published only when its row
+count equals the payload's (zero rows is a valid payload; it is how a client
+loses revoked rows). A refresh that crashes or is killed leaves its directory
+there, with decoded memory text. It stays until another refresh runs, and for
+good if none does (issue #714). That refresh keeps a directory younger than 10
+minutes when the volume has no byte locks, and one younger than a day when its
+pid is in use again. The PUBLIC build seam is
 `build_snapshot` — the only `…snapshot…`-named public callable in fleet
 (the T-10 probe shape); it reads a source store read-only, applies the AC5
 dual scope law IN THE BUILDER (`user:global` unconditionally plus
@@ -666,9 +674,24 @@ served offline may be re-delivered live after reconnect by design):
   `reason: "snapshot-expired"`; state none keeps the exact T-08 fail-open.
   Every unreachable moment writes the persisted
   `<data>/broker/hub-unreachable.stamp` — the only cross-moment memory in
-  a per-moment-subprocess fleet. On a SUCCESSFUL hub read the broker
-  best-effort refreshes under `min(2000 ms, remaining // 4)` AFTER the
-  live result is chosen: refresh fires on none / stale (hourly cadence,
+  a per-moment-subprocess fleet. After a SUCCESSFUL hub read, and after
+  the hook has written its answer, `broker_cli` starts a detached process
+  for a best-effort refresh (issue #715). No hook waits for it. The hub has
+  120 s to send the snapshot, and the process ends after 300 s at the
+  latest. `refresh.lock` allows one refresh at a time per data directory.
+  `refresh-backoff.json` (owner-only) holds the last failure, or
+  `unfinished` while a refresh runs and after one died. `doctor --fleet`
+  shows it with a bounded detail. For a refused row this is its index and at
+  most the first 36 characters of its id, escaped. An id that is not a valid
+  UUID can hold any text the hub sent, so treat the detail as private; the
+  other columns of the row never appear in it. A refresh that ran into its
+  limit is reported as `time-limit`, not as `hub-unreachable`, and is not
+  retried before the next interval. `unfinished`, `start-failed`,
+  `worker-error` and `storage-error` block the next refresh for 300 s only,
+  the longest time a refresh can run. A payload that cannot be built waits
+  300 s beside a fresh pair, else for the interval. `storage-error` is a disk
+  or database error on this machine, not a bad payload.
+  Refresh fires on none / stale (hourly cadence,
   `ZMEM_SNAPSHOT_REFRESH_S` override) / the persisted
   unreachable→reachable transition, and the stamp clears ONLY when a
   refresh completed (a skipped or failed refresh re-arms it for the next
