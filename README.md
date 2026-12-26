@@ -930,9 +930,12 @@ store directory the plugin hosts use.
   plugin or this repository's `hooks/hooks.codex.json`; other files and
   plugins do not count. When `config.toml` lists `zmem` plugins under
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
-  not count. A handler with no `trusted_hash`, or with
-  `enabled = false`, warns `untrusted-hook <ids>`. Doctor does not compute
-  Codex's hash, so a pass can be an approval of older plugin contents.
+  not count. A `zmem` plugin in `~/.codex/plugins/cache` that `config.toml` does
+  not list needs approval too, because Codex can load it from another
+  configuration layer or a remote install; remove a leftover folder. A handler
+  with no `trusted_hash`, or with `enabled = false`, warns
+  `untrusted-hook <ids>`. Doctor does not compute Codex's hash, so a pass can
+  be an approval of older plugin contents.
   Reapproval is always manual.
 - **`plugin-registries`** (issue #127) — read-only plugin-registry
   diagnostics: every Claude/ZCode registry entry is validated for `name`,

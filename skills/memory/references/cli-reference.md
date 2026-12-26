@@ -123,7 +123,8 @@ explicit store snapshot:
 ```
 
 `capture-receipts` warns when receipts for operation IDs without a timestamp
-reach 80% of their limit. At the limit, new captures with such IDs are refused.
+reach 80% of their limit. Queued captures with such IDs count too, because each
+one reserves a receipt. At the limit, new captures with such IDs are refused.
 
 Doctor can identify lexical fallback from missing dependencies or model files.
 When Doctor reports an unverified effective lane, run the deep embedding health

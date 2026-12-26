@@ -428,10 +428,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
   that cannot use the embedding lease folder exit 77 with
   `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
-  when capture receipts without a timestamp reach 80% of their limit. The
-  `untrusted-hook` check reads the per-handler approvals that Codex really
-  writes, reports disabled hooks, and no longer accepts the approval of another
-  repository. `rekey` closes its lock file after a fatal lock error.
+  when capture receipts without a timestamp reach 80% of their limit, and it
+  counts the receipts that queued captures reserve. The `untrusted-hook` check
+  reads the per-handler approvals that Codex really writes, reports disabled
+  hooks, requires an approval for each installed `zmem` plugin that is not
+  disabled, and no longer accepts the approval of another repository. `rekey`
+  closes its lock file after a fatal lock error.
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and

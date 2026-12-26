@@ -3133,13 +3133,12 @@ def _snake_event(name: str) -> str:
 
 
 def _norm_key(path: str | Path) -> str:
-    """Platform-normalized comparison key for repo path strings.
+    """Platform-normalized comparison key for hooks file paths.
 
-    normcase alone is a no-op on POSIX, so lowercase explicitly as well:
-    a mixed-case hooks.state key must match the same repo on Linux exactly
-    as the pre-existing _norm_path matcher would (review PRR-012).
+    Codex looks the path up exactly, so only Windows ignores case here: on
+    POSIX, paths that differ in case can be different files.
     """
-    return os.path.normcase(str(Path(path))).lower()
+    return os.path.normcase(str(Path(path)))
 
 
 def _host_registry_status(
@@ -3860,22 +3859,45 @@ def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]
     return found
 
 
-def _codex_zmem_plugins(cfg) -> set[str] | None:
-    """Enabled ``zmem@*`` ids from ``[plugins."<id>"]``; None if none is listed.
+def _codex_cached_plugins(home: Path) -> set[str]:
+    """``zmem@*`` ids with a bundle in Codex's plugin cache.
+
+    Raises OSError when a folder cannot be read: unknown is not absent.
+    """
+    cache = home / ".codex" / "plugins" / "cache"
+    found: set[str] = set()
+    try:
+        marketplaces = os.listdir(cache)
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    for marketplace in marketplaces:
+        try:
+            if os.listdir(cache / marketplace / "zmem"):
+                found.add(f"zmem@{marketplace}")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return found
+
+
+def _codex_zmem_plugins(cfg, cached: set[str]) -> set[str] | None:
+    """``zmem@*`` ids that Codex can load; None if none is listed or cached.
 
     Codex's rule: an explicit ``enabled``, else ``[plugins._default]``, else on.
+    A cached plugin that this config does not list counts too: Codex also
+    loads plugins from other config layers and from remote installs.
     """
     plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
     if not isinstance(plugins, dict):
-        return None
+        plugins = {}
     default = plugins.get("_default")
     default_on = default.get("enabled", True) if isinstance(default, dict) else True
     listed = {name: entry for name, entry in plugins.items()
               if name.startswith("zmem@") and isinstance(entry, dict)}
-    if not listed:
+    unlisted = cached - listed.keys() if default_on is not False else set()
+    if not listed and not unlisted:
         return None
-    return {name for name, entry in listed.items()
-            if entry.get("enabled", default_on) is True}
+    return unlisted | {name for name, entry in listed.items()
+                       if entry.get("enabled", default_on) is True}
 
 
 def _codex_hook_state(cfg, hooks_files: list[Path],
@@ -3988,9 +4010,21 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
             config_path=_display_path(config_path),
             error="invalid TOML",
         )
+    try:
+        cached = _codex_cached_plugins(home)
+    except OSError as exc:
+        return _check(
+            "untrusted-hook",
+            "warn",
+            "The Codex plugin cache is unreadable; doctor cannot tell which "
+            f"zmem plugins need approval: {type(exc).__name__}: {exc}",
+            manifest_path=_display_path(manifest_path),
+            config_path=_display_path(config_path),
+            error=str(exc),
+        )
     registered_all = _codex_manifest_hook_ids(manifest_path)
     compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
-    plugins = _codex_zmem_plugins(cfg)
+    plugins = _codex_zmem_plugins(cfg, cached)
     approved, disabled = _codex_hook_state(
         cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
     # Codex loads every enabled plugin, so each of them needs its own approval.
@@ -4020,8 +4054,8 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         if off:
             summary += f" (disabled in Codex: {','.join(off)})"
         if unapproved:
-            # A plugin that is listed but no longer installed cannot be
-            # approved; its name tells the user which entry to remove.
+            # A plugin that is only listed or only left in the cache cannot be
+            # approved; its name tells the user which one to remove.
             summary += f" (plugins to approve or enable: {','.join(sorted(unapproved))})"
         return _check(
             "untrusted-hook",
@@ -7184,11 +7218,37 @@ def _parse_now_epoch(now: str | None) -> float | None:
         return None
 
 
+def _queued_capture_ids(resolved_store: Path) -> set[str]:
+    """Operation IDs that the capture queue of this store still holds.
+
+    Reads the queue without its lock and without creating files. Raises when
+    a queue exists but cannot be read.
+    """
+    from storelib import capture_backlog
+
+    # The path rule of capture_backlog.target_identity. That function cannot
+    # be used: doctor's connection can be a private copy in another folder.
+    directory = capture_backlog._queue_directory(
+        {"path": os.path.normcase(os.path.realpath(os.path.abspath(resolved_store)))})
+    try:
+        os.lstat(directory / "queue.ready")
+    except FileNotFoundError:
+        return set()  # The queue accepts work only after this marker exists.
+    queue = _open_store_ro(directory / "queue.sqlite3")
+    if queue is None:
+        raise RuntimeError("the capture queue is missing or unreadable")
+    try:
+        return capture_backlog._active_ids(queue)
+    finally:
+        queue.close()
+
+
 def _check_capture_receipts(resolved_store: Path) -> dict:
     """Issue #732: headroom under the capture receipt limit (read-only).
 
     Only untimed (legacy) receipts warn: they never age out. Time-stamped ones
-    are retired when the total limit is reached.
+    are retired when the total limit is reached. Queued captures reserve a
+    slot each, so they count as the write path counts them.
     """
     conn = _open_store_ro(resolved_store)
     if conn is None:
@@ -7202,10 +7262,12 @@ def _check_capture_receipts(resolved_store: Path) -> dict:
                         "AND name='meta'").fetchone() is None:
             return _check("capture-receipts", "skip",
                           "No meta table; skipped capture receipt headroom check.")
-        from storelib.capture_write import receipt_status
+        from storelib import capture_write
 
-        status = receipt_status(conn)
-    except (ImportError, sqlite3.Error) as exc:
+        status = capture_write.receipt_status(conn)
+        reserved = capture_write.legacy_reserved(
+            conn, _queued_capture_ids(resolved_store))
+    except (ImportError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         return _check(
             "capture-receipts",
             "warn",
@@ -7214,14 +7276,19 @@ def _check_capture_receipts(resolved_store: Path) -> dict:
     finally:
         conn.close()
     count, limit = status["legacy_count"], status["legacy_limit"]
+    status["legacy_reserved"] = reserved
     summary = f"Capture receipts without a timestamp: {count} of {limit} used."
-    if count * 100 < limit * 80:
+    if reserved:
+        summary += f" Queued captures reserve {reserved} more."
+    if (count + reserved) * 100 < limit * 80:
         return _check("capture-receipts", "pass", summary, **status)
+    when = ("are refused now" if count + reserved >= limit
+            else "will be refused once the limit is reached")
     return _check(
         "capture-receipts",
         "warn",
-        summary + " At the limit, new captures with such operation IDs (for "
-        "example from Hermes) are refused.",
+        f"{summary} New captures with such operation IDs (for example from "
+        f"Hermes) {when}.",
         **status,
     )
 
