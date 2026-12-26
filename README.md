@@ -2313,8 +2313,9 @@ on the authoritative hub for versioned local CPU, GPU, or remote inference.
    blobs whose byte length does not match the declared vector dimension. A
    clean store prints `reembed check: 0 inconsistencies`; an inconsistent store
    exits 1, and a store with an active `-wal` sidecar exits 2 so the check cannot
-   recover or create shared-memory files. When the native index table
-   (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
+   recover or create shared-memory files. If the native table declaration
+   query fails, the check also exits 2 with a diagnostic. When the native
+   index table (`memory_vec`) is absent, the check exits 0 with a per-revision blob census
    marked `native_index_absent` instead of refusing. The command never
    downloads a model or changes the store.
 

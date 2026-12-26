@@ -7727,16 +7727,21 @@ def _reembed(conn: sqlite3.Connection) -> None:
 _MAX_PLAUSIBLE_VEC_DIM = 4096
 
 
-def _declared_vec0_dim(conn: sqlite3.Connection) -> int | None:
+def _declared_vec0_dim(
+    conn: sqlite3.Connection, *, strict_probe: bool = False
+) -> int | None:
     """Dimension DECLARED by the existing memory_vec virtual table, parsed
     from its stored CREATE statement. None means no table exists (sqlite-vec
     never loaded for this store). An unparseable declaration raises: guessing
-    would corrupt the very index this command owns."""
+    would corrupt the very index this command owns. A strict probe also
+    raises if SQLite cannot read the declaration."""
     try:
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_vec'"
         ).fetchone()
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        if strict_probe:
+            raise RuntimeError(f"memory_vec declaration probe failed: {exc}") from exc
         return None
     if not row or not row[0]:
         return None
