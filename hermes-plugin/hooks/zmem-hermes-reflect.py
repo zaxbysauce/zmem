@@ -210,6 +210,17 @@ def _is_unknown_project(namespace: str) -> bool:
             or os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
 
 
+def _remote_flag() -> list[str]:
+    """``--remote`` for a ``store.py`` child when MCP mode is selected here.
+
+    The child sees ZMEM_REMOTE_URL itself, but not these two variables. With
+    the flag it refuses a namespace that holds a credential (issue #698)."""
+    if (os.environ.get("ZMEM_MCP_URL", "").strip()
+            or os.environ.get("ZMEM_HERMES_MODE", "").strip().lower() == "mcp"):
+        return ["--remote"]
+    return []
+
+
 def _run_hermes_reflect(payload: dict) -> dict:
     """Run the one-payload ``hermes-reflect`` capture/prepare bridge.
 
@@ -220,7 +231,8 @@ def _run_hermes_reflect(payload: dict) -> dict:
     scripts = _scripts_dir()
     if scripts is None:
         return {}
-    cmd = [sys.executable, str(scripts / "store.py"), "hermes-reflect", "--json"]
+    cmd = [sys.executable, str(scripts / "store.py"), "hermes-reflect", "--json",
+           *_remote_flag()]
     timeout_s = _clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", ""))
     try:
         r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True,
@@ -228,6 +240,10 @@ def _run_hermes_reflect(payload: dict) -> dict:
                            errors="replace")
     except (subprocess.TimeoutExpired, OSError):
         return {}
+    if "namespace_secret_like" in (r.stderr or ""):
+        # The one refusal that a person must solve. Never the raw child text.
+        sys.stderr.write("[zmem] hermes: namespace_secret_like; correction "
+                         "was not queued, use another project name\n")
     if r.returncode != 0:
         return {}
     try:
@@ -562,10 +578,7 @@ def _retain_compatibility_payload(
         retain = subprocess.run(
             [sys.executable, str(store_py), "retain", "--input", "-",
              "--namespace", namespace, "--session", session_id,
-             "--host", "hermes-compat"]
-            # The child sees ZMEM_REMOTE_URL itself, but not this one.
-            + (["--remote"] if os.environ.get("ZMEM_MCP_URL", "").strip()
-               else []),
+             "--host", "hermes-compat", *_remote_flag()],
             input=adapt.stdout, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=_clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", "")),

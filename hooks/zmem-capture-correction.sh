@@ -233,15 +233,24 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
         # enqueue must degrade to the local sink, never to a silent drop.
         # stderr carries the reason (the 2>/dev/null below keeps it out of
         # the model context; the hook log shows it to an operator).
+        # The failure can come before the credential check in enqueue. So the
+        # namespace is checked here too, before a lock file gets its name
+        # (issue #698). When the check cannot run, nothing is stored.
+        _ok = False
+        _sink = "nothing was stored"
         try:
-            with cq.queue_lock(sys.argv[3]) as _acquired:
-                _result = cq._append_queue_locked(sys.argv[3], item) if _acquired else {"ok": False, "reason": "lock_held"}
-            _ok = _result["ok"]
+            from redaction import has_credential_shape as _credential
+            _refused = _credential(sys.argv[3])
+            if not _refused:
+                with cq.queue_lock(sys.argv[3]) as _acquired:
+                    _result = cq._append_queue_locked(sys.argv[3], item) if _acquired else {"ok": False, "reason": "lock_held"}
+                _ok = _result["ok"]
+                if _ok:
+                    _sink = "fell back to the local correction queue"
         except Exception:
             _ok = False
         print("zmem capture-correction: op-queue enqueue failed ("
-              + type(_exc).__name__ + "); fell back to the local "
-              "correction queue", file=sys.stderr)
+              + type(_exc).__name__ + "); " + _sink, file=sys.stderr)
 else:
     with cq.queue_lock(sys.argv[3]) as _acquired:
         _result = cq._append_queue_locked(sys.argv[3], item) if _acquired else {"ok": False, "reason": "lock_held"}

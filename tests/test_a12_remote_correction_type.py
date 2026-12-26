@@ -126,6 +126,16 @@ def _local(env):
     return {k: v for k, v in env.items() if k != "ZMEM_REMOTE_URL"}
 
 
+# Runs store.py without the function that checks a namespace.
+_NO_CHECK = (
+    "import runpy, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "import redaction\n"
+    "del redaction.has_credential_shape\n"
+    "sys.argv = sys.argv[2:]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+
+
 def _run_driver(env, namespace):
     done = _run_python(dict(env, ZMEM_AUTO_RETAIN="1"), [
         RETAIN_DRIVER, "--host", "claude", "--session", SESSION,
@@ -459,13 +469,6 @@ def test_retention_refusal_is_for_a_credential_in_remote_mode_only():
 
 
 def test_retention_queues_nothing_when_the_check_cannot_run():
-    script = (
-        "import runpy, sys\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import redaction\n"
-        "del redaction.has_credential_shape\n"
-        "sys.argv = sys.argv[2:]\n"
-        "runpy.run_path(sys.argv[0], run_name='__main__')\n")
     row = json.dumps({
         "evidence_id": "e-1", "text": REMEMBER, "session": SESSION,
         "timestamp": "2026-10-01T00:00:00Z", "namespace": NS,
@@ -475,7 +478,7 @@ def test_retention_queues_nothing_when_the_check_cannot_run():
         client, _hub_dir = _case("retain-closed")
         env = _client_env(client, ZMEM_AUTO_RETAIN="1")
         done = _run_python(env if remote else _local(env), [
-            "-c", script, SCRIPTS_DIR, SCRIPTS_DIR / "store.py", "retain",
+            "-c", _NO_CHECK, SCRIPTS_DIR, SCRIPTS_DIR / "store.py", "retain",
             "--input", "-", "--namespace", NS, "--session", SESSION,
             "--host", "claude"], row)
         assert done.returncode == 0, done.stderr
@@ -505,6 +508,78 @@ def test_hermes_hook_retention_refuses_the_credential():
             assert TOKEN_BODY not in done.stdout + done.stderr
             assert _traces(client, TOKEN_BODY) == [], (
                 extra, _traces(client, TOKEN_BODY))
+
+
+def test_hermes_live_capture_refuses_the_credential():
+    remote = {"ZMEM_REMOTE_URL": "http://127.0.0.1:9/mcp"}
+    mcp = {"ZMEM_MCP_URL": "http://127.0.0.1:9/mcp"}
+    for extra, namespace, count in (
+            (remote, TOKEN_NS, 0), (mcp, TOKEN_NS, 0),
+            ({"ZMEM_HERMES_MODE": "mcp"}, TOKEN_NS, 0),
+            # Both capture lanes and the delivery after them.
+            (dict(remote, ZMEM_AUTO_RETAIN="1", ZMEM_INJECT="1"), TOKEN_NS, 0),
+            (dict(mcp, ZMEM_AUTO_RETAIN="1", ZMEM_INJECT="1"), TOKEN_NS, 0),
+            (remote, NS, 1), (mcp, NS, 1), ({}, TOKEN_NS, 1)):
+        client, _hub_dir = _case("live-hermes")
+        env = dict(_local(_client_env(client)), ZMEM_AUTO_RETAIN="0",
+                   ZMEM_NAMESPACE=namespace, ZMEM_INJECT="0",
+                   ZMEM_MCP_TIMEOUT="30")
+        env.update(extra)
+        done = _run_python(env, [HERMES_HOOK], json.dumps(
+            {"session_id": SESSION, "user_message": PLAIN}))
+        assert done.returncode == 0, done.stderr
+        assert _retained(client) == [PLAIN] * count, (extra, done.stderr)
+        # The marker says "queued", so a refusal must not leave one.
+        assert len(list(client.rglob("*.corr"))) == count, extra
+        assert ("hermes: namespace_secret_like" in done.stderr) == (
+            not count), (extra, done.stderr)
+        if not count:
+            assert TOKEN_BODY not in done.stdout + done.stderr
+            assert _traces(client, TOKEN_BODY) == [], (
+                extra, _traces(client, TOKEN_BODY))
+
+
+def test_hermes_live_capture_queues_nothing_when_the_check_cannot_run():
+    for remote in (True, False):
+        client, _hub_dir = _case("live-closed")
+        env = _client_env(client)
+        done = _run_python(env if remote else _local(env), [
+            "-c", _NO_CHECK, SCRIPTS_DIR, SCRIPTS_DIR / "store.py",
+            "hermes-reflect", "--json"], json.dumps(
+                {"namespace": NS, "session_id": SESSION,
+                 "user_message": PLAIN}))
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout)["correction_captured"] is not remote
+        assert _retained(client) == ([] if remote else [PLAIN]), remote
+
+
+def test_correction_hook_fallback_does_not_store_a_credential():
+    """The op queue can fail before it checks the namespace."""
+    plugin = _SCRATCH / "broken-plugin"
+    scripts = plugin / "skills" / "memory" / "scripts"
+    shutil.copytree(SCRIPTS_DIR, scripts,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (scripts / "fleet" / "opqueue.py").write_text(
+        "raise ImportError('broken')\n", encoding="utf-8")
+
+    def run(namespace):
+        client, _hub_dir = _case("fallback")
+        output = _run_hook(_client_env(
+            client, ZMEM_ROOT=str(plugin), ZMEM_NAMESPACE=namespace), PLAIN)
+        return client, output
+
+    client, output = run(NS)
+    assert _retained(client) == [PLAIN], output
+    client, output = run(TOKEN_NS)
+    assert "looks like a credential" in output, output
+    assert TOKEN_BODY not in output, output
+    assert _retained(client) == [] and _traces(client, TOKEN_BODY) == []
+    # Without the check no name is safe to store.
+    with (scripts / "redaction.py").open("a", encoding="utf-8") as handle:
+        handle.write("\n\ndel has_credential_shape\n")
+    client, output = run(NS)
+    assert "correction was not captured" in output, output
+    assert _retained(client) == [], output
 
 
 def _run_plugin(root, env, script):
