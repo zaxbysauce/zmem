@@ -109,6 +109,9 @@ SCRIPTS_DIR_PY="$(join_path "$(to_py_path "$PLUGIN_ROOT")" skills memory scripts
 # launcher sets ZMEM_NAMESPACE for this hook (it is a NEEDS_NAMESPACE consumer).
 # Legacy fallback matches the other hooks for manual invocation.
 NS="${ZMEM_NAMESPACE:-}"
+# Trim as the capture entry and retain driver do: one project, one queue.
+NS="${NS#"${NS%%[![:space:]]*}"}"
+NS="${NS%"${NS##*[![:space:]]}"}"
 SESSION="${ZMEM_SESSION:-}"
 HOST="${ZMEM_HOST:-}"
 
