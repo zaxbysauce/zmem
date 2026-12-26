@@ -250,9 +250,10 @@ def test_another_named_row_does_not_authorise_the_edit():
         before = _state(box)
         for ids in ((OLD, real), (real, OLD)):
             _refused(box, before, box.purge(*ids), (keeper,), (B,))
-        # A keeper that is named itself is deleted, not edited.
+        # A keeper that is named itself is deleted, not edited. (Its text has
+        # the ids that are now in the deny-list, so the exit code is 5.)
         result = box.purge(OLD, real, keeper)
-        assert result.returncode == 0, result.stderr
+        assert "REFUSED" not in result.stderr, result.stderr
         assert box.ids() == set()
 
 
@@ -407,6 +408,20 @@ def test_row_that_moves_after_the_check_is_refused():
             if as_json:
                 assert _listed(result) == [
                     (first, B, "deletion", "store.sqlite")]
+
+
+def test_named_row_that_disappears_after_the_check_is_refused():
+    with purge_store() as box:
+        first, second = _chain(box)
+        hook = _MOVE_BEFORE_LIVE.replace(
+            "UPDATE memory SET namespace=? WHERE id=?",
+            "DELETE FROM memory WHERE ?=? AND id='%s'" % second)
+        result = box.purge_with_fault(
+            hook % (str(box.store), ("x", "x")), second)
+        assert result.returncode == 4, result.stderr
+        assert "another process" in result.stderr
+        assert box.ids() == {first}
+        assert box.sql("SELECT id FROM purged_id") == []
 
 
 def test_row_of_a_backup_that_moves_after_the_check_is_kept():

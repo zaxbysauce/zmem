@@ -25,7 +25,7 @@ from pathlib import Path
 import embed_profiles as _profiles
 from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
-from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
+from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PURGED_EVIDENCE, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
 from storelib.state_expiry import validate_inject_until
 from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
@@ -1602,16 +1602,21 @@ def _expiry_record_is_identical(conn: sqlite3.Connection, obj: dict) -> bool:
         obj["inject_until"], obj["expiry_class"])
 
 
-def _purged_ids(conn: sqlite3.Connection) -> set:
-    """Ids removed by `purge` (issue #255). Empty when the additive
-    purged_id table does not exist yet (pre-#255 store / old snapshot)."""
+def _purged_ids(conn: sqlite3.Connection, *, evidence: bool = False) -> set:
+    """Memory ids removed by `purge` (issue #255), or with ``evidence`` the
+    ids that no evidence may have. Empty when the additive purged_id table
+    does not exist yet (pre-#255 store / old snapshot).
+
+    An evidence id does not deny a memory: an import can give a record the id
+    of an unrelated memory (issue #710)."""
     try:
         row = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_id'"
         ).fetchone()
         if row is None:
             return set()
-        return {r[0] for r in conn.execute("SELECT id FROM purged_id")}
+        return {r[0] for r in conn.execute("SELECT id, purged_at FROM purged_id")
+                if evidence or not r[1].endswith(PURGED_EVIDENCE)}
     except sqlite3.Error:
         return set()
 
@@ -1622,8 +1627,9 @@ def _is_purged(conn: sqlite3.Connection, mid: str) -> bool:
     ).fetchone()
     if row is None:
         return False
-    return conn.execute(
-        "SELECT 1 FROM purged_id WHERE id=?", (mid,)).fetchone() is not None
+    row = conn.execute(
+        "SELECT purged_at FROM purged_id WHERE id=?", (mid,)).fetchone()
+    return row is not None and not row[0].endswith(PURGED_EVIDENCE)
 
 
 def _record_source_change(source_changes, memory_id):
@@ -2727,9 +2733,10 @@ def _strict_ingest_staged(
     # take the main path below; evidence ids are also skipped so an export
     # captured before purge cannot resurrect an orphaned excerpt.
     purged_ids = _purged_ids(conn)
+    purged_evidence = _purged_ids(conn, evidence=True)
     available_memory = memory_ids | existing_memory | purged_ids
     available_episode = episode_ids | existing_episode
-    available_evidence = evidence_ids | existing_evidence | purged_ids
+    available_evidence = evidence_ids | existing_evidence | purged_evidence
     for table, obj in rows:
         if table == "episode" and obj.get("summary_memory_id"):
             if obj["summary_memory_id"] not in available_memory:
@@ -2907,7 +2914,7 @@ def _strict_ingest_staged(
             if table == "memory_evidence" and obj["memory_id"] in purged_ids
         }
         for table, obj in rows:
-            if table != "evidence" or obj["id"] in purged_ids:
+            if table != "evidence" or obj["id"] in purged_evidence:
                 continue
             if obj["id"] in purged_orphan_evidence:
                 continue  # issue #255: excerpt of a purged memory stays gone
@@ -2974,7 +2981,7 @@ def _strict_ingest_staged(
         for table, obj in rows:
             if table == "episode_evidence":
                 if (obj["evidence_id"] in purged_orphan_evidence
-                        or obj["evidence_id"] in purged_ids):
+                        or obj["evidence_id"] in purged_evidence):
                     continue  # issue #255: junction for purged evidence is dropped
                 parent = conn.execute(
                     "SELECT 1 FROM episode WHERE id=?", (obj["episode_id"],)
@@ -2992,7 +2999,7 @@ def _strict_ingest_staged(
                 _store_generation.bump_mutation_generation(conn)  # issue #474 census
             elif table == "memory_evidence":
                 if (obj["memory_id"] in purged_ids
-                        or obj["evidence_id"] in purged_ids):
+                        or obj["evidence_id"] in purged_evidence):
                     continue  # issue #255/#256: evidence for a purged memory is dropped
                 parent = conn.execute(
                     "SELECT 1 FROM memory WHERE id=?", (obj["memory_id"],)

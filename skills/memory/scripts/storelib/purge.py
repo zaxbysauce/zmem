@@ -48,6 +48,9 @@ from pathlib import Path
 from typing import Any
 
 from storelib.schema import (
+    PURGED_EVIDENCE,
+    PURGED_FLAGGED,
+    PURGED_MEMORY,
     _acquire_schema_lock_with_liveness,
     STORE_PATH,
     SCHEMA_LOCK_POLL_SECONDS,
@@ -105,6 +108,23 @@ _ID_SIDE_TABLES = (
 
 RETRACTED_META_PREFIX = "belief_retracted:"
 _CROSS_NAMESPACE_FLAG = "--allow-cross-namespace"
+# What purge would do to a row of another namespace (the "kind" in --json).
+_DELETION = "deletion"
+_MERGED_TEXT_EDIT = "merged_text_edit"
+_EVIDENCE_DELETION = "evidence_deletion"
+
+
+class _CrossNamespace(RuntimeError):
+    """The purge would change rows of other namespaces without the flag."""
+
+    def __init__(self, rows: list[dict[str, Any]]):
+        super().__init__("purge REFUSED: rows of other namespaces")
+        self.rows = rows
+
+
+def _check_foreign(res: dict[str, Any], allowed: bool) -> None:
+    if res["foreign"] and not allowed:
+        raise _CrossNamespace(res["foreign"])
 
 
 def _tokens(text: str) -> set[str]:
@@ -148,31 +168,60 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 
 def _denylisted_ids(conn: sqlite3.Connection) -> set[str]:
+    """The memory ids of the deny-list. An older client did not record the
+    kind, so its evidence ids are here too."""
     if not _table_exists(conn, "purged_id"):
         return set()
-    return {r[0] for r in conn.execute("SELECT id FROM purged_id")}
+    return {mid for mid, stamp in conn.execute(
+        "SELECT id, purged_at FROM purged_id")
+        if not stamp.endswith(PURGED_EVIDENCE)}
+
+
+def _run_of(stamp: str) -> str:
+    """The time in ``purged_at``, without the kind of the id."""
+    return stamp.split(" ", 1)[0]
 
 
 def _run_stamp(conn: sqlite3.Connection) -> str:
-    """The first second that no earlier purge used, so that one ``purged_at``
-    value means one run."""
+    """The first second that no earlier purge used, so that one time in
+    ``purged_at`` means one run."""
+    used = {_run_of(stamp) for (stamp,) in conn.execute(
+        "SELECT DISTINCT purged_at FROM purged_id")}
     stamp = now_iso()
-    while conn.execute("SELECT 1 FROM purged_id WHERE purged_at=?",
-                       (stamp,)).fetchone() is not None:
+    while stamp in used:
         stamp = (datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
                  + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return stamp
 
 
-def _same_run_ids(conn: sqlite3.Connection, ids: list[str]) -> list[str]:
-    """Every id that the runs which purged ``ids`` removed. One run writes one
-    ``purged_at`` value, so a retry can find the older versions again after
-    the rows, and with them the update_of chain, are gone."""
-    found = [r[0] for r in conn.execute(
-        "SELECT id FROM purged_id WHERE purged_at IN "
-        "(SELECT purged_at FROM purged_id WHERE id IN (%s)) ORDER BY id"
-        % _placeholders(ids), ids)]
-    return list(dict.fromkeys(list(ids) + found))
+def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
+                  named: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """Every memory id that the runs which purged ``retry_ids`` removed, and
+    the ``leaders`` of these ids for ``_resolve``. One run writes one time, so
+    a retry can find the older versions again after the rows, and with them
+    the update_of chain, are gone.
+
+    A row that is in the store was not removed. An older client listed the
+    evidence ids of a run too, and such an id can be the id of an unrelated
+    memory (issue #710)."""
+    stamps = {mid: stamp for mid, stamp in conn.execute(
+        "SELECT id, purged_at FROM purged_id "
+        "WHERE id NOT IN (SELECT id FROM memory) ORDER BY id")}
+    runs: dict[str, list[str]] = {}
+    for rid in retry_ids:
+        runs.setdefault(_run_of(stamps[rid]), []).append(rid)
+    found: list[str] = []
+    leaders: dict[str, Any] = {}
+    for mid, stamp in stamps.items():
+        if (mid in named or _run_of(stamp) not in runs
+                or stamp.endswith(PURGED_EVIDENCE)):
+            continue
+        found.append(mid)
+        if stamp.endswith(PURGED_FLAGGED):
+            leaders[mid] = None
+        elif not stamp.endswith(PURGED_MEMORY):
+            leaders[mid] = runs[_run_of(stamp)]
+    return retry_ids + found, leaders
 
 
 def _placeholders(ids: list[str]) -> str:
@@ -188,7 +237,36 @@ def _base_id(entry: str) -> str:
 # Resolution (read-only)
 # --------------------------------------------------------------------------
 
-def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
+def _orphaned_evidence(conn: sqlite3.Connection, chain: list[str],
+                       doomed: list[str]) -> dict[str, set[str]]:
+    """The evidence that no memory cites after ``doomed`` is deleted, each
+    with the rows of ``chain`` that cite it. A link of an episode does not
+    keep evidence: the excerpt can quote the purged text (issue #255)."""
+    tables = [(table, column) for table, column in (
+        ("memory_evidence", "memory_id"), ("belief_head_evidence", "source_id"))
+        if chain and _table_exists(conn, table)]
+    cited: dict[str, set[str]] = {}
+    for table, column in tables:
+        for mid, ev in conn.execute(
+                "SELECT %s, evidence_id FROM %s WHERE %s IN (%s)" % (
+                    column, table, column, _placeholders(chain)), chain):
+            cited.setdefault(ev, set()).add(mid)
+    return {ev: cited[ev] for ev in sorted(cited) if not any(
+        conn.execute("SELECT 1 FROM %s WHERE evidence_id=? AND %s NOT IN (%s)"
+                     % (table, column, _placeholders(doomed)),
+                     [ev, *doomed]).fetchone() for table, column in tables)}
+
+
+def _resolve(conn: sqlite3.Connection, ids: list[str],
+             leaders: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What a purge of ``ids`` deletes and changes.
+
+    Each id speaks for its own namespace, except the ids of an earlier run in
+    ``leaders``. None: that run had the flag for this row, so the row may go,
+    but it speaks for nothing. A list: an older client did not record what the
+    id was, so only the namespaces of these named ids count."""
+    leaders = leaders or {}
+    approved = {mid for mid, named in leaders.items() if named is None}
     requested = list(dict.fromkeys(ids))
     missing = [i for i in requested if conn.execute(
         "SELECT 1 FROM memory WHERE id=?", (i,)).fetchone() is None]
@@ -199,7 +277,9 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
     reach: dict[str, set[Any]] = {}
     for rid in requested:
         cur = rid
-        home = None
+        homes = {row["namespace"] for named in leaders.get(rid, [rid]) or []
+                 for row in conn.execute(
+                     "SELECT namespace FROM memory WHERE id=?", (named,))}
         path_seen: set[str] = set()
         while cur:
             # A shared predecessor is legitimate when several requested ids
@@ -229,9 +309,7 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
                     "superseded row in namespace %s - it is still live. Check "
                     "it; if it must go too, purge it on its own first, then "
                     "run this command again" % (cur, _esc(row["namespace"])))
-            if cur == rid:
-                home = row["namespace"]
-            reach.setdefault(cur, set()).add(home)
+            reach.setdefault(cur, set()).update(homes)
             if cur not in chain_seen:
                 chain_seen.add(cur)
                 chain.append(cur)
@@ -258,7 +336,8 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
     keepers: list[dict[str, Any]] = []
     all_keepers: list[dict[str, Any]] = []
     for r in conn.execute(
-            "SELECT id, content, content_norm, merged_from FROM memory "
+            "SELECT id, namespace, content, content_norm, merged_from "
+            "FROM memory "
             "WHERE merged_from IS NOT NULL AND merged_from != ''"):
         mids = [m.strip() for m in (r["merged_from"] or "").split(",")
                 if m.strip()]
@@ -276,6 +355,10 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
             keepers.append({"row": entry["row"], "purged": hit,
                             "merged": entry["ids"]})
             absorbed.add(entry["row"]["id"])
+            # Each absorbed text needs its own approval, so a named row of the
+            # keeper's namespace does not speak for the other texts.
+            reach.setdefault(entry["row"]["id"], set.intersection(
+                *(reach[_base_id(m)] for m in hit)))
             progressed = True
         if not progressed:
             break
@@ -293,7 +376,8 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
     # named id speaks only for the rows of its own namespace. The stored
     # values are compared here, not in SQL, so that NULL is a value too.
     foreign = {mid: rows[mid]["namespace"] for mid in chain
-               if rows[mid]["namespace"] not in reach[mid]}
+               if mid not in approved
+               and rows[mid]["namespace"] not in reach[mid]}
     summary_reach: dict[tuple[str, Any], set[Any]] = {}
 
     summary_deletes: list[dict[str, Any]] = []
@@ -318,9 +402,30 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
                             reach[pid])
     foreign.update({sid: ns for (sid, ns), homes in summary_reach.items()
                     if sid not in chain_seen and ns not in homes})
+    foreign_rows = [{"id": mid, "namespace": ns, "kind": _DELETION}
+                    for mid, ns in foreign.items()]
+    doomed = list(dict.fromkeys(
+        chain + [sd["summary_id"] for sd in summary_deletes]))
+    foreign_rows += [
+        {"id": k["row"]["id"], "namespace": k["row"]["namespace"],
+         "kind": _MERGED_TEXT_EDIT} for k in keepers
+        if k["row"]["id"] not in doomed
+        and k["row"]["namespace"] not in reach[k["row"]["id"]]]
+    evidence = _orphaned_evidence(conn, chain, doomed)
+    if evidence and _table_exists(conn, "episode_evidence"):
+        for ev, citing in evidence.items():
+            speaks_for = set().union(*(reach[mid] for mid in citing))
+            foreign_rows += [
+                {"id": ev, "namespace": ns, "kind": _EVIDENCE_DELETION}
+                for (ns,) in conn.execute(
+                    "SELECT DISTINCT e.namespace FROM episode_evidence x "
+                    "JOIN episode e ON e.id = x.episode_id "
+                    "WHERE x.evidence_id=? ORDER BY 1", (ev,))
+                if ns not in speaks_for]
 
     return {
         "requested": requested,
+        "leaders": leaders,
         "missing": missing,
         "chain": chain,
         "rows": rows,
@@ -328,8 +433,10 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
         "keepers": keepers,
         "heads": heads,
         "summary_deletes": summary_deletes,
-        "foreign": [{"id": mid, "namespace": ns}
-                    for mid, ns in foreign.items()],
+        "evidence": list(evidence),
+        "foreign": foreign_rows,
+        # The deny-list keeps these apart from the rows of the named ids.
+        "flagged": set(foreign) | approved,
     }
 
 
@@ -341,6 +448,7 @@ def _touched_namespaces(conn: sqlite3.Connection,
     ids += [s["id"] for s in res["successor_updates"]]
     ids += [sd["summary_id"] for sd in res["summary_deletes"]]
     found = {h["namespace"] for h in res["heads"]}
+    found.update(row["namespace"] for row in res["foreign"])
     for mid in ids:
         found.update(r["namespace"] for r in conn.execute(
             "SELECT namespace FROM memory WHERE id=?", (mid,)))
@@ -461,15 +569,15 @@ def _scrub_reservation_receipts(conn, deleted_ids, needles):
 
 
 def _apply_purge_transaction(conn: sqlite3.Connection,
-                             res: dict[str, Any]) -> dict[str, Any]:
+                             res: dict[str, Any],
+                             allow_cross_namespace: bool = False,
+                             ) -> dict[str, Any]:
     """Apply one purge. Caller holds the maintenance ladder (live store) or
-    an exclusively-opened snapshot. Raises on refusal; rolls back on error."""
-    from storelib.entity import relink_memory
+    an exclusively-opened snapshot. Raises on refusal; rolls back on error.
 
-    chain = res["chain"]
-    rows = res["rows"]
-    ph = _placeholders(chain)
-    chain_set = set(chain)
+    ``res`` is only the request: the rows are read again inside the
+    transaction, so that the check and the deletion see the same ones."""
+    from storelib.entity import relink_memory
 
     has_vec = _table_exists(conn, "memory_vec")
     if has_vec:
@@ -481,65 +589,63 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
                 "be loaded; refusing to claim vector erasure (%s)" % exc
             ) from exc
 
-    keeper_rewrites: list[tuple[str, str, str]] = []
-    for k in res["keepers"]:
-        if k["row"]["id"] in chain_set:
-            continue
-        plan = _plan_keeper(k, rows)
-        if plan is None:
-            raise RuntimeError(
-                "purge REFUSED: derived row %s still quotes the purged "
-                "text after rewrite; purge that row too, or delete it "
-                "manually and re-run" % k["row"]["id"])
-        keeper_rewrites.append((k["row"]["id"], plan[0], plan[1]))
-
-    head_rebuilds: list[str] = []
-    head_deletes: list[str] = []
-    for h in res["heads"]:
-        if h["id"] in chain_set:
-            continue
-        if _head_surviving_source(conn, h["id"], chain) is None:
-            head_deletes.append(h["id"])
-        else:
-            head_rebuilds.append(h["id"])
-
-    summary_ids = [sd["summary_id"] for sd in res["summary_deletes"]]
-    # Keeper residue cases REFUSE (raise) rather than delete, so the deleted
-    # set is exactly the chain plus derived summary rows.
-    all_deleted = chain + summary_ids
-    dph = _placeholders(all_deleted) if all_deleted else "NULL"
-    dargs = all_deleted or [None]
-
-    # Capture affected side-table ids BEFORE their rows disappear.
-    affected_evidence: set[str] = set()
-    if _table_exists(conn, "memory_evidence"):
-        for r in conn.execute(
-                "SELECT DISTINCT evidence_id FROM memory_evidence "
-                "WHERE memory_id IN (%s)" % ph, chain):
-            affected_evidence.add(r["evidence_id"])
-    if _table_exists(conn, "belief_head_evidence"):
-        for r in conn.execute(
-                "SELECT DISTINCT evidence_id FROM belief_head_evidence "
-                "WHERE source_id IN (%s)" % ph, chain):
-            affected_evidence.add(r["evidence_id"])
-
-    meta_scrubs: list[tuple[str, str]] = []
-    if _table_exists(conn, "meta"):
-        for r in conn.execute(
-                "SELECT key, value FROM meta WHERE key LIKE ?",
-                (RETRACTED_META_PREFIX + "%",)):
-            try:
-                id_list = json.loads(r["value"])
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(id_list, list):
-                continue
-            kept = [i for i in id_list if i not in chain_set]
-            if len(kept) != len(id_list):
-                meta_scrubs.append((r["key"], json.dumps(kept)))
-
     try:
         conn.execute("BEGIN IMMEDIATE")
+        missing = res["missing"]
+        res = _resolve(conn, res["requested"], res["leaders"])
+        _check_foreign(res, allow_cross_namespace)
+        if res["missing"] != missing:
+            raise RuntimeError(
+                "purge REFUSED: another process deleted or added a row of "
+                "this purge. Nothing was deleted. Run the same command again")
+        chain = res["chain"]
+        rows = res["rows"]
+        ph = _placeholders(chain)
+        chain_set = set(chain)
+
+        keeper_rewrites: list[tuple[str, str, str]] = []
+        for k in res["keepers"]:
+            if k["row"]["id"] in chain_set:
+                continue
+            plan = _plan_keeper(k, rows)
+            if plan is None:
+                raise RuntimeError(
+                    "purge REFUSED: derived row %s still quotes the purged "
+                    "text after rewrite; purge that row too, or delete it "
+                    "manually and re-run" % k["row"]["id"])
+            keeper_rewrites.append((k["row"]["id"], plan[0], plan[1]))
+
+        head_rebuilds: list[str] = []
+        head_deletes: list[str] = []
+        for h in res["heads"]:
+            if h["id"] in chain_set:
+                continue
+            if _head_surviving_source(conn, h["id"], chain) is None:
+                head_deletes.append(h["id"])
+            else:
+                head_rebuilds.append(h["id"])
+
+        summary_ids = [sd["summary_id"] for sd in res["summary_deletes"]]
+        # Keeper residue cases REFUSE (raise) rather than delete, so the deleted
+        # set is exactly the chain plus derived summary rows.
+        all_deleted = chain + summary_ids
+        dph = _placeholders(all_deleted) if all_deleted else "NULL"
+        dargs = all_deleted or [None]
+
+        meta_scrubs: list[tuple[str, str]] = []
+        if _table_exists(conn, "meta"):
+            for r in conn.execute(
+                    "SELECT key, value FROM meta WHERE key LIKE ?",
+                    (RETRACTED_META_PREFIX + "%",)):
+                try:
+                    id_list = json.loads(r["value"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(id_list, list):
+                    continue
+                kept = [i for i in id_list if i not in chain_set]
+                if len(kept) != len(id_list):
+                    meta_scrubs.append((r["key"], json.dumps(kept)))
 
         # Receipts contain rendered copies and are shared by live and backup
         # stores. Scrub them in the same transaction as memory deletion.
@@ -580,16 +686,8 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
                 "WHERE summary_memory_id IN (%s)" % dph, dargs)
 
         # Evidence orphans: only evidence that lost its LAST reference.
-        deleted_evidence: list[str] = []
-        for ev in sorted(affected_evidence):
-            if conn.execute(
-                    "SELECT 1 FROM memory_evidence WHERE evidence_id=?",
-                    (ev,)).fetchone() is not None:
-                continue
-            if _table_exists(conn, "belief_head_evidence") and conn.execute(
-                    "SELECT 1 FROM belief_head_evidence WHERE evidence_id=?",
-                    (ev,)).fetchone() is not None:
-                continue
+        deleted_evidence = res["evidence"]
+        for ev in deleted_evidence:
             conn.execute("DELETE FROM evidence WHERE id=?", (ev,))
             _store_generation.bump_mutation_generation(conn)  # issue #474 census
             if _table_exists(conn, "episode_evidence"):
@@ -599,7 +697,6 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
                 conn.execute(
                     "DELETE FROM belief_head_evidence WHERE evidence_id=?",
                     (ev,))
-            deleted_evidence.append(ev)
 
         # Keepers: rewrite + relink FIRST (entity invariant, entity.py:11-14)
         # -- belief-head rebuilds below must read the keeper's POST-strip
@@ -661,11 +758,18 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
             # Every id deleted by this purge joins the deny-list, not just the
             # requested chain: derived-deleted rows (summaries, keepers) carry
             # the purged text too, and a pre-purge peer export still holds them.
+            # A memory id replaces an evidence id, which does not deny it.
             stamp = _run_stamp(conn)
-            for pid in [*all_deleted, *deleted_evidence]:
+            for pid in all_deleted:
+                conn.execute(
+                    "INSERT OR REPLACE INTO purged_id (id, purged_at) "
+                    "VALUES (?, ?)", (pid, stamp + (
+                        PURGED_FLAGGED if pid in res["flagged"]
+                        else PURGED_MEMORY)))
+            for ev in deleted_evidence:
                 conn.execute(
                     "INSERT OR IGNORE INTO purged_id (id, purged_at) "
-                    "VALUES (?, ?)", (pid, stamp))
+                    "VALUES (?, ?)", (ev, stamp + PURGED_EVIDENCE))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -799,7 +903,9 @@ _MAX_JSON_LISTED = 200
 
 _WORD_RE = re.compile(r"[^\W_]+")
 _EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$")
-_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
+# A time, also with the kind that purge writes after it in table purged_id.
+_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?"
+                      r"(?: (?:memory|flagged|evidence))?")
 
 
 def _fold(text: str) -> str:
@@ -1149,7 +1255,8 @@ def _preflight_pages_clean(conn: sqlite3.Connection, requested: list[str], data_
         clone_denylisted = _denylisted_ids(clone)
         if any(identifier not in clone_denylisted for identifier in resolution["missing"]):
             return False
-        applied = _apply_purge_transaction(clone, resolution)
+        # The caller has checked the namespaces of the store itself.
+        applied = _apply_purge_transaction(clone, resolution, True)
         needles = _needles(clone, applied)
         return _scan_page_artifacts(pages_root, needles)
     except (sqlite3.Error, OSError, RuntimeError, ValueError):
@@ -1801,8 +1908,9 @@ def _snapshot_files(backup_dir: Path) -> list[Path]:
 
 
 def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
-                                ids: list[str]) -> list[dict[str, Any]]:
-    """The rows of other namespaces that a scrub of ``ids`` would delete. A
+                                ids: list[str], leaders: dict[str, Any],
+                                ) -> list[dict[str, Any]]:
+    """The rows of other namespaces that a scrub of ``ids`` would change. A
     snapshot can have a link that the live store no longer has. This only
     reads. A snapshot that cannot be read here is left to the scrub, which
     makes the same check again before it changes the file."""
@@ -1815,7 +1923,7 @@ def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
         try:
             conn = open_readonly(path)
             try:
-                foreign = _resolve(conn, ids)["foreign"]
+                foreign = _resolve(conn, ids, leaders)["foreign"]
             finally:
                 conn.close()
         except Exception:  # noqa: BLE001 - the scrub reports it
@@ -1829,10 +1937,26 @@ def _describe_foreign(rows: list[dict[str, Any]]) -> str:
     def label(namespace):
         return "NULL" if namespace is None else "'%s'" % namespace
 
+    notes = {_MERGED_TEXT_EDIT: ", only its merged text",
+             _EVIDENCE_DELETION: ", evidence of an episode"}
     return "%s: %s" % (
         _capped(dict.fromkeys(label(r["namespace"]) for r in rows)),
-        _capped("%s (namespace %s, in %s)" % (
-            r["id"], label(r["namespace"]), r["found_in"]) for r in rows))
+        _capped("%s (namespace %s, in %s%s)" % (
+            r["id"], label(r["namespace"]), r["found_in"],
+            notes.get(r["kind"], "")) for r in rows))
+
+
+def _refuse_foreign(rows: list[dict[str, Any]], as_json: bool) -> int:
+    print("[zmem] purge REFUSED: this would also delete or change rows of "
+          "other namespaces, %s. Nothing was deleted. Check these rows. To "
+          "purge them too, run the same command again with %s" % (
+              _describe_foreign(rows), _CROSS_NAMESPACE_FLAG), file=sys.stderr)
+    if as_json:
+        print(json.dumps({
+            "result": "refused", "reason": "cross_namespace",
+            "exit_code": 4, "purged": [], "cross_namespace_rows": rows,
+            "override_flag": _CROSS_NAMESPACE_FLAG}, indent=2, default=str))
+    return 4
 
 
 def _scrub_snapshot(path: Path, chain: list[str],
@@ -1840,7 +1964,8 @@ def _scrub_snapshot(path: Path, chain: list[str],
                     root: Path | None = None,
                     contents: frozenset[str] = frozenset(),
                     retry: bool = False,
-                    allow_cross_namespace: bool = False) -> dict[str, str]:
+                    allow_cross_namespace: bool = False,
+                    leaders: dict[str, Any] | None = None) -> dict[str, str]:
     """Apply the SAME remediation inside one snapshot file, in place.
 
     Old-schema snapshots skip tables they do not have. The scrub never
@@ -1877,19 +2002,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                 "scrub it in place - restore it to a scratch store, or "
                 "delete it and re-run --scrub-backups" % (
                     path.name, ", ".join(sorted(missing_cols))))
-        res = _resolve(conn, chain)
-        if res["foreign"] and not allow_cross_namespace:
-            raise RuntimeError(
-                "not changed: the scrub would also delete rows of other "
-                "namespaces, %s. Check them. To delete them too, run the "
-                "same command again with %s" % (
-                    _describe_foreign([{**row, "found_in": path.name}
-                                       for row in res["foreign"]]),
-                    _CROSS_NAMESPACE_FLAG))
-        res["missing"] = []  # ids absent from an older snapshot are fine
-        res["chain"] = [i for i in res["chain"]
-                        if conn.execute("SELECT 1 FROM memory WHERE id=?",
-                                        (i,)).fetchone() is not None]
+        res = _resolve(conn, chain, leaders)
         if not res["chain"]:
             # An earlier run can have deleted the rows here and then failed
             # to compact, which leaves the text in free pages. Only a
@@ -1900,7 +2013,17 @@ def _scrub_snapshot(path: Path, chain: list[str],
                         "detail": "no purged id present"}
             applied = None
         else:
-            applied = _apply_purge_transaction(conn, res)
+            try:
+                applied = _apply_purge_transaction(
+                    conn, res, allow_cross_namespace)
+            except _CrossNamespace as e:
+                raise RuntimeError(
+                    "not changed: the scrub would also delete or change rows "
+                    "of other namespaces, %s. Check them. To purge them too, "
+                    "run the same command again with %s" % (
+                        _describe_foreign([{**row, "found_in": path.name}
+                                           for row in e.rows]),
+                        _CROSS_NAMESPACE_FLAG)) from e
         # A retry may reach a snapshot after the live store no longer has the
         # deleted row, so the caller cannot supply its plaintext needle. The
         # snapshot still has the original row; derive its local fingerprints
@@ -2063,9 +2186,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     schema text still shares with the text); 2 bad usage (incl. an invalid
     ZMEM_TEST_LEDGER_FAMILIES token); 3 unknown id; 4 maintenance, schema,
     backup, consolidate, live-connection, or live-writer refusal, or the
-    purge would delete a row of another namespace than the named row that
-    leads to it and ``allow_cross_namespace`` is not set (nothing is deleted,
-    also not in a backup; ``--json`` prints the rows);
+    purge would delete a row, evidence of an episode, or merged text of
+    another namespace than the named row that leads to it and
+    ``allow_cross_namespace`` is not set (nothing is deleted, also not in a
+    backup; ``--json`` prints the rows);
     5 residue detected OR the delivery-state skew refusal (an ops file family this client cannot
     scrub — in that case NOTHING was deleted, the store was not even
     opened, and no purged_id rows exist); 6 compaction/scrub failure;
@@ -2209,42 +2333,35 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 # first.
                 print("[zmem] %s" % e, file=sys.stderr)
                 return 4
-            denylisted = _denylisted_ids(conn)
+            # Without the rows that are in the store: they were not removed.
+            denylisted = _denylisted_ids(conn) - {
+                r[0] for r in conn.execute("SELECT id FROM memory")}
             unknown = [i for i in res["missing"] if i not in denylisted]
             if unknown:
                 print("[zmem] purge REFUSED: unknown id(s): %s"
                       % ", ".join(unknown), file=sys.stderr)
                 return 3
-            retry_ids = [i for i in ids if i in denylisted]
+            # A named id that is in the store is a purge, not a retry, also if
+            # it is listed: an older client listed evidence ids like memory.
+            retry_ids = res["missing"]
             # A retry must reach the older versions too (backups can predate
             # the update that made the requested id).
-            retry_run_ids = _same_run_ids(conn, retry_ids) if retry_ids else []
+            retry_run_ids, leaders = _same_run_ids(conn, retry_ids, ids)
+            leaders.update(dict.fromkeys(res["flagged"]))
             foreign = [{**row, "found_in": STORE_PATH.name}
                        for row in res["foreign"]]
-            # The ids that go into the backups are all named there: this
-            # check, or the run that removed them, already covers them.
+            # The rows of this check may go in the backups too. The rows of an
+            # earlier run may go as far as ``leaders`` allows.
             seen_snapshots: list[Path] = []
             foreign_in_backups: list[dict[str, Any]] = []
             if bdir is not None:
                 with contextlib.suppress(OSError):  # the scrub reports it
                     seen_snapshots = _snapshot_files(bdir)
                 foreign_in_backups = _cross_namespace_in_backups(
-                    bdir, seen_snapshots, res["chain"] + retry_run_ids)
+                    bdir, seen_snapshots, res["chain"] + retry_run_ids,
+                    leaders)
             if (foreign or foreign_in_backups) and not allow_cross_namespace:
-                foreign += foreign_in_backups
-                print("[zmem] purge REFUSED: this would also delete rows of "
-                      "other namespaces, %s. Nothing was deleted. Check these "
-                      "rows. To delete them too, run the same command again "
-                      "with %s" % (_describe_foreign(foreign),
-                                   _CROSS_NAMESPACE_FLAG), file=sys.stderr)
-                if as_json:
-                    print(json.dumps({
-                        "result": "refused", "reason": "cross_namespace",
-                        "exit_code": 4, "purged": [],
-                        "cross_namespace_rows": foreign,
-                        "override_flag": _CROSS_NAMESPACE_FLAG},
-                        indent=2, default=str))
-                return 4
+                return _refuse_foreign(foreign + foreign_in_backups, as_json)
             # Pages are immutable derived copies outside SQLite. Derive the
             # exact post-purge needles in a clone, then refuse before mutating
             # live state if any safe-to-read page artifact still carries one.
@@ -2262,12 +2379,18 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                           len(namespaces), _capped(namespaces)),
                       file=sys.stderr)
             if foreign_in_backups:
-                print("[zmem] purge: will also remove rows of other "
-                      "namespaces from backups, %s"
+                print("[zmem] purge: will also delete or change rows of "
+                      "other namespaces in backups, %s"
                       % _describe_foreign(foreign_in_backups), file=sys.stderr)
             if res["chain"]:
                 try:
-                    applied = _apply_purge_transaction(conn, res)
+                    applied = _apply_purge_transaction(
+                        conn, res, allow_cross_namespace)
+                except _CrossNamespace as e:
+                    # Another process moved a row after the check.
+                    return _refuse_foreign(
+                        [{**row, "found_in": STORE_PATH.name}
+                         for row in e.rows], as_json)
                 except (RuntimeError, sqlite3.Error) as e:
                     # A transaction refusal or SQLite failure rolls back all
                     # writes, including the target deletion and entity reaping.
@@ -2407,7 +2530,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     snapshots.append(_scrub_snapshot(
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids),
-                        allow_cross_namespace=allow_cross_namespace))
+                        allow_cross_namespace=allow_cross_namespace,
+                        leaders=leaders))
                 except Exception as e:  # noqa: BLE001 - reported below
                     why = _why(e)
                     if _is_gone(snap):

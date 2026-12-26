@@ -734,6 +734,17 @@ def test_two_purges_never_share_a_stamp():
             ("2026-01-01T00:01:00Z memory",)]
 
 
+def test_deny_list_does_not_quote_a_date_of_the_text():
+    """The deny-list has the time of this run and the kind of the id."""
+    with purge_store() as box:
+        target = box.add("placeholder text")
+        ((day,),) = box.sql("SELECT substr(ingestion_ts, 1, 10) FROM memory")
+        box.sql("UPDATE memory SET content=?", ("zebraquux (%s) call" % day,))
+        result = box.purge(target)
+        assert result.returncode == 0, result.stderr
+        assert "byte-verified clean" in result.stdout, result.stdout
+
+
 def test_failed_run_still_names_the_rows_that_quote_the_text():
     """The retry has no words to search for, so this run must report them."""
     with purge_store() as box:
