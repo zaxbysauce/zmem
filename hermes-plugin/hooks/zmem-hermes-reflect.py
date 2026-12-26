@@ -562,7 +562,10 @@ def _retain_compatibility_payload(
         retain = subprocess.run(
             [sys.executable, str(store_py), "retain", "--input", "-",
              "--namespace", namespace, "--session", session_id,
-             "--host", "hermes-compat"],
+             "--host", "hermes-compat"]
+            # The child sees ZMEM_REMOTE_URL itself, but not this one.
+            + (["--remote"] if os.environ.get("ZMEM_MCP_URL", "").strip()
+               else []),
             input=adapt.stdout, capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=_clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", "")),

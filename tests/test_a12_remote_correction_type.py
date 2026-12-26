@@ -24,6 +24,8 @@ SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
 HOOK = REPO_ROOT / "hooks" / "zmem-capture-correction.sh"
 LAUNCHER = REPO_ROOT / "hooks" / "zmem-launch.js"
 DEEPSEEK_ENTRY = REPO_ROOT / "hooks" / "lib" / "zmem-capture-entry.py"
+RETAIN_DRIVER = REPO_ROOT / "hooks" / "lib" / "zmem-retain-process.py"
+HERMES_HOOK = REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py"
 
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-698-"))
 atexit.register(shutil.rmtree, _SCRATCH, True)
@@ -40,6 +42,9 @@ NS = "project:correction698"
 SESSION = "session-698"
 PLAIN = "no, use bun not npm for installs in this project from now on"
 REMEMBER = "remember: always run the linter before you push a branch"
+# The queue file name writes "ghp_" as "ghp__", so look for the body alone.
+TOKEN_BODY = "a1B2c3D4e5" * 4
+TOKEN_NS = "project:ghp_" + TOKEN_BODY
 
 
 def _bash():
@@ -103,6 +108,32 @@ def _project(root):
 def _files_with(root, value):
     return [path.name for path in root.rglob("*") if path.is_file()
             and value.encode("utf-8") in path.read_bytes()]
+
+
+def _traces(root, value):
+    """Files that hold ``value`` in their name or in their content."""
+    return sorted({path.name for path in root.rglob("*")
+                   if value in path.name} | set(_files_with(root, value)))
+
+
+def _retained(client):
+    """The messages in every local review queue."""
+    return [item["message"] for path in client.glob("queue/*.json")
+            for item in json.loads(path.read_text(encoding="utf-8"))]
+
+
+def _local(env):
+    return {k: v for k, v in env.items() if k != "ZMEM_REMOTE_URL"}
+
+
+def _run_driver(env, namespace):
+    done = _run_python(dict(env, ZMEM_AUTO_RETAIN="1"), [
+        RETAIN_DRIVER, "--host", "claude", "--session", SESSION,
+        "--namespace", namespace, "--transcript", "-"], json.dumps({
+            "type": "user", "uuid": "u-1", "timestamp": "2026-10-01T00:00:00Z",
+            "message": {"content": REMEMBER}}))
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout), done.stderr
 
 
 def _queued(env):
@@ -402,8 +433,78 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
             assert "another namespace" in done.stderr, done.stderr
             assert '"ok": true' not in done.stdout, done.stdout
             assert secret not in done.stdout + done.stderr
-        assert _queued(env) == []
+        answer, error = _run_driver(env, name)
+        assert answer == {"count": 0, "ok": False,
+                          "reason": "namespace_secret_like"}, answer
+        assert "namespace_secret_like" in error, error
+        assert TOKEN_BODY not in error, error
+        log = (client / "zmem-retain.log").read_text(encoding="utf-8")
+        assert "namespace_secret_like" in log, log
+        assert _queued(env) == [] and _retained(client) == []
         assert _files_with(client, secret) == []
+        assert _traces(client, TOKEN_BODY) == []
+
+
+def test_retention_refusal_is_for_a_credential_in_remote_mode_only():
+    client, _hub_dir = _case("retain-normal")
+    answer, _error = _run_driver(_client_env(client), NS)
+    assert answer == {"count": 1, "ok": True}, answer
+    assert _retained(client) == [REMEMBER]
+    # Local mode keeps its behavior: the local queue holds the name.
+    client, _hub_dir = _case("retain-local")
+    answer, _error = _run_driver(_local(_client_env(client)), TOKEN_NS)
+    assert answer == {"count": 1, "ok": True}, answer
+    assert _retained(client) == [REMEMBER]
+    assert len(_traces(client, TOKEN_BODY)) == 1, _traces(client, TOKEN_BODY)
+
+
+def test_retention_queues_nothing_when_the_check_cannot_run():
+    script = (
+        "import runpy, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import redaction\n"
+        "del redaction.has_credential_shape\n"
+        "sys.argv = sys.argv[2:]\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    row = json.dumps({
+        "evidence_id": "e-1", "text": REMEMBER, "session": SESSION,
+        "timestamp": "2026-10-01T00:00:00Z", "namespace": NS,
+        "host": "claude"})
+    for remote, expected in ((True, {"count": 0, "ok": False}),
+                             (False, {"count": 1, "ok": True})):
+        client, _hub_dir = _case("retain-closed")
+        env = _client_env(client, ZMEM_AUTO_RETAIN="1")
+        done = _run_python(env if remote else _local(env), [
+            "-c", script, SCRIPTS_DIR, SCRIPTS_DIR / "store.py", "retain",
+            "--input", "-", "--namespace", NS, "--session", SESSION,
+            "--host", "claude"], row)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout) == expected, (remote, done.stdout)
+        assert _retained(client) == ([] if remote else [REMEMBER]), remote
+
+
+def test_hermes_hook_retention_refuses_the_credential():
+    url = "http://127.0.0.1:9/mcp"
+    for extra, namespace, count in (
+            ({"ZMEM_REMOTE_URL": url}, TOKEN_NS, 0),
+            ({"ZMEM_MCP_URL": url}, TOKEN_NS, 0),
+            ({"ZMEM_REMOTE_URL": url}, NS, 1),
+            ({"ZMEM_MCP_URL": url}, NS, 1),
+            ({}, TOKEN_NS, 1)):
+        client, _hub_dir = _case("retain-hermes")
+        # The live correction capture of this hook is another lane.
+        env = dict(_local(_client_env(client)), ZMEM_AUTO_RETAIN="1",
+                   ZMEM_NAMESPACE=namespace, ZMEM_HERMES_CORRECTIONS="0",
+                   ZMEM_INJECT="0", ZMEM_MCP_TIMEOUT="30", **extra)
+        done = _run_python(env, [HERMES_HOOK], json.dumps(
+            {"session_id": SESSION, "user_message": REMEMBER}))
+        assert done.returncode == 0, done.stderr
+        assert _retained(client) == [REMEMBER] * count, (extra, done.stderr)
+        if not count:
+            assert "namespace_secret_like" in done.stderr, done.stderr
+            assert TOKEN_BODY not in done.stdout + done.stderr
+            assert _traces(client, TOKEN_BODY) == [], (
+                extra, _traces(client, TOKEN_BODY))
 
 
 def _run_plugin(root, env, script):
@@ -476,6 +577,46 @@ console.log(JSON.stringify(seen));
     assert secret not in done.stdout + done.stderr
     leaked = _files_with(root, secret)
     assert leaked == [], leaked
+
+
+_TWO_STOPS = """
+const handlers = {};
+const ctx = {on: (n, f) => { (handlers[n] ??= []).push(f); },
+             tools: {register: () => {}}};
+const m = await import(process.argv[1]);
+await m.plugin(ctx);
+const events = [{type: 'user/message', seq: 1, time: 1792852455208,
+  data: {source: {kind: 'user'}, content: [
+    {type: 'text', text: 'remember: use staged deploys'}]}}];
+const agent = {id: 'one', session: {header: {}, ownEvents: () => events}};
+for (const turn of [1, 2])
+  await handlers['agent/turn-stopping'][0]({agent, turn});
+"""
+
+
+def test_deepseek_turn_stop_retention_refuses_the_credential():
+    refused = {"ok": False, "count": 0, "reason": "namespace_secret_like"}
+    for remote, namespace, expected in (
+            (True, TOKEN_NS, refused), (True, NS, {"ok": True, "count": 1}),
+            (False, TOKEN_NS, {"ok": True, "count": 1})):
+        client, _hub_dir = _case("retain-plugin")
+        root = client.parent
+        env = _client_env(client, ZMEM_NAMESPACE=namespace,
+                          ZMEM_AUTO_RETAIN="1", ZMEM_HOST="deepseek")
+        done = _run_plugin(root, env if remote else _local(env), _TWO_STOPS)
+        state_text = (root / "state.json").read_text(encoding="utf-8")
+        assert json.loads(state_text)["lastRetainResult"] == expected, (
+            state_text)
+        assert TOKEN_BODY not in state_text + done.stdout + done.stderr
+        lines = [line for line in done.stderr.splitlines()
+                 if "namespace_secret_like" in line]
+        if expected is refused:
+            assert len(lines) == 1 and "session=one" in lines[0], done.stderr
+            assert _retained(client) == []
+            assert _traces(root, TOKEN_BODY) == [], _traces(root, TOKEN_BODY)
+        else:
+            assert lines == [], done.stderr
+            assert _retained(client) == ["remember: use staged deploys"]
 
 
 _ONE_STEP = """

@@ -1,5 +1,7 @@
 """Issue #701: evidence writers follow the provider's own remote mode.
 
+So does the refusal of a credential-shaped namespace in auto-retain (#698).
+
 The real provider file runs with remote mode set in its config file only, or
 in the environment only. ``store.py`` is the real one, over a scratch store.
 
@@ -140,6 +142,42 @@ def test_local_mode_still_writes():
         _tool_call(module, provider)
         _delegation(module, provider)
         assert _kinds(store) == ["tool_call", "delegation"]
+
+
+def test_retention_refuses_a_credential_namespace():
+    body = "a1B2c3D4e5" * 4  # the queue file name writes "ghp_" as "ghp__"
+    token_ns = "project:ghp_" + body
+    messages = [{"id": "m-1", "timestamp": "2026-10-01T00:00:00Z",
+                 "role": "user", "isMeta": False,
+                 "content": "remember: use staged deploys"}]
+    remote = [(config, {}) for config in REMOTE_CONFIGS] + [
+        (None, {"ZMEM_MCP_URL": URL}), (None, {"ZMEM_REMOTE_URL": URL})]
+    cases = [(*mode, token_ns, False) for mode in remote] + [
+        (*mode, "project:plain", True) for mode in remote] + [
+        (None, {}, token_ns, True)]  # local mode keeps its behavior
+    for config, extra, namespace, filed in cases:
+        with _provider(config, **{"ZMEM_CAPTURE": "1", "ZMEM_AUTO_RETAIN": "1",
+                                  **extra}) as (_module, provider, store):
+            provider._namespace = namespace
+            case = (config, extra, namespace)
+            answer = provider.on_pre_compress(messages)
+            queues = [path.name for path in store.parent.glob("queue/*.json")]
+            if filed:
+                assert answer == "Filed 1 retention candidate(s).", (
+                    case, answer)
+                assert len(queues) == 1, (case, queues)
+                continue
+            assert (answer, queues) == ("", []), (case, answer, queues)
+            try:
+                provider.on_pre_compress(messages, require_checkpoint=True)
+            except RuntimeError as error:
+                assert body not in str(error), case
+            else:
+                raise AssertionError(("no error for the checkpoint", case))
+            found = [path.name for path in store.parent.parent.rglob("*")
+                     if body in path.name or path.is_file()
+                     and body.encode() in path.read_bytes()]
+            assert found == [], (case, found)
 
 
 def _main():

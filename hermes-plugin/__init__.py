@@ -5262,7 +5262,11 @@ class ZmemMemoryProvider(MemoryProvider):
                 ["retain", "--input", "-",
                  "--namespace", namespace,
                  "--session", session_id,
-                 "--host", "hermes-provider"],
+                 "--host", "hermes-provider"]
+                # The child sees ZMEM_REMOTE_URL only, not the other ways to
+                # select MCP mode (issue #698).
+                + (["--remote"] if self._remote_active()
+                   or _remote_env_active() else []),
                 input_text=payload,
                 popen_factory=subprocess.Popen,
                 timeout_s=_RETAIN_SUBPROCESS_TIMEOUT_S,

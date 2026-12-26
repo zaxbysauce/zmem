@@ -386,7 +386,10 @@ Disclosed divergences from the local path (all deliberate):
   `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
   the hub refuses them as before. The hub stores the namespace exactly
   as the client named it. When a namespace looks like a credential, the
-  write is refused: it is not queued or sent. The DeepSeek state file and the
+  write is refused: it is not queued or sent. Auto-retain follows the same rule
+  in remote mode and in Hermes MCP mode: it adds nothing to the local review
+  queue and gives the reason `namespace_secret_like`. In local mode the review
+  queue still holds such a name. The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
   name can have that shape too (`sk-` and 20 or more characters). The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session

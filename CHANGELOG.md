@@ -431,6 +431,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   that still wait in the queue of an older client are now stored, unless their
   namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
   Project names arrive unchanged, and a name that looks like a credential is refused with a message.
+  In remote mode auto-retain refuses such a name too (`namespace_secret_like`), and a
+  Hermes checkpoint that must be saved then raises.
   Failure reports with a regular expression or a relative path are kept, while
   a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
   token is reported as `authorization_denied`, and Hermes remote mode from the

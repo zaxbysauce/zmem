@@ -5940,6 +5940,10 @@ def main():
     p_retain.add_argument("--dry-run", dest="dry_run", action="store_true",
                           default=False,
                           help="classify without writing the review queue")
+    p_retain.add_argument("--remote", dest="remote", action="store_true",
+                          default=False,
+                          help="the caller writes to a hub although "
+                               "ZMEM_REMOTE_URL is not set (Hermes MCP mode)")
 
     p_retain_adapt = _add_parser(
         "retain-adapt",
@@ -7554,6 +7558,17 @@ def main():
                 # no SQLite, touches no queue file (issue #177 Design step 3).
                 _retain_result(0, True)
                 sys.exit(0)
+            if args.remote or remote_gate.is_remote_mode():
+                # Remote capture refuses a namespace that holds a credential
+                # (fleet/opqueue.py). The queue would keep it here, in a file
+                # name and in each item (issue #698). A failed import ends in
+                # the handler below, which queues nothing.
+                from redaction import has_credential_shape
+                if has_credential_shape(args.namespace):
+                    _retain_err("[zmem] retain: namespace_secret_like; nothing "
+                                "was queued, use another project name\n")
+                    _retain_result(0, False, "namespace_secret_like")
+                    sys.exit(0)
             if args.input_path is None or args.input_path == "-":
                 raw = _retain_read_stdin()
             else:
