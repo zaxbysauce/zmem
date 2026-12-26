@@ -11,7 +11,7 @@ Design contract (frozen by tests/test_t09_op_queue.py; see the approved plan
 revision 2 in the trace):
 
 - Receipt shape: ``{"op_id", "op", "status", "canonical_id", "deduped",
-  "error"?, "created_new"?}`` — status is exactly one of
+  "error"?, "created_new"?, "warning_codes"?}`` — status is exactly one of
   ``committed | rejected | duplicate | blocked``. A dedup FOLD is
   ``committed`` + ``deduped: true``; ``duplicate`` is ONLY the replay of an
   already-committed op_id.
@@ -109,6 +109,25 @@ def _identical_content_row(conn, namespace: str, content: str):
     if row is None:
         return None
     return row[0]
+
+
+def _replayed_row(conn, args, content: str):
+    """The row that makes this add/capture a replay, else None.
+
+    Issue #720: a state fact with a live deadline is not a replay of a row
+    that has expired. The write path renews that row; the replay fold would
+    report ``committed`` and leave it withheld.
+    """
+    mid = _identical_content_row(conn, _effective_namespace(args), content)
+    until = args.get("inject_until")
+    if (mid is not None and args.get("expiry_class")
+            and str(args.get("type") or "") == "state"):
+        now = writelib.now_iso()
+        if writelib._expired_state_row(conn, mid, now) and (
+                not until or writelib._parse_iso_to_epoch(str(until))
+                > writelib._parse_iso_to_epoch(now)):
+            return None
+    return mid
 
 
 def _now() -> str:
@@ -221,7 +240,8 @@ class _PrincipalIndex:
 
 def _receipt(op_id: str, op: str, status: str, *, canonical_id: Optional[str] = None,
              deduped: bool = False, error: Optional[str] = None,
-             created_new: Optional[bool] = None) -> dict[str, Any]:
+             created_new: Optional[bool] = None,
+             warning_codes: tuple[str, ...] = ()) -> dict[str, Any]:
     out: dict[str, Any] = {
         "op_id": op_id,
         "op": op,
@@ -233,7 +253,19 @@ def _receipt(op_id: str, op: str, status: str, *, canonical_id: Optional[str] = 
         out["error"] = error
     if created_new is not None:
         out["created_new"] = created_new
+    if warning_codes:
+        out["warning_codes"] = list(warning_codes)
     return out
+
+
+def _loss_codes(result) -> tuple[str, ...]:
+    """Codes for requested metadata that a committed write did not store.
+
+    Only the first receipt has them: a ``duplicate`` is rebuilt from the
+    ``applied_ops`` row, which holds the verdict and the id.
+    """
+    codes = {warning.get("type") for warning in result.warnings}
+    return tuple(sorted(codes & {"expiry_not_applied", "tags_truncated"}))
 
 
 def mutate_allowed(principal_obj: Any) -> bool:
@@ -488,7 +520,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                 content = _scrub(args.get("content", ""))
                 if writelib.is_blank_write_content(content):
                     continue
-                if _identical_content_row(conn, namespace, content) is not None:
+                if _replayed_row(conn, args, content) is not None:
                     continue
                 prepared[index] = writelib.prepare_add_embedding(
                     conn, content=content,
@@ -786,9 +818,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 # The fold still participates in the exactly-once
                 # bookkeeping (issue #288): record the applied_ops verdict
                 # and resolve the op's id for same-batch dependents.
-                _replay = _identical_content_row(
-                    conn, _effective_namespace(args),
-                    _scrub(str(args.get("content", ""))))
+                _replay = _replayed_row(
+                    conn, args, _scrub(str(args.get("content", ""))))
                 if _replay is not None:
                     # Feedback FB-2: a fold must never report committed while
                     # silently dropping requested expiry metadata. With
@@ -855,9 +886,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                 (op_id, principal or "", _replay, _now()))
                             canonical[op_id] = _replay
                             continue
+                    # A class without a date asks for a new default deadline;
+                    # the active row keeps the one that it has.
                     receipts.append(_receipt(
                         op_id, kind, "committed",
-                        canonical_id=_replay, deduped=True))
+                        canonical_id=_replay, deduped=True,
+                        warning_codes=(("expiry_not_applied",)
+                                       if _want_cls and not _want_until else ())))
                     conn.execute(
                         "INSERT INTO applied_ops (op_id, principal, status,"
                         " canonical_id, applied_at) VALUES (?, ?, 'committed',"
@@ -1076,7 +1111,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                           if args.get("inject_until") else None),
         )
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
-                        deduped=bool(getattr(result, "deduped", False)))
+                        deduped=bool(getattr(result, "deduped", False)),
+                        warning_codes=_loss_codes(result))
 
     target = _resolve_target(args, canonical)
     if not target:
@@ -1111,7 +1147,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                           if args.get("inject_until") else None),
         )
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
-                        created_new=bool(created_new))
+                        created_new=bool(created_new),
+                        warning_codes=_loss_codes(result))
 
     if kind == "supersede" and "content" in args:
         return _receipt(op_id, kind, "rejected", error="bad_op")

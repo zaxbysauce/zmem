@@ -177,6 +177,39 @@ line endings. Content files are limited to 65,536 characters and source
 reference files to 1,048,576 characters. Stdin normalizes CRLF to LF. An
 invalid input is refused before the store is changed.
 
+`store.py renew --id ID` keeps a `state` fact that is still true. It writes a
+normal successor with the same text and a new expiry: the default of the row's
+class, or `--expiry-class` and `--inject-until`. The successor keeps the taint,
+trust score, usage counters, evidence, and open contradictions. The command
+refuses other types, superseded or unknown rows, a date in the past, and a
+default date that is not later than the current one (exit 2, nothing written).
+In remote mode it is refused; run it on the hub. `doctor.py --expiring` without
+a value lists the state facts that are due in 7 days or expired in the last 30.
+
+`add` of an expired state fact with the same text and a later expiry renews
+the stored row. A row that is still active keeps its own expiry, and
+`add --json` then returns an `expiry_not_applied` warning.
+
+`ingest-jsonl` of your own export follows such a renewal: when the file has the
+same row, a live deadline replaces an expired local one, and an expired deadline
+in the file is skipped. Two different live deadlines for one row stay a
+conflict: `--strict` and a file with evidence records refuse the whole file,
+other files count the record as malformed. `--trust untrusted-peer` can never
+change the deadline of an existing row.
+
+One row holds at most 4,096 characters of tags. Safety and structure markers
+stay first, then the tags of the kept row, then the new ones. In each row the
+task, capture, and source tags (`task:`, `zmem:captured:`, `claimed_signal:`,
+`host:`, `agent:`) go before its ordinary tags. The stored order decides the
+rest. That is usually alphabetical, so it does not show which tag is older; an
+import of a larger row keeps its alphabetically first ordinary tags. A
+stderr line, and `tags_truncated` in the `warnings` of `--json`, give the
+number left out.
+
+An `apply-ops` receipt can have `warning_codes`: `tags_truncated` when tags were
+left out, and `expiry_not_applied` when an active row kept its own expiry. The
+status stays `committed`. A `duplicate` receipt does not repeat the codes.
+
 `store.py purge --scrub-backups` uses the same default backup directory as
 `backup` and `restore` when `--out-dir` is omitted. The resolved directory
 is printed before scrubbing. An explicit directory must be an existing local

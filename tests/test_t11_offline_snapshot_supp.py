@@ -653,6 +653,9 @@ def test_hermes_lane_envelope_shape():
         assert rendered.startswith("[OFFLINE SNAPSHOT r6,"), (
             "the label is not the rendered fence header on the provider "
             "lane")
+        assert envelope["tokens_used"] == len(rendered) // 4, (
+            "the count must include the label (issue #722): "
+            f"{envelope['tokens_used']} for {len(rendered)} characters")
         sys.path.insert(0, str(SCRIPTS_DIR))
         import importlib
         from storelib import inject as inject_mod

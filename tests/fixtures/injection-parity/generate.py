@@ -122,7 +122,7 @@ EXPECTED_ENVELOPE = {
         _expected_row(ROW_TWO, "stash pop recovery note two"),
     ],
     "tokens_budget": 1500,
-    "tokens_used": 12,
+    "tokens_used": 131,
 }
 
 

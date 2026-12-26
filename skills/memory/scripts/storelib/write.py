@@ -27,7 +27,7 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(__file__))
     import embed_profiles as _profiles  # type: ignore
 
-from storelib.entity import link_memory_entities, relink_memory
+from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.links import TRUST_DELTA_SUPPORTS, adjust_trust, generate_links_on_write
 from storelib.prepared_embedding import (
     PreparedEmbedding, VectorPreparationUnavailable, prepare_embedding,
@@ -64,6 +64,44 @@ def _resolve_expiry(
     if expiry_class is not None or inject_until is not None:
         raise ValueError("non-state memories cannot set expiry_class or inject_until")
     return None, None
+
+
+def _expired_state_row(conn: sqlite3.Connection, memory_id: str, tx_now: str) -> bool:
+    """True for a state row that recall withholds because its deadline passed.
+
+    Same rule as recall's expiry gate: no deadline means live, and a deadline
+    that cannot be read counts as passed.
+    """
+    row = conn.execute(
+        "SELECT e.inject_until FROM memory m JOIN memory_expiry e ON e.memory_id=m.id "
+        "WHERE m.id=? AND m.type='state'", (memory_id,)).fetchone()
+    return bool(row and row[0]) and (
+        _parse_iso_to_epoch(row[0]) <= _parse_iso_to_epoch(tx_now))
+
+
+def _renew_expired_keeper(conn: sqlite3.Connection, memory_id: str, *,
+                          expiry_class: str | None, inject_until: str | None,
+                          tx_now: str) -> bool:
+    """Give an expired state keeper the live deadline of an equal incoming fact.
+
+    A keeper that is still active keeps its own deadline (issue #173).
+    """
+    if (inject_until is None
+            or _parse_iso_to_epoch(inject_until) <= _parse_iso_to_epoch(tx_now)
+            or not _expired_state_row(conn, memory_id, tx_now)):
+        return False
+    conn.execute(
+        "INSERT OR REPLACE INTO memory_expiry (memory_id, inject_until, expiry_class) "
+        "VALUES (?,?,?)", (memory_id, inject_until, expiry_class))
+    return True
+
+
+def carry_feedback(conn: sqlite3.Connection, old, successor: str) -> None:
+    """Keep the trust and the usage history of a row on its renewed copy."""
+    conn.execute(
+        "UPDATE memory SET trust_score=MIN(trust_score, ?), applied_count=?, "
+        "violated_count=? WHERE id=?",
+        (old["trust_score"], old["applied_count"], old["violated_count"], successor))
 
 
 def _clear_expiry(conn: sqlite3.Connection, memory_id: str) -> None:
@@ -225,7 +263,7 @@ def _link_threshold_now() -> float:
     actually used."""
     from storelib import links as _links_live
     return _links_live.LINK_THRESHOLD
-from storelib.schema import CAPTURE_MODES, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PROMPT_INJECTION_PATTERNS, SIGNAL_CONFIDENCE, TRUST_VIOLATION_FLOOR_DROP, _clear_content_norm_dirty, _commit, _embeddings, _env_float, _normalize_content, _vec_knn_in_namespace, now_iso
+from storelib.schema import CAPTURE_MODES, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PROMPT_INJECTION_PATTERNS, SIGNAL_CONFIDENCE, TRUST_VIOLATION_FLOOR_DROP, _clear_content_norm_dirty, _commit, _embeddings, _env_float, _normalize_content, _parse_iso_to_epoch, _vec_knn_in_namespace, now_iso
 
 _degraded_embedding_warned = False
 
@@ -485,11 +523,95 @@ def _check_secrets(content: str, source_ref: str, tags: str = "",
             warnings.append(f"possible secret-like text matched pattern {pat.pattern[:40]!r}: {m.group(0)[:20]!r}...")
     return warnings
 
+# The most characters of tags that one row may hold. Import accepts no more
+# (issue #722), so every write that joins or stores tags keeps to it.
+MAX_TAGS_CHARS = 4096
+_ORDINARY_TAG = 3
+
+
+def _tag_rank(tag: str) -> int:
+    """Order in which tags keep their place in a full row; lowest first.
+
+    Code reads the ranks before ``_ORDINARY_TAG`` back: safety and structure
+    markers, then task identities, then attribution.
+    """
+    folded = tag.casefold()
+    if (folded in {"prompt-injection-risk", "auto-redacted", "knowledge", "summary",
+                   "topic", "episode", "episode-summary"}
+            or folded.startswith(ENTITY_CARD_WATERMARK_PREFIX)):
+        return 0
+    if folded.startswith(("task:", "zmem:captured:")):
+        return 1
+    if folded.startswith(("claimed_signal:", "host:", "agent:")):
+        return 2
+    return _ORDINARY_TAG
+
+
+def join_tags(*tag_sets: str) -> tuple[str, int]:
+    """Union tag sets, the kept row's set first, within ``MAX_TAGS_CHARS``.
+
+    Returns the sorted tags and the number left out. A tag is kept whole or
+    left out. Safety and structure markers of any set stay first, then the tags
+    of each set in turn, so incoming tags cannot push out those of the kept row.
+    Inside one set and rank the given order decides; stored tags are sorted by
+    name, so that order does not show which of them is older.
+    """
+    tags: dict[str, int] = {}  # tag -> the first set that has it
+    for index, raw in enumerate(tag_sets):
+        for tag in (raw or "").split(","):
+            if tag.strip():
+                tags.setdefault(tag.strip(), index)
+    joined = ",".join(sorted(tags))
+    if len(joined) <= MAX_TAGS_CHARS:
+        return joined, 0
+    # Readers also accept spaces and semicolons between tags. Split such a run
+    # when it cannot fit, or when it would hide a tag that code reads.
+    pieces: dict[str, int] = {}
+    for tag, index in tags.items():
+        tokens = split_tag_tokens(tag)
+        split = len(tag) > MAX_TAGS_CHARS or any(
+            _tag_rank(token) < _ORDINARY_TAG for token in tokens)
+        for piece in tokens if split else [tag]:
+            pieces.setdefault(piece, index)
+
+    def order(tag: str) -> tuple[int, int]:
+        rank = _tag_rank(tag)
+        return (pieces[tag] + 1 if rank else 0, rank)
+
+    kept: list[str] = []
+    room = MAX_TAGS_CHARS + 1  # the first tag needs no comma
+    for tag in sorted(pieces, key=order):  # stable: given order in each rank
+        if len(tag) < room:
+            kept.append(tag)
+            room -= len(tag) + 1
+        elif len(tag) <= MAX_TAGS_CHARS and _tag_rank(tag) == _ORDINARY_TAG:
+            break  # a later tag must not take the place of an earlier one
+    return ",".join(sorted(kept)), len(pieces) - len(kept)
+
+
+def fit_tags(tags: str) -> tuple[str, int]:
+    """Bound one row's tags; tags within the limit keep their exact bytes."""
+    return (tags, 0) if len(tags or "") <= MAX_TAGS_CHARS else join_tags(tags)
+
+
+def tags_truncated_warning(left_out: int, memory_id: str = "") -> dict:
+    row = f" of memory {memory_id}" if memory_id else ""
+    return {
+        "type": "tags_truncated", "count": left_out, "limit": MAX_TAGS_CHARS,
+        "message": f"{left_out} tag(s){row} were left out: a row holds at most "
+                   f"{MAX_TAGS_CHARS} characters of tags",
+    }
+
+
+def report_left_out_tags(left_out: int, memory_id: str = "") -> None:
+    """Tell the operator about dropped tags where no result carries warnings."""
+    if left_out:
+        print(f"[zmem] WARNING: {tags_truncated_warning(left_out, memory_id)['message']}",
+              file=sys.stderr)
+
+
 def _merge_tag_strings(*tag_sets: str) -> str:
-    merged: set[str] = set()
-    for raw in tag_sets:
-        merged.update(t.strip() for t in (raw or "").split(",") if t.strip())
-    return ",".join(sorted(merged))
+    return join_tags(*tag_sets)[0]
 
 def _has_injection_risk_tag(tags: str) -> bool:
     """True if the comma-separated `tags` string carries the
@@ -1225,12 +1347,31 @@ _DURABLE_KEEPER_FILTER = (
 )
 
 
+def _drop_expired_near_matches(conn, ranked, content: str, live_at: str, *, emit: bool):
+    """Leave out expired state rows that only resemble ``content`` (issue #720).
+
+    A fold there would hide the new fact, and a renewal would bring back the old
+    text. An equal expired row stays: it is the one to renew.
+    """
+    normalized = _normalize_content(content)
+    kept = []
+    for row, similarity in ranked:
+        if (_normalize_content(row["content"] or "") != normalized
+                and _expired_state_row(conn, row["id"], live_at)):
+            if emit:
+                print(f"[zmem] dedup skipped: similar memory {row['id']} has expired")
+            continue
+        kept.append((row, similarity))
+    return kept
+
+
 def _detect_duplicate(
     conn: sqlite3.Connection, content: str, namespace: str,
     dedup_cache: dict | None = None, *,
     tags: str | None = None, type_: str | None = None,
     emit: bool = True, prepared_managed: tuple[str, bytes | None] | None = None,
     prepared: PreparedEmbedding | None = None, durable_keeper_only: bool = False,
+    live_at: str | None = None,
 ) -> tuple[sqlite3.Row | None, float, bytes | None]:
     """Find a duplicate live memory for `content` in `namespace`: semantic
     similarity (if embeddings are available) with an exact-match fallback.
@@ -1294,6 +1435,9 @@ def _detect_duplicate(
                 )
             }
             raw_ranked = [(row, sim) for row, sim in raw_ranked if row["id"] not in expiring_ids]
+        if live_at is not None:
+            raw_ranked = _drop_expired_near_matches(
+                conn, raw_ranked, content, live_at, emit=emit)
         ranked = _subject_admit(raw_ranked, tags, type_, emit=emit, content=content)
         if ranked:
             existing, dedup_sim = ranked[0]
@@ -1874,11 +2018,14 @@ def prepare_add_content(*, content: str, source_ref: str = "", tags: str = "",
     The owning write path handles authorization, operation-specific validation,
     warning delivery, and durable custody of refused automatic captures.
     """
-    prepared = apply_capture_policy(
+    content, source_ref, tags, warnings = apply_capture_policy(
         content=content, source_ref=source_ref, tags=tags, capture_mode=capture_mode,
     )
-    validate_write_content(prepared[0])
-    return prepared
+    validate_write_content(content)
+    tags, left_out = fit_tags(tags)
+    if left_out:
+        warnings.append(tags_truncated_warning(left_out))
+    return content, source_ref, tags, warnings
 
 
 def prepare_add_embedding(conn, *, content, source_ref="", tags="", capture_mode="manual",
@@ -1950,10 +2097,11 @@ class _SQLiteAddTransaction:
 
     def merge_keeper(self, memory_id: str, *, confidence: float, signal: str,
                      tags: str, taint: str, now: str, marker_tags: str,
-                     evidence_ids: list[str]) -> None:
+                     evidence_ids: list[str]) -> int:
+        """Merge the incoming metadata; return the number of tags left out."""
         # Apply the support delta with the metadata so watched columns see
         # one logical update. An untrusted re-observation can worsen taint.
-        _merge_on_dedup(
+        left_out = _merge_on_dedup(
             self.conn, memory_id, confidence, signal, tags, now=now,
             trust_delta=TRUST_DELTA_SUPPORTS, marker_tags=marker_tags,
         )
@@ -1968,6 +2116,7 @@ class _SQLiteAddTransaction:
             from storelib.evidence import attach_memory_evidence
 
             attach_memory_evidence(self.conn, memory_id=memory_id, evidence_ids=evidence_ids)
+        return left_out
 
 
 def resolve_add_keeper(candidates, existing, similarity: float, *, content: str,
@@ -2222,7 +2371,8 @@ def add_memory(
             from storelib.scoped_add import plan_add, sqlite_candidates
 
             emb = _prepared_embedding.vector_for(content, conn=conn)
-            candidates = sqlite_candidates(conn, namespace, include_expiry=durable_keeper_only)
+            candidates = sqlite_candidates(conn, namespace, include_expiry=durable_keeper_only,
+                                           live_at=None if durable_keeper_only else tx_now)
             scope_plan = plan_add(candidates, content=content, tags=tags, type_=type_,
                                   confidence=confidence, taint=taint, signal=signal,
                                   embedding=emb, durable_keeper_only=durable_keeper_only)
@@ -2235,7 +2385,8 @@ def add_memory(
             existing, dedup_sim, emb, _legacy = call_detect_duplicate(
                 _detect_duplicate, conn, content, namespace, tags=tags,
                 type_=type_, emit=not _bypass, prepared=_prepared_embedding,
-                durable_keeper_only=durable_keeper_only)
+                durable_keeper_only=durable_keeper_only,
+                live_at=None if durable_keeper_only else tx_now)
             if _bypass:
                 # A card refresh or an untrusted peer insert must append
                 # without mutating any already-established keeper.
@@ -2265,21 +2416,38 @@ def add_memory(
                 if _dedup_marker_tags and _dedup_marker_ids
                 and existing["id"] in _dedup_marker_ids else ""
             )
-            transaction.merge_keeper(
+            left_out = transaction.merge_keeper(
                 existing["id"], confidence=confidence, signal=signal, tags=tags,
                 taint=taint, now=tx_now, marker_tags=marker_tags, evidence_ids=normalized_evidence_ids,
             )
+            if left_out:
+                warns.append(tags_truncated_warning(left_out, existing["id"]))
+            renewed = _renew_expired_keeper(
+                conn, existing["id"], expiry_class=expiry_class_eff,
+                inject_until=inject_until_eff, tx_now=tx_now)
+            kept_expiry = conn.execute(
+                "SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
+                (existing["id"],)).fetchone()
             if started_tx:
                 _commit(conn)
+            report_left_out_tags(left_out, existing["id"])
             # v15 (#173 PR-review F03): a dedup fold keeps the KEEPER's expiry
             # metadata (the v12 corroboration-only precedent) — make the
             # discard of the caller's resolved pair VISIBLE instead of silent.
-            if expiry_class_eff is not None:
-                print(
-                    f"[zmem] dedup: existing memory {existing['id']} kept its "
+            if renewed:
+                print(f"[zmem] dedup: expired memory {existing['id']} renewed; "
+                      f"it is active until {inject_until_eff}")
+            elif expiry_class_eff is not None:
+                note = (
+                    f"existing memory {existing['id']} kept its "
                     "own expiry metadata; the supplied expiry_class/"
                     "inject_until were not applied"
                 )
+                print(f"[zmem] dedup: {note}")
+                if (kept_expiry is None
+                        or tuple(kept_expiry) != (expiry_class_eff, inject_until_eff)):
+                    warns.append({"type": "expiry_not_applied",
+                                  "keeper": existing["id"], "message": note})
             # v17 (#178): a dedup fold keeps the KEEPER's occurrence data —
             # the discarded row's resolved range is never inserted (no new
             # memory id exists to carry it).
@@ -2561,6 +2729,7 @@ def _subject_admit(ranked, tags, type_, emit: bool = True,
 def call_detect_duplicate(
     detector, conn, content: str, namespace: str, *, dedup_cache=None,
     tags=None, type_=None, emit=True, prepared_managed=None, prepared=None, durable_keeper_only=False,
+    live_at=None,
 ):
     """Issue #376: invoke the CALLER-INSTALLED ``detector`` (the per-module
     ``_detect_duplicate`` global — monkeypatch-replaceable) with
@@ -2589,6 +2758,8 @@ def call_detect_duplicate(
     options = dict(dedup_cache=dedup_cache, tags=tags, type_=type_, emit=emit)
     if "durable_keeper_only" in signature.parameters:
         options["durable_keeper_only"] = durable_keeper_only
+    if live_at is not None and "live_at" in signature.parameters:
+        options["live_at"] = live_at
     if prepared is not None and "prepared" in signature.parameters:
         options["prepared"] = prepared
     if prepared_managed is not None and "prepared_managed" in signature.parameters:
@@ -2663,9 +2834,7 @@ def dedup_metadata_changes(
     old_rank = _SIGNAL_RANK.get(keeper["signal"], 1)
     new_rank = _SIGNAL_RANK.get(new_signal, 1)
     merged_signal = new_signal if new_rank > old_rank else keeper["signal"]
-    merged_tags = _merge_tag_strings(keeper["tags"], new_tags)
-    if marker_tags:
-        merged_tags = _merge_tag_strings(merged_tags, marker_tags)
+    merged_tags = _merge_tag_strings(keeper["tags"], new_tags, marker_tags)
     merged_trust = keeper["trust_score"]
     if trust_delta:
         merged_trust = round(max(0.0, min(1.0, merged_trust + trust_delta)), 10)
@@ -2686,8 +2855,10 @@ def dedup_metadata_changes(
 def _merge_on_dedup(
     conn: sqlite3.Connection, mid: str, new_confidence: float, new_signal: str, new_tags: str,
     *, now: str, trust_delta: float = 0.0, marker_tags: str = "",
-) -> None:
+) -> int:
     """Merge a re-observed memory: upgrade confidence/signal/tags if stronger.
+
+    Returns the number of tags that did not fit in the keeper (issue #722).
 
     v12 (issue #64): the usage-feedback counters (applied_count/violated_count)
     are deliberately NOT merged — the KEEPER keeps its own feedback history.
@@ -2709,7 +2880,7 @@ def _merge_on_dedup(
     ).fetchone()
 
     if not row:
-        return
+        return 0
 
     changes = dedup_metadata_changes(
         row, new_confidence, new_signal, new_tags,
@@ -2725,6 +2896,7 @@ def _merge_on_dedup(
         "UPDATE memory SET " + ", ".join(assignments) + " WHERE id=?",
         (*params, mid),
     )
+    return join_tags(row["tags"], new_tags, marker_tags)[1]
 
 def supersede_memory(
     conn: sqlite3.Connection, mid: str, reason: str = "", *, at: str | None = None,
@@ -3199,6 +3371,9 @@ def update_memory(
         # its metadata. Ordinary updates always require nonblank content.
         if not (_legacy_metadata_repair and content_eff == locked["content"]):
             validate_write_content(content_eff)
+        tags_eff, left_out = fit_tags(tags_eff)
+        if left_out:
+            warns.append(tags_truncated_warning(left_out))
         if len(content_eff) > MAX_CONTENT_CHARS:
             if started_tx and conn.in_transaction:
                 conn.rollback()
@@ -3344,7 +3519,8 @@ def update_memory(
         existing, dedup_sim, emb, _legacy = call_detect_duplicate(
             _detect_duplicate, conn, content_eff, ns, tags=tags_eff,
             type_=type_eff, emit=not _bypass, prepared=_prepared_embedding,
-            durable_keeper_only=durable_keeper_only)
+            durable_keeper_only=durable_keeper_only,
+            live_at=None if durable_keeper_only else tx_now)
         if _bypass:
             existing = None
         # Issue #472 (PR #485 broad-review r2): the exact-keeper search runs
@@ -3510,10 +3686,19 @@ def update_memory(
                 )
             # v20: fold the support delta into the same watched-column UPDATE
             # as the dedup metadata so this logical write advances state_rev once.
-            _merge_on_dedup(
+            left_out = _merge_on_dedup(
                 conn, dup_id, conf_eff, sig_eff, tags_eff, now=tx_now,
                 trust_delta=TRUST_DELTA_SUPPORTS,
             )
+            if left_out:
+                warns.append(tags_truncated_warning(left_out, dup_id))
+            # Issue #720: explicit expiry flags were installed above. An
+            # inherited live deadline must not vanish into an expired row.
+            if _renew_expired_keeper(
+                    conn, dup_id, expiry_class=expiry_class_eff,
+                    inject_until=inject_until_eff, tx_now=tx_now):
+                print(f"[zmem] update dedup: expired memory {dup_id} renewed; "
+                      f"it is active until {inject_until_eff}")
             # The dedup target absorbs the update's lineage: worst-of its own
             # taint and the incoming lineage (S1 — do NOT rely on the shared
             # taint-neutral _merge_on_dedup).
@@ -3572,6 +3757,7 @@ def update_memory(
                     )
             if started_tx:
                 _commit(conn)
+            report_left_out_tags(left_out, dup_id)
             # Issue #472: truthful fold disposition on BOTH output surfaces
             # (the exactness basis — normalized content equality — was
             # computed at the fold gate above; the old wording claimed

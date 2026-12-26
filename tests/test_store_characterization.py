@@ -201,7 +201,7 @@ DATA_SHA = {
 }
 KNOWN_SUBCMDS = [
     "init", "add", "invalidate", "recall", "recent", "search", "supersede",
-    "update", "get", "list",
+    "update", "renew", "get", "list",
     "stats", "path", "session-cadence", "rebuild-fts", "reembed", "consolidate",
     "promote", "promote-store", "rekey-namespace", "backup", "restore",
     "export-pack",
@@ -621,7 +621,8 @@ class CharacterizationTests(unittest.TestCase):
         # frozen ledger; re-pinned with the dated history line).
         # 58 -> 59: the reconcile-entity-aliases command joined (issue #358,
         # 2026-11-10).
-        self.assertEqual(len(KNOWN_SUBCMDS), 59)
+        # 59 -> 60: the renew command joined (issue #721).
+        self.assertEqual(len(KNOWN_SUBCMDS), 60)
         for banned in ("explain", "why-not", "unfold"):
             self.assertNotIn(banned, KNOWN_SUBCMDS)
 
@@ -641,7 +642,8 @@ class CharacterizationTests(unittest.TestCase):
         # 56 -> 57: the entity reclassification command joined (issue #176).
         # 57 -> 58: the entity-card build/refresh command joined (issue #179).
         # 58 -> 59: the reconcile-entity-aliases command joined (issue #358).
-        self.assertEqual(len(KNOWN_SUBCMDS), 59)
+        # 59 -> 60: the renew command joined (issue #721).
+        self.assertEqual(len(KNOWN_SUBCMDS), 60)
 
     def test_embedding_health_help_surface(self):
         """Issue #131: `embedding-health` joined the CLI surface with a
