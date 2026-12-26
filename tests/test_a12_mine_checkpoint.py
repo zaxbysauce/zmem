@@ -7,6 +7,7 @@ from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "memory" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -397,6 +399,76 @@ def test_stale_writer_cannot_move_progress_back():
             hm.write_suffix_checkpoint(Path(tmp), transcript, "s", state)
         assert hm.read_suffix_checkpoint(
             Path(tmp), transcript, "s")["offset"] == 16
+
+
+@contextmanager
+def _lock_create(tmp: str, denied: int):
+    """Deny the first ``denied`` creations of the lock, on a fake clock.
+
+    Yields ``(write, calls, checkpoints)``. Each look at the clock is 1 s.
+    """
+    transcript = Path(tmp) / "s.jsonl"
+    transcript.write_bytes(b'{"a":1}\n')
+    state = hm._empty_checkpoint(transcript, "s")
+    state.update(offset=8, prefix_sha256=hashlib.sha256(
+        transcript.read_bytes()).hexdigest())
+    real_open, calls = os.open, []
+
+    def create(path, *args, **kwargs):
+        if str(path).endswith(".lock"):
+            calls.append(path)
+            if len(calls) <= denied:
+                raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    clock = mock.Mock(monotonic=mock.Mock(side_effect=itertools.count()),
+                      time=time.time)
+    with mock.patch.object(hm, "time", clock), \
+            mock.patch.object(hm.os, "open", create):
+        yield (lambda: hm.write_suffix_checkpoint(
+            Path(tmp), transcript, "s", state), calls,
+            Path(tmp) / "history-checkpoints")
+
+
+def test_lock_denied_once_is_retried():
+    """Windows denies the lock while its last owner is still deleting it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with _lock_create(tmp, denied=1) as (write, calls, checkpoints):
+            write()
+        assert len(calls) == 2, calls
+        (path,) = checkpoints.iterdir()
+        assert json.loads(path.read_text(encoding="utf-8"))["offset"] == 8
+
+
+def test_lock_denied_for_good_is_reported_after_the_deadline():
+    with tempfile.TemporaryDirectory() as tmp:
+        with _lock_create(tmp, denied=99) as (write, calls, checkpoints):
+            try:
+                write()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("the denied lock was not reported")
+        # The clock reads 0 at the start and 3, the deadline, at try 3.
+        assert len(calls) == 3, calls
+        assert list(checkpoints.iterdir()) == []
+
+
+def test_lock_held_by_another_writer_is_still_a_timeout():
+    with tempfile.TemporaryDirectory() as tmp:
+        with _lock_create(tmp, denied=0) as (write, calls, checkpoints):
+            write()
+            (path,) = checkpoints.iterdir()
+            before = path.read_bytes()
+            lock = path.with_name(path.name + ".lock")
+            lock.write_bytes(b"")
+            try:
+                write()
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("the held lock was ignored")
+        assert lock.exists() and path.read_bytes() == before
 
 
 def test_line_separator_inside_a_tool_error():

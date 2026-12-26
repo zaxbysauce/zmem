@@ -305,7 +305,8 @@ def _acquire_checkpoint_lock(lock: Path, timeout: float = 3.0) -> int:
     while True:
         try:
             return os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
+        except (FileExistsError, PermissionError) as exc:
+            # Windows denies access while the last owner's delete completes.
             try:
                 if time.time() - lock.stat().st_mtime > 60:
                     lock.unlink()
@@ -313,6 +314,8 @@ def _acquire_checkpoint_lock(lock: Path, timeout: float = 3.0) -> int:
             except OSError:
                 pass
             if time.monotonic() >= deadline:
+                if isinstance(exc, PermissionError):
+                    raise
                 raise TimeoutError("history checkpoint lock unavailable")
             time.sleep(0.01)
 
