@@ -114,6 +114,11 @@ def _tokens(text: str) -> set[str]:
     }
 
 
+def _long_words(text: str) -> list[str]:
+    """The words that ``_tokens`` gives, in their own case."""
+    return [t for t in re.split(r"\s+", text) if len(t) >= _MIN_TOKEN_LEN]
+
+
 def _ascii_fold(text: str) -> str:
     """bytes.lower()-equivalent fold for str (ASCII A-Z only), so a folded
     string encodes to exactly what folding its UTF-8 bytes would produce.
@@ -717,8 +722,7 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
         # (a survivor holding the token in any case sanctions it), but the
         # emitted needle keeps the original bytes.
         needles |= {
-            t for t in re.split(r"\s+", content)
-            if len(t) >= _MIN_TOKEN_LEN and t.lower() not in surviving
+            t for t in _long_words(content) if t.lower() not in surviving
         }
     needles.discard("")
     return sorted(needles)
@@ -741,7 +745,8 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
 # ``_needles`` does not search for a word that a kept row holds as a whole word,
 # or that is a whole word of the schema SQL ("namespace"). Such words are
 # WATCHED: they do not change the exit code, but the output names the places
-# that hold them.
+# that hold them. ``_left_out`` lists them, and ``compact_and_verify`` gives
+# each one a place or finds that it is gone: none is silent.
 
 # Keys that this client writes in table meta: schema text, like a column name.
 _FIXED_META_KEYS = frozenset({
@@ -810,13 +815,19 @@ def _written_forms(text: str, whole: bool, schema_words: set[str]) -> list[str]:
 def _watched_words(needles, contents) -> set[str]:
     """What is not a needle: the long words of the purged text, and a whole
     text that is a part of the schema SQL."""
-    words = set(contents)
+    words = _left_out(needles, contents)
     for text in contents:
         found = _WORD_RE.findall(text) + [
             _EDGE_RE.sub("", token) for token in text.split()]
         words.update(w for w in found if len(w) >= _MIN_TOKEN_LEN)
     return ({form for w in words for form in _folds(w)}
             - {form for n in needles for form in _folds(n)})
+
+
+def _left_out(needles, contents) -> set[str]:
+    """The whole texts and the words that ``_needles`` does not search for."""
+    return {word for text in contents
+            for word in (text, *_long_words(text))} - set(needles)
 
 
 def _shown_path(path: str, contents) -> str:
@@ -864,6 +875,9 @@ class _CellSearch:
         self.in_schema: set[str] = set()  # those that the schema text holds
         self.places: dict[str, None] = {}  # every cell with a needle
         self.watched_places: dict[str, None] = {}
+        self.named: set[str] = set()  # the watched words with a place there
+        self.in_times: dict[str, str] = {}  # word -> the time that holds it
+        self.schema = ""
         self._schema: list[str] = []
         self._shown: dict[Any, str] = {}
         self._names = [form for texts in self.forms.values()
@@ -885,9 +899,9 @@ class _CellSearch:
                 self._index(conn)
         finally:
             conn.close()
-        text = _fold(" ".join(self._schema))
+        self.schema = _fold(" ".join(self._schema))
         self.in_schema = {n for n, texts in self.forms.items()
-                          if any(form in text for form in texts)}
+                          if any(form in self.schema for form in texts)}
 
     def _table(self, conn: sqlite3.Connection, table: str) -> None:
         rows = conn.execute('SELECT * FROM "%s"' % table.replace('"', '""'))
@@ -942,10 +956,19 @@ class _CellSearch:
                 self.in_cells.add(n)
                 residue |= found
         note(self.places, residue)
-        watched = set().union(*map(holders, self.watched))
-        # A date of the text is in the time of many rows.
-        note(self.watched_places, {
-            cell for cell in watched if not _TIME_RE.fullmatch(cells[cell])})
+        watched: set[int] = set()
+        for word in self.watched:
+            found = holders(word)
+            # A date of the text is in the time of many rows.
+            other = {cell for cell in found
+                     if not _TIME_RE.fullmatch(cells[cell])}
+            watched |= other
+            if other:
+                self.named.add(word)
+            elif found:
+                self.in_times.setdefault(word, self._place(
+                    table, label, *owners[min(found)]))
+        note(self.watched_places, watched)
 
     def _index(self, conn: sqlite3.Connection) -> None:
         """The index stores its terms compressed and without accents."""
@@ -1176,6 +1199,17 @@ def compact_and_verify(
     search = _CellSearch(forms, _watched_words(needles, contents))
     search.run(store_path)
     verdicts = {n: _verdict(n, search, in_file, in_wal) for n in needles}
+    in_schema = "schema" in verdicts.values()
+    # A word that was not searched for must never be silent.
+    for word in _left_out(needles, contents):
+        texts = _folds(word)
+        times = [search.in_times[t] for t in texts if t in search.in_times]
+        if search.named.intersection(texts):
+            continue
+        if times:
+            search.watched_places[times[0]] = None
+        elif any(t in search.schema for t in texts):
+            in_schema = True
     residue = {n: max(in_file.get(n, 0) + in_wal.get(n, 0), 1)
                for n, verdict in verdicts.items() if verdict == "residue"}
     places = _without_index(search.places)
@@ -1185,7 +1219,7 @@ def compact_and_verify(
         places.append(store_path.name)
     reported = _without_index(
         place for place in search.watched_places if place not in search.places)
-    if "schema" in verdicts.values():
+    if in_schema:
         reported.append(_SCHEMA_TEXT)
     return residue, places, reported
 
@@ -1732,7 +1766,7 @@ def _alias_target(path: Path, root: Path | None = None) -> tuple[str, str] | Non
 
 def _is_gone(path: Path) -> bool:
     """True when the directory can be read and holds neither the snapshot nor
-    a WAL or journal of it."""
+    a WAL or journal of it. It can be deleted, or moved with its text."""
     try:
         names = set(os.listdir(path.parent))
     except OSError:
@@ -1910,7 +1944,8 @@ def _print_warnings(warnings: list[str], stream) -> None:
               "purged-content tokens" % (len(rows) - _MAX_LISTED), file=stream)
     if len(rows) < len(warnings):
         print("[zmem] purge: WARNING - a word of the purged text is part of "
-              "the schema text of the store (a table, column or key name). No "
+              "the schema text of the store (the SQL of its tables and "
+              "indexes, with its comments, or a fixed key of table meta). No "
               "cell holds that word", file=stream)
 
 
@@ -1923,12 +1958,6 @@ def _print_snapshots(snapshots: list[dict[str, str]], stream) -> None:
         print("[zmem] purge: WARNING - %d snapshot(s) still hold words of the "
               "purged text (see the lines above)" % excused,
               file=stream)
-    gone = sum(s["status"] == "gone" for s in snapshots)
-    if gone:
-        print("[zmem] purge: WARNING - %d snapshot(s) disappeared during the "
-              "purge and were not scrubbed. A moved copy can still hold the "
-              "purged text: move it back and run the same command again"
-              % gone, file=stream)
 
 
 def _print_edited(paths: list[str], stream) -> None:
@@ -1959,8 +1988,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
               as_json: bool = False) -> int:
     """`store.py purge --id <id> [...] [--scrub-backups --out-dir DIR]`.
 
-    Exit ladder: 0 no residue found (a WARNING names what a kept row still
-    shares with the text); 2 bad usage (incl. an invalid
+    Exit ladder: 0 no residue found (a WARNING names what a kept row or the
+    schema text still shares with the text); 2 bad usage (incl. an invalid
     ZMEM_TEST_LEDGER_FAMILIES token); 3 unknown id; 4 maintenance, schema,
     backup, consolidate, live-connection, or live-writer refusal;
     5 residue detected OR the delivery-state skew refusal (an ops file family this client cannot
@@ -1971,7 +2000,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     Strict recovery check failures report whether the live purge was applied.
 
     After the deletion commits, every clean-up step runs even when an earlier
-    one failed; the exit code is that of the FIRST failure (issue #711)."""
+    one failed; the exit code is that of the FIRST failure, so 6 can hide a
+    later 5: each failure has its own FAILED line (issue #711)."""
     from storelib import schema as schema_mod
 
     if not ids:
@@ -2274,14 +2304,18 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids)))
                 except Exception as e:  # noqa: BLE001 - reported below
+                    why = _why(e)
                     if _is_gone(snap):
-                        # No copy is left there. A warning says the rest.
                         snapshots.append({
                             "snapshot": snap.name, "status": "gone",
                             "detail": "another process deleted or moved it"})
-                        continue
+                        why = ("it disappeared during the purge and was not "
+                               "scrubbed. Purge cannot tell a deleted "
+                               "snapshot from a moved one, and a moved copy "
+                               "can still hold the purged text. If it was "
+                               "moved, move it back before the next run")
                     failures.append((6, "backup scrub failed (%s: %s)" % (
-                        _esc(snap.name), _why(e))))
+                        _esc(snap.name), why)))
             # F-016: an ALIASED snapshot was refused, so its content is
             # NOT verified free of the purged content. The flag's
             # contract is completeness, so the purge reports the
@@ -2379,10 +2413,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge: removed %d row(s): %s" % (
                     len(applied["chain"]), ", ".join(applied["chain"])))
                 if warnings:
-                    print("[zmem] purge: live store: compacted; no whole copy "
-                          "of the purged text found, but words of it are left "
-                          "(see the WARNING lines)")
-                elif edited or any(s["status"] == "gone" for s in snapshots):
+                    print("[zmem] purge: live store: compacted; it still "
+                          "holds a word of the purged text that purge does "
+                          "not count as residue. If the text is only that "
+                          "word, this is the whole text (see the WARNING "
+                          "lines)")
+                elif edited:
                     print("[zmem] purge: live store: compacted; the purged "
                           "text was not found there (see the WARNING lines)")
                 else:

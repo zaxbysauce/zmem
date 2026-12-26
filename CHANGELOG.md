@@ -427,17 +427,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `purge` now follows a row that was moved to another namespace and removes its
   superseded versions there too. (#710)
 - `purge` no longer fails because a word of the purged text is part of the
-  store's own schema text (a table, column or fixed key name), if no cell holds
-  that word. It reports the word and does not call the store clean. A word in a
-  kept row, also inside a longer word, still gives exit 5. Purge now also fails
-  for text that it missed before: a long row, a copy inside JSON, and a text of
-  one word that is written with other punctuation. A word that purge does not
-  count (a kept row holds it as a whole word, or it is a whole word of the
-  schema SQL such as `confidence`) now gives a WARNING. Every clean-up step runs
-  after an earlier failure, and the output names each row that still holds a
-  word. An installed procedure that could not be retired gives exit 6, and an
-  edited one that is kept gives a WARNING. The advice no longer tells you to
-  clear the deny-list. (#711)
+  store's own schema text (the SQL with its comments, or a fixed key), if no
+  cell holds that word. It reports the word and does not call the store clean. A
+  word in a kept row, also inside a longer word, still gives exit 5. Purge now
+  also fails for text that it missed before: a long row, a copy inside JSON, and
+  a text of one word that is written with other punctuation. A word that purge
+  does not count (a kept row holds it as a whole word, or it is a whole word of
+  the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
+  runs after an earlier failure, and the output names each row that still holds
+  a word. A snapshot that disappears during the purge always gives exit 6, and
+  the message names it and says what to do. Before, purge put an empty file in
+  its place and could call it clean. An installed procedure that could not be
+  retired gives exit 6, and an edited one that is kept gives a WARNING. The
+  advice no longer tells you to clear the deny-list. (#711)
 - A training export stops when a selected memory gets the `untrusted_web` label
   or passes its expiry date while the export runs, and a snapshot name is bound
   to that eligibility. A name that an earlier version bound is refused if a

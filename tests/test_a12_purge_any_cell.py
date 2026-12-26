@@ -341,14 +341,38 @@ def test_a_whole_schema_word_in_any_cell_is_reported():
     assert not refused, (len(refused), sorted(refused))
 
 
+def test_a_word_that_is_left_out_is_never_silent():
+    """A kept row holds the word whole, so it is no residue. Purge names the
+    place for every form of the word, also if the cell is only a time."""
+    words = ["hunter2!", "p@ss-w0!", "a+b=c/d?", "!$%&/()=", "12345678",
+             "2026-01-05", "2026-01-05T00:00:00Z", "a_b_c_d_", "Straße-7",
+             "İstanbul", "ΑΣΑΣΑΣΑΣ", "\u212aelvin-1", "über-7!!",
+             "u\u0308ber-7!!", "f\u200bg\u200bh\u200bi\u200b", "小猫咪小猫咪小猫",
+             *("ab%scd%sef" % (ch, ch) for ch in "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~")]
+    holders = {
+        "content": lambda cell, mid: [[_set("content"), [cell, mid]]],
+        "evidence": _evidence, "entity": _entity, "belief head": _head}
+    cases = [(json.dumps([place, text % word, cell % word]), text % word,
+              lambda mid, make=make, cell=cell % word: make(cell, mid))
+             for word in words for place, make in holders.items()
+             for text in ("the login is %s", "x %s now")
+             for cell in ("%s", "use %s now")]
+    passed = _excused(cases)
+    assert set(passed) == {name for name, _, _ in cases}, (
+        sorted({name for name, _, _ in cases} - set(passed)))
+    silent = [name for name, reported in passed.items()
+              if not set(reported) - {"schema text"}]
+    assert not silent, (len(silent), sorted(silent))
+
+
 def test_only_a_part_of_a_schema_word_is_excused():
     """Without this the tests above would also pass if nothing is excused."""
     forms = ("The zebraquux %s checklist", "%s", "- %s")
     cases = [(form % word, form % word, lambda mid: [])
              for word in ("ingestion", "namespace") for form in forms]
     assert _excused(cases) == {
-        **{form % "ingestion": ["schema text"] for form in forms},
-        **{form % "namespace": [] for form in forms}}
+        form % word: ["schema text"]
+        for word in ("ingestion", "namespace") for form in forms}
     # The key last_successful_index is schema text; its value is not.
     key = "INSERT OR REPLACE INTO meta VALUES ('last_successful_index', ?)"
     found = _excused([

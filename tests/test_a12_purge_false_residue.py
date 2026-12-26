@@ -53,7 +53,7 @@ def _installed_procedure(box, memory_id, path, manifest):
 
 # -- the verdict: nothing is left --------------------------------------------
 
-def test_similar_word_in_live_row():
+def test_longer_word_in_live_row_is_residue():
     """Purge does not judge a kept row: a longer word in it is residue, and
     the row is named without the word."""
     for text in ("two databases stay here", "one database. stays here"):
@@ -624,11 +624,11 @@ def test_bad_files_do_not_stop_the_others():
 
 
 def test_backup_that_another_process_deletes():
-    """No copy is left there, so it is no failure, and purge must not put an
-    empty store in its place. But it can be moved: that is a warning. A left
-    WAL can still hold the text."""
+    """Purge cannot tell a deleted snapshot from a moved one: exit 6. It must
+    not put an empty store in its place. The next run finds what is there."""
     for step in ("_alias_target", "compact_and_verify", "_byte_hits"):
-        for leftover in ("", "-wal"):
+        for leftover, strict in (("", ""), ("", ", strict_scrub=True"),
+                                 ("-wal", "")):
             with purge_store() as box:
                 target = box.add(TARGET)
                 gone = box.backup("store-1.sqlite")
@@ -644,19 +644,51 @@ def test_backup_that_another_process_deletes():
                     "b'x' * 99)\n"
                     "    return real(path, *a, **k)\n"
                     "purge.%s = delete" % (step, leftover, leftover, step),
-                    target, options=", scrub_backups=True")
+                    target, options=", scrub_backups=True" + strict)
                 output = result.stdout + result.stderr
-                assert result.returncode == (6 if leftover else 0), (
+                assert result.returncode == 6, (step, leftover, output)
+                assert "backup scrub failed (store-1.sqlite: " in output, (
                     step, leftover, output)
-                assert ("gone store-1.sqlite" in output) != bool(leftover), (
-                    step, leftover, output)
-                assert "store-1.sqlite" in output, (step, leftover, output)
-                if not leftover:
-                    assert "WARNING - 1 snapshot(s) disappeared" in output, (
-                        step, output)
-                    assert "clean" not in result.stdout, (step, output)
+                for line in ("gone store-1.sqlite", "it disappeared",
+                             "If it was moved, move it back"):
+                    assert (line in output) != bool(leftover), (
+                        step, leftover, output)
                 assert not gone.exists(), (step, leftover)
                 assert not holds(other, "zebraquux"), (step, leftover)
+                if not leftover:  # it was deleted: the next run passes
+                    again = box.purge(target, extra=_backups(box))
+                    assert again.returncode == 0, (step, again.stderr)
+
+
+def test_moved_backup_is_scrubbed_after_it_is_moved_back():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        snapshot = box.backup("store-1.sqlite")
+        away = box.root / "away.sqlite"
+        result = box.purge_with_fault(
+            "import os\n"
+            "real = purge._alias_target\n"
+            "def move(path, *a):\n"
+            "    os.replace(path, %r)\n"
+            "    return real(path, *a)\n"
+            "purge._alias_target = move" % str(away),
+            target, options=", scrub_backups=True")
+        assert result.returncode == 6, result.stderr
+        assert holds(away, "zebraquux")
+        away.replace(snapshot)
+        again = box.purge(target, extra=_backups(box))
+        assert again.returncode == 0, again.stderr
+        assert not holds(snapshot, "zebraquux")
+
+
+def test_backup_deleted_before_the_purge_is_no_failure():
+    """Purge never saw it, before this change and now."""
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite").unlink()
+        box.backup("store-2.sqlite")
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stderr
 
 
 def test_backup_path_with_url_characters():

@@ -443,6 +443,8 @@ CASES = {
         "zebraquux marzipane gribblenock wobbleton flibberty snorkelwump",
         in_backup(row("note zebraquux marzipane gribblenock wobbleton"),
                   live_too=True), 0, 0, ""),
+    "short_word_with_sign": (
+        "the login is hunter2!", evidence("use hunter2! now"), 0, 0, ""),
     "same_word_in_row": (SHARED, row("one database stays"), 0, 0, ""),
     "same_word_in_evidence": (
         "The zebraquux namespace checklist", evidence("one namespace stays"),
@@ -462,7 +464,7 @@ CASES = {
     "one_word_column_bullet": (
         "- namespace", evidence("x=<b>namespace</b>;"), 0, 0, ""),
     "short_column_type": ("text", row("some text here"), 0, 0, ""),
-    # -- clean before and now: no cell holds the word
+    # -- passes before and now, with a warning: no cell holds the word
     "one_word_that_is_only_a_column": ("namespace", sql(), 0, 0, ""),
     "column_in_text": ("The zebraquux namespace checklist", sql(), 0, 0, ""),
     # -- known gap, before and now: the quote makes `marzipane"` another word
@@ -482,6 +484,7 @@ WARNED = EXCUSED | {
     "part_in_row_with_backup", "same_word_in_row", "same_word_in_evidence",
     "column_in_cell", "column_in_json", "column_in_backup",
     "one_word_that_is_a_column", "one_word_column_bullet", "short_column_type",
+    "one_word_that_is_only_a_column", "column_in_text", "short_word_with_sign",
     "watched_inner_word",
     "watched_joined_name",
     "cut_copy_without_a_whole_word"}
@@ -538,7 +541,8 @@ def test_every_verdict():
                 if "byte-verified" in line and "live store" not in line:
                     wrong.append((name, "a clean claim for everything", line))
             for word in ("zebraquux", "harbour99", "hunter42x", "bravocharl",
-                         "hunterbl", "correcthorse", "databas", "ab-12-cd"):
+                         "hunterbl", "correcthorse", "databas", "ab-12-cd",
+                         "hunter2"):
                 if word in output.lower():
                     wrong.append((name, "the output quotes the text", output))
     assert not wrong, "\n".join(map(repr, wrong))

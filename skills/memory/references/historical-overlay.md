@@ -2887,9 +2887,10 @@ What one purge does:
   does **not** rewrite: when any are present the purge prints a loud
   WARNING listing them (they can hold pre-restore bytes of purged content —
   inspect and remove them, then re-run). A snapshot that another process
-  deletes or moves during the purge is printed as `gone`. The exit code stays
-  0, but a WARNING says that it was not scrubbed: a moved copy can still hold
-  the text;
+  deletes or moves during the purge is printed as `gone`, and the purge fails
+  with exit 6: purge cannot tell a deleted snapshot from a moved one, and a
+  moved copy can still hold the text. If it was moved, move it back. Then run
+  the same command again;
 - moves an installed copy of a procedure that cites a purged row out of use.
   The copy is NOT deleted: it stays beside the skills directory, in
   `<skills dir>-retired/<skill name>.retired-<sha256>`, and purge does not
@@ -2916,7 +2917,9 @@ still shared with kept text or the schema text, or not checked); **2** bad usage
 id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
 writer); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
-compaction/scrub step failed, or an installed procedure was not retired.
+compaction/scrub step failed, a snapshot disappeared, or an installed procedure
+was not retired. The code is that of the first failure, so 6 can hide a later
+5: read every FAILED line.
 
 Post-commit cleanup failures leave the deny-list entry in place by design;
 re-run purge for that id after fixing the named surface. `import-store.py
@@ -2932,10 +2935,11 @@ and the ids before it deletes, and `--json` lists them as `namespaces`. A predec
 is still live is refused.
 
 Purge fails when in doubt. After the deletion it searches the raw files and
-also every cell of the store and of each snapshot, so that a long text on
-several pages is found. It searches for the whole purged text (as written, with
-collapsed whitespace, without the punctuation around it, and inside a JSON
-string) and for each of its words of 8 characters or more. A searched word in
+also every cell of the store, so that a long text on several pages is found. It
+does the same for each snapshot that holds a purged row or one of its older
+versions. It skips other snapshots and does not search them. It searches for the
+whole purged text (as written, with collapsed whitespace, without the
+punctuation around it, and inside a JSON string) and for each of its words of 8 characters or more. A searched word in
 ANY cell is residue: exit 5, or 6 for a snapshot. Purge does not judge the row,
 so a longer word (`databases` after a purge of `database`) in an unrelated kept
 row also stops it. The output names the row, column or table. Check it. If the
@@ -2948,7 +2952,8 @@ example `ingestion` in the column name `ingestion_ts`. If one cell also holds
 the word, it is residue. So `internal` still gives exit 5 while the store has
 another row, because `trusted_internal` is a stored value. The same is true
 for namespaces, row types and the field names of the delivery files in
-`<data>/ops`. A WARNING reports the excuse.
+`<data>/ops`. The SQL includes its comments, so an ordinary word such as
+`consolidation` can be schema text too. A WARNING reports the excuse.
 
 Two kinds of word are not searched as residue:
 
@@ -2961,9 +2966,12 @@ Two kinds of word are not searched as residue:
   rows use these words often (`{"confidence":0.9}`).
 
 For these words, and for the words of 8 characters or more inside a longer
-purged word, a WARNING names every place in the store and in each snapshot that
-holds them. The exit code stays 0, so read the WARNING lines. A store or
-snapshot with a WARNING is not called "byte-verified clean" or "no residue".
+purged word, a WARNING names the places in the store, and in each snapshot that
+is scrubbed, that hold them. If only the schema text holds the word, the
+WARNING says so. The exit code stays 0, so read the WARNING lines. If the whole
+purged text is one such word, exit 0 can leave the whole text in a kept row. A
+store with a WARNING is not called "byte-verified clean", and a snapshot with
+one does not get "no residue".
 "live store: ... byte-verified clean" is about the live store only. In pages and
 in `<data>/ops`, a whole word of the schema SQL is a field name, and purge does
 not search for it or report it.
