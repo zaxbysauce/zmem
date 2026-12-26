@@ -142,6 +142,17 @@ def _load_snapshot_module():
     return mod
 
 
+def _wait_for_refresh(data_dir: str) -> None:
+    """Issue #715: a detached process refreshes after the moment's answer.
+    It removes this marker, written before its start, as its last step."""
+    marker = Path(data_dir) / "broker" / "refresh-backoff.json"
+    deadline = time.monotonic() + 60
+    while marker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not marker.exists(), (
+        f"the refresh did not complete: {marker.read_text(encoding='utf-8')}")
+
+
 # -- S1: the subprocess reconnect transition -------------------------------
 
 def test_reconnect_transition_refreshes_and_clears_stamp():
@@ -173,6 +184,7 @@ def test_reconnect_transition_refreshes_and_clears_stamp():
             served = _broker_moment(data_dir, hub.url, canary)
             assert canary in (served.get("additionalContext") or ""), (
                 "the connected moment did not serve the live hub canary")
+            _wait_for_refresh(data_dir)
             assert not _stamp_path(data_dir).exists(), (
                 "the connected moment left the stamp armed after a "
                 "completed refresh")
@@ -199,6 +211,7 @@ def test_connected_moment_never_writes_stamp():
             assert not _stamp_path(data_dir).exists(), (
                 "fixture error: a stamp existed before any moment")
             _broker_moment(data_dir, hub.url, "fretwork probe")
+            _wait_for_refresh(data_dir)
             assert not _stamp_path(data_dir).exists(), (
                 "a CONNECTED moment wrote hub-unreachable.stamp")
 
