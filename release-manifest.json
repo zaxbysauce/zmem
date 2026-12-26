@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "4787aed559334d491ce1fc791180b954183d0321bbcf0a97ff49a8aa1957bb05",
+  "digest": "b070b4b4a3c2bc27a55f46982cd0c5e884f224be813e5c892eeb1a014e5f8335",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -115,7 +115,7 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "232b125bc5bfd4cb4e7fce2cb9dfebc8d3303b091621e67d50b7eef2f2a87a91",
     "skills/memory/references/cli-reference.md": "5e0c0730251f3e6c631760706939e975eae18482d591eeffed494b87daff3310",
-    "skills/memory/references/historical-overlay.md": "3b3437dff27bdec4d7323feffb8318eda5e840b1a36e3c22d5a276a51c4e12b3",
+    "skills/memory/references/historical-overlay.md": "ac9526f4559dc3cfc89a69625dcce683e86c50f6ef73edda17fc3a4c4c3a71a4",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "643b99aec9a261912c2a01c2b3037496b1507fd20ace6a7573bae541a929e496",
@@ -213,7 +213,7 @@
     "skills/memory/scripts/storelib/procedure_cli.py": "a6ba2bb17ef5899c69510c02fa3e83a96e3a73621da267201b7090200eafb78b",
     "skills/memory/scripts/storelib/procedures.py": "fe5b1fab70aa459e4ab98000e638dacc8a892d1e4727d88b8b1750252b114e98",
     "skills/memory/scripts/storelib/promote.py": "0a5706cd30a1593d84d954e0e4c874680eb7809fe9cfbb95be8f51788961878a",
-    "skills/memory/scripts/storelib/purge.py": "d7846ff8342d441a56f6a2f27e580e04d953843d0a8d48d448f4befbb4e1ba0c",
+    "skills/memory/scripts/storelib/purge.py": "04880061a08a59961eacaec9ac48506d203a61282d1ba080ffb01b05c0951ccb",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
     "skills/memory/scripts/storelib/readonly.py": "d070d28193e97de48ec9d7ad81be6e7fe7bdbb5097851ba340a680f999267d10",
     "skills/memory/scripts/storelib/recall.py": "b3dd25d88ffeeed0bc417251c017372d57c906b3111f48b8c5d17944e5836075",
