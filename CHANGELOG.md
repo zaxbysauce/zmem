@@ -424,6 +424,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+<<<<<<< HEAD
 - `purge` now follows a row that was moved to another namespace and removes its
   superseded versions there too. (#710)
 - `purge` no longer fails because one plain word of the purged text is inside a
@@ -436,6 +437,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   failure. An installed procedure that could not be retired gives exit 6, and an
   edited one that is kept gives a WARNING. The advice no longer tells you to
   clear the deny-list. (#711)
+=======
+- A training export stops when a selected memory gets the `untrusted_web` label
+  or passes its expiry date while the export runs, and a snapshot name is bound
+  to that eligibility. A name that an earlier version bound is refused if a
+  memory of any capture in its scope is ineligible now; export again with a new
+  `--snapshot-id`. (#736)
+>>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
