@@ -104,6 +104,7 @@ _ID_SIDE_TABLES = (
 )
 
 RETRACTED_META_PREFIX = "belief_retracted:"
+_CROSS_NAMESPACE_FLAG = "--allow-cross-namespace"
 
 
 def _tokens(text: str) -> set[str]:
@@ -194,8 +195,11 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
 
     chain: list[str] = []
     chain_seen: set[str] = set()
+    # For each row, the namespaces of the named rows that lead to it.
+    reach: dict[str, set[Any]] = {}
     for rid in requested:
         cur = rid
+        home = None
         path_seen: set[str] = set()
         while cur:
             # A shared predecessor is legitimate when several requested ids
@@ -225,6 +229,9 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
                     "superseded row in namespace %s - it is still live. Check "
                     "it; if it must go too, purge it on its own first, then "
                     "run this command again" % (cur, _esc(row["namespace"])))
+            if cur == rid:
+                home = row["namespace"]
+            reach.setdefault(cur, set()).add(home)
             if cur not in chain_seen:
                 chain_seen.add(cur)
                 chain.append(cur)
@@ -282,6 +289,13 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
         for r in conn.execute(q, chain):
             heads.append(dict(r))
 
+    # An import can link a row to a superseded row of any namespace, so a
+    # named id speaks only for the rows of its own namespace. The stored
+    # values are compared here, not in SQL, so that NULL is a value too.
+    foreign = {mid: rows[mid]["namespace"] for mid in chain
+               if rows[mid]["namespace"] not in reach[mid]}
+    summary_reach: dict[tuple[str, Any], set[Any]] = {}
+
     summary_deletes: list[dict[str, Any]] = []
     if _table_exists(conn, "episode"):
         for pid in chain:
@@ -294,11 +308,16 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
                     "(SELECT episode_id FROM episode_memory WHERE memory_id=?)",
                     (pid,)):
                 srow = conn.execute(
-                    "SELECT id, content FROM memory WHERE id=?",
+                    "SELECT id, namespace, content FROM memory WHERE id=?",
                     (ep["summary_memory_id"],)).fetchone()
                 if srow is not None and (_tokens(srow["content"]) & ptok):
                     summary_deletes.append(
                         {"episode_id": ep["id"], "summary_id": srow["id"]})
+                    summary_reach.setdefault(
+                        (srow["id"], srow["namespace"]), set()).update(
+                            reach[pid])
+    foreign.update({sid: ns for (sid, ns), homes in summary_reach.items()
+                    if sid not in chain_seen and ns not in homes})
 
     return {
         "requested": requested,
@@ -309,6 +328,8 @@ def _resolve(conn: sqlite3.Connection, ids: list[str]) -> dict[str, Any]:
         "keepers": keepers,
         "heads": heads,
         "summary_deletes": summary_deletes,
+        "foreign": [{"id": mid, "namespace": ns}
+                    for mid, ns in foreign.items()],
     }
 
 
@@ -323,7 +344,7 @@ def _touched_namespaces(conn: sqlite3.Connection,
     for mid in ids:
         found.update(r["namespace"] for r in conn.execute(
             "SELECT namespace FROM memory WHERE id=?", (mid,)))
-    return sorted(found)
+    return sorted(found, key=str)
 
 
 def _plan_keeper(keeper: dict[str, Any], rows: dict[str, Any]):
@@ -1774,11 +1795,52 @@ def _is_gone(path: Path) -> bool:
     return not names & {path.name + end for end in ("", "-wal", "-journal")}
 
 
+def _snapshot_files(backup_dir: Path) -> list[Path]:
+    return sorted(list(backup_dir.glob("store-*.sqlite"))
+                  + list(backup_dir.glob("prerestore-*.sqlite")))
+
+
+def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
+                                ids: list[str]) -> list[dict[str, Any]]:
+    """The rows of other namespaces that a scrub of ``ids`` would delete. A
+    snapshot can have a link that the live store no longer has. This only
+    reads. A snapshot that cannot be read here is left to the scrub, which
+    makes the same check again before it changes the file."""
+    from storelib.readonly import open_readonly
+
+    found: list[dict[str, Any]] = []
+    for path in paths:
+        if _alias_target(path, backup_dir) is not None:
+            continue
+        try:
+            conn = open_readonly(path)
+            try:
+                foreign = _resolve(conn, ids)["foreign"]
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001 - the scrub reports it
+            continue
+        found += [{**row, "found_in": path.name} for row in foreign]
+    return found
+
+
+def _describe_foreign(rows: list[dict[str, Any]]) -> str:
+    """The namespaces, then the ids. Never the content of a row."""
+    def label(namespace):
+        return "NULL" if namespace is None else "'%s'" % namespace
+
+    return "%s: %s" % (
+        _capped(dict.fromkeys(label(r["namespace"]) for r in rows)),
+        _capped("%s (namespace %s, in %s)" % (
+            r["id"], label(r["namespace"]), r["found_in"]) for r in rows))
+
+
 def _scrub_snapshot(path: Path, chain: list[str],
                     needles: list[str],
                     root: Path | None = None,
                     contents: frozenset[str] = frozenset(),
-                    retry: bool = False) -> dict[str, str]:
+                    retry: bool = False,
+                    allow_cross_namespace: bool = False) -> dict[str, str]:
     """Apply the SAME remediation inside one snapshot file, in place.
 
     Old-schema snapshots skip tables they do not have. The scrub never
@@ -1816,6 +1878,14 @@ def _scrub_snapshot(path: Path, chain: list[str],
                 "delete it and re-run --scrub-backups" % (
                     path.name, ", ".join(sorted(missing_cols))))
         res = _resolve(conn, chain)
+        if res["foreign"] and not allow_cross_namespace:
+            raise RuntimeError(
+                "not changed: the scrub would also delete rows of other "
+                "namespaces, %s. Check them. To delete them too, run the "
+                "same command again with %s" % (
+                    _describe_foreign([{**row, "found_in": path.name}
+                                       for row in res["foreign"]]),
+                    _CROSS_NAMESPACE_FLAG))
         res["missing"] = []  # ids absent from an older snapshot are fine
         res["chain"] = [i for i in res["chain"]
                         if conn.execute("SELECT 1 FROM memory WHERE id=?",
@@ -1985,13 +2055,17 @@ def _report_failures(failures: list[tuple[int, str]]) -> int:
 
 def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
               strict_scrub: bool = False, out_dir: str | None = None,
-              as_json: bool = False) -> int:
+              as_json: bool = False,
+              allow_cross_namespace: bool = False) -> int:
     """`store.py purge --id <id> [...] [--scrub-backups --out-dir DIR]`.
 
     Exit ladder: 0 no residue found (a WARNING names what a kept row or the
     schema text still shares with the text); 2 bad usage (incl. an invalid
     ZMEM_TEST_LEDGER_FAMILIES token); 3 unknown id; 4 maintenance, schema,
-    backup, consolidate, live-connection, or live-writer refusal;
+    backup, consolidate, live-connection, or live-writer refusal, or the
+    purge would delete a row of another namespace than the named row that
+    leads to it and ``allow_cross_namespace`` is not set (nothing is deleted,
+    also not in a backup; ``--json`` prints the rows);
     5 residue detected OR the delivery-state skew refusal (an ops file family this client cannot
     scrub — in that case NOTHING was deleted, the store was not even
     opened, and no purged_id rows exist); 6 compaction/scrub failure;
@@ -2141,6 +2215,36 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge REFUSED: unknown id(s): %s"
                       % ", ".join(unknown), file=sys.stderr)
                 return 3
+            retry_ids = [i for i in ids if i in denylisted]
+            # A retry must reach the older versions too (backups can predate
+            # the update that made the requested id).
+            retry_run_ids = _same_run_ids(conn, retry_ids) if retry_ids else []
+            foreign = [{**row, "found_in": STORE_PATH.name}
+                       for row in res["foreign"]]
+            # The ids that go into the backups are all named there: this
+            # check, or the run that removed them, already covers them.
+            seen_snapshots: list[Path] = []
+            foreign_in_backups: list[dict[str, Any]] = []
+            if bdir is not None:
+                with contextlib.suppress(OSError):  # the scrub reports it
+                    seen_snapshots = _snapshot_files(bdir)
+                foreign_in_backups = _cross_namespace_in_backups(
+                    bdir, seen_snapshots, res["chain"] + retry_run_ids)
+            if (foreign or foreign_in_backups) and not allow_cross_namespace:
+                foreign += foreign_in_backups
+                print("[zmem] purge REFUSED: this would also delete rows of "
+                      "other namespaces, %s. Nothing was deleted. Check these "
+                      "rows. To delete them too, run the same command again "
+                      "with %s" % (_describe_foreign(foreign),
+                                   _CROSS_NAMESPACE_FLAG), file=sys.stderr)
+                if as_json:
+                    print(json.dumps({
+                        "result": "refused", "reason": "cross_namespace",
+                        "exit_code": 4, "purged": [],
+                        "cross_namespace_rows": foreign,
+                        "override_flag": _CROSS_NAMESPACE_FLAG},
+                        indent=2, default=str))
+                return 4
             # Pages are immutable derived copies outside SQLite. Derive the
             # exact post-purge needles in a clone, then refuse before mutating
             # live state if any safe-to-read page artifact still carries one.
@@ -2148,10 +2252,6 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge REFUSED: page artifacts require explicit operator cleanup before purge",
                       file=sys.stderr)
                 return 4
-            retry_ids = [i for i in ids if i in denylisted]
-            # A retry must reach the older versions too (backups can predate
-            # the update that made the requested id).
-            retry_run_ids = _same_run_ids(conn, retry_ids) if retry_ids else []
             namespaces = _touched_namespaces(conn, res)
             if len(namespaces) > 1:
                 doomed = dict.fromkeys(res["chain"] + [
@@ -2161,6 +2261,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                           len(doomed), _capped(doomed),
                           len(namespaces), _capped(namespaces)),
                       file=sys.stderr)
+            if foreign_in_backups:
+                print("[zmem] purge: will also remove rows of other "
+                      "namespaces from backups, %s"
+                      % _describe_foreign(foreign_in_backups), file=sys.stderr)
             if res["chain"]:
                 try:
                     applied = _apply_purge_transaction(conn, res)
@@ -2290,9 +2394,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             snapshot_targets = list(dict.fromkeys(
                 list(applied["chain"]) + retry_run_ids))
             try:
+                # A snapshot that is gone since the check must be reported.
                 found_snapshots = sorted(
-                    list(bdir.glob("store-*.sqlite"))
-                    + list(bdir.glob("prerestore-*.sqlite")))
+                    {*seen_snapshots, *_snapshot_files(bdir)})
             except OSError as e:
                 found_snapshots = []
                 failures.append((6, "backup scrub failed (%s)" % _esc(e)))
@@ -2302,7 +2406,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 try:
                     snapshots.append(_scrub_snapshot(
                         snap, snapshot_targets, needles, root=bdir,
-                        contents=contents, retry=bool(retry_run_ids)))
+                        contents=contents, retry=bool(retry_run_ids),
+                        allow_cross_namespace=allow_cross_namespace))
                 except Exception as e:  # noqa: BLE001 - reported below
                     why = _why(e)
                     if _is_gone(snap):

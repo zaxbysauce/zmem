@@ -2817,7 +2817,7 @@ run.
 
 ### purge — durably remove a memory's content (issue #255)
 ```
-<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups [--out-dir DIR]] [--json]
+<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--allow-cross-namespace] [--scrub-backups [--out-dir DIR]] [--json]
 ```
 `update`/`invalidate` **tombstone** a row — the plaintext survives in the row,
 the FTS index, side tables, derived copies and ledger files. `purge` is the
@@ -2918,8 +2918,8 @@ the deletes and the byte verification.
 
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
 still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
-id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
-writer); **5** residue remains in the store or ledgers — OR transient
+id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
+writer, or a row of another namespace would be deleted); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
 compaction/scrub step failed, a snapshot disappeared, or an installed procedure
 was not retired. The code is that of the first failure, so 6 can hide a later
@@ -2932,11 +2932,32 @@ replacements — they supersede both the removal and the deny-list, so **re-run
 purge after either** (a restore's `prerestore-*` safety
 copy of the pre-restore store preserves the deny-list rows recorded between
 snapshot and restore, so the ids to re-purge are recoverable by SQL from that
-copy). The superseded `update_of` predecessors of a row are purged with it,
-in whatever namespace they are: a row that was moved leaves its older versions
-in the old namespace. A purge that touches more than one namespace prints them
-and the ids before it deletes, and `--json` lists them as `namespaces`. A predecessor that
-is still live is refused.
+copy). The superseded `update_of` predecessors of a row are purged with it. A
+predecessor that is still live is refused.
+
+Purge does not delete rows of another namespace, unless you give
+`--allow-cross-namespace`. A row that was moved leaves its older versions in
+the old namespace, so its purge needs the flag. But an imported row can also
+name an unrelated superseded row of another namespace as its older version, and
+an episode summary can be in another namespace than a member. Without the flag,
+purge then deletes nothing, changes no backup, and returns 4. The message gives
+the ids, the namespaces and the flag, and `--json` prints `"result": "refused"`
+with the rows in `cross_namespace_rows`. Check the rows before you use the flag.
+
+- Each `--id` allows only the rows of its own namespace that it leads to. An
+  unrelated `--id` of the other namespace does not help. A row that you name
+  yourself needs no flag.
+- The stored namespaces are compared exactly, also upper and lower case.
+- With `--scrub-backups`, every snapshot is checked before the live purge. If a
+  snapshot appears later or cannot be read at that time, the scrub checks it
+  again: it does not change the file, and the exit code is 6.
+- A second run does not need the flag for the ids that the first run removed.
+- The flag is about deleted `memory` rows only. Without it, purge can still
+  clear a link to the purged row, remove the merged text of the purged row from
+  a kept row, and rebuild or delete a belief head, in any namespace.
+
+A purge that touches more than one namespace prints them and the ids before it
+deletes, and `--json` lists them as `namespaces`.
 
 Purge fails when in doubt. After the deletion it searches the raw files and
 also every cell of the store, so that a long text on several pages is found. It

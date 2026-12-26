@@ -424,8 +424,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- `purge` now follows a row that was moved to another namespace and removes its
-  superseded versions there too. (#710)
+- `purge` can now remove a row that was moved to another namespace, together
+  with its superseded versions there: use the new flag
+  `--allow-cross-namespace`. Without it, purge names the rows of other
+  namespaces that it would delete, deletes nothing, changes no backup, and
+  returns 4. An imported row can name an unrelated superseded row as its older
+  version. Purge also refuses now, without the flag, if it would delete an
+  episode summary that is in another namespace than the purged row. (#710)
 - `purge` no longer fails because a word of the purged text is part of the
   store's own schema text (the SQL with its comments, or a fixed key), if no
   cell holds that word. It reports the word and does not call the store clean. A

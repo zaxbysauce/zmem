@@ -5490,7 +5490,9 @@ def main():
             "     installed procedures\n"
             "  2  bad usage (missing --id or a required companion option)\n"
             "  3  unknown id (names the ids; nothing was changed)\n"
-            "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
+            "  4  refused: maintenance/schema/backup/consolidate lock or live\n"
+            "     writer, or the purge would delete a row of another namespace\n"
+            "     (see --allow-cross-namespace); nothing was deleted\n"
             "  5  residue detected after compaction (store or ledger)\n"
             "  6  compaction, procedure or backup-scrub step failed\n"
             "  7  strict scrub found restore recovery directories\n"
@@ -5504,6 +5506,13 @@ def main():
                          metavar="ID",
                          help="memory id to purge (repeatable). Ids ONLY — "
                               "purge never accepts content text")
+    p_purge.add_argument("--allow-cross-namespace", action="store_true",
+                         help="also delete rows of another namespace than the "
+                              "--id row that leads to them (older versions, "
+                              "episode summaries). Without this flag purge "
+                              "names these rows, deletes nothing and returns "
+                              "4. An import can make such a link: check the "
+                              "rows first")
     p_purge.add_argument("--scrub-backups", action="store_true",
                          help="also rewrite matching backup snapshots "
                               "(store-* AND prerestore-*) in --out-dir in "
@@ -7173,7 +7182,8 @@ def main():
         from storelib.purge import cmd_purge
         sys.exit(cmd_purge(ids=args.ids, scrub_backups=args.scrub_backups,
                            strict_scrub=args.strict_scrub,
-                           out_dir=args.out_dir, as_json=args.as_json))
+                           out_dir=args.out_dir, as_json=args.as_json,
+                           allow_cross_namespace=args.allow_cross_namespace))
 
     # `sweep` removes stale cooldown markers (pure file maintenance) PLUS —
     # since issue #128 — a best-effort meta-prune phase that opens the store
