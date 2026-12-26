@@ -424,10 +424,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+<<<<<<< HEAD
 - OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
   the transcript archive keeps assistant content with secret shapes masked, and
   an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
   delivery reservation of #723 AC2 is not part of this change.
+=======
+- A training export stops when a selected memory gets the `untrusted_web` label
+  or passes its expiry date while the export runs, and a snapshot name is bound
+  to that eligibility. A name that an earlier version bound is refused if a
+  memory of any capture in its scope is ineligible now; export again with a new
+  `--snapshot-id`. (#736)
+>>>>>>> origin/main
 
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
