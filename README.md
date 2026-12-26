@@ -1850,7 +1850,8 @@ Notes:
   with `--source`; report mode remains available for each supported source.
 - Every `mine-history` report gives `files_seen`, `turns_parsed` and
   `lines_skipped`. A warning on stderr means files were seen and no turn could
-  be read, so an empty result is not a clean one.
+  be read, so an empty result is not a clean one. The counts cover whole files,
+  also the parts that an earlier `--queue` run already offered.
 - For the Claude Code source only: with `--queue --limit`, the corrections over
   the limit are offered by later runs. A full review queue does the same and
   gives exit 2. An error pattern below `--min-count` is counted across runs.

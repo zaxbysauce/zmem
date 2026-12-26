@@ -30,14 +30,12 @@ import os
 import re
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 # Claude Code's transcript root (only host with a CC-shape substrate we read).
 DEFAULT_TRANSCRIPT_DIR = "~/.claude/projects"
-
-# Ceiling for one stored error count, far above any --min-count in real use.
-MAX_PENDING_COUNT = 1000
 
 
 def _checkpoint_identity(transcript: Path, session: str) -> tuple[str, str, Path]:
@@ -76,7 +74,7 @@ def _progress_fields(state: dict) -> dict:
         if not isinstance(stored, dict):
             continue
         counts = {
-            key: min(value, MAX_PENDING_COUNT) if name == "pending" else value
+            key: value
             for key, value in stored.items()
             if re.fullmatch(r"[a-z0-9_]{1,64}", str(key))
             and isinstance(value, int) and not isinstance(value, bool)
@@ -169,9 +167,7 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
     """
     path = Path(transcript)
     raw = path.read_bytes()
-    # Strict, but a multi-byte character cut in half at the end is not an error.
-    codecs.getincrementaldecoder("utf-8")().decode(raw)
-    data = complete_records(raw)
+    data = strict_records(raw)
     text = data.decode("utf-8")
     latest_chunk, chunk_start = _latest_chunk(text)
     try:
@@ -246,19 +242,49 @@ def complete_records(data: bytes) -> bytes:
     return data[:end]
 
 
+def strict_records(raw: bytes) -> bytes:
+    """The complete records of a transcript.
+
+    Raises ``UnicodeDecodeError`` when any byte is not UTF-8. A character cut
+    in half at the end is only a record that is still being written.
+    """
+    codecs.getincrementaldecoder("utf-8")().decode(raw)
+    return complete_records(raw)
+
+
+def _is_readable_turn(record: dict) -> bool:
+    """True when the extractors can read something from this record."""
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list) and any(isinstance(b, dict) for b in content):
+        return True
+    # A tool rejection can stand beside the content.
+    return isinstance(record.get("toolUseResult"), str)
+
+
 def count_turns(transcript) -> Tuple[int, int]:
-    """``(turns read, lines skipped)`` for one Claude Code transcript."""
+    """``(turns read, lines skipped)`` for one whole Claude Code transcript.
+
+    The whole file, also the part before the checkpoint: the counts say
+    whether the file can be read, not what is new in it.
+    """
     try:
-        data = complete_records(Path(transcript).read_bytes())
+        raw = Path(transcript).read_bytes()
     except OSError:
         return 0, 0
-    lines = [line for line in data.split(b"\n") if line.strip()]
     try:
-        data.decode("utf-8")
+        data = strict_records(raw)
     except UnicodeError:
-        return 0, len(lines)  # the miner refuses the whole file
+        # The miner refuses the whole file.
+        return 0, sum(1 for line in raw.split(b"\n") if line.strip())
     turns = skipped = 0
-    for line in lines:
+    for line in data.split(b"\n"):
+        if not line.strip():
+            continue
         try:
             record = json.loads(line.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -266,9 +292,11 @@ def count_turns(transcript) -> Tuple[int, int]:
         kind = record.get("type") if isinstance(record, dict) else None
         if not isinstance(kind, str) or not kind:
             skipped += 1
-        elif kind in ("user", "assistant") and isinstance(
-                record.get("message"), dict):
-            turns += 1
+        elif kind in ("user", "assistant"):
+            if _is_readable_turn(record):
+                turns += 1
+            else:
+                skipped += 1
     return turns, skipped
 
 
@@ -312,6 +340,39 @@ def _state_matches_transcript(transcript: Path, state: dict) -> bool:
         return False
 
 
+def _merge_progress(transcript: Path, current: dict, state: dict) -> dict:
+    """The progress fields of two runs that stopped at the same position.
+
+    Runs can overlap, so ``state`` may come from a run that read the
+    checkpoint before ``current`` was written. Keep what either run offered.
+    """
+    runs = [_progress_fields(current), _progress_fields(state)]
+    merged: dict = {}
+    # At a fixed position a stored count only goes down, when it is offered.
+    pending = Counter(runs[0].get("pending")) & Counter(runs[1].get("pending"))
+    if pending:
+        merged["pending"] = dict(pending)
+    # Offset 0 has the same digest in every file: check the counted bytes too.
+    counted = [run for run in runs if "counted" in run
+               and _state_matches_transcript(transcript, {
+                   "offset": run["counted_offset"],
+                   "prefix_sha256": run["counted_sha256"]})]
+    if counted:
+        last = max(counted, key=lambda run: run["counted_offset"])
+        total: Counter = Counter()
+        for run in counted:
+            total |= Counter(run["counted"])
+        merged.update(counted=dict(total),
+                      counted_offset=last["counted_offset"],
+                      counted_sha256=last["counted_sha256"])
+    offered = {key for run in runs for key in run.get("offered", [])}
+    if offered:
+        merged["offered"] = sorted(offered)
+    if any(run.get("held") for run in runs):
+        merged["held"] = True
+    return merged
+
+
 def write_suffix_checkpoint(
     root: Path, transcript: Path, session: str, state: dict
 ) -> None:
@@ -337,7 +398,11 @@ def write_suffix_checkpoint(
             "prefix_sha256": str(state.get("prefix_sha256", "")),
             "chunk_id": str(state.get("chunk_id", "0") or "0"),
         }
-        payload.update(_progress_fields(state))
+        if all(current[key] == payload[key]
+               for key in ("offset", "prefix_sha256")):
+            payload.update(_merge_progress(transcript, current, state))
+        else:
+            payload.update(_progress_fields(state))
         encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                    + "\n").encode("utf-8")
         tmp = target.with_name(target.name + f".{os.getpid()}.tmp")

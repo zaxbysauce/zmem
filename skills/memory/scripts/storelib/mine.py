@@ -1897,6 +1897,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             "new": Counter(e["error_type"] for e in file_errors),
             "window": window, "counted": counted,
             "fresh": bool(file_corrections or file_errors),
+            "left_out": False,
         })
 
     # Counted by earlier runs; no text was stored. Fresh transcripts have
@@ -1910,13 +1911,14 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             namespace = origin_of(p["path"])
             known = folder_namespaces.get(folder, set())
             if namespace is None or (known and known != {namespace}):
+                p["left_out"] = True
                 continue
             folder_namespaces.setdefault(folder, set()).add(namespace)
         for etype, count in p["carried"].items():
-            carried_errors.extend([{
+            carried_errors.append({
                 "error_type": etype, "content": "", "project_folder": folder,
-                "suggested_guideline": guidelines.get(etype),
-            }] * count)
+                "suggested_guideline": guidelines.get(etype), "count": count,
+            })
 
     corrections = _hm.dedupe_corrections(corrections)
     error_patterns = _aggregate_errors(errors + carried_errors,
@@ -1957,7 +1959,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         print("[zmem] mine-history: scanned %d file(s), skipped %d, %d correction(s), "
               "%d rejection(s), %d error pattern(s)"
               % (len(files), skipped, len(corrections), len(rejections), len(error_patterns)))
-        print(_yield_line(stats))
+        print(_yield_line(stats) + " (whole files, not only what is new)")
         if rejections:
             print("  rejections:")
             for r in rejections:
@@ -2036,9 +2038,10 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                             if (folder, etype) in emitted}))
                 else:
                     counts.update(p["new"])
+                # A pattern uses up the counts, except those left out of it.
                 state["pending"] = {
                     etype: n for etype, n in counts.items()
-                    if (folder, etype) not in emitted}
+                    if p["left_out"] or (folder, etype) not in emitted}
                 _hm.write_suffix_checkpoint(
                     checkpoint_root, p["path"], p["session"], state)
         except (OSError, TimeoutError, ValueError):

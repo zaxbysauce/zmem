@@ -315,7 +315,7 @@ def test_held_error_count_is_not_capped():
     with box() as b:
         b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
                  + b"".join(b.error("t%d" % i)
-                            for i in range(hm.MAX_PENDING_COUNT + 2)))
+                            for i in range(1002)))
         b.mine("--limit", "1")
         b.review()
         assert b.mine("--limit", "1")["error_patterns"] == []
@@ -441,9 +441,133 @@ def test_bad_stored_counts_are_ignored():
         hm.write_suffix_checkpoint(Path(tmp), transcript, "s", state)
         back = hm.read_suffix_checkpoint(Path(tmp), transcript, "s")
         assert back["offset"] == 3
-        assert back["pending"] == {"ok_type": 2, "huge": hm.MAX_PENDING_COUNT}
+        assert back["pending"] == {"ok_type": 2, "huge": 10 ** 12}
         assert back["offered"] == ["0123456789abcdef"]
 
+
+def _seen(b, seen: list) -> None:
+    """Record what the queue offers, then review it."""
+    seen.extend(b.queued())
+    b.review()
+
+
+def _write_stale(b, *extra: str) -> None:
+    """Store what a run writes when it read the checkpoint before the last run.
+
+    The other run starts from no checkpoint, as the last run did, and its
+    state is written after the last run's.
+    """
+    (path,) = (b.data / "history-checkpoints").glob("*.json")
+    last = path.read_bytes()
+    path.unlink()
+    b.mine(*extra)
+    stale = b.checkpoint()
+    path.write_bytes(last)
+    hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
+
+
+def test_stale_run_does_not_erase_offered_corrections():
+    with box() as b:
+        b.append(b"".join(b.user(text) for text in CORRECTIONS))
+        seen = []
+        b.mine("--limit", "1")
+        _seen(b, seen)
+        _write_stale(b, "--limit", "0")
+        b.mine()
+        _seen(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS), seen
+
+
+def test_stale_run_with_nothing_new_does_not_erase_held_progress():
+    with box() as b:
+        seen = []
+        b.append(b.user(CORRECTIONS[0]))
+        b.mine()
+        _seen(b, seen)
+        # A run that finds nothing new writes this same state again.
+        stale = b.checkpoint()
+        b.append(b.user(CORRECTIONS[1]) + b.user(CORRECTIONS[2]))
+        b.mine("--limit", "1")
+        _seen(b, seen)
+        hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
+        held = b.checkpoint().get("held")
+        b.mine()
+        _seen(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
+        assert held is True
+
+
+def test_stale_run_does_not_erase_offered_errors():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+                 + b.error("t1") + b.error("t2"))
+        assert len(b.mine("--limit", "1")["error_patterns"]) == 1
+        _write_stale(b, "--limit", "0", "--min-count", "3")
+        assert b.mine()["error_patterns"] == []
+
+
+def test_stale_run_does_not_restore_offered_counts():
+    with box() as b:
+        b.append(b.error("t1"))
+        b.mine()
+        stale = b.checkpoint()
+        assert len(b.mine("--min-count", "1")["error_patterns"]) == 1
+        hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
+        b.append(b.error("t2"))
+        assert b.mine()["error_patterns"] == []
+
+
+def test_replaced_held_transcript_does_not_keep_old_counts():
+    with box() as b:
+        b.append(b"".join(b.user("no, use old%dx not old%dy" % (i, i))
+                          for i in range(9))
+                 + b"".join(b.error("t%d" % i) for i in range(5)))
+        b.mine("--limit", "1")
+        b.review()
+        b.transcript.write_bytes(
+            b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+            + b.error("n1") + b.error("n2"))
+        assert len(b.mine("--limit", "1")["error_patterns"]) == 1
+        assert b.checkpoint()["counted"] == {"connection_refused": 2}
+        assert b.mine()["error_patterns"] == []
+
+
+def test_count_left_out_of_a_pattern_is_kept():
+    with box() as b:
+        gone = b.project / "sub"
+        gone.mkdir()
+        b.append(b.error("t1", cwd=gone))
+        b.mine()
+        gone.rmdir()
+        b.transcript.with_name("new.jsonl").write_bytes(
+            b.error("t2") + b.error("t3"))
+        (pattern,) = b.mine()["error_patterns"]
+        assert pattern["count"] == 2, pattern
+        gone.mkdir()
+        b.append(b.error("t4", cwd=gone))
+        patterns = b.mine()["error_patterns"]
+        assert [p["count"] for p in patterns] == [2], patterns
+        assert b.mine()["error_patterns"] == []
+
+
+def test_large_min_count_is_reached_over_two_runs():
+    with box() as b:
+        b.append(b"".join(b.error("a%d" % i) for i in range(1200)))
+        assert b.mine("--min-count", "1500")["error_patterns"] == []
+        b.append(b"".join(b.error("b%d" % i) for i in range(300)))
+        patterns = b.mine("--min-count", "1500")["error_patterns"]
+        assert [p["count"] for p in patterns] == [1500], patterns
+
+
+def test_absurd_stored_count_costs_no_memory():
+    with box() as b:
+        b.append(b.error("t1"))
+        b.mine()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        state = dict(b.checkpoint(), pending={"connection_refused": 10 ** 12})
+        path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+        patterns = b.mine()["error_patterns"]
+        assert [p["count"] for p in patterns] == [10 ** 12], patterns
 
 if __name__ == "__main__":
     tests = [value for name, value in list(globals().items())

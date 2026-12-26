@@ -748,7 +748,8 @@ def aggregate_errors(errors, min_occurrences: int = 2) -> List[dict]:
 
     Input is a list of ``{error_type, content, project_folder,
     suggested_guideline}`` (as produced by classify_error_type + store.py's
-    mine loop). Behavior:
+    mine loop); an optional ``count`` lets one dict stand for several errors.
+    Behavior:
       - Drops groups below ``min_occurrences`` (one-off errors are noise).
       - Keeps up to 3 sample error texts, each truncated to 200 chars (the
         claude-reflect aggregate cap; the extract side caps at 500).
@@ -781,7 +782,7 @@ def aggregate_errors(errors, min_occurrences: int = 2) -> List[dict]:
             }
             groups[key] = g
             order.append(key)
-        g["count"] += 1
+        g["count"] += err.get("count", 1)
         if len(g["samples"]) < 3:
             g["samples"].append(str((err or {}).get("content") or "")[:SAMPLE_AGGREGATE_LIMIT])
 

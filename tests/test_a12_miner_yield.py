@@ -169,6 +169,84 @@ def test_undecodable_transcript_has_no_turns():
         assert _counts(json.loads(result.stdout)) == (1, 0, 2), result.stdout
 
 
+def test_transcript_the_miner_refuses_has_no_turns():
+    """A bad last byte makes the miner skip the file, so no turn was read."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "t" / "proj"
+        folder.mkdir(parents=True)
+        (folder / "a.jsonl").write_bytes(
+            (_turn("user", "hello there") + "\n").encode("utf-8") + b"\xff")
+        result = _run(tmp, ["mine-history", "--transcript-dir",
+                            str(folder.parent), "--all-projects", "--json"])
+        payload = json.loads(result.stdout)
+        assert payload["scanned"]["skipped"] == 1, result.stdout
+        assert _counts(payload) == (1, 0, 2), result.stdout
+        assert len(_warnings(result.stderr)) == 1, result.stderr
+
+
+def test_record_without_readable_content_is_not_a_turn():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "t"
+        unreadable = [None, 5, "", [], ["no, use uv not pip"]]
+        _write(root / "proj", "a.jsonl", [
+            json.dumps({"type": "user", "message": {"content": content}})
+            for content in unreadable] + [json.dumps({"type": "user"})])
+        result = _run(tmp, ["mine-history", "--transcript-dir", str(root),
+                            "--all-projects", "--json"])
+        assert _counts(json.loads(result.stdout)) == (1, 0, 6), result.stdout
+        assert len(_warnings(result.stderr)) == 1, result.stderr
+
+
+def test_tool_turn_and_rejection_are_turns():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "t"
+        _write(root / "proj", "a.jsonl", [
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "1", "name": "Bash"}]}}),
+            json.dumps({"type": "user", "message": {"content": None},
+                        "toolUseResult": "The user doesn't want to proceed "
+                                         "with this tool use."})])
+        result = _run(tmp, ["mine-history", "--transcript-dir", str(root),
+                            "--all-projects", "--json"])
+        payload = json.loads(result.stdout)
+        assert len(payload["rejections"]) == 1, result.stdout
+        assert _counts(payload) == (1, 2, 0), result.stdout
+        assert not _warnings(result.stderr), result.stderr
+
+
+def _drive(tmp: str, host: str, text: str) -> tuple:
+    """Run the hook driver on one payload: (counts, stderr lines)."""
+    transcript = Path(tmp) / "t.jsonl"
+    transcript.write_text(text, encoding="utf-8")
+    env = dict(os.environ, ZMEM_DATA=tmp, ZMEM_AUTO_RETAIN="1",
+               ZMEM_CAPTURE="1")
+    env.pop("ZMEM_STORE", None)
+    result = subprocess.run(
+        [sys.executable, str(REPO / "hooks/lib/zmem-retain-process.py"),
+         "--transcript", str(transcript), *RETAIN[:-1], host],
+        env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    return _counts(json.loads(result.stdout)), result.stderr.splitlines()
+
+
+def test_hook_driver_warns_once_on_malformed_input():
+    with tempfile.TemporaryDirectory() as tmp:
+        counts, lines = _drive(
+            tmp, "claude", "not json %s\n{cut\n" % SECRET_WORD)
+        assert counts == (1, 0, 2), (counts, lines)
+        assert len(lines) == 1, lines
+        assert "warning: no turns read from 2 claude" in lines[0], lines
+        assert SECRET_WORD not in lines[0], lines
+
+
+def test_hook_driver_is_quiet_on_empty_input():
+    with tempfile.TemporaryDirectory() as tmp:
+        # DeepSeek sends an empty list after a turn with no user message.
+        for host, text in (("claude", "\n"),
+                           ("deepseek", '{"session_id":"s","messages":[]}')):
+            _, lines = _drive(tmp, host, text)
+            assert lines == [], (host, lines)
+
+
 def test_hook_driver_counts_an_unreadable_transcript():
     with tempfile.TemporaryDirectory() as tmp:
         transcript = Path(tmp) / "t.jsonl"

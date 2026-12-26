@@ -7525,6 +7525,9 @@ def main():
                     records = whole["messages"]
             if records is None:
                 records = _retain_jsonl(raw)
+                seen = sum(1 for line in raw.split("\n") if line.strip())
+            else:
+                seen = len(records)
             rows = normalize_host_payload(
                 records, host=args.host, session=args.session,
                 namespace=args.namespace)
@@ -7532,10 +7535,10 @@ def main():
                 json.dumps(row, separators=(",", ":"),
                            ensure_ascii=False) + "\n" for row in rows)
             _retain_out(payload_out)
-            if records and not rows:
+            if seen and not rows:
                 _retain_err(
                     "[zmem] retain: warning: no turns read from %d %s "
-                    "record(s)\n" % (len(records), args.host))
+                    "record(s)\n" % (seen, args.host))
         except SystemExit:
             raise
         except Exception:
