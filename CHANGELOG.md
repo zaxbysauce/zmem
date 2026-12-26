@@ -424,6 +424,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
+  the transcript archive keeps assistant content with secret shapes masked, and
+  an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
+  delivery reservation of #723 AC2 is not part of this change.
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of

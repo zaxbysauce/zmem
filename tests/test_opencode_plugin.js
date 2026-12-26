@@ -703,14 +703,17 @@ async function main() {
     ok("testAppendExactlyOnce: duplicate terminal event appends nothing",
       readJsonLines(tPath).length === 2);
 
-    // terminal vs transform finalization: a non-terminal message finalizes
-    // on the next system transform, once.
+    // terminal vs transform finalization (issue #724): a streaming assistant
+    // message survives the system transform and archives once on completion.
     await hooks.event({ event: mk("msg-c", [{ type: "text", text: "c part 1" }], false) });
     const out3 = { system: [] };
     await hooks["experimental.chat.system.transform"](
       { sessionID: "sess-cap-engine", model: {} }, out3);
+    ok("testTerminalVsTransformFinalization: running msg left open on transform",
+      readJsonLines(tPath).length === 2);
+    await hooks.event({ event: mk("msg-c", [{ type: "text", text: "c part 1" }], true) });
     let turnsNow = readJsonLines(tPath);
-    ok("testTerminalVsTransformFinalization: running msg finalized on transform",
+    ok("testTerminalVsTransformFinalization: finalized on completion",
       turnsNow.length === 3
       && turnsNow.some((t) => t.turn_uuid === "msg-c"));
     await hooks["experimental.chat.system.transform"](
@@ -1045,7 +1048,7 @@ async function main() {
     mod._resetCaptureStateForTests();
     const mkFlat = (id, sess, extra) => ({
       type: "message.updated", sessionID: sess,
-      info: { id, sessionID: sess, role: "assistant",
+      info: { id, sessionID: sess, role: "user",
         time: { created: 1767225600000 }, worktree: "C:/oc", ...extra },
     });
     await hooks.event({ event: mkFlat("oa", "sess-own-a", {}) });
@@ -1060,9 +1063,9 @@ async function main() {
       && readJsonLines(fileA)[0].turn_uuid === "oa");
     ok("own-session finalize: B untouched by A's transform (file routing)",
       !fs.existsSync(fileB));
-    // B completes on its own terminal event later — full content retained
-    await hooks.event({ event: mkFlat("ob", "sess-own-b",
-      { time: { created: 1767225600000, completed: 1767225602000 } }) });
+    // B finalizes on its own transform later — full content retained
+    await hooks["experimental.chat.system.transform"](
+      { sessionID: "sess-own-b", model: {} }, { system: [] });
     const turnsB = readJsonLines(fileB);
     ok("own-session finalize: B completes later with full content",
       turnsB.length === 1 && turnsB[0].turn_uuid === "ob");
@@ -1079,7 +1082,7 @@ async function main() {
     mod._resetCaptureStateForTests();
     await hooks.event({ event: { type: "message.updated",
       sessionID: "sess-x",
-      info: { id: "mx", sessionID: "sess-x", role: "assistant",
+      info: { id: "mx", sessionID: "sess-x", role: "user",
         time: { created: 1767225600000 }, worktree: "C:/oc" } } });
     const out = { system: ["base"] };
     await hooks["experimental.chat.system.transform"]({}, out);

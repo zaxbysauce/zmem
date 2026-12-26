@@ -121,6 +121,17 @@ function expandHome(p) {
   return p;
 }
 
+const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
+  + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
+  + "does not support (postgres-reservation-required).";
+const NOTICE_LINE_MAX = 3; // user turns with no reply to judge them by
+const NOTICE_TOTAL_MAX = 10; // user turns per session, whatever happens
+const CONTINUING_FINISH = new Set(["tool-calls", "unknown"]);
+// Archived tool output is cut to its start and end. Full outputs can push a
+// session file past the miner's 8 MB limit, which skips the whole file.
+const ARCHIVE_TOOL_TEXT_MAX = 4000;
+const AUXILIARY_AGENTS = new Set(["title", "summary", "compaction"]);
+
 // --- Injection bridge (ONE python subprocess per request) --------------------
 //
 // Bounds (review R2/R3/R30/F-004/F-005): the spawn carries a hard 30s
@@ -512,6 +523,16 @@ function normalizeTs(value) {
   return null;
 }
 
+function cutToolText(text) {
+  if (text.length <= ARCHIVE_TOOL_TEXT_MAX) return text;
+  const half = ARCHIVE_TOOL_TEXT_MAX / 2;
+  // Do not split a surrogate pair: a lone half breaks the Python readers.
+  const head = text.slice(0, half).replace(/[\uD800-\uDBFF]$/, "");
+  const tail = text.slice(-half).replace(/^[\uDC00-\uDFFF]/, "");
+  return head + "\n[... zmem cut "
+    + (text.length - head.length - tail.length) + " characters ...]\n" + tail;
+}
+
 function normalizeBlocks(parts) {
   const blocks = [];
   for (const part of parts || []) {
@@ -549,6 +570,8 @@ export function normalizeOpenCodeMessage(message, sourcePath, seq) {
 // default) is a DIRECTORY of *.jsonl transcripts per the mining contract
 // (store.py mine-history --source opencode globs <dir>/*.jsonl); a path
 // ending in .jsonl is honored as a direct FILE override for test callers.
+let ownTranscriptRoot = null; // the default that the plugin entry filled in
+
 function transcriptRoot() {
   return process.env.ZMEM_OPENCODE_TRANSCRIPTS
     || path.join(process.env.ZMEM_DATA || path.join(homeDir(), ".zmem"),
@@ -591,14 +614,19 @@ const seqCounters = new Map();    // per-FILE seq state (per session file)
 // Capture-path secret redaction (review R6/FB-009, round-3 G3; the
 // deepseek adapter's always-auto precedent): the canonical transcript is
 // a PERSISTED ARCHIVE, so secret-like content is redacted at the write
-// boundary — never stored raw. This is the high-precision credential core
-// of skills/memory/scripts/redaction.py SECRET_CREDENTIAL_PATTERNS with
+// boundary. This is the high-precision credential core of
+// skills/memory/scripts/redaction.py (credential, URL and sshpass shapes)
+// with
 // the same [REDACTED_SECRET] marker; the python miner still runs the full
 // redact_text pipeline downstream (defense in depth). The generic entropy
 // patterns (base64-40+/hex-32+) are intentionally NOT ported — too
 // false-positive-prone for a capture path; the python lane still owns them.
 const REDACTED_SECRET = "[REDACTED_SECRET]";
-const CAPTURE_KEYVALUE_SECRET = /(api[_-]?key|secret|token|password|passwd|pwd|private[_-]?key)(\s*[:=]\s*)(\S{8,})/gi;
+const CAPTURE_KEYVALUE_SECRET = /(api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)(\s*[:=]\s*)(\S{8,})/gi;
+// A bare "pass" key counts only at the start of a line.
+const CAPTURE_BARE_PASS = /((?<![^\n\r\v\f\x1c-\x1e\x85\u2028\u2029])[ \t]*pass[ \t]*[:=][ \t]*)(\S{8,})/gi;
+const CAPTURE_SSHPASS = /((?<![A-Za-z0-9_])[sS][sS][hH][pP][aA][sS][sS](?![A-Za-z0-9_])\s+-p\s+)(\S+)/g;
+const CAPTURE_BASIC = /(?<![A-Za-z0-9_])Basic\s+[A-Za-z0-9._+/=~-]{4,}(?![A-Za-z0-9._+/=~-])/gi;
 const CAPTURE_SECRET_SIMPLE = [
   /\bBearer\s+[A-Za-z0-9._+/~-]{16,}(?![A-Za-z0-9._+/~-])/gi,
   /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g,
@@ -608,10 +636,99 @@ const CAPTURE_SECRET_SIMPLE = [
   /\bsk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
-  /\beyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}(?![0-9A-Za-z_-])/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g,
-  /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g,
 ];
+const PEM_BEGIN = /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
+const PEM_END = /-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
+
+// /\beyJ[\w-]{40,}\.[\w-]{10,}/ by maximal runs: the regex is quadratic on
+// repeated "-eyJ".
+function redactJwts(text) {
+  const run = /[A-Za-z0-9_-]+/g;
+  const tail = /[A-Za-z0-9_-]*/y;
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  for (let m = run.exec(text); m; m = run.exec(text)) {
+    const end = run.lastIndex;
+    if (text[end] !== ".") continue;
+    const head = /\beyJ/.exec(m[0]);
+    if (!head || m[0].length - head.index - 3 < 40) continue;
+    tail.lastIndex = end + 1;
+    tail.test(text);
+    if (tail.lastIndex - end - 1 < 10) continue;
+    out += text.slice(cursor, m.index + head.index) + REDACTED_SECRET;
+    cursor = tail.lastIndex;
+    run.lastIndex = cursor;
+    count += 1;
+  }
+  return { text: out + text.slice(cursor), count };
+}
+
+// BEGIN..END whole blocks. Stops at the first BEGIN with no END after it: a
+// lazy regex rescans to the end of the text for every later BEGIN.
+function redactPemBlocks(text) {
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  PEM_BEGIN.lastIndex = 0;
+  for (let b = PEM_BEGIN.exec(text); b; b = PEM_BEGIN.exec(text)) {
+    PEM_END.lastIndex = PEM_BEGIN.lastIndex;
+    if (!PEM_END.exec(text)) break;
+    out += text.slice(cursor, b.index) + REDACTED_SECRET;
+    cursor = PEM_END.lastIndex;
+    PEM_BEGIN.lastIndex = cursor;
+    count += 1;
+  }
+  return { text: out + text.slice(cursor), count };
+}
+
+// RFC 7617: a Basic value is a credential only when it decodes to
+// "user:password", so prose such as "Basic auth is on" survives.
+function isBasicCredential(value) {
+  const cleaned = value.replace(/-/g, "+").replace(/_/g, "/")
+    .replace(/[^A-Za-z0-9+/=]/g, "");
+  const padded = cleaned + "=".repeat((4 - (cleaned.length % 4)) % 4);
+  return /^[A-Za-z0-9+/]*={0,2}$/.test(padded)
+    && Buffer.from(padded, "base64").includes(":");
+}
+
+// scheme://user:password@ -> only the password is masked. A scan, not one
+// regex: a regex is quadratic on repeated "a://b:" in large tool output.
+function redactUrlPasswords(text) {
+  const userRun = /[^\s:/@]+/y;
+  const passwordRun = /[^\s@]*/y;
+  let out = "";
+  let cursor = 0;
+  let count = 0;
+  let barrier = -1;
+  for (let q = text.indexOf("://"); q >= 0; q = text.indexOf("://", q + 1)) {
+    let s = q;
+    while (s > 0 && /[A-Za-z0-9+.-]/.test(text[s - 1])) s -= 1;
+    let scheme = false;
+    for (let p = s; p < q && !scheme; p += 1) {
+      scheme = /[A-Za-z]/.test(text[p])
+        && !(p > 0 && /[A-Za-z0-9_]/.test(text[p - 1]));
+    }
+    userRun.lastIndex = q + 3;
+    if (!scheme || !userRun.test(text)) continue;
+    const start = userRun.lastIndex + 1;
+    if (text[start - 1] !== ":" || start < barrier) continue;
+    passwordRun.lastIndex = start;
+    passwordRun.test(text);
+    const end = passwordRun.lastIndex;
+    if (text[end] === "@" && end > start) {
+      count += 1;
+      if (text.slice(start, end) !== REDACTED_SECRET) {
+        out += text.slice(cursor, start) + REDACTED_SECRET;
+        cursor = end;
+      }
+      q = end;
+    } else if (end > barrier) {
+      barrier = end;
+    }
+  }
+  return { text: out + text.slice(cursor), count };
+}
 
 function redactCaptureText(text) {
   let out = String(text == null ? "" : text);
@@ -625,13 +742,34 @@ function redactCaptureText(text) {
       if (value === REDACTED_SECRET) return match;
       return key + sep + REDACTED_SECRET;
     });
+  const maskValue = (match, lead, value) => {
+    count += 1;
+    return value === REDACTED_SECRET ? match : lead + REDACTED_SECRET;
+  };
+  out = out.replace(CAPTURE_BARE_PASS, maskValue);
+  out = out.replace(CAPTURE_BASIC, (match) => {
+    if (!isBasicCredential(match.split(/\s+/)[1])) return match;
+    count += 1;
+    return REDACTED_SECRET;
+  });
   for (const re of CAPTURE_SECRET_SIMPLE) {
     out = out.replace(re, (match) => {
       count += 1;
       return match === REDACTED_SECRET ? match : REDACTED_SECRET;
     });
   }
-  return { text: out, count };
+  for (const scan of [redactJwts, redactPemBlocks]) {
+    const found = scan(out);
+    out = found.text;
+    count += found.count;
+  }
+  out = out.replace(PEM_BEGIN, () => {
+    count += 1;
+    return REDACTED_SECRET;
+  });
+  out = out.replace(CAPTURE_SSHPASS, maskValue);
+  const urls = redactUrlPasswords(out);
+  return { text: urls.text, count: count + urls.count };
 }
 
 export function _redactCaptureTextForTests(text) {
@@ -655,21 +793,29 @@ export function appendTurn(message, sourcePath) {
     if (!turnUuid || finalizedTurns.has(turnUuid)) return false; // exactly once
     const seq = seqCounters.get(target) + 1;
     const turn = normalizeOpenCodeMessage(message, sourcePath, seq);
-    // Redact BEFORE persistence (round-3 G3): the archive never stores
-    // raw secret-like block text; a redaction flags the turn.
+    // Redact BEFORE persistence (round-3 G3): the shapes redactCaptureText
+    // knows are masked and flag the turn. It does not catch every secret;
+    // tests/test_a12_opencode_redaction_parity.mjs lists the known misses.
     let redactions = 0;
     turn.blocks = (turn.blocks || []).map((b) => {
       if (b && typeof b === "object" && typeof b.text === "string") {
         const r = redactCaptureText(b.text);
         redactions += r.count;
-        return r.count ? { ...b, text: r.text } : b;
+        // Cut AFTER redaction, so that a cut cannot hide a secret from it.
+        const text = b.type === "tool" ? cutToolText(r.text) : r.text;
+        return text === b.text ? b : { ...b, text };
       }
       return b;
     });
     if (redactions) turn.secret_warning = true;
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.appendFileSync(target,
-      JSON.stringify(turn) + "\n", "utf-8");
+    // New folders and files are private on POSIX (Windows ignores the mode;
+    // existing ones keep theirs). A path the user chose is left to the user.
+    const root = process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+    const own = !root || root === ownTranscriptRoot;
+    fs.mkdirSync(path.dirname(target),
+      { recursive: true, ...(own && { mode: 0o700 }) });
+    fs.appendFileSync(target, JSON.stringify(turn) + "\n",
+      { encoding: "utf-8", ...(own && { mode: 0o600 }) });
     seqCounters.set(target, seq);
     finalizedTurns.add(turnUuid);
     return true;
@@ -829,28 +975,17 @@ function finalizeMessage(messageID) {
     path.basename(transcriptFileFor(entry.sessionID)));
 }
 
-// Finalize ONLY the transform's own session's open messages (review
-// R11/CS-003: the previous all-session finalize truncated still-streaming
-// messages of other sessions and latched their uuids, permanently losing
-// the completed content). A falsy sessionId finalizes NOTHING — a
-// transform without a session identity cannot attribute open aggregates.
-function finalizePendingMessages(sessionId) {
-  if (!sessionId) return;
-  for (const [messageID, entry] of Array.from(openMessages)) {
-    if (entry.sessionID !== sessionId) continue;
-    finalizeMessage(messageID);
-  }
-}
-
 function finalizeUserTurns(sessionId) {
   // The turn-boundary flush (round-3 G1): USER turns finalize here; a
   // still-streaming ASSISTANT message owns its lifecycle via its upcoming
   // completed snapshot and must not be cut. Round-4 H1: uuid-LESS
   // skeletons (part-before-snapshot) are NOT finalizable — finalizing
   // would delete the aggregate and lose its accumulated parts before
-  // their snapshot merges; they stay open until it does (transform and
-  // dispose flush them as the last resort, where appendTurn no-ops on
-  // the missing uuid).
+  // their snapshot merges; they stay open until it does (dispose flushes
+  // them as the last resort, where appendTurn no-ops on the missing uuid).
+  // The system transform uses this too (issue #724): OpenCode publishes the
+  // empty assistant message BEFORE it calls that hook. A falsy sessionId
+  // finalizes NOTHING, and other sessions are never touched (R11/CS-003).
   if (!sessionId) return;
   for (const [messageID, entry] of Array.from(openMessages)) {
     if (entry.sessionID !== sessionId) continue;
@@ -889,6 +1024,7 @@ export default async function zmemPlugin(input, options = {}) {
     const value = pluginEnv[key];
     if (value !== "" && value !== undefined && !process.env[key]) {
       process.env[key] = value;
+      if (key === "ZMEM_OPENCODE_TRANSCRIPTS") ownTranscriptRoot = value;
     }
   }
   // Full child env for the bridge: host env + the complete plugin env,
@@ -914,6 +1050,144 @@ export default async function zmemPlugin(input, options = {}) {
       || (inputArg && inputArg.sessionId) || "";
   }
 
+  // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
+  // and this adapter cannot acknowledge one. Say so. No hook proves that a
+  // prepared request reached the model, so the line counts as delivered only
+  // when the final answer of a user turn that carried it completes: a finish
+  // reason, no error. A tool step is not an answer, and each step is its own
+  // request, so every step of the turn carries the line (that also keeps the
+  // prompt prefix stable). Losing the line is worse than repeating it.
+  const noticeState = new Map(); // sessionID -> counters, see noticeFor
+  const toasted = new Set(); // top-level sessionIDs
+  const parentOf = new Map(); // child sessionID -> parent sessionID
+
+  function bounded(collection) {
+    if (collection.size > 512) collection.clear();
+    return collection;
+  }
+
+  function topLevelSession(sessionId) {
+    let current = sessionId;
+    for (let depth = 0; depth < 16 && parentOf.has(current); depth += 1) {
+      current = parentOf.get(current);
+    }
+    return current;
+  }
+
+  // turns: user turns that carried the line, so a provider that always fails
+  // stays bounded. unjudged: those with no verdict yet. loose: lines that
+  // chat.params has not attributed to a turn. open: the running turn that
+  // carries the line. carried: its latest request had it. pushed / missed:
+  // the transforms since the last conversation request.
+  function noticeFor(sessionId) {
+    let state = noticeState.get(sessionId);
+    if (!state) {
+      state = { turns: new Set(), unjudged: new Set(), loose: 0, open: null,
+        carried: false, delivered: false, pushed: false, missed: false };
+      bounded(noticeState).set(sessionId, state);
+    }
+    return state;
+  }
+
+  function withinLimits(state, lines) {
+    return lines < NOTICE_LINE_MAX && state.turns.size < NOTICE_TOTAL_MAX;
+  }
+
+  function announceUnsupportedHub(sessionId, envelope, system) {
+    const refused = envelope.reason === "postgres-reservation-required";
+    const known = noticeState.get(sessionId);
+    if (!refused) {
+      if (known) known.missed = true;
+      return;
+    }
+    const state = noticeFor(sessionId);
+    if (!state.delivered && Array.isArray(system) && (state.open !== null
+        || withinLimits(state, state.loose + state.unjudged.size))) {
+      system.push("ZMem notice (ignore it if your only task is to write a "
+        + "session title or compact this session): "
+        + POSTGRES_UNSUPPORTED_NOTICE + " Tell the user this once.");
+      state.loose += 1;
+      state.pushed = true;
+    } else {
+      state.missed = true;
+    }
+    const root = topLevelSession(sessionId);
+    const tui = input && input.client && input.client.tui;
+    if (toasted.has(root) || !tui || typeof tui.showToast !== "function") {
+      return;
+    }
+    bounded(toasted).add(root);
+    try {
+      // Not awaited: a slow or absent TUI must not delay the model request.
+      Promise.resolve(tui.showToast({ body: {
+        title: "ZMem", message: POSTGRES_UNSUPPORTED_NOTICE,
+        variant: "warning",
+      } })).catch(() => {});
+    } catch { /* fail-open */ }
+  }
+
+  // chat.params runs before the network call, so it only records who asked.
+  function noteRequest(hookInput) {
+    const state = noticeState.get(sessionIdFor(hookInput));
+    const agent = hookInput && hookInput.agent;
+    const name = (agent && agent.name) || agent;
+    if (!state || typeof name !== "string") return;
+    if (AUXILIARY_AGENTS.has(name)) {
+      state.loose = Math.max(0, state.loose - 1);
+      return;
+    }
+    const turn = (hookInput.message && hookInput.message.id) || "";
+    // Another transform without the line may belong to this request.
+    let carried = state.pushed && !state.missed;
+    state.pushed = false;
+    state.missed = false;
+    if (carried) state.loose = Math.max(0, state.loose - 1);
+    // A turn that never got a verdict can leak one line into the next turn;
+    // the limits close it here.
+    if (!state.turns.has(turn) && !withinLimits(state, state.unjudged.size)) {
+      carried = false;
+    }
+    if (carried) {
+      state.turns.add(turn);
+      state.unjudged.add(turn);
+      state.open = turn;
+    } else if (state.open !== turn) {
+      state.open = null;
+    }
+    state.carried = carried;
+  }
+
+  function noteReply(event) {
+    const info = event.properties && event.properties.info;
+    if (!info || info.role !== "assistant" || info.summary) return;
+    const state = noticeState.get(info.sessionID);
+    if (!state || state.open === null) return;
+    if (state.open && info.parentID !== state.open) return;
+    if (!info.error) {
+      if (!(info.time && info.time.completed)) return;
+      // The turn goes on (OpenCode 1.18.3 session/prompt.ts).
+      if (CONTINUING_FINISH.has(info.finish)) {
+        // Not silent: a new prompt or a compaction can replace this turn.
+        state.unjudged.delete(state.open);
+        return;
+      }
+    }
+    // A context overflow that starts compaction completes with no finish.
+    if (!info.error && info.finish && info.finish !== "error") {
+      if (state.carried) state.delivered = true;
+    } else {
+      state.unjudged.delete(state.open);
+    }
+    state.open = null;
+  }
+
+  function noteParentSession(event) {
+    const info = event.properties && event.properties.info;
+    if (info && info.id && info.parentID) {
+      bounded(parentOf).set(info.id, info.parentID);
+    }
+  }
+
   return {
     // Map the historical probe selection onto the live hook names: the
     // selected probe's `system.transform` IS the SDK's
@@ -927,7 +1201,7 @@ export default async function zmemPlugin(input, options = {}) {
       // assertion by the agent under audit. Deduped in registerSession.
       registerSession(sessionId, bridgeEnv());
       drainPending(sessionId);          // drained exactly once
-      finalizePendingMessages(sessionId); // THIS session's open messages only
+      finalizeUserTurns(sessionId); // a streaming assistant turn stays open
       const envelope = await runInjection({
         query: "",
         moment: "user_prompt",
@@ -939,6 +1213,10 @@ export default async function zmemPlugin(input, options = {}) {
           && Array.isArray(output.system)) {
         output.system.push(envelope.rendered); // exactly one non-empty fence
       }
+      announceUnsupportedHub(sessionId, envelope, output.system);
+    },
+    "chat.params": async (hookInput) => {
+      noteRequest(hookInput); // read only; never changes the parameters
     },
     "experimental.session.compacting": async (hookInput, output) => {
       const sessionId = sessionIdFor(hookInput);
@@ -965,6 +1243,10 @@ export default async function zmemPlugin(input, options = {}) {
       const sessionID = envelope ? envelope.sessionID : "";
       if (type.startsWith("message")) {
         _ingestMessageEvent(evt); // capture engine (aggregation + finalize)
+        if (type === "message.updated") noteReply(evt);
+      }
+      if (type === "session.created" || type === "session.updated") {
+        noteParentSession(evt);
       }
       bufferEvent(sessionID, evt); // pending-injection buffer (capped)
     },
@@ -998,6 +1280,7 @@ export default async function zmemPlugin(input, options = {}) {
             limit: args.limit,
             global_limit: args.global_limit,
             budget_tokens: args.budget_tokens ?? 1500,
+            explicit: true, // issue #725: a direct question, not injection
           }, bridgeEnv());
           // ToolResult string arm (plan F2): the JSON string directly.
           return JSON.stringify(envelope);
@@ -1085,6 +1368,9 @@ export default async function zmemPlugin(input, options = {}) {
       finalizeAllPending();
       pending.clear();
       openMessages.clear();
+      noticeState.clear();
+      toasted.clear();
+      parentOf.clear();
     },
   };
 }

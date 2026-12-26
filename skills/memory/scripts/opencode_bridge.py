@@ -10,7 +10,9 @@ present, ``excluded=[]``), while an explicit write reports ``ok: false``.
 Contract highlights (see the issue + trace plan):
 - The bridge is the only OpenCode-side selector client.  In local mode it
   calls #158's ``select_and_budget_for_injection`` directly; in fleet mode
-  it calls the hub's ``prefetch`` MCP tool.  OpenCode passes NO lane
+  it calls the hub's ``prefetch`` MCP tool.  An ``explicit`` request (the
+  ``zmem_recall`` tool) in fleet mode calls the hub's ``recall`` tool instead,
+  so the passive delivery filters do not apply to a direct question.  OpenCode passes NO lane
   (``opencode`` is not a permitted injection lane), so both paths omit it.
   A remote client must never open its own SQLite store just because the
   OpenCode hook fired.
@@ -48,6 +50,15 @@ PERMITTED_MOMENTS = ("session_start", "user_prompt", "pretool", "subagent",
 MCP_PREFETCH_LIMIT = 5
 MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
+# The hub's recall tool silently caps ``limit`` here (50 less its link rows).
+MCP_RECALL_MAX_LIMIT = 48
+# Recall failures where the hub certainly did not search.
+RECALL_NOT_RUN = frozenset((
+    "empty-query", "mcp-package-missing", "token-file-invalid",
+    "namespace_not_allowed", "capability_denied", "principal_mismatch",
+    "authorization_denied", "protocol_incompatible",
+    "postgres-recall-unsupported",
+))
 MAX_REQUEST_BYTES = 300_000
 LOCAL_CAPTURE_TIMEOUT_S = 25
 LOCAL_CAPTURE_STDOUT_BYTES = 64 * 1024
@@ -177,6 +188,138 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
         lane=None,
         **kwargs,
     )
+
+
+def _recall_remote(*, query: str, namespace: str, limit: int,
+                   global_limit: int, budget_tokens: int) -> dict:
+    """Answer an explicit OpenCode recall with the hub's ``recall`` tool.
+
+    A search that did not run answers a named ``reason`` plus a ``message``,
+    so it cannot be read as "nothing found". There is no fallback to
+    ``prefetch`` or to a client-local store.
+    """
+    from fleet import transport
+
+    url = (os.environ.get("ZMEM_MCP_URL", "").strip()
+           or os.environ.get("ZMEM_REMOTE_URL", "").strip())
+    if not url:
+        raise ValueError("MCP transport selected without a hub URL")
+    if not query.strip():
+        return _recall_failure("empty-query", budget_tokens)
+    try:
+        transport._resolve_token(None, os.environ)
+    except transport._TokenFileInvalid:
+        return _recall_failure("token-file-invalid", budget_tokens)
+    failures: list[BaseException] = []
+
+    async def call(*args: object, **kwargs: object) -> object:
+        # The shared transport folds a hub refusal into ``empty-pool``; keep
+        # the exception so the refusal code survives.
+        try:
+            return await transport._load_mcp_call()(*args, **kwargs)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    client = transport.McpHttp(
+        url=url, executor=transport.DeadlineExecutor(), token=None,
+        call_fn=call, deadline_s=transport.resolve_deadline_s())
+    payload = client.recall(query, namespace=namespace, limit=limit)
+    rows = payload.get("results")
+    if payload.get("ok") is False or not isinstance(rows, list):
+        reason = (transport._knowledge_refusal_code(failures[-1])
+                  if failures else None)
+        if reason is None:
+            cause = failures[-1] if failures else None
+            if payload.get("reason") == "authorization_denied":
+                reason = "authorization_denied"
+            elif (isinstance(cause, ImportError)
+                    and str(cause.name or "").split(".")[0] == "mcp"):
+                reason = "mcp-package-missing"
+            elif str(cause) in ("deadline_exceeded", "protocol_incompatible"):
+                reason = str(cause)
+            elif payload.get("reason") == transport.REASON_HUB_UNREACHABLE:
+                reason = transport.REASON_HUB_UNREACHABLE
+            elif "authority:postgresql" in (
+                    client.hello().get("capabilities") or []):
+                reason = "postgres-recall-unsupported"
+            else:
+                reason = "hub-recall-failed"
+        return _recall_failure(reason, budget_tokens)
+    # The hub's recall tool does not budget its rows, and the tool promises
+    # ``budget_tokens``. This is the only budget pass on this path.
+    from storelib.inject import apply_token_budget, budget_note
+
+    usable = [row for row in rows if _usable_row(row)]
+    skipped = len(rows) - len(usable)
+    if skipped and not usable:
+        out = _recall_failure("rows-unreadable", budget_tokens)
+        out["skipped_rows"] = skipped
+        return out
+    rows, tokens_used, dropped, stats = apply_token_budget(
+        usable, budget_tokens, with_stats=True, legacy_injection_wire=False)
+    omitted = (payload.get("omitted") or 0) + dropped
+    out = empty_envelope(
+        "ok" if rows else "all-omitted" if omitted else "no-match",
+        budget_tokens)
+    out.update(
+        results=rows, count=len(rows), omitted=omitted,
+        candidate_ids=[row.get("id") for row in rows],
+        tokens_used=tokens_used, budget_dropped=stats["dropped"],
+        budget_admission=stats["admission_used"],
+        budget_truncated=stats["truncated"],
+        budget_dropped_protected=stats["dropped_protected"],
+        excluded=payload.get("excluded") or [],
+        arms=payload.get("arms") or {},
+        injection_risk=payload.get("injection_risk") or 0)
+    if skipped:
+        out["skipped_rows"] = skipped
+    if limit > MCP_RECALL_MAX_LIMIT:
+        out["limit_applied"] = MCP_RECALL_MAX_LIMIT
+    # The hub's recall tool takes only a row limit, and at least 1.
+    ignored = [name for name, unused in (
+        ("limit", limit == 0),
+        ("global_limit", global_limit != MCP_PREFETCH_GLOBAL_LIMIT),
+    ) if unused]
+    if ignored:
+        out["ignored_arguments"] = ignored
+    if rows:
+        from storelib.recall import _format_fenced_recall
+
+        out["rendered"] = _format_fenced_recall(
+            rows, "Memories returned by an explicit zmem_recall",
+            budget_note=budget_note(stats) or None)
+    return out
+
+
+def _recall_failure(reason: str, budget_tokens: int) -> dict:
+    """A named failure that cannot be read as "nothing found"."""
+    out = empty_envelope(reason, budget_tokens)
+    if reason in RECALL_NOT_RUN:
+        text = "zmem recall did not run (%s)."
+    elif reason == "rows-unreadable":
+        text = "zmem recall could not read the returned rows (%s)."
+    else:
+        text = "zmem recall failed (%s); the hub may or may not have searched."
+    out["message"] = (text % reason
+                      + " This does not mean that no memory matches.")
+    return out
+
+
+def _usable_row(row: object) -> bool:
+    """True when the budget and fence code can carry this hub row."""
+    from storelib.inject import apply_token_budget
+    from storelib.recall import _format_fenced_recall
+
+    if not isinstance(row, dict) or not isinstance(
+            row.get("confidence"), (int, float)):
+        return False
+    try:
+        apply_token_budget([row], 6000, legacy_injection_wire=False)
+        _format_fenced_recall([row], "probe")
+    except Exception:  # noqa: BLE001 - one bad row must not fail the recall
+        return False
+    return True
 
 
 def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
@@ -553,7 +696,15 @@ def run_request(request: dict) -> dict:
         sys.path.insert(0, _BRIDGE_PATH)
         from fleet.transport import TransportMode, resolve_transport_mode
         mode, _reason = resolve_transport_mode(os.environ)
-        if mode is TransportMode.mcp:
+        if mode is TransportMode.mcp and request.get("explicit") is True:
+            envelope = _recall_remote(
+                query=query,
+                namespace=namespace,
+                limit=limit,
+                global_limit=global_limit,
+                budget_tokens=budget,
+            )
+        elif mode is TransportMode.mcp:
             envelope = _prefetch_remote(
                 query=query,
                 namespace=namespace,
