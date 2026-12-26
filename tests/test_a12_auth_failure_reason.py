@@ -213,6 +213,29 @@ def test_denied_refresh_is_a_refusal_and_keeps_the_copy():
     assert "hub-unreachable" in text and DENIED not in text, text
 
 
+def test_denied_refresh_marker_names_the_reason():
+    def reason_of(http=None, answer=None):
+        with _remote_env(answer or _reject()) as data, \
+                contextlib.redirect_stderr(io.StringIO()):
+            env = dict(os.environ)
+            stamp = snapshot._snapshot_paths(env)[1]
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            assert snapshot._refresh(http or _http(), env, 500) is False
+            marker = json.loads((stamp.parent / "refresh-backoff.json")
+                                .read_text(encoding="utf-8"))
+        return marker["kind"], marker["reason"]
+
+    for status in (401, 403):
+        got = reason_of(answer=_reject(status))
+        assert got == ("refused", DENIED), (status, got)
+
+    # Control: the time limit keeps its own reason.
+    slow = SimpleNamespace(snapshot=lambda deadline_ms=None: {
+        "ok": False, "reason": "time-limit"})
+    got = reason_of(http=slow)
+    assert got[1] == "time-limit", got
+
+
 def test_denied_flush_keeps_the_queue():
     with _remote_env(_reject()):
         entry = opqueue.enqueue("local", "capture", {
