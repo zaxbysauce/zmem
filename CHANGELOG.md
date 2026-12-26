@@ -5,6 +5,16 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **capture:** keep the correction queue safe and retain from every host ([#717](https://github.com/zaxbysauce/zmem/issues/717), [#718](https://github.com/zaxbysauce/zmem/issues/718), [#719](https://github.com/zaxbysauce/zmem/issues/719)) ([#747](https://github.com/zaxbysauce/zmem/issues/747)) ([64e1c55](https://github.com/zaxbysauce/zmem/commit/64e1c55b4da9798c92e44f9b597e346540f7fbba))
+* **eval:** report rerank coverage and declaration failures accurately ([#745](https://github.com/zaxbysauce/zmem/issues/745)) ([618fa3c](https://github.com/zaxbysauce/zmem/commit/618fa3c8fec493054a06901206c990500aed77f9))
+* **export:** recheck memory eligibility during a training export ([#736](https://github.com/zaxbysauce/zmem/issues/736)) ([#746](https://github.com/zaxbysauce/zmem/issues/746)) ([1314a2a](https://github.com/zaxbysauce/zmem/commit/1314a2ae5ec361ba5cc73f06840d9d072b86662d))
+* **fleet:** publish complete offline snapshots without blocking the prompt ([#714](https://github.com/zaxbysauce/zmem/issues/714), [#715](https://github.com/zaxbysauce/zmem/issues/715)) ([#748](https://github.com/zaxbysauce/zmem/issues/748)) ([fad4965](https://github.com/zaxbysauce/zmem/commit/fad4965ff84ac6f2d56eccd9eb453eb60879b3b7))
+
 ## [0.176.0](https://github.com/zaxbysauce/zmem/compare/v0.175.0...v0.176.0) (2026-12-25)
 
 
