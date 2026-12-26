@@ -4,9 +4,10 @@
 
 The stores are generated. One test puts the word into each column of each
 table that the client creates. The others write the word, and the rest of the
-purged text, in many forms and places. Purge must refuse every store. Two
-kinds of word may pass, and purge reports both: a word that a kept row holds as
-a whole word, and a word that only the schema text holds.
+purged text, in many forms and places. Purge must refuse every store. Three
+kinds of word may pass, and purge reports them: a word that a kept row holds as
+a whole word, a whole word of the schema SQL ("namespace"), and a word that
+only the schema text holds ("ingestion" in ingestion_ts).
 """
 from __future__ import annotations
 
@@ -25,8 +26,6 @@ TEXT = "kennwort für büro"
 REST = "für büro"
 WORD = "kennworter"
 EVIDENCE = "00000000-0000-4000-8000-00000000e11e"
-# A part of the column name ingestion_ts, and a whole column name.
-SCHEMA_WORDS = ("ingestion", "namespace")
 
 CHILD = """
 import json, shutil, sqlite3, sys
@@ -45,7 +44,7 @@ for name, text, statements in json.loads(
         conn.execute(sql, values)
     conn.commit()
     needles = purge._needles(
-        conn, {"chain": ["t"], "rows": {"t": {"content": text}}}, in_cells=True)
+        conn, {"chain": ["t"], "rows": {"t": {"content": text}}})
     conn.close()
     residue, _, reported = purge.compact_and_verify(
         copy, needles, frozenset({text}))
@@ -82,9 +81,9 @@ for table, info in columns.items():
         for trigger in triggers:
             conn.execute('DROP TRIGGER "%s"' % trigger)
         values = [
-            "x=<b>reingestions</b>;" if column is target
+            "reingestions" if column is target
             else 90000 + n if "INT" in column[2].upper()
-            else "filler%d" % n for n, column in enumerate(info)]
+            else "filler " + "x" * n for n, column in enumerate(info)]
         try:
             conn.execute('INSERT INTO "%s" VALUES (%s)' % (
                 table, ",".join("?" * len(info))), values)
@@ -297,30 +296,31 @@ def test_the_word_beside_every_sign_is_refused():
     assert not wrong, (len(wrong), sorted(wrong))
 
 
-def test_a_schema_word_in_any_cell_is_refused():
-    """Also when the purged text is only this word, with any punctuation."""
+def _cases_with(word):
+    """Texts and cells with this word, in every place."""
     texts = ("%s", "- %s", "%s.", '"%s"', "# %s:", "_%s_", "%s now",
              "The zebraquux %s checklist")
-    cells = ("%s", "x=<b>%s</b>;", '{"x":"%ss"} %%C3', "re%ss", "a_%s_b",
-             "(%s)")
-    pairs = [(text % word, cell % word) for word in SCHEMA_WORDS
-             for text in texts for cell in cells]
-    pairs += [(text % word, "RE" + word.upper()) for word in SCHEMA_WORDS
-              for text in texts]
-    cases = [(json.dumps([place, text, cell]), text,
-              lambda mid, place=place, cell=cell: [
-                  [sql, [value.replace(WORD, cell)
-                         if isinstance(value, str) else value
-                         for value in values]]
-                  for sql, values in _placements(mid)[place]("rest")])
-             for text, cell in pairs for place in _placements("")]
-    assert len(cases) > 1000, len(cases)
+    cells = ("%s", "x=<b>%s</b>;", '{"x":"%ss"} %%C3', '{"%s":0.9}', "re%ss",
+             "a_%s_b", "(%s)", "x=%s\u0303;")
+    pairs = [(text % word, cell % word) for text in texts for cell in cells]
+    pairs += [(text % word, "RE" + word.upper()) for text in texts]
+    return [(json.dumps([place, text, cell]), text,
+             lambda mid, place=place, cell=cell: [
+                 [sql, [value.replace(WORD, cell)
+                        if isinstance(value, str) else value
+                        for value in values]]
+                 for sql, values in _placements(mid)[place]("rest")])
+            for text, cell in pairs for place in _placements("")]
+
+
+def test_a_part_of_a_schema_word_in_any_cell_is_refused():
+    """Also when the purged text is only this word, with any punctuation."""
     wrong, whole = [], 0
-    for name, reported in _excused(cases).items():
+    for name, reported in _excused(_cases_with("ingestion")).items():
         # The old exception: a kept row holds a whole word of a longer text.
         # Purge must then report the place.
         _, text, cell = json.loads(name)
-        if (cell in SCHEMA_WORDS and text.endswith((" now", " checklist"))
+        if (cell == "ingestion" and text.endswith((" now", " checklist"))
                 and set(reported) - {"schema text"}):
             whole += 1
         else:
@@ -329,13 +329,26 @@ def test_a_schema_word_in_any_cell_is_refused():
     assert whole, "the exception is not tested"
 
 
-def test_only_a_schema_word_is_excused():
+def test_a_whole_schema_word_in_any_cell_is_reported():
+    """It never stops the purge of a longer text, and is never silent."""
+    cases = _cases_with("namespace")
+    passed = _excused(cases)
+    silent = [name for name, reported in passed.items()
+              if not set(reported) - {"schema text"}]
+    assert not silent, (len(silent), sorted(silent))
+    refused = [name for name, text, _ in cases
+               if name not in passed and text.endswith((" now", " checklist"))]
+    assert not refused, (len(refused), sorted(refused))
+
+
+def test_only_a_part_of_a_schema_word_is_excused():
     """Without this the tests above would also pass if nothing is excused."""
-    texts = [form % word for word in SCHEMA_WORDS
-             for form in ("The zebraquux %s checklist", "%s", "- %s")]
-    cases = [(text, text, lambda mid: []) for text in texts]
-    found = _excused(cases)
-    assert found == {text: ["schema text"] for text in texts}, found
+    forms = ("The zebraquux %s checklist", "%s", "- %s")
+    cases = [(form % word, form % word, lambda mid: [])
+             for word in ("ingestion", "namespace") for form in forms]
+    assert _excused(cases) == {
+        **{form % "ingestion": ["schema text"] for form in forms},
+        **{form % "namespace": [] for form in forms}}
     # The key last_successful_index is schema text; its value is not.
     key = "INSERT OR REPLACE INTO meta VALUES ('last_successful_index', ?)"
     found = _excused([

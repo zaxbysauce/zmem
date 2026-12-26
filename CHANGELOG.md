@@ -430,9 +430,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   store's own schema text (a table, column or fixed key name), if no cell holds
   that word. It reports the word and does not call the store clean. A word in a
   kept row, also inside a longer word, still gives exit 5. Purge now also fails
-  for text that it missed before: a long row, a copy inside JSON, a text of one
-  word that is written with other punctuation, and a word such as `namespace`
-  that a cell holds as a part of other text. Every clean-up step runs
+  for text that it missed before: a long row, a copy inside JSON, and a text of
+  one word that is written with other punctuation. A word that purge does not
+  count (a kept row holds it as a whole word, or it is a whole word of the
+  schema SQL such as `confidence`) now gives a WARNING. Every clean-up step runs
   after an earlier failure, and the output names each row that still holds a
   word. An installed procedure that could not be retired gives exit 6, and an
   edited one that is kept gives a WARNING. The advice no longer tells you to

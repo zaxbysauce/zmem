@@ -418,7 +418,22 @@ def test_retry_reports_a_word_in_a_backup():
             assert box.ids(snapshot) == {kept}
 
 
-def test_retry_finds_a_column_name_in_a_backup():
+def test_column_name_in_kept_text_is_reported():
+    """A field name in JSON is no reason to stop, but the row is named."""
+    for word, code in (("confidence", 0), ("reliability", 5)):
+        with purge_store() as box:
+            target = box.add("The zebraquux %s checklist" % word)
+            kept = box.add("an unrelated note")
+            box.share_evidence(EVIDENCE, json.dumps({word: 0.9}), kept)
+            result = box.purge(target)
+            assert result.returncode == code, (word, result.stderr)
+            line = ("surviving evidence %s still quotes" if code == 0
+                    else "found in: evidence %s ") % EVIDENCE
+            assert line in result.stdout + result.stderr, result.stdout
+            assert "clean" not in result.stdout, result.stdout
+
+
+def test_retry_reports_a_column_name_in_a_backup():
     with purge_store() as box:
         target = box.add("The zebraquux namespace checklist")
         kept = box.add("an unrelated note")
@@ -428,8 +443,8 @@ def test_retry_finds_a_column_name_in_a_backup():
         first = box.purge(target)
         assert first.returncode == 0, first.stderr
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 6, result.stdout + result.stderr
-        assert "evidence " + EVIDENCE in result.stderr, result.stderr
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "evidence " + EVIDENCE in result.stdout, result.stdout
 
 
 def test_column_name_does_not_touch_the_delivery_files():

@@ -137,14 +137,17 @@ CASES = {
         "ingestion.", evidence("x=<b>ingestion</b>;"), 0, 5, ""),
     "one_word_quoted": (
         '"zebraquux"', evidence("x=<b>zebraquux</b>;"), 0, 5, ""),
-    "column_in_cell": (
-        "The zebraquux namespace checklist", evidence("x=<b>namespace</b>;"),
-        0, 5, ""),
-    "column_in_backup": (
-        "The zebraquux namespace checklist",
-        in_backup(evidence("x=<b>namespace</b>;")), 0, 6, ""),
-    "one_word_that_is_a_column": (
-        "namespace", evidence("x=<b>namespace</b>;"), 0, 5, ""),
+    "one_word_in_schema_kept_whole": (
+        "ingestion", evidence("one ingestion here"), 0, 5, ""),
+    "part_of_a_column_in_json": (
+        "Low ingestion zebraquux note", evidence('{"ingestion":0.9}'),
+        5, 5, ""),
+    "other_word_in_json": (
+        "Low reliability zebraquux note", evidence('{"reliability":0.9}'),
+        5, 5, ""),
+    "combining_mark_after_the_word": (
+        "The zebraquux ingestion checklist", evidence("x=ingestion\u0303;"),
+        5, 5, ""),
     # -- residue: one word in kept text or in the store's own values
     "longer_word": (SHARED, row("two databases stay here"), 5, 5, ""),
     "punctuation": (SHARED, row("one database. stays here"), 5, 5, ""),
@@ -444,7 +447,22 @@ CASES = {
     "same_word_in_evidence": (
         "The zebraquux namespace checklist", evidence("one namespace stays"),
         0, 0, ""),
-    # -- passes before and now, and only the schema text holds the word
+    # -- passes before and now, with a warning: a whole word of the schema SQL
+    "column_in_cell": (
+        "The zebraquux namespace checklist", evidence("x=<b>namespace</b>;"),
+        0, 0, ""),
+    "column_in_json": (
+        "Low confidence zebraquux note", evidence('{"confidence":0.9}'),
+        0, 0, ""),
+    "column_in_backup": (
+        "The zebraquux namespace checklist",
+        in_backup(evidence("x=<b>namespace</b>;")), 0, 0, ""),
+    "one_word_that_is_a_column": (
+        "namespace", evidence("x=<b>namespace</b>;"), 0, 0, ""),
+    "one_word_column_bullet": (
+        "- namespace", evidence("x=<b>namespace</b>;"), 0, 0, ""),
+    "short_column_type": ("text", row("some text here"), 0, 0, ""),
+    # -- clean before and now: no cell holds the word
     "one_word_that_is_only_a_column": ("namespace", sql(), 0, 0, ""),
     "column_in_text": ("The zebraquux namespace checklist", sql(), 0, 0, ""),
     # -- known gap, before and now: the quote makes `marzipane"` another word
@@ -462,8 +480,9 @@ WARNED = EXCUSED | {
     "name_before_punctuation", "name_in_markdown", "credential_in_other_quotes",
     "part_in_row", "part_in_row_with_every_long_word",
     "part_in_row_with_backup", "same_word_in_row", "same_word_in_evidence",
-    "column_in_text",
-    "one_word_that_is_only_a_column", "watched_inner_word",
+    "column_in_cell", "column_in_json", "column_in_backup",
+    "one_word_that_is_a_column", "one_word_column_bullet", "short_column_type",
+    "watched_inner_word",
     "watched_joined_name",
     "cut_copy_without_a_whole_word"}
 
@@ -502,7 +521,8 @@ def test_every_verdict():
                 wrong.append((name, result.returncode, expected, output[-600:]))
             if name in WARNED and not (
                     "WARNING - surviving" in output
-                    or "WARNING - a word" in output):
+                    or "WARNING - a word" in output
+                    or "WARNING - 1 snapshot(s)" in output):
                 wrong.append((name, "the excuse is not printed", output))
             clean = ("no residue" if "backup" in name
                      else "byte-verified clean")

@@ -2950,14 +2950,23 @@ another row, because `trusted_internal` is a stored value. The same is true
 for namespaces, row types and the field names of the delivery files in
 `<data>/ops`. A WARNING reports the excuse.
 
-One kind of word is not searched as residue: a word that a kept row holds as a
-whole word (`rotate NAME soon`), unless it is the whole purged text. For these
-words, and for the words of 8 characters or more inside a longer purged word, a
-WARNING names every place that holds them. The exit code stays 0, so read the
-WARNING lines. A store or snapshot with a WARNING is not called "byte-verified
-clean" or "no residue". "live store: ... byte-verified clean" is about the live
-store only. In pages and in `<data>/ops`, a whole word of the schema SQL
-(`namespace`) is a field name, and purge does not search for it.
+Two kinds of word are not searched as residue:
+
+- a word that one of these columns holds as a whole word (`rotate NAME soon`):
+  the content of a kept memory, the excerpt of kept evidence, an entity name or
+  alias, or the content of a belief head. If the word is the whole purged text,
+  it is residue. A word that only other columns hold, for example the tags or
+  the namespace of a row, is residue too, also as a whole word;
+- a whole word of the schema SQL, such as `namespace` or `confidence`, because
+  rows use these words often (`{"confidence":0.9}`).
+
+For these words, and for the words of 8 characters or more inside a longer
+purged word, a WARNING names every place in the store and in each snapshot that
+holds them. The exit code stays 0, so read the WARNING lines. A store or
+snapshot with a WARNING is not called "byte-verified clean" or "no residue".
+"live store: ... byte-verified clean" is about the live store only. In pages and
+in `<data>/ops`, a whole word of the schema SQL is a field name, and purge does
+not search for it or report it.
 
 Not found: a copy that is written in another way (another encoding or spelling,
 UTF-16), a copy that was cut so short that no word of 8 characters is left, and

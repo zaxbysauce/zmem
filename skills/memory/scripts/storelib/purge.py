@@ -663,16 +663,16 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
 # Needles, compaction, verification
 # --------------------------------------------------------------------------
 
-def _needles(conn: sqlite3.Connection, applied: dict[str, Any],
-             in_cells: bool = False) -> list[str]:
+def _schema_sql(conn: sqlite3.Connection) -> str:
+    return " ".join(r[0] for r in conn.execute(
+        "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")).lower()
+
+
+def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     """Byte-verify needles: full content + tokens absent from SANCTIONED
     SURVIVORS (kept memory rows, kept evidence excerpts, kept entity names,
     kept belief-head content). Deleted-derived rows cannot suppress a needle
-    because they are already gone when this runs.
-
-    Pages and delivery files use words of the schema text as field names, so
-    these are no needles there. The search of a store (``in_cells``) gets them
-    too, and ``_verdict`` alone decides."""
+    because they are already gone when this runs."""
     chain = applied["chain"]
     rows = applied["rows"]
     surviving: set[str] = set()
@@ -692,9 +692,7 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any],
     if _table_exists(conn, "belief_head"):
         for r in conn.execute("SELECT content FROM belief_head"):
             surviving |= _tokens(r["content"] or "")
-    schema_blob = "" if in_cells else " ".join(
-        r["sql"] for r in conn.execute(
-            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")).lower()
+    schema_blob = _schema_sql(conn)
     # The store's own DDL vocabulary (CREATE TABLE/INDEX/VIRTUAL TABLE text in
     # sqlite_schema) outlives every purge and byte-matches ordinary words
     # ("namespace", "confidence", "evidence", ...) — those tokens are not
@@ -740,9 +738,10 @@ def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
 # harmless. The one exception is a word that only the store's own schema text
 # holds, because no clean-up can remove that. ``_verdict`` alone decides.
 #
-# ``_needles`` does not search for a word that a kept row holds as a whole word.
-# Such words are WATCHED: they do not change the exit code, but the output names
-# the places that hold them.
+# ``_needles`` does not search for a word that a kept row holds as a whole word,
+# or that is a whole word of the schema SQL ("namespace"). Such words are
+# WATCHED: they do not change the exit code, but the output names the places
+# that hold them.
 
 # Keys that this client writes in table meta: schema text, like a column name.
 _FIXED_META_KEYS = frozenset({
@@ -783,15 +782,22 @@ def _fold(text: str) -> str:
     return text.casefold()
 
 
-def _written_forms(text: str, whole: bool) -> list[str]:
+def _folds(text: str) -> list[str]:
+    """The folded text as it is stored, and composed. Composition alone can
+    hide a word: a combining mark after it changes its last letter."""
+    return list(dict.fromkeys((text.casefold(), _fold(text))))
+
+
+def _written_forms(text: str, whole: bool, schema_words: set[str]) -> list[str]:
     """How a copy can be written: as it is, and inside a JSON string. A whole
     purged text also with collapsed whitespace, and without the punctuation
-    around it ("- ingestion")."""
+    around it ("- ingestion"), unless a schema word is left ("- namespace")."""
     shapes = [text]
     if whole:
         bare = _EDGE_RE.sub("", text)
         shapes += [" ".join(text.split()),
-                   bare if len(bare) >= _MIN_TOKEN_LEN else ""]
+                   bare if len(bare) >= _MIN_TOKEN_LEN
+                   and bare.lower() not in schema_words else ""]
     forms: dict[str, None] = {}
     for shape in shapes:
         for form in (shape, json.dumps(shape)[1:-1],
@@ -802,13 +808,15 @@ def _written_forms(text: str, whole: bool) -> list[str]:
 
 
 def _watched_words(needles, contents) -> set[str]:
-    """The folded long words of the purged text that are not needles."""
-    words: set[str] = set()
+    """What is not a needle: the long words of the purged text, and a whole
+    text that is a part of the schema SQL."""
+    words = set(contents)
     for text in contents:
         found = _WORD_RE.findall(text) + [
             _EDGE_RE.sub("", token) for token in text.split()]
-        words.update(_fold(w) for w in found if len(w) >= _MIN_TOKEN_LEN)
-    return words - {_fold(n) for n in needles}
+        words.update(w for w in found if len(w) >= _MIN_TOKEN_LEN)
+    return ({form for w in words for form in _folds(w)}
+            - {form for n in needles for form in _folds(n)})
 
 
 def _shown_path(path: str, contents) -> str:
@@ -849,7 +857,7 @@ class _CellSearch:
     _CHUNK = 8_000_000
 
     def __init__(self, forms: dict[str, list[str]], watched: set[str]):
-        self.forms = {n: [_fold(form) for form in texts]
+        self.forms = {n: [fold for form in texts for fold in _folds(form)]
                       for n, texts in forms.items()}
         self.watched = watched
         self.in_cells: set[str] = set()  # the needles that a cell holds
@@ -900,9 +908,10 @@ class _CellSearch:
                         cell in _FIXED_META_KEYS):
                     self._schema.append(cell)
                     continue
-                cells.append(_fold(cell))
-                owners.append((column, row_id))
-                size += len(cells[-1]) + 1
+                for form in _folds(cell):
+                    cells.append(form)
+                    owners.append((column, row_id))
+                    size += len(form) + 1
             if size > self._CHUNK:
                 self._record(table, label, cells, owners)
                 cells, owners, size = [], [], 0
@@ -1150,7 +1159,18 @@ def compact_and_verify(
 
     if not needles and not contents:
         return {}, [], []
-    forms = {n: _written_forms(n, n in contents) for n in needles}
+    c = _open()
+    try:
+        schema_words = _tokens(_schema_sql(c))
+    finally:
+        c.close()
+    # ``_needles`` leaves out a whole text that is a part of the schema SQL
+    # ("ingestion" in ingestion_ts). Only a whole schema word stays out.
+    needles = sorted({*needles, *(
+        text for text in contents if len(text.strip()) >= _MIN_TOKEN_LEN
+        and text.strip().lower() not in schema_words)})
+    forms = {n: _written_forms(n, n in contents, schema_words)
+             for n in needles}
     in_file = _byte_hits(store_path, forms)
     in_wal = _byte_hits(Path(str(store_path) + "-wal"), forms)
     search = _CellSearch(forms, _watched_words(needles, contents))
@@ -1782,7 +1802,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
         # snapshot still has the original row; derive its local fingerprints
         # before closing it rather than accepting a false clean result.
         local_needles = [] if applied is None else sorted(
-            set(needles) | set(_needles(conn, applied, in_cells=True)))
+            set(needles) | set(_needles(conn, applied)))
         if applied is not None:
             contents = contents | _purged_contents(applied)
     finally:
@@ -2154,9 +2174,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             contents = _purged_contents(applied)
             try:
                 needles = _needles(conn, applied)
-                cell_needles = _needles(conn, applied, in_cells=True)
             except Exception as e:  # noqa: BLE001 - reported below
-                needles = cell_needles = sorted(contents)
+                needles = sorted(contents)
                 failures.append((6, "could not list the words to search for "
                                  "(%s); only whole texts were searched"
                                  % _why(e)))
@@ -2168,7 +2187,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
         residue: dict[str, int] = {}
         try:
             residue, residue_places, warnings = compact_and_verify(
-                STORE_PATH, cell_needles, contents)
+                STORE_PATH, needles, contents)
         except Exception as e:  # noqa: BLE001 - reported below
             failures.append((6, "compaction step failed (%s); the purge is "
                              "incomplete - do NOT assume the content is gone"
@@ -2252,7 +2271,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 # the ones that sort after it.
                 try:
                     snapshots.append(_scrub_snapshot(
-                        snap, snapshot_targets, cell_needles, root=bdir,
+                        snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids)))
                 except Exception as e:  # noqa: BLE001 - reported below
                     if _is_gone(snap):
