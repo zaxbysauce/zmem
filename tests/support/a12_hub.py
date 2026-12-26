@@ -169,12 +169,12 @@ def _replaced(name):
 
 
 @contextlib.contextmanager
-def hub(root, tokens_file, *, postgres=None):
+def hub(root, tokens_file, *, postgres=None, home=REPO_ROOT):
     """Serve the real hub tools over a scratch store below ``root``.
 
     ``os.environ`` belongs to the hub inside this block, so a client must get
     its own environment as an argument. ``tokens_file`` is the raw value of
-    ``ZMEM_MCP_TOKENS_FILE``.
+    ``ZMEM_MCP_TOKENS_FILE``. ``home`` is the checkout that holds the engine.
     """
     data = Path(root) / "hub-data"
     data.mkdir(parents=True, exist_ok=True)
@@ -182,7 +182,7 @@ def hub(root, tokens_file, *, postgres=None):
     saved_modules = {name: module for name, module in sys.modules.items()
                      if _replaced(name)}
     state = {}
-    env = clean_env(root, ZMEM_HOME=REPO_ROOT, ZMEM_STORE=data / "store.sqlite",
+    env = clean_env(root, ZMEM_HOME=home, ZMEM_STORE=data / "store.sqlite",
                     ZMEM_DATA=data, ZMEM_MCP_TOKENS_FILE=tokens_file)
     try:
         os.environ.clear()

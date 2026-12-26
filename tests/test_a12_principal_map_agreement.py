@@ -9,8 +9,11 @@ refusal of the whole batch, so the client keeps every op.
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import contextlib
+import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -357,6 +360,160 @@ def test_the_hub_loads_no_map_that_the_shared_validator_refuses():
             # stay complete.
             with patch.object(hub.auth, "_MAP_PROBLEMS", None):
                 assert loads(good) and not loads(misspelled)
+
+
+# What a damaged checkout can hold in place of fleet/principal_map.py.
+UNLOADABLE = {"missing": None, "truncated": "def principal_map_problems(\n"}
+RAISES = ("def principal_map_problems(*_args):\n"
+          "    raise LookupError('a12-validator-text')\n")
+
+
+def _checkout(root, validator):
+    """A copy of the store scripts with another ``fleet/principal_map.py``."""
+    home = Path(root) / "checkout"
+    scripts = home / a12.SCRIPTS_DIR.relative_to(a12.REPO_ROOT)
+    shutil.copytree(a12.SCRIPTS_DIR, scripts,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    target = scripts / "fleet" / "principal_map.py"
+    if validator is None:
+        target.unlink()
+    else:
+        target.write_text(validator, encoding="utf-8")
+    return home, scripts
+
+
+def _run(script, env, *args, stdin=""):
+    return subprocess.run(
+        [sys.executable, "-X", "utf8", *script, *args], env=env, input=stdin,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120)
+
+
+def test_the_engine_refuses_the_batch_without_a_usable_validator():
+    for state, validator in {**UNLOADABLE, "raises": RAISES}.items():
+        with a12.scratch() as root:
+            _home, scripts = _checkout(root, validator)
+            tokens = Path(root) / "tokens.json"
+            a12.write_map(tokens, GOOD_MAP)
+            store = Path(root) / "store.sqlite"
+            env = a12.clean_env(root, ZMEM_STORE=store, ZMEM_DATA=root,
+                                ZMEM_MCP_TOKENS_FILE=tokens)
+            result = _run([str(scripts / "store.py")], env, "apply-ops",
+                          "--in", "-", "--json", "--principal", a12.PRINCIPAL,
+                          stdin=json.dumps(_batch_of_every_kind()[0]) + "\n")
+            assert "Traceback" not in result.stderr, (
+                state, result.stderr[-300:])
+            assert result.returncode == 1, (state, result.returncode)
+            assert json.loads(result.stdout) == UNAVAILABLE, state
+            assert "a12-validator-text" not in result.stderr, state
+            assert _rows(store) == 0, state
+
+
+def test_ops_stay_pending_while_the_validator_does_not_load():
+    """The hub serves the map with its own rules and says so once."""
+    for state, validator in UNLOADABLE.items():
+        with a12.scratch() as root:
+            home, scripts = _checkout(root, validator)
+            tokens = Path(root) / "tokens.json"
+            a12.write_map(tokens, GOOD_MAP)
+            client = {"ZMEM_DATA": str(Path(root) / "client")}
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log), a12.hub(
+                    root, str(tokens), home=home) as hub:
+                op_id = _queue_add(client, "a12 note without a validator")
+                answer = _flush(hub, client)
+                assert answer == UNAVAILABLE, (state, answer)
+                assert op_id in [row["op_id"] for row in
+                                 opqueue.pending("local", client)], state
+                assert _rows(hub.store) == 0, state
+
+                shutil.copy(a12.SCRIPTS_DIR / "fleet" / "principal_map.py",
+                            scripts / "fleet" / "principal_map.py")
+                assert _flush(hub, client)["ok"] is True, state
+                assert _queued(client, op_id)["status"] == "committed", state
+            lines = [line for line in log.getvalue().splitlines()
+                     if "shared map validator" in line]
+            assert len(lines) == 1, (state, lines)
+            assert "was not loaded" in lines[0], lines
+            assert "the hub uses its own rules" in lines[0], lines
+            for text in (a12.TOKEN, a12.PRINCIPAL, a12.NAMESPACE, "a12-host"):
+                assert text not in log.getvalue(), (state, text)
+
+
+def test_a_hub_with_the_validator_does_not_report_its_absence():
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), a12.hub(root, str(tokens)):
+            pass
+        assert "shared map validator" not in log.getvalue(), log.getvalue()
+
+
+def test_a_validator_that_raises_stops_the_hub_start():
+    with a12.scratch() as root:
+        home, _scripts = _checkout(root, RAISES)
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        log = io.StringIO()
+        outcome = "started"
+        with contextlib.redirect_stderr(log):
+            try:
+                with a12.hub(root, str(tokens), home=home):
+                    pass
+            except (SystemExit, LookupError) as exc:
+                outcome = repr(exc)
+        assert outcome == "SystemExit(2)", outcome
+        assert "the shared map validator failed" in log.getvalue()
+        for text in (a12.TOKEN, a12.PRINCIPAL, "a12-validator-text"):
+            assert text not in log.getvalue(), text
+
+
+def test_a_validator_that_raises_keeps_the_loaded_map_on_reload():
+    second = {**GOOD_MAP, "a12-second-token": a12.entry(principal="a12-new")}
+
+    def broken(*_args):
+        raise LookupError("a12-validator-text")
+
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        with a12.hub(root, str(tokens)) as hub:
+            loaded = hub.auth.load_principal_map(str(tokens))
+            a12.write_map(tokens, second)
+            log = io.StringIO()
+            with patch.object(hub.auth, "_MAP_PROBLEMS", broken), \
+                    contextlib.redirect_stderr(log):
+                assert loaded.force_reload() is False
+            assert loaded.lookup_token(a12.TOKEN) is not None
+            assert loaded.by_principal_id("a12-new") is None
+            assert "the shared map validator failed" in log.getvalue(), (
+                log.getvalue())
+            assert "keeping previous map" in log.getvalue()
+            for text in (a12.TOKEN, "a12-new", "a12-validator-text"):
+                assert text not in log.getvalue(), text
+            assert loaded.force_reload() is True
+            assert loaded.by_principal_id("a12-new") is not None
+
+
+def test_doctor_reports_an_unchecked_map_not_an_invalid_one():
+    code = ("import json, doctor; print(json.dumps([doctor._check_mcp_token(), "
+            "doctor._check_fleet_principal(('skip', '', {}))]))")
+    for state, validator in UNLOADABLE.items():
+        with a12.scratch() as root:
+            _home, scripts = _checkout(root, validator)
+            tokens = Path(root) / "tokens.json"
+            a12.write_map(tokens, GOOD_MAP)
+            result = _run(["-c", code], a12.clean_env(
+                root, PYTHONPATH=scripts, ZMEM_MCP_TOKENS_FILE=tokens))
+            assert result.returncode == 0, (state, result.stderr[-400:])
+            for check in json.loads(result.stdout):
+                summary = check["summary"]
+                assert check["status"] == "fail", (state, check)
+                assert "cannot be checked" in summary, (state, summary)
+                assert "the shared map validator" in summary, (state, summary)
+                for text in ("invalid", "exit 2", a12.TOKEN):
+                    assert text not in summary, (state, summary)
 
 
 if __name__ == "__main__":
