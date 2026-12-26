@@ -222,8 +222,10 @@ def test_a_map_that_the_hub_refuses_is_unavailable():
                 state = _state(tokens)
                 assert state == "unavailable", (name, state)
                 try:
-                    hub.auth._parse_principal_map(
-                        tokens.read_text(encoding="utf-8"), "probe")
+                    # The hub's own rules, without the shared validator.
+                    with patch.object(hub.auth, "_MAP_PROBLEMS", None):
+                        hub.auth._parse_principal_map(
+                            tokens.read_text(encoding="utf-8"), "probe")
                 except SystemExit:
                     continue
                 raise AssertionError("the hub accepts: " + name)

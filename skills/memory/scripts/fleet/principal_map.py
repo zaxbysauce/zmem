@@ -2,7 +2,10 @@
 
 One implementation for three readers: the write engine (``storelib/ops.py``)
 decides with it for each batch, the hub (``hermes-plugin/server/auth.py``)
-loads no map that it refuses, and ``doctor.py`` reports its problems.
+loads no map that it refuses, and ``doctor.py`` reports its problems. The hub's
+parser also checks each rule itself, for its own messages and for a checkout
+without this file; tests/test_a12_principal_map_agreement.py pins that both
+decide alike.
 
 Pure stdlib and no import of zmem code at load time: the hub loads this file by
 path from the selected checkout, without the scripts directory on ``sys.path``.
