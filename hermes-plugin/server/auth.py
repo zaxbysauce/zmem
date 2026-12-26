@@ -79,27 +79,34 @@ _MAX_BEARER_TOKEN_UTF8_BYTES = 4096
 # MCP store subprocess.  auth.py remains dependency-free and fails closed for
 # noncanonical scopes if that checkout is incomplete or unreadable.
 _SCHEMA_META_REL = Path("skills") / "memory" / "scripts" / "schema_meta.py"
+# The map rules of the write engine, from the same checkout as the engine.
+_PRINCIPAL_MAP_REL = (Path("skills") / "memory" / "scripts" / "fleet"
+                      / "principal_map.py")
 
 
-def _load_namespace_validator():
+def _load_checkout_function(rel: Path, module_name: str, function: str):
     home = os.environ.get("ZMEM_HOME", "").strip()
     if home:
-        path = Path(home).expanduser() / _SCHEMA_META_REL
+        path = Path(home).expanduser() / rel
     else:
-        path = Path(__file__).resolve().parents[2] / _SCHEMA_META_REL
+        path = Path(__file__).resolve().parents[2] / rel
     try:
-        spec = importlib.util.spec_from_file_location("zmem_schema_meta_auth", path)
+        spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        validator = getattr(mod, "is_valid_namespace", None)
+        validator = getattr(mod, function, None)
         return validator if callable(validator) else None
-    except Exception:  # malformed/unreadable selected validator fails closed
+    except Exception:  # malformed/unreadable: the caller decides for None
         return None
 
 
-_NAMESPACE_VALIDATOR = _load_namespace_validator()
+_NAMESPACE_VALIDATOR = _load_checkout_function(
+    _SCHEMA_META_REL, "zmem_schema_meta_auth", "is_valid_namespace")
+# None: a checkout without the shared rules. The parser below stays complete.
+_MAP_PROBLEMS = _load_checkout_function(
+    _PRINCIPAL_MAP_REL, "zmem_principal_map_auth", "principal_map_problems")
 
 
 class NamespaceDenied(Exception):
@@ -648,6 +655,12 @@ def _parse_principal_map(raw: str, source: str) -> dict:
             )
         entries[digest] = principal
         by_id[pid] = principal
+    if _MAP_PROBLEMS is not None:
+        # The write engine asks the same function for each batch. The hub must
+        # not serve a map with which the engine would refuse every write.
+        problems = _MAP_PROBLEMS(raw, _valid_scope_namespace)[0]
+        if problems:
+            _fail_map(f"{source}: {problems[0]}")
     entries["__by_id__"] = by_id
     return entries
 

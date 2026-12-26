@@ -816,9 +816,10 @@ def _route_read(cmd: str, args: Any) -> None:
     sys.exit(0)
 
 
-# Issue #713: only the hub's ``apply_ops`` tool can empty the op queue. A
-# PostgreSQL hub does not have it. The hub's answer is kept in the queue
-# directory, for this many seconds: it has the tool, it does not, no answer.
+# No write is queued for a hub that answered that it has no ``apply_ops`` tool,
+# for example a PostgreSQL hub: only that tool empties the op queue (issue
+# #713). One hub URL is asked once in this many seconds, and the answer is
+# kept in the queue directory: it has the tool, it does not, no answer.
 _HUB_TOOLS_FILE = "hub-tools.json"
 _HUB_TOOLS_TTL_S = {True: 3600, False: 300, None: 60}
 _HUB_TOOLS_BUDGET_S = 3.0
@@ -840,8 +841,9 @@ def _apply_ops_offered(hello: Any) -> Optional[bool]:
 def _hub_offers_apply_ops() -> Optional[bool]:
     """The cached or fresh answer of this hub; None when it is not known.
 
-    The question has one small time budget, SDK import included. No text of
-    the hub is stored or returned.
+    A question holds the caller for at most ``_HUB_TOOLS_BUDGET_S``, SDK import
+    included. A valid cached answer needs no question. No text of the hub is
+    stored or returned.
     """
     opqueue, transport = _import_fleet()
     env = dict(os.environ)

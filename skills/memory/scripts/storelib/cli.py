@@ -732,8 +732,8 @@ def _cmd_apply_ops(conn, args) -> int:
         try:
             lookup = opslib.principal_lookup_from_env()
         except opslib.PrincipalMapUnavailable as exc:
-            # Issue #712: refuse the whole batch before any op is applied.
-            # Per-op receipts are final, and the client would drop the ops.
+            # Nothing is applied and no op gets a receipt, so the client
+            # keeps every op pending: a receipt is final (issue #712).
             # No path and no parser text: the hub forwards this line.
             print("[zmem] apply-ops: the principal map is not usable now;"
                   " nothing was applied, retry later", file=_sys.stderr)

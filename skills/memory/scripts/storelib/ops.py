@@ -135,9 +135,9 @@ _LegacyPrincipal = LegacyPrincipal
 class PrincipalMapUnavailable(Exception):
     """The configured principal map cannot answer who a principal is.
 
-    This is a temporary state of the file, not a verdict about the caller, so
-    the whole batch must be refused as retryable (issue #712). A per-op
-    refusal is final: the client would drop the ops for good.
+    This is a temporary state of the file, not a verdict about the caller. The
+    whole batch is refused as retryable, and the client keeps every op pending
+    (issue #712). A per-op refusal is final and would lose the ops.
     """
 
     reason = "principal_map_unavailable"
@@ -171,10 +171,9 @@ def principal_lookup_from_env(env=None):
         if not file.is_file():  # opening a pipe or a device could block
             raise PrincipalMapUnavailable
         text = file.read_text(encoding="utf-8")
-        # doctor.py holds the copy of the hub's map rules that the tests pin
-        # to auth.py. Imported here: only a map-mode batch needs it.
-        from doctor import _fleet_principal_map_problems
-        if _fleet_principal_map_problems(text)[0]:
+        # Imported here: only a map-mode batch needs it.
+        from fleet.principal_map import principal_map_problems
+        if principal_map_problems(text)[0]:
             raise PrincipalMapUnavailable
         raw = _json.loads(text)
     except (OSError, ValueError, RecursionError, RuntimeError) as exc:
@@ -699,7 +698,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # hub denies unknown ids on every route; previously only the
             # mutating kinds were denied, leaving add/capture to pass with a
             # vacuous namespace gate (effective=None is always "allowed").
-            # A revoked entry is refused here for the same reason (#712).
+            # A revoked principal is denied for every kind too, as on the hub
+            # (issue #712).
             if _identity_denied(principal, effective):
                 receipts.append(_receipt(op_id, kind, "rejected",
                                          error="unknown_principal"))

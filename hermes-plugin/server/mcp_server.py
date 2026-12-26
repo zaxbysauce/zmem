@@ -4832,10 +4832,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 parsed = json.loads(result["stdout"])
                 receipts = parsed.get("receipts")
                 if parsed.get("reason") == "principal_map_unavailable":
-                    # Issue #712: the engine could not read the token map and
-                    # applied nothing. ``reason``, not ``error``: the client
-                    # turns an ``error`` payload into "empty-pool" and the
-                    # broker's log would hide the cause.
+                    # The engine applied nothing, and the client keeps every
+                    # op pending (issue #712). ``reason``, not ``error``: the
+                    # client reports an ``error`` payload as "empty-pool",
+                    # which would hide the cause in the broker's log.
                     return {"ok": False,
                             "reason": "principal_map_unavailable",
                             "retryable": True}
