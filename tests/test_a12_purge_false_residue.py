@@ -751,7 +751,8 @@ def test_words_of_the_deny_list_are_not_residue():
             # Such a word in any other cell still counts.
             if word == "flagged":
                 target = box.add(word)
-                box.add("an unrelated note", ns=word)
+                kept = box.add("an unrelated note")
+                box.sql("UPDATE memory SET tags=? WHERE id=?", (word, kept))
                 result = box.purge(target)
                 assert result.returncode == 5, result.stderr
 
