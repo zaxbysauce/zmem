@@ -437,9 +437,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the transaction that deletes them. (#710)
 - The id of evidence that `purge` deleted no longer blocks the import of a
   memory with the same id, and a second run no longer treats it as a purged
-  memory. For this, `purged_at` in the deny-list now also says what the id was.
-  Entries from older versions do not say it: a second run can then ask for
-  `--allow-cross-namespace` before it changes a backup. (#710)
+  memory. For this, `purged_at` in the deny-list now also says what the id was,
+  and for a memory it has a hash of its namespace. A second run over a backup
+  needs `--allow-cross-namespace` if the backup holds the row in another
+  namespace than the store had, for example after a rename. Entries from older
+  versions do not say what the id was: a second run can then ask for the flag
+  too before it changes a backup. (#710)
 - `purge` no longer fails because a word of the purged text is part of the
   store's own schema text (the SQL with its comments, or a fixed key), if no
   cell holds that word. It reports the word and does not call the store clean. A

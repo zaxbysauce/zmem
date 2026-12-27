@@ -3001,7 +3001,8 @@ The `kind` of a row in `cross_namespace_rows` says what the flag allows:
 - Without the flag, purge can still do this in any namespace: clear a link to
   the purged row (also its place in an episode), rebuild or delete a belief head
   that has the purged row as a source, delete evidence that only purged rows
-  cite and no episode has, scrub the delivery files, and move an installed
+  cite and no episode has, delete each entity and its aliases that no memory in
+  the store uses any more, scrub the delivery files, and move an installed
   procedure that cites the purged row out of use.
 
 A purge that touches more than one namespace prints them and the ids before it
