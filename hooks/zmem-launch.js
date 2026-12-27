@@ -503,8 +503,8 @@ function appendCheapReadDecision(meta, env = process.env) {
 // is hidden as a whole.
 function maskedNamespace(namespace) {
     try {
-        const { maskSecrets } = require("../deepseek-plugin/mask-secrets.cjs");
-        return maskSecrets(namespace);
+        const { maskNamespace } = require("../deepseek-plugin/mask-secrets.cjs");
+        return maskNamespace(namespace);
     } catch {
         return namespace ? "[REDACTED_SECRET]" : "";
     }

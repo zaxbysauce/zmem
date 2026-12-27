@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1216,6 +1217,28 @@ class NamespaceCacheTest(unittest.TestCase):
         self.assertEqual(
             host.resolve_namespace(repo), "project:github.com/example/repo"
         )
+
+    def test_credential_in_the_remote_is_not_cached(self):
+        """Issue #698: the entry holds the name in plain text."""
+        from storelib.namespace_cache import put_cached_namespace
+
+        token = "ghp_" + "a1B2c3D4e5" * 4
+        repo = self._healthy_repo("token")
+        subprocess.run(
+            ["git", "remote", "set-url", "origin",
+             "https://github.com/example/%s.git" % token],
+            cwd=str(repo), check=True)
+        expected = "project:github.com/example/" + token.lower()
+        # The entry of an older version goes away.
+        put_cached_namespace(self.data_dir, repo, expected, now=time.time())
+        self.assertEqual(
+            len(list((self.data_dir / "namespace-cache").iterdir())), 1)
+        for _start in range(2):
+            self.assertEqual(host.resolve_namespace(repo), expected)
+            self.assertEqual(
+                list((self.data_dir / "namespace-cache").iterdir()), [])
+        self._break_git(repo)
+        self.assertEqual(host.resolve_namespace(repo), "user:global")
 
     def test_error_cache_miss_uses_global(self):
         repo = self._healthy_repo("cold")

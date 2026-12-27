@@ -239,7 +239,7 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
         _ok = False
         _sink = "nothing was stored"
         try:
-            from redaction import has_credential_shape as _credential
+            from redaction import namespace_has_credential as _credential
             _refused = _credential(sys.argv[3])
             if not _refused:
                 with cq.queue_lock(sys.argv[3]) as _acquired:

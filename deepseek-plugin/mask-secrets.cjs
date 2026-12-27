@@ -39,14 +39,28 @@ const RULES = [
     (match, rest) => (rest ? MARK : match)],
 ];
 
+const applyRules = (rules, text) => rules.reduce(
+  (out, [pattern, replacement]) => out.replace(pattern, replacement), text);
+
 // With a limit the text is cut after the mask, because a cut credential can be
 // too short to match.
 function maskSecrets(text, limit = Infinity) {
-  let out = String(text ?? "");
-  for (const [pattern, replacement] of RULES) {
-    out = out.replace(pattern, replacement);
-  }
-  return out.slice(0, limit);
+  return applyRules(RULES, String(text ?? "")).slice(0, limit);
 }
 
-module.exports = { maskSecrets };
+// A port of namespace_has_credential: host.py writes a namespace in lower
+// case, and a remote URL can hold percent codes.
+const NAMESPACE_RULES = RULES.map(([pattern, replacement]) =>
+  [new RegExp(pattern.source, "gi"), replacement]);
+
+function maskNamespace(namespace) {
+  const name = String(namespace ?? "");
+  const masked = applyRules(NAMESPACE_RULES, name);
+  if (masked !== name) return masked;
+  const plain = name.replace(/%([0-7][0-9a-f])/gi,
+    (_match, code) => String.fromCharCode(parseInt(code, 16)));
+  const maskedPlain = applyRules(NAMESPACE_RULES, plain);
+  return maskedPlain !== plain ? maskedPlain : name;
+}
+
+module.exports = { maskSecrets, maskNamespace };

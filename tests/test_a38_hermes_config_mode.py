@@ -147,9 +147,6 @@ def test_local_mode_still_writes():
 def test_retention_refuses_a_credential_namespace():
     body = "a1B2c3D4e5" * 4  # the queue file name writes "ghp_" as "ghp__"
     token_ns = "project:ghp_" + body
-    messages = [{"id": "m-1", "timestamp": "2026-10-01T00:00:00Z",
-                 "role": "user", "isMeta": False,
-                 "content": "remember: use staged deploys"}]
     remote = [(config, {}) for config in REMOTE_CONFIGS] + [
         (None, {"ZMEM_MCP_URL": URL}), (None, {"ZMEM_REMOTE_URL": URL})]
     cases = [(*mode, token_ns, False) for mode in remote] + [
@@ -160,7 +157,7 @@ def test_retention_refuses_a_credential_namespace():
                                   **extra}) as (_module, provider, store):
             provider._namespace = namespace
             case = (config, extra, namespace)
-            answer = provider.on_pre_compress(messages)
+            answer = provider.on_pre_compress(MESSAGES)
             queues = [path.name for path in store.parent.glob("queue/*.json")]
             if filed:
                 assert answer == "Filed 1 retention candidate(s).", (
@@ -169,15 +166,71 @@ def test_retention_refuses_a_credential_namespace():
                 continue
             assert (answer, queues) == ("", []), (case, answer, queues)
             try:
-                provider.on_pre_compress(messages, require_checkpoint=True)
+                provider.on_pre_compress(MESSAGES, require_checkpoint=True)
             except RuntimeError as error:
                 assert body not in str(error), case
+                assert "namespace_secret_like" in str(error), (case, error)
             else:
                 raise AssertionError(("no error for the checkpoint", case))
             found = [path.name for path in store.parent.parent.rglob("*")
                      if body in path.name or path.is_file()
                      and body.encode() in path.read_bytes()]
             assert found == [], (case, found)
+
+
+MESSAGES = [{"id": "m-1", "timestamp": "2026-10-01T00:00:00Z",
+             "role": "user", "isMeta": False,
+             "content": "remember: use staged deploys"}]
+
+
+def test_a_refused_retention_warns_once_per_session():
+    body = "a1B2c3D4e5" * 4
+    with _provider({"url": URL}, ZMEM_CAPTURE="1", ZMEM_AUTO_RETAIN="1") as (
+            module, provider, _store):
+        with mock.patch.object(module.logger, "warning") as warning:
+            for session in ("one", "one", "two"):
+                provider._session_id = session
+                for namespace in ("project:ghp_" + body, "project:plain"):
+                    provider._namespace = namespace
+                    provider.on_pre_compress(MESSAGES)
+        lines = [str(call) for call in warning.call_args_list
+                 if "namespace_secret_like" in str(call)]
+        assert len(lines) == 2, warning.call_args_list
+        assert body not in str(warning.call_args_list)
+
+
+def test_training_capture_refuses_a_credential_of_a_hub_client():
+    body = "a1b2c3d4e5" * 4
+    governance = {"ZMEM_CAPTURE_CONSENT_SCOPE": "local",
+                  "ZMEM_CAPTURE_CONTENT_LICENSE": "internal",
+                  "ZMEM_CAPTURE_REDACTION_POLICY_VERSION": "1"}
+    for config, name, stored in (
+            ({"url": URL}, "project:ghp_" + body, False),
+            ({"url": URL}, "project:plain-" + body[:20], True),
+            (None, "project:ghp_" + body, True)):  # local mode is unchanged
+        with _provider(config, ZMEM_CAPTURE="1", **governance) as (
+                _module, provider, store):
+            provider._namespace = name
+            provider.sync_turn("use bun", "done", session_id="parent-701")
+            found = [path.name for path in store.parent.rglob("*")
+                     if path.is_file() and body[:20].encode() in path.read_bytes()]
+            assert bool(found) is stored, (config, name[:12], found)
+
+
+def test_an_old_store_still_captures():
+    """An older store.py exits 2 for an unknown flag, so there is none."""
+    for config in ({"url": URL}, None):
+        with _provider(config, ZMEM_CAPTURE="1") as (_module, provider, store):
+            home = store.parent.parent / "old"
+            scripts = home / "skills" / "memory" / "scripts"
+            scripts.mkdir(parents=True)
+            shutil.copy(REPO_ROOT / "tests/fixtures/hermes/old_store.py",
+                        scripts / "store.py")
+            provider._namespace = "project:plain"
+            with mock.patch.dict(os.environ, {"ZMEM_HOME": str(home)}):
+                answer = provider.on_pre_compress(
+                    MESSAGES, require_checkpoint=True)
+            assert answer == "Filed 1 retention candidate(s).", (config, answer)
 
 
 def _main():

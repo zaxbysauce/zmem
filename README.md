@@ -1226,8 +1226,9 @@ corrections ("No, use X") into the remote box's own sidecar queue
 (`~/.zmem/queue/` on that box) for review by the closeout skill there —
 hooks never write the store over MCP. Corrections use the same namespace
 chain as the prefetch (`ZMEM_MCP_NAMESPACE` → `ZMEM_NAMESPACE` →
-`user:global`). A namespace that looks like a credential is refused with one
-stderr line (`namespace_secret_like`). `ZMEM_HERMES_CORRECTIONS=0` disables.
+`user:global`). In remote or MCP mode a namespace that looks like a credential is
+refused with one stderr line (`namespace_secret_like`).
+`ZMEM_HERMES_CORRECTIONS=0` disables.
 
 
 #### Hermes adapter env vars

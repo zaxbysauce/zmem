@@ -12,11 +12,13 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,8 @@ LAUNCHER = REPO_ROOT / "hooks" / "zmem-launch.js"
 DEEPSEEK_ENTRY = REPO_ROOT / "hooks" / "lib" / "zmem-capture-entry.py"
 RETAIN_DRIVER = REPO_ROOT / "hooks" / "lib" / "zmem-retain-process.py"
 HERMES_HOOK = REPO_ROOT / "hermes-plugin" / "hooks" / "zmem-hermes-reflect.py"
+TRAINING_ENTRY = REPO_ROOT / "hooks" / "lib" / "zmem-training-capture.py"
+OLD_STORE = REPO_ROOT / "tests" / "fixtures" / "hermes" / "old_store.py"
 
 _SCRATCH = Path(tempfile.mkdtemp(prefix="zmem-698-"))
 atexit.register(shutil.rmtree, _SCRATCH, True)
@@ -45,6 +49,12 @@ REMEMBER = "remember: always run the linter before you push a branch"
 # The queue file name writes "ghp_" as "ghp__", so look for the body alone.
 TOKEN_BODY = "a1B2c3D4e5" * 4
 TOKEN_NS = "project:ghp_" + TOKEN_BODY
+# These have capital letters, which a resolved namespace does not.
+AKIA = "AKIA" + "A1B2C3D4" * 2
+JWT = "eyJ" + "a1B2c3D4e5" * 4 + "." + "Z9y8X7w6V5"
+GOVERNANCE = {"ZMEM_CAPTURE_CONSENT_SCOPE": "local",
+              "ZMEM_CAPTURE_CONTENT_LICENSE": "internal",
+              "ZMEM_CAPTURE_REDACTION_POLICY_VERSION": "1"}
 
 
 def _bash():
@@ -77,14 +87,14 @@ def _run_hook(env, prompt):
     return done.stdout + done.stderr
 
 
-def _run_launcher(env, prompt, cwd):
+def _run_launcher(env, prompt, cwd, hook="capture-correction", **payload):
     """The registered hook command, as a host runs it."""
     node = shutil.which("node")
     assert node, "no node available to run the launcher"
     done = subprocess.run(
-        [node, str(LAUNCHER), "capture-correction"],
+        [node, str(LAUNCHER), hook],
         input=json.dumps({"prompt": prompt, "session_id": SESSION,
-                          "cwd": str(cwd)}),
+                          "cwd": str(cwd), **payload}),
         capture_output=True, text=True, encoding="utf-8",
         env=dict(env, ZMEM_BASH_PATH=_bash()), cwd=str(cwd), timeout=120)
     assert done.returncode == 0, done.stderr
@@ -116,6 +126,20 @@ def _traces(root, value):
                    if value in path.name} | set(_files_with(root, value)))
 
 
+def _traces_any_case(root, value):
+    """``_traces`` for a value that host.py can write in lower case."""
+    value, found = value.lower(), []
+    for path in root.rglob("*"):
+        name = path.relative_to(root).as_posix()
+        try:
+            data = path.read_bytes() if path.is_file() else b""
+        except FileNotFoundError:  # a temporary file of a detached child
+            continue
+        if value in name.lower() or value.encode() in data.lower():
+            found.append(name)
+    return found
+
+
 def _retained(client):
     """The messages in every local review queue."""
     return [item["message"] for path in client.glob("queue/*.json")
@@ -131,7 +155,7 @@ _NO_CHECK = (
     "import runpy, sys\n"
     "sys.path.insert(0, sys.argv[1])\n"
     "import redaction\n"
-    "del redaction.has_credential_shape\n"
+    "del redaction.namespace_has_credential\n"
     "sys.argv = sys.argv[2:]\n"
     "runpy.run_path(sys.argv[0], run_name='__main__')\n")
 
@@ -576,7 +600,7 @@ def test_correction_hook_fallback_does_not_store_a_credential():
     assert _retained(client) == [] and _traces(client, TOKEN_BODY) == []
     # Without the check no name is safe to store.
     with (scripts / "redaction.py").open("a", encoding="utf-8") as handle:
-        handle.write("\n\ndel has_credential_shape\n")
+        handle.write("\n\ndel namespace_has_credential\n")
     client, output = run(NS)
     assert "correction was not captured" in output, output
     assert _retained(client) == [], output
@@ -783,7 +807,7 @@ def test_deepseek_mask_covers_the_shapes_that_the_queue_refuses():
     assert not any(has_credential_shape(name) for name in plain)
 
 
-def _mask(texts):
+def _mask(texts, function="maskSecrets"):
     node = shutil.which("node")
     assert node, "no node available to run the mask"
     done = subprocess.run(
@@ -791,12 +815,147 @@ def _mask(texts):
          "const m = await import(process.argv[1]);"
          "const {readFileSync} = await import('node:fs');"
          "console.log(JSON.stringify("
-         "JSON.parse(readFileSync(0, 'utf8')).map((t) => m.maskSecrets(t))));",
+         "JSON.parse(readFileSync(0, 'utf8')).map((t) => m.%s(t))));" % function,
          (REPO_ROOT / "deepseek-plugin/state.mjs").as_uri()],
         input=json.dumps(texts), capture_output=True, text=True,
         encoding="utf-8", timeout=20)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
+
+
+def test_a_namespace_is_checked_in_any_case():
+    from redaction import (
+        has_credential_shape, namespace_has_credential, redact_training_text)
+    run = "a1B2c3D4e5"
+    tokens = ["ghp_" + run * 4, "github_pat_" + run * 3, "xoxb-" + run * 2,
+              "sk-ant-" + run * 3, "sk-" + run * 3, AKIA,
+              "AIza" + run * 3 + "a1B2c", JWT]
+    names = []
+    for token in tokens:
+        for form in (token, token.lower(), token.upper(),
+                     token.replace("_", "%5F"), token.lower().replace("_", "%5f")):
+            names += ["project:github.com/acme/" + form, "project:c:/work/" + form]
+    assert [name for name in names if not namespace_has_credential(name)] == []
+    for name, masked in zip(names, _mask(names, "maskNamespace")):
+        assert "[REDACTED_SECRET]" in masked, (name, masked)
+        assert run.lower() not in masked.lower(), (name, masked)
+        assert AKIA[4:].lower() not in masked.lower(), (name, masked)
+    # Ordinary names, some with the start of a token.
+    plain = ["", "user:global", NS, "project:c:/work/alpha",
+             "project:github.com/akiabara/akia-booking-platform",
+             "project:github.com/acme/akia" + "a" * 15,
+             "project:github.com/acme/akia" + "a" * 17,
+             "project:github.com/acme/aiza-customer-dashboard",
+             "project:github.com/eyjafjallajokull/eyjolfur.github.io",
+             "project:github.com/acme/ghp_import",
+             "project:github.com/acme/100%25-coverage",
+             "project:git.example.test/" + "a1b2c3d4" * 5]
+    assert [name for name in plain if namespace_has_credential(name)] == []
+    assert _mask(plain, "maskNamespace") == plain
+    # In a text the real case still decides.
+    for token in (AKIA.lower(), JWT.lower()):
+        assert not has_credential_shape("see " + token), token
+    assert redact_training_text("see " + AKIA.lower()) == (
+        "see " + AKIA.lower(), 0)
+
+
+def test_launcher_refuses_a_token_in_the_git_remote():
+    """The namespace comes from the resolver, not from ZMEM_NAMESPACE."""
+    def session(name, repository):
+        client, _hub_dir = _case(name)
+        env = _client_env(client, ZMEM_AUTO_RETAIN="1", **GOVERNANCE)
+        del env["ZMEM_NAMESPACE"]
+        project = _project(client.parent)
+        subprocess.run(
+            ["git", "-C", str(project), "remote", "add", "origin",
+             "https://github.com/acme/%s.git" % repository],
+            check=True, timeout=60)
+        transcript = client.parent / "transcript.jsonl"
+        transcript.write_text(json.dumps({
+            "type": "user", "uuid": "u-1", "timestamp": "2026-10-01T00:00:00Z",
+            "message": {"role": "user", "content": REMEMBER}}) + "\n",
+            encoding="utf-8")
+        output = ""
+        for hook in ("session-start", "recall", "capture-correction",
+                     "session-end"):
+            answer = _run_launcher(env, PLAIN, project, hook,
+                                   transcript_path=str(transcript))
+            output += answer if hook == "capture-correction" else ""
+        return client, env, output
+
+    for token in ("ghp_" + TOKEN_BODY, AKIA, JWT):
+        client, env, output = session("remote-token", token)
+        body = re.split("ghp_|AKIA|eyJ", token)[1].split(".")[0]
+        assert "looks like a credential" in output, (token[:4], output)
+        assert body.lower() not in output.lower(), output
+        assert _queued(env) == [] and _retained(client) == [], token[:4]
+        # The driver of the session end, without the limit of that hook.
+        answer, _error = _run_driver(
+            env, "project:github.com/acme/" + token.lower())
+        assert answer["reason"] == "namespace_secret_like", answer
+        time.sleep(2)  # the launcher starts some children detached
+        found = _traces_any_case(client, body)
+        assert found == [], (token[:4], found)
+    # Control: the same session with an ordinary name does write.
+    client, env, _output = session("remote-plain", "Plain-Name")
+    expected = "project:github.com/acme/plain-name"
+    assert [entry["args"]["namespace"] for entry in _queued(env)] == [expected]
+    assert any(name.startswith("namespace-cache/")
+               for name in _traces_any_case(client, "acme/plain-name"))
+
+
+def _training(env, action, namespace, **extra):
+    return _run_python(env, [TRAINING_ENTRY, "--action", action], json.dumps({
+        "host": "claude", "session_id": SESSION, "namespace": namespace,
+        "task_id": "task-1", "turn_id": "turn-1", "prompt": PLAIN, **extra}))
+
+
+def test_training_capture_refuses_a_credential_of_a_hub_client():
+    for remote, extra, namespace, stored in (
+            (True, {}, TOKEN_NS.lower(), False),
+            (True, {}, "project:" + AKIA.lower(), False),
+            (False, {"remote": True}, TOKEN_NS, False),
+            (True, {}, NS, True),
+            (False, {}, TOKEN_NS, True)):  # local mode keeps its behavior
+        client, _hub_dir = _case("training")
+        env = _client_env(client, **GOVERNANCE)
+        env = env if remote else _local(env)
+        case = (remote, extra, namespace[:12])
+        for action in ("start", "start_standalone", "observe", "snapshot"):
+            done = _training(env, action, namespace, rendered="x", **extra)
+            answer = json.loads(done.stdout)
+            if not stored:
+                assert answer == {"error": "namespace_secret_like"}, (
+                    case, action, answer)
+                assert "namespace_secret_like" in done.stderr, done.stderr
+            elif action == "start":
+                assert answer.get("capture_id"), (case, answer, done.stderr)
+        body = namespace.rpartition("_")[2].replace("project:akia", "")
+        assert bool(_traces_any_case(client, body)) is stored, case
+        # The end of a session still clears the captures of an older version.
+        done = _training(env, "clear", namespace, **extra)
+        assert json.loads(done.stdout) == {}, (case, done.stdout)
+
+
+def test_new_hermes_hook_captures_with_an_old_store():
+    """An older store.py exits 2 for an unknown flag, so there is none."""
+    client, _hub_dir = _case("old-store")
+    root = client.parent / "old"
+    scripts = root / "skills" / "memory" / "scripts"
+    hooks = root / "hermes-plugin" / "hooks"
+    scripts.mkdir(parents=True)
+    hooks.mkdir(parents=True)
+    shutil.copy(OLD_STORE, scripts / "store.py")
+    shutil.copy(HERMES_HOOK, hooks)
+    env = dict(_local(_client_env(client)), ZMEM_AUTO_RETAIN="1",
+               ZMEM_MCP_URL="http://127.0.0.1:9/mcp", ZMEM_INJECT="0",
+               ZMEM_MCP_TIMEOUT="30")
+    done = _run_python(env, [hooks / HERMES_HOOK.name], json.dumps(
+        {"session_id": SESSION, "user_message": PLAIN}))
+    assert done.returncode == 0, done.stderr
+    assert "retain:" not in done.stderr, done.stderr
+    log = (client / "old-store.log").read_text(encoding="utf-8")
+    assert log.split() == ["retain-adapt", "retain", "hermes-reflect"], log
 
 
 def test_deepseek_mask_removes_the_whole_value():

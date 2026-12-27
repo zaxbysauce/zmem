@@ -210,15 +210,16 @@ def _is_unknown_project(namespace: str) -> bool:
             or os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
 
 
-def _remote_flag() -> list[str]:
-    """``--remote`` for a ``store.py`` child when MCP mode is selected here.
+def _capture_env() -> dict[str, str] | None:
+    """The environment of a capture child, None for the inherited one.
 
-    The child sees ZMEM_REMOTE_URL itself, but not these two variables. With
-    the flag it refuses a namespace that holds a credential (issue #698)."""
+    In MCP mode it tells ``store.py`` that captures belong to a hub, so that
+    it refuses a namespace that holds a credential (issue #698). A variable
+    and not a flag: an older ``store.py`` ignores it and still captures."""
     if (os.environ.get("ZMEM_MCP_URL", "").strip()
             or os.environ.get("ZMEM_HERMES_MODE", "").strip().lower() == "mcp"):
-        return ["--remote"]
-    return []
+        return {**os.environ, "ZMEM_CAPTURE_REMOTE": "1"}
+    return None
 
 
 def _run_hermes_reflect(payload: dict) -> dict:
@@ -231,13 +232,12 @@ def _run_hermes_reflect(payload: dict) -> dict:
     scripts = _scripts_dir()
     if scripts is None:
         return {}
-    cmd = [sys.executable, str(scripts / "store.py"), "hermes-reflect", "--json",
-           *_remote_flag()]
+    cmd = [sys.executable, str(scripts / "store.py"), "hermes-reflect", "--json"]
     timeout_s = _clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", ""))
     try:
         r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True,
                            text=True, timeout=timeout_s, encoding="utf-8",
-                           errors="replace")
+                           errors="replace", env=_capture_env())
     except (subprocess.TimeoutExpired, OSError):
         return {}
     if "namespace_secret_like" in (r.stderr or ""):
@@ -578,9 +578,9 @@ def _retain_compatibility_payload(
         retain = subprocess.run(
             [sys.executable, str(store_py), "retain", "--input", "-",
              "--namespace", namespace, "--session", session_id,
-             "--host", "hermes-compat", *_remote_flag()],
+             "--host", "hermes-compat"],
             input=adapt.stdout, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", env=_capture_env(),
             timeout=_clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", "")),
             check=False,
         )

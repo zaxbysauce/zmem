@@ -386,17 +386,30 @@ Disclosed divergences from the local path (all deliberate):
   `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
   the hub refuses them as before. The hub stores the namespace exactly
   as the client named it. When a namespace looks like a credential, the op
-  queue refuses the write: it is not queued or sent. The automatic producers of
-  the local review queue follow the same rule in remote mode: auto-retain, the
-  Hermes live correction capture, and the fallback of the correction hook. They
-  store nothing and give the reason `namespace_secret_like`, which is a message
-  in the hook. The two Hermes producers also do this in MCP mode; the compat
-  hook knows that mode from `ZMEM_MCP_URL` or `ZMEM_HERMES_MODE=mcp`, not from
-  the config file of the provider. The rule does not cover local mode, the
-  manual commands (`queue-add` in remote mode, also `mine-history --queue` in a
-  shell without `ZMEM_REMOTE_URL`), the knowledge delivery queue, or a write
-  that goes directly to the hub (the Hermes provider and OpenCode tools): these
-  keep or send the name as it is. The DeepSeek state file and the
+  queue refuses the write: it is not queued or sent. Upper and lower case count
+  the same, because a name from a git remote or a folder is in lower case. In
+  remote mode these automatic producers follow the same rule, and none of them
+  keeps the name on this machine: auto-retain, the Hermes live correction
+  capture, the fallback of the correction hook, and the training capture (which
+  records names only with the three `ZMEM_CAPTURE_*` consent settings). They store
+  nothing and give the reason `namespace_secret_like`: a message in the
+  correction hook, a stderr line in the Hermes hook, one warning per session and
+  the text of the checkpoint error in the Hermes provider. The training capture
+  gives it only to its caller. The Hermes producers also do this in MCP mode;
+  the compat hook knows that mode from `ZMEM_MCP_URL` or
+  `ZMEM_HERMES_MODE=mcp`, not from the config file of the provider. An older
+  `store.py` below a newer Hermes plugin captures as before, without this
+  refusal in MCP mode. The namespace cache never holds such a name, also in
+  local mode; after a git failure the name is then `user:global`.
+  The rule does not cover:
+  - local mode;
+  - the manual commands: `queue-add` in remote mode, also
+    `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
+  - the knowledge delivery queue;
+  - calls that go directly to the hub: recall, the failure reports at Stop, and
+    the Hermes provider and OpenCode tools. They send the name as it is.
+
+  The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
   name can have that shape too (`sk-` and 20 or more characters). The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session

@@ -433,8 +433,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   Project names arrive unchanged, and a name that looks like a credential is refused with a message.
   In remote mode auto-retain and the Hermes correction capture refuse such a name too
   (`namespace_secret_like`), and a Hermes checkpoint that must be saved then raises.
-  When the queue for the hub fails, the correction hook does not keep such a name in
-  its local copy.
+  The training capture refuses it too, the local copy that the correction hook keeps
+  when the queue for the hub fails never holds it, and the namespace cache no longer
+  records it. Such a name is found in upper and in lower case.
+  Update the Hermes plugin and the zmem checkout in any order: an older `store.py`
+  captures as before, but does not refuse such a name in MCP mode.
   Failure reports with a regular expression or a relative path are kept, while
   a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
   token is reported as `authorization_denied`, and Hermes remote mode from the

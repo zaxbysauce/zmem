@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
+from urllib.parse import unquote
 
 
 REDACTED_SECRET = "[REDACTED_SECRET]"
@@ -533,6 +534,29 @@ def has_credential_shape(text: str) -> bool:
     return any(pattern.search(text or "") for pattern in
                SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
                + SECRET_REFUSAL_PATTERNS)
+
+
+# host.py writes a namespace from a git remote or a folder in lower case, so
+# the exact case of a token is gone (issue #698). These copies are for a
+# namespace only: in text, "akia" and "eyj" need their real case.
+_NAMESPACE_CREDENTIAL_PATTERNS = [
+    re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
+    for pattern in SECRET_CREDENTIAL_PATTERNS
+    if isinstance(pattern, re.Pattern)]
+
+
+def namespace_has_credential(namespace: str) -> bool:
+    """``has_credential_shape`` for a namespace, in any case.
+
+    A remote URL can write a token with percent codes ("ghp%5F"), so the
+    decoded name counts too.
+    """
+    name = namespace or ""
+    return any(
+        has_credential_shape(form)
+        or any(pattern.search(form)
+               for pattern in _NAMESPACE_CREDENTIAL_PATTERNS)
+        for form in {name, unquote(name)})
 
 
 def is_hex_session_ref(value: str) -> bool:

@@ -298,24 +298,8 @@ def _hermes_failure_carrier(value: object, *, max_depth: int = 6,
     return visit(value, 0)
 
 
-def _remote_namespace_refused(namespace: str, remote: bool = False) -> bool:
-    """True when remote mode must not keep ``namespace`` in the review queue.
-
-    Remote capture refuses a namespace that holds a credential
-    (fleet/opqueue.py). The queue would keep it here, in a file name and in
-    each item (issue #698). ``remote`` is the ``--remote`` flag of a caller
-    that writes to a hub although ZMEM_REMOTE_URL is not set. An error means
-    that the check did not run: the caller must then queue nothing."""
-    from storelib import remote_gate
-    if not (remote or remote_gate.is_remote_mode()):
-        return False
-    from redaction import has_credential_shape
-    return has_credential_shape(namespace)
-
-
 def _hermes_capture_correction(namespace: str, session_id: str,
-                               user_message: str, data_dir: str,
-                               remote: bool = False) -> bool:
+                               user_message: str, data_dir: str) -> bool:
     """Classify and queue the current user turn with the SAME
     corrections/correction_queue modules every other host's capture hook
     uses (host="hermes"); dedup via the hashed ``.corr`` sidecar. Returns
@@ -347,7 +331,8 @@ def _hermes_capture_correction(namespace: str, session_id: str,
         item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
         if not item_type:
             return False
-        if _remote_namespace_refused(namespace, remote):
+        from capture_quality import remote_namespace_refused
+        if remote_namespace_refused(namespace):
             print("[zmem] hermes: namespace_secret_like; nothing was queued, "
                   "use another project name", file=sys.stderr)
             return False
@@ -1333,7 +1318,7 @@ def _cmd_ops_flush(conn, args) -> int:
          "expired_total": expired_total}) + chr(10))
     return 0 if ok else 1
 
-def cmd_hermes_reflect(*, payload: object, remote: bool = False) -> int:
+def cmd_hermes_reflect(*, payload: object) -> int:
     """Capture one Hermes payload and return one prepare result as JSON.
 
     This is intentionally the sole production call site of
@@ -1357,8 +1342,7 @@ def cmd_hermes_reflect(*, payload: object, remote: bool = False) -> int:
         return 1
     try:
         correction_captured = _hermes_capture_correction(
-            namespace, session_id, user_message, os.path.dirname(STORE_PATH),
-            remote=remote)
+            namespace, session_id, user_message, os.path.dirname(STORE_PATH))
         result = _hermes_prepare(namespace=namespace, session_id=session_id)
         result["correction_captured"] = bool(correction_captured)
         _emit(result)
@@ -6017,10 +6001,6 @@ def main():
     p_retain.add_argument("--dry-run", dest="dry_run", action="store_true",
                           default=False,
                           help="classify without writing the review queue")
-    p_retain.add_argument("--remote", dest="remote", action="store_true",
-                          default=False,
-                          help="the caller writes to a hub although "
-                               "ZMEM_REMOTE_URL is not set (Hermes MCP mode)")
 
     p_retain_adapt = _add_parser(
         "retain-adapt",
@@ -6066,9 +6046,6 @@ def main():
         "hermes-reflect", help=argparse.SUPPRESS)
     p_hermes_reflect.add_argument("--json", dest="json", action="store_true",
                                   default=False, help=argparse.SUPPRESS)
-    p_hermes_reflect.add_argument("--remote", dest="remote",
-                                  action="store_true", default=False,
-                                  help=argparse.SUPPRESS)
 
     p_hermes_ctx = _add_parser(
         "hermes-context",
@@ -7639,7 +7616,8 @@ def main():
                 _retain_result(0, True)
                 sys.exit(0)
             # An error in the check ends in the handler below.
-            if _remote_namespace_refused(args.namespace, args.remote):
+            from capture_quality import remote_namespace_refused
+            if remote_namespace_refused(args.namespace):
                 _retain_err("[zmem] retain: namespace_secret_like; nothing "
                             "was queued, use another project name\n")
                 _retain_result(0, False, "namespace_secret_like")
@@ -7721,7 +7699,7 @@ def main():
             payload = json.loads(sys.stdin.read())
         except (json.JSONDecodeError, OSError, ValueError):
             payload = None
-        sys.exit(cmd_hermes_reflect(payload=payload, remote=args.remote))
+        sys.exit(cmd_hermes_reflect(payload=payload))
 
     # Hermes post-output bridge: do not move it below connect()/migration.
     # It must never create a missing store when acknowledging or committing a

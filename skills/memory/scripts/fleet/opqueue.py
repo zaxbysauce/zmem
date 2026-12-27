@@ -405,8 +405,8 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
 def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
-    from redaction import has_credential_shape
-    return has_credential_shape(str(args.get("namespace") or ""))
+    from redaction import namespace_has_credential
+    return namespace_has_credential(str(args.get("namespace") or ""))
 
 
 def enqueue(principal: str, op: str, args: Mapping[str, Any],

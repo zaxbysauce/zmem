@@ -15,7 +15,7 @@ import { noteCaptureRefusal, noteRegistryFailure, noteRetainFailure }
   from "./diagnostics.mjs";
 import { classifyUserCorrection, classifyToolOutcome, ownSessionEvents,
   runRetention } from "./capture.mjs";
-import { CAPS, boundReceipts, boundCaptureQueue, maskSecrets }
+import { CAPS, boundReceipts, boundCaptureQueue, maskNamespace, maskSecrets }
   from "./state.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
@@ -107,8 +107,8 @@ export function plugin(ctx, config = {}) {
       // answer comes after the first write here, or never (capture off). So
       // every string is masked on its way to disk (issue #698).
       fs.writeFileSync(statePath(), JSON.stringify(state,
-        (_key, value) =>
-          typeof value === "string" ? maskSecrets(value) : value, 1));
+        (key, value) => typeof value !== "string" ? value
+          : key === "namespace" ? maskNamespace(value) : maskSecrets(value), 1));
     } catch { /* fail-open observability */ }
   };
   const recordCaptureSuccess = (result) => {

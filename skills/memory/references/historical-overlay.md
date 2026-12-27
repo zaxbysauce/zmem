@@ -3060,8 +3060,7 @@ enum, so an accepted note needs no type conversion when it is promoted.
 ### retain / retain-adapt — evidence-gated automatic retention (issue #177, default off)
 ```
 <interpreter> <store.py> retain [--input PATH|-] --namespace NS --session ID \
-  --host claude|codex|zcode|hermes-provider|hermes-compat [--dry-run] \
-  [--remote]
+  --host claude|codex|zcode|hermes-provider|hermes-compat [--dry-run]
 <interpreter> <store.py> retain-adapt --input PATH|- --namespace NS \
   --session ID --host claude|codex|zcode|hermes-provider|hermes-compat
 ```
@@ -3131,8 +3130,9 @@ configured `ZMEM_NAMESPACE=user:global` files to the global queue only when the
 project is unknown, because a known project replaces it. The Hermes provider is
 different: its auto-retain files to the documented `user:global` default.
 
-In remote mode (`ZMEM_REMOTE_URL`, or `--remote`, which the Hermes lanes pass in
-MCP mode) a namespace that looks like a credential is refused: nothing is
+In remote mode (`ZMEM_REMOTE_URL`, or `ZMEM_CAPTURE_REMOTE=1`, which the Hermes
+lanes set for the child in MCP mode; an older `store.py` ignores it) a namespace
+that looks like a credential, in any case, is refused: nothing is
 queued, and `retain` answers `"ok":false` with
 `"reason":"namespace_secret_like"`. A required Hermes checkpoint then raises.
 
