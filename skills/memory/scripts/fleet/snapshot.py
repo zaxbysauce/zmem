@@ -1385,7 +1385,7 @@ def _serve_offline_read(env: dict[str, str], *, query: str,
         return None, state
     try:
         from storelib.inject import (  # noqa: PLC0415 - lazy by design
-            inject_token_budget, select_and_budget_for_injection)
+            estimate_tokens, inject_token_budget, select_and_budget_for_injection)
         envelope = select_and_budget_for_injection(
             conn, query=query, namespace=namespace, moment=moment,
             session_id=session_id, lane=lane, limit=limit,
@@ -1401,6 +1401,8 @@ def _serve_offline_read(env: dict[str, str], *, query: str,
     rendered = envelope.get("rendered")
     if isinstance(rendered, str) and rendered:
         envelope["rendered"] = label + "\n" + rendered
+        # The label is delivered too, so it counts (issue #722).
+        envelope["tokens_used"] = estimate_tokens(envelope["rendered"])
     context = envelope.get("context")
     if isinstance(context, str) and context:
         envelope["context"] = label + "\n" + context

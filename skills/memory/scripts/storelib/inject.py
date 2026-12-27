@@ -3137,13 +3137,6 @@ def select_and_budget_for_injection(
                 delivered_page_sources.update(row.get("represented_ids") or row.get("source_ids") or [])
         if delivered_page_sources:
             rows = [row for row in rows if row.get("type") == "page" or row.get("id") not in delivered_page_sources]
-        if page_rows_pre or local_admission:
-            # Match recall.py's envelope metric: row content only.  The
-            # separate ``budget_admission`` field carries full fence costs.
-            parsed["tokens_used"] = sum(
-                estimate_tokens(row.get("content", "") or "")
-                for row in rows if isinstance(row, dict)
-            )
         secret_withheld_count = len(withheld_rows)
         excluded = [rid for rid in exclusions if rid in candidate_ids]
         if any((row.get("type") == "page" or row.get("_obligation_preview")
@@ -3300,7 +3293,8 @@ def select_and_budget_for_injection(
         envelope = build_injection_envelope(
             rows, omitted=parsed.get("omitted", 0), reason=reason,
             excluded=excluded, candidate_ids=candidate_ids,
-            tokens_used=parsed.get("tokens_used", 0), tokens_budget=budget,
+            # Issue #722: the size of the text that is delivered, tags included.
+            tokens_used=estimate_tokens(rendered), tokens_budget=budget,
             budget_dropped=budget_counters.get("budget_dropped", 0),
             budget_admission=budget_counters.get("budget_admission", 0),
             budget_truncated=budget_counters.get("budget_truncated", 0),

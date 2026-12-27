@@ -16,6 +16,7 @@ import sys
 import time
 import uuid
 import glob
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -295,7 +296,7 @@ def _failures_from_transcript(path: str, text: str | None = None):
         except OSError:
             return [], []
     else:
-        raw_lines = [ln for ln in text.splitlines() if ln.strip()]
+        raw_lines = [ln for ln in text.split("\n") if ln.strip()]
 
     records = []
     for ln in raw_lines:
@@ -891,10 +892,10 @@ def _user_messages_from_jsonl_text(text: str) -> list[str]:
     except Exception:
         return []
     messages: list[str] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):
         try:
             entry = json.loads(line)
-        except (TypeError, ValueError, json.JSONDecodeError):
+        except (TypeError, ValueError, RecursionError):
             continue
         if not isinstance(entry, dict) or entry.get("type") != "user" \
                 or entry.get("isMeta"):
@@ -964,7 +965,8 @@ def _redact_error_pattern_samples(error_patterns) -> None:
             e["secret_warning"] = True
         e["sample_errors"] = out
 
-def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None) -> int:
+def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None,
+                 refused: list | None = None) -> int:
     """Append mined candidates to the #47 sidecar review queue (source
     'history-mine') under the canonical namespace of the box's current
     project. Idempotent: an item whose dedup_key already exists is skipped so a
@@ -1004,7 +1006,10 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
     added = 0
     failed = 0
     harvest_skipped = 0
-    for it in items:
+    # build_mined_items keeps this order, so an item maps back to its row.
+    rows = list(report.get("corrections", [])) + list(
+        report.get("error_patterns", []))
+    for row, it in zip(rows, items):
         key = it.get("dedup_key")
         if key in existing_keys:
             continue
@@ -1026,9 +1031,13 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
                 existing_keys.add(key)
             else:
                 failed += 1
+                if refused is not None:
+                    refused.append(row)
                 print("[zmem] mine-history: candidate %s not admitted; retry after queue space is available" % it.get("id"), file=sys.stderr)
         except Exception:
             failed += 1
+            if refused is not None:
+                refused.append(row)
             print("[zmem] mine-history: candidate %s not admitted; retry" % it.get("id"), file=sys.stderr)
     already = len(items) - added - failed - harvest_skipped
     summary = ("[zmem] mine-history: queued %d candidate(s) to %s (source=history-mine); "
@@ -1050,6 +1059,22 @@ def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None
 # write authority. NEVER raw_memories.md; never full transcripts.
 # ---------------------------------------------------------------------------
 
+def _warn_no_turns(source: str, stats: dict) -> None:
+    """Issue #730: "nothing readable" must not look like "nothing found"."""
+    if stats["files_seen"] and not stats["turns_parsed"]:
+        print("[zmem] mine-history: warning: no turns could be read from %d "
+              "%s file(s); nothing was mined from them"
+              % (stats["files_seen"], source), file=sys.stderr)
+
+
+def _yield_line(stats: dict) -> str:
+    return "  " + " ".join("%s=%d" % item for item in stats.items())
+
+
+def _new_yield(files_seen: int = 0) -> dict:
+    return {"files_seen": files_seen, "turns_parsed": 0, "lines_skipped": 0}
+
+
 _CODEX_SECTIONS = {
     "user preferences": "preference",
     "reusable knowledge": "lesson",
@@ -1057,7 +1082,8 @@ _CODEX_SECTIONS = {
 }
 
 
-def _mine_codex_candidates(memory_path: str) -> list[dict]:
+def _mine_codex_candidates(memory_path: str,
+                           stats: dict | None = None) -> list[dict]:
     """Parse Codex MEMORY.md sections into review candidates.
 
     Reads ONLY the curated sections (User preferences / Reusable knowledge /
@@ -1073,6 +1099,8 @@ def _mine_codex_candidates(memory_path: str) -> list[dict]:
     if not p.is_file():
         raise FileNotFoundError(str(p))
     text = p.read_text(encoding="utf-8", errors="replace")
+    stats = _new_yield() if stats is None else stats
+    stats["files_seen"] += 1
     candidates: list[dict] = []
     section_type: str | None = None
     for line in text.splitlines():
@@ -1081,6 +1109,8 @@ def _mine_codex_candidates(memory_path: str) -> list[dict]:
             header = stripped.lstrip("#").strip().lower()
             section_type = _CODEX_SECTIONS.get(header)
             continue
+        if stripped.startswith(("-", "*")):
+            stats["turns_parsed" if section_type else "lines_skipped"] += 1
         if section_type and stripped.startswith(("-", "*")):
             message = stripped.lstrip("-*").strip()
             if len(message) >= 5:
@@ -1099,7 +1129,8 @@ _HERMES_MAX_SESSION_FILES = 50
 _HERMES_MAX_FILE_BYTES = 8 * 1024 * 1024
 
 
-def _mine_hermes_candidates(sessions_dir: str) -> list[dict]:
+def _mine_hermes_candidates(sessions_dir: str,
+                            stats: dict | None = None) -> list[dict]:
     """Mine user turns from Hermes session JSONL transcripts into review
     candidates (corrections + explicit preferences via the SAME
     corrections.detect_patterns rules the live hook uses). Read-only;
@@ -1109,9 +1140,11 @@ def _mine_hermes_candidates(sessions_dir: str) -> list[dict]:
     root = Path(sessions_dir).expanduser()
     if not root.is_dir():
         raise FileNotFoundError(str(root))
+    stats = _new_yield() if stats is None else stats
+    found = [p for p in root.rglob("*.jsonl") if p.is_file()]
+    stats["files_seen"] += len(found)
     files = sorted(
-        (p for p in root.rglob("*.jsonl") if p.is_file()
-         and p.stat().st_size <= _HERMES_MAX_FILE_BYTES),
+        (p for p in found if p.stat().st_size <= _HERMES_MAX_FILE_BYTES),
         key=lambda p: p.stat().st_mtime, reverse=True)
     candidates: list[dict] = []
     for path in files[:_HERMES_MAX_SESSION_FILES]:
@@ -1126,12 +1159,17 @@ def _mine_hermes_candidates(sessions_dir: str) -> list[dict]:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                stats["lines_skipped"] += 1
                 continue
             if not isinstance(obj, dict):
+                stats["lines_skipped"] += 1
                 continue
             role = str(obj.get("role") or obj.get("type") or "")
             content = obj.get("content") or obj.get("text") or obj.get("message")
+            if role in ("user", "human", "assistant"):
+                readable = isinstance(content, str) and content.strip()
+                stats["turns_parsed" if readable else "lines_skipped"] += 1
             if role not in ("user", "human") or not isinstance(content, str):
                 continue
             text = content.strip()
@@ -1186,7 +1224,7 @@ def _dsh_record_text(data):
     return " ".join(parts)
 
 
-def _mine_deepseek_candidates(root):
+def _mine_deepseek_candidates(root, stats: dict | None = None):
     """Candidates from versioned dsh session exports (issue #375 AC4).
 
     Format: first line {"format":"dsh-session-export","version":1} then
@@ -1200,6 +1238,8 @@ def _mine_deepseek_candidates(root):
     files = sorted(root_path.glob("*.jsonl")) if root_path.is_dir() else []
     if not files and not root_path.is_dir():
         raise FileNotFoundError(str(root_path))
+    stats = _new_yield() if stats is None else stats
+    stats["files_seen"] += len(files)
     candidates = []
     for path in files:
         raw = path.read_text(encoding="utf-8")[:_DSH_MAX_FILE_BYTES]
@@ -1240,6 +1280,8 @@ def _mine_deepseek_candidates(root):
                 raise _DshExportError(
                     "unsafe path reference in dsh session export record")
             rtype = rec["type"]
+            if rtype in ("user/message", "assistant/message", "tool/result"):
+                stats["turns_parsed"] += 1
             if rtype == "user/message":
                 src = data.get("source") if isinstance(
                     data.get("source"), dict) else {}
@@ -1369,7 +1411,8 @@ def normalize_opencode_message(message: dict, source_path: str,
     }
 
 
-def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
+def _mine_opencode_candidates(transcript_dir: str,
+                              stats: dict | None = None) -> list[dict]:
     """Mine canonical OpenCode Turn JSONL transcripts (issue #66 design
     step 5) into review candidates.
 
@@ -1392,9 +1435,11 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
         raise FileNotFoundError(str(root))
     candidates: list[dict] = []
     mode = _normalize_capture_mode(None)
+    stats = _new_yield() if stats is None else stats
+    found = [p for p in root.glob("*.jsonl") if p.is_file()]
+    stats["files_seen"] += len(found)
     files = sorted(
-        (p for p in root.glob("*.jsonl") if p.is_file()
-         and p.stat().st_size <= _OPENCODE_MAX_FILE_BYTES),
+        (p for p in found if p.stat().st_size <= _OPENCODE_MAX_FILE_BYTES),
         key=lambda p: p.stat().st_mtime, reverse=True)
     for path in files[:_OPENCODE_MAX_SESSION_FILES]:
         try:
@@ -1414,6 +1459,7 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
             try:
                 obj = json.loads(line)
                 if not isinstance(obj, dict):
+                    stats["lines_skipped"] += 1
                     continue
                 # Two accepted record shapes: RAW {info, parts} messages (the
                 # fixture family) and CANONICAL Turn records already emitted
@@ -1431,6 +1477,11 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                 user_text = " ".join(
                     (b.get("text") or "") for b in turn["blocks"]
                     if isinstance(b, dict) and b.get("type") == "text").strip()
+                # An empty turn (issue #724) is not a turn that was read.
+                readable = user_text or any(
+                    isinstance(b, dict) and b.get("type") == "tool"
+                    and b.get("text") for b in turn["blocks"])
+                stats["turns_parsed" if readable else "lines_skipped"] += 1
                 if turn["role"] == "user" and len(user_text) >= 5:
                     assessment = _corr.assess_capture_message(user_text)
                     item_type, patterns, confidence, sentiment, decay = assessment.pattern
@@ -1487,6 +1538,7 @@ def _mine_opencode_candidates(transcript_dir: str) -> list[dict]:
                         candidate["secret_warning"] = True
                     candidates.append(candidate)
             except Exception:  # noqa: BLE001 - skipped, never fatal (R8)
+                stats["lines_skipped"] += 1
                 continue
     return candidates
 
@@ -1498,14 +1550,15 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
     Same contract as the Claude lane: read-only on inputs, candidates are
     REVIEWED before any store write, --queue appends to the #47 sidecar with
     dedup_key idempotency, never auto-writes the store."""
+    stats = _new_yield()
     try:
         if source == "deepseek":
             root = transcript_dir or str(Path.home() / ".dsh" / "exports")
-            candidates = _mine_deepseek_candidates(root)
+            candidates = _mine_deepseek_candidates(root, stats)
         elif source == "codex":
             root = transcript_dir or os.environ.get("ZMEM_CODEX_MEMORY") \
                 or str(Path.home() / ".codex" / "MEMORY.md")
-            candidates = _mine_codex_candidates(root)
+            candidates = _mine_codex_candidates(root, stats)
         elif source == "opencode":
             # Issue #66 design step 5 precedence: --transcript-dir, then
             # ZMEM_OPENCODE_TRANSCRIPTS, then <ZMEM_DATA>/transcripts/opencode
@@ -1515,11 +1568,11 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
                 "ZMEM_OPENCODE_TRANSCRIPTS") or os.path.join(
                 os.environ.get("ZMEM_DATA") or str(Path.home() / ".zmem"),
                 "transcripts", "opencode")
-            candidates = _mine_opencode_candidates(root)
+            candidates = _mine_opencode_candidates(root, stats)
         else:
             root = transcript_dir or os.environ.get("ZMEM_HERMES_SESSIONS") \
                 or str(Path.home() / ".hermes" / "sessions")
-            candidates = _mine_hermes_candidates(root)
+            candidates = _mine_hermes_candidates(root, stats)
     except FileNotFoundError as exc:
         print("[zmem] mine-history: no %s input found at %s (set "
               "--transcript-dir or the source's env knob)"
@@ -1532,13 +1585,15 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
         candidates = candidates[:limit]
     if as_json:
         print(json.dumps({"source": source, "candidates": candidates,
-                          "count": len(candidates)}))
+                          "count": len(candidates), **stats}))
     else:
         print("[zmem] mine-history: %d candidate(s) from %s"
               % (len(candidates), source))
+        print(_yield_line(stats))
         for c in candidates:
             print("  %s [%s]: %s" % (c["type"], c["source"],
                                      c["message"][:100]))
+    _warn_no_turns(source, stats)
     if not queue:
         return 0
     # Only OpenCode currently carries an explicit per-turn workdir. Other
@@ -1670,7 +1725,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     except Exception:
         _fail = {
             "corrections": [], "rejections": [], "error_patterns": [],
-            "scanned": {"files": 0, "skipped": 0},
+            "scanned": {"files": 0, "skipped": 0}, **_new_yield(),
         }
         if as_json:
             print(json.dumps(_fail))
@@ -1697,7 +1752,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         if as_json:
             print(json.dumps({
                 "corrections": [], "rejections": [], "error_patterns": [],
-                "scanned": {"files": 0, "skipped": 0},
+                "scanned": {"files": 0, "skipped": 0}, **_new_yield(),
                 "error": "no transcript dir",
             }))
         else:
@@ -1712,92 +1767,222 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     folder_namespaces = {}
     unresolved_folders = set()
     namespace_by_cwd = {}
-    for path, folder in files:
-        if not _hm.is_cc_transcript(path):
-            skipped += 1
-            continue
+
+    def origin_of(path):
+        """The one namespace a transcript's records name, or None."""
+        # Provenance can be inherited within one transcript, including
+        # metadata before a suffix checkpoint, never across sessions.
+        # Refuse an oversized/unreadable transcript rather than guessing.
+        origins = set()
+        invalid_origin = False
         try:
-            session = path.stem
-            checkpoint = _hm.read_suffix_checkpoint(
-                checkpoint_root, path, session)
-            suffix, next_checkpoint = _hm.mine_transcript_suffix(path, checkpoint)
-        except (OSError, UnicodeDecodeError, ValueError):
-            skipped += 1
-            continue
-        cleaned_suffix = _capture_quality.strip_zmem_fence(suffix)
-        file_corrections = _mine_corrections_from_transcript(
-            path, folder, text=cleaned_suffix)
-        corrections.extend(file_corrections)
-        details, rejs = _failures_from_transcript(
-            str(path), text=cleaned_suffix)
-        pending_checkpoints.append((path, session, next_checkpoint, folder))
-        for r in rejs:
-            r["project_folder"] = folder
-            r["transcript"] = str(path)
-            rejections.append(r)
-        file_errors = []
+            if path.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError("transcript too large for origin check")
+            # Only LF delimits JSONL records. str.splitlines() also treats
+            # Unicode separators inside JSON strings as record boundaries.
+            content = _hm.complete_records(path.read_bytes()).decode("utf-8")
+            for line in content.split("\n"):
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(record, dict) or "cwd" not in record:
+                    continue
+                cwd = record["cwd"]
+                if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir() or not _host:
+                    invalid_origin = True
+                    continue
+                if cwd not in namespace_by_cwd:
+                    namespace_by_cwd[cwd] = _host.resolve_namespace(cwd)
+                ns = namespace_by_cwd[cwd]
+                if (not isinstance(ns, str) or not ns
+                        or ns == "user:global"):
+                    invalid_origin = True
+                else:
+                    origins.add(ns)
+        except (ValueError, TypeError, OSError, UnicodeDecodeError):
+            invalid_origin = True
+        if invalid_origin or len(origins) != 1:
+            return None
+        return next(iter(origins))
+
+    def extract(path, folder, text):
+        """The corrections, rejections and classified errors in ``text``."""
+        # One record at a time: a cut fence must not pair with the end marker
+        # of a later record and remove the corrections between them.
+        text = "\n".join(
+            _capture_quality.strip_zmem_fence(line)
+            for line in text.split("\n"))
+        found = _mine_corrections_from_transcript(path, folder, text=text)
+        details, rejs = _failures_from_transcript(str(path), text=text)
+        classified = []
         for d in details:
             etext = d.get("error")
             etype, guideline = _classify_error_type(etext) if etext else (None, None)
             if not etype:
                 continue
-            file_errors.append({
+            classified.append({
                 "error_type": etype,
                 "content": _sanitize_error_text(etext, _SAMPLE_EXTRACT_LIMIT),
                 "project_folder": folder,
                 "suggested_guideline": guideline,
             })
-        errors.extend(file_errors)
-        if queue and (file_corrections or file_errors):
-            # Provenance can be inherited within one transcript, including
-            # metadata before a suffix checkpoint, never across sessions.
-            # Refuse an oversized/unreadable transcript rather than guessing.
-            origins = set()
-            invalid_origin = False
-            try:
-                if path.stat().st_size > 16 * 1024 * 1024:
-                    raise ValueError("transcript too large for origin check")
-                # Only LF delimits JSONL records. str.splitlines() also treats
-                # Unicode separators inside JSON strings as record boundaries.
-                for line in path.read_text(encoding="utf-8").split("\n"):
-                    try:
-                        record = json.loads(line)
-                    except (ValueError, RecursionError):
-                        continue
-                    if not isinstance(record, dict) or "cwd" not in record:
-                        continue
-                    cwd = record["cwd"]
-                    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir() or not _host:
-                        invalid_origin = True
-                        continue
-                    if cwd not in namespace_by_cwd:
-                        namespace_by_cwd[cwd] = _host.resolve_namespace(cwd)
-                    ns = namespace_by_cwd[cwd]
-                    if (not isinstance(ns, str) or not ns
-                            or ns == "user:global"):
-                        invalid_origin = True
-                    else:
-                        origins.add(ns)
-            except (ValueError, TypeError, OSError, UnicodeDecodeError):
-                invalid_origin = True
-            if invalid_origin or len(origins) != 1:
-                unresolved_folders.add(folder)
+        return found, rejs, classified
+
+    def hashes(found):
+        return {_hm.correction_key(c.get("message")) for c in found} - {""}
+
+    def part_reader(path, folder):
+        """Gives the hashes and error counts in whole records of ``path``."""
+        def read_part(data):
+            text = data.decode("utf-8")
+            found, _, classified = extract(
+                path, folder, text.replace("\r\n", "\n").replace("\r", "\n"))
+            return hashes(found), Counter(e["error_type"] for e in classified)
+        return read_part
+
+    from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
+    guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
+    stats = _new_yield(len(files))
+    can_refresh = True
+    unreadable = []
+    for path, folder in files:
+        turns, lines = _hm.count_turns(path)
+        stats["turns_parsed"] += turns
+        stats["lines_skipped"] += lines
+        if not _hm.is_cc_transcript(path):
+            skipped += 1
+            continue
+        session = path.stem
+        try:
+            # The retries take about 1 s: after one failure, try once each.
+            checkpoint = _hm.read_suffix_checkpoint(
+                checkpoint_root, path, session, retry=not unreadable)
+        except OSError as exc:
+            # Not a first run: that would offer the whole history again.
+            unreadable.append(str(
+                checkpoint_root / "history-checkpoints"
+                / _hm._checkpoint_identity(path, session)[2]))
+            print("[zmem] mine-history: skipping a transcript in %s: its "
+                  "checkpoint %s cannot be read (%s)"
+                  % (folder, unreadable[-1], type(exc).__name__),
+                  file=sys.stderr)
+            skipped += 1
+            continue
+        try:
+            suffix, next_checkpoint = _hm.mine_transcript_suffix(path, checkpoint)
+        except (OSError, UnicodeDecodeError, ValueError):
+            skipped += 1
+            continue
+        found, rejs, file_errors = extract(path, folder, suffix)
+        # Corrections already offered while --limit held this transcript back.
+        offered = set(checkpoint.get("offered", []))
+        file_corrections = [
+            c for c in found
+            if _hm.correction_key(c.get("message")) not in offered]
+        for r in rejs:
+            r["project_folder"] = folder
+            r["transcript"] = str(path)
+            rejections.append(r)
+        # A held transcript is read again: leave out the errors that were
+        # already part of an offered pattern.
+        counted = next_checkpoint.pop("counted", {})
+        window = Counter(e["error_type"] for e in file_errors)
+        skip = Counter(counted)
+        fresh = []
+        for e in reversed(file_errors):
+            if skip[e["error_type"]] > 0:
+                skip[e["error_type"]] -= 1
             else:
-                folder_namespaces.setdefault(folder, set()).update(origins)
+                fresh.append(e)
+        file_errors = fresh[::-1]
+        if queue and (file_corrections or file_errors):
+            namespace = origin_of(path)
+            if namespace is not None:
+                folder_namespaces.setdefault(folder, set()).add(namespace)
+            elif checkpoint.get("held"):
+                # Only this transcript waits. Write its checkpoint again, so
+                # that `sweep` does not delete it by age while it waits.
+                print("[zmem] mine-history: skipping held transcript with an "
+                      "unresolved origin in %s; it is offered when its "
+                      "project can be resolved" % folder, file=sys.stderr)
+                if not can_refresh:
+                    continue
+                try:
+                    _hm.write_suffix_checkpoint(
+                        checkpoint_root, path, session, checkpoint,
+                        base=checkpoint)
+                except (OSError, TimeoutError, ValueError) as exc:
+                    # Each try can wait 3 s. A later run refreshes the others.
+                    can_refresh = False
+                    print("[zmem] mine-history: could not refresh a held "
+                          "checkpoint (%s)" % type(exc).__name__,
+                          file=sys.stderr)
+                continue
+            else:
+                unresolved_folders.add(folder)
+        corrections.extend(file_corrections)
+        errors.extend(file_errors)
+        carried = next_checkpoint.get("pending", {})
+        pending_checkpoints.append({
+            "path": path, "session": session, "folder": folder,
+            "base": checkpoint, "state": next_checkpoint, "offered": offered,
+            "keys": hashes(file_corrections),
+            "carried": carried,
+            "new": Counter(e["error_type"] for e in file_errors),
+            "window": window, "counted": counted,
+            "fresh": bool(file_corrections or file_errors),
+            "left_out": False,
+        })
+
+    # Counted by earlier runs; no text was stored. Fresh transcripts have
+    # settled their folder's namespace by now.
+    carried_errors = []
+    for p in pending_checkpoints:
+        folder = p["folder"]
+        if not p["carried"]:
+            continue
+        if queue and not p["fresh"]:
+            namespace = origin_of(p["path"])
+            known = folder_namespaces.get(folder, set())
+            if namespace is None or (known and known != {namespace}):
+                p["left_out"] = True
+                continue
+            folder_namespaces.setdefault(folder, set()).add(namespace)
+        for etype, count in p["carried"].items():
+            carried_errors.append({
+                "error_type": etype, "content": "", "project_folder": folder,
+                "suggested_guideline": guidelines.get(etype), "count": count,
+            })
 
     corrections = _hm.dedupe_corrections(corrections)
-    error_patterns = _aggregate_errors(errors, min_occurrences=min_count)
+    error_patterns = _aggregate_errors(errors + carried_errors,
+                                       min_occurrences=min_count)
+    for e in error_patterns:
+        e["sample_errors"] = [s for s in e["sample_errors"] if s]
     _redact_error_pattern_samples(error_patterns)  # PRR-001: --json samples never leak
-
+    emitted = {(e["project_folder"], e["error_type"]) for e in error_patterns}
+    cut = []
     if limit is not None:
-        corrections = corrections[:limit]
+        if queue:
+            # A folder that cannot be queued must not use up the limit.
+            corrections.sort(key=lambda c: (
+                c["project_folder"] in unresolved_folders
+                or len(folder_namespaces.get(c["project_folder"], ())) != 1))
+        corrections, cut = corrections[:limit], corrections[limit:]
+    cut_keys = {(c["project_folder"], _hm.correction_key(c["message"]))
+                for c in cut}
 
     report = {
         "corrections": corrections,
         "rejections": rejections,
         "error_patterns": error_patterns,
         "scanned": {"files": len(files), "skipped": skipped},
+        **stats,
     }
+    if unreadable:
+        report["error"] = "checkpoint unreadable"
+        report["unreadable_checkpoints"] = unreadable
 
     if not missing and not all_projects and not files:
         # Scoped discovery found nothing for the current project: make the
@@ -1812,6 +1997,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         print("[zmem] mine-history: scanned %d file(s), skipped %d, %d correction(s), "
               "%d rejection(s), %d error pattern(s)"
               % (len(files), skipped, len(corrections), len(rejections), len(error_patterns)))
+        print(_yield_line(stats) + " (whole files, not only what is new)")
         if rejections:
             print("  rejections:")
             for r in rejections:
@@ -1826,6 +2012,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             print("  error %s x%d (priority %.2f) [%s]: %s"
                   % (e.get("error_type"), e.get("count"), e.get("review_priority"),
                      e.get("project_folder"), (e.get("suggested_guideline") or "")))
+
+    _warn_no_turns("claude-code", stats)
 
     queue_origin_failed = False
     if queue:
@@ -1844,26 +2032,75 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             queue_origin_failed = True
             print("[zmem] mine-history: project namespace unresolved or ambiguous; "
                   "retry with valid origin metadata", file=sys.stderr)
+        refused: list = []
+        queue_failed = 0
         for folder in sorted(eligible_folders):
             scoped = dict(report)
             for key in ("corrections", "error_patterns"):
                 scoped[key] = [row for row in report[key] if str(row.get("project_folder") or "") == folder]
+            before = len(refused)
             queue_result = _queue_mined(
                 scoped, host=os.environ.get("ZMEM_HOST") or "cli",
-                as_json=as_json, namespace=next(iter(folder_namespaces[folder])))
+                as_json=as_json, namespace=next(iter(folder_namespaces[folder])),
+                refused=refused)
             if queue_result != 0:
-                return queue_result
+                # Without the refused items nothing is known to be queued.
+                if len(refused) == before:
+                    return queue_result
+                queue_failed = queue_result
+        for row in refused:
+            folder = str(row.get("project_folder") or "")
+            if "message" in row:
+                cut_keys.add((folder, _hm.correction_key(row["message"])))
+            else:
+                emitted.discard((folder, row["error_type"]))
         try:
-            for path, session, checkpoint, folder in pending_checkpoints:
+            for p in pending_checkpoints:
+                folder = p["folder"]
                 if folder in unresolved_folders or folder in skipped_folders:
                     continue
+                read = p["state"]
+                counts = Counter(p["carried"])
+                used = set() if p["left_out"] else {
+                    etype for etype in counts + p["new"]
+                    if (folder, etype) in emitted}
+                cut_here = {k for k in p["keys"] if (folder, k) in cut_keys}
+                # Not persisted: for a run that wrote while this one read.
+                run = {
+                    "start": read["resume_offset"], "end": read["offset"],
+                    "end_sha256": read["prefix_sha256"],
+                    "carried": {e: n for e, n in counts.items() if e in used},
+                    "fresh": {e: n for e, n in p["new"].items() if e in used},
+                    "read_part": part_reader(p["path"], folder),
+                    "offered": sorted(p["offered"] | (p["keys"] - cut_here)),
+                    "counted": dict(p["counted"], **{
+                        etype: n for etype, n in p["window"].items()
+                        if (folder, etype) in emitted})}
+                state = dict(read, run=run)
+                if cut_here:
+                    # --limit cut some: read these bytes again next time and
+                    # remember what was offered. Their errors recount then.
+                    state.update(
+                        held=True, offset=read["resume_offset"],
+                        prefix_sha256=read["resume_sha256"],
+                        offered=run["offered"], counted=run["counted"],
+                        counted_offset=run["end"],
+                        counted_sha256=run["end_sha256"])
+                else:
+                    counts.update(p["new"])
+                state["pending"] = {
+                    etype: n for etype, n in counts.items()
+                    if etype not in used}
                 _hm.write_suffix_checkpoint(
-                    checkpoint_root, path, session, checkpoint)
-        except (OSError, TimeoutError, ValueError):
-            print("[zmem] mine-history: checkpoint update failed; progress not advanced",
-                  file=sys.stderr)
+                    checkpoint_root, p["path"], p["session"], state,
+                    base=p["base"])
+        except (OSError, TimeoutError, ValueError) as exc:
+            print("[zmem] mine-history: checkpoint update failed; progress "
+                  "not advanced (%s)" % type(exc).__name__, file=sys.stderr)
             return 2
-    return 2 if queue_origin_failed else 0
+        if queue_failed:
+            return queue_failed
+    return 2 if queue_origin_failed or unreadable else 0
 
 def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     """List a namespace's live-capture correction candidates (issue #47).
