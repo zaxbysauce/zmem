@@ -210,6 +210,18 @@ def _is_unknown_project(namespace: str) -> bool:
             or os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
 
 
+def _capture_env() -> dict[str, str] | None:
+    """The environment of a capture child, None for the inherited one.
+
+    In MCP mode it tells ``store.py`` that captures belong to a hub, so that
+    it refuses a namespace that holds a credential (issue #698). A variable
+    and not a flag: an older ``store.py`` ignores it and still captures."""
+    if (os.environ.get("ZMEM_MCP_URL", "").strip()
+            or os.environ.get("ZMEM_HERMES_MODE", "").strip().lower() == "mcp"):
+        return {**os.environ, "ZMEM_CAPTURE_REMOTE": "1"}
+    return None
+
+
 def _run_hermes_reflect(payload: dict) -> dict:
     """Run the one-payload ``hermes-reflect`` capture/prepare bridge.
 
@@ -225,9 +237,13 @@ def _run_hermes_reflect(payload: dict) -> dict:
     try:
         r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True,
                            text=True, timeout=timeout_s, encoding="utf-8",
-                           errors="replace")
+                           errors="replace", env=_capture_env())
     except (subprocess.TimeoutExpired, OSError):
         return {}
+    if "namespace_secret_like" in (r.stderr or ""):
+        # The one refusal that a person must solve. Never the raw child text.
+        sys.stderr.write("[zmem] hermes: namespace_secret_like; correction "
+                         "was not queued, use another project name\n")
     if r.returncode != 0:
         return {}
     try:
@@ -570,7 +586,7 @@ def _retain_compatibility_payload(
              "--namespace", namespace, "--session", session_id,
              "--host", "hermes-compat"],
             input=adapt.stdout, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
+            encoding="utf-8", errors="replace", env=_capture_env(),
             timeout=_clamp_timeout(os.environ.get("ZMEM_MCP_TIMEOUT", "")),
             check=False,
         )

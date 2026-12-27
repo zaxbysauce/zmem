@@ -424,6 +424,89 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- In remote mode, corrections that you type now reach the shared hub, and
+  without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
+  or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
+  failure reports at Stop; `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` does. Corrections
+  that still wait in the queue of an older client are now stored, unless their
+  namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
+  Project names arrive unchanged, and a name that looks like a credential is refused with a message.
+  In remote mode auto-retain, the Hermes correction capture and the failure
+  reports at Stop refuse such a name too (`namespace_secret_like`; for the reports
+  only `broker-log.jsonl` shows it), and a Hermes checkpoint that must be saved
+  then raises. An entry with such a name in the queue of an older client is refused
+  before it is sent.
+  The training capture refuses it too, the local copy that the correction hook keeps
+  when the queue for the hub fails never holds it, and the namespace cache no longer
+  records it. Such a name is found in upper and in lower case. A plain hex or
+  base64 run counts only directly after a label (`token/<run>`).
+  Update the Hermes plugin and the zmem checkout in any order: an older `store.py`
+  captures as before, but does not refuse such a name in MCP mode.
+  Failure reports with a regular expression or a relative path are kept, while
+  a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
+  token is reported as `authorization_denied`, and Hermes remote mode from the
+  config file no longer writes local evidence. (#698, #699, #700, #701)
+
+- OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
+  the transcript archive keeps assistant content with secret shapes masked, and
+  an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
+  delivery reservation of #723 AC2 is not part of this change.
+  Visible changes on Linux and macOS: the default archive folder becomes 0700
+  and a session file 0600 at the next write, also when an earlier version made
+  them. Files stay as they were until the first write after the upgrade. Other
+  accounts (for example a backup or service user) lose access to this folder; a
+  program that already had a file open keeps its read access until it closes it.
+  The adapter writes no turn, and prints one line on stderr for each turn, when
+  the mount ignores the mode change, or when the folder or file is a symlink or
+  has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
+  folder; the adapter does not change modes there, so choose a private folder:
+  files there follow your umask, and they now hold assistant text and tool
+  output. A nested host that inherits this variable while its `ZMEM_DATA` differs
+  does not harden the folder; the outer host normally has already made it private.
+  On all systems, a `~` at the start of that variable now means the home folder,
+  as in `mine-history`. Files that an earlier version wrote to a folder named `~`
+  are not moved.
+  An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
+  and reports removed rows as `global_rows_removed`. In a search of all
+  namespaces (`*`) it then reads up to 48 rows on the hub, which counts them as
+  used. `limit: 0` returns an empty
+  answer with the reason `zero-limit` on a hub; with a local store it stops only
+  the project rows.
+
+- `purge` can now remove a row that was moved to another namespace, together
+  with its superseded versions there: use the new flag
+  `--allow-cross-namespace`. Without it, purge names the rows of other
+  namespaces that it would delete, deletes nothing, changes no backup, and
+  returns 4. An imported row can name an unrelated superseded row as its older
+  version. Purge also refuses now, without the flag, if it would change another
+  namespace than that of the purged row in one of these ways: delete an episode
+  summary, delete the evidence of an episode, or remove merged text from a kept
+  row. The same applies if a backup has another row with the id, in another
+  namespace. `--json` gives the `kind` of each row. The rows are checked again in
+  the transaction that deletes them. (#710)
+- The id of evidence that `purge` deleted no longer blocks the import of a
+  memory with the same id, and a second run no longer treats it as a purged
+  memory. For this, `purged_at` in the deny-list now also says what the id was,
+  and for a memory it has a hash of its namespace. A second run over a backup
+  needs `--allow-cross-namespace` if the backup holds the row in another
+  namespace than the store had, for example after a rename. Entries from older
+  versions do not say what the id was: a second run can then ask for the flag
+  too before it changes a backup. (#710)
+- `purge` no longer fails because a word of the purged text is part of the
+  store's own schema text (the SQL with its comments, or a fixed key), if no
+  cell holds that word. It reports the word and does not call the store clean. A
+  word in a kept row, also inside a longer word, still gives exit 5. Purge now
+  also fails for text that it missed before: a long row, a copy inside JSON, and
+  a text of one word that is written with other punctuation. A word that purge
+  does not count (a kept row holds it as a whole word, or it is a whole word of
+  the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
+  runs after an earlier failure, and the output names each row that still holds
+  a word. A snapshot that disappears during the purge always gives exit 6, and
+  the message names it and says what to do. Before, purge put an empty file in
+  its place and could call it clean. An installed procedure that could not be
+  retired gives exit 6, and an edited one that is kept gives a WARNING. The
+  advice no longer tells you to clear the deny-list. (#711)
+
 - An expired state fact that is added again with a live expiry is renewed, also
   through `apply-ops`; an expiry that is not applied gives a JSON warning.
   `store.py renew` keeps a true state fact alive, with its usage counters and its

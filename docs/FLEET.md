@@ -217,7 +217,7 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` applies a set `global_limit` to the answer of the hub, except in the `user:global` namespace, where `limit` bounds the rows (0 returns no `user:global` row; the hub matches at most 3 in a project search) and reports the number of removed rows as `global_rows_removed`, with the reason `global-limit` when no row is left. The hub still reads the removed rows and counts them as used (in a search of all namespaces with a set `global_limit` it reads up to 48 rows), and its `omitted` and `arms` totals can include them. The hub leaves out the project rows that an entity card stands for; when the adapter then removes or cuts that card, the answer says that project rows can be missing. In a search of all namespaces with a set `global_limit`, `limit` counts the ranked rows. Linked rows, earlier versions and belief heads come on top, as on the hub, but some of them can be missing, because the hub chooses them from all the rows that it read. With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
@@ -345,16 +345,88 @@ SubagentStop. Stop/SubagentStop send bounded, redacted failure EVIDENCE
 never opened) to the hub's `stop_evidence` tool as data: count plus at most
 5 details, each whitespace-collapsed and capped at 200 chars, with secrets
 AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
-rejects any path-shaped string in the payload before any store write — the
-hub never opens a client-supplied path.
+never opens a client-supplied path. It refuses the call when the namespace,
+session ID or agent ID is path-shaped. When the tool or error text of a detail
+still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
+place of that whole text and keeps the rest of the report (issue #699). The
+client and the hub remove terminal codes (color, cursor, hyperlink, also written
+as text such as `\033[31m`) from this evidence, and only from it: corrections and
+explicit writes keep them. They search for secrets before and after that step.
+When the results differ, the whole text becomes `[REDACTED_SECRET]`, which can
+also hide a harmless colored text. The path search is a pattern check. Common
+regular expressions, escaped line breaks and relative paths stay as they are,
+but a text that can be both counts as a path (for example `/help` or `\server`).
+Known gaps, which stay in the text, include:
+
+- a route after an HTTP method that is really a path (`GET /data/x`);
+- a slash path directly after `*`, and one directly after `<`, `@` or `#`
+  (`@/data/x`) unless it starts with a usual root directory such as `/etc/`;
+- a rooted Windows name or server name that also reads as an escape and a word
+  (`open \new`, `cwd:\backup`, `cwd:\nas\temp`, `cwd:\\nas`);
+- a rooted Windows name of one or two characters (`open \hr`);
+- a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
+  unless it starts with a usual root directory such as `\Windows\`.
 
 Disclosed divergences from the local path (all deliberate):
 
-- **Capture moments stay local.** `capture-correction`,
-  `capture-failure`, and `convention-capture` keep their local behavior in
-  remote mode (their queue writes land in the local correction queue);
-  routing those writes through the durable typed operation queue is T-09
-  (issue #288).
+- **Corrections go to the hub; other capture moments stay local.** In
+  remote mode `capture-correction` redacts the user's text and puts it in the
+  durable operation queue (issue #288). The hub stores it as an untrusted
+  `lesson` with a `correction-<class>` tag, for example `correction-explicit`
+  (issue #698). **These corrections reach the shared hub without closeout
+  review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
+  stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
+  The hook then writes nothing, on this machine or on the hub. The DeepSeek
+  capture entry (corrections and failures) has the same rule.
+  `ZMEM_CAPTURE_MODE=off` does not stop the Stop and SubagentStop failure
+  reports. Only `ZMEM_CAPTURE` or `ZMEM_REFLECT` (`0`, `false` or `off`) keeps
+  those from the hub. Operations that are already in the queue are still sent,
+  also corrections that an older client queued: they now arrive as a `lesson`.
+  When their namespace was masked, or `ZMEM_CAPTURE=0` or
+  `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
+  the hub refuses them as before. The hub stores the namespace exactly
+  as the client named it. When a namespace looks like a credential, the op
+  queue refuses the write: it is not queued or sent. Upper and lower case count
+  the same, because a name from a git remote or a folder is in lower case. A
+  plain hex run (32 or more characters) or base64 run (40 or more) counts only
+  directly after a label such as `token/`, `secret:` or `key=`, so a commit or
+  checksum folder stays allowed. In
+  remote mode these automatic producers follow the same rule, and none of them
+  keeps the name on this machine: auto-retain, the Hermes live correction
+  capture, the fallback of the correction hook, the failure reports at Stop and
+  SubagentStop, and the training capture (which records names only with the three
+  `ZMEM_CAPTURE_*` consent settings). They store and send nothing and give the
+  reason `namespace_secret_like`: one line without the name in
+  `broker-log.jsonl` for a failure report (the hook shows nothing), a message in the
+  correction hook, a stderr line in the Hermes hook, one warning per session and
+  the text of the checkpoint error in the Hermes provider. The training capture
+  gives it only to its caller. The Hermes producers also do this in MCP mode;
+  the compat hook knows that mode from `ZMEM_MCP_URL` or
+  `ZMEM_HERMES_MODE=mcp`, not from the config file of the provider. An older
+  `store.py` below a newer Hermes plugin captures as before, without this
+  refusal in MCP mode. The namespace cache never holds such a name, also in
+  local mode; after a git failure the name is then `user:global`. An entry with
+  such a name that an older client queued is refused at the next flush, before
+  it is sent, and the entries that depend on it are blocked. The refused entry
+  stays in the local queue file until its retention ends. A name that a hub
+  already holds is not removed.
+  The rule does not cover:
+  - local mode;
+  - the manual commands: `queue-add` in remote mode, also
+    `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
+  - the knowledge delivery queue;
+  - calls that go directly to the hub: recall, and the Hermes provider and
+    OpenCode tools. They send the name as it is.
+
+  The DeepSeek state file and the
+  hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
+  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  a message, the CLI exits 2, and DeepSeek writes one stderr line per session
+  and sets `lastCaptureResult`. The way out is
+  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
+  git remote or folder name for the hook, which does not read a
+  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
+  keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
   precedence; hub-side ledger hygiene is owned by T-05 acks plus lazy
@@ -401,11 +473,14 @@ before the launcher watchdog — and reports the DISTINCT reason
 `hub-unreachable` in one JSON line appended to
 `<data_dir>/broker-log.jsonl` and in `zmem doctor`'s remote surface check
 (which reports the record's age), never the honest empty-store
-`empty-pool` (issue #287 claim 5). A structured hub refusal (path-shaped
-field, namespace guard, store-write failure) is logged as `hub-refused`;
-a LOCAL misconfiguration (missing `mcp` package, malformed token file)
-keeps the historical `empty-pool` — only a connect-level failure claims
-an outage.
+`empty-pool` (issue #287 claim 5). A structured hub refusal of a report
+(path-shaped identity field, namespace guard, store-write failure) is logged
+as `hub-refused`. HTTP 401 or 403 is `authorization_denied` (issue #700): the
+hook stays silent, the broker log and `doctor --fleet` name the rejected
+token, the offline snapshot is not served, and queued operations stay
+pending. The cached Tier 0 `core.md` is still injected, as before. A LOCAL
+misconfiguration (missing `mcp` package, malformed token file) keeps the
+historical `empty-pool` — only a connect-level failure claims an outage.
 
 Host-gate evidence (AC7, HOST_ONLY): CAPTURED 2026-10-24 — the operator
 ran the T-01 harnesses against the vsan hub (http://<hub-host>:<port>/mcp,
@@ -542,8 +617,11 @@ exactly when an operator needs to see their un-landed write) — and a
 fire-and-forget flush sends the batch in chunks under the remaining
 deadline. The local correction-queue feed reroutes to this queue in
 remote mode (capture intent = `auto`), carrying the candidate's
-namespace, type and confidence, and FALLS BACK to the local correction
-queue when the enqueue itself fails (never a silent drop).
+namespace, detector class (as a tag) and confidence, and FALLS BACK to the
+local correction queue when the enqueue itself fails (never a silent drop).
+The fallback does not store a namespace that looks like a credential.
+A repeat of a pending or applied correction is not queued again. A repeat of
+a refused one is.
 
 Capture mode is chosen by INTENT, identically on both routes (issue AC6):
 explicit agent/user tool writes (`add`/`update` — CLI defaults included)
@@ -662,6 +740,7 @@ subcommand into four bands — no split-brain local store on a remote box:
   for get) is refused with exit 2.
   Failures print `{"ok": false, "reason": <r>}` and exit 1:
   `hub-unreachable` for connect-level failures ONLY,
+  `authorization_denied` when the hub rejects the token,
   `hub-response-invalid` for a reachable-but-degraded hub response, and
   (the `get` route only) `hub-refused` for hub-ANSWERED refusals
   (not found / namespace-guard denial) — the transport's reason is
@@ -747,6 +826,8 @@ note to the hub `add` tool. A transport failure returns a structured
 agent-visible error, never a silent success. Local-maintenance legs skip
 in MCP mode with a log line (session-end `organize`/`backup`; the native
 and delegation evidence writes — evidence rows live in the hub's store).
+The evidence writes skip whether MCP mode comes from the environment or from
+the provider's config file.
 The compat hooks (`zmem-hermes-reflect.py`, `zmem-hermes-convention.py`)
 carry per-call remote guards: only the memory-table calls skip
 (ack-failure, hermes-convention, the evidence writes, the MCP-url-less

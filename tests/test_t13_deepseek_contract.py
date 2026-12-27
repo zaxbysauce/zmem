@@ -779,6 +779,11 @@ def test_install_release_contract():
         assert obs.get("shippedDiagnosticsInstalled") is True, (
             "upgrade must install diagnostics.mjs as a shipped module and "
             f"never report it as an operator patch: {obs!r}")
+        for name in ("state.mjs", "mask-secrets.cjs"):
+            assert obs.get("filesPresent", {}).get(name) is True, obs
+        assert obs.get("shippedStateModulesInstalled") is True, (
+            "upgrade must install state.mjs and mask-secrets.cjs as shipped "
+            f"modules and never report them as operator patches: {obs!r}")
         assert obs.get("manifestVersion") == version \
             == obs.get("releaseVersion")
 

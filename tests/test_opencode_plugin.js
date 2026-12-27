@@ -703,14 +703,17 @@ async function main() {
     ok("testAppendExactlyOnce: duplicate terminal event appends nothing",
       readJsonLines(tPath).length === 2);
 
-    // terminal vs transform finalization: a non-terminal message finalizes
-    // on the next system transform, once.
+    // terminal vs transform finalization (issue #724): a streaming assistant
+    // message survives the system transform and archives once on completion.
     await hooks.event({ event: mk("msg-c", [{ type: "text", text: "c part 1" }], false) });
     const out3 = { system: [] };
     await hooks["experimental.chat.system.transform"](
       { sessionID: "sess-cap-engine", model: {} }, out3);
+    ok("testTerminalVsTransformFinalization: running msg left open on transform",
+      readJsonLines(tPath).length === 2);
+    await hooks.event({ event: mk("msg-c", [{ type: "text", text: "c part 1" }], true) });
     let turnsNow = readJsonLines(tPath);
-    ok("testTerminalVsTransformFinalization: running msg finalized on transform",
+    ok("testTerminalVsTransformFinalization: finalized on completion",
       turnsNow.length === 3
       && turnsNow.some((t) => t.turn_uuid === "msg-c"));
     await hooks["experimental.chat.system.transform"](
@@ -1045,7 +1048,7 @@ async function main() {
     mod._resetCaptureStateForTests();
     const mkFlat = (id, sess, extra) => ({
       type: "message.updated", sessionID: sess,
-      info: { id, sessionID: sess, role: "assistant",
+      info: { id, sessionID: sess, role: "user",
         time: { created: 1767225600000 }, worktree: "C:/oc", ...extra },
     });
     await hooks.event({ event: mkFlat("oa", "sess-own-a", {}) });
@@ -1060,12 +1063,40 @@ async function main() {
       && readJsonLines(fileA)[0].turn_uuid === "oa");
     ok("own-session finalize: B untouched by A's transform (file routing)",
       !fs.existsSync(fileB));
-    // B completes on its own terminal event later — full content retained
-    await hooks.event({ event: mkFlat("ob", "sess-own-b",
-      { time: { created: 1767225600000, completed: 1767225602000 } }) });
+    // B finalizes on its own transform later — full content retained
+    await hooks["experimental.chat.system.transform"](
+      { sessionID: "sess-own-b", model: {} }, { system: [] });
     const turnsB = readJsonLines(fileB);
     ok("own-session finalize: B completes later with full content",
       turnsB.length === 1 && turnsB[0].turn_uuid === "ob");
+
+    // The same with ASSISTANT messages: a transform leaves them open (issue
+    // #724), and each one archives once, whole, on its own completed event.
+    const mkReply = (id, sess, extra) => mkFlat(id, sess,
+      { role: "assistant", parts: [{ type: "text", text: id + " text" }],
+        ...extra });
+    const done = { time: { created: 1767225600000,
+      completed: 1767225602000 } };
+    await hooks.event({ event: mkReply("ra", "sess-own-a", {}) });
+    await hooks.event({ event: mkReply("rb", "sess-own-b", {}) });
+    await hooks["experimental.chat.system.transform"](
+      { sessionID: "sess-own-a", model: {} }, { system: [] });
+    ok("own-session finalize: A's streaming answer stays open at its transform",
+      readJsonLines(fileA).length === 1);
+    ok("own-session finalize: B's streaming answer untouched by A's transform",
+      readJsonLines(fileB).length === 1);
+    await hooks.event({ event: mkReply("rb", "sess-own-b", done) });
+    ok("own-session finalize: B's completed event does not close A",
+      readJsonLines(fileA).length === 1);
+    await hooks.event({ event: mkReply("ra", "sess-own-a", done) });
+    await hooks.event({ event: mkReply("ra", "sess-own-a", done) }); // replay
+    for (const [name, file, id] of [["A", fileA, "ra"], ["B", fileB, "rb"]]) {
+      const turns = readJsonLines(file);
+      ok("own-session finalize: " + name + "'s answer archived once, whole",
+        turns.length === 2 && turns[1].turn_uuid === id
+        && turns[1].role === "assistant"
+        && turns[1].blocks[0].text === id + " text");
+    }
     delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
   }
 
@@ -1079,7 +1110,7 @@ async function main() {
     mod._resetCaptureStateForTests();
     await hooks.event({ event: { type: "message.updated",
       sessionID: "sess-x",
-      info: { id: "mx", sessionID: "sess-x", role: "assistant",
+      info: { id: "mx", sessionID: "sess-x", role: "user",
         time: { created: 1767225600000 }, worktree: "C:/oc" } } });
     const out = { system: ["base"] };
     await hooks["experimental.chat.system.transform"]({}, out);
@@ -1089,6 +1120,20 @@ async function main() {
       !fs.existsSync(path.join(tdir, "sess-x.jsonl")));
     ok("no-session transform: session X pending NOT drained",
       mod.drainPending("sess-x").length === 1);
+    // An assistant message stays open too, and archives on completion.
+    const answer = (time) => ({ type: "message.updated", sessionID: "sess-y",
+      info: { id: "my", sessionID: "sess-y", role: "assistant", time,
+        worktree: "C:/oc" } });
+    await hooks.event({ event: answer({ created: 1767225600000 }) });
+    await hooks["experimental.chat.system.transform"]({}, { system: [] });
+    const fileY = path.join(tdir, "sess-y.jsonl");
+    ok("no-session transform: open assistant message NOT finalized",
+      !fs.existsSync(fileY));
+    await hooks.event({ event: answer({ created: 1767225600000,
+      completed: 1767225602000 }) });
+    ok("no-session transform: assistant message archived on completion",
+      fs.existsSync(fileY) && readJsonLines(fileY).length === 1
+      && readJsonLines(fileY)[0].turn_uuid === "my");
     delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
   }
 

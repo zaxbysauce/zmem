@@ -10,12 +10,15 @@ present, ``excluded=[]``), while an explicit write reports ``ok: false``.
 Contract highlights (see the issue + trace plan):
 - The bridge is the only OpenCode-side selector client.  In local mode it
   calls #158's ``select_and_budget_for_injection`` directly; in fleet mode
-  it calls the hub's ``prefetch`` MCP tool.  OpenCode passes NO lane
+  it calls the hub's ``prefetch`` MCP tool.  An ``explicit`` request (the
+  ``zmem_recall`` tool) in fleet mode calls the hub's ``recall`` tool instead,
+  so the passive delivery filters do not apply to a direct question.  OpenCode passes NO lane
   (``opencode`` is not a permitted injection lane), so both paths omit it.
   A remote client must never open its own SQLite store just because the
   OpenCode hook fired.
 - The selector is the sole budget owner: this bridge NEVER calls
-  ``apply_token_budget`` a second time.
+  ``apply_token_budget`` a second time on its result.  The hub's ``recall``
+  tool has no budget, so only that path applies one here.
 - Moments are restricted to the selector's five; anything else is refused
   with the empty envelope + a diagnostic.
 - stdin is decoded and stdout is encoded EXPLICITLY as UTF-8 via the raw
@@ -48,6 +51,19 @@ PERMITTED_MOMENTS = ("session_start", "user_prompt", "pretool", "subagent",
 MCP_PREFETCH_LIMIT = 5
 MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
+# The hub's recall tool silently caps ``limit`` here (50 less its link rows).
+MCP_RECALL_MAX_LIMIT = 48
+# It takes no ``global_limit``: a project search always matches up to this many
+# user:global rows, and a change query adds earlier versions of them.
+MCP_RECALL_GLOBAL_LIMIT = 3
+GLOBAL_NAMESPACE = "user:global"
+# Recall failures where the hub certainly did not search.
+RECALL_NOT_RUN = frozenset((
+    "empty-query", "zero-limit", "mcp-package-missing", "token-file-invalid",
+    "namespace_not_allowed", "capability_denied", "principal_mismatch",
+    "authorization_denied", "protocol_incompatible",
+    "postgres-recall-unsupported",
+))
 MAX_REQUEST_BYTES = 300_000
 LOCAL_CAPTURE_TIMEOUT_S = 25
 LOCAL_CAPTURE_STDOUT_BYTES = 64 * 1024
@@ -177,6 +193,251 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
         lane=None,
         **kwargs,
     )
+
+
+def _recall_remote(*, query: str, namespace: str, limit: int,
+                   global_limit: "int | None", budget_tokens: int) -> dict:
+    """Answer an explicit OpenCode recall with the hub's ``recall`` tool.
+
+    ``global_limit`` None means that the caller set no bound.
+
+    A search that did not run answers a named ``reason`` plus a ``message``,
+    so it cannot be read as "nothing found". There is no fallback to
+    ``prefetch`` or to a client-local store.
+    """
+    from fleet import transport
+
+    url = (os.environ.get("ZMEM_MCP_URL", "").strip()
+           or os.environ.get("ZMEM_REMOTE_URL", "").strip())
+    if not url:
+        raise ValueError("MCP transport selected without a hub URL")
+    if not query.strip():
+        return _recall_failure("empty-query", budget_tokens)
+    # The hub raises a limit of 0 to 1, so a request for no rows stops here.
+    if limit == 0 or (global_limit == 0 and namespace == GLOBAL_NAMESPACE):
+        return _recall_failure("zero-limit", budget_tokens)
+    try:
+        transport._resolve_token(None, os.environ)
+    except transport._TokenFileInvalid:
+        return _recall_failure("token-file-invalid", budget_tokens)
+    failures: list[BaseException] = []
+
+    async def call(*args: object, **kwargs: object) -> object:
+        # The shared transport folds a hub refusal into ``empty-pool``; keep
+        # the exception so the refusal code survives.
+        try:
+            return await transport._load_mcp_call()(*args, **kwargs)
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    client = transport.McpHttp(
+        url=url, executor=transport.DeadlineExecutor(), token=None,
+        call_fn=call, deadline_s=transport.resolve_deadline_s())
+    # A search of all namespaces has one ranked list. Ask for the most rows, so
+    # that the global rows which are removed below do not hide project rows.
+    all_capped = namespace == "*" and global_limit is not None
+    payload = client.recall(query, namespace=namespace, limit=(
+        MCP_RECALL_MAX_LIMIT if all_capped else limit))
+    rows = payload.get("results")
+    if payload.get("ok") is False or not isinstance(rows, list):
+        reason = (transport._knowledge_refusal_code(failures[-1])
+                  if failures else None)
+        if reason is None:
+            cause = failures[-1] if failures else None
+            if payload.get("reason") == "authorization_denied":
+                reason = "authorization_denied"
+            elif (isinstance(cause, ImportError)
+                    and str(cause.name or "").split(".")[0] == "mcp"):
+                reason = "mcp-package-missing"
+            elif str(cause) in ("deadline_exceeded", "protocol_incompatible"):
+                reason = str(cause)
+            elif payload.get("reason") == transport.REASON_HUB_UNREACHABLE:
+                reason = transport.REASON_HUB_UNREACHABLE
+            elif "authority:postgresql" in (
+                    client.hello().get("capabilities") or []):
+                reason = "postgres-recall-unsupported"
+            else:
+                reason = "hub-recall-failed"
+        return _recall_failure(reason, budget_tokens)
+    # The hub's recall tool does not budget its rows, and the tool promises
+    # ``budget_tokens``. This is the only budget pass on this path.
+    from storelib.inject import apply_token_budget, budget_note
+
+    # ``omitted`` and ``arms`` are totals of the hub: they can count rows that
+    # are removed here.
+    injection_risk = payload.get("injection_risk") or 0
+    received = len(rows)
+    rows, removed = _cap_global_rows(rows, namespace, global_limit)
+    short = card_cut = False
+    if all_capped:
+        rows, short, card_cut = _cut_ranked_rows(rows, limit)
+    if len(rows) != received:  # do not count a row that is not returned
+        injection_risk = sum(1 for row in rows if isinstance(row, dict)
+                             and row.get("prompt_injection_risk"))
+    usable = [row for row in rows if _usable_row(row)]
+    skipped = len(rows) - len(usable)
+    if skipped and not usable:
+        out = _recall_failure("rows-unreadable", budget_tokens)
+        out["skipped_rows"] = skipped
+        if removed:
+            out["global_rows_removed"] = len(removed)
+        return out
+    rows, tokens_used, dropped, stats = apply_token_budget(
+        usable, budget_tokens, with_stats=True, legacy_injection_wire=False)
+    omitted = (payload.get("omitted") or 0) + dropped
+    out = empty_envelope(
+        "ok" if rows else "all-omitted" if dropped
+        else "global-limit" if removed
+        else "all-omitted" if omitted else "no-match", budget_tokens)
+    out.update(
+        results=rows, count=len(rows), omitted=omitted,
+        candidate_ids=[row.get("id") for row in rows],
+        tokens_used=tokens_used, budget_dropped=stats["dropped"],
+        budget_admission=stats["admission_used"],
+        budget_truncated=stats["truncated"],
+        budget_dropped_protected=stats["dropped_protected"],
+        excluded=payload.get("excluded") or [],
+        arms=payload.get("arms") or {},
+        injection_risk=injection_risk)
+    # The hub leaves out the project rows that an entity card stands for, so
+    # they are gone when the card is removed or cut here. And in a search of
+    # all namespaces the list of the hub can end before the project rows.
+    missing = card_cut or bool(removed and short) or any(
+        row.get("type") == "entity_card" for row in removed)
+    notes = []
+    if removed:
+        out["global_rows_removed"] = len(removed)
+        if missing or not rows:
+            notes.append("%d matching user:global rows were removed "
+                         "(global_limit)." % len(removed))
+    if missing:
+        notes.append(
+            "Project rows that also match can be missing from this answer.")
+    if notes:
+        out["message"] = " ".join(notes)
+    if skipped:
+        out["skipped_rows"] = skipped
+    if limit > MCP_RECALL_MAX_LIMIT:
+        out["limit_applied"] = MCP_RECALL_MAX_LIMIT
+    if (global_limit is not None and global_limit > MCP_RECALL_GLOBAL_LIMIT
+            and namespace not in (GLOBAL_NAMESPACE, "*")
+            and sum(row["namespace"] == GLOBAL_NAMESPACE for row in usable)
+            <= MCP_RECALL_GLOBAL_LIMIT):
+        out["global_limit_applied"] = MCP_RECALL_GLOBAL_LIMIT
+    if rows:
+        from storelib.recall import _format_fenced_recall
+
+        out["rendered"] = _format_fenced_recall(
+            rows, "Memories returned by an explicit zmem_recall",
+            budget_note=budget_note(stats) or None)
+    return out
+
+
+def _cap_global_rows(rows: list, namespace: str,
+                     global_limit: "int | None") -> "tuple[list, list]":
+    """Enforce ``global_limit`` on a hub answer; the hub cannot be told it.
+
+    Returns (kept, removed). In ``user:global`` itself the rows are the main
+    result, which ``limit`` bounds. A kept row loses a reference to a removed
+    row; a contested row keeps its marker without the id.
+    """
+    if namespace == GLOBAL_NAMESPACE or global_limit is None:
+        return rows, []
+    kept: list = []
+    removed: list = []
+    left = global_limit
+    for row in rows:
+        if isinstance(row, dict) and row.get("namespace") == GLOBAL_NAMESPACE:
+            if left < 1:
+                removed.append(row)
+                continue
+            left -= 1
+        kept.append(row)
+    gone = {row["id"] for row in removed if isinstance(row.get("id"), str)}
+    for i, row in enumerate(kept):
+        if isinstance(row, dict):
+            kept[i] = {key: value for key, value in row.items() if not (
+                key in ("link_of", "update_of") and isinstance(value, str)
+                and value in gone)}
+    return kept, removed
+
+
+def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
+    """Cut the ranked rows of a hub answer to ``limit``.
+
+    Returns (kept, True when there are fewer than ``limit`` ranked rows, True
+    when an entity card was cut). As on the hub, the rows that it adds after
+    them do not count: linked rows and earlier versions, which go when their
+    head is cut or removed, and belief heads, which stand for source rows that
+    the hub left out. A withheld earlier version does not name its head: it
+    follows the newer row that names it in ``update_of``. Without such a row it
+    stays only when nothing was cut, so that it cannot look like an earlier
+    version of another row.
+    """
+    kept: list = []
+    cut: list = []
+    ranked = 0
+    card_cut = False
+    newer: dict = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("update_of"), str):
+            newer.setdefault(row["update_of"], row.get("id"))
+    for row in rows:
+        fields = row if isinstance(row, dict) else {}
+        head = fields.get("unfold_of") or fields.get("link_of")
+        if head:
+            keep = head not in cut
+        elif "link_relation" in fields or "contested_link" in fields:
+            keep = False  # _cap_global_rows removed its head
+        elif "unfold_hop" in fields:
+            follows = newer.get(str(fields.get("id")))
+            keep = follows not in cut if follows else not cut
+        elif fields.get("type") == "belief_head":
+            keep = True
+        else:
+            ranked += 1
+            keep = ranked <= limit
+            if not keep and fields.get("type") == "entity_card":
+                card_cut = True
+        if keep:
+            kept.append(row)
+        else:
+            cut.append(fields.get("id"))
+    return kept, ranked < limit, card_cut
+
+
+def _recall_failure(reason: str, budget_tokens: int) -> dict:
+    """A named failure that cannot be read as "nothing found"."""
+    out = empty_envelope(reason, budget_tokens)
+    if reason in RECALL_NOT_RUN:
+        text = "zmem recall did not run (%s)."
+    elif reason == "rows-unreadable":
+        text = "zmem recall could not read the returned rows (%s)."
+    else:
+        text = "zmem recall failed (%s); the hub may or may not have searched."
+    out["message"] = (text % reason
+                      + " This does not mean that no memory matches.")
+    return out
+
+
+def _usable_row(row: object) -> bool:
+    """True when the budget and fence code can carry this hub row.
+
+    One row at a time: a failure over the whole list does not name the bad row.
+    """
+    from storelib.inject import apply_token_budget
+    from storelib.recall import _format_fenced_recall
+
+    if not isinstance(row, dict) or not isinstance(
+            row.get("confidence"), (int, float)):
+        return False
+    try:
+        apply_token_budget([row], 6000, legacy_injection_wire=False)
+        _format_fenced_recall([row], "probe")
+    except Exception:  # noqa: BLE001 - one bad row must not fail the recall
+        return False
+    return True
 
 
 def _capture_result(*, ok: bool, reason: str = "", **fields: object) -> dict:
@@ -553,7 +814,16 @@ def run_request(request: dict) -> dict:
         sys.path.insert(0, _BRIDGE_PATH)
         from fleet.transport import TransportMode, resolve_transport_mode
         mode, _reason = resolve_transport_mode(os.environ)
-        if mode is TransportMode.mcp:
+        if mode is TransportMode.mcp and request.get("explicit") is True:
+            envelope = _recall_remote(
+                query=query,
+                namespace=namespace,
+                limit=limit,
+                global_limit=(None if request.get("global_limit") in (None, "")
+                              else global_limit),
+                budget_tokens=budget,
+            )
+        elif mode is TransportMode.mcp:
             envelope = _prefetch_remote(
                 query=query,
                 namespace=namespace,

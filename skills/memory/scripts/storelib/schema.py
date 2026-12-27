@@ -3113,6 +3113,16 @@ _BELIEF_SCHEMA_DDL = (
 # v-independent additive table (issue #255): the purge deny-list. Rows are
 # written by `purge` and consulted by ingest-jsonl's absent-id branch so a
 # purged id cannot be re-inserted from a peer export.
+#
+# ``purged_at`` is the time of the run, then what the id was, and for a memory a
+# hash of its namespace (issue #710). They are not columns of their own, because
+# purge never migrates a backup. An older client writes only the time, so its
+# evidence ids look like memory ids. It also leaves an entry that is there: if
+# it purges a memory whose id is listed as evidence, the entry stays evidence
+# and does not block an import of that memory.
+PURGED_MEMORY = " memory"
+PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
+PURGED_EVIDENCE = " evidence"
 _PURGE_SCHEMA_DDL = (
     """
     CREATE TABLE IF NOT EXISTS purged_id (

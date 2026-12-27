@@ -636,8 +636,16 @@ def _cache_drop(project_dir: Path) -> None:
 
 def _cache_put(project_dir: Path, namespace: str) -> None:
     """Record a successful remote-derived namespace. Best-effort, silent —
-    host.py runs in hook contexts (no stderr, no exceptions)."""
+    host.py runs in hook contexts (no stderr, no exceptions).
+
+    A name that holds a credential is not recorded, and an entry of an older
+    version goes away (issue #698). Without the entry a later git failure
+    resolves to ``user:global``, as for a checkout that was never seen."""
     try:
+        from redaction import namespace_has_credential
+        if namespace_has_credential(namespace):
+            _cache_drop(project_dir)
+            return
         from storelib.namespace_cache import put_cached_namespace
 
         put_cached_namespace(_resolve_data_dir(), project_dir, namespace, now=time.time())
