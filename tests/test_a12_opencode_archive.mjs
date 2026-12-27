@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { check, finish, loadPlugin, scratch, setHub, transcripts }
   from "./_a12_opencode_common.mjs";
 
@@ -124,29 +124,146 @@ await check("an error at the end of a long output is still mined", async () => {
   assert.equal(found.length, 1);
 });
 
-await check("new archive files are private, others keep their mode",
-  async () => {
-    if (process.platform === "win32") return;
-    const mode = (p) => fs.statSync(p).mode & 0o777;
-    await reply("chosen", "override path", []);
-    assert.equal(mode(path.join(transcripts, "chosen.jsonl")), 0o644);
-    const override = process.env.ZMEM_OPENCODE_TRANSCRIPTS;
-    delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
-    try {
-      // The plugin entry fills the variable with its default, as in a host.
-      const storeDirectory = path.join(scratch, "own");
-      await loadPlugin(undefined, { storeDirectory });
-      const folder = path.join(storeDirectory, "transcripts", "opencode");
-      assert.equal(process.env.ZMEM_OPENCODE_TRANSCRIPTS, folder);
-      await reply("new", "default path", []);
-      assert.equal(mode(folder), 0o700);
-      assert.equal(mode(path.join(folder, "new.jsonl")), 0o600);
-      fs.writeFileSync(path.join(folder, "old.jsonl"), "", { mode: 0o644 });
-      await reply("old", "existing file", []);
+const mode = (p) => fs.statSync(p).mode & 0o777;
+const text = (p) => fs.readFileSync(p, "utf-8");
+const OLD = '{"turn_uuid":"old-turn","seq":0}\n';
+
+// Runs body(folder, seedOld) with the default archive folder of the plugin.
+// seedOld makes what an earlier version left: folder 0755, session file 0644.
+async function withDefaultArchive(name, body) {
+  if (process.platform === "win32") return; // no mode bits there
+  const saved = { ZMEM_DATA: process.env.ZMEM_DATA,
+    ZMEM_OPENCODE_TRANSCRIPTS: process.env.ZMEM_OPENCODE_TRANSCRIPTS };
+  delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+  try {
+    const storeDirectory = path.join(scratch, name);
+    const folder = path.join(storeDirectory, "transcripts", "opencode");
+    // The plugin entry fills the variable with its default, as in a host.
+    await loadPlugin(undefined, { storeDirectory });
+    assert.equal(process.env.ZMEM_OPENCODE_TRANSCRIPTS, folder);
+    await body(folder, () => {
+      fs.mkdirSync(folder, { recursive: true, mode: 0o755 });
+      fs.writeFileSync(path.join(folder, "old.jsonl"), OLD, { mode: 0o644 });
+      assert.equal(mode(folder), 0o755);
       assert.equal(mode(path.join(folder, "old.jsonl")), 0o644);
+    });
+  } finally {
+    Object.assign(process.env, saved);
+  }
+}
+
+async function stderrOf(body) {
+  const write = process.stderr.write;
+  let seen = "";
+  process.stderr.write = (chunk) => { seen += chunk; return true; };
+  try {
+    await body();
+  } finally {
+    process.stderr.write = write;
+  }
+  return seen;
+}
+
+await check("new files in the default archive are private", () =>
+  withDefaultArchive("own-new", async (folder) => {
+    await reply("new", "default path", []);
+    assert.equal(mode(folder), 0o700);
+    assert.equal(mode(path.join(folder, "new.jsonl")), 0o600);
+  }));
+
+await check("an open default archive of an earlier version is made private",
+  () => withDefaultArchive("own-old", async (folder, seedOld) => {
+    seedOld();
+    const old = path.join(folder, "old.jsonl");
+    await reply("old", "existing file", []);
+    assert.equal(mode(old), 0o600);
+    assert.equal(mode(folder), 0o700);
+    assert.ok(text(old).startsWith(OLD), "earlier records are gone");
+    assert.match(text(old), /existing file/);
+    // The folders above it are shared with the store: not touched.
+    assert.equal(mode(path.dirname(folder)), 0o755);
+  }));
+
+await check("a nested host makes the inherited default path private", () =>
+  withDefaultArchive("own-inherited", async (folder, seedOld) => {
+    seedOld();
+    // A nested host gets both variables from the process that set them; its
+    // own copy of the module did not set them.
+    process.env.ZMEM_DATA = path.dirname(path.dirname(folder));
+    const fresh = await import(pathToFileURL(path.join(
+      path.dirname(fileURLToPath(import.meta.url)), "..", "opencode-plugin",
+      "index.mjs")).href + "?nested");
+    assert.equal(fresh.appendTurn({ info: { id: "n1", sessionID: "old",
+      role: "user" }, parts: [{ type: "text", text: "nested" }] }, "x"), true);
+    assert.equal(mode(path.join(folder, "old.jsonl")), 0o600);
+  }));
+
+await check("nothing is written through a symlink in the default archive",
+  () => withDefaultArchive("own-link", async (folder, seedOld) => {
+    seedOld();
+    const victim = path.join(scratch, "victim.txt");
+    fs.writeFileSync(victim, "untouched", { mode: 0o644 });
+    fs.symlinkSync(victim, path.join(folder, "link.jsonl"));
+    const said = await stderrOf(() => reply("link", "private text", []));
+    assert.equal(text(victim), "untouched");
+    assert.equal(mode(victim), 0o644);
+    assert.match(said, /ZMEM_OPENCODE_TRANSCRIPTS/);
+    assert.ok(!said.includes("private text"));
+    // The same for the folder itself.
+    const elsewhere = path.join(scratch, "elsewhere");
+    fs.mkdirSync(elsewhere, { mode: 0o755 });
+    fs.rmSync(folder, { recursive: true });
+    fs.symlinkSync(elsewhere, folder);
+    assert.match(await stderrOf(() => reply("dir", "private text", [])),
+      /ZMEM_OPENCODE_TRANSCRIPTS/);
+    assert.deepEqual(fs.readdirSync(elsewhere), []);
+    assert.equal(mode(elsewhere), 0o755);
+  }));
+
+await check("an archive that cannot be made private gets no text", () =>
+  withDefaultArchive("own-stuck", async (folder, seedOld) => {
+    seedOld();
+    const old = path.join(folder, "old.jsonl");
+    const refused = async (why) => {
+      const said = await stderrOf(() => reply("old", "private text", []));
+      assert.equal(text(old), OLD, why);
+      assert.match(said, /ZMEM_OPENCODE_TRANSCRIPTS/, why);
+    };
+    const { fchmodSync } = fs;
+    const { geteuid } = process;
+    try {
+      fs.fchmodSync = () => {}; // some mounts accept a chmod and ignore it
+      await refused("the folder stays open");
+      fs.chmodSync(folder, 0o700);
+      await refused("the file stays open");
+      fs.fchmodSync = () => { throw new Error("EPERM"); };
+      await refused("the chmod fails");
+      fs.fchmodSync = fchmodSync;
+      process.geteuid = () => geteuid() + 1;
+      await refused("another user owns it");
     } finally {
-      process.env.ZMEM_OPENCODE_TRANSCRIPTS = override;
+      fs.fchmodSync = fchmodSync;
+      process.geteuid = geteuid;
     }
-  });
+    assert.equal(mode(old), 0o644);
+  }));
+
+await check("a path the user chose keeps its modes and links", async () => {
+  if (process.platform === "win32") return;
+  fs.mkdirSync(transcripts, { recursive: true });
+  fs.chmodSync(transcripts, 0o755);
+  fs.writeFileSync(path.join(transcripts, "chosen.jsonl"), OLD,
+    { mode: 0o644 });
+  const target = path.join(scratch, "linked.jsonl");
+  fs.writeFileSync(target, OLD, { mode: 0o644 });
+  fs.symlinkSync(target, path.join(transcripts, "linked.jsonl"));
+  for (const session of ["chosen", "linked"]) {
+    await reply(session, "override path", []);
+    const file = path.join(transcripts, session + ".jsonl");
+    assert.equal(mode(file), 0o644);
+    assert.match(text(file), /override path/);
+  }
+  assert.equal(mode(transcripts), 0o755);
+});
 
 finish();

@@ -79,12 +79,63 @@ await check("a PostgreSQL hub says recall is unsupported", async () => {
   assert.match(out.message, /did not run/);
 });
 
-await check("arguments the hub recall cannot apply are listed", async () => {
+const ids = (out) => out.results.map((r) => r.id);
+
+await check("global_limit 0 returns no user:global row", async () => {
   setHub("sqlite");
-  const out = await recall({ limit: 2, global_limit: 1, budget_tokens: 200 });
-  assert.deepEqual(out.ignored_arguments, ["global_limit"]);
+  for (const namespace of [undefined, "*"]) {
+    const out = await recall({ query: "mixed", limit: 2, global_limit: 0,
+      namespace });
+    assert.deepEqual(ids(out), ["p0", "p1"]);
+    assert.ok(!JSON.stringify(out).includes("user:global"), "global row left");
+    assert.deepEqual(out.candidate_ids, ["p0", "p1"]);
+    assert.equal(out.injection_risk, 0, "counts a row that was not returned");
+    assert.equal(out.omitted, 0);
+  }
   assert.equal(hubCalls()[0].arguments.limit, 2);
-  assert.equal((await recall({})).ignored_arguments, undefined);
+});
+
+await check("a positive global_limit caps the user:global rows", async () => {
+  setHub("sqlite");
+  const one = await recall({ query: "mixed", limit: 2, global_limit: 1 });
+  assert.deepEqual(ids(one), ["p0", "p1", "g0"]);
+  assert.equal(one.injection_risk, 1);
+  // The hub never returns more than 3, so a higher bound is named.
+  const ten = await recall({ query: "mixed", limit: 1, global_limit: 10 });
+  assert.deepEqual(ids(ten), ["p0", "g0", "g1", "g2"]);
+  assert.equal(ten.global_limit_applied, 3);
+});
+
+await check("the default bounds return every hub row", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "mixed" });
+  assert.deepEqual(ids(out),
+    ["p0", "p1", "p2", "p3", "p4", "g0", "g1", "g2"]);
+  assert.equal(hubCalls()[0].arguments.limit, 5);
+  assert.equal(out.global_limit_applied, undefined);
+});
+
+await check("limit 0 returns no row and does not search", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "mixed", limit: 0 });
+  assert.deepEqual(out.results, []);
+  assert.equal(out.rendered, "");
+  assert.equal(out.reason, "zero-limit");
+  assert.match(out.message, /did not run/);
+  assert.deepEqual(hubCalls(), []);
+});
+
+await check("global_limit in the user:global namespace", async () => {
+  setHub("sqlite");
+  const none = await recall({ query: "mixed", namespace: "user:global",
+    global_limit: 0 });
+  assert.deepEqual(none.results, []);
+  assert.equal(none.reason, "zero-limit");
+  assert.deepEqual(hubCalls(), []);
+  // There the rows are the main result, which "limit" bounds.
+  const some = await recall({ query: "mixed", namespace: "user:global",
+    limit: 1, global_limit: 1 });
+  assert.equal(some.count, 4);
 });
 
 await check("large hub rows stay inside the token budget", async () => {

@@ -1069,6 +1069,34 @@ async function main() {
     const turnsB = readJsonLines(fileB);
     ok("own-session finalize: B completes later with full content",
       turnsB.length === 1 && turnsB[0].turn_uuid === "ob");
+
+    // The same with ASSISTANT messages: a transform leaves them open (issue
+    // #724), and each one archives once, whole, on its own completed event.
+    const mkReply = (id, sess, extra) => mkFlat(id, sess,
+      { role: "assistant", parts: [{ type: "text", text: id + " text" }],
+        ...extra });
+    const done = { time: { created: 1767225600000,
+      completed: 1767225602000 } };
+    await hooks.event({ event: mkReply("ra", "sess-own-a", {}) });
+    await hooks.event({ event: mkReply("rb", "sess-own-b", {}) });
+    await hooks["experimental.chat.system.transform"](
+      { sessionID: "sess-own-a", model: {} }, { system: [] });
+    ok("own-session finalize: A's streaming answer stays open at its transform",
+      readJsonLines(fileA).length === 1);
+    ok("own-session finalize: B's streaming answer untouched by A's transform",
+      readJsonLines(fileB).length === 1);
+    await hooks.event({ event: mkReply("rb", "sess-own-b", done) });
+    ok("own-session finalize: B's completed event does not close A",
+      readJsonLines(fileA).length === 1);
+    await hooks.event({ event: mkReply("ra", "sess-own-a", done) });
+    await hooks.event({ event: mkReply("ra", "sess-own-a", done) }); // replay
+    for (const [name, file, id] of [["A", fileA, "ra"], ["B", fileB, "rb"]]) {
+      const turns = readJsonLines(file);
+      ok("own-session finalize: " + name + "'s answer archived once, whole",
+        turns.length === 2 && turns[1].turn_uuid === id
+        && turns[1].role === "assistant"
+        && turns[1].blocks[0].text === id + " text");
+    }
     delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
   }
 
@@ -1092,6 +1120,20 @@ async function main() {
       !fs.existsSync(path.join(tdir, "sess-x.jsonl")));
     ok("no-session transform: session X pending NOT drained",
       mod.drainPending("sess-x").length === 1);
+    // An assistant message stays open too, and archives on completion.
+    const answer = (time) => ({ type: "message.updated", sessionID: "sess-y",
+      info: { id: "my", sessionID: "sess-y", role: "assistant", time,
+        worktree: "C:/oc" } });
+    await hooks.event({ event: answer({ created: 1767225600000 }) });
+    await hooks["experimental.chat.system.transform"]({}, { system: [] });
+    const fileY = path.join(tdir, "sess-y.jsonl");
+    ok("no-session transform: open assistant message NOT finalized",
+      !fs.existsSync(fileY));
+    await hooks.event({ event: answer({ created: 1767225600000,
+      completed: 1767225602000 }) });
+    ok("no-session transform: assistant message archived on completion",
+      fs.existsSync(fileY) && readJsonLines(fileY).length === 1
+      && readJsonLines(fileY)[0].turn_uuid === "my");
     delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
   }
 

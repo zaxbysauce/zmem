@@ -54,9 +54,19 @@ async def _call(url, token, tool, arguments, **_kwargs):
     if tool == "recall":
         if _MODE == "postgres":  # a PostgreSQL hub registers no recall tool
             raise RuntimeError("tool returned isError=True: Unknown tool")
+        query = arguments.get("query")
+        if query == "mixed":
+            # Like the real hub: at least one row of the asked namespace, then
+            # up to 3 user:global rows, whatever the client wants.
+            rows = [dict(_ROW, id="p%d" % i)
+                    for i in range(max(1, arguments["limit"]))]
+            rows += [dict(_ROW, id="g%d" % i, namespace="user:global")
+                     for i in range(3)]
+            rows[-3]["prompt_injection_risk"] = True
+            return {"results": rows, "count": len(rows), "omitted": 0,
+                    "injection_risk": 1}
         if not allowed:
             raise _Refusal("namespace_not_allowed")
-        query = arguments.get("query")
         if query == "deadline":
             raise RuntimeError("deadline_exceeded")
         if query == "protocol":
