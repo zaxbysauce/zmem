@@ -72,6 +72,41 @@ except ImportError:
         FORWARD_COMPAT_SCHEMA_VERSION as COMPAT_CEILING,
     )
 
+# The rules for the principal map. The hub and the write engine use the same
+# file. Without it (a partial or damaged tree) doctor still reports, and the map
+# checks fail: an unchecked map must never read as valid.
+_FLEET_MAP_UNCHECKED = (
+    "cannot be checked: the shared map validator fleet/principal_map.py is "
+    "missing or damaged in this install. The hub checks the map with its own "
+    "rules, but the write engine of this install refuses every write of a "
+    "mapped principal. Restore the file.")
+try:
+    from fleet.principal_map import (
+        ALLOWED_FIELDS as _FLEET_PRINCIPAL_ALLOWED_FIELDS,
+        REQUIRED_FIELDS as _FLEET_PRINCIPAL_REQUIRED_FIELDS,
+        MAX_PRINCIPALS as _FLEET_MAX_PRINCIPALS,
+        MAX_NAMESPACES as _FLEET_MAX_NAMESPACES,
+        MAX_NS_UTF8_BYTES as _FLEET_MAX_NS_UTF8_BYTES,
+        MAX_NS_TOTAL_UTF8_BYTES as _FLEET_MAX_NS_TOTAL_UTF8_BYTES,
+        PRINCIPAL_ID_RE as _FLEET_PRINCIPAL_ID_RE,
+        MAX_PRINCIPAL_ID_CHARS as _FLEET_MAX_PRINCIPAL_ID_CHARS,
+        MAX_TAG_VALUE_CHARS as _FLEET_MAX_TAG_VALUE_CHARS,
+        ALLOWED_CAPABILITIES as _FLEET_ALLOWED_CAPABILITIES,
+        MAX_TOKEN_UTF8_BYTES as _FLEET_MAX_TOKEN_UTF8_BYTES,
+        principal_map_problems as _fleet_principal_map_problems,
+    )
+except Exception:  # noqa: BLE001 - a damaged file must not stop doctor
+    _fleet_principal_map_problems = None  # type: ignore[assignment]
+
+
+def _fleet_map_check_failed(exc: Exception) -> str:
+    """Only the class name: the text of the exception can quote the map."""
+    return ("cannot be checked: the shared map validator "
+            f"fleet/principal_map.py failed ({type(exc).__name__}). The hub "
+            "and the write engine of this install refuse the map. Restore the "
+            "file.")
+
+
 try:
     import host_registry
 except ImportError:
@@ -1664,6 +1699,11 @@ def _check_mcp_token() -> dict:
                 "diagnostic read cap.",
                 mode="principal-map", source="ZMEM_MCP_TOKENS_FILE",
             )
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) {_FLEET_MAP_UNCHECKED}",
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         try:
             problems, principal_count = _fleet_principal_map_problems(raw)
             if problems:
@@ -1704,6 +1744,12 @@ def _check_mcp_token() -> dict:
                 mode="principal-map",
                 source="ZMEM_MCP_TOKENS_FILE",
             )
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) "
+                + _fleet_map_check_failed(exc),
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         # An all-revoked map authenticates nobody (MapTokenVerifier refuses
         # every token) — report warn, never pass (swarm-pr-review PRR-001).
         all_revoked = bool(principal_count) and revoked == principal_count
@@ -6261,29 +6307,6 @@ _FLEET_PROBE_TIMEOUT_S = 3.0
 _FLEET_FDE_PROBE_ENV = "ZMEM_FLEET_FDE_PROBE"
 _FLEET_HELPER_TIMEOUT_S = 10.0
 
-# Principal-map parity constants (issue #291): doctor mirrors
-# hermes-plugin/server/auth.py's parser limits WITHOUT importing server auth
-# (its loader exits on error). A supp test imports auth's constants and pins
-# these equal, so the two rule sets cannot drift.
-_FLEET_PRINCIPAL_ALLOWED_FIELDS = frozenset(
-    {"principal", "host", "harness", "namespaces", "capabilities", "revoked"})
-_FLEET_PRINCIPAL_REQUIRED_FIELDS = frozenset(
-    {"principal", "host", "harness"})
-_FLEET_MAX_PRINCIPALS = 256
-_FLEET_MAX_NAMESPACES = 128
-_FLEET_MAX_NS_UTF8_BYTES = 256
-_FLEET_MAX_NS_TOTAL_UTF8_BYTES = 8192
-# Grammar parity with auth (review round 1): the hub refuses maps on these
-# rules, so the doctor lane and the issuer must too — a map the hub would
-# exit-2 on must never report "valid".
-import re as _re_fleet  # noqa: E402  (module-level, beside its constant)
-_FLEET_PRINCIPAL_ID_RE = _re_fleet.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_FLEET_MAX_PRINCIPAL_ID_CHARS = 64
-_FLEET_MAX_TAG_VALUE_CHARS = 128
-_FLEET_ALLOWED_CAPABILITIES = frozenset(
-    {"read", "passive", "write", "mutate", "admin"})
-_FLEET_MAX_TOKEN_UTF8_BYTES = 4096
-
 
 def _fleet_remote_url() -> str:
     """The configured hub URL (issue #287 chain: ZMEM_REMOTE_URL, else the
@@ -6708,6 +6731,11 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
             return _check("fleet-principal", "fail",
                           f"ZMEM_MCP_TOKENS_FILE ({str(path)}) exceeds the "
                           "4 MiB diagnostic read cap.")
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) {_FLEET_MAP_UNCHECKED}",
+                principal_count=0)
         # PRR-015 (swarm-pr-review): the validator encodes token keys to
         # UTF-8 and can raise on escaped-surrogate keys — contain it to a
         # structured verdict like the mcp-token branch does (the hub's own
@@ -6719,6 +6747,12 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
                 "fleet-principal", "fail",
                 f"ZMEM_MCP_TOKENS_FILE ({str(path)}) cannot be validated: "
                 f"{exc}",
+                principal_count=0)
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) "
+                + _fleet_map_check_failed(exc),
                 principal_count=0)
         if problems:
             return _check("fleet-principal", "fail",
@@ -6758,134 +6792,6 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
     return _check("fleet-principal", "skip",
                   "No principal configuration on this machine "
                   "(neither ZMEM_MCP_TOKENS_FILE nor a broker credential).")
-
-
-def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
-    """Structural validation of a principal map with auth-parser parity.
-
-    Mirrors hermes-plugin/server/auth.py _parse_principal_map's load-bearing
-    rules (allowed/required field split, revoked boolean, duplicate ids,
-    normalized-token collisions, count limits, per-namespace and aggregate
-    namespace UTF-8 byte budgets). A supp test pins this rule set against
-    the server parser's constants. Token VALUES never leave this function.
-    """
-    import hashlib
-    import json as _json
-
-    problems: list[str] = []
-    try:
-        obj = _json.loads(raw)
-    except RecursionError:
-        return (["map is nested too deeply to parse (the hub parser would "
-                 "refuse it)"], 0)
-    except ValueError as exc:
-        return ([f"map is not valid JSON ({exc})"], 0)
-    if not isinstance(obj, dict):
-        return (["map must be a JSON object mapping tokens to principals"], 0)
-    if not obj:
-        return (["map is empty — a map that authenticates nobody is a "
-                 "misconfiguration"], 0)
-    allowed = _FLEET_PRINCIPAL_ALLOWED_FIELDS
-    required = _FLEET_PRINCIPAL_REQUIRED_FIELDS
-    seen_ids: set[str] = set()
-    seen_tokens: set[str] = set()
-    for token, entry in obj.items():
-        if not isinstance(token, str) or not token.strip():
-            problems.append("map keys must be non-empty token strings")
-            continue
-        if len(token.encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
-            problems.append(
-                f"a token exceeds {_FLEET_MAX_TOKEN_UTF8_BYTES} UTF-8 bytes")
-        norm = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
-        if norm in seen_tokens:
-            problems.append("duplicate normalized token")
-        seen_tokens.add(norm)
-        if not isinstance(entry, dict):
-            problems.append("entry must be a JSON object")
-            continue
-        unknown = sorted(set(entry) - allowed)
-        if unknown:
-            problems.append(f"unknown field(s) {unknown}")
-        missing = required - set(entry)
-        if missing:
-            problems.append(f"missing required field(s) {sorted(missing)}")
-        entry_ns_bytes = 0
-        pid = entry.get("principal")
-        if isinstance(pid, str) and pid.strip():
-            pid = pid.strip()
-            if pid in seen_ids:
-                problems.append(f"duplicate principal id {pid!r}")
-            seen_ids.add(pid)
-            if (len(pid) > _FLEET_MAX_PRINCIPAL_ID_CHARS
-                    or not _FLEET_PRINCIPAL_ID_RE.match(pid)):
-                problems.append(
-                    f"'principal' must match [A-Za-z0-9][A-Za-z0-9._-]* and "
-                    f"be at most {_FLEET_MAX_PRINCIPAL_ID_CHARS} characters")
-        elif "principal" in entry:
-            problems.append("'principal' must be a non-empty string")
-        for field in ("host", "harness"):
-            value = entry.get(field)
-            if not isinstance(value, str):
-                if field in entry:
-                    problems.append(
-                        f"'{field}' must be a string matching "
-                        "[A-Za-z0-9][A-Za-z0-9._-]* (at most "
-                        f"{_FLEET_MAX_TAG_VALUE_CHARS} characters)")
-            else:
-                value = value.strip()
-                if (not value
-                        or len(value) > _FLEET_MAX_TAG_VALUE_CHARS
-                        or not _FLEET_PRINCIPAL_ID_RE.match(value)):
-                    problems.append(
-                        f"'{field}' must match "
-                        "[A-Za-z0-9][A-Za-z0-9._-]* and be at most "
-                        f"{_FLEET_MAX_TAG_VALUE_CHARS} characters")
-        revoked = entry.get("revoked")
-        if revoked is not None and not isinstance(revoked, bool):
-            problems.append("'revoked' must be a boolean when present")
-        namespaces = entry.get("namespaces")
-        if namespaces is not None:
-            if (not isinstance(namespaces, list)
-                    or not namespaces
-                    or not all(isinstance(n, str) for n in namespaces)):
-                problems.append(
-                    "'namespaces' must be a NON-EMPTY list of strings")
-            else:
-                if any(not n.strip() for n in namespaces):
-                    problems.append("'namespaces' entries must be non-empty")
-                if len(namespaces) > _FLEET_MAX_NAMESPACES:
-                    problems.append(
-                        f"'namespaces' exceeds the maximum of "
-                        f"{_FLEET_MAX_NAMESPACES} entries")
-                from schema_meta import is_valid_namespace  # noqa: PLC0415
-                for ns in namespaces:
-                    if not is_valid_namespace(ns):
-                        problems.append(
-                            f"namespace {ns[:40]!r} is not a valid scoped "
-                            "namespace (the hub parser would refuse it)")
-                    ns_bytes = len(ns.encode("utf-8"))
-                    if ns_bytes > _FLEET_MAX_NS_UTF8_BYTES:
-                        problems.append(
-                            f"a namespace exceeds {_FLEET_MAX_NS_UTF8_BYTES} "
-                            "UTF-8 bytes")
-                    entry_ns_bytes += ns_bytes
-        if entry_ns_bytes > _FLEET_MAX_NS_TOTAL_UTF8_BYTES:
-            problems.append(
-                f"an entry's namespaces exceed the per-entry aggregate of "
-                f"{_FLEET_MAX_NS_TOTAL_UTF8_BYTES} UTF-8 bytes")
-        capabilities = entry.get("capabilities")
-        if capabilities is not None:
-            if (not isinstance(capabilities, list) or not capabilities
-                    or not all(isinstance(c, str) for c in capabilities)
-                    or any(c not in _FLEET_ALLOWED_CAPABILITIES
-                           for c in capabilities)):
-                problems.append(
-                    "'capabilities' must be a NON-EMPTY list from "
-                    + ", ".join(sorted(_FLEET_ALLOWED_CAPABILITIES)))
-    if len(obj) > _FLEET_MAX_PRINCIPALS:
-        problems.append(
-            f"map exceeds the maximum of {_FLEET_MAX_PRINCIPALS} principals")
-    return (problems, len(obj))
 
 
 _FLEET_QUEUE_SAMPLE_CAP = 5
