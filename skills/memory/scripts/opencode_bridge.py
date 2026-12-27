@@ -17,7 +17,8 @@ Contract highlights (see the issue + trace plan):
   A remote client must never open its own SQLite store just because the
   OpenCode hook fired.
 - The selector is the sole budget owner: this bridge NEVER calls
-  ``apply_token_budget`` a second time.
+  ``apply_token_budget`` a second time on its result.  The hub's ``recall``
+  tool has no budget, so only that path applies one here.
 - Moments are restricted to the selector's five; anything else is refused
   with the empty envelope + a diagnostic.
 - stdin is decoded and stdout is encoded EXPLICITLY as UTF-8 via the raw
@@ -52,9 +53,13 @@ MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
 # The hub's recall tool silently caps ``limit`` here (50 less its link rows).
 MCP_RECALL_MAX_LIMIT = 48
+# It takes no ``global_limit``: it adds up to this many user:global rows to a
+# project search, always.
+MCP_RECALL_GLOBAL_LIMIT = 3
+GLOBAL_NAMESPACE = "user:global"
 # Recall failures where the hub certainly did not search.
 RECALL_NOT_RUN = frozenset((
-    "empty-query", "mcp-package-missing", "token-file-invalid",
+    "empty-query", "zero-limit", "mcp-package-missing", "token-file-invalid",
     "namespace_not_allowed", "capability_denied", "principal_mismatch",
     "authorization_denied", "protocol_incompatible",
     "postgres-recall-unsupported",
@@ -206,6 +211,9 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         raise ValueError("MCP transport selected without a hub URL")
     if not query.strip():
         return _recall_failure("empty-query", budget_tokens)
+    # The hub raises a limit of 0 to 1, so a request for no rows stops here.
+    if limit == 0 or (global_limit == 0 and namespace == GLOBAL_NAMESPACE):
+        return _recall_failure("zero-limit", budget_tokens)
     try:
         transport._resolve_token(None, os.environ)
     except transport._TokenFileInvalid:
@@ -250,6 +258,12 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     # ``budget_tokens``. This is the only budget pass on this path.
     from storelib.inject import apply_token_budget, budget_note
 
+    injection_risk = payload.get("injection_risk") or 0
+    capped = _cap_global_rows(rows, namespace, global_limit)
+    if len(capped) != len(rows):  # do not count a row that was not asked for
+        rows = capped
+        injection_risk = sum(1 for row in rows if isinstance(row, dict)
+                             and row.get("prompt_injection_risk"))
     usable = [row for row in rows if _usable_row(row)]
     skipped = len(rows) - len(usable)
     if skipped and not usable:
@@ -271,18 +285,14 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         budget_dropped_protected=stats["dropped_protected"],
         excluded=payload.get("excluded") or [],
         arms=payload.get("arms") or {},
-        injection_risk=payload.get("injection_risk") or 0)
+        injection_risk=injection_risk)
     if skipped:
         out["skipped_rows"] = skipped
     if limit > MCP_RECALL_MAX_LIMIT:
         out["limit_applied"] = MCP_RECALL_MAX_LIMIT
-    # The hub's recall tool takes only a row limit, and at least 1.
-    ignored = [name for name, unused in (
-        ("limit", limit == 0),
-        ("global_limit", global_limit != MCP_PREFETCH_GLOBAL_LIMIT),
-    ) if unused]
-    if ignored:
-        out["ignored_arguments"] = ignored
+    if (global_limit > MCP_RECALL_GLOBAL_LIMIT
+            and namespace not in (GLOBAL_NAMESPACE, "*")):
+        out["global_limit_applied"] = MCP_RECALL_GLOBAL_LIMIT
     if rows:
         from storelib.recall import _format_fenced_recall
 
@@ -290,6 +300,25 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
             rows, "Memories returned by an explicit zmem_recall",
             budget_note=budget_note(stats) or None)
     return out
+
+
+def _cap_global_rows(rows: list, namespace: str, global_limit: int) -> list:
+    """Enforce ``global_limit`` on a hub answer; the hub cannot be told it.
+
+    The hub's own limit already is the default. In ``user:global`` itself the
+    rows are the main result, which ``limit`` bounds.
+    """
+    if namespace == GLOBAL_NAMESPACE or global_limit == MCP_RECALL_GLOBAL_LIMIT:
+        return rows
+    kept = []
+    left = global_limit
+    for row in rows:
+        if isinstance(row, dict) and row.get("namespace") == GLOBAL_NAMESPACE:
+            if left < 1:
+                continue
+            left -= 1
+        kept.append(row)
+    return kept
 
 
 def _recall_failure(reason: str, budget_tokens: int) -> dict:
@@ -307,7 +336,10 @@ def _recall_failure(reason: str, budget_tokens: int) -> dict:
 
 
 def _usable_row(row: object) -> bool:
-    """True when the budget and fence code can carry this hub row."""
+    """True when the budget and fence code can carry this hub row.
+
+    One row at a time: a failure over the whole list does not name the bad row.
+    """
     from storelib.inject import apply_token_budget
     from storelib.recall import _format_fenced_recall
 

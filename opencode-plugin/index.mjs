@@ -566,16 +566,64 @@ export function normalizeOpenCodeMessage(message, sourcePath, seq) {
   };
 }
 
+let ownTranscriptRoot = null; // the default that the plugin entry filled in
+
+function defaultTranscriptRoot() {
+  return path.join(process.env.ZMEM_DATA || path.join(homeDir(), ".zmem"),
+                   "transcripts", "opencode");
+}
+
 // ZMEM_OPENCODE_TRANSCRIPTS (and the <ZMEM_DATA>/transcripts/opencode
 // default) is a DIRECTORY of *.jsonl transcripts per the mining contract
 // (store.py mine-history --source opencode globs <dir>/*.jsonl); a path
 // ending in .jsonl is honored as a direct FILE override for test callers.
-let ownTranscriptRoot = null; // the default that the plugin entry filled in
-
 function transcriptRoot() {
-  return process.env.ZMEM_OPENCODE_TRANSCRIPTS
-    || path.join(process.env.ZMEM_DATA || path.join(homeDir(), ".zmem"),
-                 "transcripts", "opencode");
+  return process.env.ZMEM_OPENCODE_TRANSCRIPTS || defaultTranscriptRoot();
+}
+
+// True for the default folder, which only this plugin writes. The plugin
+// entry exports the variable, so a nested host inherits the default as a set
+// value: compare the path, not only what this module filled in.
+function usesOwnTranscriptRoot() {
+  const root = transcriptRoot();
+  return root === ownTranscriptRoot || root === defaultTranscriptRoot();
+}
+
+// POSIX: opens a session file of the default archive for append and makes the
+// folder 0700 and the file 0600, because an earlier version left them open to
+// other users. It checks and changes the open descriptors, never a path, so a
+// symlink is refused, not followed. Throws before any text is written.
+function openOwnArchive(target) {
+  const { O_RDONLY, O_WRONLY, O_APPEND, O_CREAT, O_DIRECTORY, O_NOFOLLOW,
+    O_NONBLOCK } = fs.constants;
+  const openPrivate = (file, flags, mode, isRightType) => {
+    const fd = fs.openSync(file, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+    try {
+      let stat = fs.fstatSync(fd);
+      if (!isRightType(stat) || stat.uid !== process.geteuid()) {
+        throw new Error("wrong type or owner: " + file);
+      }
+      if (stat.mode & 0o077) {
+        fs.fchmodSync(fd, mode);
+        stat = fs.fstatSync(fd); // some mounts ignore a chmod
+      }
+      if (stat.mode & 0o077) throw new Error("open to other users: " + file);
+      return fd;
+    } catch (exc) {
+      fs.closeSync(fd);
+      throw exc;
+    }
+  };
+  try {
+    fs.closeSync(openPrivate(path.dirname(target), O_RDONLY | O_DIRECTORY,
+      0o700, (stat) => stat.isDirectory()));
+    return openPrivate(target, O_WRONLY | O_APPEND | O_CREAT, 0o600,
+      (stat) => stat.isFile());
+  } catch (exc) {
+    throw new Error("the default archive must be a real folder and file that "
+      + "you own and that is closed to other users (" + exc.message + "). Fix "
+      + "it, or set ZMEM_OPENCODE_TRANSCRIPTS to a folder that you choose");
+  }
 }
 
 function transcriptFileFor(sessionId) {
@@ -616,10 +664,9 @@ const seqCounters = new Map();    // per-FILE seq state (per session file)
 // a PERSISTED ARCHIVE, so secret-like content is redacted at the write
 // boundary. This is the high-precision credential core of
 // skills/memory/scripts/redaction.py (credential, URL and sshpass shapes)
-// with
-// the same [REDACTED_SECRET] marker; the python miner still runs the full
-// redact_text pipeline downstream (defense in depth). The generic entropy
-// patterns (base64-40+/hex-32+) are intentionally NOT ported — too
+// with the same [REDACTED_SECRET] marker; the python miner still runs the
+// full redact_text pipeline downstream (defense in depth). The generic
+// entropy patterns (base64-40+/hex-32+) are intentionally NOT ported — too
 // false-positive-prone for a capture path; the python lane still owns them.
 const REDACTED_SECRET = "[REDACTED_SECRET]";
 const CAPTURE_KEYVALUE_SECRET = /(api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)(\s*[:=]\s*)(\S{8,})/gi;
@@ -808,14 +855,22 @@ export function appendTurn(message, sourcePath) {
       return b;
     });
     if (redactions) turn.secret_warning = true;
-    // New folders and files are private on POSIX (Windows ignores the mode;
-    // existing ones keep theirs). A path the user chose is left to the user.
-    const root = process.env.ZMEM_OPENCODE_TRANSCRIPTS;
-    const own = !root || root === ownTranscriptRoot;
+    const line = JSON.stringify(turn) + "\n";
+    // A path the user chose is left to the user. Windows has no mode bits:
+    // there the ACL of the parent folder applies, and nothing checks it.
+    const own = process.platform !== "win32" && usesOwnTranscriptRoot();
     fs.mkdirSync(path.dirname(target),
       { recursive: true, ...(own && { mode: 0o700 }) });
-    fs.appendFileSync(target, JSON.stringify(turn) + "\n",
-      { encoding: "utf-8", ...(own && { mode: 0o600 }) });
+    if (own) {
+      const fd = openOwnArchive(target);
+      try {
+        fs.appendFileSync(fd, line, "utf-8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      fs.appendFileSync(target, line, "utf-8");
+    }
     seqCounters.set(target, seq);
     finalizedTurns.add(turnUuid);
     return true;

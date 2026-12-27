@@ -428,6 +428,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the transcript archive keeps assistant content with secret shapes masked, and
   an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
   delivery reservation of #723 AC2 is not part of this change.
+  Visible changes on Linux and macOS: the default archive folder becomes 0700
+  and a session file 0600 at the next write, also when an earlier version made
+  them. The adapter writes no turn, and prints the cause on stderr, when it
+  cannot do this, or when the folder or file is a symlink or has another owner.
+  Any other path set with `ZMEM_OPENCODE_TRANSCRIPTS` is not changed.
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
