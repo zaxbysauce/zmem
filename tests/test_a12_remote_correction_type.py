@@ -151,6 +151,7 @@ def _traces_any_case(root, value):
 def _retained(client):
     """The messages in every local review queue."""
     return [item["message"] for path in client.glob("queue/*.json")
+            if path.name != "hub-tools.json"  # the kept answer of the hub
             for item in json.loads(path.read_text(encoding="utf-8"))]
 
 
