@@ -141,16 +141,32 @@ class LegacyPrincipal:
 _LegacyPrincipal = LegacyPrincipal
 
 
+class PrincipalMapUnavailable(Exception):
+    """The configured principal map cannot answer who a principal is.
+
+    This is a temporary state of the file, not a verdict about the caller. The
+    whole batch is refused as retryable, and the client keeps every op pending
+    (issue #712). A per-op refusal is final and would lose the ops.
+    """
+
+    reason = "principal_map_unavailable"
+
+
 def principal_lookup_from_env(env=None):
-    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE`` (the same map
-    file auth.py loads — a JSON document with a ``principals`` list whose
-    entries carry ``principal``/``capabilities``/``revoked``). This is the
-    CLI mirror of the hub-side map lookup so the capability gate enforces
-    IDENTICALLY on the CLI and MCP routes; the parse is deliberately minimal
-    (id, capabilities, revoked) and fail-closed: any unreadable/malformed map
-    or unknown id resolves to None => denied for EVERY kind (issue #414:
-    the unknown_principal gate rejects a non-empty unresolved principal
-    regardless of op kind)."""
+    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE``.
+
+    This is the CLI mirror of the hub-side map lookup, so the capability gate
+    enforces IDENTICALLY on the CLI and MCP routes. The file is the token map
+    that auth.py loads.
+
+    An unknown id resolves to None => denied for EVERY kind (issue #414: the
+    unknown_principal gate rejects a non-empty unresolved principal
+    regardless of op kind).
+
+    A configured map that cannot be read, or that the hub would refuse to
+    load, raises :class:`PrincipalMapUnavailable`. The hub keeps its previous
+    map for such a file. Reading it leniently here could give a principal more
+    than the hub gives it: a misspelled ``namespaces`` removes the scope."""
 
     import json as _json
     import os as _os
@@ -159,35 +175,38 @@ def principal_lookup_from_env(env=None):
     if not path:
         return None
     try:
-        raw = _json.loads(Path(path).read_text(encoding="utf-8",
-                                               errors="replace"))
-    except (OSError, ValueError):
-        return None
+        # The same expansion as auth.load_principal_map and doctor.py.
+        file = Path(path).expanduser()
+        if not file.is_file():  # opening a pipe or a device could block
+            raise PrincipalMapUnavailable
+        text = file.read_text(encoding="utf-8")
+        # Imported here: only a map-mode batch needs it.
+        from fleet.principal_map import principal_map_problems
+        if principal_map_problems(text)[0]:
+            raise PrincipalMapUnavailable
+        raw = _json.loads(text)
+    except PrincipalMapUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - no verdict without a checked map
+        # An unreadable file, no home directory for ``~``, or a validator that
+        # is missing, damaged or raises: the map is not checked.
+        raise PrincipalMapUnavailable from exc
     return _PrincipalIndex(raw)
 
 
 class _PrincipalIndex:
-    """Tiny by-id index over the tokens-file principal map (read-only)."""
+    """Tiny by-id index over auth.py's token map: the keys are tokens, each
+    entry names its principal id (read-only)."""
 
     __slots__ = ("_by_id",)
 
     def __init__(self, raw):
-        entries = raw.get("principals") if isinstance(raw, dict) else raw
         self._by_id = {}
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
-        elif isinstance(raw, dict):
-            # The token-keyed map shape (auth.py's PrincipalMap file): keys
-            # are tokens, each entry names its principal id.
-            for entry in raw.values():
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
+        for entry in raw.values():
+            if isinstance(entry, dict):
+                pid = entry.get("principal")
+                if isinstance(pid, str) and pid.strip():
+                    self._by_id[pid.strip()] = entry
 
     def __call__(self, principal_id):
         entry = self._by_id.get((principal_id or "").strip())
@@ -264,6 +283,13 @@ def mutate_allowed(principal_obj: Any) -> bool:
     if not capabilities:
         return False
     return "mutate" in capabilities or "admin" in capabilities
+
+
+def _identity_denied(principal: str, effective: Any) -> bool:
+    """A named principal that is unknown, or revoked, has no op at all. The
+    hub's ``by_principal_id`` treats a revoked entry as unknown too."""
+    return bool(principal) and (
+        effective is None or bool(getattr(effective, "revoked", False)))
 
 
 def write_allowed(principal_obj: Any) -> bool:
@@ -468,7 +494,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
             if kind not in ("add", "capture", "update", "knowledge_link"):
                 continue
             args = raw.get("args") or {}
-            if principal and effective is None:
+            if _identity_denied(principal, effective):
                 continue
             if kind in _MUTATING_KINDS and not mutate_allowed(effective):
                 continue
@@ -727,7 +753,9 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # hub denies unknown ids on every route; previously only the
             # mutating kinds were denied, leaving add/capture to pass with a
             # vacuous namespace gate (effective=None is always "allowed").
-            if principal and effective is None:
+            # A revoked principal is denied for every kind too, as on the hub
+            # (issue #712).
+            if _identity_denied(principal, effective):
                 receipts.append(_receipt(op_id, kind, "rejected",
                                          error="unknown_principal"))
                 continue

@@ -112,11 +112,11 @@ def _write_tokens_map(tmp: str) -> str:
     """The real CLI/hub principal map: ONE scoped principal allowed only
     project:allowed with the mutate capability."""
     path = Path(tmp) / "tokens.json"
-    path.write_text(json.dumps({"principals": [{
+    path.write_text(json.dumps({"token-c1": {
         "principal": "p-scoped", "host": "host-a", "harness": "harness-a",
         "namespaces": ["project:allowed"], "capabilities": ["mutate"],
         "revoked": False,
-    }]}), encoding="utf-8")
+    }}), encoding="utf-8")
     return str(path)
 
 

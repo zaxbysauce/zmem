@@ -511,6 +511,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   file refuses with the documented rc 2 JSON report instead of a traceback.
 - Give dispatched DeepSeek reconnect writes a bounded response window and
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+- A hub whose token map file cannot be read no longer makes clients lose queued
+  writes. The op engine refuses the whole batch with the retryable reason
+  `principal_map_unavailable`, and the client keeps every op pending until the
+  queue age limit (7 days by default). A later enqueue moves older pending ops
+  to the expired journal, which `doctor --fleet` reports. The hub gives the same
+  answer instead of a final `namespace_not_allowed` receipt while the file is
+  not the map that it has loaded, and logs the kind of fault at most once per
+  minute. A map that is rewritten while the hub starts is now loaded at the next
+  check. `~` in `ZMEM_MCP_TOKENS_FILE` now works for the engine too, and the
+  engine rejects `add` and `capture` of a revoked principal (#712). A missing or
+  damaged map validator (`fleet/principal_map.py`) gives the same retryable
+  refusal; the hub logs it at startup and `doctor` reports that the map cannot
+  be checked. In remote mode,
+  the CLI and `ops-enqueue` refuse a write with exit 2 when the hub does not
+  offer the `apply_ops` tool, for example a PostgreSQL hub, instead of queueing
+  an op that can never arrive. A write to an unreachable hub still queues (#713).
 
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
