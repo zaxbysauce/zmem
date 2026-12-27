@@ -493,6 +493,43 @@ newline-separated allow-list the hub forwards from the token config;
 it can only narrow the legacy identity, refuses an explicit empty
 value, and is mutually exclusive with `--principal`.
 
+The engine reads `ZMEM_MCP_TOKENS_FILE` again for each batch of a mapped
+principal (issue #712). When the file is missing, unreadable, or one that the
+hub would refuse to load, the engine refuses the whole batch before it applies
+an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
+retryable: true}`, and the client keeps every op pending until the queue age
+limit (`ZMEM_OPQUEUE_MAX_AGE_DAYS`, 7 days by default). A later enqueue moves
+older pending ops to the expired journal (see "Op-queue loss visibility"
+below). The hub logs `zmem_mcp_principal_map_unavailable` with the kind of
+fault, at most once per minute.
+
+Reads continue with the hub's previous map, but the hub does not deny an op
+finally with it. Before the hub sends a `namespace_not_allowed` receipt (issue
+#702), it checks that the file can be opened and has the modification time of
+the map that it loaded. If not, it answers `principal_map_unavailable` for the
+whole batch. This covers a failed reload, a missing file, and a new valid file
+that the hub has not loaded yet. The hub checks for a new file at most once per
+second, on a request. The check does not read the file, so a change that keeps
+the modification time is not seen until a SIGHUP or a restart. When the loaded
+map matches the file, an op outside the scope gets its final `rejected` receipt.
+
+The hub does not accept the token of an unknown or revoked principal (HTTP
+401). When a reload removes or revokes a principal after its token was
+accepted, the hub answers `capability_denied` for the whole batch. Neither
+answer has receipts, so the ops stay pending as above. Only the engine gives
+such a principal a final `rejected` receipt for each op: on direct use of
+`apply-ops --principal`, and in the short time before the hub has loaded a map
+that removes or revokes the principal.
+
+A leading `~` in the path means the hub account's home directory, for hub and
+engine. Hub, engine and doctor check the map with `fleet/principal_map.py` of
+the checkout. When that file is missing or damaged, the engine refuses each
+batch as `principal_map_unavailable`, doctor fails the map checks as "cannot be
+checked", and the hub uses its own rules and logs
+`zmem_mcp_principal_map_validator_missing` once at startup. When the validator
+loads but raises, the hub refuses the map: exit 2 at startup, and the previous
+map stays on a reload. The engine and doctor answer as for a damaged file.
+
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,
 including while the hub is unreachable (the offline-recall scenario is
@@ -585,6 +622,27 @@ subcommand into four bands — no split-brain local store on a remote box:
   REFUSED with exit 2 naming the flag rather than silently dropped.
   `--content -` reads stdin before enqueue; capture-mode resolves the
   `ZMEM_CAPTURE_MODE` intent exactly like the local dispatch.
+  Only the hub's `apply_ops` tool can empty this queue, and a PostgreSQL hub
+  does not have it. When `hello` lists the hub's tools without `apply_ops`,
+  these commands and `ops-enqueue` exit 2, name the missing tool, and queue
+  nothing (issue #713). `add` is refused too. The hub's own `add` tool cannot
+  carry the CLI's capture mode, and the CLI keeps no operation id with which
+  it could resolve a lost response. The answer of the hub is kept in
+  `<data dir>/queue/hub-tools.json`, for one hub URL: 1 hour when the tool is
+  there, 5 minutes when it is not, and 1 minute when the hub did not answer.
+  The question takes at most 3 seconds. Without a valid kept answer, a write
+  to an unreachable hub queues as before. After a hub changes to PostgreSQL,
+  a client can still queue writes for up to 1 hour. Ops that are already
+  queued for such a hub are not deleted. They stay pending, and a later enqueue
+  moves those past the age limit to the expired journal (see "Op-queue loss
+  visibility" below). A refused write does not enqueue, so it moves nothing.
+  Automatic captures do not ask this question. The correction hook
+  (`hooks/zmem-capture-correction.sh`) and the capture entry
+  (`hooks/lib/zmem-capture-entry.py`), which the DeepSeek plugin uses for
+  corrections and failures, still queue directly. On a PostgreSQL hub these
+  captures never arrive, and they expire into the same journal, which
+  `doctor --fleet` reports. DeepSeek's explicit memory tools use
+  `ops-enqueue`, so they are refused.
 - **ROUTE-READ** (`recall`, `search`, `recent`, `list`, `get`): call the
   hub's MCP tools (`recall`/`search`/`recent` exist; the new
   `list_memories`/`get_memory` tools serve list/get, backed by the new
@@ -633,8 +691,8 @@ never swallowed or reported at the wrong granularity.
   `namespace_not_allowed` receipt per refused op (the engine's receipt
   shape) while the allowed ops still commit; a batch with nothing left
   returns those receipts without an engine call. Transport-failure shapes
-  (deadline, `store_failure`) are unchanged, so a failed call is still
-  resent whole.
+  (deadline, `store_failure`) and `principal_map_unavailable` carry no
+  receipts, so a failed call is still resent whole.
 - **Expiry is journalled, never silent.** The age prune records every
   aged PENDING row in `queue/ops-<principal>.expired.jsonl` — the
   fsynced, op_id-deduplicated append lands BEFORE the queue rewrite, and
@@ -1134,7 +1192,8 @@ The `recent` tool prepares its response and records retrieval credit in a databa
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
-to see its supported tools. Standalone
+to see its supported tools. It has no `apply_ops` tool, so it cannot accept
+queued fleet writes: see ROUTE-WRITE above. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 ### Check stored embedding coverage on PostgreSQL
