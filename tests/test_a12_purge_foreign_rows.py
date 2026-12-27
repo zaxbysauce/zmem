@@ -77,16 +77,17 @@ def _listed(result):
 # -- an evidence id is not a memory id ---------------------------------------
 
 def _namesake(box):
-    """A row of B, its older version and a bystander, all in a backup. Then an
-    import adds a row to A and an evidence record that has the id of the row
-    of B."""
+    """A row of B, its older version and two bystanders, all in a backup. Then
+    an import adds a row to A and an evidence record that has the id of the
+    row of B. The last value is the bystander of B."""
     older = box.add("quibbleflux wording of the old version", ns=B)
     victim = box.update(older, "marzipane wording of the new version")
     box.add("an unrelated note of the same namespace", ns=A)
+    other = box.add("a second unrelated note", ns=B)
     snapshot = box.backup("store-1.sqlite")
     _import(box, [_memory(CRAFTED), _evidence(victim, "harmless excerpt"),
                   _cites(CRAFTED, victim)])
-    return older, victim, snapshot
+    return older, victim, snapshot, other
 
 
 def _forget_kinds(box):
@@ -97,7 +98,7 @@ def _forget_kinds(box):
 def test_second_run_leaves_every_other_row_alone():
     for legacy in (False, True):
         with purge_store() as box:
-            _, victim, snapshot = _namesake(box)
+            _, victim, snapshot, _ = _namesake(box)
             box.ops.mkdir(exist_ok=True)
             ledger = box.ops / "s.ledger"
             ledger.write_text(json.dumps({"entries": [
@@ -120,7 +121,7 @@ def test_second_run_leaves_every_other_row_alone():
 
 def test_second_run_leaves_a_row_that_only_a_backup_has():
     with purge_store() as box:
-        older, victim, snapshot = _namesake(box)
+        older, victim, snapshot, _ = _namesake(box)
         saved = _rows(box, snapshot)
         box.sql("DELETE FROM memory WHERE id IN (?, ?)", (older, victim))
         for _ in range(2):
@@ -134,8 +135,7 @@ def test_old_deny_list_does_not_name_a_foreign_row_of_a_backup():
     backup is older than the named row. The older version of the row of B is
     refused with it, and an unrelated row of B does not help."""
     with purge_store() as box:
-        older, victim, snapshot = _namesake(box)
-        unrelated = box.add("a second unrelated note", ns=B)
+        older, victim, snapshot, unrelated = _namesake(box)
         assert box.purge(CRAFTED).returncode == 0
         _forget_kinds(box)
         box.sql("DELETE FROM memory WHERE id IN (?, ?)", (older, victim))
