@@ -49,6 +49,9 @@ REMEMBER = "remember: always run the linter before you push a branch"
 # The queue file name writes "ghp_" as "ghp__", so look for the body alone.
 TOKEN_BODY = "a1B2c3D4e5" * 4
 TOKEN_NS = "project:ghp_" + TOKEN_BODY
+# The answer of a retain run that read one turn and queued one message.
+RETAINED = {"count": 1, "ok": True, "files_seen": 1, "turns_parsed": 1,
+            "lines_skipped": 0}
 # These have capital letters, which a resolved namespace does not.
 AKIA = "AKIA" + "A1B2C3D4" * 2
 JWT = "eyJ" + "a1B2c3D4e5" * 4 + "." + "Z9y8X7w6V5"
@@ -491,12 +494,12 @@ def test_credential_in_a_namespace_is_refused_and_not_written():
 def test_retention_refusal_is_for_a_credential_in_remote_mode_only():
     client, _hub_dir = _case("retain-normal")
     answer, _error = _run_driver(_client_env(client), NS)
-    assert answer == {"count": 1, "ok": True}, answer
+    assert answer == RETAINED, answer
     assert _retained(client) == [REMEMBER]
     # Local mode keeps its behavior: the local queue holds the name.
     client, _hub_dir = _case("retain-local")
     answer, _error = _run_driver(_local(_client_env(client)), TOKEN_NS)
-    assert answer == {"count": 1, "ok": True}, answer
+    assert answer == RETAINED, answer
     assert _retained(client) == [REMEMBER]
     assert len(_traces(client, TOKEN_BODY)) == 1, _traces(client, TOKEN_BODY)
 
@@ -507,7 +510,7 @@ def test_retention_queues_nothing_when_the_check_cannot_run():
         "timestamp": "2026-10-01T00:00:00Z", "namespace": NS,
         "host": "claude"})
     for remote, expected in ((True, {"count": 0, "ok": False}),
-                             (False, {"count": 1, "ok": True})):
+                             (False, RETAINED)):
         client, _hub_dir = _case("retain-closed")
         env = _client_env(client, ZMEM_AUTO_RETAIN="1")
         done = _run_python(env if remote else _local(env), [
@@ -705,8 +708,8 @@ for (const turn of [1, 2])
 def test_deepseek_turn_stop_retention_refuses_the_credential():
     refused = {"ok": False, "count": 0, "reason": "namespace_secret_like"}
     for remote, namespace, expected in (
-            (True, TOKEN_NS, refused), (True, NS, {"ok": True, "count": 1}),
-            (False, TOKEN_NS, {"ok": True, "count": 1})):
+            (True, TOKEN_NS, refused), (True, NS, RETAINED),
+            (False, TOKEN_NS, RETAINED)):
         client, _hub_dir = _case("retain-plugin")
         root = client.parent
         env = _client_env(client, ZMEM_NAMESPACE=namespace,
