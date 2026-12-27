@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, StalePreparedEmbedding,
+                                         VectorPreparationUnavailable)
 
 import argparse
 import calendar
@@ -1286,7 +1287,8 @@ def _cmd_ops_flush(conn, args) -> int:
         try:
             r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
                          "apply-ops", "--in", "-", "--json"],
-                        input=payload, capture_output=True, text=True,
+                        input=payload, capture_output=True,
+                        encoding="utf-8", errors="replace",
                         cwd=str(store_py.parent), timeout=chunk_timeout)
         except _sp.TimeoutExpired:
             print("[zmem] ops-flush: apply-ops chunk %d timed out "
@@ -4140,6 +4142,13 @@ def _print_bounded_preview(conn, args, **kwargs):
     return 0
 
 
+def _exit_if_lease_denied(exc):
+    """Issue #731: a denied lease folder is permanent, so never say retry."""
+    if isinstance(exc, EmbeddingLeaseDenied):
+        print(f"[zmem] {exc}", file=sys.stderr)
+        sys.exit(77)
+
+
 def main():
     # Production-stream encoding hardening (issue #62 editorial round, Claude
     # Code F-005): every ``print`` in store.py, including consolidate's
@@ -5973,6 +5982,15 @@ def main():
     p_convention_drift.add_argument("--json", action="store_true",
                                     help="emit {\"candidates\": [{\"id\": ...}]}")
 
+    p_by_tag = _add_parser(
+        "writes-by-tag",
+        help="list the memories that carry a tag and were created since a time "
+             "(read-only; tags are claims, not proof)")
+    p_by_tag.add_argument("--tag", required=True, help="one tag, matched exactly")
+    p_by_tag.add_argument("--since", required=True,
+                          help="UTC start time, YYYY-MM-DDTHH:MM:SSZ (inclusive)")
+    p_by_tag.add_argument("--json", action="store_true", help="emit JSON")
+
     p_source_exists = _add_parser(
         "source-exists", help="check whether a live source reference exists")
     p_source_exists.add_argument("--namespace", dest="namespace", required=True,
@@ -6912,6 +6930,11 @@ def main():
     # before every normal connect/migration/lease/rekey path.
     if args.cmd == "page":
         _dispatch_page(ap, args)
+
+    if args.cmd == "writes-by-tag":
+        from storelib import tag_review
+        sys.exit(tag_review.run(args, STORE_PATH, assert_store_schema_compatible,
+                                _schema_host))
 
     if args.cmd == "convention-drift":
         drift_handle = None
@@ -8524,7 +8547,8 @@ def main():
             except capture_write.AdmissionUnavailable:
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -8743,7 +8767,8 @@ def main():
                 else:
                     print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -9568,7 +9593,8 @@ def main():
                             allow_tombstones=args.allow_tombstones,
                             capture_mode=args.capture_mode,
                             trust_policy=_trust_policy)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
                 sys.exit(75)
             sys.exit(rc)
@@ -9607,7 +9633,8 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the entity-card "
                       "operation", file=sys.stderr)
                 sys.exit(75)
@@ -9703,7 +9730,8 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
                 sys.exit(75)
             except EpisodeError as exc:

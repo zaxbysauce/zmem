@@ -3133,13 +3133,13 @@ def _snake_event(name: str) -> str:
 
 
 def _norm_key(path: str | Path) -> str:
-    """Platform-normalized comparison key for repo path strings.
+    """Comparison key for hooks file paths.
 
-    normcase alone is a no-op on POSIX, so lowercase explicitly as well:
-    a mixed-case hooks.state key must match the same repo on Linux exactly
-    as the pre-existing _norm_path matcher would (review PRR-012).
+    ``Path`` collapses ``//`` and ``/./``; ``normcase`` folds case and slashes
+    on Windows only. This is looser than Codex, which compares the exact text,
+    so doctor can accept another spelling of the same path that Codex does not.
     """
-    return os.path.normcase(str(Path(path))).lower()
+    return os.path.normcase(str(Path(path)))
 
 
 def _host_registry_status(
@@ -3847,32 +3847,116 @@ def _codex_manifest_hook_ids(path: Path) -> set[str]:
     return {_snake_event(str(name)) for name in events.keys()}
 
 
-def _codex_trusted_events(cfg, repo_root: Path) -> set[str]:
-    """Snake-cased event names trusted for repo_root in the Codex config.
+def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]]:
+    """(event label, group, handler) for each handler registered for event."""
+    found: set[tuple[str, str, str]] = set()
+    for name, groups in manifest.get("hooks", manifest).items():
+        if _snake_event(str(name)) != event or not isinstance(groups, list):
+            continue
+        for g, group in enumerate(groups):
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(handlers, list):
+                found.update((event, str(g), str(h)) for h in range(len(handlers)))
+    return found
 
-    Repo-specific first (normalized exact match on the hooks.state key);
-    when no entry names this repo, fall back to the union across all
-    entries — read-only inventory so a path-spelling change does not mask
-    an otherwise-trusted surface. Documented trade-off: on a multi-repo box
-    the union can let another repo's approval stand in for this repo's.
+
+def _codex_cached_plugins(home: Path) -> set[str]:
+    """``zmem@*`` ids with a bundle in Codex's plugin cache.
+
+    Raises OSError when a folder cannot be read: unknown is not absent.
+    """
+    cache = home / ".codex" / "plugins" / "cache"
+    found: set[str] = set()
+    try:
+        marketplaces = os.listdir(cache)
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    for marketplace in marketplaces:
+        try:
+            if os.listdir(cache / marketplace / "zmem"):
+                found.add(f"zmem@{marketplace}")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return found
+
+
+# Why a zmem plugin needs approval, with the advice for the user.
+_CODEX_PLUGIN_ADVICE = {
+    # The plugin can also be uninstalled; its name tells which entry to remove.
+    "listed": "plugins to approve or enable: %s",
+    "unlisted": "in the Codex plugin cache but not in config.toml: %s; approve "
+                "it, or remove the folder if it is a leftover",
+    "default_off": "off only by plugins._default in the user config.toml, the "
+                   "only configuration that doctor reads: %s; approve it if "
+                   "another configuration layer enables it, or remove the "
+                   "folder if it is a leftover",
+}
+
+
+def _codex_zmem_plugins(cfg, cached: set[str]) -> dict[str, str] | None:
+    """``zmem@*`` ids that Codex can load, each with its _CODEX_PLUGIN_ADVICE key.
+
+    None if the config does not tell. Codex's rule: an explicit ``enabled``,
+    else ``[plugins._default]``, else on. Codex applies it to all its config
+    layers and remote installs, but doctor reads only the user's config.toml.
+    So a cached plugin counts unless this file turns it off by name. Known
+    limit: another layer can enable even a plugin that is off by name here.
+    """
+    plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
+    if not isinstance(plugins, dict):
+        plugins = {}
+    default = plugins.get("_default")
+    default_on = default.get("enabled", True) if isinstance(default, dict) else True
+    listed = {name: entry for name, entry in plugins.items()
+              if name.startswith("zmem@") and isinstance(entry, dict)}
+    found: dict[str, str] = {}
+    for name in listed.keys() | cached:
+        entry = listed.get(name, {})
+        enabled = entry.get("enabled", default_on)
+        if name in cached and "enabled" not in entry and enabled is False:
+            found[name] = "default_off"
+        elif enabled is True or (name in cached and enabled is not False):
+            found[name] = "listed" if name in listed else "unlisted"
+    if not listed and not found and default_on is not False:
+        return None
+    return found
+
+
+def _codex_hook_state(cfg, hooks_files: list[Path],
+                      plugins: dict[str, str] | None) -> tuple[dict, dict]:
+    """Approved and disabled handlers of this repo's hook file, per source.
+
+    Codex keys hooks.state per handler: ``{source}:{event}:{group}:{handler}``,
+    where source is ``{plugin_id}:{path in plugin}`` for a plugin and the hooks
+    file path otherwise. Other files and plugins never count, nor does a zmem
+    plugin outside ``plugins`` when that set is given.
     """
     hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
     state = hooks.get("state") if isinstance(hooks, dict) else None
+    approved: dict[str, set] = {}
+    disabled: dict[str, set] = {}
     if not isinstance(state, dict):
-        return set()
-    target = _norm_key(repo_root)
-    has_repo_entry = False
-    matched: set[str] = set()
-    union: set[str] = set()
+        return approved, disabled
+    targets = {_norm_key(p) for f in hooks_files for p in (f, f.absolute())}
     for key, entry in state.items():
-        if not isinstance(entry, dict):
+        parts = str(key).rsplit(":", 3)
+        if len(parts) != 4 or not isinstance(entry, dict):
             continue
-        events = {_snake_event(str(name)) for name in entry.keys()}
-        union |= events
-        if _norm_key(key) == target:
-            has_repo_entry = True
-            matched |= events
-    return matched if has_repo_entry else union
+        source = parts[0]
+        plugin_id, _, relative = source.partition(":")
+        from_plugin = (plugin_id.startswith("zmem@")
+                       and (plugins is None or plugin_id in plugins)
+                       and relative == "hooks/hooks.codex.json")
+        if not from_plugin and _norm_key(source) not in targets:
+            continue
+        handler = tuple(parts[1:])
+        enabled = entry.get("enabled", True)
+        if enabled is False:
+            disabled.setdefault(source, set()).add(handler)
+        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
+                and entry["trusted_hash"]):
+            approved.setdefault(source, set()).add(handler)
+    return approved, disabled
 
 
 def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
@@ -3948,30 +4032,76 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
             config_path=_display_path(config_path),
             error="invalid TOML",
         )
-    registered_all = _codex_manifest_hook_ids(manifest_path)
-    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
-    trusted = _codex_trusted_events(cfg, repo_root)
-    missing = sorted(set(compared) - trusted)
-    if missing:
+    try:
+        cached = _codex_cached_plugins(home)
+    except OSError as exc:
         return _check(
             "untrusted-hook",
             "warn",
-            f"untrusted-hook {','.join(missing)}",
+            "The Codex plugin cache is unreadable; doctor cannot tell which "
+            f"zmem plugins need approval: {type(exc).__name__}: {exc}",
+            manifest_path=_display_path(manifest_path),
+            config_path=_display_path(config_path),
+            error=str(exc),
+        )
+    registered_all = _codex_manifest_hook_ids(manifest_path)
+    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
+    plugins = _codex_zmem_plugins(cfg, cached)
+    approved, disabled = _codex_hook_state(
+        cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
+    # Codex loads every enabled plugin, so each of them needs its own approval.
+    required = [f"{name}:hooks/hooks.codex.json" for name in sorted(plugins or ())]
+    trusted: list[str] = []
+    missing: list[str] = []
+    off: list[str] = []
+    unapproved: set[str] = set()
+    for event in compared:
+        handlers = _codex_hook_handlers(manifest_data, event)
+        # A source must approve every handler; an event with none never passes.
+        if required:
+            trust = all(handlers <= approved.get(name, set()) for name in required)
+        else:
+            trust = any(handlers <= seen for seen in approved.values())
+        if handlers and trust:
+            trusted.append(event)
+            continue
+        missing.append(event)
+        unapproved.update(name for name in plugins or ()
+                          if not handlers <= approved.get(
+                              f"{name}:hooks/hooks.codex.json", set()))
+        if any(handlers & disabled.get(name, set()) for name in required or disabled):
+            off.append(event)
+    if missing:
+        summary = f"untrusted-hook {','.join(missing)}"
+        if off:
+            summary += f" (disabled in Codex: {','.join(off)})"
+        for why, advice in _CODEX_PLUGIN_ADVICE.items():
+            names = sorted(name for name in unapproved if plugins[name] == why)
+            if names:
+                summary += f" ({advice % ','.join(names)})"
+        return _check(
+            "untrusted-hook",
+            "warn",
+            summary,
             manifest_path=_display_path(manifest_path),
             config_path=_display_path(config_path),
             registered=compared,
-            trusted=sorted(trusted),
+            trusted=trusted,
             missing=missing,
+            disabled=off,
         )
     return _check(
         "untrusted-hook",
         "pass",
-        "All registered Codex hook events are trusted.",
+        "All registered Codex pre-approval hooks have a recorded approval. "
+        "doctor does not compute Codex's hash, so an approval can be for "
+        "older plugin contents. Reapprove the hooks after every upgrade.",
         manifest_path=_display_path(manifest_path),
         config_path=_display_path(config_path),
         registered=compared,
-        trusted=sorted(trusted),
+        trusted=trusted,
         missing=[],
+        disabled=[],
     )
 
 
@@ -5137,8 +5267,8 @@ def _recommendations(checks: list[dict]) -> list[str]:
         )
     if by_id.get("untrusted-hook", {}).get("status") == "warn":
         notes.append(
-            "Codex has not approved every registered hook event; reapprove "
-            "the listed events in Codex so each hook runs with explicit, "
+            "A registered Codex hook is not approved or is disabled; approve "
+            "or enable the listed events in Codex so each runs with explicit, "
             "reviewable consent (issue #185)."
         )
     orphan = by_id.get("orphan-store", {})
@@ -7218,6 +7348,92 @@ def _parse_now_epoch(now: str | None) -> float | None:
         return None
 
 
+def _queued_capture_ids(resolved_store: Path) -> set[str]:
+    """Operation IDs that the capture queue of this store still holds.
+
+    Reads the queue without its lock and without creating files. Raises when
+    a queue exists but cannot be read.
+    """
+    from storelib import capture_backlog
+
+    # The path rule of capture_backlog.target_identity. That function cannot
+    # be used: doctor's connection can be a private copy in another folder.
+    directory = capture_backlog._queue_directory(
+        {"path": os.path.normcase(os.path.realpath(os.path.abspath(resolved_store)))})
+    try:
+        os.lstat(directory / "queue.ready")
+    except FileNotFoundError:
+        return set()  # The queue accepts work only after this marker exists.
+    queue = _open_store_ro(directory / "queue.sqlite3")
+    if queue is None:
+        raise RuntimeError("the capture queue is missing or unreadable")
+    try:
+        return capture_backlog._active_ids(queue)
+    finally:
+        queue.close()
+
+
+def _check_capture_receipts(resolved_store: Path) -> dict:
+    """Issue #732: headroom under the capture receipt limit (read-only).
+
+    Only untimed (legacy) receipts warn: they never age out. Time-stamped ones
+    are retired when the total limit is reached. Queued captures reserve a
+    slot each, so they count as the write path counts them.
+    """
+    # TypeError: a queued ID that is not text.
+    errors = (ImportError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
+    queued: set[str] = set()
+    queue_error = None
+    # The queue is read first: a capture that is applied between the two reads
+    # is then in both, and counted once, instead of in neither.
+    try:
+        queued = _queued_capture_ids(resolved_store)
+    except errors as exc:
+        queue_error = exc
+    conn = _open_store_ro(resolved_store)
+    if conn is None:
+        return _check(
+            "capture-receipts",
+            "skip",
+            "Store not available; skipped capture receipt headroom check.",
+        )
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='meta'").fetchone() is None:
+            return _check("capture-receipts", "skip",
+                          "No meta table; skipped capture receipt headroom check.")
+        if queue_error is not None:
+            raise queue_error
+        from storelib import capture_write
+
+        status = capture_write.receipt_status(conn)
+        reserved = capture_write.legacy_reserved(conn, queued)
+    except errors as exc:
+        return _check(
+            "capture-receipts",
+            "warn",
+            f"Capture receipts could not be counted: {type(exc).__name__}: {exc}",
+        )
+    finally:
+        conn.close()
+    count, limit = status["legacy_count"], status["legacy_limit"]
+    status["legacy_reserved"] = reserved
+    summary = f"Capture receipts without a timestamp: {count} of {limit} used."
+    if reserved:
+        summary += f" Queued captures reserve {reserved} more."
+    if (count + reserved) * 100 < limit * 80:
+        return _check("capture-receipts", "pass", summary, **status)
+    when = ("are refused now" if count + reserved >= limit
+            else "will be refused once the limit is reached")
+    return _check(
+        "capture-receipts",
+        "warn",
+        f"{summary} New captures with such operation IDs (for example from "
+        f"Hermes) {when}.",
+        **status,
+    )
+
+
 def build_report(
     project: Path,
     repo_root: Path,
@@ -7371,6 +7587,8 @@ def build_report(
     checks.append(_check_ns_migration(resolved_store))
     # v13 (issue #65, 10.7/10.10): episode storage + MCP token scope.
     checks.append(_check_episode_tables(resolved_store))
+    # Issue #732: capture receipt headroom.
+    checks.append(_check_capture_receipts(resolved_store))
     checks.append(_check_mcp_token())
     # Issue #94: the miss-rate join — OPT-IN only (--miss-rate). Without the
     # flag doctor's behavior is byte-identical to pre-#94. The check refuses

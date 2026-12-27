@@ -443,6 +443,26 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   token is reported as `authorization_denied`, and Hermes remote mode from the
   config file no longer writes local evidence. (#698, #699, #700, #701)
 
+- A queued `update`, `supersede` or `invalidate` now retires installed
+  procedures built on the changed memory in the same batch, and reports
+  `procedure_retirement_error` on the receipt when it cannot (#726). A queued
+  `add` or `capture` that folds into such a memory reports it too. When the
+  first response is lost, the resent op retries the retirement and reports it
+  again, if its principal may still apply the op. The new
+  read-only `writes-by-tag` command lists the memories that carry a tag and were
+  created since a time (#727).
+
+- Four operator messages now name the real cause (#731, #732, #733, #734). An
+  `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
+  that cannot use the embedding lease folder exit 77 with
+  `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
+  when capture receipts without a timestamp reach 80% of their limit, and it
+  counts the receipts that queued captures reserve. The `untrusted-hook` check
+  reads the per-handler approvals that Codex really writes, reports disabled
+  hooks, requires an approval for each installed `zmem` plugin that the user
+  configuration does not disable by name, and no longer accepts the approval of
+  another repository. `rekey` closes its lock file after a fatal lock error.
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of

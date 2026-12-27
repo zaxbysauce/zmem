@@ -122,6 +122,10 @@ explicit store snapshot:
 <interpreter> <doctor.py> --miss-rate --store <snapshot-store.sqlite> --miss-db <misses.sqlite> --miss-limit 25
 ```
 
+`capture-receipts` warns when receipts for operation IDs without a timestamp
+reach 80% of their limit. Queued captures with such IDs count too, because each
+one reserves a receipt. At the limit, new captures with such IDs are refused.
+
 Doctor can identify lexical fallback from missing dependencies or model files.
 When Doctor reports an unverified effective lane, run the deep embedding health
 check against the same store and runtime with `ZMEM_EMBEDDING_HEALTH_SHALLOW`
@@ -130,6 +134,14 @@ unset:
 ```sh
 <interpreter> <store.py> embedding-health --json
 ```
+
+A write that needs local inference takes a per-user lease in
+`~/.zmem-write-embedding-lease`. `vector_preparation_retry` with exit 75 means
+the lease was busy or inference failed; retry. `embedding_lease_denied` with
+exit 77 means the folder cannot be used (permission or ownership, not a folder,
+symlink loop, read-only file system). The message names the path that refused,
+which can be a parent of the lease folder; a retry cannot succeed until you fix
+it.
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers
@@ -186,6 +198,38 @@ Hygiene reports label commands for the shell that can run them. These
 commands read the target row's own content and proof reference from UTF-8
 sidecar files. The files contain plaintext. Keep them private and remove them
 after the proposed action is used or discarded.
+
+`store.py writes-by-tag --tag TAG --since YYYY-MM-DDTHH:MM:SSZ [--json]` lists
+the memories that carry TAG and were created at or after that UTC time, live or
+superseded. A row whose state expiry has passed shows as `expired`. It is
+read-only, and it is refused in remote mode, so run it on the store that holds
+the rows. It reads a SQLite store only: for a PostgreSQL hub it cannot find the
+rows. Each row shows the ID, namespace, taint, state,
+creation time, and successor. It does not print content. Use each ID with
+`get`, `supersede`, or `invalidate --id`.
+
+Tags are claims by the writer, not proof of who wrote a memory. The list can
+be incomplete:
+
+- The match is exact and case-sensitive on one whole tag.
+- Writes sent through `apply-ops` (the offline queue) get no `host:` or
+  `agent:` tag, so those tags do not find a queued add or capture. Direct
+  writes to a hub without a principal map get none either.
+- A queued update that sends no tags of its own keeps the tags of the row it
+  replaced, including the `host:` and `agent:` tags of the earlier writer. It
+  is then listed under that writer.
+- A row that the writer only superseded or invalidated is not listed. A
+  tombstone adds no tag.
+- A write that was folded into an older row is not a row created since the
+  start time.
+- A superseded row shows `-` when the store records no successor.
+- A row with an unreadable creation time is listed.
+- An imported row keeps its original creation time. If that is older than
+  the start time, the row is not listed, even when it was imported later.
+
+An older store must be upgraded with `store.py init` first. Stop all zmem
+sessions and copy the store file and its `-wal` file before that: every command
+that opens the store for writing upgrades it, `backup` included.
 
 ## Ingest and derived lanes
 

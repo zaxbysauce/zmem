@@ -15,9 +15,17 @@ revision 2 in the trace):
   ``committed | rejected | duplicate | blocked``. A dedup FOLD is
   ``committed`` + ``deduped: true``; ``duplicate`` is ONLY the replay of an
   already-committed op_id.
+  ``procedure_retirement_error`` is added only when a committed change did
+  not retire an installed procedure built on it (#726): the retirement
+  failed, or an edited skill was kept.
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
-  writes NOTHING (frozen C2 pins the store bytes unchanged on the
-  all-duplicate path).
+  changes no memory (frozen C2 pins the store bytes unchanged on the
+  all-duplicate path). It may finish retiring a stale installed procedure
+  that the first delivery left behind (#726), and then reports the result on
+  its receipt like a first application. A replayed add or capture reports only
+  when it folded into a row that a procedure was already built on. A replay
+  that a first application would refuse (no ``mutate`` for a mutating kind, an
+  unknown principal) gets its recorded verdict and no reconcile.
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
@@ -44,6 +52,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -585,7 +594,18 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     receipts: list[dict[str, Any]] = []
     canonical: dict[str, str] = {}
     committed_ids: set[str] = set()
-    folded_memory_ids: set[str] = set()
+    # Memory id to reconcile -> receipts that report on it (#726).
+    changed_sources: dict[str, list[tuple[dict[str, Any], list[str]]]] = {}
+
+    def _source_changed(receipt: Optional[dict[str, Any]],
+                        *memory_ids: Any) -> None:
+        kept_names: list[str] = []  # one list per receipt, for all its memories
+        for memory_id in set(memory_ids):
+            if memory_id:
+                reporting = changed_sources.setdefault(memory_id, [])
+                if receipt is not None:
+                    reporting.append((receipt, kept_names))
+
     # The #172 observation gate is re-read by allowed_types() on every
     # call (~428 us); one read per batch is enough — a gate change still
     # takes effect on the next batch (PR #534 feedback F-07f).
@@ -627,7 +647,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # scoped PER PRINCIPAL: one caller's op_id cannot pre-claim or
             # disclose another caller's canonical id (review PRR-016).
             row = conn.execute(
-                "SELECT status, canonical_id FROM applied_ops"
+                "SELECT status, canonical_id, applied_at FROM applied_ops"
                 " WHERE op_id=? AND principal=?",
                 (op_id, principal or "")).fetchone()
             if row is not None:
@@ -641,9 +661,41 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                         error="previously_rejected_on_replay",
                         canonical_id=row["canonical_id"]))
                     continue
-                receipts.append(_receipt(
-                    op_id, kind, "duplicate",
-                    canonical_id=row["canonical_id"]))
+                receipt = _receipt(op_id, kind, "duplicate",
+                                   canonical_id=row["canonical_id"])
+                receipts.append(receipt)
+                # A replay changes no memory, but the first delivery may have
+                # stopped between commit and reconcile. Reconcile only retires
+                # stale installs, so running it again is safe.
+                # It needs the permission that a first application needs.
+                mutating = kind in _MUTATING_KINDS
+                if kind != "knowledge_link" and (
+                        mutate_allowed(effective) if mutating
+                        else not principal or effective is not None):
+                    target = recorded = None
+                    reports = mutating
+                    try:
+                        if row["canonical_id"] and _namespace_allowed(
+                                effective,
+                                _target_namespace(conn, row["canonical_id"]) or ""):
+                            recorded = row["canonical_id"]
+                        if mutating:
+                            named = (_resolve_target(args, canonical)
+                                     if isinstance(args, Mapping) else None)
+                            if named and _namespace_allowed(
+                                    effective,
+                                    _target_namespace(conn, named) or ""):
+                                target = named
+                        elif recorded:
+                            reports = _add_changed_source(
+                                conn, args, recorded, row["applied_at"])
+                    except (UnicodeError, sqlite3.Error):
+                        # The op keeps its verdict and the batch goes on, unless
+                        # the error also ended the transaction.
+                        if not conn.in_transaction:
+                            raise
+                    _source_changed(receipt if reports else None,
+                                    target, recorded)
                 if row["canonical_id"]:
                     canonical[op_id] = row["canonical_id"]
                 committed_ids.add(op_id)
@@ -916,9 +968,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     # Only this branch actually ran the writer. The earlier
                     # exact-content and receipt replay paths do not mutate a
                     # source, even though their receipts may say deduped.
-                    if (kind in ("add", "capture") and receipt.get("deduped")
-                            and receipt.get("canonical_id")):
-                        folded_memory_ids.add(receipt["canonical_id"])
+                    if kind in _MUTATING_KINDS:
+                        # Both ids: an update tombstones its target and writes
+                        # (or folds into) a different row.
+                        _source_changed(receipt, target_probe,
+                                        receipt.get("canonical_id"))
+                    elif kind in ("add", "capture") and receipt.get("deduped"):
+                        _source_changed(receipt, receipt.get("canonical_id"))
             except _KnowledgePreparationRequired:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -978,11 +1034,34 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     # Installed procedures are filesystem artifacts and may only be retired
     # after a successful commit. A caller-owned transaction remains pending;
     # its owner is responsible for post-commit reconciliation instead.
-    if own_transaction and folded_memory_ids:
-        from storelib import procedure_cli
+    if own_transaction and changed_sources:
+        from storelib import procedures
 
-        for memory_id in sorted(folded_memory_ids):
-            procedure_cli.reconcile_after_source_change(conn, memory_id)
+        for memory_id in sorted(changed_sources):
+            kept: list[str] = []
+            try:
+                result = procedures.reconcile_for_memory(conn, memory_id)
+                failed = result["failed"]
+                kept = result.get("kept", [])
+            except Exception as exc:  # noqa: BLE001 - the batch is committed
+                failed = [str(exc)]
+            for failure in failed:
+                print("[zmem] evidence updated; procedure retirement "
+                      f"incomplete: {failure}", file=sys.stderr)
+            if conn.in_transaction:
+                conn.rollback()
+            # On the receipt, because the hub forwards only receipts; no
+            # failure detail, because it names server paths.
+            for receipt, names in changed_sources[memory_id]:
+                if failed:
+                    receipt["procedure_retirement_error"] = (
+                        "procedure_retirement_incomplete")
+                elif kept:
+                    names.extend(n for n in kept if n not in names)
+                    if (receipt.get("procedure_retirement_error")
+                            != "procedure_retirement_incomplete"):
+                        receipt["procedure_retirement_error"] = (
+                            "edited skill kept active: " + ", ".join(names))
 
     return {"ok": True, "receipts": receipts}
 
@@ -1001,6 +1080,27 @@ def _scrub_source_ref(value: Any) -> str:
     from redaction import is_hex_session_ref
     ref = str(value or "")
     return ref if is_hex_session_ref(ref) else _scrub(ref)
+
+
+def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
+    """Did this recorded add or capture fold into an existing procedure source?
+
+    The ledger does not record a fold. A procedure that cites the row and is at
+    least as old as the op proves it: a fresh add mints its row id, so nothing
+    cited it yet. The identical-content lane also answers with an existing row, but
+    it never runs the writer and changes nothing. Two later events can mislead
+    this check: an in-place rewrite of the row text, and a clock that steps back.
+    """
+    from storelib import procedures
+
+    if not isinstance(args, Mapping):
+        return False
+    if conn.execute(
+            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
+            (memory_id, _effective_namespace(args),
+             _scrub(str(args.get("content", ""))))).fetchone():
+        return False
+    return procedures.source_had_procedure(conn, memory_id, applied_at)
 
 
 def _resolve_target(args: Mapping[str, Any],
