@@ -30,6 +30,8 @@ from storelib import ops  # noqa: E402
 
 UNAVAILABLE = {"ok": False, "reason": "principal_map_unavailable",
                "retryable": True}
+# The client adds its count of expired ops to each answer of the hub.
+FLUSH_UNAVAILABLE = {**UNAVAILABLE, "expired_total": 0}
 GOOD_MAP = {a12.TOKEN: a12.entry()}
 
 
@@ -113,7 +115,7 @@ def test_corrupt_map_keeps_ops_pending():
                                  opqueue.pending("local", client)], (
                     "map %s: the op is no longer pending: %r"
                     % (state, _queued(client, op_id)))
-                assert answer == UNAVAILABLE, answer
+                assert answer == FLUSH_UNAVAILABLE, answer
                 assert _rows(hub.store) == count, "nothing may be applied"
 
                 a12.write_map(tokens, GOOD_MAP)
@@ -122,6 +124,32 @@ def test_corrupt_map_keeps_ops_pending():
                 assert _queued(client, op_id)["status"] == "committed"
                 assert not opqueue.pending("local", client)
                 assert _rows(hub.store) == count + 1
+
+
+def test_a_map_fault_keeps_a_batch_with_a_denied_op_pending():
+    """The refusal per op (issue #702) must not end an op while the engine
+    refuses the batch for a map fault (issue #712)."""
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        client = {"ZMEM_DATA": str(Path(root) / "client")}
+        with a12.hub(root, str(tokens)) as hub:
+            allowed = _queue_add(client, "a12 note inside the scope")
+            denied = opqueue.enqueue("local", "add", {
+                "type": "fact", "content": "a12 note outside the scope",
+                "namespace": "project:other"}, env=client)["op_id"]
+            a12.write_map(tokens, json.dumps(GOOD_MAP)[:-9])
+            assert _flush(hub, client) == FLUSH_UNAVAILABLE
+            assert {row["op_id"] for row in opqueue.pending(
+                "local", client)} == {allowed, denied}
+
+            a12.write_map(tokens, GOOD_MAP)
+            assert _flush(hub, client)["ok"] is True
+            assert _queued(client, allowed)["status"] == "committed"
+            refused = _queued(client, denied)
+            assert refused["status"] == "rejected", refused
+            assert refused["receipt"]["error"] == "namespace_not_allowed"
+            assert _rows(hub.store) == 1
 
 
 def test_tilde_path():
@@ -422,7 +450,7 @@ def test_ops_stay_pending_while_the_validator_does_not_load():
                     root, str(tokens), home=home) as hub:
                 op_id = _queue_add(client, "a12 note without a validator")
                 answer = _flush(hub, client)
-                assert answer == UNAVAILABLE, (state, answer)
+                assert answer == FLUSH_UNAVAILABLE, (state, answer)
                 assert op_id in [row["op_id"] for row in
                                  opqueue.pending("local", client)], state
                 assert _rows(hub.store) == 0, state

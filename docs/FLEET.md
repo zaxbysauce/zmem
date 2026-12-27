@@ -472,7 +472,11 @@ principal (issue #712). When the file is missing, unreadable, or one that the
 hub would refuse to load, the engine refuses the whole batch before it applies
 an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
 retryable: true}` and the client keeps every op pending. Reads continue with
-the hub's previous map. A readable map stays the authority: an unknown or
+the hub's previous map. The hub's own namespace check uses that previous map
+too: a batch that contains only out-of-scope ops needs no engine call and still
+gets its final `rejected` receipts (issue #702). When the batch also contains an
+allowed op, the refusal of the engine wins, no receipt is sent, and every op
+stays pending. A readable map stays the authority: an unknown or
 revoked principal gets a final `rejected` receipt for every op. A leading `~`
 in the path means the hub account's home directory, for hub and engine.
 Hub, engine and doctor check the map with `fleet/principal_map.py` of the
@@ -586,12 +590,15 @@ subcommand into four bands — no split-brain local store on a remote box:
   The question takes at most 3 seconds. Without a valid kept answer, a write
   to an unreachable hub queues as before. After a hub changes to PostgreSQL,
   a client can still queue writes for up to 1 hour. Ops that are already
-  queued for such a hub are not deleted. They stay pending until they expire.
+  queued for such a hub are not deleted. They stay pending, and a later enqueue
+  moves those past the age limit to the expired journal (see "Op-queue loss
+  visibility" below). A refused write does not enqueue, so it moves nothing.
   Automatic captures do not ask this question. The correction hook
   (`hooks/zmem-capture-correction.sh`) and the capture entry
   (`hooks/lib/zmem-capture-entry.py`), which the DeepSeek plugin uses for
   corrections and failures, still queue directly. On a PostgreSQL hub these
-  captures never arrive and expire. DeepSeek's explicit memory tools use
+  captures never arrive, and they expire into the same journal, which
+  `doctor --fleet` reports. DeepSeek's explicit memory tools use
   `ops-enqueue`, so they are refused.
 - **ROUTE-READ** (`recall`, `search`, `recent`, `list`, `get`): call the
   hub's MCP tools (`recall`/`search`/`recent` exist; the new
@@ -632,6 +639,46 @@ subcommand into four bands — no split-brain local store on a remote box:
   local hook bodies run under remote mode) fails OPEN on the refusal:
   empty envelope, no store creation — strictly better than base, which
   created a local store on those paths.
+
+Op-queue loss visibility (issues #702–#705): a terminal queue outcome is
+never swallowed or reported at the wrong granularity.
+
+- **Hub refusals are per-op receipts.** The hub's `apply_ops` answers a
+  batch that contains out-of-scope ops with `ok: true` and one `rejected`
+  `namespace_not_allowed` receipt per refused op (the engine's receipt
+  shape) while the allowed ops still commit; a batch with nothing left
+  returns those receipts without an engine call. Transport-failure shapes
+  (deadline, `store_failure`) and `principal_map_unavailable` carry no
+  receipts, so a failed call is still resent whole.
+- **Expiry is journalled, never silent.** The age prune records every
+  aged PENDING row in `queue/ops-<principal>.expired.jsonl` — the
+  fsynced, op_id-deduplicated append lands BEFORE the queue rewrite, and
+  a journal overflow refuses the enqueue with the queue byte-for-byte
+  unchanged — and the enqueue result carries the additive
+  `expired_dropped` count. Aged non-pending rows are dropped without
+  expiry reclassification (the hub's applied-ops ledger is the
+  authoritative receipt history). Rows journalled but still pending after
+  a crash (STAGED) are excluded from every expired count. Both flush
+  surfaces report the durable total as the additive `expired_total` key
+  (the remote `opqueue.flush` result and the local
+  `ops-flush --local --json` aggregate).
+- **Refused and expired ops are visible to the operator.** `doctor
+  --fleet`'s `fleet-op-queue` check warns with numeric `refused` and
+  `expired` counts plus short sample lists; `pass` requires zero pending,
+  refused AND expired entries. The `[PENDING]` overlay shows the NEWEST
+  five pending ops plus one exact `+<n> more queued op(s) not shown`
+  line when more are hidden.
+- **The local flush chunks.** `ops-flush --local` applies the pending
+  list in 256-op apply-ops chunks, marks each chunk's receipts BEFORE the
+  next chunk runs, and exits 1 after a failing chunk with the earlier
+  chunks kept marked (`ok: false` in the aggregate JSON); a caller-side
+  kill loses only the in-flight chunk.
+- **`ops-enqueue --principal` refuses non-local values** (exit 2, stderr
+  refusal, nothing queued): every shipped flush drains
+  `ops-local.jsonl` only, so the flag no longer creates an unreachable
+  data sink. The broker log's read-modify-write holds the opqueue
+  inter-process lock, so concurrent hook processes can no longer erase
+  each other's log lines.
 
 Configuration error: `ZMEM_STORE` set together with `ZMEM_REMOTE_URL`
 exits 2 naming `ZMEM_STORE`, `ZMEM_DATA` and `ZMEM_REMOTE_URL`. `ZMEM_DATA`
@@ -825,7 +872,8 @@ Surfaces shipped with the fleet-operations release (under
   validate with a fresh child asserting the transport resolves mcp BEFORE
   persisting the configuration.
 - **Health**: `doctor --fleet` reports seven checks (hub reachable, hello
-  compatible, principal, op-queue backlog with oldest age, snapshot age,
+  compatible, principal, op-queue backlog with oldest age plus refused and
+  expired counts, snapshot age,
   stray local core.md, full-disk encryption while a complete snapshot
   pair exists). `ZMEM_FLEET_FDE_PROBE` (`on`/`off`) overrides the
   encryption probe for operators and tests.
