@@ -400,6 +400,10 @@ def _enqueue_write(cmd: str, args: Any) -> None:
         "status": entry.get("status", "pending"),
         "queue": str(queue_path),
         "result": "queued",
+        # Issue #703: propagate the enqueue-side expiry prune count (the
+        # additive key enqueue already returns) so the caller sees how
+        # many expired PENDING rows THIS enqueue dropped.
+        "expired_dropped": entry.get("expired_dropped", 0),
     }))
     sys.exit(0)
 
