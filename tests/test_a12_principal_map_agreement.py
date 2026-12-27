@@ -321,12 +321,10 @@ def test_the_hub_logs_a_lost_read_permission_once_per_interval():
 
 
 def test_the_hub_logs_a_validator_that_is_damaged_after_the_start():
-    good = (a12.SCRIPTS_DIR / "fleet" / "principal_map.py").read_text(
-        encoding="utf-8")
     for cause, damaged in (("SyntaxError", UNLOADABLE["truncated"]),
                            ("LookupError", RAISES)):
         with a12.scratch() as root:
-            home, scripts = _checkout(root, good)
+            home, scripts = _checkout(root, VALIDATOR)
             tokens = Path(root) / "tokens.json"
             a12.write_map(tokens, GOOD_MAP)
             client = {"ZMEM_DATA": str(Path(root) / "client")}
@@ -581,6 +579,8 @@ def test_the_hub_loads_no_map_that_the_shared_validator_refuses():
 UNLOADABLE = {"missing": None, "truncated": "def principal_map_problems(\n"}
 RAISES = ("def principal_map_problems(*_args):\n"
           "    raise LookupError('a12-validator-text')\n")
+VALIDATOR = (a12.SCRIPTS_DIR / "fleet" / "principal_map.py").read_text(
+    encoding="utf-8")
 
 
 def _checkout(root, validator):
@@ -717,7 +717,9 @@ def test_a_validator_that_raises_keeps_the_loaded_map_on_reload():
 def test_doctor_reports_an_unchecked_map_not_an_invalid_one():
     code = ("import json, doctor; print(json.dumps([doctor._check_mcp_token(), "
             "doctor._check_fleet_principal(('skip', '', {}))]))")
-    for state, validator in {**UNLOADABLE, "raises": RAISES}.items():
+    # doctor also imports the constants, so only the function may be broken.
+    broken = {**UNLOADABLE, "raises": VALIDATOR + "\n\n" + RAISES}
+    for state, validator in broken.items():
         with a12.scratch() as root:
             _home, scripts = _checkout(root, validator)
             tokens = Path(root) / "tokens.json"
@@ -730,7 +732,8 @@ def test_doctor_reports_an_unchecked_map_not_an_invalid_one():
                 assert check["status"] == "fail", (state, check)
                 assert "cannot be checked" in summary, (state, summary)
                 assert "the shared map validator" in summary, (state, summary)
-                assert ("LookupError" in summary) == (state == "raises")
+                assert ("LookupError" in summary) == (state == "raises"), (
+                    state, summary)
                 for text in ("invalid", "exit 2", a12.TOKEN,
                              "a12-validator-text"):
                     assert text not in summary, (state, summary)
