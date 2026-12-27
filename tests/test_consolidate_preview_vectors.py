@@ -1,19 +1,20 @@
 """Parity and resource limits for the semantic consolidation preview."""
 
 import importlib
+import os as _os
 import sqlite3
 import struct
-import sys
+import sys as _sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import _store_guard  # noqa: F401 (issue #244 isolation guard)
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"))
+_sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "memory" / "scripts"))
 from storelib.schema import _load_vec
 
 scan = importlib.import_module("storelib.consolidate")
