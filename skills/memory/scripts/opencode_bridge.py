@@ -370,13 +370,19 @@ def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
     when an entity card was cut). As on the hub, the rows that it adds after
     them do not count: linked rows and earlier versions, which go when their
     head is cut or removed, and belief heads, which stand for source rows that
-    the hub left out. A withheld earlier version does not name its head, so it
-    always stays.
+    the hub left out. A withheld earlier version does not name its head: it
+    follows the newer row that names it in ``update_of``. Without such a row it
+    stays only when nothing was cut, so that it cannot look like an earlier
+    version of another row.
     """
     kept: list = []
     cut: list = []
     ranked = 0
     card_cut = False
+    newer: dict = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("update_of"), str):
+            newer.setdefault(row["update_of"], row.get("id"))
     for row in rows:
         fields = row if isinstance(row, dict) else {}
         head = fields.get("unfold_of") or fields.get("link_of")
@@ -384,7 +390,10 @@ def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
             keep = head not in cut
         elif "link_relation" in fields or "contested_link" in fields:
             keep = False  # _cap_global_rows removed its head
-        elif fields.get("type") == "belief_head" or "unfold_hop" in fields:
+        elif "unfold_hop" in fields:
+            follows = newer.get(str(fields.get("id")))
+            keep = follows not in cut if follows else not cut
+        elif fields.get("type") == "belief_head":
             keep = True
         else:
             ranked += 1

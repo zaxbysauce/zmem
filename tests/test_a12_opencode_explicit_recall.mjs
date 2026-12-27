@@ -221,6 +221,20 @@ await check("all namespaces: withheld extra rows do not count", async () => {
   assert.match(three.message, /can be missing/);
 });
 
+await check("a withheld version of a cut row is not shown", async () => {
+  setHub("sqlite");
+  const ask = (query, limit) => recall({ query, namespace: "*", limit,
+    global_limit: 1 });
+  const one = await ask("withheld-second", 1);
+  assert.deepEqual(ids(one), ["p0"]);
+  assert.doesNotMatch(one.rendered, /PREVIOUSLY/);
+  const two = await ask("withheld-second", 2);
+  assert.deepEqual(ids(two), ["p0", "p1", "p1-a", "p1-b"]);
+  assert.match(two.rendered, /\[PREVIOUSLY\]/);
+  // The versions of the kept row stay, also a withheld one.
+  assert.deepEqual(ids(await ask("withheld-both", 1)), ["p0", "p0-a", "p0-b"]);
+});
+
 await check("a kept row does not name a removed row", async () => {
   setHub("sqlite");
   const out = await recall({ query: "links", global_limit: 0 });

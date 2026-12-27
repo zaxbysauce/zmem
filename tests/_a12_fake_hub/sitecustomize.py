@@ -89,13 +89,26 @@ async def _call(url, token, tool, arguments, **_kwargs):
                               dict(glob, id="g1")],
             # Withheld extra rows keep only these marks (recall.py
             # _withhold_credential_stub): no unfold_of and no link_relation.
-            "withheld": [dict(glob, id="g0"), dict(_ROW, id="p0"),
+            "withheld": [dict(glob, id="g0"),
+                         dict(_ROW, id="p0", update_of="old"),
                          dict(_ROW, id="p1"),
                          dict(stub, id="l0", link_of="p0",
                               contested_link=False),
                          dict(stub, id="lg", link_of="g0",
                               contested_link=False),
                          dict(stub, id="old", unfold_hop=1)],
+            # Withheld earlier versions: only "update_of" of the newer row
+            # names them, and "p1-b" (older than "p1-a") has no such row.
+            "withheld-second": [dict(_ROW, id="p0"),
+                                dict(_ROW, id="p1", update_of="p1-a"),
+                                dict(stub, id="p1-a", unfold_hop=1),
+                                dict(stub, id="p1-b", unfold_hop=2)],
+            "withheld-both": [dict(_ROW, id="p0", update_of="p0-a"),
+                              dict(_ROW, id="p1", update_of="p1-a"),
+                              dict(_ROW, id="p0-a", update_of="p0-b",
+                                   unfold_of="p0", unfold_hop=1),
+                              dict(stub, id="p0-b", unfold_hop=2),
+                              dict(stub, id="p1-a", unfold_hop=1)],
             # Rows that came in through a link to g0, to p0 or replace g0.
             "links": [dict(_ROW, id="p0"), dict(glob, id="g0"),
                       dict(_ROW, id="p1", link_of="g0", contested_link=True),
