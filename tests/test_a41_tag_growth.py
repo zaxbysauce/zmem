@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -269,6 +270,53 @@ def test_import_reports_tags_dropped_for_a_marker():
         done = target.ingest(path)
         assert "prompt-injection-risk" in target.tags(memory_id).split(",")
         assert f"tag(s) of memory {memory_id} were left out" in done.stderr, done.stderr[-800:]
+
+
+def test_store_import_bounds_the_rows_it_rewrites():
+    """`import-store` cuts a row that it rewrites, says so, and keeps its embedding."""
+    full = _near_limit()
+    over = ",".join(sorted(tag for index in range(5) for tag in _batch(index)))
+    assert len(over) > LIMIT, len(over)
+    # name: (text, tags, new markers, tags are dropped, the embedding stays)
+    rows = {
+        "marked": (RISKY, full, {"prompt-injection-risk"}, True, True),
+        "marked-over": (RISKY, over, {"prompt-injection-risk"}, True, True),
+        "redacted": ("The harbour relay login is password=hunter2hunter2hunter2", full,
+                     {"auto-redacted"}, True, False),
+        "small": (RISKY, "wire", {"prompt-injection-risk"}, False, True),
+        "copied": ("Slate roofs last for a century", over, set(), False, True),
+    }
+    vector = ("embedding", "embedding_model", "embedded_at")
+    # The store refuses to open with a vector of another size than its profile.
+    stored = (struct.pack("<384f", *[0.5] * 384), "a41-model", "2020-01-01T00:00:00Z")
+    with _root() as root:
+        source, target = _Store(root, "source"), _Store(root, "target")
+        ids = {name: source.add(f"Placeholder row called {name}", "wire")["id"] for name in rows}
+        for name, (text, tags, *_) in rows.items():
+            source.sql("UPDATE memory SET content=?, tags=?, embedding=?, embedding_model=?, "
+                       "embedded_at=? WHERE id=?", (text, tags, *stored, ids[name]))
+        done = subprocess.run(
+            [sys.executable, str(SCRIPTS / "import-store.py"), "--source", str(source.path),
+             "--dest-dir", str(target.root), "--force"],
+            capture_output=True, text=True, encoding="utf-8", timeout=120,
+            stdin=subprocess.DEVNULL, env=target.env)
+        assert done.returncode == 0, (done.stdout[-800:], done.stderr[-1500:])
+        for name, (text, tags, markers, cut, keeps) in rows.items():
+            row = target.sql("SELECT * FROM memory WHERE id=?", (ids[name],))[0]
+            kept, given = set(row["tags"].split(",")), set(tags.split(","))
+            notices = [line for line in done.stderr.splitlines() if ids[name] in line]
+            assert markers <= kept and kept <= given | markers, (name, row["tags"][-80:])
+            if name == "copied":
+                assert row["tags"] == tags and row["content"] == text, name
+            else:
+                assert len(row["tags"]) <= LIMIT, (name, len(row["tags"]))
+            lost = len(given - kept)
+            assert bool(lost) == cut, (name, lost)
+            assert len(notices) == cut and all(
+                f"{lost} tag(s) of memory {ids[name]} were left out" in line
+                for line in notices), (name, lost, notices)
+            assert (tuple(row[column] for column in vector) == stored) == keeps, name
+            assert (row["embedding"] is not None) == keeps, name
 
 
 def test_safety_markers_are_never_the_ones_dropped():

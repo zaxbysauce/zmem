@@ -431,7 +431,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   memory moved to another namespace. `doctor.py --expiring`
   without a value lists the candidates. Tags of one row stay within 4,096
   characters: safety markers stay first, then the tags of the kept row, then the
-  new ones. Import trims a larger row in its stored, usually alphabetical, order.
+  new ones. Import trims a larger row in its stored, usually alphabetical, order;
+  `import-store.py` does so only for a row that it changes, copies any other row as
+  it is, and keeps the embedding when only the tags change.
   `ingest-jsonl` of an own export carries such a renewal to a store where the same
   row has expired, and no longer refuses a deadline that has passed.
   `apply-ops` receipts name dropped tags or an expiry that was not applied in
