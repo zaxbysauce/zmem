@@ -33,7 +33,8 @@ from storelib.entity import (
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
 from storelib.recall_diagnostics import RecallDiagnostics
-from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, _LocalInferenceLease,
+                                         VectorPreparationUnavailable)
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
 from storelib import recall_reuse as _reuse
@@ -4214,8 +4215,11 @@ def _recall_injection_details(
         "count": len(selected_rows),
         "omitted": omitted,
         "injection_risk": injection_risk,
-        "tokens_used": sum(estimate_tokens(r.get("content", "") or "")
-                           for r in selected_rows),
+        # Issue #722: rows reach the reader inside the fence, with their tags.
+        # The session selector measures its own final render instead.
+        "tokens_used": estimate_tokens(_format_fenced_recall(
+            selected_rows, header="", budget_note=injection_budget_note,
+            legacy_injection_wire=True)) if selected_rows else 0,
         "tokens_budget": effective_budget,
         "reason": reason,
         "candidate_ids": candidate_ids,
@@ -8097,7 +8101,8 @@ def reembed_embeddings(
     try:
         ready = provider_ready(target if rebuild_all else active)
     except VectorPreparationUnavailable as exc:
-        print(f"[zmem] reembed preparation unavailable: {exc}; retry", file=sys.stderr)
+        hint = "" if isinstance(exc, EmbeddingLeaseDenied) else "; retry"
+        print(f"[zmem] reembed preparation unavailable: {exc}{hint}", file=sys.stderr)
         return 1
     if rebuild_all and not ready:
         print(

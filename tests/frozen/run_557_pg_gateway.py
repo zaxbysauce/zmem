@@ -533,13 +533,14 @@ def run(owner, fixture):
                 )
                 assert other_scope.get("result") == "stored" and other_scope.get("id") != keeper, other_scope
                 expired_at = "2026-01-02T03:04:05Z"
+                renewed_until = "2099-01-02T03:04:05Z"
                 state_args = dict(
                     type="state", content="The test gateway currently serves requests on its loopback port.",
                     namespace=RECENT_NAMESPACE, expiry_class="endpoint", signal="test",
                 )
                 state = await sqlite_call("add", inject_until=expired_at, **state_args)
                 assert state.get("result") == "stored" and state.get("id"), state
-                observed = await sqlite_call("add", inject_until="2027-01-02T03:04:05Z", **state_args)
+                observed = await sqlite_call("add", inject_until=renewed_until, **state_args)
                 assert observed.get("result") == "deduped" and observed.get("id") == state["id"], observed
                 scoped_recent = await sqlite_call("recent", namespace=RECENT_NAMESPACE, limit=10)
                 assert {row["id"] for row in scoped_recent["results"]} == {other_scope["id"], state["id"]}
@@ -559,7 +560,7 @@ def run(owner, fixture):
                 """, (keeper,)).fetchall()
                 assert {"python", "rust"} <= {name for name, in links}
                 assert control.execute("SELECT expiry_class, inject_until FROM memory_expiry WHERE memory_id=?",
-                                       (state["id"],)).fetchone() == ("endpoint", expired_at)
+                                       (state["id"],)).fetchone() == ("endpoint", renewed_until)
         # Keep the fake-vector profile on its own store. The normal fixture
         # can initialize the store for 384-dimensional embeddings in CI.
         semantic_store = scratch / "sqlite-semantic-contract.sqlite"

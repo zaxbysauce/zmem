@@ -495,8 +495,8 @@ def generate_links_on_write(
 
     new_polarity = _polarity_signature(content)
 
-    # tags merge (function-local: _merge_tag_strings lives in write.py).
-    from storelib.write import _merge_tag_strings
+    # tags merge (function-local: join_tags lives in write.py).
+    from storelib.write import join_tags, report_left_out_tags
     from storelib.entity import relink_memory
     from storelib.subject import without_derived_capture_tags
 
@@ -523,7 +523,8 @@ def generate_links_on_write(
             tags, type_, row,
         ):
             if new_tags:
-                merged = _merge_tag_strings(row["tags"] or "", new_tags)
+                merged, left_out = join_tags(row["tags"] or "", new_tags)
+                report_left_out_tags(left_out, row["id"])
                 if merged != (row["tags"] or ""):
                     conn.execute(
                         "UPDATE memory SET tags=? WHERE id=?", (merged, row["id"])

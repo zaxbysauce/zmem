@@ -79,27 +79,34 @@ _MAX_BEARER_TOKEN_UTF8_BYTES = 4096
 # MCP store subprocess.  auth.py remains dependency-free and fails closed for
 # noncanonical scopes if that checkout is incomplete or unreadable.
 _SCHEMA_META_REL = Path("skills") / "memory" / "scripts" / "schema_meta.py"
+# The map rules of the write engine, from the same checkout as the engine.
+_PRINCIPAL_MAP_REL = (Path("skills") / "memory" / "scripts" / "fleet"
+                      / "principal_map.py")
 
 
-def _load_namespace_validator():
+def _load_checkout_function(rel: Path, module_name: str, function: str):
     home = os.environ.get("ZMEM_HOME", "").strip()
     if home:
-        path = Path(home).expanduser() / _SCHEMA_META_REL
+        path = Path(home).expanduser() / rel
     else:
-        path = Path(__file__).resolve().parents[2] / _SCHEMA_META_REL
+        path = Path(__file__).resolve().parents[2] / rel
     try:
-        spec = importlib.util.spec_from_file_location("zmem_schema_meta_auth", path)
+        spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             return None
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        validator = getattr(mod, "is_valid_namespace", None)
+        validator = getattr(mod, function, None)
         return validator if callable(validator) else None
-    except Exception:  # malformed/unreadable selected validator fails closed
+    except Exception:  # malformed/unreadable: the caller decides for None
         return None
 
 
-_NAMESPACE_VALIDATOR = _load_namespace_validator()
+_NAMESPACE_VALIDATOR = _load_checkout_function(
+    _SCHEMA_META_REL, "zmem_schema_meta_auth", "is_valid_namespace")
+# None: a checkout without the shared rules. The parser below stays complete.
+_MAP_PROBLEMS = _load_checkout_function(
+    _PRINCIPAL_MAP_REL, "zmem_principal_map_auth", "principal_map_problems")
 
 
 class NamespaceDenied(Exception):
@@ -648,6 +655,17 @@ def _parse_principal_map(raw: str, source: str) -> dict:
             )
         entries[digest] = principal
         by_id[pid] = principal
+    if _MAP_PROBLEMS is not None:
+        # The write engine asks the same function for each batch. The hub must
+        # not serve a map with which the engine would refuse every write.
+        try:
+            problem = next(
+                iter(_MAP_PROBLEMS(raw, _valid_scope_namespace)[0]), None)
+        except Exception:  # noqa: BLE001 - an unchecked map is refused
+            # Fixed text: the exception can quote the map.
+            problem = "the shared map validator failed, so the map is refused"
+        if problem is not None:
+            _fail_map(f"{source}: {problem}")
     entries["__by_id__"] = by_id
     return entries
 
@@ -903,14 +921,14 @@ class PrincipalMap:
 
     _BY_ID = "__by_id__"
 
-    def __init__(self, path, entries) -> None:
+    def __init__(self, path, entries, mtime) -> None:
+        """``mtime`` is the one of the opened file that ``entries`` came from.
+
+        A second look at the path could see a later rewrite, and the map would
+        then never load it.
+        """
         self._path = path
-        self._entries = entries
-        try:
-            self._mtime = os.stat(path).st_mtime_ns
-        except OSError:
-            self._mtime = None
-        self._last_check = time.monotonic()
+        self._swap(entries, mtime)
 
     @property
     def path(self):
@@ -1027,9 +1045,30 @@ class PrincipalMap:
             sys.stderr.flush()
             sys.stdout.flush()
             os._exit(2)
-        if self._mtime is not None and mtime == self._mtime:
+        if mtime == self._mtime:
             return
         self.force_reload()
+
+    def file_problem(self) -> Optional[str]:
+        """Why the file on disk is not the one this map was loaded from.
+
+        None when it is. A final denial needs that (issue #712): while the file
+        is damaged, gone, or not loaded yet, the loaded map may be out of date.
+        Nothing is read or parsed. ``_mtime`` keeps the loaded generation when
+        a reload fails, so a failed reload and a change that no reload has seen
+        yet both differ from it. The file is opened, because a lost read
+        permission does not change the mtime. The answer is fixed text, with at
+        most the name of an exception class.
+        """
+        try:
+            if not _stat.S_ISREG(os.stat(self._path).st_mode):
+                return "the map is not a regular file"  # a pipe could block
+            with open(self._path, "rb") as handle:
+                if os.fstat(handle.fileno()).st_mtime_ns != self._mtime:
+                    return "the map changed and is not loaded"
+        except OSError as exc:
+            return f"the map cannot be opened ({type(exc).__name__})"
+        return None
 
     def lookup_token(self, token: str) -> Optional[Principal]:
         """Resolve a presented token to its principal (or None)."""
@@ -1087,14 +1126,19 @@ def load_principal_map(path: Optional[str] = None) -> PrincipalMap:
         _fail_map(f"ZMEM_MCP_TOKENS_FILE ({tok_file}) is over-permissive: "
                   f"{problem}")
     try:
-        raw, _mtime = _open_map_checked(p)
+        raw, mtime = _open_map_checked(p)
     except MapPermissionRefused as exc:
         # exc.message already names the file and shape; no double prefix.
         _fail_map(getattr(exc, "message", str(exc)))
     except OSError as exc:
         _fail_map(f"ZMEM_MCP_TOKENS_FILE ({tok_file}) unreadable: {exc}")
     entries = _parse_principal_map(raw, f"ZMEM_MCP_TOKENS_FILE ({tok_file})")
-    return PrincipalMap(p, entries)
+    if _MAP_PROBLEMS is None:
+        sys.stderr.write(
+            "zmem-mcp: zmem_mcp_principal_map_validator_missing the shared map "
+            f"validator {_PRINCIPAL_MAP_REL.as_posix()} was not loaded; the "
+            "hub uses its own rules" + chr(10))
+    return PrincipalMap(p, entries, mtime)
 
 
 class MapTokenVerifier(TokenVerifier):

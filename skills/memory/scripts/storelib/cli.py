@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, StalePreparedEmbedding,
+                                         VectorPreparationUnavailable)
 
 import argparse
 import calendar
@@ -727,7 +728,23 @@ def _cmd_apply_ops(conn, args) -> int:
         default_principal = opslib.LegacyPrincipal()
         default_principal.namespaces = frozenset(scopes)
         default_principal.scoped = True
-    lookup = opslib.principal_lookup_from_env()
+    lookup = None
+    if args.principal:
+        try:
+            lookup = opslib.principal_lookup_from_env()
+        except opslib.PrincipalMapUnavailable as exc:
+            # Nothing is applied and no op gets a receipt, so the client
+            # keeps every op pending: a receipt is final (issue #712).
+            # No path and no parser text: the hub forwards this line.
+            print("[zmem] apply-ops: the principal map is not usable now;"
+                  " nothing was applied, retry later", file=_sys.stderr)
+            if args.json:
+                refusal = {"ok": False, "reason": exc.reason,
+                           "retryable": True}
+                if exc.__cause__ is not None:  # for the log of the hub
+                    refusal["cause"] = type(exc.__cause__).__name__
+                print(_json.dumps(refusal))
+            return 1
     if len(parsed) > 256:
         print("[zmem] apply-ops: batch exceeds the 256-op limit",
               file=_sys.stderr)
@@ -756,6 +773,8 @@ def _cmd_apply_ops(conn, args) -> int:
         for receipt in result["receipts"]:
             _sys.stderr.write(
                 "[zmem] apply-ops: {op_id} {op} -> {status}".format(**receipt)
+                + "".join(f" [{code}]"
+                          for code in receipt.get("warning_codes", ()))
                 + "\n")
     return 0
 
@@ -1277,7 +1296,8 @@ def _cmd_ops_flush(conn, args) -> int:
         try:
             r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
                          "apply-ops", "--in", "-", "--json"],
-                        input=payload, capture_output=True, text=True,
+                        input=payload, capture_output=True,
+                        encoding="utf-8", errors="replace",
                         cwd=str(store_py.parent), timeout=chunk_timeout)
         except _sp.TimeoutExpired:
             print("[zmem] ops-flush: apply-ops chunk %d timed out "
@@ -3337,6 +3357,32 @@ def _versioned_stop_session(source_ref: str) -> str:
     return ""
 
 
+def _cmd_renew(conn: sqlite3.Connection, args) -> int:
+    from storelib import correction, procedure_cli
+
+    try:
+        # Under --json, stdout carries only the result object.
+        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+            result, inject_until = correction.renew_state(
+                conn, mid=args.id, expiry_class=args.expiry_class,
+                inject_until=args.inject_until, capture_mode=_intent_capture_mode())
+    except (StalePreparedEmbedding, VectorPreparationUnavailable):
+        print("[zmem] vector_preparation_retry: retry the renewal", file=sys.stderr)
+        return 75
+    except ValueError as exc:
+        print(f"[zmem] renew refused: {exc}", file=sys.stderr)
+        return 2
+    _session_write_marker("")
+    for memory_id in (args.id, str(result)):
+        procedure_cli.reconcile_after_source_change(conn, memory_id)
+    if args.json:
+        print(json.dumps({"id": str(result), "result": "renewed", "renewed_from": args.id,
+                          "inject_until": inject_until, "warnings": result.warnings}))
+    else:
+        print(f"[zmem] renewed {args.id} as {result}; active until {inject_until}")
+    return 0
+
+
 def _session_write_marker(session_ref: str) -> None:
     """Best-effort `<sha256(sid)[:32]>.wrote` stamp for issue #398.
 
@@ -4129,6 +4175,13 @@ def _print_bounded_preview(conn, args, **kwargs):
     else:
         sys.stdout.write(data.decode("utf-8"))
     return 0
+
+
+def _exit_if_lease_denied(exc):
+    """Issue #731: a denied lease folder is permanent, so never say retry."""
+    if isinstance(exc, EmbeddingLeaseDenied):
+        print(f"[zmem] {exc}", file=sys.stderr)
+        sys.exit(77)
 
 
 def main():
@@ -4994,6 +5047,23 @@ def main():
                             "time, so --type state may be omitted — #317)")
     p_upd.add_argument("--inject-until", type=str, dest="inject_until", default=None,
                        help="explicit UTC ISO8601 injection expiry timestamp")
+
+    p_renew = _add_parser(
+        "renew",
+        help="keep a true state fact alive: same text, new expiry date (issue #721)",
+        description="Replaces a live state memory by a successor with the same text "
+                    "and a new injection expiry. The old row stays as history. Taint, "
+                    "trust and evidence carry over. Without options the new date is "
+                    "the default of the row's expiry class, from now. "
+                    "`doctor.py --expiring` lists the candidates. Local mode only.")
+    p_renew.add_argument("--id", required=True, help="id of the live state memory to renew")
+    p_renew.add_argument("--expiry-class", dest="expiry_class", default=None,
+                         choices=list(STATE_EXPIRY_CLASSES),
+                         help="new expiry class (default: keep the row's class)")
+    p_renew.add_argument("--inject-until", dest="inject_until", default=None,
+                         help="explicit future UTC ISO8601 expiry (default: class default)")
+    p_renew.add_argument("--json", action="store_true",
+                         help="print id, result, renewed_from, inject_until, and warnings as JSON")
 
     p_get = _add_parser(
         "get",
@@ -5965,6 +6035,15 @@ def main():
     p_convention_drift.add_argument("--json", action="store_true",
                                     help="emit {\"candidates\": [{\"id\": ...}]}")
 
+    p_by_tag = _add_parser(
+        "writes-by-tag",
+        help="list the memories that carry a tag and were created since a time "
+             "(read-only; tags are claims, not proof)")
+    p_by_tag.add_argument("--tag", required=True, help="one tag, matched exactly")
+    p_by_tag.add_argument("--since", required=True,
+                          help="UTC start time, YYYY-MM-DDTHH:MM:SSZ (inclusive)")
+    p_by_tag.add_argument("--json", action="store_true", help="emit JSON")
+
     p_source_exists = _add_parser(
         "source-exists", help="check whether a live source reference exists")
     p_source_exists.add_argument("--namespace", dest="namespace", required=True,
@@ -6905,6 +6984,11 @@ def main():
     if args.cmd == "page":
         _dispatch_page(ap, args)
 
+    if args.cmd == "writes-by-tag":
+        from storelib import tag_review
+        sys.exit(tag_review.run(args, STORE_PATH, assert_store_schema_compatible,
+                                _schema_host))
+
     if args.cmd == "convention-drift":
         drift_handle = None
         try:
@@ -7451,9 +7535,12 @@ def main():
                 continue
             try:
                 rows.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
+
+    # Issue #730: what was read, reported once input has been read.
+    retain_yield: dict = {}
 
     def _retain_result(count: int, ok: bool, reason: str = "") -> None:
         """Emit the single stdout line both retention verbs return.
@@ -7465,7 +7552,8 @@ def main():
         """
         _retain_out('{"count":%d,"ok":%s%s}\n' % (
             count, "true" if ok else "false",
-            ',"reason":"%s"' % reason if reason else ""))
+            (',"reason":"%s"' % reason if reason else "")
+            + "".join(',"%s":%d' % item for item in retain_yield.items())))
 
     def _retain_now_ts() -> str:
         """Current UTC instant in the canonical ``...THH:MM:SSZ`` shape."""
@@ -7557,7 +7645,7 @@ def main():
             if stripped.startswith("{") or stripped.startswith("["):
                 try:
                     whole = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     whole = None
                 if isinstance(whole, list) and args.host in (
                         "hermes-provider", "hermes-compat"):
@@ -7578,6 +7666,9 @@ def main():
                     records = whole["messages"]
             if records is None:
                 records = _retain_jsonl(raw)
+                seen = sum(1 for line in raw.split("\n") if line.strip())
+            else:
+                seen = len(records)
             rows = normalize_host_payload(
                 records, host=args.host, session=args.session,
                 namespace=args.namespace)
@@ -7585,6 +7676,10 @@ def main():
                 json.dumps(row, separators=(",", ":"),
                            ensure_ascii=False) + "\n" for row in rows)
             _retain_out(payload_out)
+            if seen and not rows:
+                _retain_err(
+                    "[zmem] retain: warning: no turns read from %d %s "
+                    "record(s)\n" % (seen, args.host))
         except SystemExit:
             raise
         except Exception:
@@ -7612,9 +7707,16 @@ def main():
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
-            if not any(is_evidence_row(row) for row in rows):
+            lines = sum(1 for line in raw.split("\n") if line.strip())
+            turns = sum(1 for row in rows if is_evidence_row(row))
+            retain_yield.update(files_seen=int(lines > 0), turns_parsed=turns,
+                                lines_skipped=lines - turns)
+            if not turns:
                 # Issue #718: "nothing could be read" is not "nothing found".
-                _retain_err("[zmem] retain: no readable records\n")
+                if lines:
+                    _retain_err(
+                        "[zmem] retain: warning: no turns read from the %s "
+                        "input\n" % args.host)
                 _retain_result(0, True, "no_readable_records")
                 sys.exit(0)
             candidates = extract_candidates(rows)
@@ -7987,7 +8089,7 @@ def main():
     # loop embeds fresh vectors via _detect_duplicate and inserts into
     # memory_vec, so an unmatched active profile could previously write
     # wrong-dim blobs with the vec-row insert silently swallowed.
-    if args.cmd in {"add", "update", "recall", "search", "consolidate",
+    if args.cmd in {"add", "update", "renew", "recall", "search", "consolidate",
                     "organize", "ingest-jsonl", "apply-ops"} or args.cmd == "reembed" \
             or args.cmd == "entity-card" \
             or (args.cmd == "episode-close" and args.summary):
@@ -8009,7 +8111,7 @@ def main():
             raise
 
     if (
-        args.cmd in {"add", "supersede", "invalidate", "update", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
+        args.cmd in {"add", "supersede", "invalidate", "update", "renew", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
         "apply-ops",
                      "capture-training-delivery", "capture-training-acknowledge",
                      "capture-training-completion", "capture-training-review",
@@ -8509,7 +8611,8 @@ def main():
             except capture_write.AdmissionUnavailable:
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -8608,6 +8711,8 @@ def main():
                 _session_write_marker("")
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
+        elif args.cmd == "renew":
+            sys.exit(_cmd_renew(conn, args))
         elif args.cmd == "update":
             from storelib import correction
 
@@ -8728,7 +8833,8 @@ def main():
                 else:
                     print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -9556,7 +9662,8 @@ def main():
                             allow_tombstones=args.allow_tombstones,
                             capture_mode=args.capture_mode,
                             trust_policy=_trust_policy)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
                 sys.exit(75)
             sys.exit(rc)
@@ -9595,7 +9702,8 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the entity-card "
                       "operation", file=sys.stderr)
                 sys.exit(75)
@@ -9691,7 +9799,8 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
                 sys.exit(75)
             except EpisodeError as exc:

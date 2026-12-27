@@ -141,11 +141,11 @@ store or host config. Checks:
   skip and malformed ones warn — doctor never edits host state
 - Codex manifest hook trust (`untrusted-hook` check, issue #185): compares
   the pre-approval events the repo manifest registers (SessionStart,
-  PreToolUse) with the events the Codex config records trusted for the repo
-  (falling back to the box-wide union when no entry names this repo — on a
-  multi-repo box another repo's approval can stand in, so treat a pass as
-  inventory, not proof). Missing registered events warn
-  `untrusted-hook <ids>`; reapproval is always manual
+  PreToolUse) with the per-handler `hooks.state` entries the Codex config
+  keeps for the `zmem` plugin or this repo's hook file (the approval hash is
+  not verified, so a pass can cover older plugin contents; doctor reads only the
+  user-level `config.toml`, not Codex's other layers). Unapproved or disabled
+  events warn `untrusted-hook <ids>`; reapproval is always manual
 - orphan-store inventory (issue #185): warns with `schema=`/`rows=` for
   every non-canonical SQLite store on the known host paths (plugin-data env
   dirs, `~/.zcode/memory/store.sqlite`); inspect then merge with
@@ -3097,14 +3097,20 @@ reads the transcript, so a default install never parses a transcript. The
 Stop/SessionEnd seams still start one interpreter to evaluate the gate before
 declining, because the shell cannot read the store-side config without one.
 
-Both retention verbs answer with `{"count":N,"ok":bool}` on stdout. `ok` is
-false on a partial write, a classify failure or an invalid override, so a
-caller can tell a successful no-op from a failure even though every hook path
-still exits 0. When `retain` receives no readable evidence row it adds
+`retain` answers with `{"count":N,"ok":bool}` on stdout. `ok` is false on a
+partial write, a classify failure or an invalid override, so a caller can tell
+a successful no-op from a failure even though every hook path still exits 0.
+Once it has read input it adds `files_seen`, `turns_parsed` and
+`lines_skipped`. When it receives no readable evidence row it also adds
 `"reason":"no_readable_records"`, so that case differs from "nothing to keep".
-When another writer holds the queue it writes nothing and answers `"ok":true`
-with `"reason":"queue_busy"`; a later run can offer them again while their
-records are still in the transcript window.
+`retain` and `retain-adapt` print one `[zmem] retain: warning:` line when input
+was seen and no turn could be read. Empty input gives the reason and no warning.
+The counts of `retain` cover the rows that it received. Behind `retain-adapt`
+(the hook driver), records that the adapter drops are not in `lines_skipped`,
+except when the adapter returns nothing.
+When another writer holds the queue, `retain` writes nothing and answers
+`"ok":true` with `"reason":"queue_busy"`; a later run can offer them again while
+their records are still in the transcript window.
 
 Candidates that `queue-clear` removes are remembered (up to 1000 ids per
 namespace, in `queue/<namespace>.handled`) and are not queued again. A queue

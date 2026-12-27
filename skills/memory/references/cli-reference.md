@@ -122,6 +122,10 @@ explicit store snapshot:
 <interpreter> <doctor.py> --miss-rate --store <snapshot-store.sqlite> --miss-db <misses.sqlite> --miss-limit 25
 ```
 
+`capture-receipts` warns when receipts for operation IDs without a timestamp
+reach 80% of their limit. Queued captures with such IDs count too, because each
+one reserves a receipt. At the limit, new captures with such IDs are refused.
+
 Doctor can identify lexical fallback from missing dependencies or model files.
 When Doctor reports an unverified effective lane, run the deep embedding health
 check against the same store and runtime with `ZMEM_EMBEDDING_HEALTH_SHALLOW`
@@ -130,6 +134,14 @@ unset:
 ```sh
 <interpreter> <store.py> embedding-health --json
 ```
+
+A write that needs local inference takes a per-user lease in
+`~/.zmem-write-embedding-lease`. `vector_preparation_retry` with exit 75 means
+the lease was busy or inference failed; retry. `embedding_lease_denied` with
+exit 77 means the folder cannot be used (permission or ownership, not a folder,
+symlink loop, read-only file system). The message names the path that refused,
+which can be a parent of the lease folder; a retry cannot succeed until you fix
+it.
 
 `vector_status` reports `active` or `degraded`, `profile` identifies the active
 embedding profile, and `reason` explains degradation. The health report covers
@@ -177,6 +189,45 @@ line endings. Content files are limited to 65,536 characters and source
 reference files to 1,048,576 characters. Stdin normalizes CRLF to LF. An
 invalid input is refused before the store is changed.
 
+`store.py renew --id ID` keeps a `state` fact that is still true. It writes a
+normal successor with the same text and a new expiry: the default of the row's
+class, or `--expiry-class` and `--inject-until`. The successor keeps the taint,
+trust score, usage counters (feedback, retrieved, and surfaced), evidence, and
+open contradictions. Links never cross namespaces: when `rekey-namespace --map`
+moved the other memory of a contradiction, that link stays on the old row, and
+`contradiction_not_carried` in the `warnings` and a stderr line name it. The command
+refuses other types, superseded or unknown rows, a date in the past, and a
+default date that is not later than the current one (exit 2, nothing written).
+In remote mode it is refused; run it on the hub. `doctor.py --expiring` without
+a value lists the state facts that are due in 7 days or expired in the last 30.
+
+`add` of an expired state fact with the same text and a later expiry renews
+the stored row. A row that is still active keeps its own expiry, and
+`add --json` then returns an `expiry_not_applied` warning.
+
+`ingest-jsonl` of your own export follows such a renewal: when the file has the
+same row, a live deadline replaces an expired local one, and an expired deadline
+in the file is skipped. Two different live deadlines for one row stay a
+conflict: `--strict` and a file with evidence records refuse the whole file,
+other files count the record as malformed. `--trust untrusted-peer` can never
+change the deadline of an existing row.
+
+One row holds at most 4,096 characters of tags. Safety markers stay first, then
+structure markers, then the tags of the kept row, then the new ones. In each row the
+task, capture, and source tags (`task:`, `zmem:captured:`, `claimed_signal:`,
+`host:`, `agent:`) go before its ordinary tags. The stored order decides the
+rest. That is usually alphabetical, so it does not show which tag is older; an
+import of a larger row keeps its alphabetically first ordinary tags. A
+stderr line, and `tags_truncated` in the `warnings` of `--json`, give the
+number left out, also when a marker of the capture policy took the place.
+Two imports can still copy longer tags. `import-store.py` bounds a row only when
+the import changes its text or tags, and copies any other row as it is.
+`import-dataset` copies the tags of every row as they are.
+
+An `apply-ops` receipt can have `warning_codes`: `tags_truncated` when tags were
+left out, and `expiry_not_applied` when an active row kept its own expiry. The
+status stays `committed`. A `duplicate` receipt does not repeat the codes.
+
 `store.py purge --scrub-backups` uses the same default backup directory as
 `backup` and `restore` when `--out-dir` is omitted. The resolved directory
 is printed before scrubbing. An explicit directory must be an existing local
@@ -186,6 +237,38 @@ Hygiene reports label commands for the shell that can run them. These
 commands read the target row's own content and proof reference from UTF-8
 sidecar files. The files contain plaintext. Keep them private and remove them
 after the proposed action is used or discarded.
+
+`store.py writes-by-tag --tag TAG --since YYYY-MM-DDTHH:MM:SSZ [--json]` lists
+the memories that carry TAG and were created at or after that UTC time, live or
+superseded. A row whose state expiry has passed shows as `expired`. It is
+read-only, and it is refused in remote mode, so run it on the store that holds
+the rows. It reads a SQLite store only: for a PostgreSQL hub it cannot find the
+rows. Each row shows the ID, namespace, taint, state,
+creation time, and successor. It does not print content. Use each ID with
+`get`, `supersede`, or `invalidate --id`.
+
+Tags are claims by the writer, not proof of who wrote a memory. The list can
+be incomplete:
+
+- The match is exact and case-sensitive on one whole tag.
+- Writes sent through `apply-ops` (the offline queue) get no `host:` or
+  `agent:` tag, so those tags do not find a queued add or capture. Direct
+  writes to a hub without a principal map get none either.
+- A queued update that sends no tags of its own keeps the tags of the row it
+  replaced, including the `host:` and `agent:` tags of the earlier writer. It
+  is then listed under that writer.
+- A row that the writer only superseded or invalidated is not listed. A
+  tombstone adds no tag.
+- A write that was folded into an older row is not a row created since the
+  start time.
+- A superseded row shows `-` when the store records no successor.
+- A row with an unreadable creation time is listed.
+- An imported row keeps its original creation time. If that is older than
+  the start time, the row is not listed, even when it was imported later.
+
+An older store must be upgraded with `store.py init` first. Stop all zmem
+sessions and copy the store file and its `-wal` file before that: every command
+that opens the store for writing upgrades it, `backup` included.
 
 ## Ingest and derived lanes
 

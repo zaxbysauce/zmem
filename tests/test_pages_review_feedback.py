@@ -257,11 +257,9 @@ class PagesReviewFeedback(unittest.TestCase):
                         for row in payload["results"]
                     ))
                     self.assertIn("budget_note", payload)
+                    # Issue #722: the delivered text, not the row content only.
                     self.assertEqual(
-                        payload["tokens_used"],
-                        sum(inject.estimate_tokens(row.get("content", "") or "")
-                            for row in payload["results"]),
-                    )
+                        payload["tokens_used"], inject.estimate_tokens(payload["rendered"]))
                 finally:
                     db.close()
 

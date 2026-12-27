@@ -11,13 +11,22 @@ Design contract (frozen by tests/test_t09_op_queue.py; see the approved plan
 revision 2 in the trace):
 
 - Receipt shape: ``{"op_id", "op", "status", "canonical_id", "deduped",
-  "error"?, "created_new"?}`` — status is exactly one of
+  "error"?, "created_new"?, "warning_codes"?}`` — status is exactly one of
   ``committed | rejected | duplicate | blocked``. A dedup FOLD is
   ``committed`` + ``deduped: true``; ``duplicate`` is ONLY the replay of an
   already-committed op_id.
+  ``procedure_retirement_error`` is added only when a committed change did
+  not retire an installed procedure built on it (#726): the retirement
+  failed, or an edited skill was kept. ``warning_codes`` can stand beside it.
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
-  writes NOTHING (frozen C2 pins the store bytes unchanged on the
-  all-duplicate path).
+  changes no memory (frozen C2 pins the store bytes unchanged on the
+  all-duplicate path). It may finish retiring a stale installed procedure
+  that the first delivery left behind (#726), and then reports the result on
+  its receipt like a first application. A replayed add or capture reports only
+  when it folded into a row that a procedure was already built on, and not when
+  it renewed an expired state row with the same text (#720). A replay
+  that a first application would refuse (no ``mutate`` for a mutating kind, an
+  unknown principal) gets its recorded verdict and no reconcile.
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
@@ -44,6 +53,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -111,6 +121,25 @@ def _identical_content_row(conn, namespace: str, content: str):
     return row[0]
 
 
+def _replayed_row(conn, args, content: str):
+    """The row that makes this add/capture a replay, else None.
+
+    Issue #720: a state fact with a live deadline is not a replay of a row
+    that has expired. The write path renews that row; the replay fold would
+    report ``committed`` and leave it withheld.
+    """
+    mid = _identical_content_row(conn, _effective_namespace(args), content)
+    until = args.get("inject_until")
+    if (mid is not None and args.get("expiry_class")
+            and str(args.get("type") or "") == "state"):
+        now = writelib.now_iso()
+        if writelib._expired_state_row(conn, mid, now) and (
+                not until or writelib._parse_iso_to_epoch(str(until))
+                > writelib._parse_iso_to_epoch(now)):
+            return None
+    return mid
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -132,16 +161,32 @@ class LegacyPrincipal:
 _LegacyPrincipal = LegacyPrincipal
 
 
+class PrincipalMapUnavailable(Exception):
+    """The configured principal map cannot answer who a principal is.
+
+    This is a temporary state of the file, not a verdict about the caller. The
+    whole batch is refused as retryable, and the client keeps every op pending
+    (issue #712). A per-op refusal is final and would lose the ops.
+    """
+
+    reason = "principal_map_unavailable"
+
+
 def principal_lookup_from_env(env=None):
-    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE`` (the same map
-    file auth.py loads — a JSON document with a ``principals`` list whose
-    entries carry ``principal``/``capabilities``/``revoked``). This is the
-    CLI mirror of the hub-side map lookup so the capability gate enforces
-    IDENTICALLY on the CLI and MCP routes; the parse is deliberately minimal
-    (id, capabilities, revoked) and fail-closed: any unreadable/malformed map
-    or unknown id resolves to None => denied for EVERY kind (issue #414:
-    the unknown_principal gate rejects a non-empty unresolved principal
-    regardless of op kind)."""
+    """Resolve a principal id against ``ZMEM_MCP_TOKENS_FILE``.
+
+    This is the CLI mirror of the hub-side map lookup, so the capability gate
+    enforces IDENTICALLY on the CLI and MCP routes. The file is the token map
+    that auth.py loads.
+
+    An unknown id resolves to None => denied for EVERY kind (issue #414: the
+    unknown_principal gate rejects a non-empty unresolved principal
+    regardless of op kind).
+
+    A configured map that cannot be read, or that the hub would refuse to
+    load, raises :class:`PrincipalMapUnavailable`. The hub keeps its previous
+    map for such a file. Reading it leniently here could give a principal more
+    than the hub gives it: a misspelled ``namespaces`` removes the scope."""
 
     import json as _json
     import os as _os
@@ -150,35 +195,38 @@ def principal_lookup_from_env(env=None):
     if not path:
         return None
     try:
-        raw = _json.loads(Path(path).read_text(encoding="utf-8",
-                                               errors="replace"))
-    except (OSError, ValueError):
-        return None
+        # The same expansion as auth.load_principal_map and doctor.py.
+        file = Path(path).expanduser()
+        if not file.is_file():  # opening a pipe or a device could block
+            raise PrincipalMapUnavailable
+        text = file.read_text(encoding="utf-8")
+        # Imported here: only a map-mode batch needs it.
+        from fleet.principal_map import principal_map_problems
+        if principal_map_problems(text)[0]:
+            raise PrincipalMapUnavailable
+        raw = _json.loads(text)
+    except PrincipalMapUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - no verdict without a checked map
+        # An unreadable file, no home directory for ``~``, or a validator that
+        # is missing, damaged or raises: the map is not checked.
+        raise PrincipalMapUnavailable from exc
     return _PrincipalIndex(raw)
 
 
 class _PrincipalIndex:
-    """Tiny by-id index over the tokens-file principal map (read-only)."""
+    """Tiny by-id index over auth.py's token map: the keys are tokens, each
+    entry names its principal id (read-only)."""
 
     __slots__ = ("_by_id",)
 
     def __init__(self, raw):
-        entries = raw.get("principals") if isinstance(raw, dict) else raw
         self._by_id = {}
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
-        elif isinstance(raw, dict):
-            # The token-keyed map shape (auth.py's PrincipalMap file): keys
-            # are tokens, each entry names its principal id.
-            for entry in raw.values():
-                if isinstance(entry, dict):
-                    pid = entry.get("principal") or entry.get("id")
-                    if isinstance(pid, str) and pid.strip():
-                        self._by_id[pid.strip()] = entry
+        for entry in raw.values():
+            if isinstance(entry, dict):
+                pid = entry.get("principal")
+                if isinstance(pid, str) and pid.strip():
+                    self._by_id[pid.strip()] = entry
 
     def __call__(self, principal_id):
         entry = self._by_id.get((principal_id or "").strip())
@@ -221,7 +269,8 @@ class _PrincipalIndex:
 
 def _receipt(op_id: str, op: str, status: str, *, canonical_id: Optional[str] = None,
              deduped: bool = False, error: Optional[str] = None,
-             created_new: Optional[bool] = None) -> dict[str, Any]:
+             created_new: Optional[bool] = None,
+             warning_codes: tuple[str, ...] = ()) -> dict[str, Any]:
     out: dict[str, Any] = {
         "op_id": op_id,
         "op": op,
@@ -233,7 +282,19 @@ def _receipt(op_id: str, op: str, status: str, *, canonical_id: Optional[str] = 
         out["error"] = error
     if created_new is not None:
         out["created_new"] = created_new
+    if warning_codes:
+        out["warning_codes"] = list(warning_codes)
     return out
+
+
+def _loss_codes(result) -> tuple[str, ...]:
+    """Codes for requested metadata that a committed write did not store.
+
+    Only the first receipt has them: a ``duplicate`` is rebuilt from the
+    ``applied_ops`` row, which holds the verdict and the id.
+    """
+    codes = {warning.get("type") for warning in result.warnings}
+    return tuple(sorted(codes & {"expiry_not_applied", "tags_truncated"}))
 
 
 def mutate_allowed(principal_obj: Any) -> bool:
@@ -255,6 +316,13 @@ def mutate_allowed(principal_obj: Any) -> bool:
     if not capabilities:
         return False
     return "mutate" in capabilities or "admin" in capabilities
+
+
+def _identity_denied(principal: str, effective: Any) -> bool:
+    """A named principal that is unknown, or revoked, has no op at all. The
+    hub's ``by_principal_id`` treats a revoked entry as unknown too."""
+    return bool(principal) and (
+        effective is None or bool(getattr(effective, "revoked", False)))
 
 
 def write_allowed(principal_obj: Any) -> bool:
@@ -459,7 +527,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
             if kind not in ("add", "capture", "update", "knowledge_link"):
                 continue
             args = raw.get("args") or {}
-            if principal and effective is None:
+            if _identity_denied(principal, effective):
                 continue
             if kind in _MUTATING_KINDS and not mutate_allowed(effective):
                 continue
@@ -488,7 +556,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                 content = _scrub(args.get("content", ""))
                 if writelib.is_blank_write_content(content):
                     continue
-                if _identical_content_row(conn, namespace, content) is not None:
+                if _replayed_row(conn, args, content) is not None:
                     continue
                 prepared[index] = writelib.prepare_add_embedding(
                     conn, content=content,
@@ -585,7 +653,18 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     receipts: list[dict[str, Any]] = []
     canonical: dict[str, str] = {}
     committed_ids: set[str] = set()
-    folded_memory_ids: set[str] = set()
+    # Memory id to reconcile -> receipts that report on it (#726).
+    changed_sources: dict[str, list[tuple[dict[str, Any], list[str]]]] = {}
+
+    def _source_changed(receipt: Optional[dict[str, Any]],
+                        *memory_ids: Any) -> None:
+        kept_names: list[str] = []  # one list per receipt, for all its memories
+        for memory_id in set(memory_ids):
+            if memory_id:
+                reporting = changed_sources.setdefault(memory_id, [])
+                if receipt is not None:
+                    reporting.append((receipt, kept_names))
+
     # The #172 observation gate is re-read by allowed_types() on every
     # call (~428 us); one read per batch is enough — a gate change still
     # takes effect on the next batch (PR #534 feedback F-07f).
@@ -627,7 +706,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # scoped PER PRINCIPAL: one caller's op_id cannot pre-claim or
             # disclose another caller's canonical id (review PRR-016).
             row = conn.execute(
-                "SELECT status, canonical_id FROM applied_ops"
+                "SELECT status, canonical_id, applied_at FROM applied_ops"
                 " WHERE op_id=? AND principal=?",
                 (op_id, principal or "")).fetchone()
             if row is not None:
@@ -641,9 +720,41 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                         error="previously_rejected_on_replay",
                         canonical_id=row["canonical_id"]))
                     continue
-                receipts.append(_receipt(
-                    op_id, kind, "duplicate",
-                    canonical_id=row["canonical_id"]))
+                receipt = _receipt(op_id, kind, "duplicate",
+                                   canonical_id=row["canonical_id"])
+                receipts.append(receipt)
+                # A replay changes no memory, but the first delivery may have
+                # stopped between commit and reconcile. Reconcile only retires
+                # stale installs, so running it again is safe.
+                # It needs the permission that a first application needs.
+                mutating = kind in _MUTATING_KINDS
+                if kind != "knowledge_link" and (
+                        mutate_allowed(effective) if mutating
+                        else not principal or effective is not None):
+                    target = recorded = None
+                    reports = mutating
+                    try:
+                        if row["canonical_id"] and _namespace_allowed(
+                                effective,
+                                _target_namespace(conn, row["canonical_id"]) or ""):
+                            recorded = row["canonical_id"]
+                        if mutating:
+                            named = (_resolve_target(args, canonical)
+                                     if isinstance(args, Mapping) else None)
+                            if named and _namespace_allowed(
+                                    effective,
+                                    _target_namespace(conn, named) or ""):
+                                target = named
+                        elif recorded:
+                            reports = _add_changed_source(
+                                conn, args, recorded, row["applied_at"])
+                    except (UnicodeError, sqlite3.Error):
+                        # The op keeps its verdict and the batch goes on, unless
+                        # the error also ended the transaction.
+                        if not conn.in_transaction:
+                            raise
+                    _source_changed(receipt if reports else None,
+                                    target, recorded)
                 if row["canonical_id"]:
                     canonical[op_id] = row["canonical_id"]
                 committed_ids.add(op_id)
@@ -675,7 +786,9 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # hub denies unknown ids on every route; previously only the
             # mutating kinds were denied, leaving add/capture to pass with a
             # vacuous namespace gate (effective=None is always "allowed").
-            if principal and effective is None:
+            # A revoked principal is denied for every kind too, as on the hub
+            # (issue #712).
+            if _identity_denied(principal, effective):
                 receipts.append(_receipt(op_id, kind, "rejected",
                                          error="unknown_principal"))
                 continue
@@ -786,9 +899,8 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 # The fold still participates in the exactly-once
                 # bookkeeping (issue #288): record the applied_ops verdict
                 # and resolve the op's id for same-batch dependents.
-                _replay = _identical_content_row(
-                    conn, _effective_namespace(args),
-                    _scrub(str(args.get("content", ""))))
+                _replay = _replayed_row(
+                    conn, args, _scrub(str(args.get("content", ""))))
                 if _replay is not None:
                     # Feedback FB-2: a fold must never report committed while
                     # silently dropping requested expiry metadata. With
@@ -855,9 +967,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                                 (op_id, principal or "", _replay, _now()))
                             canonical[op_id] = _replay
                             continue
+                    # A class without a date asks for a new default deadline;
+                    # the active row keeps the one that it has.
                     receipts.append(_receipt(
                         op_id, kind, "committed",
-                        canonical_id=_replay, deduped=True))
+                        canonical_id=_replay, deduped=True,
+                        warning_codes=(("expiry_not_applied",)
+                                       if _want_cls and not _want_until else ())))
                     conn.execute(
                         "INSERT INTO applied_ops (op_id, principal, status,"
                         " canonical_id, applied_at) VALUES (?, ?, 'committed',"
@@ -916,9 +1032,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                     # Only this branch actually ran the writer. The earlier
                     # exact-content and receipt replay paths do not mutate a
                     # source, even though their receipts may say deduped.
-                    if (kind in ("add", "capture") and receipt.get("deduped")
-                            and receipt.get("canonical_id")):
-                        folded_memory_ids.add(receipt["canonical_id"])
+                    if kind in _MUTATING_KINDS:
+                        # Both ids: an update tombstones its target and writes
+                        # (or folds into) a different row.
+                        _source_changed(receipt, target_probe,
+                                        receipt.get("canonical_id"))
+                    elif kind in ("add", "capture") and receipt.get("deduped"):
+                        _source_changed(receipt, receipt.get("canonical_id"))
             except _KnowledgePreparationRequired:
                 conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -978,11 +1098,34 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     # Installed procedures are filesystem artifacts and may only be retired
     # after a successful commit. A caller-owned transaction remains pending;
     # its owner is responsible for post-commit reconciliation instead.
-    if own_transaction and folded_memory_ids:
-        from storelib import procedure_cli
+    if own_transaction and changed_sources:
+        from storelib import procedures
 
-        for memory_id in sorted(folded_memory_ids):
-            procedure_cli.reconcile_after_source_change(conn, memory_id)
+        for memory_id in sorted(changed_sources):
+            kept: list[str] = []
+            try:
+                result = procedures.reconcile_for_memory(conn, memory_id)
+                failed = result["failed"]
+                kept = result.get("kept", [])
+            except Exception as exc:  # noqa: BLE001 - the batch is committed
+                failed = [str(exc)]
+            for failure in failed:
+                print("[zmem] evidence updated; procedure retirement "
+                      f"incomplete: {failure}", file=sys.stderr)
+            if conn.in_transaction:
+                conn.rollback()
+            # On the receipt, because the hub forwards only receipts; no
+            # failure detail, because it names server paths.
+            for receipt, names in changed_sources[memory_id]:
+                if failed:
+                    receipt["procedure_retirement_error"] = (
+                        "procedure_retirement_incomplete")
+                elif kept:
+                    names.extend(n for n in kept if n not in names)
+                    if (receipt.get("procedure_retirement_error")
+                            != "procedure_retirement_incomplete"):
+                        receipt["procedure_retirement_error"] = (
+                            "edited skill kept active: " + ", ".join(names))
 
     return {"ok": True, "receipts": receipts}
 
@@ -994,6 +1137,31 @@ def _scrub(value: Optional[str]) -> str:
         return ""
     redacted, _count = redact_secret_like_text(value)
     return redacted
+
+
+def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
+    """Did this recorded add or capture fold into an existing procedure source?
+
+    The ledger does not record a fold. A procedure that cites the row and is at
+    least as old as the op proves it: a fresh add mints its row id, so nothing
+    cited it yet. The identical-content lane also answers with an existing row, but
+    it never runs the writer and changes nothing, so an equal text means False.
+    That is wrong for one fold: an add that renewed an expired state row (#720)
+    has the same text and did change the row. The ledger cannot tell it from an
+    identical add that came after the renewal, so its replay stays silent too;
+    the caller still retries the retirement. Two later events can also mislead
+    this check: an in-place rewrite of the row text, and a clock that steps back.
+    """
+    from storelib import procedures
+
+    if not isinstance(args, Mapping):
+        return False
+    if conn.execute(
+            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
+            (memory_id, _effective_namespace(args),
+             _scrub(str(args.get("content", ""))))).fetchone():
+        return False
+    return procedures.source_had_procedure(conn, memory_id, applied_at)
 
 
 def _resolve_target(args: Mapping[str, Any],
@@ -1076,7 +1244,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                           if args.get("inject_until") else None),
         )
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
-                        deduped=bool(getattr(result, "deduped", False)))
+                        deduped=bool(getattr(result, "deduped", False)),
+                        warning_codes=_loss_codes(result))
 
     target = _resolve_target(args, canonical)
     if not target:
@@ -1111,7 +1280,8 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
                           if args.get("inject_until") else None),
         )
         return _receipt(op_id, kind, "committed", canonical_id=str(result),
-                        created_new=bool(created_new))
+                        created_new=bool(created_new),
+                        warning_codes=_loss_codes(result))
 
     if kind == "supersede" and "content" in args:
         return _receipt(op_id, kind, "rejected", error="bad_op")

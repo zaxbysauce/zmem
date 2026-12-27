@@ -899,10 +899,12 @@ store directory the plugin hosts use.
    broker that owns the store.
 3. Use `ZMEM_TIER0=native` for Codex cutover: keep Codex project instructions
    as the host's native Tier 0 and let zmem own the shared Tier 2 store.
-4. After an upgrade, re-approve the shipped hooks in the Codex TUI (`/hooks`)
-   when the manifest changes, and refresh the `hooks.state` hash so
-   `untrusted-hook` stops warning: trust the project, then reapprove the
-   events the manifest registers.
+4. After every upgrade, re-approve the shipped hooks in the Codex TUI
+   (`/hooks`), also when the hook manifest did not change: trust the project,
+   then reapprove the events the manifest registers. Codex stops the hooks when
+   any content of the plugin changed, and doctor cannot see that. Codex records
+   each approval as a `trusted_hash` under `hooks.state` in `config.toml`, and `untrusted-hook` stops warning when the
+   SessionStart and PreToolUse handlers each have one.
 
 #### Doctor install-skew and orphan-store checks (issue #185)
 
@@ -923,12 +925,21 @@ store directory the plugin hosts use.
   `Edit|Write|MultiEdit|NotebookEdit|Bash|apply_patch`, Stop, SubagentStart,
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
   subset of those (SessionStart, PreToolUse — the events that can execute
-  code before you approve) with the hook-trust state recorded for your
-  repo; missing pre-approval events warn
-  `untrusted-hook <ids>`. When no config entry names this repo, the
-  box-wide union of trusted events is used as a read-only inventory
-  fallback — on a multi-repo box another repo's approval can stand in, so
-  treat a pass as inventory rather than proof. Reapproval is always manual.
+  code before you approve) with the `hooks.state` entry Codex keeps for each
+  handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
+  plugin or this repository's `hooks/hooks.codex.json`; other files and
+  plugins do not count. When `config.toml` lists `zmem` plugins under
+  `[plugins."<id>"]`, each enabled one needs its own approval and the others do
+  not count. Doctor reads only the user-level `~/.codex/config.toml`, but Codex
+  also uses other configuration layers and remote installs. So a `zmem` plugin
+  in `~/.codex/plugins/cache` needs approval too when `config.toml` does not
+  list it, or turns it off only through `[plugins._default]`; remove a leftover
+  folder. Only `enabled = false` for the plugin itself exempts it. Doctor does
+  not see another layer that enables such a plugin again. A handler
+  with no `trusted_hash`, or with `enabled = false`, warns
+  `untrusted-hook <ids>`. Doctor does not compute Codex's hash, so a pass can
+  be an approval of older plugin contents.
+  Reapproval is always manual.
 - **`plugin-registries`** (issue #127) — read-only plugin-registry
   diagnostics: every Claude/ZCode registry entry is validated for `name`,
   `version`, and `install_path`, and a **dangling install path** (the
@@ -1318,7 +1329,7 @@ MCP server:
 | `ZMEM_CODEX_MEMORY` | Codex `MEMORY.md` path for `mine-history --source codex` and exact-file provenance lookup. | `~/.codex/MEMORY.md` |
 | `ZMEM_HERMES_SESSIONS` | Hermes session-JSONL root for `mine-history --source hermes` (issue #71 I). | `~/.hermes/sessions` |
 | `ZMEM_MCP_TOKEN_FILE` | Path to a file containing the token (alternative to `ZMEM_MCP_TOKEN`). A bare text file is an UNSCOPED operator token (full access). A JSON file `{"token": "...", "namespaces": ["project:x", "user:global"]}` scopes the token: requests outside the allow-list fail closed with the stable `namespace_not_allowed` error, and scoped tokens must pass an allowed namespace explicitly on every read (issue #65, 10.2). Omitting `namespaces` — or setting it to `null` — means an UNSCOPED operator token (full access), exactly like a bare text file. | — |
-| `ZMEM_MCP_TOKENS_FILE` | Path to a JSON map of per-machine principals (fleet mode, issue #281): `{"<token>": {"principal": "web01", "host": "web01", "harness": "claude", "namespaces": ["project:x"]}, ...}`. Takes precedence over `ZMEM_MCP_TOKEN` / `ZMEM_MCP_TOKEN_FILE`. `principal` must be unique across entries; `host`/`harness` are required and are stamped server-side as `host:`/`agent:` tags on every write (client-supplied ones are stripped); `namespaces` absent = unscoped; `revoked: true` (or removing the token) takes effect on the next request after a map reload — any change to the file's mtime, including a rewind from an mtime-preserving restore (checked at most once a second), or SIGHUP where available; no restart. Entry keys are allow-listed: an unrecognized field name is a hard startup error (a typo must never silently widen a principal or keep a revoked credential live), and two keys that normalize to the same token are refused. An unreadable/invalid RELOAD keeps the previous map (a corrupt rewrite defers pending revocations until a valid rewrite lands; logged as `zmem_mcp_principal_map_reload_failed` (an unreadable path logs `zmem_mcp_principal_map_stat_failed`)); a malformed map at STARTUP exits 2. A PERMISSION drift fails closed everywhere (issue #406): at startup the load exits 2; on SIGHUP reload the refusal raises out of the signal handler and terminates the process; on the per-request once-per-second mtime/permission check the hub logs `zmem_mcp_principal_map_permission_refused` and terminates with `os._exit(2)` — deliberately uncatchable, because the ASGI layer (uvicorn) swallows exceptions into HTTP 500s and would otherwise keep serving the exposed map (a chmod does not change content, so keeping the previous map keeps serving the exposed credentials; the supervisor's restart then hits the startup refusal until `chmod 600` / `icacls <map> /inheritance:r /grant "<hub-account>":F` fixes it; the Windows Scheduled Task stops after its RestartCount budget). `doctor --fleet` (run before upgrading a fleet) fails the fleet-principal check naming the offending shape (POSIX mode bits; Windows DACL: Everyone, BUILTIN\Users, or Authenticated-Users allow ACEs; NULL or absent DACL; or an inspection failure — matching what `install-hub.sh` (mode 0600) and `install-hub.ps1` (no broad allow ACE) enforce at creation). `capabilities` (`read`, `passive`, `write`, `mutate`, `admin`) is enforced on the issue-#288 apply-ops route (`update`/`supersede`/`invalidate` require `mutate` or `admin`; revoked/unknown deny); #283 shipped namespace-allow-list selection in 0.105.0. | — |
+| `ZMEM_MCP_TOKENS_FILE` | Path to a JSON map of per-machine principals (fleet mode, issue #281): `{"<token>": {"principal": "web01", "host": "web01", "harness": "claude", "namespaces": ["project:x"]}, ...}`. Takes precedence over `ZMEM_MCP_TOKEN` / `ZMEM_MCP_TOKEN_FILE`. `principal` must be unique across entries; `host`/`harness` are required and are stamped server-side as `host:`/`agent:` tags on every write (client-supplied ones are stripped); `namespaces` absent = unscoped; `revoked: true` (or removing the token) takes effect on the next request after a map reload — any change to the file's mtime, including a rewind from an mtime-preserving restore (checked at most once a second), or SIGHUP where available; no restart. Entry keys are allow-listed: an unrecognized field name is a hard startup error (a typo must never silently widen a principal or keep a revoked credential live), and two keys that normalize to the same token are refused. An unreadable/invalid RELOAD keeps the previous map (a corrupt rewrite defers pending revocations until a valid rewrite lands; logged as `zmem_mcp_principal_map_reload_failed` (an unreadable path logs `zmem_mcp_principal_map_stat_failed`)), and until then `apply_ops` refuses each batch with the retryable reason `principal_map_unavailable`; a malformed map at STARTUP exits 2. A PERMISSION drift fails closed everywhere (issue #406): at startup the load exits 2; on SIGHUP reload the refusal raises out of the signal handler and terminates the process; on the per-request once-per-second mtime/permission check the hub logs `zmem_mcp_principal_map_permission_refused` and terminates with `os._exit(2)` — deliberately uncatchable, because the ASGI layer (uvicorn) swallows exceptions into HTTP 500s and would otherwise keep serving the exposed map (a chmod does not change content, so keeping the previous map keeps serving the exposed credentials; the supervisor's restart then hits the startup refusal until `chmod 600` / `icacls <map> /inheritance:r /grant "<hub-account>":F` fixes it; the Windows Scheduled Task stops after its RestartCount budget). `doctor --fleet` (run before upgrading a fleet) fails the fleet-principal check naming the offending shape (POSIX mode bits; Windows DACL: Everyone, BUILTIN\Users, or Authenticated-Users allow ACEs; NULL or absent DACL; or an inspection failure — matching what `install-hub.sh` (mode 0600) and `install-hub.ps1` (no broad allow ACE) enforce at creation). `capabilities` (`read`, `passive`, `write`, `mutate`, `admin`) is enforced on the issue-#288 apply-ops route (`update`/`supersede`/`invalidate` require `mutate` or `admin`; revoked/unknown deny); #283 shipped namespace-allow-list selection in 0.105.0. | — |
 | `ZMEM_MCP_ALLOW_INSECURE_BIND` | Set to `1` to allow `0.0.0.0` / `::` (and IPv4-mapped) wildcard binds. | unset |
 | `ZMEM_MCP_MAX_CONCURRENT` | Legacy cap on simultaneous `store.py` subprocesses the MCP server will run (overload protection). With the issue #286 split pools this seeds BOTH per-pool bounds when they are unset; a specific per-pool var wins. | `8` |
 | `ZMEM_MCP_MAX_CONCURRENT_READ` | Cap for the passive/interactive READ pool (recall, search, recent, evidence, prefetch, session_start) — a burst of writes cannot starve injection (issue #286). Specific value wins over `ZMEM_MCP_MAX_CONCURRENT`. | `8` |
@@ -1672,11 +1683,18 @@ an operator can tighten or widen a class without a rebuild. Export/import
 round-trips the records as a `memory_expiry` JSONL kind immediately following
 each parent memory record.
 
-Two read-only operators cover the horizon (issue #174):
+Two read-only operators cover the horizon (issue #174), and `renew` acts on it
+(issue #721):
 
 ```bash
 # state rows whose inject_until falls within the next N days
 python skills/memory/scripts/doctor.py --store <store> --expiring 7d --format json
+
+# due in 7 days, or expired in the last 30 days
+python skills/memory/scripts/doctor.py --store <store> --expiring
+
+# keep a fact that is still true: a successor with the same text and a new date
+python skills/memory/scripts/store.py renew --id <id>
 
 # deterministic state-candidate classification (dry-run only; no writes)
 python skills/memory/scripts/store.py classify-state --dry-run --json
@@ -1848,6 +1866,21 @@ the agent-assigned *honest* signal — repeated errors do not auto-qualify as
 Notes:
 - The default source is Claude Code history. Other sources can be selected
   with `--source`; report mode remains available for each supported source.
+- Every `mine-history` report gives `files_seen`, `turns_parsed` and
+  `lines_skipped`. A warning on stderr means files were seen and no turn could
+  be read, so an empty result is not a clean one. The counts cover whole files,
+  also the parts that an earlier `--queue` run already offered.
+- For the Claude Code source only: with `--queue --limit`, the corrections over
+  the limit are offered by later runs. A full review queue does the same and
+  gives exit 2. An error pattern below `--min-count` is counted across runs.
+  When runs overlap, an item can be offered more than once, also by a later
+  run, and an error count can be too high or too low. The other `--source`
+  values keep no checkpoint.
+- A checkpoint file that cannot be read skips its transcript. The message names
+  the file, the other transcripts are read, and the exit code is 2. Correct the
+  file permissions, or delete the named file. If you delete it, its corrections
+  can be offered again. With `--json`, `error` is a short text and
+  `unreadable_checkpoints` lists the files.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
@@ -1940,6 +1973,10 @@ Notes:
   `<store-data-dir>/history-checkpoints/<session-hash>-<path-hash>.json` are
   compact atomic session state. `store.py sweep` prunes stale final files after
   `ZMEM_SENTINEL_SWEEP_DAYS` while retaining fresh state and active lock files.
+  After a history checkpoint is deleted, the next `mine-history` run offers that
+  transcript again. In a transcript with `chunk_id` records it reads only the
+  newest chunk, so corrections that `--limit` held back in an older chunk are
+  then never offered.
 
 ## Cloud sessions
 

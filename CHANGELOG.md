@@ -424,6 +424,51 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- An expired state fact that is added again with a live expiry is renewed, also
+  through `apply-ops`; an expiry that is not applied gives a JSON warning.
+  `store.py renew` keeps a true state fact alive, with its usage counters and its
+  open contradictions, or a `contradiction_not_carried` warning when the other
+  memory moved to another namespace. `doctor.py --expiring`
+  without a value lists the candidates. Tags of one row stay within 4,096
+  characters: safety markers stay first, then the tags of the kept row, then the
+  new ones. Import trims a larger row in its stored, usually alphabetical, order;
+  `import-store.py` does so only for a row that it changes, copies any other row as
+  it is, and keeps the embedding when only the tags change.
+  `ingest-jsonl` of an own export carries such a renewal to a store where the same
+  row has expired, and no longer refuses a deadline that has passed.
+  `apply-ops` receipts name dropped tags or an expiry that was not applied in
+  `warning_codes`, and `tokens_used` counts the rendered text (#720, #721, #722).
+
+- `mine-history` now finds project folders for paths with a dot, underscore
+  or space (#728). For the Claude Code source, runs one after the other offer
+  every correction once across `--limit`, a full queue and half-written lines,
+  and count error patterns across runs (#729). When runs overlap, an item can
+  be offered more than once, also by a later run, and an error count can be too
+  high or too low. A checkpoint that cannot be read skips its transcript, with
+  exit code 2. Like `retain`, `mine-history` reports `files_seen`,
+  `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
+  (#730).
+
+- A queued `update`, `supersede` or `invalidate` now retires installed
+  procedures built on the changed memory in the same batch, and reports
+  `procedure_retirement_error` on the receipt when it cannot (#726). A queued
+  `add` or `capture` that folds into such a memory reports it too. When the
+  first response is lost, the resent op retries the retirement and reports it
+  again, if its principal may still apply the op. The new
+  read-only `writes-by-tag` command lists the memories that carry a tag and were
+  created since a time (#727).
+
+- Four operator messages now name the real cause (#731, #732, #733, #734). An
+  `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
+  that cannot use the embedding lease folder exit 77 with
+  `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
+  when capture receipts without a timestamp reach 80% of their limit, and it
+  counts the receipts that queued captures reserve. The `untrusted-hook` check
+  reads the per-handler approvals that Codex really writes, reports disabled
+  hooks, requires an approval for each installed `zmem` plugin that the user
+  configuration does not disable by name, and no longer accepts the approval of
+  another repository. `rekey` closes its lock file after a fatal lock error.
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of
@@ -469,6 +514,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   file refuses with the documented rc 2 JSON report instead of a traceback.
 - Give dispatched DeepSeek reconnect writes a bounded response window and
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+- A hub whose token map file cannot be read no longer makes clients lose queued
+  writes. The op engine refuses the whole batch with the retryable reason
+  `principal_map_unavailable`, and the client keeps every op pending until the
+  queue age limit (7 days by default). A later enqueue moves older pending ops
+  to the expired journal, which `doctor --fleet` reports. The hub gives the same
+  answer instead of a final `namespace_not_allowed` receipt while the file is
+  not the map that it has loaded, and logs the kind of fault at most once per
+  minute. A map that is rewritten while the hub starts is now loaded at the next
+  check. `~` in `ZMEM_MCP_TOKENS_FILE` now works for the engine too, and the
+  engine rejects `add` and `capture` of a revoked principal (#712). A missing or
+  damaged map validator (`fleet/principal_map.py`) gives the same retryable
+  refusal; the hub logs it at startup and `doctor` reports that the map cannot
+  be checked. In remote mode,
+  the CLI and `ops-enqueue` refuse a write with exit 2 when the hub does not
+  offer the `apply_ops` tool, for example a PostgreSQL hub, instead of queueing
+  an op that can never arrive. A write to an unreachable hub still queues (#713).
 
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
