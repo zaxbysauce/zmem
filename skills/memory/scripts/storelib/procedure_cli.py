@@ -106,17 +106,24 @@ def run(conn, args):
         return 2
 
 
-def reconcile_after_source_change(conn, memory_id=None):
+def reconcile_after_source_change(conn, memory_id=None, preserved=None):
+    """Retire installed procedures; False when that is incomplete. The paths
+    of edited copies, which are kept, are added to the list ``preserved``; the
+    caller then reports them, and nothing is printed here."""
     from storelib import procedures
 
     try:
         result = (
             procedures.reconcile_all_installed_procedures(conn)
             if memory_id is None
-            else procedures.reconcile_for_memory(conn, memory_id)
+            else procedures.reconcile_for_memory(
+                conn, memory_id, quiet=preserved is not None)
         )
     except (procedures.ProcedureError, OSError, sqlite3.Error) as exc:
         print(f"[zmem] evidence updated; procedure retirement incomplete: {exc}", file=sys.stderr)
-    else:
-        for failure in result["failed"]:
-            print(f"[zmem] evidence updated; procedure retirement incomplete: {failure}", file=sys.stderr)
+        return False
+    for failure in result["failed"]:
+        print(f"[zmem] evidence updated; procedure retirement incomplete: {failure}", file=sys.stderr)
+    if preserved is not None:
+        preserved.extend(result["preserved"])
+    return not result["failed"]

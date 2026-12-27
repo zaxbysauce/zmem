@@ -1046,8 +1046,10 @@ def reconcile_installed_procedures(conn: sqlite3.Connection, procedure_id: str) 
     return result
 
 
-def _reconcile_each(conn: sqlite3.Connection, ids) -> dict[str, list[str]]:
-    """Reconcile each procedure; one bad row must not skip the rest."""
+def _reconcile_each(conn: sqlite3.Connection, ids, quiet: bool = False) -> dict[str, list[str]]:
+    """Reconcile each procedure; one bad row must not skip the rest.
+
+    ``quiet``: do not print the kept skills, whose names can quote the memory."""
     result: dict[str, list[str]] = {"retired": [], "preserved": [], "failed": []}
     for (procedure_id,) in ids:
         had_transaction = conn.in_transaction
@@ -1061,7 +1063,7 @@ def _reconcile_each(conn: sqlite3.Connection, ids) -> dict[str, list[str]]:
         for key in result:
             result[key].extend(item[key])
     result["kept"] = kept_active_skills(conn, result)
-    for name in result["kept"]:
+    for name in () if quiet else result["kept"]:
         print(f"[zmem] edited skill kept active: {name}", file=sys.stderr)
     return result
 
@@ -1073,12 +1075,13 @@ def kept_active_skills(conn: sqlite3.Connection, result: dict[str, list[str]]) -
                             (path,)).fetchone()]
 
 
-def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
+def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str,
+                                quiet: bool = False) -> dict[str, list[str]]:
     """Reconcile procedures citing a changed memory after its transaction commits."""
     ensure_procedure_schema(conn)
     ids = conn.execute("SELECT DISTINCT procedure_id FROM procedure_source WHERE memory_id=? ORDER BY procedure_id",
                        (memory_id,)).fetchall()
-    return _reconcile_each(conn, ids)
+    return _reconcile_each(conn, ids, quiet)
 
 
 def _has_procedure_source(conn: sqlite3.Connection) -> bool:
@@ -1098,11 +1101,12 @@ def source_had_procedure(conn: sqlite3.Connection, memory_id: str, when: str) ->
         (memory_id, when)).fetchone() is not None
 
 
-def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
+def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str,
+                         quiet: bool = False) -> dict[str, list[str]]:
     """Reconcile linked installs without creating procedure schema on old stores."""
     if not _has_procedure_source(conn):
         return {"retired": [], "preserved": [], "failed": []}
-    return reconcile_memory_procedures(conn, memory_id)
+    return reconcile_memory_procedures(conn, memory_id, quiet)
 
 
 def reconcile_all_installed_procedures(conn: sqlite3.Connection) -> dict[str, list[str]]:

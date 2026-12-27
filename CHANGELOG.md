@@ -450,6 +450,40 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   answer with the reason `zero-limit` on a hub; with a local store it stops only
   the project rows.
 
+- `purge` can now remove a row that was moved to another namespace, together
+  with its superseded versions there: use the new flag
+  `--allow-cross-namespace`. Without it, purge names the rows of other
+  namespaces that it would delete, deletes nothing, changes no backup, and
+  returns 4. An imported row can name an unrelated superseded row as its older
+  version. Purge also refuses now, without the flag, if it would change another
+  namespace than that of the purged row in one of these ways: delete an episode
+  summary, delete the evidence of an episode, or remove merged text from a kept
+  row. The same applies if a backup has another row with the id, in another
+  namespace. `--json` gives the `kind` of each row. The rows are checked again in
+  the transaction that deletes them. (#710)
+- The id of evidence that `purge` deleted no longer blocks the import of a
+  memory with the same id, and a second run no longer treats it as a purged
+  memory. For this, `purged_at` in the deny-list now also says what the id was,
+  and for a memory it has a hash of its namespace. A second run over a backup
+  needs `--allow-cross-namespace` if the backup holds the row in another
+  namespace than the store had, for example after a rename. Entries from older
+  versions do not say what the id was: a second run can then ask for the flag
+  too before it changes a backup. (#710)
+- `purge` no longer fails because a word of the purged text is part of the
+  store's own schema text (the SQL with its comments, or a fixed key), if no
+  cell holds that word. It reports the word and does not call the store clean. A
+  word in a kept row, also inside a longer word, still gives exit 5. Purge now
+  also fails for text that it missed before: a long row, a copy inside JSON, and
+  a text of one word that is written with other punctuation. A word that purge
+  does not count (a kept row holds it as a whole word, or it is a whole word of
+  the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
+  runs after an earlier failure, and the output names each row that still holds
+  a word. A snapshot that disappears during the purge always gives exit 6, and
+  the message names it and says what to do. Before, purge put an empty file in
+  its place and could call it clean. An installed procedure that could not be
+  retired gives exit 6, and an edited one that is kept gives a WARNING. The
+  advice no longer tells you to clear the deny-list. (#711)
+
 - An expired state fact that is added again with a live expiry is renewed, also
   through `apply-ops`; an expiry that is not applied gives a JSON warning.
   `store.py renew` keeps a true state fact alive, with its usage counters and its
