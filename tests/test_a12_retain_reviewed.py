@@ -59,10 +59,17 @@ FIRST = _row(1, "Remember: use staged deploys")
 SECOND = _row(2, "Remember: use staged deploys for the api")
 
 
+def _yield(turns):
+    """The read counts `retain` adds when every line is a readable turn."""
+    return {"files_seen": int(turns > 0), "turns_parsed": turns,
+            "lines_skipped": 0}
+
+
 def test_cleared_candidate_stays_cleared():
     for clear_args in (["--all"], ["--id"]):
         scratch = _scratch()
-        assert _retain(scratch, [FIRST]) == {"count": 1, "ok": True}
+        assert _retain(scratch, [FIRST]) == {
+            "count": 1, "ok": True, **_yield(1)}
         queued = _queue(scratch)
         counts = [len(queued)]
         if clear_args == ["--id"]:
@@ -72,14 +79,15 @@ def test_cleared_candidate_stays_cleared():
         result = _retain(scratch, [FIRST])
         counts.append(len(_queue(scratch)))
         assert counts == [1, 0, 0], (clear_args, counts)
-        assert result == {"count": 0, "ok": True}, result
+        assert result == {"count": 0, "ok": True, **_yield(1)}, result
 
 
 def test_only_new_candidate():
     scratch = _scratch()
     _retain(scratch, [FIRST])
     _cli(scratch, ["queue-clear", "--namespace", NS, "--all"])
-    assert _retain(scratch, [FIRST, SECOND]) == {"count": 1, "ok": True}
+    assert _retain(scratch, [FIRST, SECOND]) == {
+        "count": 1, "ok": True, **_yield(2)}
     assert [i["evidence_ids"] for i in _queue(scratch)] == [["e-2"]]
 
 
@@ -99,7 +107,8 @@ def test_outcome_keeps_one_id_as_the_group_changes():
     _cli(scratch, ["queue-clear", "--namespace", NS, "--all"])
     grown = _retain(scratch, _error_rows(range(1, 10)))
     shrunk = _retain(scratch, _error_rows(range(6, 10)))
-    assert grown == shrunk == {"count": 0, "ok": True}, (grown, shrunk)
+    assert grown == {"count": 0, "ok": True, **_yield(9)}, grown
+    assert shrunk == {"count": 0, "ok": True, **_yield(4)}, shrunk
     assert _queue(scratch) == []
 
 
@@ -108,7 +117,7 @@ def test_pending_outcome_follows_its_group():
     _retain(scratch, _error_rows(range(1, 3)))
     first = _queue(scratch)[0]
     assert _retain(scratch, _error_rows(range(1, 31))) == {
-        "count": 1, "ok": True}
+        "count": 1, "ok": True, **_yield(30)}
     [grown] = _queue(scratch)
     assert grown["id"] == first["id"]
     assert grown["occurrences"] == 30, grown
@@ -158,7 +167,8 @@ def test_lost_outcome_refresh_is_not_a_success():
     [queued] = _queue(scratch)
     assert queued["occurrences"] == 2, queued
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"count": 0, "ok": False}, (
+    assert json.loads(result.stdout) == {
+        "count": 0, "ok": False, **_yield(8)}, (
         "lost refresh reported as success", result.stdout, result.stderr)
 
 
@@ -171,9 +181,11 @@ def test_busy_queue_is_named():
     with cq.queue_lock(NS, scratch / "queue") as acquired:
         assert acquired
         result = _retain(scratch, [FIRST])
-    assert result == {"count": 0, "ok": True, "reason": "queue_busy"}, (
+    assert result == {"count": 0, "ok": True, "reason": "queue_busy",
+                      **_yield(1)}, (
         "busy queue has no reason", result)
-    assert _retain(scratch, [FIRST]) == {"count": 1, "ok": True}
+    assert _retain(scratch, [FIRST]) == {
+        "count": 1, "ok": True, **_yield(1)}
 
 
 if __name__ == "__main__":

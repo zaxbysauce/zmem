@@ -514,18 +514,23 @@ transaction, idempotently by `(op_id, principal)` (the schema-19
 per principal, so one caller cannot pre-claim or disclose another's
 canonical id), returning per-op receipts
 `{op_id, op, status: committed|rejected|duplicate|blocked, canonical_id,
-deduped, procedure_retirement_error?}` — a dedup FOLD is `committed` +
+deduped, warning_codes?, procedure_retirement_error?}` — a dedup FOLD is `committed` +
 `deduped: true`; `duplicate` is
-only a replay. `procedure_retirement_error` means the change committed but an
+only a replay. `warning_codes` names what a committed write did not store
+(`tags_truncated`, `expiry_not_applied`); a `duplicate` does not repeat it. One
+receipt can have both fields. `procedure_retirement_error` means the change committed but an
 installed procedure built on it may still be active; `ops-flush --local`
 prints it, and a remote client keeps it in the entry's `receipt` in
 `queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
 on the hub). A replay retries a pending retirement and reports the result in the
-same way, so a lost response does not hide it. There are five limits:
+same way, so a lost response does not hide it. There are six limits:
 
 - A replayed `add` or `capture` reports only when it folded into a memory that
   already had a procedure. One that created its row, or that found identical
   content and changed nothing, stays silent.
+- A replayed `add` or `capture` that renewed an expired `state` fact with the same
+  text also stays silent. It did change the memory, but the ledger does not record
+  that. The replay still retries the retirement; only the first receipt reports it.
 - A replay from a principal that could not apply the op now (no `mutate` for a
   mutating kind, or an unknown principal) gets its recorded verdict, with no
   retry and no report. A memory outside the principal's namespaces is skipped.

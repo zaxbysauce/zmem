@@ -60,6 +60,12 @@ def _jsonl(records):
     return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
 
 
+def _yield(turns):
+    """The read counts `retain` adds when every line is a readable turn."""
+    return {"files_seen": int(turns > 0), "turns_parsed": turns,
+            "lines_skipped": 0}
+
+
 def _rollout():
     return [json.loads(line) for line in
             ROLLOUT.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -84,7 +90,7 @@ def _codex_case(drop_block_kinds):
     injected["payload"]["content"][0]["text"] = (
         "# AGENTS.md instructions\n\nRemember: injected rule")
     result, queue = _pipeline("codex", _jsonl(records))
-    assert result == {"count": 1, "ok": True}, result
+    assert result == {"count": 1, "ok": True, **_yield(1)}, result
     assert [i["message"] for i in queue] == [CORRECTION], queue
 
 
@@ -116,14 +122,14 @@ def test_deepseek_record():
     records = [_user_event(1, CORRECTION),
                _user_event(2, "Remember: from a plugin", kind="zmem")]
     result, queue = _pipeline("deepseek", _jsonl(records))
-    assert result == {"count": 1, "ok": True}, result
+    assert result == {"count": 1, "ok": True, **_yield(1)}, result
     assert [i["message"] for i in queue] == [CORRECTION], queue
 
 
 def test_deepseek_tool_errors_aggregate():
     records = [_error_event(n, "connection refused by the api") for n in (1, 2)]
     result, queue = _pipeline("deepseek", _jsonl(records))
-    assert result == {"count": 1, "ok": True}, result
+    assert result == {"count": 1, "ok": True, **_yield(2)}, result
     assert queue[0]["class"] == "outcome", queue
 
 
@@ -155,13 +161,14 @@ def test_deepseek_plugin_payload():
     assert built.stdout.isascii()
     assert len(json.loads(built.stdout)["messages"]) == 3
     result, queue = _pipeline("deepseek", built.stdout)
-    assert result == {"count": 2, "ok": True}, result
+    assert result == {"count": 2, "ok": True, **_yield(3)}, result
     assert CORRECTION in [i["message"] for i in queue], queue
     assert "outcome" in [i["class"] for i in queue], queue
 
 
 def test_unreadable_input_is_reported():
-    unreadable = {"count": 0, "ok": True, "reason": "no_readable_records"}
+    unreadable = {"count": 0, "ok": True, "reason": "no_readable_records",
+                  **_yield(0)}
     for host, payload in (
             ("deepseek", json.dumps({"session_id": "s"})),
             ("codex", ""),
@@ -172,7 +179,7 @@ def test_unreadable_input_is_reported():
     # Readable records that hold nothing to keep stay a plain no-op.
     result, _queue = _pipeline("deepseek", _jsonl(
         [_user_event(1, "please list the files in this folder")]))
-    assert result == {"count": 0, "ok": True}, result
+    assert result == {"count": 0, "ok": True, **_yield(1)}, result
 
 
 def _unknown_project(base):

@@ -23,7 +23,7 @@ from pathlib import Path
 from storelib.entity import relink_memory
 from storelib.schema import _clear_content_norm_dirty, _commit, _embeddings, _env_float, _normalize_content, _parse_iso_to_epoch, now_iso, worse_taint
 from storelib.sync import INGEST_MAX_CONTENT_CHARS
-from storelib.write import _clear_expiry, _merge_on_dedup, supersede_memory
+from storelib.write import _clear_expiry, _merge_on_dedup, report_left_out_tags, supersede_memory
 from storelib import generation as _store_generation
 
 CONSOLIDATE_DEFAULT_THRESHOLD = _env_float("ZMEM_CONSOLIDATE_THRESHOLD", 0.80)
@@ -513,7 +513,9 @@ def _absorb_into_keeper(
     # a multi-absorb cluster can never mix clock reads (previously each absorb
     # plus the consolidated_at write read now_iso() independently).
     tx_now = now
-    _merge_on_dedup(conn, keeper_id, absorbed["confidence"], absorbed["signal"], absorbed["tags"], now=tx_now)
+    report_left_out_tags(_merge_on_dedup(
+        conn, keeper_id, absorbed["confidence"], absorbed["signal"], absorbed["tags"], now=tx_now,
+    ), keeper_id)
 
     # Worst-of taint propagation (issue #59, 4.7): consolidation folds the
     # absorbed row INTO the keeper permanently, so the keeper's taint becomes

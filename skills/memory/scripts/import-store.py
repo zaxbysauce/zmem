@@ -25,12 +25,14 @@ Flow (issue #180, Workstream L PR 1):
   4. Every source memory row, in deterministic `id` order, is run through the
      shared capture policy (apply_capture_policy, capture_mode="auto"; NULL
      content/source_ref/tags are normalized to "" first). Safe rows keep their
-     id and are UPDATEd in place with the redacted content/tags PLUS every
+     id. A row that the policy changes gets its tags bounded (issue #722) and
+     is UPDATEd in place with the redacted content/tags PLUS every
      derived carrier recomputed or dropped: content_norm is recomputed from
      the post-redaction content (mirroring storelib.purge's keeper-rewrite
      idiom), the entity links are re-derived from the redacted text
      (entity.relink_memory), belief_head rows sourced from the redacted
-     memory are rebuilt from its post-redaction content, the stale
+     memory are rebuilt from its post-redaction content and, when the content
+     itself changed, the stale
      pre-redaction embedding columns (embedding/embedding_model/embedded_at)
      are cleared on the memory row, and the memory_vec vector is deleted
      (vec0 has no trigger and a stale embedding of pre-redaction text is a
@@ -63,7 +65,7 @@ Flow (issue #180, Workstream L PR 1):
 
 Importing storelib here is safe even though storelib resolves STORE_PATH from
 the environment at import time: this script uses only the pure policy helpers
-(apply_capture_policy, quarantine_import_rows), the purge side-table list and
+(apply_capture_policy, fit_tags, quarantine_import_rows), the purge side-table list and
 head-survivor helper, the entity relink helper, and schema's vec loader /
 content normalizer — never a storelib connection or STORE_PATH itself.
 
@@ -125,7 +127,9 @@ from storelib.write import (  # noqa: E402
     REASON_UNREDACTABLE_SECRET,
     QUARANTINE_REASONS,
     apply_capture_policy,
+    fit_tags,
     quarantine_import_rows,
+    report_left_out_tags,
     KNOWLEDGE_SOURCE_REF_PREFIX,
     _has_knowledge_prefix,
 )
@@ -407,6 +411,9 @@ def _sanitize_staged_store(staged: sqlite3.Connection,
                 new_content = demoted
                 print(f"[import] knowledge ref preserved unverified for {mid}")
         if new_content != content or new_tags != tags:
+            # A policy marker can take the tags past the limit of a row.
+            new_tags, left_out = fit_tags(new_tags)
+            report_left_out_tags(left_out, mid)
             # Keeper rewrite mirroring storelib.purge: content AND every
             # derived carrier must be recomputed or dropped, or the secret
             # survives in content_norm (dedup/recall), the embedding columns
@@ -419,8 +426,11 @@ def _sanitize_staged_store(staged: sqlite3.Connection,
             if "content_norm" in cols:
                 update_cols.append("content_norm=?")
                 update_args.append(_normalize_content(new_content))
+            # The vector is made from the content alone, so a change of only
+            # the tags keeps it.
+            content_changed = new_content != content
             for col in _DERIVED_EMBEDDING_COLUMNS:
-                if col in cols:
+                if content_changed and col in cols:
                     update_cols.append(f"{col}=?")
                     update_args.append(None if col == "embedding" else
                                        ("" if col == "embedding_model" else ""))
@@ -428,7 +438,7 @@ def _sanitize_staged_store(staged: sqlite3.Connection,
             staged.execute(
                 f"UPDATE memory SET {', '.join(update_cols)} WHERE id=?",
                 tuple(update_args))
-            if has_vec:
+            if has_vec and content_changed:
                 staged.execute("DELETE FROM memory_vec WHERE memory_id=?", (mid,))
             # Entity links were extracted from the PRE-redaction text —
             # re-derive them from the stored (redacted) row (entity.py
