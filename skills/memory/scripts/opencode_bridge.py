@@ -269,8 +269,9 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     injection_risk = payload.get("injection_risk") or 0
     received = len(rows)
     rows, removed = _cap_global_rows(rows, namespace, global_limit)
+    short = False
     if all_capped:
-        rows = rows[:limit]
+        rows, short = _cut_ranked_rows(rows, limit)
     if len(rows) != received:  # do not count a row that is not returned
         injection_risk = sum(1 for row in rows if isinstance(row, dict)
                              and row.get("prompt_injection_risk"))
@@ -303,7 +304,7 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         out["global_rows_removed"] = len(removed)
         # The hub leaves out the project rows that an entity card stands for,
         # and in a search of all namespaces its list can end before them.
-        missing = namespace == "*" or any(
+        missing = short or any(
             row.get("type") == "entity_card" for row in removed)
         if missing or not rows:
             out["message"] = (
@@ -356,6 +357,36 @@ def _cap_global_rows(rows: list, namespace: str,
                 key in ("link_of", "update_of") and isinstance(value, str)
                 and value in gone)}
     return kept, removed
+
+
+def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool]":
+    """Cut the ranked rows of a hub answer to ``limit``.
+
+    Returns (kept, True when there are fewer than ``limit`` ranked rows). As
+    on the hub, the rows that it adds after them do not count: linked rows and
+    earlier versions, which go when their head is cut or removed, and belief
+    heads, which stand for source rows that the hub left out.
+    """
+    kept: list = []
+    cut: list = []
+    ranked = 0
+    for row in rows:
+        fields = row if isinstance(row, dict) else {}
+        head = fields.get("unfold_of") or fields.get("link_of")
+        if head:
+            keep = head not in cut
+        elif fields.get("link_relation"):
+            keep = False  # _cap_global_rows removed its head
+        elif fields.get("type") == "belief_head":
+            keep = True
+        else:
+            ranked += 1
+            keep = ranked <= limit
+        if keep:
+            kept.append(row)
+        else:
+            cut.append(fields.get("id"))
+    return kept, ranked < limit
 
 
 def _recall_failure(reason: str, budget_tokens: int) -> dict:

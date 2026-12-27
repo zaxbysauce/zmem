@@ -168,13 +168,30 @@ await check("all namespaces: global rows on top do not hide project rows",
     const none = await ask({ limit: 2, global_limit: 0 });
     assert.deepEqual(ids(none), ["p0", "p1"]);
     assert.equal(none.global_rows_removed, 10);
-    assert.match(none.message, /can be missing/);
+    assert.equal(none.message, undefined, "the answer has all rows it can");
+    const few = await ask({ limit: 6, global_limit: 0 });
+    assert.equal(few.count, 5);
+    assert.match(few.message, /can be missing/);
+    setHub("sqlite");
+    await ask({ limit: 2, global_limit: 0 });
     assert.equal(hubCalls()[0].arguments.limit, 48);
     assert.deepEqual(ids(await ask({ limit: 5, global_limit: 3 })),
       ["g0", "g1", "g2", "p0", "p1"]);
     assert.deepEqual(ids(await ask({ limit: 2 })), ["g0", "g1"]);
     assert.equal(hubCalls()[2].arguments.limit, 2);
   });
+
+await check("all namespaces: limit counts the ranked rows only", async () => {
+  setHub("sqlite");
+  const ask = (limit) => recall({ query: "extras", namespace: "*", limit,
+    global_limit: 0 });
+  const one = await ask(1);
+  assert.deepEqual(ids(one), ["p0", "l0", "l3", "p0-old", "belief-head:b"]);
+  assert.equal(one.message, undefined);
+  const four = await ask(4); // 9 rows, but only 3 ranked ones
+  assert.equal(four.count, 9);
+  assert.match(four.message, /can be missing/);
+});
 
 await check("a kept row does not name a removed row", async () => {
   setHub("sqlite");

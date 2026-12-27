@@ -71,6 +71,7 @@ async def _call(url, token, tool, arguments, **_kwargs):
             return {"results": rows, "count": len(rows), "omitted": 0,
                     "injection_risk": 1}
         glob = dict(_ROW, namespace="user:global")
+        linked = dict(_ROW, link_relation="related")
         shaped = {
             "only-global": [dict(glob, id="g0"), dict(glob, id="g1")],
             # The real hub drops the project rows that a selected card stands
@@ -82,6 +83,18 @@ async def _call(url, token, tool, arguments, **_kwargs):
                       dict(_ROW, id="p1", link_of="g0", contested_link=True),
                       dict(_ROW, id="p2", link_of="p0", contested_link=True),
                       dict(_ROW, id="p3", update_of="g0")],
+            # The order of the real hub: ranked rows, linked rows, earlier
+            # versions, belief heads. A head stands for source rows that the
+            # hub left out, here the parent of l3.
+            "extras": [dict(glob, id="g0"), dict(_ROW, id="p0"),
+                       dict(_ROW, id="p1"), dict(_ROW, id="p2"),
+                       dict(linked, id="l0", link_of="p0"),
+                       dict(linked, id="l2", link_of="p2"),
+                       dict(linked, id="l3", link_of="left-out"),
+                       dict(linked, id="l4", link_of="g0"),
+                       dict(_ROW, id="p0-old", unfold_of="p0", unfold_hop=1),
+                       dict(_ROW, id="p2-old", unfold_of="p2", unfold_hop=1),
+                       dict(_ROW, id="belief-head:b", type="belief_head")],
             # All namespaces share one ranked list that ``limit`` cuts.
             "crowded": ([dict(glob, id="g%d" % i) for i in range(10)]
                         + [dict(_ROW, id="p%d" % i) for i in range(5)]
