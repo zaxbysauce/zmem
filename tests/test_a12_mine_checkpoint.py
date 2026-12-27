@@ -65,13 +65,18 @@ class Box:
         with open(self.transcript, "ab") as handle:
             handle.write(data)
 
+    def command(self) -> list:
+        return [sys.executable, str(SCRIPTS / "store.py"), "mine-history",
+                "--transcript-dir", str(self.root), "--all-projects",
+                "--queue", "--json"]
+
+    def run(self, *extra: str, timeout: int = 60):
+        return subprocess.run(
+            self.command() + list(extra), env=self.env, capture_output=True,
+            text=True, encoding="utf-8", timeout=timeout)
+
     def mine(self, *extra: str, rc: int = 0, timeout: int = 60) -> dict:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPTS / "store.py"), "mine-history",
-             "--transcript-dir", str(self.root), "--all-projects", "--queue",
-             "--json", *extra],
-            env=self.env, capture_output=True, text=True, encoding="utf-8",
-            timeout=timeout)
+        result = self.run(*extra, timeout=timeout)
         assert result.returncode == rc, (result.returncode, result.stderr)
         return json.loads(result.stdout)
 
@@ -640,6 +645,285 @@ def test_absurd_stored_count_costs_no_memory():
         path.write_text(json.dumps(state) + "\n", encoding="utf-8")
         patterns = b.mine()["error_patterns"]
         assert [p["count"] for p in patterns] == [10 ** 12], patterns
+
+# Runs ``mine-history``; the steps happen after it read its transcripts and
+# queued its items, just before it writes its first checkpoint.
+OVERLAP = """
+import json, runpy, subprocess, sys
+scripts, transcript, steps = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+sys.path.insert(0, scripts)
+import history_mining as hm
+write = hm.write_suffix_checkpoint
+def late(*args, **kwargs):
+    hm.write_suffix_checkpoint = write
+    for step in steps:
+        if isinstance(step, str):
+            with open(transcript, "wb") as handle:
+                handle.write(step.encode("utf-8"))
+        else:
+            subprocess.run(step, check=True, stdout=subprocess.DEVNULL)
+    return write(*args, **kwargs)
+hm.write_suffix_checkpoint = late
+sys.argv = [scripts + "/store.py"] + sys.argv[4:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def _overlap(b, args: tuple, *steps) -> None:
+    """One run with ``args``; the steps happen before its late write.
+
+    A step is the new content of the transcript, or the arguments of a whole
+    other run.
+    """
+    command = b.command()
+    steps = [step.decode("utf-8") if isinstance(step, bytes)
+             else command + list(step) for step in steps]
+    result = subprocess.run(
+        [sys.executable, "-c", OVERLAP, str(SCRIPTS), str(b.transcript),
+         json.dumps(steps), *command[2:], *args],
+        env=b.env, capture_output=True, text=True, encoding="utf-8",
+        timeout=120)
+    assert result.returncode == 0, (result.returncode, result.stderr)
+
+
+def test_run_that_skipped_a_chunk_keeps_what_another_run_owes():
+    with box() as b:
+        old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+            CORRECTIONS[1], chunk_id="1")
+        both = old + b.user(CORRECTIONS[2], chunk_id="2")
+        seen = []
+        # The late run read chunk 2 before the other run held chunk 1.
+        b.append(both)
+        _overlap(b, (), old, ("--limit", "1"), both)
+        _seen(b, seen)
+        assert sorted(seen) == sorted([CORRECTIONS[0], CORRECTIONS[2]]), seen
+        b.mine()
+        _seen(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
+
+
+def test_late_held_run_still_offers_its_older_chunk():
+    with box() as b:
+        old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+            CORRECTIONS[1], chunk_id="1")
+        seen = []
+        b.append(old)
+        _overlap(b, ("--limit", "1"),
+                 old + b.user(CORRECTIONS[2], chunk_id="2"), ())
+        _seen(b, seen)
+        b.mine()
+        _seen(b, seen)
+        assert CORRECTIONS[1] in seen, seen
+        assert seen.count(CORRECTIONS[0]) == 1, seen
+
+
+def test_runs_of_different_length_offer_each_correction_once():
+    for late in "short", "long":
+        with box() as b:
+            short = b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+            long = short + b.user(CORRECTIONS[2]) + b.user(CORRECTIONS[3])
+            seen = []
+            if late == "short":
+                b.append(short)
+                _overlap(b, (), long, ("--limit", "3"))
+            else:
+                b.append(long)
+                _overlap(b, ("--limit", "3"), short, (), long)
+            _seen(b, seen)
+            assert sorted(seen) == sorted(CORRECTIONS[:3]), (late, seen)
+            b.mine()
+            _seen(b, seen)
+            assert sorted(seen) == sorted(CORRECTIONS), (late, seen)
+            b.mine()
+            assert b.queued() == [], (late, b.queued())
+            assert "held" not in b.checkpoint(), late
+
+
+def test_late_count_does_not_include_offered_errors():
+    for late in "counter", "offerer":
+        with box() as b:
+            two = b.error("t1") + b.error("t2")
+            three = two + b.error("t3")
+            if late == "counter":
+                b.append(three)
+                _overlap(b, ("--min-count", "5"), two, (), three)
+            else:
+                b.append(two)
+                _overlap(b, (), three, ("--min-count", "5"))
+            assert len(b.queued()) == 1, (late, b.queued())
+            b.review()
+            # One error is left, so one more gives a pattern of two.
+            assert b.mine()["error_patterns"] == [], late
+            b.append(b.error("t4"))
+            patterns = b.mine()["error_patterns"]
+            assert [p["count"] for p in patterns] == [2], (late, patterns)
+
+
+def test_errors_after_the_kept_position_are_not_skipped():
+    with box() as b:
+        short = b.user(CORRECTIONS[0]) + b.error("t1") + b.error("t2")
+        long = (short + b.user(CORRECTIONS[1]) + b.user(CORRECTIONS[2])
+                + b.error("t3") + b.error("t4"))
+        b.append(long)
+        _overlap(b, ("--limit", "1"), short, (), long)
+        b.review()
+        # Four errors were counted from the start, two of them after the
+        # kept position: skipping four there would lose t5 and t6.
+        b.append(b.error("t5") + b.error("t6"))
+        patterns = b.mine()["error_patterns"]
+        assert [p["count"] for p in patterns] == [4], patterns
+
+
+def test_furthest_complete_run_wins():
+    with box() as b:
+        first, second = b.user(CORRECTIONS[0]), b.user(CORRECTIONS[1])
+        b.append(first + second)
+        _overlap(b, (), first, (), first + second)
+        assert b.checkpoint()["offset"] == len(first + second)
+        assert "held" not in b.checkpoint()
+
+
+def test_combined_run_ignores_counts_of_replaced_bytes():
+    with box() as b:
+        b.append(b"".join(b.user("no, use old%dx not old%dy" % (i, i))
+                          for i in range(9))
+                 + b"".join(b.error("t%d" % i) for i in range(5)))
+        b.mine("--limit", "1")
+        b.review()
+        b.transcript.write_bytes(
+            b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+            + b.error("n1") + b.error("n2"))
+        _write_stale(b, "--limit", "1")
+        assert b.checkpoint()["counted"] == {"connection_refused": 2}
+        assert b.mine()["error_patterns"] == []
+
+
+@contextmanager
+def _denied(target, name: str, suffix: str, times: int):
+    """``target.name`` is denied ``times`` times for paths with ``suffix``."""
+    real, calls = getattr(target, name), []
+
+    def operation(path, *args, **kwargs):
+        # os.replace is judged by its destination, the others by their path.
+        if str(args[0] if name == "replace" else path).endswith(suffix):
+            calls.append(path)
+            if len(calls) <= times:
+                raise PermissionError(13, "Permission denied")
+        return real(path, *args, **kwargs)
+
+    clock = mock.Mock(monotonic=time.monotonic, time=time.time)
+    with mock.patch.object(hm, "time", clock), \
+            mock.patch.object(target, name, operation):
+        yield calls
+
+
+def _two_states(tmp: str) -> tuple:
+    transcript = Path(tmp) / "s.jsonl"
+    transcript.write_bytes(b'{"a":1}\n{"b":2}\n')
+    states = []
+    for size in (8, 16):
+        state = hm._empty_checkpoint(transcript, "s")
+        state.update(offset=size, prefix_sha256=hashlib.sha256(
+            transcript.read_bytes()[:size]).hexdigest())
+        states.append(state)
+    return transcript, states[0], states[1]
+
+
+def test_file_denied_once_is_retried():
+    for target, name, suffix in (
+            (os, "replace", ".json"), (Path, "read_text", ".json"),
+            (Path, "unlink", ".lock")):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript, first, second = _two_states(tmp)
+            hm.write_suffix_checkpoint(Path(tmp), transcript, "s", first)
+            with _denied(target, name, suffix, 1) as calls:
+                hm.write_suffix_checkpoint(Path(tmp), transcript, "s", second)
+            assert len(calls) == 2, (name, calls)
+            (path,) = (Path(tmp) / "history-checkpoints").iterdir()
+            assert json.loads(path.read_text(encoding="utf-8"))[
+                "offset"] == 16, name
+
+
+def test_file_denied_for_good_fails_the_write():
+    for target, name in ((os, "replace"), (Path, "read_text")):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript, first, second = _two_states(tmp)
+            hm.write_suffix_checkpoint(Path(tmp), transcript, "s", first)
+            (path,) = (Path(tmp) / "history-checkpoints").iterdir()
+            before = path.read_bytes()
+            with _denied(target, name, ".json", 99) as calls:
+                try:
+                    hm.write_suffix_checkpoint(
+                        Path(tmp), transcript, "s", second)
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("%s was not reported" % name)
+            assert len(calls) == 7, (name, calls)
+            # The old checkpoint stays; no lock and no temporary file does.
+            assert list(path.parent.iterdir()) == [path], name
+            assert path.read_bytes() == before, name
+
+
+def test_unreadable_checkpoint_is_not_a_first_run():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        b.mine()
+        b.review()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        path.unlink()
+        path.mkdir()  # every system refuses to read a directory
+        result = b.run()
+        assert result.returncode == 2, result.stderr
+        assert "cannot be read" in result.stderr, result.stderr
+        assert json.loads(result.stdout)["error"] == "checkpoint unreadable"
+        assert b.queued() == [], b.queued()
+
+
+def test_failed_checkpoint_write_names_the_error():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        b.mine()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        path.with_name(path.name + ".lock").write_bytes(b"")
+        result = b.run()
+        assert result.returncode == 2, result.stderr
+        assert "not advanced (TimeoutError)" in result.stderr, result.stderr
+
+
+def test_refresh_of_waiting_transcripts_stops_after_one_failure():
+    with box() as b:
+        gone = b.project / "sub"
+        gone.mkdir()
+        text = b.user(CORRECTIONS[0], cwd=gone) + b.user(
+            CORRECTIONS[1], cwd=gone)
+        b.append(text)
+        b.transcript.with_name("other.jsonl").write_bytes(text)
+        b.mine("--limit", "0")
+        gone.rmdir()
+        paths = list((b.data / "history-checkpoints").glob("*.json"))
+        assert len(paths) == 2, paths
+        for path in paths:
+            path.with_name(path.name + ".lock").write_bytes(b"")
+        result = b.run()
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("skipping held transcript") == 2, (
+            result.stderr)
+        assert result.stderr.count("could not refresh") == 1, result.stderr
+
+
+def test_impossible_stored_count_is_ignored():
+    with box() as b:
+        b.append(b.error("t1"))
+        b.mine()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        for size, expected in ((int("9" * 4300), []), (2 ** 53 + 1, []),
+                               (2 ** 53, [2 ** 53])):
+            state = dict(b.checkpoint(), pending={"connection_refused": size})
+            path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+            patterns = b.mine()["error_patterns"]
+            assert [p["count"] for p in patterns] == expected, patterns
+
 
 if __name__ == "__main__":
     tests = [value for name, value in list(globals().items())

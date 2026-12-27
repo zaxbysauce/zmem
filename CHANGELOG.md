@@ -425,9 +425,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - `mine-history` now finds project folders for paths with a dot, underscore
-  or space (#728). For the Claude Code source it offers every correction once
-  across `--limit`, a full queue and half-written lines, and counts error
-  patterns across runs (#729). Like `retain`, it reports `files_seen`,
+  or space (#728). For the Claude Code source, runs one after the other offer
+  every correction once across `--limit`, a full queue and half-written lines,
+  and count error patterns across runs (#729); two runs at the same time can
+  still each offer the same item. Like `retain`, it reports `files_seen`,
   `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
   (#730).
 

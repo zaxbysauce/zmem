@@ -58,6 +58,20 @@ def _empty_checkpoint(transcript: Path, session: str) -> dict:
     }
 
 
+def _retry_denied(operation):
+    """Retry a file that Windows denies while another process has it open.
+
+    Same bounds as ``closeout_request._retry_fs``; this module stays
+    stdlib-only. The last denial is raised.
+    """
+    for attempt in range(1, 7):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(0.04 * attempt)
+    return operation()
+
+
 def _progress_fields(state: dict) -> dict:
     """The optional checkpoint fields, validated; absent when empty.
 
@@ -78,7 +92,7 @@ def _progress_fields(state: dict) -> dict:
             for key, value in stored.items()
             if re.fullmatch(r"[a-z0-9_]{1,64}", str(key))
             and isinstance(value, int) and not isinstance(value, bool)
-            and value > 0
+            and 0 < value <= 2 ** 53  # a larger one is not a real count
         }
         if counts:
             fields[name] = counts
@@ -105,14 +119,16 @@ def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
     """Return the validated incremental-mining checkpoint for one transcript.
 
     Missing, malformed, mismatched, or negative-offset state is treated as an
-    initial read. The returned dict always has the stable key order required by
-    the on-disk contract.
+    initial read. A checkpoint that exists and cannot be read raises
+    ``OSError``: an initial read would offer everything again. The returned
+    dict always has the stable key order required by the on-disk contract.
     """
     fallback = _empty_checkpoint(transcript, session)
     normalized, session_value, filename = _checkpoint_identity(transcript, session)
     path = Path(root) / "history-checkpoints" / filename
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        text = _retry_denied(lambda: path.read_text(encoding="utf-8"))
+        raw = json.loads(text)
         if not isinstance(raw, dict):
             return fallback
         offset = raw.get("offset")
@@ -134,7 +150,8 @@ def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
             "prefix_sha256": raw["prefix_sha256"],
             "chunk_id": raw["chunk_id"] or "0",
         }, **_progress_fields(raw))
-    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+    except (FileNotFoundError, NotADirectoryError, UnicodeError, ValueError,
+            TypeError, RecursionError):
         return fallback
 
 
@@ -254,16 +271,16 @@ def strict_records(raw: bytes) -> bytes:
 
 def _is_readable_turn(record: dict) -> bool:
     """True when the extractors can read something from this record."""
+    if isinstance(record.get("toolUseResult"), str):
+        return True  # a tool rejection can stand here, with no message
     message = record.get("message")
     if not isinstance(message, dict):
         return False
     content = message.get("content")
     if isinstance(content, str):
         return bool(content.strip())
-    if isinstance(content, list) and any(isinstance(b, dict) for b in content):
-        return True
-    # A tool rejection can stand beside the content.
-    return isinstance(record.get("toolUseResult"), str)
+    return isinstance(content, list) and any(
+        isinstance(block, dict) for block in content)
 
 
 def count_turns(transcript) -> Tuple[int, int]:
@@ -343,43 +360,91 @@ def _state_matches_transcript(transcript: Path, state: dict) -> bool:
         return False
 
 
-def _merge_progress(transcript: Path, current: dict, state: dict) -> dict:
-    """The progress fields of two runs that stopped at the same position.
+def _run_result(state: dict) -> dict:
+    """What the run that built ``state`` read and offered.
 
-    Runs can overlap, so ``state`` may come from a run that read the
-    checkpoint before ``current`` was written. Keep what either run offered.
+    ``mine-history`` passes it as ``state["run"]``. For a bare state only the
+    stored fields are known; ``end`` is None when it is not known.
     """
-    runs = [_progress_fields(current), _progress_fields(state)]
-    merged: dict = {}
-    # At a fixed position a stored count only goes down, when it is offered.
-    pending = Counter(runs[0].get("pending")) & Counter(runs[1].get("pending"))
-    if pending:
-        merged["pending"] = dict(pending)
+    if "run" in state:
+        return state["run"]
+    end, digest = state["offset"], state["prefix_sha256"]
+    if state.get("held"):
+        end, digest = state.get("counted_offset"), state.get("counted_sha256")
+    return {"start": state["offset"], "end": end, "end_sha256": digest,
+            "offered": state.get("offered", []),
+            "counted": state.get("counted", {}), "used": {}}
+
+
+def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
+    """The checkpoint after ``state``, built without knowledge of ``current``.
+
+    Two runs overlapped. One position is kept, and what the other run offered
+    after that position is added, so that the next run reads those bytes again
+    and offers only the rest. In doubt a correction is offered again, never
+    lost.
+    """
+    run = _run_result(state)
+    left = Counter(current.get("pending"))
+    left.subtract(run["used"])
+    left = +left
+    if (state["offset"] >= current["offset"] and not left
+            and not state.get("pending")
+            and not state.get("held") and not current.get("held")):
+        return state  # both runs are complete, the furthest one wins
+    if run["end"] is not None and not _state_matches_transcript(transcript, {
+            "offset": run["end"], "prefix_sha256": run["end_sha256"]}):
+        return current  # that run read other bytes
+    kept = current
+    if (state.get("held") and state["offset"] < current["offset"]
+            and state["chunk_id"] != current["chunk_id"]):
+        # ``current`` skipped older chunks, and this run still owes them.
+        kept, run = state, _run_result(current)
+        left = Counter(state.get("pending"))
+    merged = {key: value for key, value in kept.items()
+              if key in _empty_checkpoint(transcript, "")}
+    if left:
+        merged["pending"] = dict(left)
+    counted = [_progress_fields(kept)]
+    offered = set(kept.get("offered", []))
+    held = bool(kept.get("held"))
+    if run["end"] is None or run["end"] > kept["offset"]:
+        held = True
+        offered |= set(run["offered"])
+        # Counts that start before the kept position would skip too many.
+        if run["start"] >= kept["offset"]:
+            counted.append(_progress_fields({
+                "counted": run["counted"], "counted_offset": run["end"],
+                "counted_sha256": run["end_sha256"]}))
     # Offset 0 has the same digest in every file: check the counted bytes too.
-    counted = [run for run in runs if "counted" in run
+    counted = [part for part in counted if "counted" in part
                and _state_matches_transcript(transcript, {
-                   "offset": run["counted_offset"],
-                   "prefix_sha256": run["counted_sha256"]})]
+                   "offset": part["counted_offset"],
+                   "prefix_sha256": part["counted_sha256"]})]
     if counted:
-        last = max(counted, key=lambda run: run["counted_offset"])
+        last = max(counted, key=lambda part: part["counted_offset"])
         total: Counter = Counter()
-        for run in counted:
-            total |= Counter(run["counted"])
+        for part in counted:
+            total |= Counter(part["counted"])
         merged.update(counted=dict(total),
                       counted_offset=last["counted_offset"],
                       counted_sha256=last["counted_sha256"])
-    offered = {key for run in runs for key in run.get("offered", [])}
     if offered:
         merged["offered"] = sorted(offered)
-    if any(run.get("held") for run in runs):
+    if held:
         merged["held"] = True
     return merged
 
 
 def write_suffix_checkpoint(
-    root: Path, transcript: Path, session: str, state: dict
+    root: Path, transcript: Path, session: str, state: dict,
+    base: Optional[dict] = None,
 ) -> None:
-    """Atomically persist one checkpoint without moving progress backward."""
+    """Atomically persist one checkpoint without moving progress backward.
+
+    ``base`` is the checkpoint that the run started from. When another run
+    wrote since then (or ``base`` is not given) the two results are combined.
+    """
     normalized, session_value, filename = _checkpoint_identity(transcript, session)
     directory = Path(root) / "history-checkpoints"
     directory.mkdir(parents=True, exist_ok=True)
@@ -389,23 +454,25 @@ def write_suffix_checkpoint(
     try:
         os.close(fd)
         current = read_suffix_checkpoint(root, transcript, session)
-        requested = int(state.get("offset", 0))
-        if (current["offset"] > requested
+        if (current != base and current != _empty_checkpoint(transcript, session)
+                and _state_matches_transcript(transcript, current)):
+            if state == base:
+                return  # only a refresh, and the other run made it fresh
+            state = _combine_runs(transcript, current, state)
+            if state == current:
+                return
+        elif (current["offset"] > int(state.get("offset", 0))
                 and (_state_matches_transcript(transcript, current)
                      or not _state_matches_transcript(transcript, state))):
             return
         payload = {
             "session": session_value,
             "transcript": normalized,
-            "offset": requested,
+            "offset": int(state.get("offset", 0)),
             "prefix_sha256": str(state.get("prefix_sha256", "")),
             "chunk_id": str(state.get("chunk_id", "0") or "0"),
         }
-        if all(current[key] == payload[key]
-               for key in ("offset", "prefix_sha256")):
-            payload.update(_merge_progress(transcript, current, state))
-        else:
-            payload.update(_progress_fields(state))
+        payload.update(_progress_fields(state))
         encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                    + "\n").encode("utf-8")
         tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
@@ -414,7 +481,7 @@ def write_suffix_checkpoint(
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, target)
+            _retry_denied(lambda: os.replace(tmp, target))
         finally:
             try:
                 tmp.unlink()
@@ -422,9 +489,9 @@ def write_suffix_checkpoint(
                 pass
     finally:
         try:
-            lock.unlink()
+            _retry_denied(lock.unlink)
         except OSError:
-            pass
+            pass  # the checkpoint is safe; the lock goes stale after 60 s
 
 
 def resolve_transcript_root(transcript_dir: Optional[str] = None) -> Path:

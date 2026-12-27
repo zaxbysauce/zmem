@@ -1809,6 +1809,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
     stats = _new_yield(len(files))
+    can_refresh = True
     for path, folder in files:
         turns, lines = _hm.count_turns(path)
         stats["turns_parsed"] += turns
@@ -1816,10 +1817,22 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         if not _hm.is_cc_transcript(path):
             skipped += 1
             continue
+        session = path.stem
         try:
-            session = path.stem
             checkpoint = _hm.read_suffix_checkpoint(
                 checkpoint_root, path, session)
+        except OSError as exc:
+            print("[zmem] mine-history: a checkpoint in %s cannot be read "
+                  "(%s); nothing was offered, run it again"
+                  % (checkpoint_root / "history-checkpoints",
+                     type(exc).__name__), file=sys.stderr)
+            if as_json:
+                print(json.dumps({
+                    "corrections": [], "rejections": [], "error_patterns": [],
+                    "scanned": {"files": len(files), "skipped": skipped},
+                    **stats, "error": "checkpoint unreadable"}))
+            return 2
+        try:
             suffix, next_checkpoint = _hm.mine_transcript_suffix(path, checkpoint)
         except (OSError, UnicodeDecodeError, ValueError):
             skipped += 1
@@ -1875,10 +1888,15 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                 print("[zmem] mine-history: skipping held transcript with an "
                       "unresolved origin in %s; it is offered when its "
                       "project can be resolved" % folder, file=sys.stderr)
+                if not can_refresh:
+                    continue
                 try:
                     _hm.write_suffix_checkpoint(
-                        checkpoint_root, path, session, checkpoint)
+                        checkpoint_root, path, session, checkpoint,
+                        base=checkpoint)
                 except (OSError, TimeoutError, ValueError) as exc:
+                    # Each try can wait 3 s. A later run refreshes the others.
+                    can_refresh = False
                     print("[zmem] mine-history: could not refresh a held "
                           "checkpoint (%s)" % type(exc).__name__,
                           file=sys.stderr)
@@ -1890,7 +1908,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         carried = next_checkpoint.get("pending", {})
         pending_checkpoints.append({
             "path": path, "session": session, "folder": folder,
-            "state": next_checkpoint, "offered": offered,
+            "base": checkpoint, "state": next_checkpoint, "offered": offered,
             "keys": {_hm.correction_key(c.get("message"))
                      for c in file_corrections} - {""},
             "carried": carried,
@@ -2021,32 +2039,41 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                 folder = p["folder"]
                 if folder in unresolved_folders or folder in skipped_folders:
                     continue
-                state = p["state"]
+                read = p["state"]
                 counts = Counter(p["carried"])
+                used = {} if p["left_out"] else {
+                    etype: n for etype, n in (counts + p["new"]).items()
+                    if (folder, etype) in emitted}
                 cut_here = {k for k in p["keys"] if (folder, k) in cut_keys}
+                # Not persisted: for a run that wrote while this one read.
+                run = {
+                    "start": read["resume_offset"], "end": read["offset"],
+                    "end_sha256": read["prefix_sha256"], "used": used,
+                    "offered": sorted(p["offered"] | (p["keys"] - cut_here)),
+                    "counted": dict(p["counted"], **{
+                        etype: n for etype, n in p["window"].items()
+                        if (folder, etype) in emitted})}
+                state = dict(read, run=run)
                 if cut_here:
                     # --limit cut some: read these bytes again next time and
                     # remember what was offered. Their errors recount then.
-                    state = dict(
-                        state, held=True, offset=state["resume_offset"],
-                        prefix_sha256=state["resume_sha256"],
-                        offered=sorted(p["offered"] | (p["keys"] - cut_here)),
-                        counted_offset=state["offset"],
-                        counted_sha256=state["prefix_sha256"],
-                        counted=dict(p["counted"], **{
-                            etype: n for etype, n in p["window"].items()
-                            if (folder, etype) in emitted}))
+                    state.update(
+                        held=True, offset=read["resume_offset"],
+                        prefix_sha256=read["resume_sha256"],
+                        offered=run["offered"], counted=run["counted"],
+                        counted_offset=run["end"],
+                        counted_sha256=run["end_sha256"])
                 else:
                     counts.update(p["new"])
-                # A pattern uses up the counts, except those left out of it.
                 state["pending"] = {
                     etype: n for etype, n in counts.items()
-                    if p["left_out"] or (folder, etype) not in emitted}
+                    if etype not in used}
                 _hm.write_suffix_checkpoint(
-                    checkpoint_root, p["path"], p["session"], state)
-        except (OSError, TimeoutError, ValueError):
-            print("[zmem] mine-history: checkpoint update failed; progress not advanced",
-                  file=sys.stderr)
+                    checkpoint_root, p["path"], p["session"], state,
+                    base=p["base"])
+        except (OSError, TimeoutError, ValueError) as exc:
+            print("[zmem] mine-history: checkpoint update failed; progress "
+                  "not advanced (%s)" % type(exc).__name__, file=sys.stderr)
             return 2
         if queue_failed:
             return queue_failed

@@ -197,6 +197,20 @@ def test_record_without_readable_content_is_not_a_turn():
         assert len(_warnings(result.stderr)) == 1, result.stderr
 
 
+def test_rejection_without_a_message_is_a_turn():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "t"
+        _write(root / "proj", "a.jsonl", [json.dumps({
+            "type": "user", "toolUseResult": "The user doesn't want to "
+                                             "proceed with this tool use."})])
+        result = _run(tmp, ["mine-history", "--transcript-dir", str(root),
+                            "--all-projects", "--json"])
+        payload = json.loads(result.stdout)
+        assert len(payload["rejections"]) == 1, result.stdout
+        assert _counts(payload) == (1, 1, 0), result.stdout
+        assert not _warnings(result.stderr), result.stderr
+
+
 def test_tool_turn_and_rejection_are_turns():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "t"
