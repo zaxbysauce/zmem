@@ -1984,15 +1984,15 @@ def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
 
 def _describe_foreign(rows: list[dict[str, Any]]) -> str:
     """The namespaces, then the ids. Never the content of a row."""
-    def label(namespace):
+    def _namespace_label(namespace):
         return "NULL" if namespace is None else "'%s'" % namespace
 
     notes = {_MERGED_TEXT_EDIT: ", only its merged text",
              _EVIDENCE_DELETION: ", evidence of an episode"}
     return "%s: %s" % (
-        _capped(dict.fromkeys(label(r["namespace"]) for r in rows)),
+        _capped(dict.fromkeys(_namespace_label(r["namespace"]) for r in rows)),
         _capped("%s (namespace %s, in %s%s)" % (
-            r["id"], label(r["namespace"]), r["found_in"],
+            r["id"], _namespace_label(r["namespace"]), r["found_in"],
             notes.get(r["kind"], "")) for r in rows))
 
 
