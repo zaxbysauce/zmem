@@ -443,6 +443,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   answer with the reason `zero-limit` on a hub; with a local store it stops only
   the project rows.
 
+- Four operator messages now name the real cause (#731, #732, #733, #734). An
+  `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
+  that cannot use the embedding lease folder exit 77 with
+  `embedding_lease_denied` and the folder, not 75 with "retry". `doctor` warns
+  when capture receipts without a timestamp reach 80% of their limit, and it
+  counts the receipts that queued captures reserve. The `untrusted-hook` check
+  reads the per-handler approvals that Codex really writes, reports disabled
+  hooks, requires an approval for each installed `zmem` plugin that the user
+  configuration does not disable by name, and no longer accepts the approval of
+  another repository. `rekey` closes its lock file after a fatal lock error.
+
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
   reviewed auto-retain candidates are not queued again, unless the record of
