@@ -115,20 +115,23 @@ def _progress_fields(state: dict) -> dict:
     return fields
 
 
-def read_suffix_checkpoint(root: Path, transcript: Path, session: str) -> dict:
+def read_suffix_checkpoint(root: Path, transcript: Path, session: str,
+                           retry: bool = True) -> dict:
     """Return the validated incremental-mining checkpoint for one transcript.
 
     Missing, malformed, mismatched, or negative-offset state is treated as an
     initial read. A checkpoint that exists and cannot be read raises
-    ``OSError``: an initial read would offer everything again. The returned
-    dict always has the stable key order required by the on-disk contract.
+    ``OSError``: an initial read would offer everything again. ``retry=False``
+    tries a denied file once. The returned dict always has the stable key order
+    required by the on-disk contract.
     """
     fallback = _empty_checkpoint(transcript, session)
     normalized, session_value, filename = _checkpoint_identity(transcript, session)
     path = Path(root) / "history-checkpoints" / filename
     try:
-        text = _retry_denied(lambda: path.read_text(encoding="utf-8"))
-        raw = json.loads(text)
+        def read():
+            return path.read_text(encoding="utf-8")
+        raw = json.loads(_retry_denied(read) if retry else read())
         if not isinstance(raw, dict):
             return fallback
         offset = raw.get("offset")
@@ -366,7 +369,7 @@ def _run_result(state: dict) -> dict:
     ``mine-history`` passes it as ``state["run"]``: the bytes it read, its
     offered hashes, the errors it used in patterns (``carried`` from its
     checkpoint, ``fresh`` from those bytes) and ``read_part``, which gives the
-    hashes and the error counts between two positions. For a bare state only
+    hashes and the error counts in the bytes it is given. For a bare state only
     the stored fields are known; ``end`` is None when it is not known.
     """
     if "run" in state:
@@ -377,6 +380,19 @@ def _run_result(state: dict) -> dict:
     return {"start": state["offset"], "end": end, "end_sha256": digest,
             "offered": state.get("offered", []),
             "counted": state.get("counted", {}), "carried": {}, "fresh": {}}
+
+
+def _verified_prefix(transcript: Path, offset: int, digest: str) -> bytes:
+    """The first ``offset`` bytes, or none when they are not those of ``digest``.
+
+    One read: the caller must take what it needs from the returned bytes. The
+    transcript can be rewritten at any time.
+    """
+    try:
+        data = Path(transcript).read_bytes()[:offset]
+    except OSError:
+        return b""
+    return data if hashlib.sha256(data).hexdigest() == digest else b""
 
 
 def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
@@ -410,9 +426,10 @@ def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
         if read_part and not current.get("held"):
             # A complete checkpoint stores no hashes. All that its newest
             # chunk holds was offered.
-            data = Path(transcript).read_bytes()[:current["offset"]]
+            data = _verified_prefix(
+                transcript, current["offset"], current["prefix_sha256"])
             newest = _latest_chunk(data.decode("utf-8"))[1]
-            run["offered"] = read_part(newest, current["offset"])[0]
+            run["offered"] = read_part(data[newest:])[0]
     merged = {key: value for key, value in kept.items()
               if key in _empty_checkpoint(transcript, "")}
     if left:
@@ -427,8 +444,9 @@ def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
         if run["start"] < kept["offset"]:
             # Its counts start too early. A pattern uses every error of its
             # type, so count those after the kept position.
-            after = read_part(kept["offset"], run["end"])[1] \
-                if read_part else {}
+            after = read_part(_verified_prefix(
+                transcript, run["end"], run["end_sha256"])[kept["offset"]:]
+            )[1] if read_part else {}
             used = {etype: after[etype] for etype in after
                     if etype in run["carried"] or etype in run["fresh"]}
         counted.append(_progress_fields({

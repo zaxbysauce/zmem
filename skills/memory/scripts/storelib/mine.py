@@ -1833,9 +1833,9 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         return {_hm.correction_key(c.get("message")) for c in found} - {""}
 
     def part_reader(path, folder):
-        """Reads the hashes and error counts between two record starts."""
-        def read_part(start, end):
-            text = path.read_bytes()[start:end].decode("utf-8")
+        """Gives the hashes and error counts in whole records of ``path``."""
+        def read_part(data):
+            text = data.decode("utf-8")
             found, _, classified = extract(
                 path, folder, text.replace("\r\n", "\n").replace("\r", "\n"))
             return hashes(found), Counter(e["error_type"] for e in classified)
@@ -1855,16 +1855,18 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             continue
         session = path.stem
         try:
+            # The retries take about 1 s: after one failure, try once each.
             checkpoint = _hm.read_suffix_checkpoint(
-                checkpoint_root, path, session)
+                checkpoint_root, path, session, retry=not unreadable)
         except OSError as exc:
             # Not a first run: that would offer the whole history again.
-            name = str(_hm._checkpoint_identity(path, session)[2])
-            unreadable.append("checkpoint unreadable: %s" % name)
+            unreadable.append(str(
+                checkpoint_root / "history-checkpoints"
+                / _hm._checkpoint_identity(path, session)[2]))
             print("[zmem] mine-history: skipping a transcript in %s: its "
                   "checkpoint %s cannot be read (%s)"
-                  % (folder, checkpoint_root / "history-checkpoints" / name,
-                     type(exc).__name__), file=sys.stderr)
+                  % (folder, unreadable[-1], type(exc).__name__),
+                  file=sys.stderr)
             skipped += 1
             continue
         try:
@@ -1979,7 +1981,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         **stats,
     }
     if unreadable:
-        report["error"] = unreadable[0] if len(unreadable) == 1 else unreadable
+        report["error"] = "checkpoint unreadable"
+        report["unreadable_checkpoints"] = unreadable
 
     if not missing and not all_projects and not files:
         # Scoped discovery found nothing for the current project: make the

@@ -650,18 +650,31 @@ def test_absurd_stored_count_costs_no_memory():
 # queued its items, just before it writes its first checkpoint.
 OVERLAP = """
 import json, runpy, subprocess, sys
-scripts, transcript, steps = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+scripts, transcript = sys.argv[1:3]
+steps, rewrite = json.loads(sys.argv[3])
 sys.path.insert(0, scripts)
 import history_mining as hm
 write = hm.write_suffix_checkpoint
+def replace(text):
+    with open(transcript, "wb") as handle:
+        handle.write(text.encode("utf-8"))
 def late(*args, **kwargs):
     hm.write_suffix_checkpoint = write
     for step in steps:
         if isinstance(step, str):
-            with open(transcript, "wb") as handle:
-                handle.write(step.encode("utf-8"))
+            replace(step)
         else:
             subprocess.run(step, check=True, stdout=subprocess.DEVNULL)
+    if rewrite:
+        name, number, text = rewrite
+        real, calls = getattr(hm, name), []
+        def rewriting(*a):
+            result = real(*a)
+            calls.append(name)
+            if len(calls) == number:
+                replace(text)
+            return result
+        setattr(hm, name, rewriting)
     return write(*args, **kwargs)
 hm.write_suffix_checkpoint = late
 sys.argv = [scripts + "/store.py"] + sys.argv[4:]
@@ -669,18 +682,21 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 
-def _overlap(b, args: tuple, *steps) -> None:
+def _overlap(b, args: tuple, *steps, rewrite=None) -> None:
     """One run with ``args``; the steps happen before its late write.
 
     A step is the new content of the transcript, or the arguments of a whole
-    other run.
+    other run. ``rewrite`` is ``(function, number, content)``: during the late
+    write, call ``number`` of that function also replaces the transcript.
     """
+    if rewrite:
+        rewrite = (*rewrite[:2], rewrite[2].decode("utf-8"))
     command = b.command()
     steps = [step.decode("utf-8") if isinstance(step, bytes)
              else command + list(step) for step in steps]
     result = subprocess.run(
         [sys.executable, "-c", OVERLAP, str(SCRIPTS), str(b.transcript),
-         json.dumps(steps), *command[2:], *args],
+         json.dumps([steps, rewrite]), *command[2:], *args],
         env=b.env, capture_output=True, text=True, encoding="utf-8",
         timeout=120)
     assert result.returncode == 0, (result.returncode, result.stderr)
@@ -731,6 +747,29 @@ def test_late_held_run_does_not_hide_a_skipped_part():
         b.mine()
         _seen(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS), seen
+
+
+def test_transcript_rewritten_during_a_late_write_loses_nothing():
+    """Hashes of bytes that no run offered must not be stored as offered."""
+    # The second check is the last one before the hashes are read. The chunk
+    # search works on bytes that were already read for them.
+    for function, number in (("_state_matches_transcript", 2),
+                             ("_latest_chunk", 1)):
+        with box() as b:
+            old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+                CORRECTIONS[1], chunk_id="1")
+            seen = []
+            b.append(old)
+            _overlap(b, ("--limit", "1"),
+                     old + b.user(CORRECTIONS[2], chunk_id="2"), (),
+                     rewrite=(function, number,
+                              old + b.user(CORRECTIONS[3], chunk_id="2")))
+            _seen(b, seen)
+            assert sorted(seen) == sorted(
+                [CORRECTIONS[0], CORRECTIONS[2]]), (function, seen)
+            b.mine()
+            _seen(b, seen)
+            assert sorted(seen) == sorted(CORRECTIONS), (function, seen)
 
 
 def test_errors_of_another_chunk_are_not_subtracted():
@@ -927,8 +966,10 @@ def test_unreadable_checkpoint_is_not_a_first_run():
         result = b.run()
         assert result.returncode == 2, result.stderr
         assert "%s cannot be read" % path.name in result.stderr, result.stderr
-        assert json.loads(result.stdout)["error"] == (
-            "checkpoint unreadable: " + path.name)
+        payload = json.loads(result.stdout)
+        assert payload["error"] == "checkpoint unreadable", payload
+        (named,) = payload["unreadable_checkpoints"]
+        assert Path(named).name == path.name, named
         assert b.queued() == [], b.queued()
 
 
@@ -958,9 +999,50 @@ def test_unreadable_checkpoint_skips_only_its_transcript():
             assert [c["message"] for c in payload["corrections"]] == [
                 CORRECTIONS[2]], payload
             assert payload["scanned"] == {"files": 3, "skipped": 2}, payload
-            assert sorted(payload["error"]) == [
-                "checkpoint unreadable: " + p.name for p in paths], payload
+            assert payload["error"] == "checkpoint unreadable", payload
+            assert sorted(Path(p).name for p in payload[
+                "unreadable_checkpoints"]) == [p.name for p in paths], payload
         assert b.queued() == [CORRECTIONS[2]], b.queued()
+
+
+# Runs ``mine-history`` while every checkpoint read is denied, without waits.
+DENIED = """
+import runpy, sys, time, types
+sys.path.insert(0, sys.argv[1])
+import history_mining as hm
+real, reads = hm.Path.read_text, []
+def read_text(path, *args, **kwargs):
+    if path.parent.name == "history-checkpoints":
+        reads.append(path.name)
+        raise PermissionError(13, "Permission denied")
+    return real(path, *args, **kwargs)
+hm.Path.read_text = read_text
+hm.time = types.SimpleNamespace(
+    time=time.time, monotonic=time.monotonic, sleep=lambda seconds: None)
+sys.argv = [sys.argv[1] + "/store.py"] + sys.argv[2:]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+finally:
+    print("READS %d" % len(reads), file=sys.stderr)
+"""
+
+
+def test_only_the_first_denied_checkpoint_is_retried():
+    with box() as b:
+        for name in "one", "two", "three":
+            b.transcript.with_name(name + ".jsonl").write_bytes(
+                b.user(CORRECTIONS[0]))
+        result = subprocess.run(
+            [sys.executable, "-c", DENIED, str(SCRIPTS), *b.command()[2:]],
+            env=b.env, capture_output=True, text=True, encoding="utf-8",
+            timeout=60)
+        assert result.returncode == 2, result.stderr
+        # Seven tries for the first file, one for each of the other two.
+        assert "READS 9" in result.stderr, result.stderr
+        assert result.stderr.count("cannot be read") == 3, result.stderr
+        payload = json.loads(result.stdout)
+        assert len(set(payload["unreadable_checkpoints"])) == 3, payload
+        assert b.queued() == [], b.queued()
 
 
 def test_damaged_checkpoint_is_a_first_run():

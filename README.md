@@ -1872,7 +1872,8 @@ Notes:
 - A checkpoint file that cannot be read skips its transcript. The message names
   the file, the other transcripts are read, and the exit code is 2. Correct the
   file permissions, or delete the named file. If you delete it, its corrections
-  can be offered again.
+  can be offered again. With `--json`, `error` is a short text and
+  `unreadable_checkpoints` lists the files.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
