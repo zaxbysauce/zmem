@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "218f4930b185138cc15aaaff39738a2f021e4a9cb25e3861b2fa10f196c332e6",
+  "digest": "c0862e58a349a197a557473759c3299682b88878080e302c608ddc8fb84f4b86",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -27,10 +27,10 @@
     "hermes-plugin/hooks/zmem-hermes-reflect.py": "2526028d09b3ff97f2fdb37d407d01290342f4a26c75c20c223d91f8a781397f",
     "hermes-plugin/hooks/zmem-hermes-verify.py": "abcff5acf0c22597b44f7a5daa127021d9f245a69365904de775744d7524c5d7",
     "hermes-plugin/plugin.yaml": "d06653f70e67eb4f4b709fd89e8fc7118a81866d91d6dfa09ec1f2372e93cbef",
-    "hermes-plugin/server/auth.py": "4f20234d134e66da29162b529eb6fd74eccf3135b288ada2cf6c1024fdd90d12",
+    "hermes-plugin/server/auth.py": "da8dafbc4f743a466e3524787df56679058fc7035ede47de6a9f1f0d4cfa8cd9",
     "hermes-plugin/server/bind_guard.py": "3539d23ea8c2f9f4a60b398975e5cd79a8518aef3e61f86068b22f7eb0cf6372",
     "hermes-plugin/server/mcp_client.py": "18a00fb42ab4b28a0611ba235e9e42104db8e0b2248e66a3e8a814467ccc315a",
-    "hermes-plugin/server/mcp_server.py": "2866f32c90f6fea6a0dc636cbb1e4cc039f0d2d29be2a503efddcca595898fd4",
+    "hermes-plugin/server/mcp_server.py": "326260d8a42e29616ff1a2e30cc6c411cb219e37e5b738949bd1d051c8e63dbc",
     "hermes-plugin/server/postgres_add.py": "e29a57b4103454bede22895eb9fc92c0793a92e00ddd4c3d2160eade2010ae41",
     "hermes-plugin/server/postgres_passive.py": "d18cf0bd606edc210af18aa7f3c47ab0c24f98b7da9f24fceafb3b3f183be5c8",
     "hermes-plugin/server/requirements-embeddings.txt": "437505a8ebb55933f5b50e9334849e88a9ce0b57ee534c5f6864a5cda1f8aca6",
