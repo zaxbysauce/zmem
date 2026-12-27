@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "043e05e2811e1eed4dfe482518e50cf30fb5fc80cdbaea1c1aaee7be59e89710",
+  "digest": "babcccef7de923311b85a3e9ef330297a74f301fb69fe13beee6fef13270dffb",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -115,7 +115,7 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "232b125bc5bfd4cb4e7fce2cb9dfebc8d3303b091621e67d50b7eef2f2a87a91",
     "skills/memory/references/cli-reference.md": "2006bc1ed4f2dc375cbac2bfae23008b6cb085d421b6b4a83b691e43dbf1d2da",
-    "skills/memory/references/historical-overlay.md": "200592a0b2fa7f57fc25d4ed0f17138578c937dd8f784dce5abe847b1495d4f2",
+    "skills/memory/references/historical-overlay.md": "d35672cd8fa0ceae73b6beea76060c32b2d12ef46bc4eb8e14bbeea6bbce6555",
     "skills/memory/scripts/capture_quality.py": "3cb17e48d97fd1b32d79f4a31c1f4c9394de0b3acc9928befd5293ef9a702fb1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
