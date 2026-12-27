@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "70ab9d47f593dde34189d9a438981d36e6d5b5d8872e7e1b313ee864228d5d30",
+  "digest": "22bae3906231a10c24f08773b217d0b8907ac3408b68a1aefddd37c1f2c8cfcd",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -140,7 +140,7 @@
     "skills/memory/scripts/fleet/opqueue.py": "dd95cf70777e9dc5a196ec4f9098bd07411faa524d8027a05706779583b037a9",
     "skills/memory/scripts/fleet/snapshot.py": "dca215e7f0031ee6c8ca16afc572fbd63ccc6b3c72656abf1dfc0305a6b884b5",
     "skills/memory/scripts/fleet/transport.py": "ce25bcad056a1d1588b654215b0df6bc5dd083e77da16c3a48e8e33e3c8b418a",
-    "skills/memory/scripts/history_mining.py": "a6ecbe6cc8e83569c41c54ad93666fa0a547679dce29d78413118f1922a0970d",
+    "skills/memory/scripts/history_mining.py": "1b0cca49ec395233b41130d3ba9fdd2ae5983fe9160be828d551f4b2a3f544dd",
     "skills/memory/scripts/host.py": "0aed58d0088c0bba2d7d49151c5d1c6771d2fa787bacfd4b154bcb508083e7d5",
     "skills/memory/scripts/import-store.py": "cd4d10ce68d13fac0649f179b625ddcffe4b38be8bf95d7ad35a9721b11cc5ad",
     "skills/memory/scripts/knowledge/__init__.py": "c0a7b9a0ad9df5db2e342286b56f686fe762045c68544e8bcbce39ee7b3a33f6",
@@ -190,7 +190,7 @@
     "skills/memory/scripts/storelib/links.py": "4acae575706234366de89fb998acf5ab247b7618821b729098c96428b5190315",
     "skills/memory/scripts/storelib/log_rotate.py": "829c83b48f02018efe0780a3fda47bb1d578735818cafe481eb9b07920d65055",
     "skills/memory/scripts/storelib/managed_index.py": "08cbc182a8c3faf08e5c31a3fc9e602f8c862869db64c206c5e26188ff316120",
-    "skills/memory/scripts/storelib/mine.py": "b8c5acf5e9b31125062a6ec6347689cab432e624f57382c998f6743e97ab6bab",
+    "skills/memory/scripts/storelib/mine.py": "6046359b47445c8c9fe94dde82f2b3f6bb478ccf6f9d0227fb951bd60f9b64ee",
     "skills/memory/scripts/storelib/miss_rate.py": "e0e55afa828b0f526f5d2999fa8b8552569ddaaccfb5b3264df03ee9e0bfcc96",
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/obligations.py": "3d261ed00625b578a4ce6d4583e49cfe936be8dee6a658505fc0829542b3f62f",
