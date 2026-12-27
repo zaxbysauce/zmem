@@ -432,8 +432,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   version. Purge also refuses now, without the flag, if it would change another
   namespace than that of the purged row in one of these ways: delete an episode
   summary, delete the evidence of an episode, or remove merged text from a kept
-  row. `--json` gives the `kind` of each row. The rows are checked again in the
-  transaction that deletes them. (#710)
+  row. The same applies if a backup has another row with the id, in another
+  namespace. `--json` gives the `kind` of each row. The rows are checked again in
+  the transaction that deletes them. (#710)
 - The id of evidence that `purge` deleted no longer blocks the import of a
   memory with the same id, and a second run no longer treats it as a purged
   memory. For this, `purged_at` in the deny-list now also says what the id was.

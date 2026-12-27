@@ -185,7 +185,8 @@ directory.
 `store.py purge` returns 4 and deletes nothing if it would also change another
 namespace than that of the `--id` row that leads there: delete an older version,
 an episode summary or the evidence of an episode, or remove merged text from a
-kept row. This covers the store, and the backups with `--scrub-backups`. The
+kept row. This covers the store, and the backups with `--scrub-backups`. It also
+returns 4 if a backup has another row with the id, in another namespace. The
 message names the ids and the namespaces. An import can make such a link, so
 check the rows. Then add `--allow-cross-namespace` to purge them too.
 

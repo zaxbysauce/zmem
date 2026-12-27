@@ -2846,7 +2846,10 @@ What one purge does:
   or when an 8+-character token of the absorbed block still appears in the
   keeper's own text — the byte-verify suppresses needles that a surviving row
   holds, so that residue could not otherwise be distinguished from a clean
-  rewrite;
+  rewrite. If you purge a keeper together with the row that it absorbed, the
+  exit code is 5: the text of the keeper has the id of that row, and the id is
+  now in the deny-list. The output names table `purged_id`. If it names no other
+  place, the deletion is complete;
 - compacts the store (FTS `'optimize'`, `VACUUM`, WAL checkpoint) and
   **byte-verifies** the result: a case-insensitive scan of `store.sqlite` and
   `-wal` must find no copy of the purged content. Exit **5** means the text
@@ -2874,9 +2877,12 @@ What one purge does:
   re-insert them from a peer export (child records referencing a purged id
   are skipped or blanked, never fatal). `purged_at` is the time of the run and
   what the id was: `memory`, `flagged` (a memory of another namespace) or
-  `evidence`. The id of deleted evidence does not block a memory with the same
-  id. A version before this one wrote only the time, and each of its ids blocks
-  both;
+  `evidence`. A memory also has a hash of its namespace. The id of deleted
+  evidence does not block a memory with the same id. A version before this one
+  writes only the time, and each of its ids blocks both. If such a version uses
+  the same store and purges a memory whose id is in the list as `evidence`, the
+  entry stays `evidence`, so this version lets an import bring that memory back:
+  purge with this version only;
 - if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
@@ -2961,9 +2967,15 @@ The `kind` of a row in `cross_namespace_rows` says what the flag allows:
   evidence, but an episode of the given namespace has it. The evidence and its
   episode links are deleted.
 
-- Each `--id` allows only the rows of its own namespace that it leads to. An
-  unrelated `--id` of the other namespace does not help. A row that you name
-  yourself needs no flag.
+- Each `--id` allows only the rows that it leads to and that are in the
+  namespace of its own row. An unrelated `--id` of the other namespace does not
+  help. A row of the store that you name yourself needs no flag.
+- A backup can have another row with an id that purge removes from the store. An
+  import can bring an id that the store no longer has. If the namespace and the
+  text of the row in the backup are both different from the row in the store,
+  the row in the backup needs the flag, also if you name its id. If only one of
+  them is different, it is the same row: a rename keeps the text. In a backup,
+  such a renamed row speaks for the namespace that it has there.
 - The stored namespaces are compared exactly, also upper and lower case.
 - With `--scrub-backups`, every snapshot is checked before the live purge.
 - Purge checks the rows again in the transaction that deletes them. If another
@@ -2972,16 +2984,20 @@ The `kind` of a row in `cross_namespace_rows` says what the flag allows:
   not be read, the live purge is complete: the scrub does not change that file,
   and the exit code is 6.
 - A second run does not need the flag for the memory rows that the first run
-  removed. It needs the flag for all other rows of another namespace that a
-  backup links to them, also if the first run had it. An id of the first run that
-  is a row of the store is ignored, unless you name it.
+  removed, if the backup has them in the same namespace as the store had. The
+  text is gone then, so purge cannot see a rename: a row that was renamed after
+  the backup needs the flag in a second run. The flag is also needed for all
+  other rows of another namespace that a backup links to these rows, also if the
+  first run had it. An id of the first run that is a row of the store is
+  ignored, unless you name it.
 - If the first run was made by a version that wrote only the time in
   `purged_at`, purge cannot tell a memory id from an evidence id. The second run
   then needs the flag for each row that the first run listed, if the same backup
   does not hold a named row of that run in the same namespace. Check the row: it
   can be an unrelated memory that has the id of deleted evidence. In the same
   namespace, purge cannot see the difference and removes such a row from the
-  backup.
+  backup. For an id that you name, such a list does not say which namespace the
+  row had, so purge removes the row with this id from the backup.
 - Without the flag, purge can still do this in any namespace: clear a link to
   the purged row (also its place in an episode), rebuild or delete a belief head
   that has the purged row as a source, delete evidence that only purged rows
@@ -3004,7 +3020,8 @@ word there is harmless, the deletion itself is complete, but the exit code
 stays 5.
 
 One word is excused: a word that only the store's own schema text holds (the
-SQL of its tables and indexes, and the fixed keys of its `meta` table), for
+SQL of its tables and indexes, the fixed keys of its `meta` table, and the fixed
+words that purge writes in the deny-list), for
 example `ingestion` in the column name `ingestion_ts`. If one cell also holds
 the word, it is residue. So `internal` still gives exit 5 while the store has
 another row, because `trusted_internal` is a stored value. The same is true
