@@ -112,6 +112,11 @@ _CROSS_NAMESPACE_FLAG = "--allow-cross-namespace"
 _DELETION = "deletion"
 _MERGED_TEXT_EDIT = "merged_text_edit"
 _EVIDENCE_DELETION = "evidence_deletion"
+# What is known of a row that a purge removed, for the same id in a backup.
+_SAME_ROW = "same row"  # (namespace, content) of the row in the store
+_REMOVED = "removed"  # the key of the namespace that it had
+_REMOVED_WITH_FLAG = "removed with flag"  # the same
+_UNKNOWN = "unknown"  # an old deny-list: the named ids of that run
 
 
 class _CrossNamespace(RuntimeError):
@@ -182,6 +187,11 @@ def _run_of(stamp: str) -> str:
     return stamp.split(" ", 1)[0]
 
 
+def _namespace_key(namespace: Any) -> str:
+    """The deny-list must not hold a word of a purged text, so not the name."""
+    return hashlib.sha256(ascii(namespace).encode()).hexdigest()[:16]
+
+
 def _run_stamp(conn: sqlite3.Connection) -> str:
     """The first second that no earlier purge used, so that one time in
     ``purged_at`` means one run."""
@@ -197,7 +207,7 @@ def _run_stamp(conn: sqlite3.Connection) -> str:
 def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
                   named: list[str]) -> tuple[list[str], dict[str, Any]]:
     """Every memory id that the runs which purged ``retry_ids`` removed, and
-    the ``leaders`` of these ids for ``_resolve``. One run writes one time, so
+    the ``claims`` of these ids for ``_resolve``. One run writes one time, so
     a retry can find the older versions again after the rows, and with them
     the update_of chain, are gone.
 
@@ -211,17 +221,22 @@ def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
     for rid in retry_ids:
         runs.setdefault(_run_of(stamps[rid]), []).append(rid)
     found: list[str] = []
-    leaders: dict[str, Any] = {}
+    claims: dict[str, Any] = {}
     for mid, stamp in stamps.items():
-        if (mid in named or _run_of(stamp) not in runs
-                or stamp.endswith(PURGED_EVIDENCE)):
+        if (_run_of(stamp) not in runs or stamp.endswith(PURGED_EVIDENCE)
+                or (mid in named and mid not in retry_ids)):
             continue
-        found.append(mid)
-        if stamp.endswith(PURGED_FLAGGED):
-            leaders[mid] = None
-        elif not stamp.endswith(PURGED_MEMORY):
-            leaders[mid] = runs[_run_of(stamp)]
-    return retry_ids + found, leaders
+        key = stamp.rsplit(" ", 1)[-1]
+        if PURGED_MEMORY in stamp or (
+                PURGED_FLAGGED in stamp and mid in named):
+            claims[mid] = (_REMOVED, key)
+        elif PURGED_FLAGGED in stamp:
+            claims[mid] = (_REMOVED_WITH_FLAG, key)
+        elif mid not in named:
+            claims[mid] = (_UNKNOWN, runs[_run_of(stamp)])
+        if mid not in named:
+            found.append(mid)
+    return retry_ids + found, claims
 
 
 def _placeholders(ids: list[str]) -> str:
@@ -257,16 +272,38 @@ def _orphaned_evidence(conn: sqlite3.Connection, chain: list[str],
                      [ev, *doomed]).fetchone() for table, column in tables)}
 
 
+def _speaks_for(conn: sqlite3.Connection, mid: str,
+                claim: tuple[str, Any] | None) -> set[Any]:
+    """The namespaces for which the row ``mid`` of this file speaks.
+
+    A backup can have another row with the id: an import can bring an id that
+    the store no longer has, in another namespace. It is the same row if the
+    namespace or the text is the same: a rename keeps the text."""
+    row = conn.execute("SELECT namespace, content FROM memory WHERE id=?",
+                       (mid,)).fetchone()
+    if row is None:
+        return set()
+    kind, known = claim or ("", None)
+    if kind == _SAME_ROW and row["namespace"] != known[0] and (
+            row["content"] != known[1]):
+        return {known[0]}
+    if kind == _REMOVED and _namespace_key(row["namespace"]) != known:
+        return set()  # the text is gone, so a rename is not visible
+    if kind == _REMOVED_WITH_FLAG:
+        return set()  # that flag was for the row itself: see ``approved``
+    if kind == _UNKNOWN:
+        return set().union(*(_speaks_for(conn, m, None) for m in known))
+    return {row["namespace"]}
+
+
 def _resolve(conn: sqlite3.Connection, ids: list[str],
-             leaders: dict[str, Any] | None = None) -> dict[str, Any]:
+             claims: dict[str, tuple[str, Any]] | None = None,
+             ) -> dict[str, Any]:
     """What a purge of ``ids`` deletes and changes.
 
-    Each id speaks for its own namespace, except the ids of an earlier run in
-    ``leaders``. None: that run had the flag for this row, so the row may go,
-    but it speaks for nothing. A list: an older client did not record what the
-    id was, so only the namespaces of these named ids count."""
-    leaders = leaders or {}
-    approved = {mid for mid, named in leaders.items() if named is None}
+    Each id speaks for the namespace of its row. For a backup, ``claims`` says
+    what is known of the row that the store has, or had."""
+    claims = claims or {}
     requested = list(dict.fromkeys(ids))
     missing = [i for i in requested if conn.execute(
         "SELECT 1 FROM memory WHERE id=?", (i,)).fetchone() is None]
@@ -277,9 +314,7 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
     reach: dict[str, set[Any]] = {}
     for rid in requested:
         cur = rid
-        homes = {row["namespace"] for named in leaders.get(rid, [rid]) or []
-                 for row in conn.execute(
-                     "SELECT namespace FROM memory WHERE id=?", (named,))}
+        homes = _speaks_for(conn, rid, claims.get(rid))
         path_seen: set[str] = set()
         while cur:
             # A shared predecessor is legitimate when several requested ids
@@ -375,6 +410,8 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
     # An import can link a row to a superseded row of any namespace, so a
     # named id speaks only for the rows of its own namespace. The stored
     # values are compared here, not in SQL, so that NULL is a value too.
+    approved = {mid for mid in chain if claims.get(mid) == (
+        _REMOVED_WITH_FLAG, _namespace_key(rows[mid]["namespace"]))}
     foreign = {mid: rows[mid]["namespace"] for mid in chain
                if mid not in approved
                and rows[mid]["namespace"] not in reach[mid]}
@@ -425,7 +462,7 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
 
     return {
         "requested": requested,
-        "leaders": leaders,
+        "claims": claims,
         "missing": missing,
         "chain": chain,
         "rows": rows,
@@ -592,7 +629,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
     try:
         conn.execute("BEGIN IMMEDIATE")
         missing = res["missing"]
-        res = _resolve(conn, res["requested"], res["leaders"])
+        res = _resolve(conn, res["requested"], res["claims"])
         _check_foreign(res, allow_cross_namespace)
         if res["missing"] != missing:
             raise RuntimeError(
@@ -656,6 +693,8 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
         }
         receipt_needles.discard("")
         _scrub_reservation_receipts(conn, set(all_deleted), receipt_needles)
+        keys = {mid: _namespace_key(ns) for mid, ns in conn.execute(
+            "SELECT id, namespace FROM memory WHERE id IN (%s)" % dph, dargs)}
 
         conn.execute("DELETE FROM memory WHERE id IN (%s)" % ph, chain)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
@@ -760,12 +799,12 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
             # the purged text too, and a pre-purge peer export still holds them.
             # A memory id replaces an evidence id, which does not deny it.
             stamp = _run_stamp(conn)
-            for pid in all_deleted:
+            for pid, key in keys.items():
+                kind = (PURGED_FLAGGED if pid in res["flagged"]
+                        else PURGED_MEMORY)
                 conn.execute(
                     "INSERT OR REPLACE INTO purged_id (id, purged_at) "
-                    "VALUES (?, ?)", (pid, stamp + (
-                        PURGED_FLAGGED if pid in res["flagged"]
-                        else PURGED_MEMORY)))
+                    "VALUES (?, ?)", (pid, "%s%s %s" % (stamp, kind, key)))
             for ev in deleted_evidence:
                 conn.execute(
                     "INSERT OR IGNORE INTO purged_id (id, purged_at) "
@@ -903,9 +942,11 @@ _MAX_JSON_LISTED = 200
 
 _WORD_RE = re.compile(r"[^\W_]+")
 _EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$")
-# A time, also with the kind that purge writes after it in table purged_id.
-_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?"
-                      r"(?: (?:memory|flagged|evidence))?")
+_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
+# What purge writes in the deny-list: its words are schema text, not a copy.
+_PURGED_AT_RE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
+    r" (evidence|(?:memory|flagged) [0-9a-f]{16})")
 
 
 def _fold(text: str) -> str:
@@ -1049,6 +1090,11 @@ class _CellSearch:
                         cell in _FIXED_META_KEYS):
                     self._schema.append(cell)
                     continue
+                written = ((table, column) == ("purged_id", "purged_at")
+                           and _PURGED_AT_RE.fullmatch(cell))
+                if written:
+                    cell, words = written.groups()
+                    self._schema.append(words)
                 for form in _folds(cell):
                     cells.append(form)
                     owners.append((column, row_id))
@@ -1908,7 +1954,7 @@ def _snapshot_files(backup_dir: Path) -> list[Path]:
 
 
 def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
-                                ids: list[str], leaders: dict[str, Any],
+                                ids: list[str], claims: dict[str, Any],
                                 ) -> list[dict[str, Any]]:
     """The rows of other namespaces that a scrub of ``ids`` would change. A
     snapshot can have a link that the live store no longer has. This only
@@ -1923,7 +1969,7 @@ def _cross_namespace_in_backups(backup_dir: Path, paths: list[Path],
         try:
             conn = open_readonly(path)
             try:
-                foreign = _resolve(conn, ids, leaders)["foreign"]
+                foreign = _resolve(conn, ids, claims)["foreign"]
             finally:
                 conn.close()
         except Exception:  # noqa: BLE001 - the scrub reports it
@@ -1965,7 +2011,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                     contents: frozenset[str] = frozenset(),
                     retry: bool = False,
                     allow_cross_namespace: bool = False,
-                    leaders: dict[str, Any] | None = None) -> dict[str, str]:
+                    claims: dict[str, Any] | None = None) -> dict[str, str]:
     """Apply the SAME remediation inside one snapshot file, in place.
 
     Old-schema snapshots skip tables they do not have. The scrub never
@@ -2002,7 +2048,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                 "scrub it in place - restore it to a scratch store, or "
                 "delete it and re-run --scrub-backups" % (
                     path.name, ", ".join(sorted(missing_cols))))
-        res = _resolve(conn, chain, leaders)
+        res = _resolve(conn, chain, claims)
         if not res["chain"]:
             # An earlier run can have deleted the rows here and then failed
             # to compact, which leaves the text in free pages. Only a
@@ -2138,7 +2184,8 @@ def _print_warnings(warnings: list[str], stream) -> None:
     if len(rows) < len(warnings):
         print("[zmem] purge: WARNING - a word of the purged text is part of "
               "the schema text of the store (the SQL of its tables and "
-              "indexes, with its comments, or a fixed key of table meta). No "
+              "indexes, with its comments, a fixed key of table meta, or a "
+              "fixed word of the deny-list). No "
               "cell holds that word", file=stream)
 
 
@@ -2346,12 +2393,15 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             retry_ids = res["missing"]
             # A retry must reach the older versions too (backups can predate
             # the update that made the requested id).
-            retry_run_ids, leaders = _same_run_ids(conn, retry_ids, ids)
-            leaders.update(dict.fromkeys(res["flagged"]))
+            retry_run_ids, claims = _same_run_ids(conn, retry_ids, ids)
+            for mid, row in res["rows"].items():
+                claims[mid] = (
+                    (_REMOVED_WITH_FLAG, _namespace_key(row["namespace"]))
+                    if mid in res["flagged"]
+                    else (_SAME_ROW, (row["namespace"], row["content"])))
             foreign = [{**row, "found_in": STORE_PATH.name}
                        for row in res["foreign"]]
-            # The rows of this check may go in the backups too. The rows of an
-            # earlier run may go as far as ``leaders`` allows.
+            # The same rows may go in the backups too.
             seen_snapshots: list[Path] = []
             foreign_in_backups: list[dict[str, Any]] = []
             if bdir is not None:
@@ -2359,7 +2409,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     seen_snapshots = _snapshot_files(bdir)
                 foreign_in_backups = _cross_namespace_in_backups(
                     bdir, seen_snapshots, res["chain"] + retry_run_ids,
-                    leaders)
+                    claims)
             if (foreign or foreign_in_backups) and not allow_cross_namespace:
                 return _refuse_foreign(foreign + foreign_in_backups, as_json)
             # Pages are immutable derived copies outside SQLite. Derive the
@@ -2531,7 +2581,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids),
                         allow_cross_namespace=allow_cross_namespace,
-                        leaders=leaders))
+                        claims=claims))
                 except Exception as e:  # noqa: BLE001 - reported below
                     why = _why(e)
                     if _is_gone(snap):
