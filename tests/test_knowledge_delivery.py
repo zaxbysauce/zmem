@@ -1096,7 +1096,7 @@ class EngineAdmissionTests(unittest.TestCase):
 
     def test_unknown_principal_denied_for_every_kind(self):
         env = _Env()
-        lookup = opslib._PrincipalIndex({"principals": []})
+        lookup = opslib._PrincipalIndex({})
         conn = _open_rw(env.store_path)
         try:
             result = opslib.apply_ops(
