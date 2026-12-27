@@ -72,12 +72,30 @@ async def _call(url, token, tool, arguments, **_kwargs):
                     "injection_risk": 1}
         glob = dict(_ROW, namespace="user:global")
         linked = dict(_ROW, link_relation="related")
+        stub = {"type": "fact", "confidence": 0.9, "signal": "user",
+                "namespace": "project:allowed", "content": "",
+                "withheld_for_secret": True}
         shaped = {
             "only-global": [dict(glob, id="g0"), dict(glob, id="g1")],
             # The real hub drops the project rows that a selected card stands
             # for (recall.py _suppress_card_source_rows).
             "card": [dict(glob, id="g-card", type="entity_card",
                           source_ref="card:e1")],
+            # A card that ranks below a project row.
+            "low-card": [dict(_ROW, id="p0"), dict(glob, id="g-card",
+                         type="entity_card", source_ref="card:e1")],
+            "low-card-more": [dict(_ROW, id="p0"), dict(glob, id="g-card",
+                              type="entity_card", source_ref="card:e1"),
+                              dict(glob, id="g1")],
+            # Withheld extra rows keep only these marks (recall.py
+            # _withhold_credential_stub): no unfold_of and no link_relation.
+            "withheld": [dict(glob, id="g0"), dict(_ROW, id="p0"),
+                         dict(_ROW, id="p1"),
+                         dict(stub, id="l0", link_of="p0",
+                              contested_link=False),
+                         dict(stub, id="lg", link_of="g0",
+                              contested_link=False),
+                         dict(stub, id="old", unfold_hop=1)],
             # Rows that came in through a link to g0, to p0 or replace g0.
             "links": [dict(_ROW, id="p0"), dict(glob, id="g0"),
                       dict(_ROW, id="p1", link_of="g0", contested_link=True),
@@ -120,7 +138,10 @@ async def _call(url, token, tool, arguments, **_kwargs):
         if query == "junk":
             no_confidence = dict(_ROW, id="no-conf")
             del no_confidence["confidence"]
-            rows = [dict(_ROW), no_confidence, dict(_ROW, id="bad-tags", tags=5,
+            no_namespace = dict(_ROW, id="no-ns")
+            del no_namespace["namespace"]
+            rows = [dict(_ROW), no_confidence, no_namespace,
+                    dict(_ROW, id="bad-tags", tags=5,
                     source_ref=7), dict(_ROW, id="bad-conf", confidence="high"),
                     "not-a-row"]
         if query == "risk":

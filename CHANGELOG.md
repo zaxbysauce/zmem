@@ -436,12 +436,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   The adapter writes no turn, and prints one line on stderr for each turn, when
   the mount ignores the mode change, or when the folder or file is a symlink or
   has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
-  folder; the adapter does not change modes there.
+  folder; the adapter does not change modes there, so choose a private folder:
+  files there follow your umask, and they now hold assistant text and tool
+  output. A nested host that inherits this variable while its `ZMEM_DATA` differs
+  does not harden the folder; the outer host normally has already made it private.
   On all systems, a `~` at the start of that variable now means the home folder,
   as in `mine-history`. Files that an earlier version wrote to a folder named `~`
   are not moved.
   An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
-  and reports removed rows as `global_rows_removed`. `limit: 0` returns an empty
+  and reports removed rows as `global_rows_removed`. In a search of all
+  namespaces (`*`) it then reads up to 48 rows on the hub, which counts them as
+  used. `limit: 0` returns an empty
   answer with the reason `zero-limit` on a hub; with a local store it stops only
   the project rows.
 

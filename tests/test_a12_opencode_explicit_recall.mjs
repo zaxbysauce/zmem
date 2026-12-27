@@ -114,7 +114,7 @@ await check("an explicit global_limit of 3 is a bound too", async () => {
   const query = "what changed";
   for (const namespace of [undefined, "*"]) {
     const three = await recall({ query, limit: 1, global_limit: 3, namespace });
-    // In all namespaces "limit" bounds the whole answer.
+    // In all namespaces "limit" counts every ranked row, global ones too.
     assert.deepEqual(ids(three), namespace ? ["p0"] : ["p0", "g0", "g1", "g2"]);
     const unset = await recall({ query, limit: 1, namespace });
     assert.deepEqual(ids(unset),
@@ -191,6 +191,34 @@ await check("all namespaces: limit counts the ranked rows only", async () => {
   const four = await ask(4); // 9 rows, but only 3 ranked ones
   assert.equal(four.count, 9);
   assert.match(four.message, /can be missing/);
+});
+
+await check("all namespaces: a card cut by limit is noted", async () => {
+  setHub("sqlite");
+  const ask = (query, limit) => recall({ query, namespace: "*", limit,
+    global_limit: 1 });
+  const cut = await ask("low-card", 1);
+  assert.deepEqual(ids(cut), ["p0"]);
+  assert.equal(cut.message,
+    "Project rows that also match can be missing from this answer.");
+  assert.equal(cut.global_rows_removed, undefined);
+  const more = await ask("low-card-more", 1);
+  assert.deepEqual(ids(more), ["p0"]);
+  assert.equal(more.global_rows_removed, 1);
+  assert.match(more.message, /^1 matching .* can be missing/);
+  const both = await ask("low-card", 2);
+  assert.deepEqual(ids(both), ["p0", "g-card"]);
+  assert.equal(both.message, undefined);
+});
+
+await check("all namespaces: withheld extra rows do not count", async () => {
+  setHub("sqlite");
+  const ask = (limit) => recall({ query: "withheld", namespace: "*", limit,
+    global_limit: 0 });
+  assert.deepEqual(ids(await ask(2)), ["p0", "p1", "l0", "old"]);
+  const three = await ask(3);
+  assert.deepEqual(ids(three), ["p0", "p1", "l0", "old"]);
+  assert.match(three.message, /can be missing/);
 });
 
 await check("a kept row does not name a removed row", async () => {
@@ -275,9 +303,11 @@ await check("each failure has its own reason and an honest message",
 
 await check("unreadable rows are skipped and counted", async () => {
   setHub("sqlite");
-  const out = await recall({ query: "junk" });
-  assert.deepEqual(out.results.map((r) => r.id), ["a12-row"]);
-  assert.equal(out.skipped_rows, 4);
+  for (const bounds of [{}, { global_limit: 10 }]) {
+    const out = await recall({ query: "junk", ...bounds });
+    assert.deepEqual(out.results.map((r) => r.id), ["a12-row"]);
+    assert.equal(out.skipped_rows, 5);
+  }
 });
 
 await check("an injection-risk row is counted and marked", async () => {

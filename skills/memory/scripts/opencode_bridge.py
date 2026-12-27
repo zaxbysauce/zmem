@@ -269,9 +269,9 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     injection_risk = payload.get("injection_risk") or 0
     received = len(rows)
     rows, removed = _cap_global_rows(rows, namespace, global_limit)
-    short = False
+    short = card_cut = False
     if all_capped:
-        rows, short = _cut_ranked_rows(rows, limit)
+        rows, short, card_cut = _cut_ranked_rows(rows, limit)
     if len(rows) != received:  # do not count a row that is not returned
         injection_risk = sum(1 for row in rows if isinstance(row, dict)
                              and row.get("prompt_injection_risk"))
@@ -300,18 +300,22 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         excluded=payload.get("excluded") or [],
         arms=payload.get("arms") or {},
         injection_risk=injection_risk)
+    # The hub leaves out the project rows that an entity card stands for, so
+    # they are gone when the card is removed or cut here. And in a search of
+    # all namespaces the list of the hub can end before the project rows.
+    missing = card_cut or bool(removed and short) or any(
+        row.get("type") == "entity_card" for row in removed)
+    notes = []
     if removed:
         out["global_rows_removed"] = len(removed)
-        # The hub leaves out the project rows that an entity card stands for,
-        # and in a search of all namespaces its list can end before them.
-        missing = short or any(
-            row.get("type") == "entity_card" for row in removed)
         if missing or not rows:
-            out["message"] = (
-                "%d matching user:global rows were removed (global_limit)."
-                % len(removed)
-                + (" Project rows that also match can be missing from this "
-                   "answer." if missing else ""))
+            notes.append("%d matching user:global rows were removed "
+                         "(global_limit)." % len(removed))
+    if missing:
+        notes.append(
+            "Project rows that also match can be missing from this answer.")
+    if notes:
+        out["message"] = " ".join(notes)
     if skipped:
         out["skipped_rows"] = skipped
     if limit > MCP_RECALL_MAX_LIMIT:
@@ -359,34 +363,39 @@ def _cap_global_rows(rows: list, namespace: str,
     return kept, removed
 
 
-def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool]":
+def _cut_ranked_rows(rows: list, limit: int) -> "tuple[list, bool, bool]":
     """Cut the ranked rows of a hub answer to ``limit``.
 
-    Returns (kept, True when there are fewer than ``limit`` ranked rows). As
-    on the hub, the rows that it adds after them do not count: linked rows and
-    earlier versions, which go when their head is cut or removed, and belief
-    heads, which stand for source rows that the hub left out.
+    Returns (kept, True when there are fewer than ``limit`` ranked rows, True
+    when an entity card was cut). As on the hub, the rows that it adds after
+    them do not count: linked rows and earlier versions, which go when their
+    head is cut or removed, and belief heads, which stand for source rows that
+    the hub left out. A withheld earlier version does not name its head, so it
+    always stays.
     """
     kept: list = []
     cut: list = []
     ranked = 0
+    card_cut = False
     for row in rows:
         fields = row if isinstance(row, dict) else {}
         head = fields.get("unfold_of") or fields.get("link_of")
         if head:
             keep = head not in cut
-        elif fields.get("link_relation"):
+        elif "link_relation" in fields or "contested_link" in fields:
             keep = False  # _cap_global_rows removed its head
-        elif fields.get("type") == "belief_head":
+        elif fields.get("type") == "belief_head" or "unfold_hop" in fields:
             keep = True
         else:
             ranked += 1
             keep = ranked <= limit
+            if not keep and fields.get("type") == "entity_card":
+                card_cut = True
         if keep:
             kept.append(row)
         else:
             cut.append(fields.get("id"))
-    return kept, ranked < limit
+    return kept, ranked < limit, card_cut
 
 
 def _recall_failure(reason: str, budget_tokens: int) -> dict:
