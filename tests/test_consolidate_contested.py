@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -540,6 +540,36 @@ class CosineContestedTest(unittest.TestCase):
             with redirect_stdout(buf):
                 report = self.mod.consolidate(self.conn, force=True)
         return report, buf.getvalue()
+
+    def test_snapshot_cosine_preview_matches_the_regular_preview(self):
+        import math
+
+        a = self._add_embedded(POS, 0.9, self._vec(1.0, 0.0))
+        b = self._add_embedded(NEG, 0.85, self._vec(math.cos(0.4), math.sin(0.4)))
+        stub = mock.Mock()
+        stub.is_available.return_value = True
+        with mock.patch.object(_consolidate_mod, "_embeddings", stub):
+            with redirect_stdout(io.StringIO()):
+                expected = self.mod.consolidate(
+                    self.conn, namespace=NS, force=True, dry_run=True,
+                )
+            with (
+                ExitStack() as resources,
+                mock.patch.object(_consolidate_mod, "_PREVIEW_MIN_SEEDS", 1),
+                mock.patch.object(
+                    _consolidate_mod, "_open_preview_vector_snapshot",
+                    wraps=_consolidate_mod._open_preview_vector_snapshot,
+                ) as open_snapshot,
+                redirect_stdout(io.StringIO()),
+            ):
+                actual = self.mod.consolidate(
+                    self.conn, namespace=NS, force=True, dry_run=True,
+                    preview_resources=resources,
+                )
+                open_snapshot.assert_called_once()
+        self.assertEqual(actual.pop("vector_ranking"), "preview_snapshot")
+        self.assertEqual(actual, expected)
+        self.assertTrue(all(value is None for value in _live_rows(self.conn, a, b).values()))
 
     def test_cosine_path_contested_not_merged(self):
         import math

@@ -21,7 +21,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.entity import relink_memory
-from storelib.schema import _clear_content_norm_dirty, _commit, _embeddings, _env_float, _normalize_content, _parse_iso_to_epoch, now_iso, worse_taint
+from storelib.schema import _clear_content_norm_dirty, _commit, _embeddings, _env_float, _load_vec, _normalize_content, _parse_iso_to_epoch, now_iso, worse_taint
 from storelib.sync import INGEST_MAX_CONTENT_CHARS
 from storelib.write import _clear_expiry, _merge_on_dedup, supersede_memory
 from storelib import generation as _store_generation
@@ -76,6 +76,12 @@ CONSOLIDATE_LEXICAL_THRESHOLD = _env_float("ZMEM_CONSOLIDATE_LEXICAL_THRESHOLD",
 # disabling consolidation completeness.
 
 CONSOLIDATE_MAX_ROWS_PER_NAMESPACE = 5000
+
+# Limit the private cache independently of the store size and candidate cap.
+_PREVIEW_VECTOR_ROWS = 25_000
+_PREVIEW_VECTOR_BYTES = 48 * 1024 * 1024
+_PREVIEW_MIN_SEEDS = 128
+_PREVIEW_BUILD_SECONDS = 15.0
 
 
 _LEXICAL_STOPWORDS = {
@@ -594,6 +600,67 @@ def _lexical_safe_groups(
     return by_id
 
 
+class _PreviewVectorSnapshot:
+    """A fixed global ranking cohort. Eligibility is checked on the live store."""
+
+    def __init__(self, vectors: sqlite3.Connection):
+        self.vectors = vectors
+
+    def close(self) -> None:
+        self.vectors.close()
+
+    def top_k(self, embedding: bytes, k: int, threshold: float) -> list[sqlite3.Row]:
+        # Filter before ranking to avoid sorting or returning below-threshold
+        # vectors. The stable rowid tie-break avoids a separate on-disk search.
+        return self.vectors.execute(
+            "SELECT rowid AS vector_rowid, memory_id, "
+            "vec_distance_cosine(embedding, ?1) AS distance FROM vectors "
+            "WHERE 1.0 - vec_distance_cosine(embedding, ?1) >= ?2 "
+            "ORDER BY distance, rowid LIMIT ?3",
+            (embedding, threshold, k),
+        ).fetchall()
+
+    def embedding_at(self, rowid: int) -> bytes:
+        return self.vectors.execute(
+            "SELECT embedding FROM vectors WHERE rowid = ?", (rowid,),
+        ).fetchone()[0]
+
+
+def _open_preview_vector_snapshot(conn: sqlite3.Connection) -> _PreviewVectorSnapshot | None:
+    """Copy one consistent index read without holding a store transaction."""
+    deadline = time.monotonic() + _PREVIEW_BUILD_SECONDS
+    try:
+        with contextlib.ExitStack() as resources:
+            cache = resources.enter_context(contextlib.closing(sqlite3.connect(":memory:")))
+            cache.row_factory = sqlite3.Row
+            _load_vec(cache)
+            cache.execute("CREATE TABLE vectors (memory_id TEXT NOT NULL, embedding BLOB NOT NULL)")
+            total_bytes = 0
+            # A single statement has a consistent view even if a writer
+            # commits during the copy. Close its cursor before the scan so
+            # every subsequent store read sees committed changes.
+            with contextlib.closing(conn.execute(
+                "SELECT rowid, memory_id, embedding FROM memory_vec LIMIT ?",
+                (_PREVIEW_VECTOR_ROWS + 1,),
+            )) as source:
+                for count, (rowid, memory_id, embedding) in enumerate(source, start=1):
+                    if not isinstance(memory_id, str) or not isinstance(embedding, bytes):
+                        return None
+                    total_bytes += len(embedding) + len(memory_id.encode("utf-8"))
+                    if (count > _PREVIEW_VECTOR_ROWS or total_bytes > _PREVIEW_VECTOR_BYTES
+                            or time.monotonic() >= deadline):
+                        return None
+                    cache.execute(
+                        "INSERT INTO vectors(rowid, memory_id, embedding) VALUES (?, ?, ?)",
+                        (rowid, memory_id, embedding),
+                    )
+            cache.commit()
+            resources.pop_all()
+            return _PreviewVectorSnapshot(cache)
+    except (ImportError, RuntimeError, sqlite3.DatabaseError):
+        return None
+
+
 def _gather_neighbors(
     conn: sqlite3.Connection,
     seed: sqlite3.Row,
@@ -605,6 +672,7 @@ def _gather_neighbors(
     absorbed: set[str],
     restrict_ids: set[str] | None = None,
     include_expiry: bool = False,
+    preview_vectors: _PreviewVectorSnapshot | None = None,
 ) -> tuple[list[tuple[sqlite3.Row, float]], bool]:
     """Return the qualifying neighbors of ``seed`` among ``rows``, plus whether the
     vec0 KNN hit its k cap with every returned row still above threshold.
@@ -663,27 +731,31 @@ def _gather_neighbors(
     else:
         if seed["embedding"] is None:
             return [], False
-        results = []
-        k = 10
         k_cap = min(max(len(rows), 10), 500)
-        while True:
-            try:
-                results = conn.execute(
-                    "SELECT memory_id, distance FROM memory_vec "
-                    "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                    [seed["embedding"], k],
-                ).fetchall()
-            except sqlite3.OperationalError:
-                results = []
-                break
-            if len(results) < k:
-                break  # vec0 exhausted — this is every row it can offer
-            if any((1.0 - r["distance"]) < effective_threshold for r in results):
-                break  # saw the cutoff — the qualifying set is complete
-            if k >= k_cap:
-                knn_truncated = True
-                break
-            k = min(k * 5, k_cap)
+        if preview_vectors is not None:
+            results = preview_vectors.top_k(seed["embedding"], k_cap, effective_threshold)
+            knn_truncated = len(results) == k_cap
+        else:
+            results = []
+            k = 10
+            while True:
+                try:
+                    results = conn.execute(
+                        "SELECT memory_id, distance FROM memory_vec "
+                        "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                        [seed["embedding"], k],
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    results = []
+                    break
+                if len(results) < k:
+                    break  # vec0 exhausted — this is every row it can offer
+                if any((1.0 - r["distance"]) < effective_threshold for r in results):
+                    break  # saw the cutoff — the qualifying set is complete
+                if k >= k_cap:
+                    knn_truncated = True
+                    break
+                k = min(k * 5, k_cap)
         for r in results:
             mid = r["memory_id"]
             if mid == seed["id"] or mid in absorbed:
@@ -706,7 +778,7 @@ def _gather_neighbors(
                 # embeddings path). The refresh projection (_refresh_live_row)
                 # is the reference; gather the same columns here.
                 expiry_projection = f", {_EXPIRY_PROJECTION}" if include_expiry else ""
-                row = conn.execute(
+                lookup = (
                     "SELECT id, namespace, content, tags, type, rowid, "
                     "confidence, signal, retrieval_count, surfaced_count, "
                     "embedding, embedding_model, ingestion_ts, taint, "
@@ -723,9 +795,21 @@ def _gather_neighbors(
                     # related-graph, so both callers are covered in one
                     # predicate.
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                    f"'{POINTER_SOURCE_REF_PREFIX}%')",
-                    (mid, seed["namespace"]),
-                ).fetchone()
+                    f"'{POINTER_SOURCE_REF_PREFIX}%')"
+                )
+                params = [mid, seed["namespace"]]
+                if preview_vectors is not None:
+                    # Verify both sides of the live index mapping before
+                    # admitting a candidate scored against the snapshot.
+                    rowid = r["vector_rowid"]
+                    ranked_embedding = preview_vectors.embedding_at(rowid)
+                    lookup += (
+                        " AND memory.embedding = ? AND EXISTS ("
+                        "SELECT 1 FROM memory_vec "
+                        "WHERE rowid = ? AND memory_id = ? AND embedding = ?)"
+                    )
+                    params.extend((ranked_embedding, rowid, mid, ranked_embedding))
+                row = conn.execute(lookup, params).fetchone()
                 if row:
                     neighbors.append((row, sim))
 
@@ -1117,6 +1201,7 @@ def consolidate(
     llm_local: bool = False,
     adapter=None,
     lexical_safe: bool = False,
+    preview_resources: contextlib.ExitStack | None = None,
 ) -> dict:
     """Merge near-duplicate memories via embedding similarity (or a lexical
     token-overlap fallback when embeddings are unavailable — Phase 10).
@@ -1133,6 +1218,9 @@ def consolidate(
     ``merged`` in a ``contested_clusters`` entry is a plain fact-claim about
     the store: True only after that cluster's transaction COMMITted; False in
     dry runs, after a rollback, and for parked contested clusters.
+    A scoped semantic dry run that uses an initial global ranking snapshot
+    reports `vector_ranking: preview_snapshot`. Eligibility is checked live;
+    vectors added or changed during the scan are ranked on the next preview.
     ``contested_clusters`` lists clusters whose
     members differ in negation polarity (see ``_polarity_signature``): they
     are NEVER auto-merged — not even with ``force`` (which bypasses only the
@@ -1459,6 +1547,17 @@ def consolidate(
     # --namespace at all. Without the seed-namespace check below, that run could
     # supersede one project's memory into an unrelated project's memory.
     exact_groups = _lexical_safe_groups(rows) if lexical_safe else {}
+    # A dry run never mutates the index. Keep globally ranked candidates in
+    # the cache, then apply the same live eligibility checks as the direct path.
+    preview_vectors = None
+    if (preview_resources is not None and dry_run and namespace
+            and not use_lexical and not conn.in_transaction
+            and len(rows) >= _PREVIEW_MIN_SEEDS):
+        preview_vectors = _open_preview_vector_snapshot(conn)
+        if preview_vectors is not None:
+            preview_resources.enter_context(contextlib.closing(preview_vectors))
+            report["vector_ranking"] = "preview_snapshot"
+            print("[zmem] preview ranks the initial vector index and checks live eligibility")
     eligibility_now = _parse_iso_to_epoch(now_iso())
     for seed in rows:
         if seed["id"] in unavailable_ids or seed["id"] in contested_ids:
@@ -1484,6 +1583,7 @@ def consolidate(
                 # Bound vec0 neighbors to the episode when a working set exists.
                 restrict_ids=working_ids,
                 include_expiry=True,
+                preview_vectors=preview_vectors,
             )
             if knn_local:
                 knn_truncated = True
