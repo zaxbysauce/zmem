@@ -450,8 +450,9 @@ same way, so a lost response does not hide it. There are two limits. A replayed
 `add` or `capture` reports only when it folded into a memory that already had a
 procedure; one that created its row, or that found identical content and changed
 nothing, stays silent. A replay from a principal that could not apply the op now
-(no `mutate` for a mutating kind, an unknown principal, or a memory outside its
-namespaces) gets `duplicate` and nothing else. To see every outcome, run
+(no `mutate` for a mutating kind, or an unknown principal) gets its recorded
+verdict, with no retry and no report; a memory outside the principal's
+namespaces is skipped. To see every outcome, run
 `store.py procedure reconcile --confirm` on the machine that holds the store
 (the hub for a remote client); it retries again and prints `retired`,
 `preserved` and `failed`. The value
