@@ -439,8 +439,39 @@ transaction, idempotently by `(op_id, principal)` (the schema-19
 per principal, so one caller cannot pre-claim or disclose another's
 canonical id), returning per-op receipts
 `{op_id, op, status: committed|rejected|duplicate|blocked, canonical_id,
-deduped}` — a dedup FOLD is `committed` + `deduped: true`; `duplicate` is
-only a replay. A dependent op names `id_or_dep` = an op_id, resolved
+deduped, warning_codes?, procedure_retirement_error?}` — a dedup FOLD is `committed` +
+`deduped: true`; `duplicate` is
+only a replay. `warning_codes` names what a committed write did not store
+(`tags_truncated`, `expiry_not_applied`); a `duplicate` does not repeat it. One
+receipt can have both fields. `procedure_retirement_error` means the change committed but an
+installed procedure built on it may still be active; `ops-flush --local`
+prints it, and a remote client keeps it in the entry's `receipt` in
+`queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
+on the hub). A replay retries a pending retirement and reports the result in the
+same way, so a lost response does not hide it. There are six limits:
+
+- A replayed `add` or `capture` reports only when it folded into a memory that
+  already had a procedure. One that created its row, or that found identical
+  content and changed nothing, stays silent.
+- A replayed `add` or `capture` that renewed an expired `state` fact with the same
+  text also stays silent. It did change the memory, but the ledger does not record
+  that. The replay still retries the retirement; only the first receipt reports it.
+- A replay from a principal that could not apply the op now (no `mutate` for a
+  mutating kind, or an unknown principal) gets its recorded verdict, with no
+  retry and no report. A memory outside the principal's namespaces is skipped.
+- If the text of the memory was rewritten in place later (for example by
+  `consolidate`), a replayed `add` or `capture` that changed nothing can report.
+- If the clock of the store's machine stepped back, a replayed `add` or
+  `capture` can report wrongly or stay silent.
+- A replayed `add` or `capture` that cannot be checked (text that is not valid
+  Unicode, or a database error) stays silent.
+
+To see every outcome, run
+`store.py procedure reconcile --confirm` on the machine that holds the store
+(the hub for a remote client); it retries again and prints `retired`,
+`preserved` and `failed`. The value
+`edited skill kept active: <name>` means a user edited that installed skill, so
+it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub
 actually assigned (within the same batch; a dependency committed by an
 EARLIER batch is `blocked`, and the queue entry is retired with that
