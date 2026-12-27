@@ -733,7 +733,10 @@ def _gather_neighbors(
             return [], False
         k_cap = min(max(len(rows), 10), 500)
         if preview_vectors is not None:
-            results = preview_vectors.top_k(seed["embedding"], k_cap, effective_threshold)
+            try:
+                results = preview_vectors.top_k(seed["embedding"], k_cap, effective_threshold)
+            except sqlite3.OperationalError:
+                return [], False
             knn_truncated = len(results) == k_cap
         else:
             results = []

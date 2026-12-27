@@ -116,6 +116,20 @@ class PreviewVectorSnapshotTest(unittest.TestCase):
             self.assertEqual([row["id"] for row, _ in neighbors], ["active"])
             self.assertFalse(truncated)
 
+    def test_invalid_seed_vector_is_skipped_in_both_paths(self):
+        self.add_vector("neighbor", 1.0, 0.0)
+        snapshot = scan._open_preview_vector_snapshot(self.conn)
+        self.assertIsNotNone(snapshot)
+        seed = {"id": "seed", "namespace": "project:a", "embedding": struct.pack("<f", 1.0)}
+        with closing(snapshot):
+            for vectors in (None, snapshot):
+                with self.subTest(cached=vectors is not None):
+                    neighbors, truncated = scan._gather_neighbors(
+                        self.conn, seed, [seed], use_lexical=False, lexical_tokens={},
+                        effective_threshold=0.8, absorbed=set(), preview_vectors=vectors,
+                    )
+                    self.assertEqual((neighbors, truncated), ([], False))
+
     def test_snapshot_declines_expired_deadline(self):
         self.add_vector("late", 1.0, 0.0)
         with mock.patch.object(scan, "_PREVIEW_BUILD_SECONDS", 0):
