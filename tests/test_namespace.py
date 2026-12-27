@@ -1227,7 +1227,8 @@ class NamespaceCacheTest(unittest.TestCase):
         subprocess.run(
             ["git", "remote", "set-url", "origin",
              "https://github.com/example/%s.git" % token],
-            cwd=str(repo), check=True)
+            cwd=str(repo), check=True,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
         expected = "project:github.com/example/" + token.lower()
         # The entry of an older version goes away.
         put_cached_namespace(self.data_dir, repo, expected, now=time.time())

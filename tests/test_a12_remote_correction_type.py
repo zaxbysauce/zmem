@@ -64,6 +64,12 @@ def _bash():
     return bash
 
 
+# No git child may ask for a password, read a credential helper or hang. Nothing
+# here contacts a remote: the resolver only reads the URL of "origin".
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "echo",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
 def _client_env(data_dir, **extra):
     data_dir.mkdir(parents=True, exist_ok=True)
     env = fake_mcp_hub.strip_zmem_env(os.environ)
@@ -74,6 +80,7 @@ def _client_env(data_dir, **extra):
         "ZMEM_SESSION": SESSION,
         "ZMEM_HOST": "claude",
         "PYTHONUTF8": "1",
+        **GIT_ENV,
     })
     env.update(extra)
     return env
@@ -111,7 +118,8 @@ def _project(root):
     """A git checkout without a remote, so its namespace is its path."""
     project = root / "checkout"
     project.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=60)
+    subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=60,
+                   env={**os.environ, **GIT_ENV, "GIT_TERMINAL_PROMPT": "0"})
     return project
 
 
@@ -869,7 +877,8 @@ def test_launcher_refuses_a_token_in_the_git_remote():
         subprocess.run(
             ["git", "-C", str(project), "remote", "add", "origin",
              "https://github.com/acme/%s.git" % repository],
-            check=True, timeout=60)
+            check=True, timeout=60,
+            env={**os.environ, **GIT_ENV, "GIT_TERMINAL_PROMPT": "0"})
         transcript = client.parent / "transcript.jsonl"
         transcript.write_text(json.dumps({
             "type": "user", "uuid": "u-1", "timestamp": "2026-10-01T00:00:00Z",
