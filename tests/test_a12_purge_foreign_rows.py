@@ -204,6 +204,85 @@ def test_flag_of_the_first_run_covers_only_the_rows_it_removed():
             (successor, B, "deletion", snapshot.name)]
 
 
+# -- a backup can have another row with the id -------------------------------
+
+def _decoy(box, ns=A):
+    """Only a backup has a row of B. An import then adds a superseded row to
+    ``ns`` that has the same id, and a row to A that names it as its older
+    version."""
+    victim = box.add("quibbleflux wording of a real row", ns=B)
+    snapshot = box.backup("store-1.sqlite")
+    box.sql("DELETE FROM memory")
+    _import(box, [
+        dict(_memory(victim, ns, "tanglefrost wording of a decoy"),
+             superseded_at=TIME, supersede_reason="x"),
+        dict(_memory(CRAFTED), update_of=victim)])
+    assert box.ids() == {CRAFTED, victim}
+    return victim, snapshot
+
+
+def _refused_for_the_backup(box, victim, snapshot, *ids):
+    before = _state(box)
+    result = box.purge(*ids, extra=["--json", *_scrub(box)])
+    _refused(box, before, result, (victim, snapshot.name), (B,))
+    assert _listed(result) == [(victim, B, "deletion", snapshot.name)]
+
+
+def test_other_row_with_the_id_in_a_backup_is_refused():
+    for name_the_decoy in (False, True):
+        with purge_store() as box:
+            victim, snapshot = _decoy(box)
+            ids = [victim] if name_the_decoy else [CRAFTED]
+            _refused_for_the_backup(box, victim, snapshot, *ids)
+            result = box.purge(*ids, extra=[FLAG, *_scrub(box)])
+            assert result.returncode == 0, result.stderr
+            assert victim in result.stderr and B in result.stderr
+            assert box.ids(snapshot) == set()
+
+
+def test_second_run_refuses_the_other_row_too():
+    """The first run did not touch the backup. Its flag was for the row that
+    it removed, not for the row of the backup."""
+    for ns, options, name_the_decoy in (
+            (A, [], False), (A, [], True), ("project:c", [FLAG], False)):
+        with purge_store() as box:
+            victim, snapshot = _decoy(box, ns)
+            ids = [victim] if name_the_decoy else [CRAFTED]
+            assert box.purge(*ids, extra=options).returncode == 0
+            _refused_for_the_backup(box, victim, snapshot, *ids)
+            result = box.purge(*ids, extra=[FLAG, *_scrub(box)])
+            assert result.returncode == 0, result.stderr
+            assert box.ids(snapshot) == set()
+
+
+def test_row_that_was_edited_or_renamed_is_the_same_row():
+    """A rename keeps the text, and an edit in place keeps the namespace."""
+    for rename in (False, True):
+        with purge_store() as box:
+            row = box.add("quibbleflux wording of a real row", ns=A)
+            snapshot = box.backup("store-1.sqlite")
+            if rename:
+                box.ok("rekey-namespace", "--from", A, "--to", B, "--confirm")
+            else:
+                box.sql("UPDATE memory SET content='marzipane wording'")
+            result = box.purge(row, extra=_scrub(box))
+            assert result.returncode == 0, (rename, result.stderr)
+            assert box.ids(snapshot) == set(), rename
+
+
+def test_second_run_after_a_rename_needs_the_flag():
+    """The text is gone, so purge cannot see that it is the same row."""
+    with purge_store() as box:
+        row = box.add("quibbleflux wording of a real row", ns=B)
+        snapshot = box.backup("store-1.sqlite")
+        box.ok("rekey-namespace", "--from", B, "--to", A, "--confirm")
+        assert box.purge(row).returncode == 0
+        _refused_for_the_backup(box, row, snapshot, row)
+        result = box.purge(row, extra=[FLAG, *_scrub(box)])
+        assert result.returncode == 0, result.stderr
+        assert box.ids(snapshot) == set()
+
+
 # -- merged text of a kept row -----------------------------------------------
 
 def _keeper(box, ns, *merged):

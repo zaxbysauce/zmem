@@ -729,9 +729,31 @@ def test_two_purges_never_share_a_stamp():
         for mid in (first, second):
             result = box.purge_with_fault(freeze, mid)
             assert result.returncode == 0, result.stderr
-        assert box.sql("SELECT purged_at FROM purged_id ORDER BY 1") == [
+        assert box.sql("SELECT substr(purged_at, 1, 27) FROM purged_id "
+                       "ORDER BY 1") == [
             ("2026-01-01T00:00:59Z memory",),
             ("2026-01-01T00:01:00Z memory",)]
+
+
+def test_words_of_the_deny_list_are_not_residue():
+    """A purge writes these words itself, in the store and in the backup."""
+    for word in ("flagged", "memory", "evidence"):
+        with purge_store() as box:
+            first = box.add(word)
+            second = box.update(first, "The marzipane replacement checklist",
+                                "--namespace", "project:y")
+            box.backup("store-1.sqlite")
+            result = box.purge(second, extra=[
+                "--allow-cross-namespace", *_backups(box)])
+            assert result.returncode == 0, (word, result.stderr)
+            assert sorted(kind.split()[1] for (kind,) in box.sql(
+                "SELECT purged_at FROM purged_id")) == ["flagged", "memory"]
+            # Such a word in any other cell still counts.
+            if word == "flagged":
+                target = box.add(word)
+                box.add("an unrelated note", ns=word)
+                result = box.purge(target)
+                assert result.returncode == 5, result.stderr
 
 
 def test_deny_list_does_not_quote_a_date_of_the_text():
