@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "92f3b40b341f1d019ffc66b13b7ca817f56b0aeca73b95a1ccc7079a2548d586",
+  "digest": "f3f53776489c55f312df62d8f72975694e4ff68e0b697d2feba665319200d6e3",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -195,7 +195,7 @@
     "skills/memory/scripts/storelib/namespace_cache.py": "5b55e10bbc063b867cbe40a8f7280f89016734908e63505ca92ae6977bf202dc",
     "skills/memory/scripts/storelib/obligations.py": "3d261ed00625b578a4ce6d4583e49cfe936be8dee6a658505fc0829542b3f62f",
     "skills/memory/scripts/storelib/opcmds.py": "6f09189cd7b12f853e31c7651b9750d9bc2ae9dc0977d546dec232da3b6c45cc",
-    "skills/memory/scripts/storelib/ops.py": "1108a6182ef2fc621dce9f3a97b9b4e0f8a13afc6136bcd4b595d472d457bc87",
+    "skills/memory/scripts/storelib/ops.py": "b99c00c2c2cfa61598d1b72034fad6f4a49c110ddf31b152c3c3665281ec0490",
     "skills/memory/scripts/storelib/ops_tokens.py": "4f109bb3ace8b9af2b32ad4cc3c5ab1b4850f98650489fd5fc90fed41f9cbcf6",
     "skills/memory/scripts/storelib/organize.py": "dde2356d4205d4f32294f1c50bcdada768ae1af6e2dbd4f264b6fbcfd42d35a4",
     "skills/memory/scripts/storelib/pages.py": "166030b4c5e4e8034a74d627390630cc70ab3f1f1bbb62ad8db23c7b78f6d1cd",
