@@ -363,8 +363,11 @@ def _state_matches_transcript(transcript: Path, state: dict) -> bool:
 def _run_result(state: dict) -> dict:
     """What the run that built ``state`` read and offered.
 
-    ``mine-history`` passes it as ``state["run"]``. For a bare state only the
-    stored fields are known; ``end`` is None when it is not known.
+    ``mine-history`` passes it as ``state["run"]``: the bytes it read, its
+    offered hashes, the errors it used in patterns (``carried`` from its
+    checkpoint, ``fresh`` from those bytes) and ``read_part``, which gives the
+    hashes and the error counts between two positions. For a bare state only
+    the stored fields are known; ``end`` is None when it is not known.
     """
     if "run" in state:
         return state["run"]
@@ -373,7 +376,7 @@ def _run_result(state: dict) -> dict:
         end, digest = state.get("counted_offset"), state.get("counted_sha256")
     return {"start": state["offset"], "end": end, "end_sha256": digest,
             "offered": state.get("offered", []),
-            "counted": state.get("counted", {}), "used": {}}
+            "counted": state.get("counted", {}), "carried": {}, "fresh": {}}
 
 
 def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
@@ -385,22 +388,31 @@ def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
     lost.
     """
     run = _run_result(state)
+    read_part = run.get("read_part")
+    if read_part and not _state_matches_transcript(transcript, {
+            "offset": run["end"], "prefix_sha256": run["end_sha256"]}):
+        return current  # that run read other bytes
     left = Counter(current.get("pending"))
-    left.subtract(run["used"])
+    left.subtract(run["carried"])
+    if run["start"] < current["offset"]:  # else ``current`` never saw them
+        left.subtract(run["fresh"])
     left = +left
     if (state["offset"] >= current["offset"] and not left
             and not state.get("pending")
             and not state.get("held") and not current.get("held")):
         return state  # both runs are complete, the furthest one wins
-    if run["end"] is not None and not _state_matches_transcript(transcript, {
-            "offset": run["end"], "prefix_sha256": run["end_sha256"]}):
-        return current  # that run read other bytes
     kept = current
     if (state.get("held") and state["offset"] < current["offset"]
             and state["chunk_id"] != current["chunk_id"]):
         # ``current`` skipped older chunks, and this run still owes them.
         kept, run = state, _run_result(current)
         left = Counter(state.get("pending"))
+        if read_part and not current.get("held"):
+            # A complete checkpoint stores no hashes. All that its newest
+            # chunk holds was offered.
+            data = Path(transcript).read_bytes()[:current["offset"]]
+            newest = _latest_chunk(data.decode("utf-8"))[1]
+            run["offered"] = read_part(newest, current["offset"])[0]
     merged = {key: value for key, value in kept.items()
               if key in _empty_checkpoint(transcript, "")}
     if left:
@@ -411,11 +423,17 @@ def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
     if run["end"] is None or run["end"] > kept["offset"]:
         held = True
         offered |= set(run["offered"])
-        # Counts that start before the kept position would skip too many.
-        if run["start"] >= kept["offset"]:
-            counted.append(_progress_fields({
-                "counted": run["counted"], "counted_offset": run["end"],
-                "counted_sha256": run["end_sha256"]}))
+        used = run["counted"]
+        if run["start"] < kept["offset"]:
+            # Its counts start too early. A pattern uses every error of its
+            # type, so count those after the kept position.
+            after = read_part(kept["offset"], run["end"])[1] \
+                if read_part else {}
+            used = {etype: after[etype] for etype in after
+                    if etype in run["carried"] or etype in run["fresh"]}
+        counted.append(_progress_fields({
+            "counted": used, "counted_offset": run["end"],
+            "counted_sha256": run["end_sha256"]}))
     # Offset 0 has the same digest in every file: check the counted bytes too.
     counted = [part for part in counted if "counted" in part
                and _state_matches_transcript(transcript, {

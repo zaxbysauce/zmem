@@ -1855,8 +1855,13 @@ Notes:
 - For the Claude Code source only: with `--queue --limit`, the corrections over
   the limit are offered by later runs. A full review queue does the same and
   gives exit 2. An error pattern below `--min-count` is counted across runs.
-  Two runs at the same time can still each offer the same item. The other
-  `--source` values keep no checkpoint.
+  When runs overlap, an item can be offered more than once, also by a later
+  run, and an error count can be too high or too low. The other `--source`
+  values keep no checkpoint.
+- A checkpoint file that cannot be read skips its transcript. The message names
+  the file, the other transcripts are read, and the exit code is 2. Correct the
+  file permissions, or delete the named file. If you delete it, its corrections
+  can be offered again.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
@@ -1949,6 +1954,10 @@ Notes:
   `<store-data-dir>/history-checkpoints/<session-hash>-<path-hash>.json` are
   compact atomic session state. `store.py sweep` prunes stale final files after
   `ZMEM_SENTINEL_SWEEP_DAYS` while retaining fresh state and active lock files.
+  After a history checkpoint is deleted, the next `mine-history` run offers that
+  transcript again. In a transcript with `chunk_id` records it reads only the
+  newest chunk, so corrections that `--limit` held back in an older chunk are
+  then never offered.
 
 ## Cloud sessions
 

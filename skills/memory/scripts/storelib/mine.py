@@ -1806,10 +1806,46 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             return None
         return next(iter(origins))
 
+    def extract(path, folder, text):
+        """The corrections, rejections and classified errors in ``text``."""
+        # One record at a time: a cut fence must not pair with the end marker
+        # of a later record and remove the corrections between them.
+        text = "\n".join(
+            _capture_quality.strip_zmem_fence(line)
+            for line in text.split("\n"))
+        found = _mine_corrections_from_transcript(path, folder, text=text)
+        details, rejs = _failures_from_transcript(str(path), text=text)
+        classified = []
+        for d in details:
+            etext = d.get("error")
+            etype, guideline = _classify_error_type(etext) if etext else (None, None)
+            if not etype:
+                continue
+            classified.append({
+                "error_type": etype,
+                "content": _sanitize_error_text(etext, _SAMPLE_EXTRACT_LIMIT),
+                "project_folder": folder,
+                "suggested_guideline": guideline,
+            })
+        return found, rejs, classified
+
+    def hashes(found):
+        return {_hm.correction_key(c.get("message")) for c in found} - {""}
+
+    def part_reader(path, folder):
+        """Reads the hashes and error counts between two record starts."""
+        def read_part(start, end):
+            text = path.read_bytes()[start:end].decode("utf-8")
+            found, _, classified = extract(
+                path, folder, text.replace("\r\n", "\n").replace("\r", "\n"))
+            return hashes(found), Counter(e["error_type"] for e in classified)
+        return read_part
+
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
     stats = _new_yield(len(files))
     can_refresh = True
+    unreadable = []
     for path, folder in files:
         turns, lines = _hm.count_turns(path)
         stats["turns_parsed"] += turns
@@ -1822,50 +1858,30 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             checkpoint = _hm.read_suffix_checkpoint(
                 checkpoint_root, path, session)
         except OSError as exc:
-            print("[zmem] mine-history: a checkpoint in %s cannot be read "
-                  "(%s); nothing was offered, run it again"
-                  % (checkpoint_root / "history-checkpoints",
+            # Not a first run: that would offer the whole history again.
+            name = str(_hm._checkpoint_identity(path, session)[2])
+            unreadable.append("checkpoint unreadable: %s" % name)
+            print("[zmem] mine-history: skipping a transcript in %s: its "
+                  "checkpoint %s cannot be read (%s)"
+                  % (folder, checkpoint_root / "history-checkpoints" / name,
                      type(exc).__name__), file=sys.stderr)
-            if as_json:
-                print(json.dumps({
-                    "corrections": [], "rejections": [], "error_patterns": [],
-                    "scanned": {"files": len(files), "skipped": skipped},
-                    **stats, "error": "checkpoint unreadable"}))
-            return 2
+            skipped += 1
+            continue
         try:
             suffix, next_checkpoint = _hm.mine_transcript_suffix(path, checkpoint)
         except (OSError, UnicodeDecodeError, ValueError):
             skipped += 1
             continue
-        # One record at a time: a cut fence must not pair with the end marker
-        # of a later record and remove the corrections between them.
-        cleaned_suffix = "\n".join(
-            _capture_quality.strip_zmem_fence(line)
-            for line in suffix.split("\n"))
+        found, rejs, file_errors = extract(path, folder, suffix)
         # Corrections already offered while --limit held this transcript back.
         offered = set(checkpoint.get("offered", []))
         file_corrections = [
-            c for c in _mine_corrections_from_transcript(
-                path, folder, text=cleaned_suffix)
+            c for c in found
             if _hm.correction_key(c.get("message")) not in offered]
-        details, rejs = _failures_from_transcript(
-            str(path), text=cleaned_suffix)
         for r in rejs:
             r["project_folder"] = folder
             r["transcript"] = str(path)
             rejections.append(r)
-        file_errors = []
-        for d in details:
-            etext = d.get("error")
-            etype, guideline = _classify_error_type(etext) if etext else (None, None)
-            if not etype:
-                continue
-            file_errors.append({
-                "error_type": etype,
-                "content": _sanitize_error_text(etext, _SAMPLE_EXTRACT_LIMIT),
-                "project_folder": folder,
-                "suggested_guideline": guideline,
-            })
         # A held transcript is read again: leave out the errors that were
         # already part of an offered pattern.
         counted = next_checkpoint.pop("counted", {})
@@ -1909,8 +1925,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         pending_checkpoints.append({
             "path": path, "session": session, "folder": folder,
             "base": checkpoint, "state": next_checkpoint, "offered": offered,
-            "keys": {_hm.correction_key(c.get("message"))
-                     for c in file_corrections} - {""},
+            "keys": hashes(file_corrections),
             "carried": carried,
             "new": Counter(e["error_type"] for e in file_errors),
             "window": window, "counted": counted,
@@ -1963,6 +1978,8 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         "scanned": {"files": len(files), "skipped": skipped},
         **stats,
     }
+    if unreadable:
+        report["error"] = unreadable[0] if len(unreadable) == 1 else unreadable
 
     if not missing and not all_projects and not files:
         # Scoped discovery found nothing for the current project: make the
@@ -2041,14 +2058,17 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     continue
                 read = p["state"]
                 counts = Counter(p["carried"])
-                used = {} if p["left_out"] else {
-                    etype: n for etype, n in (counts + p["new"]).items()
+                used = set() if p["left_out"] else {
+                    etype for etype in counts + p["new"]
                     if (folder, etype) in emitted}
                 cut_here = {k for k in p["keys"] if (folder, k) in cut_keys}
                 # Not persisted: for a run that wrote while this one read.
                 run = {
                     "start": read["resume_offset"], "end": read["offset"],
-                    "end_sha256": read["prefix_sha256"], "used": used,
+                    "end_sha256": read["prefix_sha256"],
+                    "carried": {e: n for e, n in counts.items() if e in used},
+                    "fresh": {e: n for e, n in p["new"].items() if e in used},
+                    "read_part": part_reader(p["path"], folder),
                     "offered": sorted(p["offered"] | (p["keys"] - cut_here)),
                     "counted": dict(p["counted"], **{
                         etype: n for etype, n in p["window"].items()
@@ -2077,7 +2097,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
             return 2
         if queue_failed:
             return queue_failed
-    return 2 if queue_origin_failed else 0
+    return 2 if queue_origin_failed or unreadable else 0
 
 def cmd_queue_list(*, namespace: str, as_json: bool) -> int:
     """List a namespace's live-capture correction candidates (issue #47).

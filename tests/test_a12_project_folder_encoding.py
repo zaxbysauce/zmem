@@ -57,6 +57,19 @@ def test_non_alphanumeric_characters():
         assert _found(root, project) == {"s.jsonl"}
 
 
+def test_folder_names_written_out():
+    """Names written by hand, not made with the rule under test."""
+    for raw, expected in (
+            ("/srv/u/web2", "-srv-u-web2"),
+            ("/srv/u/my.app_one two/web", "-srv-u-my-app-one-two-web"),
+            ("/srv/u/zmem/.claude/worktrees/x",
+             "-srv-u-zmem--claude-worktrees-x"),
+            ("E:\\Work\\my.app_x\\Web", "E--Work-my-app-x-Web"),
+            ("/srv/u/caf\u00e9/web", "-srv-u-caf--web")):
+        name = hm._claude_folder_name(raw)
+        assert name == expected, (raw, name)
+
+
 def test_plain_path():
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp) / "plain"
@@ -140,6 +153,7 @@ def test_ownership_check_is_bounded():
 
 if __name__ == "__main__":
     test_non_alphanumeric_characters()
+    test_folder_names_written_out()
     test_plain_path()
     test_other_project_is_not_read()
     try:
@@ -147,4 +161,4 @@ if __name__ == "__main__":
     except unittest.SkipTest as exc:
         print("SKIPPED test_cwd_recorded_through_a_link: %s" % exc)
     test_ownership_check_is_bounded()
-    print("ok: 5 tests")
+    print("ok: 6 tests")

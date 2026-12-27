@@ -713,8 +713,59 @@ def test_late_held_run_still_offers_its_older_chunk():
         _seen(b, seen)
         b.mine()
         _seen(b, seen)
-        assert CORRECTIONS[1] in seen, seen
-        assert seen.count(CORRECTIONS[0]) == 1, seen
+        # Also the correction of chunk 2 is not offered a second time.
+        assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
+
+
+def test_late_held_run_does_not_hide_a_skipped_part():
+    """Records between the late run's end and the newest chunk stay owed."""
+    with box() as b:
+        old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+            CORRECTIONS[1], chunk_id="1")
+        seen = []
+        b.append(old)
+        _overlap(b, ("--limit", "1"),
+                 old + b.user(CORRECTIONS[3], chunk_id="1")
+                 + b.user(CORRECTIONS[2], chunk_id="2"), ())
+        _seen(b, seen)
+        b.mine()
+        _seen(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS), seen
+
+
+def test_errors_of_another_chunk_are_not_subtracted():
+    with box() as b:
+        old = b"".join(b.error("a%d" % i, chunk_id="1") for i in range(3))
+        both = old + b.error("b1", chunk_id="2") + b.error("b2", chunk_id="2")
+        b.append(both)
+        # The late run offers the two errors of chunk 2. The other run stored
+        # the three of chunk 1, which the late run never saw.
+        _overlap(b, (), old, ("--min-count", "5"), both)
+        assert b.checkpoint()["pending"] == {"connection_refused": 3}
+        b.review()
+        patterns = b.mine()["error_patterns"]
+        assert [p["count"] for p in patterns] == [3], patterns
+
+
+def test_stored_counts_that_a_late_run_offered_do_not_return():
+    with box() as b:
+        b.append(b.error("t1"))
+        b.mine()
+        b.append(b.error("t2"))
+        _overlap(b, (), ("--min-count", "5"))
+        assert len(b.queued()) == 1, b.queued()
+        assert "pending" not in b.checkpoint(), b.checkpoint()
+
+
+def test_late_run_of_replaced_bytes_is_ignored():
+    with box() as b:
+        seen = []
+        b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1]))
+        _overlap(b, (), b.user(CORRECTIONS[2]), ())
+        _seen(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
+        b.mine()
+        assert b.queued() == [], b.queued()
 
 
 def test_runs_of_different_length_offer_each_correction_once():
@@ -759,7 +810,7 @@ def test_late_count_does_not_include_offered_errors():
             assert [p["count"] for p in patterns] == [2], (late, patterns)
 
 
-def test_errors_after_the_kept_position_are_not_skipped():
+def test_only_offered_errors_after_the_kept_position_are_skipped():
     with box() as b:
         short = b.user(CORRECTIONS[0]) + b.error("t1") + b.error("t2")
         long = (short + b.user(CORRECTIONS[1]) + b.user(CORRECTIONS[2])
@@ -767,11 +818,11 @@ def test_errors_after_the_kept_position_are_not_skipped():
         b.append(long)
         _overlap(b, ("--limit", "1"), short, (), long)
         b.review()
-        # Four errors were counted from the start, two of them after the
-        # kept position: skipping four there would lose t5 and t6.
+        # The late run offered four errors, two of them after the kept
+        # position: skip those two, but not t5 and t6.
         b.append(b.error("t5") + b.error("t6"))
         patterns = b.mine()["error_patterns"]
-        assert [p["count"] for p in patterns] == [4], patterns
+        assert [p["count"] for p in patterns] == [2], patterns
 
 
 def test_furthest_complete_run_wins():
@@ -875,9 +926,52 @@ def test_unreadable_checkpoint_is_not_a_first_run():
         path.mkdir()  # every system refuses to read a directory
         result = b.run()
         assert result.returncode == 2, result.stderr
-        assert "cannot be read" in result.stderr, result.stderr
-        assert json.loads(result.stdout)["error"] == "checkpoint unreadable"
+        assert "%s cannot be read" % path.name in result.stderr, result.stderr
+        assert json.loads(result.stdout)["error"] == (
+            "checkpoint unreadable: " + path.name)
         assert b.queued() == [], b.queued()
+
+
+def test_unreadable_checkpoint_skips_only_its_transcript():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        b.transcript.with_name("bad2.jsonl").write_bytes(
+            b.user(CORRECTIONS[1]))
+        b.mine()
+        b.review()
+        paths = sorted((b.data / "history-checkpoints").glob("*.json"))
+        assert len(paths) == 2, paths
+        for path in paths:
+            path.unlink()
+            path.mkdir()
+        b.transcript.with_name("good.jsonl").write_bytes(
+            b.user(CORRECTIONS[2]))
+        command = b.command()
+        command.remove("--queue")
+        report = subprocess.run(
+            command, env=b.env, capture_output=True, text=True,
+            encoding="utf-8", timeout=60)
+        result = b.run()
+        for run in report, result:
+            assert run.returncode == 2, run.stderr
+            payload = json.loads(run.stdout)
+            assert [c["message"] for c in payload["corrections"]] == [
+                CORRECTIONS[2]], payload
+            assert payload["scanned"] == {"files": 3, "skipped": 2}, payload
+            assert sorted(payload["error"]) == [
+                "checkpoint unreadable: " + p.name for p in paths], payload
+        assert b.queued() == [CORRECTIONS[2]], b.queued()
+
+
+def test_damaged_checkpoint_is_a_first_run():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        b.mine()
+        b.review()
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        path.write_bytes(b"{cut")
+        assert "error" not in b.mine()
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
 
 
 def test_failed_checkpoint_write_names_the_error():
