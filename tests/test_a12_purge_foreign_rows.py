@@ -283,6 +283,31 @@ def test_second_run_after_a_rename_needs_the_flag():
         assert box.ids(snapshot) == set()
 
 
+def test_older_version_that_was_live_in_a_backup_is_scrubbed():
+    """An import adds a new version and leaves the older one live, so the
+    backup has both live. The purge removes both of them."""
+    for second_run in (False, True):
+        with purge_store() as box:
+            first = box.add("quibbleflux wording of the old version", ns=A)
+            _import(box, [dict(_memory(CRAFTED), update_of=first)])
+            snapshot = box.backup("store-1.sqlite")
+            assert box.sql("SELECT count(*) FROM memory WHERE "
+                           "coalesce(superseded_at, '')=''",
+                           path=snapshot) == [(2,)]
+            # In the store itself a live older version is still refused.
+            for ids in ([CRAFTED], [CRAFTED, first]):
+                result = box.purge(*ids, extra=_scrub(box))
+                assert result.returncode == 4, (ids, result.stderr)
+                assert "it is still live" in result.stderr, result.stderr
+                assert box.ids() == box.ids(snapshot) == {first, CRAFTED}
+            box.ok("invalidate", "--id", first, "--reason", "wrong")
+            if second_run:
+                assert box.purge(CRAFTED).returncode == 0
+            result = box.purge(CRAFTED, extra=_scrub(box))
+            assert result.returncode == 0, (second_run, result.stderr)
+            assert box.ids() == box.ids(snapshot) == set()
+
+
 # -- merged text of a kept row -----------------------------------------------
 
 def _keeper(box, ns, *merged):

@@ -2877,11 +2877,12 @@ What one purge does:
   re-insert them from a peer export (child records referencing a purged id
   are skipped or blanked, never fatal). `purged_at` is the time of the run and
   what the id was: `memory`, `flagged` (a memory of another namespace) or
-  `evidence`. A memory also has a hash of its namespace. The id of deleted
-  evidence does not block a memory with the same id. A version before this one
-  writes only the time, and each of its ids blocks both. If such a version uses
-  the same store and purges a memory whose id is in the list as `evidence`, the
-  entry stays `evidence`, so this version lets an import bring that memory back:
+  `evidence`. A memory also has a hash of its namespace. The hash is not
+  salted. A person who has the store or a backup can confirm a guessed namespace
+  name. The id of deleted evidence does not block a memory with the same id. A
+  version before this one writes only the time, and each of its ids blocks both.
+  If such a version uses the same store and purges a memory whose id is in the
+  list as `evidence`, the entry stays `evidence`, so this version lets an import bring that memory back:
   purge with this version only;
 - if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
   residue is found, the other cleanup phases still run (every ledger file and
@@ -2944,7 +2945,8 @@ purge after either** (a restore's `prerestore-*` safety
 copy of the pre-restore store preserves the deny-list rows recorded between
 snapshot and restore, so the ids to re-purge are recoverable by SQL from that
 copy). The superseded `update_of` predecessors of a row are purged with it. A
-predecessor that is still live is refused.
+predecessor that is still live is refused. In a backup, it is refused only if
+this purge does not already remove that row.
 
 Purge does not delete rows of another namespace, unless you give
 `--allow-cross-namespace`. A row that was moved leaves its older versions in
@@ -2977,7 +2979,9 @@ The `kind` of a row in `cross_namespace_rows` says what the flag allows:
   them is different, it is the same row: a rename keeps the text. In a backup,
   such a renamed row speaks for the namespace that it has there.
 - The stored namespaces are compared exactly, also upper and lower case.
-- With `--scrub-backups`, every snapshot is checked before the live purge.
+- With `--scrub-backups`, every snapshot is checked before the live purge. A
+  backup that cannot be read is skipped by this first check: the live purge
+  still runs, that file is not changed, and the exit code is 6.
 - Purge checks the rows again in the transaction that deletes them. If another
   process moved a row to another namespace after the first check, purge deletes
   nothing and returns 4. For a snapshot that changed, appeared later or could
@@ -3002,8 +3006,10 @@ The `kind` of a row in `cross_namespace_rows` says what the flag allows:
   the purged row (also its place in an episode), rebuild or delete a belief head
   that has the purged row as a source, delete evidence that only purged rows
   cite and no episode has, delete each entity and its aliases that no memory in
-  the store uses any more, scrub the delivery files, and move an installed
-  procedure that cites the purged row out of use.
+  the store uses any more, remove the entries of `reservation_receipt_v1` that
+  have a purged id or contain the whole purged text, remove the purged ids from
+  the `belief_retracted:` lists in `meta`, scrub the delivery files, and move an
+  installed procedure that cites the purged row out of use.
 
 A purge that touches more than one namespace prints them and the ids before it
 deletes, and `--json` lists them as `namespaces`.

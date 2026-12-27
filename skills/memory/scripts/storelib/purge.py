@@ -302,7 +302,9 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
     """What a purge of ``ids`` deletes and changes.
 
     Each id speaks for the namespace of its row. For a backup, ``claims`` says
-    what is known of the row that the store has, or had."""
+    what is known of the row that the store has, or had. It is None for the
+    store itself."""
+    in_backup = claims is not None
     claims = claims or {}
     requested = list(dict.fromkeys(ids))
     missing = [i for i in requested if conn.execute(
@@ -337,8 +339,10 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
                 break
             # Issue #710: a move (update --namespace, rekey) leaves the older
             # versions in the old namespace, so the namespace says nothing
-            # about lineage. A LIVE predecessor still means a damaged chain.
-            if cur != rid and not row["superseded_at"]:
+            # about lineage. A LIVE predecessor still means a damaged chain. A
+            # backup can be older than the end of a row that goes too.
+            if cur != rid and not row["superseded_at"] and not (
+                    in_backup and cur in requested):
                 raise RuntimeError(
                     "purge REFUSED: update_of predecessor %s is not a "
                     "superseded row in namespace %s - it is still live. Check "
@@ -462,7 +466,7 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
 
     return {
         "requested": requested,
-        "claims": claims,
+        "claims": claims if in_backup else None,
         "missing": missing,
         "chain": chain,
         "rows": rows,
