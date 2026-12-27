@@ -429,7 +429,7 @@ def test_kept_skills_are_read_once_and_not_printed_by_reconcile():
         assert set(json.loads(output.getvalue())) == {"retired", "preserved", "failed"}
 
 
-def test_a_replayed_add_or_capture_does_not_report():
+def test_a_replayed_add_or_capture_of_identical_content_does_not_report():
     for kind in ("add", "capture"):
         with _store() as store:
             (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
@@ -509,6 +509,50 @@ def test_a_replayed_add_leaves_an_old_store_without_procedure_tables():
         assert "procedure_retirement_error" not in receipt, receipt
         assert store.conn.execute(
             "SELECT count(*) FROM sqlite_master WHERE name LIKE 'procedure%'").fetchone()[0] == 0
+
+
+def test_a_replay_that_cannot_be_checked_does_not_stop_the_batch():
+    broken = patch.object(procedures, "source_had_procedure",
+                          side_effect=sqlite3.DatabaseError("malformed"))
+    for case in ("add-text", "mutation-target", "database"):
+        for edited in (True, False):
+            with _store() as store:
+                _memory(store.conn, store.root, "other", "an unrelated note", False)
+                if edited:
+                    (store.installed / "SKILL.md").write_text(
+                        "edited by the user", encoding="utf-8")
+                op = _stale_with_recorded_op(store, "success-one")
+                if case == "mutation-target":
+                    op["args"]["id_or_dep"] = "\ud800"
+                else:
+                    op = _changed_text_add(op, "\ud800" if case == "add-text" else "new text")
+                with broken if case == "database" else contextlib.nullcontext():
+                    replay, sibling = _apply(store, op, _op("supersede", "other"))
+                assert replay["status"] == "duplicate", (case, replay)
+                assert sibling["status"] == "committed", (case, sibling)
+                assert _is_superseded(store, "other")
+                # The recorded row is still reconciled; an unchecked add is silent.
+                assert store.installed.exists() == edited, case
+                assert ("procedure_retirement_error" in replay) == (
+                    edited and case == "mutation-target"), (case, replay)
+
+
+def test_a_replay_check_that_loses_the_transaction_stops_the_batch():
+    def lose(conn, *_args):
+        conn.rollback()
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with _store() as store:
+        _memory(store.conn, store.root, "other", "an unrelated note", False)
+        op = _changed_text_add(_stale_with_recorded_op(store, "success-one"))
+        with patch.object(procedures, "source_had_procedure", lose):
+            try:
+                _apply(store, _op("supersede", "other"), op)
+            except sqlite3.OperationalError:
+                pass
+            else:
+                raise AssertionError("receipts for a batch that was rolled back")
+        assert not _is_superseded(store, "other")
 
 
 def test_a_replay_needs_the_permission_of_a_first_application():

@@ -120,26 +120,6 @@ def _identical_content_row(conn, namespace: str, content: str):
     return row[0]
 
 
-def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
-    """Did this recorded add or capture fold into an existing procedure source?
-
-    The ledger does not record a fold. A procedure that cites the row and is at
-    least as old as the op proves it: a fresh add mints its row id, so nothing
-    cited it yet. The identical-content lane also answers with an existing row, but
-    it never runs the writer and changes nothing.
-    """
-    from storelib import procedures
-
-    if not isinstance(args, Mapping):
-        return False
-    if conn.execute(
-            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
-            (memory_id, _effective_namespace(args),
-             _scrub(str(args.get("content", ""))))).fetchone():
-        return False
-    return procedures.source_had_procedure(conn, memory_id, applied_at)
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -692,20 +672,28 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 if kind != "knowledge_link" and (
                         mutate_allowed(effective) if mutating
                         else not principal or effective is not None):
-                    target = None
-                    if mutating and isinstance(args, Mapping):
-                        target = _resolve_target(args, canonical)
-                        if target and not _namespace_allowed(
+                    target = recorded = None
+                    reports = mutating
+                    try:
+                        if row["canonical_id"] and _namespace_allowed(
                                 effective,
-                                _target_namespace(conn, target) or ""):
-                            target = None
-                    recorded = row["canonical_id"]
-                    if recorded and not _namespace_allowed(
-                            effective,
-                            _target_namespace(conn, recorded) or ""):
-                        recorded = None
-                    reports = mutating or (recorded and _add_changed_source(
-                        conn, args, recorded, row["applied_at"]))
+                                _target_namespace(conn, row["canonical_id"]) or ""):
+                            recorded = row["canonical_id"]
+                        if mutating:
+                            named = (_resolve_target(args, canonical)
+                                     if isinstance(args, Mapping) else None)
+                            if named and _namespace_allowed(
+                                    effective,
+                                    _target_namespace(conn, named) or ""):
+                                target = named
+                        elif recorded:
+                            reports = _add_changed_source(
+                                conn, args, recorded, row["applied_at"])
+                    except (UnicodeError, sqlite3.Error):
+                        # The op keeps its verdict and the batch goes on, unless
+                        # the error also ended the transaction.
+                        if not conn.in_transaction:
+                            raise
                     _source_changed(receipt if reports else None,
                                     target, recorded)
                 if row["canonical_id"]:
@@ -1085,6 +1073,27 @@ def _scrub(value: Optional[str]) -> str:
         return ""
     redacted, _count = redact_secret_like_text(value)
     return redacted
+
+
+def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
+    """Did this recorded add or capture fold into an existing procedure source?
+
+    The ledger does not record a fold. A procedure that cites the row and is at
+    least as old as the op proves it: a fresh add mints its row id, so nothing
+    cited it yet. The identical-content lane also answers with an existing row, but
+    it never runs the writer and changes nothing. Two later events can mislead
+    this check: an in-place rewrite of the row text, and a clock that steps back.
+    """
+    from storelib import procedures
+
+    if not isinstance(args, Mapping):
+        return False
+    if conn.execute(
+            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
+            (memory_id, _effective_namespace(args),
+             _scrub(str(args.get("content", ""))))).fetchone():
+        return False
+    return procedures.source_had_procedure(conn, memory_id, applied_at)
 
 
 def _resolve_target(args: Mapping[str, Any],
