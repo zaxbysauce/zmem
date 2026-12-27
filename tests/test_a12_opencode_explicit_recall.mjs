@@ -87,7 +87,10 @@ await check("global_limit 0 returns no user:global row", async () => {
     const out = await recall({ query: "mixed", limit: 2, global_limit: 0,
       namespace });
     assert.deepEqual(ids(out), ["p0", "p1"]);
-    assert.ok(!JSON.stringify(out).includes("user:global"), "global row left");
+    assert.ok(!JSON.stringify([out.results, out.rendered])
+      .includes("user:global"), "global row left");
+    assert.equal(out.reason, "ok");
+    assert.equal(out.global_rows_removed, 3);
     assert.deepEqual(out.candidate_ids, ["p0", "p1"]);
     assert.equal(out.injection_risk, 0, "counts a row that was not returned");
     assert.equal(out.omitted, 0);
@@ -111,7 +114,8 @@ await check("an explicit global_limit of 3 is a bound too", async () => {
   const query = "what changed";
   for (const namespace of [undefined, "*"]) {
     const three = await recall({ query, limit: 1, global_limit: 3, namespace });
-    assert.deepEqual(ids(three), ["p0", "g0", "g1", "g2"]);
+    // In all namespaces "limit" bounds the whole answer.
+    assert.deepEqual(ids(three), namespace ? ["p0"] : ["p0", "g0", "g1", "g2"]);
     const unset = await recall({ query, limit: 1, namespace });
     assert.deepEqual(ids(unset),
       ["p0", "g0", "g1", "g2", "g0-old1", "g0-old2"]);
@@ -129,6 +133,58 @@ await check("the default bounds return every hub row", async () => {
     ["p0", "p1", "p2", "p3", "p4", "g0", "g1", "g2"]);
   assert.equal(hubCalls()[0].arguments.limit, 5);
   assert.equal(out.global_limit_applied, undefined);
+  assert.equal(out.global_rows_removed, undefined);
+  assert.equal(out.message, undefined);
+});
+
+await check("an answer of removed rows only is not a no-match", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "only-global", global_limit: 0 });
+  assert.deepEqual(out.results, []);
+  assert.equal(out.reason, "global-limit");
+  assert.equal(out.global_rows_removed, 2);
+  assert.match(out.message, /^2 matching user:global rows/);
+  assert.doesNotMatch(out.message, /can be missing/);
+  assert.ok(!/"g[01]"/.test(JSON.stringify(out)), "id of a removed row");
+});
+
+await check("a removed card says that project rows can be missing",
+  async () => {
+    setHub("sqlite");
+    const out = await recall({ query: "card", global_limit: 0 });
+    assert.deepEqual(out.results, []);
+    assert.equal(out.reason, "global-limit");
+    assert.match(out.message, /Project rows .* can be missing/);
+    assert.ok(!JSON.stringify(out).includes("g-card"));
+    const kept = await recall({ query: "card", global_limit: 1 });
+    assert.deepEqual(ids(kept), ["g-card"]);
+    assert.equal(kept.message, undefined);
+  });
+
+await check("all namespaces: global rows on top do not hide project rows",
+  async () => {
+    setHub("sqlite");
+    const ask = (more) => recall({ query: "crowded", namespace: "*", ...more });
+    const none = await ask({ limit: 2, global_limit: 0 });
+    assert.deepEqual(ids(none), ["p0", "p1"]);
+    assert.equal(none.global_rows_removed, 10);
+    assert.match(none.message, /can be missing/);
+    assert.equal(hubCalls()[0].arguments.limit, 48);
+    assert.deepEqual(ids(await ask({ limit: 5, global_limit: 3 })),
+      ["g0", "g1", "g2", "p0", "p1"]);
+    assert.deepEqual(ids(await ask({ limit: 2 })), ["g0", "g1"]);
+    assert.equal(hubCalls()[2].arguments.limit, 2);
+  });
+
+await check("a kept row does not name a removed row", async () => {
+  setHub("sqlite");
+  const out = await recall({ query: "links", global_limit: 0 });
+  assert.deepEqual(ids(out), ["p0", "p1", "p2", "p3"]);
+  assert.ok(!JSON.stringify(out).includes("g0"), "id of a removed row");
+  assert.match(out.rendered, /\[CONTESTED LINK\]- .*\[p1\]/);
+  assert.match(out.rendered, /\[CONTESTED LINK: p0\]- .*\[p2\]/);
+  const all = await recall({ query: "links" });
+  assert.match(all.rendered, /\[CONTESTED LINK: g0\]- .*\[p1\]/);
 });
 
 await check("limit 0 returns no row and does not search", async () => {

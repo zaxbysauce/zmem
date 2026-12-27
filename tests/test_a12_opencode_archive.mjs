@@ -4,7 +4,7 @@
 // published BEFORE experimental.chat.system.transform runs.
 // Run: node tests/test_a12_opencode_archive.mjs
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -124,6 +124,9 @@ await check("an error at the end of a long output is still mined", async () => {
   assert.equal(found.length, 1);
 });
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN = pathToFileURL(
+  path.join(HERE, "..", "opencode-plugin", "index.mjs")).href;
 const mode = (p) => fs.statSync(p).mode & 0o777;
 const text = (p) => fs.readFileSync(p, "utf-8");
 const OLD = '{"turn_uuid":"old-turn","seq":0}\n';
@@ -190,12 +193,80 @@ await check("a nested host makes the inherited default path private", () =>
     // A nested host gets both variables from the process that set them; its
     // own copy of the module did not set them.
     process.env.ZMEM_DATA = path.dirname(path.dirname(folder));
-    const fresh = await import(pathToFileURL(path.join(
-      path.dirname(fileURLToPath(import.meta.url)), "..", "opencode-plugin",
-      "index.mjs")).href + "?nested");
+    const fresh = await import(PLUGIN + "?nested");
     assert.equal(fresh.appendTurn({ info: { id: "n1", sessionID: "old",
       role: "user" }, parts: [{ type: "text", text: "nested" }] }, "x"), true);
     assert.equal(mode(path.join(folder, "old.jsonl")), 0o600);
+  }));
+
+await check("another spelling of the default path is the default path", () =>
+  withDefaultArchive("own-spelled", async (folder, seedOld) => {
+    seedOld();
+    const old = path.join(folder, "old.jsonl");
+    const store = path.dirname(path.dirname(folder));
+    const { HOME, USERPROFILE } = process.env;
+    delete process.env.USERPROFILE;
+    process.env.HOME = scratch;
+    try {
+      const fresh = await import(PLUGIN + "?spelled");
+      for (const [i, [data, root]] of [
+        [store, folder + "/"],
+        [store, folder + "/../opencode"],
+        [store, path.relative(process.cwd(), folder)],
+        [store, "~/own-spelled/transcripts/opencode"],
+        ["~/own-spelled", folder],
+      ].entries()) {
+        fs.chmodSync(folder, 0o755);
+        fs.chmodSync(old, 0o644);
+        process.env.ZMEM_DATA = data;
+        process.env.ZMEM_OPENCODE_TRANSCRIPTS = root;
+        fresh.appendTurn({ info: { id: "sp" + i, sessionID: "old",
+          role: "user" }, parts: [] }, "x");
+        assert.ok(text(old).includes('"sp' + i + '"'), "not written: " + root);
+        assert.equal(mode(folder), 0o700, root);
+        assert.equal(mode(old), 0o600, root);
+      }
+    } finally {
+      process.env.HOME = HOME;
+      if (USERPROFILE !== undefined) process.env.USERPROFILE = USERPROFILE;
+    }
+  }));
+
+await check("a symlink in the default archive is not read either", () =>
+  withDefaultArchive("own-link-read", async (folder, seedOld) => {
+    seedOld();
+    const planted = path.join(scratch, "planted.jsonl");
+    fs.writeFileSync(planted, '{"turn_uuid":"m-seed","seq":41}\n');
+    const link = path.join(folder, "seed.jsonl");
+    fs.symlinkSync(planted, link);
+    await stderrOf(() => reply("seed", "first", []));
+    fs.unlinkSync(link);
+    await reply("seed", "second", []);
+    const [turn] = text(link).split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.equal(turn.blocks[0].text, "second");
+    assert.equal(turn.seq, 0, "the sequence came from the linked file");
+  }));
+
+await check("a FIFO in the default archive does not block the host", () =>
+  withDefaultArchive("own-fifo", async (folder, seedOld) => {
+    seedOld();
+    execFileSync("mkfifo", [path.join(folder, "fifo.jsonl")]);
+    // In a child with a deadline: a blocked open stops the whole process.
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      await import(${JSON.stringify(
+        pathToFileURL(path.join(HERE, "_a12_opencode_common.mjs")).href)});
+      delete process.env.ZMEM_OPENCODE_TRANSCRIPTS;
+      process.env.ZMEM_DATA = ${JSON.stringify(
+        path.dirname(path.dirname(folder)))};
+      const plugin = await import(${JSON.stringify(PLUGIN)});
+      console.log("wrote=" + plugin.appendTurn({ info: { id: "f1",
+        sessionID: "fifo", role: "user" }, parts: [] }, "x"));
+    `], { encoding: "utf-8", timeout: 20000, killSignal: "SIGKILL",
+      env: { ...process.env, TMPDIR: scratch } });
+    assert.equal(run.signal, null, "the host is blocked");
+    assert.match(run.stdout, /wrote=false/, run.stderr);
+    assert.match(run.stderr, /ZMEM_OPENCODE_TRANSCRIPTS/);
   }));
 
 await check("nothing is written through a symlink in the default archive",

@@ -70,6 +70,27 @@ async def _call(url, token, tool, arguments, **_kwargs):
                          for i in (1, 2)]
             return {"results": rows, "count": len(rows), "omitted": 0,
                     "injection_risk": 1}
+        glob = dict(_ROW, namespace="user:global")
+        shaped = {
+            "only-global": [dict(glob, id="g0"), dict(glob, id="g1")],
+            # The real hub drops the project rows that a selected card stands
+            # for (recall.py _suppress_card_source_rows).
+            "card": [dict(glob, id="g-card", type="entity_card",
+                          source_ref="card:e1")],
+            # Rows that came in through a link to g0, to p0 or replace g0.
+            "links": [dict(_ROW, id="p0"), dict(glob, id="g0"),
+                      dict(_ROW, id="p1", link_of="g0", contested_link=True),
+                      dict(_ROW, id="p2", link_of="p0", contested_link=True),
+                      dict(_ROW, id="p3", update_of="g0")],
+            # All namespaces share one ranked list that ``limit`` cuts.
+            "crowded": ([dict(glob, id="g%d" % i) for i in range(10)]
+                        + [dict(_ROW, id="p%d" % i) for i in range(5)]
+                        )[:max(1, min(arguments["limit"], 48))],
+        }
+        if query in shaped:
+            rows = shaped[query]
+            return {"results": rows, "count": len(rows), "omitted": 0,
+                    "injection_risk": 0}
         if not allowed:
             raise _Refusal("namespace_not_allowed")
         if query == "deadline":
