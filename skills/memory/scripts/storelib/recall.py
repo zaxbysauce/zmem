@@ -33,7 +33,8 @@ from storelib.entity import (
 from storelib.evidence import evidence_ids_for_memories_bounded
 from storelib.links import expand_recall_links, graph_seed_ids
 from storelib.recall_diagnostics import RecallDiagnostics
-from storelib.prepared_embedding import _LocalInferenceLease, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, _LocalInferenceLease,
+                                         VectorPreparationUnavailable)
 from storelib import beliefs as _beliefs
 from storelib import generation as _store_generation
 from storelib import recall_reuse as _reuse
@@ -8097,7 +8098,8 @@ def reembed_embeddings(
     try:
         ready = provider_ready(target if rebuild_all else active)
     except VectorPreparationUnavailable as exc:
-        print(f"[zmem] reembed preparation unavailable: {exc}; retry", file=sys.stderr)
+        hint = "" if isinstance(exc, EmbeddingLeaseDenied) else "; retry"
+        print(f"[zmem] reembed preparation unavailable: {exc}{hint}", file=sys.stderr)
         return 1
     if rebuild_all and not ready:
         print(
