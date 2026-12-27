@@ -436,7 +436,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   The adapter writes no turn, and prints one line on stderr for each turn, when
   the mount ignores the mode change, or when the folder or file is a symlink or
   has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
-  folder; the adapter does not change modes there.
+  folder; the adapter does not change modes there. A `~` at the start of that
+  variable now means the home folder, as in `mine-history`.
   An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
   and reports removed rows as `global_rows_removed`. `limit: 0` returns an empty
   answer with the reason `zero-limit` on a hub; with a local store it stops only
