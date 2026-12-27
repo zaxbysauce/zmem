@@ -241,7 +241,8 @@ def test_denied_flush_keeps_the_queue():
         entry = opqueue.enqueue("local", "capture", {
             "content": "kept", "namespace": NS, "type": "lesson"})
         result = opqueue.flush("local", _http())
-        assert result == {"ok": False, "reason": DENIED}, result
+        assert result == {"ok": False, "reason": DENIED,
+                          "expired_total": 0}, result
         assert [row["op_id"] for row in opqueue.pending("local")] == [
             entry["op_id"]]
 
