@@ -227,6 +227,118 @@ def test_a_usable_map_still_denies_finally_without_the_engine():
             assert _rows(hub.store) == 1
 
 
+def _write_dated(path, value, stamp):
+    """Two writes in one clock tick would have the same mtime."""
+    a12.write_map(path, value)
+    os.utime(path, (stamp, stamp))
+
+
+def _rewrite_during_load(auth, rewrite):
+    """Call ``rewrite`` once, after the hub has read the file."""
+    parse = auth._parse_principal_map
+
+    def rewrite_then_parse(raw, source):
+        auth._parse_principal_map = parse
+        rewrite()
+        return parse(raw, source)
+
+    auth._parse_principal_map = rewrite_then_parse
+
+
+def test_a_map_rewritten_while_the_hub_starts_does_not_deny_finally():
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        _write_dated(tokens, GOOD_MAP, 1_000_000_000)
+        client = {"ZMEM_DATA": str(Path(root) / "client")}
+        with a12.hub(root, str(tokens), prepare=lambda auth:
+                     _rewrite_during_load(auth, lambda: _write_dated(
+                         tokens, WIDER_MAP, 1_100_000_000))) as hub:
+            op_id = _queue_other(client)
+            with _reload_interval(hub, 3600):
+                answer = _flush(hub, client)
+            assert _queued(client, op_id)["status"] == "pending", _queued(
+                client, op_id)
+            assert answer == FLUSH_UNAVAILABLE, answer
+            with _reload_interval(hub, 0):
+                assert _flush(hub, client)["ok"] is True
+            assert _queued(client, op_id)["status"] == "committed"
+
+
+def test_a_revocation_during_a_load_is_not_missed():
+    """At the start of the hub and on a reload."""
+    revoked = {a12.TOKEN: a12.entry(revoked=True)}
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        _write_dated(tokens, GOOD_MAP, 1_000_000_000)
+        with a12.hub(root, str(tokens)) as hub, _reload_interval(hub, 0):
+            _rewrite_during_load(hub.auth, lambda: _write_dated(
+                tokens, revoked, 1_100_000_000))
+            loaded = hub.auth.load_principal_map(str(tokens))
+            assert loaded.lookup_token(a12.TOKEN) is not None
+            loaded.maybe_reload()
+            assert loaded.lookup_token(a12.TOKEN) is None, "after the start"
+
+            _write_dated(tokens, GOOD_MAP, 1_200_000_000)
+            _rewrite_during_load(hub.auth, lambda: _write_dated(
+                tokens, revoked, 1_300_000_000))
+            loaded.maybe_reload()
+            assert loaded.lookup_token(a12.TOKEN) is not None
+            loaded.maybe_reload()
+            assert loaded.lookup_token(a12.TOKEN) is None, "after a reload"
+
+
+def _check_one_log_line(hub, client, log, cause):
+    """The fault lasts. Each flush gets the refusal, and one line is logged."""
+    def lines():
+        return [line for line in log.getvalue().splitlines()
+                if "zmem_mcp_principal_map_unavailable" in line]
+
+    for _ in range(3):
+        assert _flush(hub, client) == FLUSH_UNAVAILABLE
+    assert len(lines()) == 1, log.getvalue()
+    assert cause in lines()[0], lines()
+    with patch.object(sys.modules["mcp_server"],
+                      "_MAP_UNAVAILABLE_LOG_INTERVAL_S", 0):
+        _flush(hub, client)
+    assert len(lines()) == 2, "the next interval gets a line"
+    for text in (a12.TOKEN, a12.PRINCIPAL, a12.NAMESPACE, OTHER, "a12-host",
+                 "a12 note", "a12-validator-text", "tokens.json"):
+        assert text not in "".join(lines()), text
+
+
+def test_the_hub_logs_a_lost_read_permission_once_per_interval():
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        client = {"ZMEM_DATA": str(Path(root) / "client")}
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), \
+                a12.hub(root, str(tokens)) as hub:
+            _queue_other(client)
+            with patch.object(hub.auth, "open", create=True,
+                              side_effect=PermissionError("a12-host")):
+                _check_one_log_line(hub, client, log, "PermissionError")
+
+
+def test_the_hub_logs_a_validator_that_is_damaged_after_the_start():
+    good = (a12.SCRIPTS_DIR / "fleet" / "principal_map.py").read_text(
+        encoding="utf-8")
+    for cause, damaged in (("SyntaxError", UNLOADABLE["truncated"]),
+                           ("LookupError", RAISES)):
+        with a12.scratch() as root:
+            home, scripts = _checkout(root, good)
+            tokens = Path(root) / "tokens.json"
+            a12.write_map(tokens, GOOD_MAP)
+            client = {"ZMEM_DATA": str(Path(root) / "client")}
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log), a12.hub(
+                    root, str(tokens), home=home) as hub:
+                (scripts / "fleet" / "principal_map.py").write_text(
+                    damaged, encoding="utf-8")
+                _queue_add(client, "a12 note with a damaged validator")
+                _check_one_log_line(hub, client, log, cause)
+
+
 def test_tilde_path():
     """#712 AC2: hub and engine expand ``~`` in the same way."""
     with a12.scratch() as root:
@@ -493,6 +605,8 @@ def _run(script, env, *args, stdin=""):
 
 
 def test_the_engine_refuses_the_batch_without_a_usable_validator():
+    causes = {"missing": "ModuleNotFoundError", "truncated": "SyntaxError",
+              "raises": "LookupError"}
     for state, validator in {**UNLOADABLE, "raises": RAISES}.items():
         with a12.scratch() as root:
             _home, scripts = _checkout(root, validator)
@@ -507,7 +621,8 @@ def test_the_engine_refuses_the_batch_without_a_usable_validator():
             assert "Traceback" not in result.stderr, (
                 state, result.stderr[-300:])
             assert result.returncode == 1, (state, result.returncode)
-            assert json.loads(result.stdout) == UNAVAILABLE, state
+            assert json.loads(result.stdout) == {
+                **UNAVAILABLE, "cause": causes[state]}, state
             assert "a12-validator-text" not in result.stderr, state
             assert _rows(store) == 0, state
 
@@ -602,7 +717,7 @@ def test_a_validator_that_raises_keeps_the_loaded_map_on_reload():
 def test_doctor_reports_an_unchecked_map_not_an_invalid_one():
     code = ("import json, doctor; print(json.dumps([doctor._check_mcp_token(), "
             "doctor._check_fleet_principal(('skip', '', {}))]))")
-    for state, validator in UNLOADABLE.items():
+    for state, validator in {**UNLOADABLE, "raises": RAISES}.items():
         with a12.scratch() as root:
             _home, scripts = _checkout(root, validator)
             tokens = Path(root) / "tokens.json"
@@ -615,7 +730,9 @@ def test_doctor_reports_an_unchecked_map_not_an_invalid_one():
                 assert check["status"] == "fail", (state, check)
                 assert "cannot be checked" in summary, (state, summary)
                 assert "the shared map validator" in summary, (state, summary)
-                for text in ("invalid", "exit 2", a12.TOKEN):
+                assert ("LookupError" in summary) == (state == "raises")
+                for text in ("invalid", "exit 2", a12.TOKEN,
+                             "a12-validator-text"):
                     assert text not in summary, (state, summary)
 
 

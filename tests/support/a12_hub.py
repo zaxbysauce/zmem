@@ -169,12 +169,13 @@ def _replaced(name):
 
 
 @contextlib.contextmanager
-def hub(root, tokens_file, *, postgres=None, home=REPO_ROOT):
+def hub(root, tokens_file, *, postgres=None, home=REPO_ROOT, prepare=None):
     """Serve the real hub tools over a scratch store below ``root``.
 
     ``os.environ`` belongs to the hub inside this block, so a client must get
     its own environment as an argument. ``tokens_file`` is the raw value of
     ``ZMEM_MCP_TOKENS_FILE``. ``home`` is the checkout that holds the engine.
+    ``prepare`` gets the ``auth`` module before the hub loads its map.
     """
     data = Path(root) / "hub-data"
     data.mkdir(parents=True, exist_ok=True)
@@ -194,6 +195,8 @@ def hub(root, tokens_file, *, postgres=None, home=REPO_ROOT):
         import auth
         import mcp_server
         from fleet import transport
+        if prepare is not None:
+            prepare(auth)
         state["server"] = mcp_server.build_server(
             host="127.0.0.1", port=0, use_tls=False, postgres=postgres)
         yield SimpleNamespace(
