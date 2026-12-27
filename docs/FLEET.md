@@ -445,13 +445,16 @@ only a replay. `procedure_retirement_error` means the change committed but an
 installed procedure built on it may still be active; `ops-flush --local`
 prints it, and a remote client keeps it in the entry's `receipt` in
 `queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
-on the hub). A replayed `add` or `capture` retries a pending retirement but
-does not report the result on the receipt. The queue routes do not show it
-either: the hub reads the store command's stderr only when it gets no receipts,
-and `ops-flush --local` prints stderr only when `apply-ops` exits non-zero. To
-see the outcome, run `store.py procedure reconcile --confirm` on the machine
-that holds the store (the hub for a remote client); it retries again and prints
-`retired`, `preserved` and `failed`. The value
+on the hub). A replay retries a pending retirement and reports the result in the
+same way, so a lost response does not hide it. There are two limits. A replayed
+`add` or `capture` reports only when it folded into a memory that already had a
+procedure; one that created its row, or that found identical content and changed
+nothing, stays silent. A replay from a principal that could not apply the op now
+(no `mutate` for a mutating kind, an unknown principal, or a memory outside its
+namespaces) gets `duplicate` and nothing else. To see every outcome, run
+`store.py procedure reconcile --confirm` on the machine that holds the store
+(the hub for a remote client); it retries again and prints `retired`,
+`preserved` and `failed`. The value
 `edited skill kept active: <name>` means a user edited that installed skill, so
 it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub

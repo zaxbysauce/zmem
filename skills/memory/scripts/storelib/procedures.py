@@ -1081,10 +1081,26 @@ def reconcile_memory_procedures(conn: sqlite3.Connection, memory_id: str) -> dic
     return _reconcile_each(conn, ids)
 
 
+def _has_procedure_source(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='procedure_source'"
+    ).fetchone() is not None
+
+
+def source_had_procedure(conn: sqlite3.Connection, memory_id: str, when: str) -> bool:
+    """Was a procedure citing this memory created at or before ``when``? Read only.
+
+    Compared to the second, without the UTC suffix: writers use Z or +00:00.
+    """
+    return _has_procedure_source(conn) and conn.execute(
+        "SELECT 1 FROM procedure_source s JOIN procedure p ON p.id=s.procedure_id "
+        "WHERE s.memory_id=? AND substr(p.created_at,1,19) <= substr(?,1,19) LIMIT 1",
+        (memory_id, when)).fetchone() is not None
+
+
 def reconcile_for_memory(conn: sqlite3.Connection, memory_id: str) -> dict[str, list[str]]:
     """Reconcile linked installs without creating procedure schema on old stores."""
-    present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='procedure_source'").fetchone()
-    if present is None:
+    if not _has_procedure_source(conn):
         return {"retired": [], "preserved": [], "failed": []}
     return reconcile_memory_procedures(conn, memory_id)
 

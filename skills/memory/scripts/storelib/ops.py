@@ -21,10 +21,11 @@ revision 2 in the trace):
 - The PK is checked FIRST: a replayed op_id returns its recorded verdict and
   changes no memory (frozen C2 pins the store bytes unchanged on the
   all-duplicate path). It may finish retiring a stale installed procedure
-  that the first delivery left behind (#726). Only a replayed mutating kind
-  reports the result on its receipt. A replayed add or capture does not, and
-  the queue routes discard the stderr line: ``procedure reconcile --confirm``
-  shows the outcome.
+  that the first delivery left behind (#726), and then reports the result on
+  its receipt like a first application. A replayed add or capture reports only
+  when it folded into a row that a procedure was already built on. A replay
+  that a first application would refuse (no ``mutate`` for a mutating kind, an
+  unknown principal) gets its recorded verdict and no reconcile.
 - Per-op SAVEPOINTs: a store refusal (capture policy, unknown target,
   already tombstoned, cross-namespace) is a per-op ``rejected`` receipt, never
   a batch abort.
@@ -117,6 +118,26 @@ def _identical_content_row(conn, namespace: str, content: str):
     if row is None:
         return None
     return row[0]
+
+
+def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
+    """Did this recorded add or capture fold into an existing procedure source?
+
+    The ledger does not record a fold. A procedure that cites the row and is at
+    least as old as the op proves it: a fresh add mints its row id, so nothing
+    cited it yet. The identical-content lane also answers with an existing row, but
+    it never runs the writer and changes nothing.
+    """
+    from storelib import procedures
+
+    if not isinstance(args, Mapping):
+        return False
+    if conn.execute(
+            "SELECT 1 FROM memory WHERE id=? AND namespace=? AND content=?",
+            (memory_id, _effective_namespace(args),
+             _scrub(str(args.get("content", ""))))).fetchone():
+        return False
+    return procedures.source_had_procedure(conn, memory_id, applied_at)
 
 
 def _now() -> str:
@@ -594,15 +615,16 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     canonical: dict[str, str] = {}
     committed_ids: set[str] = set()
     # Memory id to reconcile -> receipts that report on it (#726).
-    changed_sources: dict[str, list[dict[str, Any]]] = {}
+    changed_sources: dict[str, list[tuple[dict[str, Any], list[str]]]] = {}
 
     def _source_changed(receipt: Optional[dict[str, Any]],
                         *memory_ids: Any) -> None:
+        kept_names: list[str] = []  # one list per receipt, for all its memories
         for memory_id in set(memory_ids):
             if memory_id:
                 reporting = changed_sources.setdefault(memory_id, [])
                 if receipt is not None:
-                    reporting.append(receipt)
+                    reporting.append((receipt, kept_names))
 
     # The #172 observation gate is re-read by allowed_types() on every
     # call (~428 us); one read per batch is enough — a gate change still
@@ -645,7 +667,7 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             # scoped PER PRINCIPAL: one caller's op_id cannot pre-claim or
             # disclose another caller's canonical id (review PRR-016).
             row = conn.execute(
-                "SELECT status, canonical_id FROM applied_ops"
+                "SELECT status, canonical_id, applied_at FROM applied_ops"
                 " WHERE op_id=? AND principal=?",
                 (op_id, principal or "")).fetchone()
             if row is not None:
@@ -665,10 +687,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 # A replay changes no memory, but the first delivery may have
                 # stopped between commit and reconcile. Reconcile only retires
                 # stale installs, so running it again is safe.
-                if kind != "knowledge_link":
+                # It needs the permission that a first application needs.
+                mutating = kind in _MUTATING_KINDS
+                if kind != "knowledge_link" and (
+                        mutate_allowed(effective) if mutating
+                        else not principal or effective is not None):
                     target = None
-                    if (kind in _MUTATING_KINDS and isinstance(args, Mapping)
-                            and mutate_allowed(effective)):
+                    if mutating and isinstance(args, Mapping):
                         target = _resolve_target(args, canonical)
                         if target and not _namespace_allowed(
                                 effective,
@@ -679,11 +704,10 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                             effective,
                             _target_namespace(conn, recorded) or ""):
                         recorded = None
-                    # The ledger cannot tell a folding add from a fresh one,
-                    # so both reconcile, but neither reports.
-                    _source_changed(
-                        receipt if kind in _MUTATING_KINDS else None,
-                        target, recorded)
+                    reports = mutating or (recorded and _add_changed_source(
+                        conn, args, recorded, row["applied_at"]))
+                    _source_changed(receipt if reports else None,
+                                    target, recorded)
                 if row["canonical_id"]:
                     canonical[op_id] = row["canonical_id"]
                 committed_ids.add(op_id)
@@ -1025,8 +1049,6 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
     if own_transaction and changed_sources:
         from storelib import procedures
 
-        # One receipt can cover several memories (a fold), keyed by id().
-        kept_names: dict[int, list[str]] = {}
         for memory_id in sorted(changed_sources):
             kept: list[str] = []
             try:
@@ -1042,12 +1064,11 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 conn.rollback()
             # On the receipt, because the hub forwards only receipts; no
             # failure detail, because it names server paths.
-            for receipt in changed_sources[memory_id]:
+            for receipt, names in changed_sources[memory_id]:
                 if failed:
                     receipt["procedure_retirement_error"] = (
                         "procedure_retirement_incomplete")
                 elif kept:
-                    names = kept_names.setdefault(id(receipt), [])
                     names.extend(n for n in kept if n not in names)
                     if (receipt.get("procedure_retirement_error")
                             != "procedure_retirement_incomplete"):

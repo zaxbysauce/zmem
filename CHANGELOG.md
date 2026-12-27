@@ -426,7 +426,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - A queued `update`, `supersede` or `invalidate` now retires installed
   procedures built on the changed memory in the same batch, and reports
-  `procedure_retirement_error` on the receipt when it cannot (#726). The new
+  `procedure_retirement_error` on the receipt when it cannot (#726). A queued
+  `add` or `capture` that folds into such a memory reports it too. When the
+  first response is lost, the resent op retries the retirement and reports it
+  again, if its principal may still apply the op. The new
   read-only `writes-by-tag` command lists the memories that carry a tag and were
   created since a time (#727).
 
