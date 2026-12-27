@@ -23,6 +23,22 @@ class VectorPreparationUnavailable(RuntimeError):
     """Inference could not safely produce the requested vector; retry later."""
 
 
+class EmbeddingLeaseDenied(VectorPreparationUnavailable):
+    """The lease folder cannot be used; a retry cannot fix it."""
+
+    def __init__(self, path, cause):
+        super().__init__(f"embedding_lease_denied: fix {path} "
+                         f"({type(cause).__name__}: {cause})")
+        self.path, self.cause = path, cause
+
+
+# Besides PermissionError: read-only file system, not a folder, symlink loop.
+_PERMANENT_ERRNOS = (errno.EROFS, errno.ENOTDIR, errno.ELOOP)
+# Not ready, data error, device failure: a PermissionError in Python, but a
+# drive fault that can pass.
+_DEVICE_WINERRORS = (21, 23, 31)
+
+
 class StalePreparedEmbedding(ValueError):
     """The prepared vector no longer belongs to this content or profile."""
 
@@ -119,6 +135,13 @@ class _LocalInferenceLease:
                 runtime.__enter__()
             except OSError as exc:
                 if not _lock_busy(exc):
+                    # Checked after _lock_busy: Windows sharing and lock
+                    # violations are PermissionError too.
+                    if getattr(exc, "winerror", None) not in _DEVICE_WINERRORS and (
+                            isinstance(exc, PermissionError)
+                            or exc.errno in _PERMANENT_ERRNOS):
+                        refused = getattr(exc, "refused_path", path)
+                        raise EmbeddingLeaseDenied(refused, exc) from exc
                     raise VectorPreparationUnavailable("local inference lease unavailable") from exc
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

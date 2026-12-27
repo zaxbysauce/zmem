@@ -682,12 +682,13 @@ def _open_sidecar_lock(path: Path, timeout_s: float) -> int:
         # same fail-closed refusal as contention, so schema.migrate's
         # defer-and-retry contract covers it (schema.py catches only
         # RekeyKnowledgeBusy).
+        os.close(fd)
         raise RekeyKnowledgeBusy(
             "knowledge sidecar lock fatal error (%s): %r"
             % (exc.__class__.__name__, str(path))) from exc
     except BaseException:
-        # The descriptor is owned by THIS attempt: the busy refusal and a
-        # FATAL locking.LockError (REL-015) both release it.
+        # The descriptor is owned by THIS attempt: the busy refusal and any
+        # other failure release it (a FATAL LockError closes it above).
         os.close(fd)
         raise
     return fd
