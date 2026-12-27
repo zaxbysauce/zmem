@@ -100,10 +100,26 @@ await check("a positive global_limit caps the user:global rows", async () => {
   const one = await recall({ query: "mixed", limit: 2, global_limit: 1 });
   assert.deepEqual(ids(one), ["p0", "p1", "g0"]);
   assert.equal(one.injection_risk, 1);
-  // The hub never returns more than 3, so a higher bound is named.
+  // The hub matches at most 3, so a higher bound is named.
   const ten = await recall({ query: "mixed", limit: 1, global_limit: 10 });
   assert.deepEqual(ids(ten), ["p0", "g0", "g1", "g2"]);
   assert.equal(ten.global_limit_applied, 3);
+});
+
+await check("an explicit global_limit of 3 is a bound too", async () => {
+  setHub("sqlite");
+  const query = "what changed";
+  for (const namespace of [undefined, "*"]) {
+    const three = await recall({ query, limit: 1, global_limit: 3, namespace });
+    assert.deepEqual(ids(three), ["p0", "g0", "g1", "g2"]);
+    const unset = await recall({ query, limit: 1, namespace });
+    assert.deepEqual(ids(unset),
+      ["p0", "g0", "g1", "g2", "g0-old1", "g0-old2"]);
+  }
+  // More than 3 came back, so 3 was not the bound that applied.
+  const ten = await recall({ query, limit: 1, global_limit: 10 });
+  assert.equal(ten.count, 6);
+  assert.equal(ten.global_limit_applied, undefined);
 });
 
 await check("the default bounds return every hub row", async () => {

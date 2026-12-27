@@ -55,14 +55,19 @@ async def _call(url, token, tool, arguments, **_kwargs):
         if _MODE == "postgres":  # a PostgreSQL hub registers no recall tool
             raise RuntimeError("tool returned isError=True: Unknown tool")
         query = arguments.get("query")
-        if query == "mixed":
+        if query in ("mixed", "what changed"):
             # Like the real hub: at least one row of the asked namespace, then
-            # up to 3 user:global rows, whatever the client wants.
+            # up to 3 user:global rows, whatever the client wants. A change
+            # query also gets earlier versions of the rows it returns.
             rows = [dict(_ROW, id="p%d" % i)
                     for i in range(max(1, arguments["limit"]))]
             rows += [dict(_ROW, id="g%d" % i, namespace="user:global")
                      for i in range(3)]
             rows[-3]["prompt_injection_risk"] = True
+            if query == "what changed":
+                rows += [dict(_ROW, id="g0-old%d" % i, unfold_of="g0",
+                              unfold_hop=i, namespace="user:global")
+                         for i in (1, 2)]
             return {"results": rows, "count": len(rows), "omitted": 0,
                     "injection_risk": 1}
         if not allowed:

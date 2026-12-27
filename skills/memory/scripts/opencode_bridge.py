@@ -53,8 +53,8 @@ MCP_PREFETCH_GLOBAL_LIMIT = 3
 MCP_PREFETCH_BUDGET_TOKENS = 1500
 # The hub's recall tool silently caps ``limit`` here (50 less its link rows).
 MCP_RECALL_MAX_LIMIT = 48
-# It takes no ``global_limit``: it adds up to this many user:global rows to a
-# project search, always.
+# It takes no ``global_limit``: a project search always matches up to this many
+# user:global rows, and a change query adds earlier versions of them.
 MCP_RECALL_GLOBAL_LIMIT = 3
 GLOBAL_NAMESPACE = "user:global"
 # Recall failures where the hub certainly did not search.
@@ -196,8 +196,10 @@ def _prefetch_remote(*, query: str, namespace: str, session_id: str,
 
 
 def _recall_remote(*, query: str, namespace: str, limit: int,
-                   global_limit: int, budget_tokens: int) -> dict:
+                   global_limit: "int | None", budget_tokens: int) -> dict:
     """Answer an explicit OpenCode recall with the hub's ``recall`` tool.
+
+    ``global_limit`` None means that the caller set no bound.
 
     A search that did not run answers a named ``reason`` plus a ``message``,
     so it cannot be read as "nothing found". There is no fallback to
@@ -290,8 +292,10 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         out["skipped_rows"] = skipped
     if limit > MCP_RECALL_MAX_LIMIT:
         out["limit_applied"] = MCP_RECALL_MAX_LIMIT
-    if (global_limit > MCP_RECALL_GLOBAL_LIMIT
-            and namespace not in (GLOBAL_NAMESPACE, "*")):
+    if (global_limit is not None and global_limit > MCP_RECALL_GLOBAL_LIMIT
+            and namespace not in (GLOBAL_NAMESPACE, "*")
+            and sum(row["namespace"] == GLOBAL_NAMESPACE for row in usable)
+            <= MCP_RECALL_GLOBAL_LIMIT):
         out["global_limit_applied"] = MCP_RECALL_GLOBAL_LIMIT
     if rows:
         from storelib.recall import _format_fenced_recall
@@ -302,13 +306,14 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     return out
 
 
-def _cap_global_rows(rows: list, namespace: str, global_limit: int) -> list:
+def _cap_global_rows(rows: list, namespace: str,
+                     global_limit: "int | None") -> list:
     """Enforce ``global_limit`` on a hub answer; the hub cannot be told it.
 
-    The hub's own limit already is the default. In ``user:global`` itself the
-    rows are the main result, which ``limit`` bounds.
+    In ``user:global`` itself the rows are the main result, which ``limit``
+    bounds.
     """
-    if namespace == GLOBAL_NAMESPACE or global_limit == MCP_RECALL_GLOBAL_LIMIT:
+    if namespace == GLOBAL_NAMESPACE or global_limit is None:
         return rows
     kept = []
     left = global_limit
@@ -733,7 +738,8 @@ def run_request(request: dict) -> dict:
                 query=query,
                 namespace=namespace,
                 limit=limit,
-                global_limit=global_limit,
+                global_limit=(None if request.get("global_limit") in (None, "")
+                              else global_limit),
                 budget_tokens=budget,
             )
         elif mode is TransportMode.mcp:
