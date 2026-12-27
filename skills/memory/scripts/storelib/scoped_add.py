@@ -62,18 +62,31 @@ def neighbor_tags(tags, type_, row):
     return row["tags"]
 
 
-def sqlite_candidates(conn, namespace, *, include_expiry: bool = False):
-    """Read the transaction-local candidate shape on the standalone hub."""
+def sqlite_candidates(conn, namespace, *, include_expiry: bool = False,
+                      live_at: str | None = None):
+    """Read the transaction-local candidate shape on the standalone hub.
+
+    With ``live_at``, a state row whose deadline has passed is marked expired.
+    """
+    from storelib.write import deadline_passed
+
     expiry_projection = (
         ", EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring"
         if include_expiry else ""
     )
+    if live_at is not None:
+        expiry_projection += (
+            ", (SELECT inject_until FROM memory_expiry WHERE memory_id=memory.id) AS inject_until")
     for row in conn.execute(
         "SELECT rowid AS ordinal, id, content, embedding, source_ref, tags, type, "
         f"confidence, signal, taint, trust_score, ingestion_ts{expiry_projection} FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
+        if live_at is not None:
+            inject_until = record.pop("inject_until")
+            if record["type"] == "state":
+                record["expired"] = deadline_passed(inject_until, live_at)
         yield {"order": record.pop("ordinal"), "id": record.pop("id"),
                "content": record.pop("content"), "embedding": record.pop("embedding"),
                "projection": record}
@@ -134,7 +147,9 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
                 del linked[_VECTOR_LINK_LIMIT:]
-            if eligible_keeper and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
+            # An expired row that is only similar must not hide a live one (#720).
+            if (eligible_keeper and not candidate["projection"].get("expired")
+                    and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score)):
                 best.append((row, score))
                 best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
                 del best[2:]

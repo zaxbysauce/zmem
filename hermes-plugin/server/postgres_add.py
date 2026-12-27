@@ -135,6 +135,9 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         stored = None
         projection = {**plan["keeper_changes"], "taint": plan["keeper_taint"], "last_retrieved": now}
         row = plan["keeper"]
+        left_out = write.join_tags(row["tags"], tags)[1]
+        if left_out:
+            warnings.append(write.tags_truncated_warning(left_out, mid))
         sets = [_entity_set(mid, row["content"], projection.get("tags", row["tags"]),
                             namespace)]
         expires = embedding = space = None
