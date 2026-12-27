@@ -107,14 +107,22 @@ def receipt_status(conn):
             "legacy_count": _legacy_receipt_count(conn), "legacy_limit": MAX_LEGACY_RECEIPTS}
 
 
-def _reserve_legacy_slot(conn, op_id, active):
-    # A queue acknowledgement reserves space for its eventual legacy receipt.
-    # Ignore the operation being applied and do not count active receipts twice.
-    reserved = sum(
+def legacy_reserved(conn, active):
+    """Legacy slots that queued captures reserve for their eventual receipts.
+
+    Active operations that already have a receipt are not counted twice.
+    """
+    return sum(
         _event_ms(item) is None and conn.execute("SELECT 1 FROM meta WHERE key=?",
                                                 (_RECEIPT_PREFIX + item,)).fetchone() is None
-        for item in active if item != op_id
+        for item in active
     )
+
+
+def _reserve_legacy_slot(conn, op_id, active):
+    # A queue acknowledgement reserves space for its eventual legacy receipt.
+    # Ignore the operation being applied.
+    reserved = legacy_reserved(conn, (item for item in active if item != op_id))
     if _legacy_receipt_count(conn) + reserved >= MAX_LEGACY_RECEIPTS:
         raise AdmissionUnavailable("legacy capture receipt capacity reached")
 
