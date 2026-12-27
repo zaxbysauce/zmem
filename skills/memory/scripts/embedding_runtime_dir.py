@@ -49,8 +49,11 @@ class RuntimeDirectory:
             impl = _PosixDirectory(self.path, self.create, self.lock_existing)
         try:
             impl.open()
-        except BaseException:
+        except BaseException as exc:
             impl.close()
+            if isinstance(exc, OSError):
+                # The component that refused; it can be a parent of self.path.
+                exc.refused_path = str(getattr(impl, "current", self.path))
             raise
         self._impl = impl
         return self
@@ -139,11 +142,13 @@ class _PosixDirectory:
         import fcntl
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         parts = self.path.parts
+        self.current = Path(parts[0])
         current = os.open(parts[0], flags)
         self.dirs.append(current)
         self._check_ancestor(current)
         for i, part in enumerate(parts[1:]):
             last = i == len(parts[1:]) - 1
+            self.current = Path(*parts[:i + 2])
             if last and self.create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=current)
@@ -158,6 +163,7 @@ class _PosixDirectory:
             flags = os.O_RDWR | os.O_NOFOLLOW
             if self.create:
                 flags |= os.O_CREAT
+            self.current = self.path / _LOCK
             self.lock = os.open(_LOCK, flags, 0o600, dir_fd=current)
             self._check(self.lock, 0o600)
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -433,10 +439,10 @@ class _WindowsDirectory:
             raise OSError("UNC runtime directories are unsupported")
         if self.k.GetDriveTypeW(str(parts[0])) in (0, 1, 4):
             raise OSError("remote or unavailable runtime drive")
-        path = Path(parts[0])
+        path = self.current = Path(parts[0])
         self.handles.append(self._open(path, _READ_ATTRIBUTES, directory=True))
         for i, part in enumerate(parts[1:]):
-            path = path / part
+            path = self.current = path / part
             last = i == len(parts[1:]) - 1
             if last and self.create:
                 attrs = self._attributes()
@@ -448,6 +454,7 @@ class _WindowsDirectory:
             raise OSError("runtime directory cannot be a volume root")
         if self.create or self.lock_existing:
             disposition = _OPEN_ALWAYS if self.create else _OPEN_EXISTING
+            self.current = path / _LOCK
             self.lock = self._open(path / _LOCK, _GENERIC_READ | _GENERIC_WRITE | _READ_CONTROL,
                                    disposition, secure=True)
             class Overlapped(c.Structure):
