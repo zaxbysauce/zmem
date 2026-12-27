@@ -7489,9 +7489,12 @@ def main():
                 continue
             try:
                 rows.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
+
+    # Issue #730: what was read, reported once input has been read.
+    retain_yield: dict = {}
 
     def _retain_result(count: int, ok: bool, reason: str = "") -> None:
         """Emit the single stdout line both retention verbs return.
@@ -7503,7 +7506,8 @@ def main():
         """
         _retain_out('{"count":%d,"ok":%s%s}\n' % (
             count, "true" if ok else "false",
-            ',"reason":"%s"' % reason if reason else ""))
+            (',"reason":"%s"' % reason if reason else "")
+            + "".join(',"%s":%d' % item for item in retain_yield.items())))
 
     def _retain_now_ts() -> str:
         """Current UTC instant in the canonical ``...THH:MM:SSZ`` shape."""
@@ -7595,7 +7599,7 @@ def main():
             if stripped.startswith("{") or stripped.startswith("["):
                 try:
                     whole = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     whole = None
                 if isinstance(whole, list) and args.host in (
                         "hermes-provider", "hermes-compat"):
@@ -7616,6 +7620,9 @@ def main():
                     records = whole["messages"]
             if records is None:
                 records = _retain_jsonl(raw)
+                seen = sum(1 for line in raw.split("\n") if line.strip())
+            else:
+                seen = len(records)
             rows = normalize_host_payload(
                 records, host=args.host, session=args.session,
                 namespace=args.namespace)
@@ -7623,6 +7630,10 @@ def main():
                 json.dumps(row, separators=(",", ":"),
                            ensure_ascii=False) + "\n" for row in rows)
             _retain_out(payload_out)
+            if seen and not rows:
+                _retain_err(
+                    "[zmem] retain: warning: no turns read from %d %s "
+                    "record(s)\n" % (seen, args.host))
         except SystemExit:
             raise
         except Exception:
@@ -7650,9 +7661,16 @@ def main():
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
-            if not any(is_evidence_row(row) for row in rows):
+            lines = sum(1 for line in raw.split("\n") if line.strip())
+            turns = sum(1 for row in rows if is_evidence_row(row))
+            retain_yield.update(files_seen=int(lines > 0), turns_parsed=turns,
+                                lines_skipped=lines - turns)
+            if not turns:
                 # Issue #718: "nothing could be read" is not "nothing found".
-                _retain_err("[zmem] retain: no readable records\n")
+                if lines:
+                    _retain_err(
+                        "[zmem] retain: warning: no turns read from the %s "
+                        "input\n" % args.host)
                 _retain_result(0, True, "no_readable_records")
                 sys.exit(0)
             candidates = extract_candidates(rows)

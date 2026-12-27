@@ -559,6 +559,12 @@ def _retain_compatibility_payload(
             sys.stderr.write("[zmem] retain: adapter: %s\n" % (
                 (adapt.stderr or "").strip()[:200] or "child failed"))
             return
+        detail = [line.strip() for line in (adapt.stderr or "").splitlines()
+                  if line.strip()]
+        if detail:
+            first = next((line for line in detail
+                          if "retain: warning:" in line), detail[0])
+            sys.stderr.write("[zmem] retain: adapter: %s\n" % first[:200])
         retain = subprocess.run(
             [sys.executable, str(store_py), "retain", "--input", "-",
              "--namespace", namespace, "--session", session_id,

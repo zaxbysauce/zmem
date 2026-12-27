@@ -424,6 +424,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- `mine-history` now finds project folders for paths with a dot, underscore
+  or space (#728). For the Claude Code source, runs one after the other offer
+  every correction once across `--limit`, a full queue and half-written lines,
+  and count error patterns across runs (#729). When runs overlap, an item can
+  be offered more than once, also by a later run, and an error count can be too
+  high or too low. A checkpoint that cannot be read skips its transcript, with
+  exit code 2. Like `retain`, `mine-history` reports `files_seen`,
+  `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
+  (#730).
+
 - A queued `update`, `supersede` or `invalidate` now retires installed
   procedures built on the changed memory in the same batch, and reports
   `procedure_retirement_error` on the receipt when it cannot (#726). A queued
