@@ -300,6 +300,20 @@ def test_an_installed_plugin_that_is_off_only_by_default(tmp_path, new):
     assert _check(tmp_path, state, plugins=plugins)["status"] == "pass"
 
 
+def test_an_installed_plugin_with_an_invalid_setting_is_not_off(tmp_path):
+    _cache(tmp_path, "new")
+    plugins = {"zmem@old": ON, "zmem@new": {"enabled": "false"}}
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins=plugins)
+    assert check["status"] == "warn", check
+    assert "(plugins to approve or enable: zmem@new)" in check["summary"], check
+
+
+def test_an_empty_cache_folder_is_not_an_installed_plugin(tmp_path):
+    (tmp_path / ".codex" / "plugins" / "cache" / "left" / "zmem").mkdir(parents=True)
+    check = _check(tmp_path, _all(OLD_SOURCE), plugins={"zmem@old": ON})
+    assert check["status"] == "pass", check
+
+
 def test_each_plugin_is_named_with_its_own_advice(tmp_path):
     _cache(tmp_path, "left")
     check = _check(tmp_path, {}, plugins={"zmem@old": ON})

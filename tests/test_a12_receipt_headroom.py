@@ -251,8 +251,9 @@ def test_a_queue_that_was_never_ready_holds_nothing(tmp_path):
     assert check["status"] == "pass", check
 
 
-@pytest.mark.parametrize("stored,queued,refused", [(8, 0, False), (10, 0, True),
-                                                   (7, 3, True)])
+@pytest.mark.parametrize("stored,queued,refused", [(8, 0, False), (7, 2, False),
+                                                   (10, 0, True), (7, 3, True),
+                                                   (8, 3, True)])
 def test_the_warning_says_when_captures_are_refused(tmp_path, small_limit,
                                                     stored, queued, refused):
     ids = _legacy_ids(stored + queued)
