@@ -234,7 +234,11 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     client = transport.McpHttp(
         url=url, executor=transport.DeadlineExecutor(), token=None,
         call_fn=call, deadline_s=transport.resolve_deadline_s())
-    payload = client.recall(query, namespace=namespace, limit=limit)
+    # A search of all namespaces has one ranked list. Ask for the most rows, so
+    # that the global rows which are removed below do not hide project rows.
+    all_capped = namespace == "*" and global_limit is not None
+    payload = client.recall(query, namespace=namespace, limit=(
+        MCP_RECALL_MAX_LIMIT if all_capped else limit))
     rows = payload.get("results")
     if payload.get("ok") is False or not isinstance(rows, list):
         reason = (transport._knowledge_refusal_code(failures[-1])
@@ -260,10 +264,14 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     # ``budget_tokens``. This is the only budget pass on this path.
     from storelib.inject import apply_token_budget, budget_note
 
+    # ``omitted`` and ``arms`` are totals of the hub: they can count rows that
+    # are removed here.
     injection_risk = payload.get("injection_risk") or 0
-    capped = _cap_global_rows(rows, namespace, global_limit)
-    if len(capped) != len(rows):  # do not count a row that was not asked for
-        rows = capped
+    received = len(rows)
+    rows, removed = _cap_global_rows(rows, namespace, global_limit)
+    if all_capped:
+        rows = rows[:limit]
+    if len(rows) != received:  # do not count a row that is not returned
         injection_risk = sum(1 for row in rows if isinstance(row, dict)
                              and row.get("prompt_injection_risk"))
     usable = [row for row in rows if _usable_row(row)]
@@ -271,13 +279,16 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
     if skipped and not usable:
         out = _recall_failure("rows-unreadable", budget_tokens)
         out["skipped_rows"] = skipped
+        if removed:
+            out["global_rows_removed"] = len(removed)
         return out
     rows, tokens_used, dropped, stats = apply_token_budget(
         usable, budget_tokens, with_stats=True, legacy_injection_wire=False)
     omitted = (payload.get("omitted") or 0) + dropped
     out = empty_envelope(
-        "ok" if rows else "all-omitted" if omitted else "no-match",
-        budget_tokens)
+        "ok" if rows else "all-omitted" if dropped
+        else "global-limit" if removed
+        else "all-omitted" if omitted else "no-match", budget_tokens)
     out.update(
         results=rows, count=len(rows), omitted=omitted,
         candidate_ids=[row.get("id") for row in rows],
@@ -288,6 +299,18 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
         excluded=payload.get("excluded") or [],
         arms=payload.get("arms") or {},
         injection_risk=injection_risk)
+    if removed:
+        out["global_rows_removed"] = len(removed)
+        # The hub leaves out the project rows that an entity card stands for,
+        # and in a search of all namespaces its list can end before them.
+        missing = namespace == "*" or any(
+            row.get("type") == "entity_card" for row in removed)
+        if missing or not rows:
+            out["message"] = (
+                "%d matching user:global rows were removed (global_limit)."
+                % len(removed)
+                + (" Project rows that also match can be missing from this "
+                   "answer." if missing else ""))
     if skipped:
         out["skipped_rows"] = skipped
     if limit > MCP_RECALL_MAX_LIMIT:
@@ -307,23 +330,32 @@ def _recall_remote(*, query: str, namespace: str, limit: int,
 
 
 def _cap_global_rows(rows: list, namespace: str,
-                     global_limit: "int | None") -> list:
+                     global_limit: "int | None") -> "tuple[list, list]":
     """Enforce ``global_limit`` on a hub answer; the hub cannot be told it.
 
-    In ``user:global`` itself the rows are the main result, which ``limit``
-    bounds.
+    Returns (kept, removed). In ``user:global`` itself the rows are the main
+    result, which ``limit`` bounds. A kept row loses a reference to a removed
+    row; a contested row keeps its marker without the id.
     """
     if namespace == GLOBAL_NAMESPACE or global_limit is None:
-        return rows
-    kept = []
+        return rows, []
+    kept: list = []
+    removed: list = []
     left = global_limit
     for row in rows:
         if isinstance(row, dict) and row.get("namespace") == GLOBAL_NAMESPACE:
             if left < 1:
+                removed.append(row)
                 continue
             left -= 1
         kept.append(row)
-    return kept
+    gone = {row["id"] for row in removed if isinstance(row.get("id"), str)}
+    for i, row in enumerate(kept):
+        if isinstance(row, dict):
+            kept[i] = {key: value for key, value in row.items() if not (
+                key in ("link_of", "update_of") and isinstance(value, str)
+                and value in gone)}
+    return kept, removed
 
 
 def _recall_failure(reason: str, budget_tokens: int) -> dict:

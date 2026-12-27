@@ -430,9 +430,17 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   delivery reservation of #723 AC2 is not part of this change.
   Visible changes on Linux and macOS: the default archive folder becomes 0700
   and a session file 0600 at the next write, also when an earlier version made
-  them. The adapter writes no turn, and prints the cause on stderr, when it
-  cannot do this, or when the folder or file is a symlink or has another owner.
-  Any other path set with `ZMEM_OPENCODE_TRANSCRIPTS` is not changed.
+  them. Files stay as they were until the first write after the upgrade. Other
+  accounts (for example a backup or service user) lose access to this folder; a
+  program that already had a file open keeps its read access until it closes it.
+  The adapter writes no turn, and prints one line on stderr for each turn, when
+  the mount ignores the mode change, or when the folder or file is a symlink or
+  has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
+  folder; the adapter does not change modes there.
+  An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
+  and reports removed rows as `global_rows_removed`. `limit: 0` returns an empty
+  answer with the reason `zero-limit` on a hub; with a local store it stops only
+  the project rows.
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and

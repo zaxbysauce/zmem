@@ -578,23 +578,30 @@ function defaultTranscriptRoot() {
 // (store.py mine-history --source opencode globs <dir>/*.jsonl); a path
 // ending in .jsonl is honored as a direct FILE override for test callers.
 function transcriptRoot() {
-  return process.env.ZMEM_OPENCODE_TRANSCRIPTS || defaultTranscriptRoot();
+  return expandHome(process.env.ZMEM_OPENCODE_TRANSCRIPTS
+    || defaultTranscriptRoot());
 }
 
 // True for the default folder, which only this plugin writes. The plugin
 // entry exports the variable, so a nested host inherits the default as a set
-// value: compare the path, not only what this module filled in.
+// value: compare the path, not only what this module filled in. A symlink to
+// the folder, or another letter case on macOS, does not count as the default.
 function usesOwnTranscriptRoot() {
-  const root = transcriptRoot();
-  return root === ownTranscriptRoot || root === defaultTranscriptRoot();
+  const root = path.resolve(transcriptRoot());
+  return [ownTranscriptRoot, defaultTranscriptRoot()].some(
+    (own) => own && path.resolve(expandHome(own)) === root);
 }
 
-// POSIX: opens a session file of the default archive for append and makes the
-// folder 0700 and the file 0600, because an earlier version left them open to
-// other users. It checks and changes the open descriptors, never a path, so a
-// symlink is refused, not followed. Throws before any text is written.
+// POSIX: opens a session file of the default archive to read and append, and
+// makes the folder 0700 and the file 0600, because an earlier version left
+// them open to other users. Throws before anything is read or written.
+// Type, owner and mode are checked and changed on the open descriptors, and
+// O_NOFOLLOW refuses a symlink as the LAST path component: the folder itself
+// and the file itself. Not covered: a symlink higher in the path, a folder
+// that its owner replaces between the two opens, and a reader that opened the
+// file before it became private.
 function openOwnArchive(target) {
-  const { O_RDONLY, O_WRONLY, O_APPEND, O_CREAT, O_DIRECTORY, O_NOFOLLOW,
+  const { O_RDONLY, O_RDWR, O_APPEND, O_CREAT, O_DIRECTORY, O_NOFOLLOW,
     O_NONBLOCK } = fs.constants;
   const openPrivate = (file, flags, mode, isRightType) => {
     const fd = fs.openSync(file, flags | O_NOFOLLOW | O_NONBLOCK, mode);
@@ -617,7 +624,7 @@ function openOwnArchive(target) {
   try {
     fs.closeSync(openPrivate(path.dirname(target), O_RDONLY | O_DIRECTORY,
       0o700, (stat) => stat.isDirectory()));
-    return openPrivate(target, O_WRONLY | O_APPEND | O_CREAT, 0o600,
+    return openPrivate(target, O_RDWR | O_APPEND | O_CREAT, 0o600,
       (stat) => stat.isFile());
   } catch (exc) {
     throw new Error("the default archive must be a real folder and file that "
@@ -633,13 +640,13 @@ function transcriptFileFor(sessionId) {
   return path.join(root, safe + ".jsonl");
 }
 
-function readMaxSeq(target) {
+function readMaxSeq(source) { // a path or an open descriptor
   // Persisted capture state across reloads: the seq counter AND the seen
   // turn_uuid set are recovered from the transcript file itself (review
   // R10 — the old code recovered seq but not uuids, so a replayed event
   // after reload appended a duplicate turn).
   try {
-    const raw = fs.readFileSync(target, "utf-8");
+    const raw = fs.readFileSync(source, "utf-8");
     const lines = raw.split("\n").filter((l) => l.trim());
     let maxSeq = -1;
     for (const line of lines) {
@@ -824,20 +831,29 @@ export function _redactCaptureTextForTests(text) {
 }
 
 export function appendTurn(message, sourcePath) {
+  let fd = null;
   try {
     // Capture kill switch (review R6/UR-3 — deepseek ZMEM_CAPTURE parity):
     // production default is ON; "0" disables transcript capture entirely.
     if ((process.env.ZMEM_CAPTURE || "") === "0") return false;
     const info = (message && message.info) || {};
     const turnUuid = info.id || "";
+    if (!turnUuid || finalizedTurns.has(turnUuid)) return false;
     // Hydrate FIRST (review round-2 F2): on reload the first appendTurn
     // for a file may itself be a REPLAYED turn — the id check must run
     // after readMaxSeq has recovered the seen-uuid set from the transcript.
     const target = transcriptFileFor(info.sessionID || info.session_id);
-    if (!seqCounters.has(target)) {
-      seqCounters.set(target, readMaxSeq(target));
+    // The default archive is opened and checked before it is read. A path the
+    // user chose is left to the user. Windows has no mode bits: there the ACL
+    // of the parent folder applies, and nothing checks it.
+    if (process.platform !== "win32" && usesOwnTranscriptRoot()) {
+      fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+      fd = openOwnArchive(target);
     }
-    if (!turnUuid || finalizedTurns.has(turnUuid)) return false; // exactly once
+    if (!seqCounters.has(target)) {
+      seqCounters.set(target, readMaxSeq(fd === null ? target : fd));
+    }
+    if (finalizedTurns.has(turnUuid)) return false; // exactly once
     const seq = seqCounters.get(target) + 1;
     const turn = normalizeOpenCodeMessage(message, sourcePath, seq);
     // Redact BEFORE persistence (round-3 G3): the shapes redactCaptureText
@@ -856,21 +872,8 @@ export function appendTurn(message, sourcePath) {
     });
     if (redactions) turn.secret_warning = true;
     const line = JSON.stringify(turn) + "\n";
-    // A path the user chose is left to the user. Windows has no mode bits:
-    // there the ACL of the parent folder applies, and nothing checks it.
-    const own = process.platform !== "win32" && usesOwnTranscriptRoot();
-    fs.mkdirSync(path.dirname(target),
-      { recursive: true, ...(own && { mode: 0o700 }) });
-    if (own) {
-      const fd = openOwnArchive(target);
-      try {
-        fs.appendFileSync(fd, line, "utf-8");
-      } finally {
-        fs.closeSync(fd);
-      }
-    } else {
-      fs.appendFileSync(target, line, "utf-8");
-    }
+    if (fd === null) fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.appendFileSync(fd === null ? target : fd, line, "utf-8");
     seqCounters.set(target, seq);
     finalizedTurns.add(turnUuid);
     return true;
@@ -883,6 +886,10 @@ export function appendTurn(message, sourcePath) {
         "[zmem-opencode] transcript append skipped: " + String(exc) + "\n");
     } catch { /* best-effort */ }
     return false;
+  } finally {
+    try {
+      if (fd !== null) fs.closeSync(fd);
+    } catch { /* the turn is written or refused already */ }
   }
 }
 
@@ -1319,7 +1326,10 @@ export default async function zmemPlugin(input, options = {}) {
             .describe("optional namespace override"),
           session_id: z.string().optional()
             .describe("optional session id override"),
-          limit: z.number().int().min(0).max(50).optional().describe("rows (default 5)"),
+          limit: z.number().int().min(0).max(50).optional()
+            .describe("rows (default 5); 0 stops only the project rows with a "
+              + "local store, and returns an empty answer (reason zero-limit) "
+              + "with a hub"),
           global_limit: z.number().int().min(0).max(50).optional()
             .describe("user:global rows (default 3)"),
           budget_tokens: z.number().int().min(1).max(6000).optional()
