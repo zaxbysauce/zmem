@@ -208,8 +208,9 @@ rest. That is usually alphabetical, so it does not show which tag is older; an
 import of a larger row keeps its alphabetically first ordinary tags. A
 stderr line, and `tags_truncated` in the `warnings` of `--json`, give the
 number left out, also when a marker of the capture policy took the place.
-One exception remains: `import-store.py` bounds a row only when the import changes
-its text or tags, and copies any other row as it is, also when its tags are longer.
+Two imports can still copy longer tags. `import-store.py` bounds a row only when
+the import changes its text or tags, and copies any other row as it is.
+`import-dataset` copies the tags of every row as they are.
 
 An `apply-ops` receipt can have `warning_codes`: `tags_truncated` when tags were
 left out, and `expiry_not_applied` when an active row kept its own expiry. The
