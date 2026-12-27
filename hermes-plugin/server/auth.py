@@ -921,14 +921,14 @@ class PrincipalMap:
 
     _BY_ID = "__by_id__"
 
-    def __init__(self, path, entries) -> None:
+    def __init__(self, path, entries, mtime) -> None:
+        """``mtime`` is the one of the opened file that ``entries`` came from.
+
+        A second look at the path could see a later rewrite, and the map would
+        then never load it.
+        """
         self._path = path
-        self._entries = entries
-        try:
-            self._mtime = os.stat(path).st_mtime_ns
-        except OSError:
-            self._mtime = None
-        self._last_check = time.monotonic()
+        self._swap(entries, mtime)
 
     @property
     def path(self):
@@ -1045,27 +1045,30 @@ class PrincipalMap:
             sys.stderr.flush()
             sys.stdout.flush()
             os._exit(2)
-        if self._mtime is not None and mtime == self._mtime:
+        if mtime == self._mtime:
             return
         self.force_reload()
 
-    def matches_file(self) -> bool:
-        """True when the file on disk is the one that this map was loaded from.
+    def file_problem(self) -> Optional[str]:
+        """Why the file on disk is not the one this map was loaded from.
 
-        A final denial needs this (issue #712): while the file is damaged,
-        gone, or not loaded yet, the loaded map may be out of date. Nothing is
-        read or parsed. ``_mtime`` keeps the loaded generation when a reload
-        fails, so a failed reload and a change that no reload has seen yet both
-        differ from it. The file is opened, because a lost read permission does
-        not change the mtime.
+        None when it is. A final denial needs that (issue #712): while the file
+        is damaged, gone, or not loaded yet, the loaded map may be out of date.
+        Nothing is read or parsed. ``_mtime`` keeps the loaded generation when
+        a reload fails, so a failed reload and a change that no reload has seen
+        yet both differ from it. The file is opened, because a lost read
+        permission does not change the mtime. The answer is fixed text, with at
+        most the name of an exception class.
         """
         try:
             if not _stat.S_ISREG(os.stat(self._path).st_mode):
-                return False  # opening a pipe could block
+                return "the map is not a regular file"  # a pipe could block
             with open(self._path, "rb") as handle:
-                return os.fstat(handle.fileno()).st_mtime_ns == self._mtime
-        except OSError:
-            return False
+                if os.fstat(handle.fileno()).st_mtime_ns != self._mtime:
+                    return "the map changed and is not loaded"
+        except OSError as exc:
+            return f"the map cannot be opened ({type(exc).__name__})"
+        return None
 
     def lookup_token(self, token: str) -> Optional[Principal]:
         """Resolve a presented token to its principal (or None)."""
@@ -1123,7 +1126,7 @@ def load_principal_map(path: Optional[str] = None) -> PrincipalMap:
         _fail_map(f"ZMEM_MCP_TOKENS_FILE ({tok_file}) is over-permissive: "
                   f"{problem}")
     try:
-        raw, _mtime = _open_map_checked(p)
+        raw, mtime = _open_map_checked(p)
     except MapPermissionRefused as exc:
         # exc.message already names the file and shape; no double prefix.
         _fail_map(getattr(exc, "message", str(exc)))
@@ -1135,7 +1138,7 @@ def load_principal_map(path: Optional[str] = None) -> PrincipalMap:
             "zmem-mcp: zmem_mcp_principal_map_validator_missing the shared map "
             f"validator {_PRINCIPAL_MAP_REL.as_posix()} was not loaded; the "
             "hub uses its own rules" + chr(10))
-    return PrincipalMap(p, entries)
+    return PrincipalMap(p, entries, mtime)
 
 
 class MapTokenVerifier(TokenVerifier):

@@ -738,8 +738,11 @@ def _cmd_apply_ops(conn, args) -> int:
             print("[zmem] apply-ops: the principal map is not usable now;"
                   " nothing was applied, retry later", file=_sys.stderr)
             if args.json:
-                print(_json.dumps({"ok": False, "reason": exc.reason,
-                                   "retryable": True}))
+                refusal = {"ok": False, "reason": exc.reason,
+                           "retryable": True}
+                if exc.__cause__ is not None:  # for the log of the hub
+                    refusal["cause"] = type(exc.__cause__).__name__
+                print(_json.dumps(refusal))
             return 1
     if len(parsed) > 256:
         print("[zmem] apply-ops: batch exceeds the 256-op limit",

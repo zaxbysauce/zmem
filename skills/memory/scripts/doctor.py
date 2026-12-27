@@ -99,6 +99,14 @@ except Exception:  # noqa: BLE001 - a damaged file must not stop doctor
     _fleet_principal_map_problems = None  # type: ignore[assignment]
 
 
+def _fleet_map_check_failed(exc: Exception) -> str:
+    """Only the class name: the text of the exception can quote the map."""
+    return ("cannot be checked: the shared map validator "
+            f"fleet/principal_map.py failed ({type(exc).__name__}). The hub "
+            "and the write engine of this install refuse the map. Restore the "
+            "file.")
+
+
 try:
     import host_registry
 except ImportError:
@@ -1736,6 +1744,12 @@ def _check_mcp_token() -> dict:
                 mode="principal-map",
                 source="ZMEM_MCP_TOKENS_FILE",
             )
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) "
+                + _fleet_map_check_failed(exc),
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         # An all-revoked map authenticates nobody (MapTokenVerifier refuses
         # every token) — report warn, never pass (swarm-pr-review PRR-001).
         all_revoked = bool(principal_count) and revoked == principal_count
@@ -6603,6 +6617,12 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
                 "fleet-principal", "fail",
                 f"ZMEM_MCP_TOKENS_FILE ({str(path)}) cannot be validated: "
                 f"{exc}",
+                principal_count=0)
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) "
+                + _fleet_map_check_failed(exc),
                 principal_count=0)
         if problems:
             return _check("fleet-principal", "fail",

@@ -471,25 +471,38 @@ The engine reads `ZMEM_MCP_TOKENS_FILE` again for each batch of a mapped
 principal (issue #712). When the file is missing, unreadable, or one that the
 hub would refuse to load, the engine refuses the whole batch before it applies
 an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
-retryable: true}` and the client keeps every op pending. Reads continue with
-the hub's previous map, but the hub does not deny an op finally with it. Before
-the hub sends a `namespace_not_allowed` receipt (issue #702), it checks that the
-file can be opened and has the modification time of the map that it loaded. If
-not, it answers `principal_map_unavailable` for the whole batch. This covers a
-failed reload, a missing file, and a new valid file that the hub has not loaded
-yet. The hub checks for a new file at most once per second, on a request. The check
-does not read the file, so a change that keeps the modification time is not seen
-until a SIGHUP or a restart. A loaded map that matches the file stays the
-authority: an op outside the scope, and every op of an unknown or revoked
-principal, gets a final `rejected` receipt. A leading `~`
-in the path means the hub account's home directory, for hub and engine.
-Hub, engine and doctor check the map with `fleet/principal_map.py` of the
-checkout. When that file is missing or damaged, the engine refuses each batch
-as `principal_map_unavailable`, doctor fails the map checks as "cannot be
+retryable: true}`, and the client keeps every op pending until the queue age
+limit (`ZMEM_OPQUEUE_MAX_AGE_DAYS`, 7 days by default). A later enqueue moves
+older pending ops to the expired journal (see "Op-queue loss visibility"
+below). The hub logs `zmem_mcp_principal_map_unavailable` with the kind of
+fault, at most once per minute.
+
+Reads continue with the hub's previous map, but the hub does not deny an op
+finally with it. Before the hub sends a `namespace_not_allowed` receipt (issue
+#702), it checks that the file can be opened and has the modification time of
+the map that it loaded. If not, it answers `principal_map_unavailable` for the
+whole batch. This covers a failed reload, a missing file, and a new valid file
+that the hub has not loaded yet. The hub checks for a new file at most once per
+second, on a request. The check does not read the file, so a change that keeps
+the modification time is not seen until a SIGHUP or a restart. When the loaded
+map matches the file, an op outside the scope gets its final `rejected` receipt.
+
+The hub does not accept the token of an unknown or revoked principal (HTTP
+401). When a reload removes or revokes a principal after its token was
+accepted, the hub answers `capability_denied` for the whole batch. Neither
+answer has receipts, so the ops stay pending as above. Only the engine gives
+such a principal a final `rejected` receipt for each op: on direct use of
+`apply-ops --principal`, and in the short time before the hub has loaded a map
+that removes or revokes the principal.
+
+A leading `~` in the path means the hub account's home directory, for hub and
+engine. Hub, engine and doctor check the map with `fleet/principal_map.py` of
+the checkout. When that file is missing or damaged, the engine refuses each
+batch as `principal_map_unavailable`, doctor fails the map checks as "cannot be
 checked", and the hub uses its own rules and logs
 `zmem_mcp_principal_map_validator_missing` once at startup. When the validator
 loads but raises, the hub refuses the map: exit 2 at startup, and the previous
-map stays on a reload.
+map stays on a reload. The engine and doctor answer as for a damaged file.
 
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,

@@ -2172,11 +2172,31 @@ def _build_snapshot_payload(
     }
 
 
-# apply_ops: no op was applied and no receipt is sent, so the client keeps every
-# op pending (issue #712). ``reason``, not ``error``: the client reports an
-# ``error`` payload as "empty-pool", which would hide the cause in its log.
-_PRINCIPAL_MAP_UNAVAILABLE = {
-    "ok": False, "reason": "principal_map_unavailable", "retryable": True}
+_MAP_UNAVAILABLE_LOG_INTERVAL_S = 60.0
+_map_unavailable_logged_at: Optional[float] = None
+
+
+def _principal_map_unavailable(cause: str) -> dict[str, Any]:
+    """The retryable answer of apply_ops to a map fault, with a hub log line.
+
+    No op was applied and no receipt is sent, so the client keeps every op
+    pending (issue #712). ``reason``, not ``error``: the client reports an
+    ``error`` payload as "empty-pool", which would hide the cause in its log.
+
+    Clients retry, so only one line is written in each interval. ``cause`` is
+    fixed text with at most the name of an exception class. The text of an
+    exception can quote the map.
+    """
+    global _map_unavailable_logged_at
+    now = time.monotonic()
+    if (_map_unavailable_logged_at is None or now - _map_unavailable_logged_at
+            >= _MAP_UNAVAILABLE_LOG_INTERVAL_S):
+        _map_unavailable_logged_at = now
+        sys.stderr.write(
+            "zmem-mcp: zmem_mcp_principal_map_unavailable apply_ops refused a "
+            f"batch and applied nothing: {cause}" + chr(10))
+    return {"ok": False, "reason": "principal_map_unavailable",
+            "retryable": True}
 
 
 def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, postgres_writer=None) -> "FastMCP":  # type: ignore[name-defined]
@@ -4808,11 +4828,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     })
                     continue
             allowed_ops.append(op)
-        if (denied_receipts and principal_map is not None
-                and not principal_map.matches_file()):
-            # A receipt is final. The file is damaged or newer than the map
-            # that denied these ops, so it may allow them (issue #712).
-            return dict(_PRINCIPAL_MAP_UNAVAILABLE)
+        if denied_receipts and principal_map is not None:
+            # A receipt is final. When the file is damaged or newer than the
+            # map that denied these ops, it may allow them (issue #712).
+            map_problem = principal_map.file_problem()
+            if map_problem is not None:
+                return _principal_map_unavailable(map_problem)
         if not allowed_ops:
             # Nothing routable: no engine call, nothing stored, and no
             # existence information revealed (AC3: a denied op must not
@@ -4869,8 +4890,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 parsed = json.loads(result["stdout"])
                 receipts = parsed.get("receipts")
                 if parsed.get("reason") == "principal_map_unavailable":
-                    # The engine applied nothing (issue #712).
-                    return dict(_PRINCIPAL_MAP_UNAVAILABLE)
+                    cause = parsed.get("cause")
+                    return _principal_map_unavailable(
+                        f"the engine cannot use the map ({cause})"
+                        if isinstance(cause, str) and cause.isidentifier()
+                        and len(cause) <= 64
+                        else "the engine cannot use the map")
             except ValueError:
                 receipts = None
         if receipts is None:
