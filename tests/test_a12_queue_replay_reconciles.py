@@ -59,14 +59,15 @@ def _memory(conn, root, mid, content, success):
                               "applied" if success else "violated", 1, eid)
 
 
-def _install(conn, root, title, sources=("success-one", "success-two")):
+def _install(conn, root, title, sources=("success-one", "success-two"),
+             counterexample="counterexample"):
     item = procedures.create_procedure(
         conn, namespace="project:alpha", title=title,
         trigger="When a deployment changes the persisted schema",
         steps=["Inspect the schema delta.", "Run the targeted migration test."],
         verification="Confirm rollback and read paths in staging.",
         source_memory_ids=list(sources),
-        counterexample_memory_ids=["counterexample"])
+        counterexample_memory_ids=[counterexample])
     conn.commit()
     digest = hashlib.sha256(
         procedures.render_procedure_skill(item).encode()).hexdigest()
@@ -496,6 +497,56 @@ def test_a_replayed_identical_add_does_not_report():
             [receipt] = _apply(store, op)
             assert (receipt["status"], receipt["canonical_id"]) == (status, "success-one")
             assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_replayed_renewal_retries_but_does_not_report():
+    # The add renews the expired fact, so it changes a row that holds its own text.
+    fact = "the relay runs on the old host"
+    with _store() as store:
+        _memory(store.conn, store.root, "expired-fact", fact, False)
+        store.conn.execute("UPDATE memory SET type='state', tags=? WHERE id='expired-fact'",
+                           (",".join(f"relay-{n:04d}" for n in range(370)),))
+        store.conn.execute(
+            "INSERT INTO memory_expiry(memory_id,inject_until,expiry_class) "
+            "VALUES ('expired-fact','2020-01-01T00:00:00Z','endpoint')")
+        store.conn.commit()
+        _, installed = _install(store.conn, store.root, "Relay check",
+                                counterexample="expired-fact")
+        skill = installed / "SKILL.md"
+        original = skill.read_bytes()
+        skill.write_text("edited by the user", encoding="utf-8")
+
+        def renewal():
+            return {"op_id": uuid.uuid4().hex, "op": "add", "args": {
+                "namespace": "project:alpha", "type": "state", "content": fact,
+                "expiry_class": "endpoint", "inject_until": "2099-01-01T00:00:00Z",
+                "tags": ",".join(f"new-{n:04d}" for n in range(60))}}
+
+        op, later = renewal(), renewal()
+        [first] = _apply(store, op)
+        assert (first["status"], first["deduped"], first["canonical_id"]) == (
+            "committed", True, "expired-fact"), first
+        # One receipt can carry both fields.
+        assert first["warning_codes"] == ["tags_truncated"], first
+        assert first["procedure_retirement_error"] == (
+            f"edited skill kept active: {installed.name}"), first
+        assert store.conn.execute(
+            "SELECT inject_until FROM memory_expiry WHERE memory_id='expired-fact'"
+        ).fetchone()[0] == "2099-01-01T00:00:00Z"
+
+        # The ledger holds the same for an equal add that came after the renewal and
+        # changed nothing, so neither of the two may report on a replay.
+        for replayed, status in ((op, "duplicate"), (later, "committed"), (later, "duplicate")):
+            [receipt] = _apply(store, replayed)
+            assert (receipt["status"], receipt["canonical_id"]) == (status, "expired-fact")
+            assert "procedure_retirement_error" not in receipt, receipt
+        assert installed.exists()
+
+        # The replay is silent, but it finishes the retirement when nothing blocks it.
+        skill.write_bytes(original)
+        [receipt] = _apply(store, op)
+        assert receipt["status"] == "duplicate", receipt
+        assert not installed.exists()
 
 
 def test_a_replayed_add_leaves_an_old_store_without_procedure_tables():

@@ -458,6 +458,31 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   retired gives exit 6, and an edited one that is kept gives a WARNING. The
   advice no longer tells you to clear the deny-list. (#711)
 
+- An expired state fact that is added again with a live expiry is renewed, also
+  through `apply-ops`; an expiry that is not applied gives a JSON warning.
+  `store.py renew` keeps a true state fact alive, with its usage counters and its
+  open contradictions, or a `contradiction_not_carried` warning when the other
+  memory moved to another namespace. `doctor.py --expiring`
+  without a value lists the candidates. Tags of one row stay within 4,096
+  characters: safety markers stay first, then the tags of the kept row, then the
+  new ones. Import trims a larger row in its stored, usually alphabetical, order;
+  `import-store.py` does so only for a row that it changes, copies any other row as
+  it is, and keeps the embedding when only the tags change.
+  `ingest-jsonl` of an own export carries such a renewal to a store where the same
+  row has expired, and no longer refuses a deadline that has passed.
+  `apply-ops` receipts name dropped tags or an expiry that was not applied in
+  `warning_codes`, and `tokens_used` counts the rendered text (#720, #721, #722).
+
+- `mine-history` now finds project folders for paths with a dot, underscore
+  or space (#728). For the Claude Code source, runs one after the other offer
+  every correction once across `--limit`, a full queue and half-written lines,
+  and count error patterns across runs (#729). When runs overlap, an item can
+  be offered more than once, also by a later run, and an error count can be too
+  high or too low. A checkpoint that cannot be read skips its transcript, with
+  exit code 2. Like `retain`, `mine-history` reports `files_seen`,
+  `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
+  (#730).
+
 - A queued `update`, `supersede` or `invalidate` now retires installed
   procedures built on the changed memory in the same batch, and reports
   `procedure_retirement_error` on the receipt when it cannot (#726). A queued

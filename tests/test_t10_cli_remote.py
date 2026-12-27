@@ -747,6 +747,7 @@ def test_admin_commands_refuse_in_remote_mode():
             ("purge", ["--id", str(uuid.uuid4())]),
             ("export-dataset", [os.path.join(tmp, "ds"), "--yes"]),
             ("init", []),
+            ("renew", ["--id", str(uuid.uuid4())]),
         ]
         for command, extra in cases:
             proc = _run_store_env(env, command, *extra)

@@ -1683,11 +1683,18 @@ an operator can tighten or widen a class without a rebuild. Export/import
 round-trips the records as a `memory_expiry` JSONL kind immediately following
 each parent memory record.
 
-Two read-only operators cover the horizon (issue #174):
+Two read-only operators cover the horizon (issue #174), and `renew` acts on it
+(issue #721):
 
 ```bash
 # state rows whose inject_until falls within the next N days
 python skills/memory/scripts/doctor.py --store <store> --expiring 7d --format json
+
+# due in 7 days, or expired in the last 30 days
+python skills/memory/scripts/doctor.py --store <store> --expiring
+
+# keep a fact that is still true: a successor with the same text and a new date
+python skills/memory/scripts/store.py renew --id <id>
 
 # deterministic state-candidate classification (dry-run only; no writes)
 python skills/memory/scripts/store.py classify-state --dry-run --json
@@ -1859,6 +1866,21 @@ the agent-assigned *honest* signal — repeated errors do not auto-qualify as
 Notes:
 - The default source is Claude Code history. Other sources can be selected
   with `--source`; report mode remains available for each supported source.
+- Every `mine-history` report gives `files_seen`, `turns_parsed` and
+  `lines_skipped`. A warning on stderr means files were seen and no turn could
+  be read, so an empty result is not a clean one. The counts cover whole files,
+  also the parts that an earlier `--queue` run already offered.
+- For the Claude Code source only: with `--queue --limit`, the corrections over
+  the limit are offered by later runs. A full review queue does the same and
+  gives exit 2. An error pattern below `--min-count` is counted across runs.
+  When runs overlap, an item can be offered more than once, also by a later
+  run, and an error count can be too high or too low. The other `--source`
+  values keep no checkpoint.
+- A checkpoint file that cannot be read skips its transcript. The message names
+  the file, the other transcripts are read, and the exit code is 2. Correct the
+  file permissions, or delete the named file. If you delete it, its corrections
+  can be offered again. With `--json`, `error` is a short text and
+  `unreadable_checkpoints` lists the files.
 - **Output is host-agnostic:** accepted rows land in the single shared
   `~/.zmem/store.sqlite`, so a bootstrap seeds memory for all four hosts
   (Claude Code, ZCode, Codex, Hermes) from one box.
@@ -1951,6 +1973,10 @@ Notes:
   `<store-data-dir>/history-checkpoints/<session-hash>-<path-hash>.json` are
   compact atomic session state. `store.py sweep` prunes stale final files after
   `ZMEM_SENTINEL_SWEEP_DAYS` while retaining fresh state and active lock files.
+  After a history checkpoint is deleted, the next `mine-history` run offers that
+  transcript again. In a transcript with `chunk_id` records it reads only the
+  newest chunk, so corrections that `--limit` held back in an older chunk are
+  then never offered.
 
 ## Cloud sessions
 
