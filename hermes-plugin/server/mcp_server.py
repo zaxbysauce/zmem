@@ -2172,6 +2172,13 @@ def _build_snapshot_payload(
     }
 
 
+# apply_ops: no op was applied and no receipt is sent, so the client keeps every
+# op pending (issue #712). ``reason``, not ``error``: the client reports an
+# ``error`` payload as "empty-pool", which would hide the cause in its log.
+_PRINCIPAL_MAP_UNAVAILABLE = {
+    "ok": False, "reason": "principal_map_unavailable", "retryable": True}
+
+
 def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, postgres_writer=None) -> "FastMCP":  # type: ignore[name-defined]
     from mcp.server.auth.settings import AuthSettings
     from mcp.server.fastmcp import FastMCP
@@ -4801,6 +4808,11 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     })
                     continue
             allowed_ops.append(op)
+        if (denied_receipts and principal_map is not None
+                and not principal_map.matches_file()):
+            # A receipt is final. The file is damaged or newer than the map
+            # that denied these ops, so it may allow them (issue #712).
+            return dict(_PRINCIPAL_MAP_UNAVAILABLE)
         if not allowed_ops:
             # Nothing routable: no engine call, nothing stored, and no
             # existence information revealed (AC3: a denied op must not
@@ -4857,13 +4869,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 parsed = json.loads(result["stdout"])
                 receipts = parsed.get("receipts")
                 if parsed.get("reason") == "principal_map_unavailable":
-                    # The engine applied nothing, and the client keeps every
-                    # op pending (issue #712). ``reason``, not ``error``: the
-                    # client reports an ``error`` payload as "empty-pool",
-                    # which would hide the cause in the broker's log.
-                    return {"ok": False,
-                            "reason": "principal_map_unavailable",
-                            "retryable": True}
+                    # The engine applied nothing (issue #712).
+                    return dict(_PRINCIPAL_MAP_UNAVAILABLE)
             except ValueError:
                 receipts = None
         if receipts is None:

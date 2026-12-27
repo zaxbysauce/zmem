@@ -471,7 +471,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
 - A hub whose token map file cannot be read no longer makes clients lose queued
   writes. The op engine refuses the whole batch with the retryable reason
-  `principal_map_unavailable`, and the client keeps every op pending. `~` in
+  `principal_map_unavailable`, and the client keeps every op pending. The hub
+  gives the same answer instead of a final `namespace_not_allowed` receipt while
+  the file is not the map that it has loaded. `~` in
   `ZMEM_MCP_TOKENS_FILE` now works for the engine too, and `add` and `capture`
   of a revoked principal are rejected (#712). A missing or damaged map validator
   (`fleet/principal_map.py`) gives the same retryable refusal; the hub logs it at

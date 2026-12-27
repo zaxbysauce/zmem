@@ -1049,6 +1049,24 @@ class PrincipalMap:
             return
         self.force_reload()
 
+    def matches_file(self) -> bool:
+        """True when the file on disk is the one that this map was loaded from.
+
+        A final denial needs this (issue #712): while the file is damaged,
+        gone, or not loaded yet, the loaded map may be out of date. Nothing is
+        read or parsed. ``_mtime`` keeps the loaded generation when a reload
+        fails, so a failed reload and a change that no reload has seen yet both
+        differ from it. The file is opened, because a lost read permission does
+        not change the mtime.
+        """
+        try:
+            if not _stat.S_ISREG(os.stat(self._path).st_mode):
+                return False  # opening a pipe could block
+            with open(self._path, "rb") as handle:
+                return os.fstat(handle.fileno()).st_mtime_ns == self._mtime
+        except OSError:
+            return False
+
     def lookup_token(self, token: str) -> Optional[Principal]:
         """Resolve a presented token to its principal (or None)."""
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()

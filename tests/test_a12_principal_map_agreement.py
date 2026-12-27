@@ -126,29 +126,104 @@ def test_corrupt_map_keeps_ops_pending():
                 assert _rows(hub.store) == count + 1
 
 
-def test_a_map_fault_keeps_a_batch_with_a_denied_op_pending():
-    """The refusal per op (issue #702) must not end an op while the engine
-    refuses the batch for a map fault (issue #712)."""
+OTHER = "project:a12-other"
+WIDER_MAP = {a12.TOKEN: a12.entry(namespaces=[a12.NAMESPACE, OTHER])}
+
+
+def _queue_other(client):
+    return opqueue.enqueue("local", "add", {
+        "type": "fact", "content": "a12 note outside the loaded scope",
+        "namespace": OTHER}, env=client)["op_id"]
+
+
+def _reload_interval(hub, seconds):
+    return patch.object(hub.auth, "_RELOAD_MIN_INTERVAL_S", seconds)
+
+
+def _check_denied_op_stays_pending(break_map, interval, mixed):
+    """An operator widens the scope, and the hub cannot load the new file or
+    has not loaded it. ``break_map`` may return a patch for the hub."""
     with a12.scratch() as root:
         tokens = Path(root) / "tokens.json"
         a12.write_map(tokens, GOOD_MAP)
         client = {"ZMEM_DATA": str(Path(root) / "client")}
         with a12.hub(root, str(tokens)) as hub:
-            allowed = _queue_add(client, "a12 note inside the scope")
-            denied = opqueue.enqueue("local", "add", {
-                "type": "fact", "content": "a12 note outside the scope",
-                "namespace": "project:other"}, env=client)["op_id"]
-            a12.write_map(tokens, json.dumps(GOOD_MAP)[:-9])
-            assert _flush(hub, client) == FLUSH_UNAVAILABLE
-            assert {row["op_id"] for row in opqueue.pending(
-                "local", client)} == {allowed, denied}
+            queued = [_queue_add(client, "a12 note in scope")] if mixed else []
+            queued.append(_queue_other(client))
+            fault = break_map(hub, tokens) or contextlib.nullcontext()
+            with _reload_interval(hub, interval), fault:
+                answer = _flush(hub, client)
+            assert [row["op_id"] for row in opqueue.pending(
+                "local", client)] == queued, _queued(client, queued[-1])
+            assert answer == FLUSH_UNAVAILABLE, answer
+            assert _rows(hub.store) == 0, "nothing may be applied"
 
-            a12.write_map(tokens, GOOD_MAP)
-            assert _flush(hub, client)["ok"] is True
-            assert _queued(client, allowed)["status"] == "committed"
+            a12.write_map(tokens, WIDER_MAP)
+            with _reload_interval(hub, 0):
+                assert _flush(hub, client)["ok"] is True
+            for op_id in queued:
+                assert _queued(client, op_id)["status"] == "committed"
+            assert _rows(hub.store) == len(queued)
+
+
+def _damaged(_hub, tokens):
+    a12.write_map(tokens, json.dumps(WIDER_MAP)[:-9])
+
+
+def _check_both_batches(break_map, interval):
+    for mixed in (False, True):
+        _check_denied_op_stays_pending(break_map, interval, mixed)
+
+
+def test_a_denied_op_stays_pending_after_a_failed_reload():
+    _check_both_batches(_damaged, 0)
+
+
+def test_a_denied_op_stays_pending_before_a_reload_is_tried():
+    _check_both_batches(_damaged, 3600)
+
+
+def test_a_denied_op_stays_pending_while_the_validator_refuses_the_map():
+    _check_both_batches(lambda _hub, tokens: a12.write_map(
+        tokens, {a12.TOKEN: a12.entry(namespace=[OTHER])}), 0)
+
+
+def test_a_denied_op_stays_pending_while_the_map_is_missing():
+    _check_both_batches(lambda _hub, tokens: tokens.unlink(), 0)
+
+
+def test_a_denied_op_stays_pending_while_the_map_cannot_be_opened():
+    """A lost read permission does not change the mtime."""
+    _check_both_batches(lambda hub, _tokens: patch.object(
+        hub.auth, "open", create=True, side_effect=PermissionError), 0)
+
+
+def test_a_denied_op_stays_pending_until_the_hub_loads_a_new_map():
+    _check_both_batches(
+        lambda _hub, tokens: a12.write_map(tokens, WIDER_MAP), 3600)
+
+
+def test_a_usable_map_still_denies_finally_without_the_engine():
+    """The control: the rule of issue #702 is unchanged."""
+    with a12.scratch() as root:
+        tokens = Path(root) / "tokens.json"
+        a12.write_map(tokens, GOOD_MAP)
+        client = {"ZMEM_DATA": str(Path(root) / "client")}
+        with a12.hub(root, str(tokens)) as hub:
+            denied = _queue_other(client)
+            with patch.object(sys.modules["mcp_server"], "_run_store_async",
+                              side_effect=AssertionError("engine call")):
+                answer = _flush(hub, client)
+            assert answer["ok"] is True, answer
             refused = _queued(client, denied)
             assert refused["status"] == "rejected", refused
             assert refused["receipt"]["error"] == "namespace_not_allowed"
+
+            allowed, denied = _queue_add(client, "a12 allowed"), _queue_other(
+                client)
+            assert _flush(hub, client)["ok"] is True
+            assert _queued(client, allowed)["status"] == "committed"
+            assert _queued(client, denied)["status"] == "rejected"
             assert _rows(hub.store) == 1
 
 

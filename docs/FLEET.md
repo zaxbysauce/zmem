@@ -472,12 +472,16 @@ principal (issue #712). When the file is missing, unreadable, or one that the
 hub would refuse to load, the engine refuses the whole batch before it applies
 an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
 retryable: true}` and the client keeps every op pending. Reads continue with
-the hub's previous map. The hub's own namespace check uses that previous map
-too: a batch that contains only out-of-scope ops needs no engine call and still
-gets its final `rejected` receipts (issue #702). When the batch also contains an
-allowed op, the refusal of the engine wins, no receipt is sent, and every op
-stays pending. A readable map stays the authority: an unknown or
-revoked principal gets a final `rejected` receipt for every op. A leading `~`
+the hub's previous map, but the hub does not deny an op finally with it. Before
+the hub sends a `namespace_not_allowed` receipt (issue #702), it checks that the
+file can be opened and has the modification time of the map that it loaded. If
+not, it answers `principal_map_unavailable` for the whole batch. This covers a
+failed reload, a missing file, and a new valid file that the hub has not loaded
+yet. The hub checks for a new file at most once per second, on a request. The check
+does not read the file, so a change that keeps the modification time is not seen
+until a SIGHUP or a restart. A loaded map that matches the file stays the
+authority: an op outside the scope, and every op of an unknown or revoked
+principal, gets a final `rejected` receipt. A leading `~`
 in the path means the hub account's home directory, for hub and engine.
 Hub, engine and doctor check the map with `fleet/principal_map.py` of the
 checkout. When that file is missing or damaged, the engine refuses each batch
