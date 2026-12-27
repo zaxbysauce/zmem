@@ -279,14 +279,15 @@ def _replay_as(store, principal, op):
     assert receipt["status"] == "duplicate", receipt
 
 
-def _stale_with_recorded_op(store, canonical_id):
+def _stale_with_recorded_op(store, canonical_id, *, principal="",
+                            applied_at="2026-02-01T00:00:00Z"):
     """success-one is tombstoned without a reconcile; one op id is committed."""
     op = _op("supersede")
     store.conn.execute(
         "UPDATE memory SET superseded_at='2026-02-01T00:00:00Z' WHERE id='success-one'")
     store.conn.execute(
         "INSERT INTO applied_ops(op_id,principal,status,canonical_id,applied_at) "
-        "VALUES (?,'','committed',?,'2026-02-01T00:00:00Z')", (op["op_id"], canonical_id))
+        "VALUES (?,?,'committed',?,?)", (op["op_id"], principal, canonical_id, applied_at))
     store.conn.commit()
     return op
 
@@ -437,6 +438,109 @@ def test_a_replayed_add_or_capture_does_not_report():
             [receipt] = _apply(store, op)
             assert receipt["status"] == "duplicate", receipt
             assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_replayed_fold_reports_like_its_first_application():
+    # Identical text folds in the writer when the padded namespace is trimmed there.
+    padded = {"namespace": " project:alpha ", "type": "lesson", "content": CONTENT}
+    for obstacle in ("edited", "no-root"):
+        for op in (_fold_op(), dict(_fold_op(), op="capture"), dict(_fold_op(), args=padded)):
+            with _store() as store:
+                if obstacle == "edited":
+                    (store.installed / "SKILL.md").write_text(
+                        "edited by the user", encoding="utf-8")
+                else:
+                    os.rename(store.root / "skills", store.root / "skills-away")
+                [first] = _apply(store, op)
+                assert first["deduped"] and first["canonical_id"] == "success-one", first
+                [replay] = _apply(store, op)
+                assert replay["status"] == "duplicate", replay
+                assert (replay.get("procedure_retirement_error")
+                        == first["procedure_retirement_error"]), (first, replay)
+
+
+def _changed_text_add(op, content="text that the row does not hold"):
+    return dict(op, op="add", args={"namespace": "project:alpha", "content": content})
+
+
+def test_a_replayed_add_ignores_a_procedure_newer_than_the_op():
+    # The op created the row, the row text was rewritten later, and a procedure
+    # was built on it after that. Only the age of the procedure shows this.
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        op = _changed_text_add(_stale_with_recorded_op(store, "success-one"))
+        [receipt] = _apply(store, op)
+        assert receipt["status"] == "duplicate", receipt
+        assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_procedure_from_the_same_second_counts_as_older():
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        # The two tables write the UTC suffix differently.
+        assert store.item.created_at.endswith("Z")
+        op = _changed_text_add(_stale_with_recorded_op(
+            store, "success-one", applied_at=store.item.created_at[:-1] + "+00:00"))
+        [receipt] = _apply(store, op)
+        assert store.installed.name in receipt["procedure_retirement_error"], receipt
+
+
+def test_a_replayed_identical_add_does_not_report():
+    # The identical-content lane answers with the row id but changes nothing.
+    with _store() as store:
+        (store.installed / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        [fold] = _apply(store, _fold_op())
+        assert "procedure_retirement_error" in fold, fold
+        op = _changed_text_add(_fold_op(), CONTENT)
+        for status in ("committed", "duplicate"):
+            [receipt] = _apply(store, op)
+            assert (receipt["status"], receipt["canonical_id"]) == (status, "success-one")
+            assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_replayed_add_leaves_an_old_store_without_procedure_tables():
+    with _store() as store:
+        op = _changed_text_add(_stale_with_recorded_op(store, "success-one"))
+        for table in procedures.PROCEDURE_TABLES:
+            store.conn.execute(f'DROP TABLE "{table}"')
+        store.conn.commit()
+        [receipt] = _apply(store, op)
+        assert receipt["status"] == "duplicate", receipt
+        assert "procedure_retirement_error" not in receipt, receipt
+        assert store.conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'procedure%'").fetchone()[0] == 0
+
+
+def test_a_replay_needs_the_permission_of_a_first_application():
+    late = "2099-01-01T00:00:00+00:00"
+    for kind in ("supersede", "add"):
+        for edited in (True, False):
+            with _store() as store:
+                if edited:
+                    (store.installed / "SKILL.md").write_text(
+                        "edited by the user", encoding="utf-8")
+                op = _stale_with_recorded_op(
+                    store, "success-one", principal="p", applied_at=late)
+                if kind == "add":
+                    op = _changed_text_add(op)
+                # An add needs a known principal; a mutation also needs mutate.
+                denied = [None] + ([_principal(capabilities=["write"])]
+                                   if kind == "supersede" else [])
+                for resolved in denied:
+                    [receipt] = ops.apply_ops(
+                        store.conn, [op], principal="p",
+                        principal_lookup=lambda _id: resolved)["receipts"]
+                    assert receipt["status"] == "duplicate", receipt
+                    assert receipt["canonical_id"] == "success-one", receipt
+                    assert "procedure_retirement_error" not in receipt, receipt
+                    assert store.installed.exists(), (kind, resolved)
+                allowed = _principal(
+                    capabilities=["write"] if kind == "add" else ["mutate"])
+                [receipt] = ops.apply_ops(
+                    store.conn, [op], principal="p",
+                    principal_lookup=lambda _id: allowed)["receipts"]
+                assert ("procedure_retirement_error" in receipt) == edited, receipt
+                assert store.installed.exists() == edited
 
 
 def test_a_replayed_mutation_still_reports():
