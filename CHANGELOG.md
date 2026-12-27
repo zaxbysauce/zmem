@@ -439,6 +439,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `apply-ops` receipts name dropped tags or an expiry that was not applied in
   `warning_codes`, and `tokens_used` counts the rendered text (#720, #721, #722).
 
+- `mine-history` now finds project folders for paths with a dot, underscore
+  or space (#728). For the Claude Code source, runs one after the other offer
+  every correction once across `--limit`, a full queue and half-written lines,
+  and count error patterns across runs (#729). When runs overlap, an item can
+  be offered more than once, also by a later run, and an error count can be too
+  high or too low. A checkpoint that cannot be read skips its transcript, with
+  exit code 2. Like `retain`, `mine-history` reports `files_seen`,
+  `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
+  (#730).
+
 - A queued `update`, `supersede` or `invalidate` now retires installed
   procedures built on the changed memory in the same batch, and reports
   `procedure_retirement_error` on the receipt when it cannot (#726). A queued
@@ -504,6 +514,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   file refuses with the documented rc 2 JSON report instead of a traceback.
 - Give dispatched DeepSeek reconnect writes a bounded response window and
   preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+- A hub whose token map file cannot be read no longer makes clients lose queued
+  writes. The op engine refuses the whole batch with the retryable reason
+  `principal_map_unavailable`, and the client keeps every op pending until the
+  queue age limit (7 days by default). A later enqueue moves older pending ops
+  to the expired journal, which `doctor --fleet` reports. The hub gives the same
+  answer instead of a final `namespace_not_allowed` receipt while the file is
+  not the map that it has loaded, and logs the kind of fault at most once per
+  minute. A map that is rewritten while the hub starts is now loaded at the next
+  check. `~` in `ZMEM_MCP_TOKENS_FILE` now works for the engine too, and the
+  engine rejects `add` and `capture` of a revoked principal (#712). A missing or
+  damaged map validator (`fleet/principal_map.py`) gives the same retryable
+  refusal; the hub logs it at startup and `doctor` reports that the map cannot
+  be checked. In remote mode,
+  the CLI and `ops-enqueue` refuse a write with exit 2 when the hub does not
+  offer the `apply_ops` tool, for example a PostgreSQL hub, instead of queueing
+  an op that can never arrive. A write to an unreachable hub still queues (#713).
 
 ## [0.173.1](https://github.com/zaxbysauce/zmem/compare/v0.173.0...v0.173.1) (2026-12-17)
 
