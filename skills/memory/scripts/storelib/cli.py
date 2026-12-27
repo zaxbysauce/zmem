@@ -5619,18 +5619,37 @@ def main():
             "evidence rows and would re-insert the fragment.\n"
             "\n"
             "Exit codes:\n"
-            "  0  purged, compacted, byte-verified clean\n"
+            "  0  purged and compacted; no residue found. WARNING lines name\n"
+            "     what still holds a word of the text that is not counted as\n"
+            "     residue (for a text of one word: the whole text), and edited\n"
+            "     installed procedures\n"
             "  2  bad usage (missing --id or a required companion option)\n"
             "  3  unknown id (names the ids; nothing was changed)\n"
-            "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
+            "  4  refused: maintenance/schema/backup/consolidate lock or live\n"
+            "     writer, or the purge would delete a row or evidence, or edit\n"
+            "     merged text, of another namespace (see\n"
+            "     --allow-cross-namespace); nothing was deleted\n"
             "  5  residue detected after compaction (store or ledger)\n"
-            "  6  compaction or backup-scrub step failed\n"
+            "  6  compaction, procedure or backup-scrub step failed\n"
             "  7  strict scrub found restore recovery directories\n"
+            "After the deletion every clean-up step runs; the code is that of\n"
+            "the first failure, so 6 can hide a later 5. Fix every FAILED\n"
+            "line, then run the same command again.\n"
+            "The second run does not search the live store: its exit 0 does\n"
+            "not show that a place named by the first run is clean.\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",
                          help="memory id to purge (repeatable). Ids ONLY — "
                               "purge never accepts content text")
+    p_purge.add_argument("--allow-cross-namespace", action="store_true",
+                         help="also delete or change rows of another "
+                              "namespace than the --id row that leads to them "
+                              "(older versions, episode summaries, evidence "
+                              "of an episode, merged text in a kept row). "
+                              "Without this flag purge names these rows, "
+                              "deletes nothing and returns 4. An import can "
+                              "make such a link: check the rows first")
     p_purge.add_argument("--scrub-backups", action="store_true",
                          help="also rewrite matching backup snapshots "
                               "(store-* AND prerestore-*) in --out-dir in "
@@ -7314,7 +7333,8 @@ def main():
         from storelib.purge import cmd_purge
         sys.exit(cmd_purge(ids=args.ids, scrub_backups=args.scrub_backups,
                            strict_scrub=args.strict_scrub,
-                           out_dir=args.out_dir, as_json=args.as_json))
+                           out_dir=args.out_dir, as_json=args.as_json,
+                           allow_cross_namespace=args.allow_cross_namespace))
 
     # `sweep` removes stale cooldown markers (pure file maintenance) PLUS —
     # since issue #128 — a best-effort meta-prune phase that opens the store

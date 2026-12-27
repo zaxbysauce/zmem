@@ -2817,7 +2817,7 @@ run.
 
 ### purge — durably remove a memory's content (issue #255)
 ```
-<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--scrub-backups [--out-dir DIR]] [--json]
+<interpreter> <store.py> purge --id <id> [--id <id2> ...] [--allow-cross-namespace] [--scrub-backups [--out-dir DIR]] [--json]
 ```
 `update`/`invalidate` **tombstone** a row — the plaintext survives in the row,
 the FTS index, side tables, derived copies and ledger files. `purge` is the
@@ -2832,8 +2832,9 @@ What one purge does:
   `memory_id`) and every id-keyed side-table row (`memory_link`, both
   endpoints; `memory_entity`, `episode_memory`, `memory_evidence`,
   `belief_head_source`, `belief_head_evidence`);
-- deletes evidence rows and entity/alias rows the purge orphaned (evidence a
-  surviving row still references is kept);
+- deletes evidence rows and entity/alias rows the purge orphaned (evidence that
+  a surviving memory still cites is kept; a link of an episode alone does not
+  keep it, because the excerpt can quote the purged text);
 - **rewrites, deletes, or refuses** derived copies that carry the text:
   consolidation keepers (the `\n\n--- merged from <id> ---\n` block
   is stripped and entities re-linked), belief heads (rebuilt from surviving
@@ -2845,7 +2846,10 @@ What one purge does:
   or when an 8+-character token of the absorbed block still appears in the
   keeper's own text — the byte-verify suppresses needles that a surviving row
   holds, so that residue could not otherwise be distinguished from a clean
-  rewrite;
+  rewrite. If you purge a keeper together with the row that it absorbed, the
+  exit code is 5: the text of the keeper has the id of that row, and the id is
+  now in the deny-list. The output names table `purged_id`. If it names no other
+  place, the deletion is complete;
 - compacts the store (FTS `'optimize'`, `VACUUM`, WAL checkpoint) and
   **byte-verifies** the result: a case-insensitive scan of `store.sqlite` and
   `-wal` must find no copy of the purged content. Exit **5** means the text
@@ -2871,9 +2875,22 @@ What one purge does:
   trade-off;
 - records the ids in the `purged_id` deny-list so `ingest-jsonl` will not
   re-insert them from a peer export (child records referencing a purged id
-  are skipped or blanked, never fatal);
-- if a post-commit compaction, ledger scrub, or snapshot scrub fails, a later
-  `purge --id` for the deny-listed id resumes the cleanup phases. The retry
+  are skipped or blanked, never fatal). `purged_at` is the time of the run and
+  what the id was: `memory`, `flagged` (a memory of another namespace) or
+  `evidence`. A memory also has a hash of its namespace. The hash is not
+  salted. A person who has the store or a backup can confirm a guessed namespace
+  name. The id of deleted evidence does not block a memory with the same id. A
+  version before this one writes only the time, and each of its ids blocks both.
+  If such a version uses the same store and purges a memory whose id is in the
+  list as `evidence`, the entry stays `evidence`, so this version lets an import bring that memory back:
+  purge with this version only;
+- if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
+  residue is found, the other cleanup phases still run (every ledger file and
+  every snapshot is tried). All failures are printed together and the exit
+  code is that of the first one. A later `purge --id` for the deny-listed id
+  repeats the cleanup phases. In snapshots it also covers the older versions
+  that the same run removed, and it compacts a snapshot that an earlier run
+  left without its rows. The retry
   derives its scrub needles from each surviving snapshot row, so it does not
   require the original plaintext as a command-line argument. A scrub retry
   never re-verifies the live store (the purged rows are absent, so no live
@@ -2885,7 +2902,18 @@ What one purge does:
   `restore-work-*` directories under DIR are recovery artifacts the scrub
   does **not** rewrite: when any are present the purge prints a loud
   WARNING listing them (they can hold pre-restore bytes of purged content —
-  inspect and remove them, then re-run).
+  inspect and remove them, then re-run). A snapshot that another process
+  deletes or moves during the purge is printed as `gone`, and the purge fails
+  with exit 6: purge cannot tell a deleted snapshot from a moved one, and a
+  moved copy can still hold the text. If it was moved, move it back. Then run
+  the same command again;
+- moves an installed copy of a procedure that cites a purged row out of use.
+  The copy is NOT deleted: it stays beside the skills directory, in
+  `<skills dir>-retired/<skill name>.retired-<sha256>`, and purge does not
+  search it. Delete it yourself if its steps quote the purged text. A copy that
+  somebody edited is kept where it is, so the skill is still installed and
+  active: a WARNING names it, the exit code stays
+  0, and the output does not say "clean".
 
 Vector erasure is fail-closed: when a `memory_vec` table exists, purge must
 load sqlite-vec and verify that no vector rows remain for the deleted ids. If
@@ -2900,11 +2928,14 @@ Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
-Exit codes: **0** purged and verified clean; **2** bad usage; **3** unknown
-id (named); **4** refused (maintenance/schema/backup/consolidate lock or live
-writer); **5** residue remains in the store or ledgers — OR transient
+Exit codes: **0** purged, and no residue found (WARNING lines name what is
+still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
+id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
+writer, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
-compaction/scrub step failed.
+compaction/scrub step failed, a snapshot disappeared, or an installed procedure
+was not retired. The code is that of the first failure, so 6 can hide a later
+5: read every FAILED line.
 
 Post-commit cleanup failures leave the deny-list entry in place by design;
 re-run purge for that id after fixing the named surface. `import-store.py
@@ -2913,16 +2944,140 @@ replacements — they supersede both the removal and the deny-list, so **re-run
 purge after either** (a restore's `prerestore-*` safety
 copy of the pre-restore store preserves the deny-list rows recorded between
 snapshot and restore, so the ids to re-purge are recoverable by SQL from that
-copy). Purge is also honest about a structural carve-out in the byte
-verification: memory content that is a substring of SQLite's own schema DDL
-text (contrived single-word contents like `namespace`) cannot be
-distinguished from schema bytes, so no needle is scanned for it. Surviving
+copy). The superseded `update_of` predecessors of a row are purged with it. A
+predecessor that is still live is refused. In a backup, it is refused only if
+this purge does not already remove that row.
+
+Purge does not delete rows of another namespace, unless you give
+`--allow-cross-namespace`. A row that was moved leaves its older versions in
+the old namespace, so its purge needs the flag. But an imported row can also
+name an unrelated superseded row of another namespace as its older version, and
+an episode summary can be in another namespace than a member. Without the flag,
+purge then deletes nothing, changes no backup, and returns 4. The message gives
+the ids, the namespaces and the flag, and `--json` prints `"result": "refused"`
+with the rows in `cross_namespace_rows`. Check the rows before you use the flag.
+
+The `kind` of a row in `cross_namespace_rows` says what the flag allows:
+
+- `deletion`: the row is a memory (an older version or an episode summary), and
+  it is deleted.
+- `merged_text_edit`: the row is kept, but the text that it absorbed from the
+  purged row is removed. A peer can send an unrelated row with an absorbed id.
+  A kept row that was moved to another namespace after the merge needs the flag
+  too, because the absorbed row stays in the old namespace.
+- `evidence_deletion`: the id is an evidence id. Only the purged rows cite the
+  evidence, but an episode of the given namespace has it. The evidence and its
+  episode links are deleted.
+
+- Each `--id` allows only the rows that it leads to and that are in the
+  namespace of its own row. An unrelated `--id` of the other namespace does not
+  help. A row of the store that you name yourself needs no flag.
+- A backup can have another row with an id that purge removes from the store. An
+  import can bring an id that the store no longer has. If the namespace and the
+  text of the row in the backup are both different from the row in the store,
+  the row in the backup needs the flag, also if you name its id. If only one of
+  them is different, it is the same row: a rename keeps the text. In a backup,
+  such a renamed row speaks for the namespace that it has there.
+- The stored namespaces are compared exactly, also upper and lower case.
+- With `--scrub-backups`, every snapshot is checked before the live purge. A
+  backup that cannot be read is skipped by this first check: the live purge
+  still runs, that file is not changed, and the exit code is 6.
+- Purge checks the rows again in the transaction that deletes them. If another
+  process moved a row to another namespace after the first check, purge deletes
+  nothing and returns 4. For a snapshot that changed, appeared later or could
+  not be read, the live purge is complete: the scrub does not change that file,
+  and the exit code is 6.
+- A second run does not need the flag for the memory rows that the first run
+  removed, if the backup has them in the same namespace as the store had. The
+  text is gone then, so purge cannot see a rename: a row that was renamed after
+  the backup needs the flag in a second run. The flag is also needed for all
+  other rows of another namespace that a backup links to these rows, also if the
+  first run had it. An id of the first run that is a row of the store is
+  ignored, unless you name it.
+- If the first run was made by a version that wrote only the time in
+  `purged_at`, purge cannot tell a memory id from an evidence id. The second run
+  then needs the flag for each row that the first run listed, if the same backup
+  does not hold a named row of that run in the same namespace. Check the row: it
+  can be an unrelated memory that has the id of deleted evidence. In the same
+  namespace, purge cannot see the difference and removes such a row from the
+  backup. For an id that you name, such a list does not say which namespace the
+  row had, so purge removes the row with this id from the backup.
+- Without the flag, purge can still do this in any namespace: clear a link to
+  the purged row (also its place in an episode), rebuild or delete a belief head
+  that has the purged row as a source, delete evidence that only purged rows
+  cite and no episode has, delete each entity and its aliases that no memory in
+  the store uses any more, remove the entries of `reservation_receipt_v1` that
+  have a purged id or contain the whole purged text, remove the purged ids from
+  the `belief_retracted:` lists in `meta`, scrub the delivery files, and move an
+  installed procedure that cites the purged row out of use.
+
+A purge that touches more than one namespace prints them and the ids before it
+deletes, and `--json` lists them as `namespaces`.
+
+Purge fails when in doubt. After the deletion it searches the raw files and
+also every cell of the store, so that a long text on several pages is found. It
+does the same for each snapshot that holds a purged row or one of its older
+versions. It skips other snapshots and does not search them. It searches for the
+whole purged text (as written, with collapsed whitespace, without the
+punctuation around it, and inside a JSON string) and for each of its words of 8 characters or more. A searched word in
+ANY cell is residue: exit 5, or 6 for a snapshot. Purge does not judge the row,
+so a longer word (`databases` after a purge of `database`) in an unrelated kept
+row also stops it. The output names the row, column or table. Check it. If the
+word there is harmless, the deletion itself is complete, but the exit code
+stays 5.
+
+One word is excused: a word that only the store's own schema text holds (the
+SQL of its tables and indexes, the fixed keys of its `meta` table, and the fixed
+words that purge writes in the deny-list), for
+example `ingestion` in the column name `ingestion_ts`. If one cell also holds
+the word, it is residue. So `internal` still gives exit 5 while the store has
+another row, because `trusted_internal` is a stored value. The same is true
+for namespaces, row types and the field names of the delivery files in
+`<data>/ops`. The SQL includes its comments, so an ordinary word such as
+`consolidation` can be schema text too. A WARNING reports the excuse.
+
+Two kinds of word are not searched as residue:
+
+- a word that one of these columns holds as a whole word (`rotate NAME soon`):
+  the content of a kept memory, the excerpt of kept evidence, an entity name or
+  alias, or the content of a belief head. If the word is the whole purged text,
+  it is residue. A word that only other columns hold, for example the tags or
+  the namespace of a row, is residue too, also as a whole word;
+- a whole word of the schema SQL, such as `namespace` or `confidence`, because
+  rows use these words often (`{"confidence":0.9}`).
+
+For these words, and for the words of 8 characters or more inside a longer
+purged word, a WARNING names the places in the store, and in each snapshot that
+is scrubbed, that hold them. If only the schema text holds the word, the
+WARNING says so. The exit code stays 0, so read the WARNING lines. If the whole
+purged text is one such word, exit 0 can leave the whole text in a kept row. A
+store with a WARNING is not called "byte-verified clean", and a snapshot with
+one does not get "no residue".
+"live store: ... byte-verified clean" is about the live store only. In pages and
+in `<data>/ops`, a whole word of the schema SQL is a field name, and purge does
+not search for it or report it.
+
+Not found: a copy that is written in another way (another encoding or spelling,
+UTF-16), a copy that was cut so short that no word of 8 characters is left, and
+short words alone. In a longer text, a word with punctuation around it is
+searched with that punctuation; without it, the word is only reported. The
+search index has no accents, so purge can also stop for a kept word that
+differs only by its accents.
+
+The verdict lines name the row, column or table, not
+the word. One exception: when an installed procedure cannot be retired, its
+path is printed as it is, and a skill name can contain a word of the purged
+text. The output prints at most 20 places and a count. Surviving
 rows that still quote purged-content tokens (e.g. a mid-chain `update`
-successor, kept by design) are listed as WARNINGs in the summary. Exit **5**
+successor, kept by design) are listed as WARNINGs in the summary, also when a
+clean-up step failed. Exit **5**
 has two shapes: (a) residue detected after deletion — the deny-list rows are
-already recorded while content may remain: clean the named surface, then
-delete those rows from `purged_id` (or re-purge the surviving carrier) so
-peer imports stay denied only while content exists; (b) the delivery-state
+already recorded while content may remain: clean the named surface, then run
+the same command again. Do NOT delete the rows from `purged_id`: without them
+the second run is refused as an unknown id (exit 3) and a peer import can
+bring the content back. The second run no longer has the text, so it does not
+search the live store again: its exit 0 does NOT show that the named surface
+is clean. Check that surface yourself; (b) the delivery-state
 skew refusal (issue #322) — `<data>/ops` held delivery-state files from a
 family this client does not support, and the purge refused BEFORE touching
 the store: nothing was deleted, no `purged_id` rows exist, and the named
