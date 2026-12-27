@@ -387,7 +387,10 @@ Disclosed divergences from the local path (all deliberate):
   the hub refuses them as before. The hub stores the namespace exactly
   as the client named it. When a namespace looks like a credential, the op
   queue refuses the write: it is not queued or sent. Upper and lower case count
-  the same, because a name from a git remote or a folder is in lower case. In
+  the same, because a name from a git remote or a folder is in lower case. A
+  plain hex run (32 or more characters) or base64 run (40 or more) counts only
+  directly after a label such as `token/`, `secret:` or `key=`, so a commit or
+  checksum folder stays allowed. In
   remote mode these automatic producers follow the same rule, and none of them
   keeps the name on this machine: auto-retain, the Hermes live correction
   capture, the fallback of the correction hook, the failure reports at Stop and

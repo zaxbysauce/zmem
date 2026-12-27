@@ -543,19 +543,32 @@ _NAMESPACE_CREDENTIAL_PATTERNS = [
     re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
     for pattern in SECRET_CREDENTIAL_PATTERNS
     if isinstance(pattern, re.Pattern)]
+# The words of _CREDENTIAL_WINDOW_RE as one whole name part, with the next part
+# in group 1. "session" is left out: hosts name folders after a session ID.
+_NAMESPACE_LABEL_RE = re.compile(
+    r"(?i)(?<![\w.-])(?:secret|password|passwd|pwd|pass|passphrase"
+    r"|bearer|credential|auth|hmac|signing|cookie"
+    r"|(?:(?:access|auth|api)[_-]?)?token"
+    r"|(?:(?:api|private|ssh|gpg|pgp|aes|master|encryption|decryption|access"
+    r"|cipher|secret)[_-]?)?key)[/:=]+(?=([^/:=]+))")
 
 
 def namespace_has_credential(namespace: str) -> bool:
     """``has_credential_shape`` for a namespace, in any case.
 
     A remote URL can write a token with percent codes ("ghp%5F"), so the
-    decoded name counts too.
+    decoded name counts too. A generic hex or base64 run counts only directly
+    after a credential label ("token/<run>"). Without a label it stays allowed,
+    because a commit or checksum folder has the same shape.
     """
     name = namespace or ""
     return any(
         has_credential_shape(form)
         or any(pattern.search(form)
                for pattern in _NAMESPACE_CREDENTIAL_PATTERNS)
+        or any(pattern.match(label[1])
+               for label in _NAMESPACE_LABEL_RE.finditer(form)
+               for pattern in SECRET_GENERIC_PATTERNS)
         for form in {name, unquote(name)})
 
 

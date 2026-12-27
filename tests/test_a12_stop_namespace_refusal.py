@@ -43,6 +43,8 @@ REFUSED = "namespace_secret_like"
 TOKENS = [("ghp_" + "a1B2c3D4e5" * 4, "a1B2c3D4e5" * 4),
           ("AKIA" + "A1B2C3D4" * 2, "A1B2C3D4" * 2),
           ("eyJ" + "a1B2c3D4e5" * 4 + "." + "Z9y8X7w6V5", "a1B2c3D4e5" * 4)]
+# A token without a shape of its own: only the label before it tells.
+HEX = "a1b2c3d4" * 5
 # No git child may ask for a password, read a credential helper or hang. Nothing
 # here contacts a remote: the resolver only reads the URL of "origin".
 GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "echo",
@@ -101,14 +103,14 @@ def _payload(event, project):
     return {**payload, "transcript_path": str(transcript)}
 
 
-def _checkout(repository):
+def _checkout(repository, parent="https://github.com/acme/"):
     """A git checkout with an ordinary folder name and this remote."""
     project = Path(tempfile.mkdtemp(prefix="work-", dir=_SCRATCH))
     subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=60,
                    env={**os.environ, **GIT_ENV, "GIT_TERMINAL_PROMPT": "0"})
     subprocess.run(
         ["git", "-C", str(project), "remote", "add", "origin",
-         "https://github.com/acme/%s.git" % repository], check=True, timeout=60,
+         "%s%s.git" % (parent, repository)], check=True, timeout=60,
         env={**os.environ, **GIT_ENV, "GIT_TERMINAL_PROMPT": "0"})
     return project
 
@@ -163,6 +165,52 @@ def test_failure_report_with_an_ordinary_name_reaches_the_hub():
                         ("stop_evidence", NS, 1)], (event, calls)
             assert bool(result["additionalContext"]) is (event == "Stop"), result
             assert log == [], (event, log)
+
+
+def test_labelled_run_in_a_remote_is_refused():
+    """main masked this run in the queue, so the raw name must not pass."""
+    project = _checkout("repo", "https://git.example.test/token/" + HEX + "/")
+    name = "project:git.example.test/token/" + HEX + "/repo"
+    for event in ("Stop", "SubagentStop"):
+        with _client() as (data, calls, output):
+            result = broker.handle_event(event, _payload(event, project))
+            log, shown = _log(data), _shown(data, output, result)
+        assert calls == [], (event, [tool for tool, _args in calls])
+        assert [(row["event"], row["reason"]) for row in log] == [
+            (event, REFUSED)], (event, log)
+        assert HEX not in shown, event
+    with _client() as (data, _calls, output):
+        entry = opqueue.enqueue("local", "capture", {
+            "content": "use bun in this project", "namespace": name,
+            "type": "lesson"})
+        assert (entry["status"], entry["error"]) == ("rejected", REFUSED), entry
+        assert HEX not in _shown(data, output, entry)
+
+
+def test_only_a_label_makes_a_generic_run_a_credential():
+    from redaction import namespace_has_credential
+    base = "project:git.example.test/"
+    refused = [base + label + HEX + "/repo" for label in (
+        "token/", "Token/", "access_token=", "access_token/", "key:", "key/",
+        "api_key/", "apikey/", "secret/", "secret%2F", "secret%2f", "key%3A",
+        "auth%3D", "password/", "passwd/", "pwd/", "auth/", "bearer/",
+        "credential/")]
+    refused += [
+        "project:token/" + HEX, "token/" + HEX.upper(),
+        base + "token/" + HEX[:32],   # the hex floor
+        base + "token/" + "k7Qz" * 10]  # the base64 floor, 40 characters
+    assert [name for name in refused
+            if not namespace_has_credential(name)] == []
+    allowed = [base + part for part in (
+        HEX, HEX + "/repo", "org/repo-" + HEX, "org/sha256/" + "0f" * 32,
+        "tokenizer/" + HEX, "monkey/" + HEX, "author/" + HEX,
+        "token/repo", "token/" + HEX[:31], "token/" + "k7qz" * 9 + "k7q",
+        # The base64 run may hold "/", but only one path part is the value.
+        "auth/frontend/components/buttons/primary/navigation/index",
+        "sk-learn", "sk-learn-contrib/" + HEX,
+        # Hosts name folders after a session ID (is_hex_session_ref).
+        "session/" + HEX[:32])]
+    assert [name for name in allowed if namespace_has_credential(name)] == []
 
 
 def _entry(number, namespace, **extra):

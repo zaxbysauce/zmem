@@ -438,7 +438,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   before it is sent.
   The training capture refuses it too, the local copy that the correction hook keeps
   when the queue for the hub fails never holds it, and the namespace cache no longer
-  records it. Such a name is found in upper and in lower case.
+  records it. Such a name is found in upper and in lower case. A plain hex or
+  base64 run counts only directly after a label (`token/<run>`).
   Update the Hermes plugin and the zmem checkout in any order: an older `store.py`
   captures as before, but does not refuse such a name in MCP mode.
   Failure reports with a regular expression or a relative path are kept, while
