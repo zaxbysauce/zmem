@@ -882,18 +882,31 @@ def test_launcher_refuses_a_token_in_the_git_remote():
         transcript = client.parent / "transcript.jsonl"
         transcript.write_text(json.dumps({
             "type": "user", "uuid": "u-1", "timestamp": "2026-10-01T00:00:00Z",
-            "message": {"role": "user", "content": REMEMBER}}) + "\n",
+            "message": {"role": "user", "content": REMEMBER}}) + "\n"
+            + json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+                 "content": "no rule for the target"}]}}) + "\n",
             encoding="utf-8")
         output = ""
         for hook in ("session-start", "recall", "capture-correction",
-                     "session-end"):
+                     "reflect", "subagent-reflect", "session-end"):
+            extra = {"agent_id": "a1", "agent_transcript_path": str(
+                transcript)} if hook == "subagent-reflect" else {}
             answer = _run_launcher(env, PLAIN, project, hook,
-                                   transcript_path=str(transcript))
+                                   transcript_path=str(transcript), **extra)
             output += answer if hook == "capture-correction" else ""
         return client, env, output
 
+    def refused_reports(client):
+        log = client / "broker-log.jsonl"
+        rows = [json.loads(line) for line in log.read_text(
+            encoding="utf-8").splitlines()] if log.exists() else []
+        return [row["event"] for row in rows
+                if row["reason"] == "namespace_secret_like"]
+
     for token in ("ghp_" + TOKEN_BODY, AKIA, JWT):
         client, env, output = session("remote-token", token)
+        assert refused_reports(client) == ["Stop", "SubagentStop"], token[:4]
         body = re.split("ghp_|AKIA|eyJ", token)[1].split(".")[0]
         assert "looks like a credential" in output, (token[:4], output)
         assert body.lower() not in output.lower(), output
@@ -907,6 +920,7 @@ def test_launcher_refuses_a_token_in_the_git_remote():
         assert found == [], (token[:4], found)
     # Control: the same session with an ordinary name does write.
     client, env, _output = session("remote-plain", "Plain-Name")
+    assert refused_reports(client) == []
     expected = "project:github.com/acme/plain-name"
     assert [entry["args"]["namespace"] for entry in _queued(env)] == [expected]
     assert any(name.startswith("namespace-cache/")

@@ -431,8 +431,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   that still wait in the queue of an older client are now stored, unless their
   namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
   Project names arrive unchanged, and a name that looks like a credential is refused with a message.
-  In remote mode auto-retain and the Hermes correction capture refuse such a name too
-  (`namespace_secret_like`), and a Hermes checkpoint that must be saved then raises.
+  In remote mode auto-retain, the Hermes correction capture and the failure
+  reports at Stop refuse such a name too (`namespace_secret_like`; for the reports
+  only `broker-log.jsonl` shows it), and a Hermes checkpoint that must be saved
+  then raises. An entry with such a name in the queue of an older client is refused
+  before it is sent.
   The training capture refuses it too, the local copy that the correction hook keeps
   when the queue for the hub fails never holds it, and the namespace cache no longer
   records it. Such a name is found in upper and in lower case.

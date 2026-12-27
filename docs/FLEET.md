@@ -390,9 +390,11 @@ Disclosed divergences from the local path (all deliberate):
   the same, because a name from a git remote or a folder is in lower case. In
   remote mode these automatic producers follow the same rule, and none of them
   keeps the name on this machine: auto-retain, the Hermes live correction
-  capture, the fallback of the correction hook, and the training capture (which
-  records names only with the three `ZMEM_CAPTURE_*` consent settings). They store
-  nothing and give the reason `namespace_secret_like`: a message in the
+  capture, the fallback of the correction hook, the failure reports at Stop and
+  SubagentStop, and the training capture (which records names only with the three
+  `ZMEM_CAPTURE_*` consent settings). They store and send nothing and give the
+  reason `namespace_secret_like`: one line without the name in
+  `broker-log.jsonl` for a failure report (the hook shows nothing), a message in the
   correction hook, a stderr line in the Hermes hook, one warning per session and
   the text of the checkpoint error in the Hermes provider. The training capture
   gives it only to its caller. The Hermes producers also do this in MCP mode;
@@ -400,14 +402,18 @@ Disclosed divergences from the local path (all deliberate):
   `ZMEM_HERMES_MODE=mcp`, not from the config file of the provider. An older
   `store.py` below a newer Hermes plugin captures as before, without this
   refusal in MCP mode. The namespace cache never holds such a name, also in
-  local mode; after a git failure the name is then `user:global`.
+  local mode; after a git failure the name is then `user:global`. An entry with
+  such a name that an older client queued is refused at the next flush, before
+  it is sent, and the entries that depend on it are blocked. The refused entry
+  stays in the local queue file until its retention ends. A name that a hub
+  already holds is not removed.
   The rule does not cover:
   - local mode;
   - the manual commands: `queue-add` in remote mode, also
     `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
   - the knowledge delivery queue;
-  - calls that go directly to the hub: recall, the failure reports at Stop, and
-    the Hermes provider and OpenCode tools. They send the name as it is.
+  - calls that go directly to the hub: recall, and the Hermes provider and
+    OpenCode tools. They send the name as it is.
 
   The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary

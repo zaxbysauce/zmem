@@ -409,6 +409,31 @@ def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
     return namespace_has_credential(str(args.get("namespace") or ""))
 
 
+def _refuse_credential_names(principal: str, entries: list[dict[str, Any]],
+                             env=None) -> bool:
+    """Refuse the pending entries that ``enqueue`` refuses now.
+
+    An older client queued them, because it knew a token only in its real case
+    (issue #698). An entry that depends on a refused one is blocked: ``flush``
+    would otherwise look for the refused entry each time and stop there.
+    Returns whether an entry changed."""
+    receipts: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        op_id, args = entry.get("op_id"), entry.get("args")
+        dependency = entry.get("depends_on")
+        if entry.get("status") != "pending" or not isinstance(op_id, str):
+            continue
+        if isinstance(args, Mapping) and _namespace_has_credential(args):
+            receipts[op_id] = {"op_id": op_id, "status": "rejected",
+                               "error": NAMESPACE_SECRET_LIKE}
+        elif isinstance(dependency, str) and dependency in receipts:
+            receipts[op_id] = {"op_id": op_id, "status": "blocked",
+                               "error": "dependency_not_committed"}
+    if receipts:
+        mark_receipts(principal, list(receipts.values()), env)
+    return bool(receipts)
+
+
 def enqueue(principal: str, op: str, args: Mapping[str, Any],
             depends_on: Optional[str] = None, client_seq: Optional[int] = None,
             env=None, dedup_key: Optional[str] = None,
@@ -649,6 +674,8 @@ def flush(principal: str, http, env=None,
     cutoff limits the entire batch; otherwise the budget is applied per
     chunk."""
     all_entries = _read_entries(queue_path(principal, env))
+    if _refuse_credential_names(principal, all_entries, env):
+        all_entries = _read_entries(queue_path(principal, env))
     rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
         return None

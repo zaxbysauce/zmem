@@ -638,6 +638,14 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
         return {"additionalContext": ""}
     evidence, true_total = evidence_pack
     ns = _namespace(payload, env)
+    from redaction import namespace_has_credential  # noqa: PLC0415 - lazy
+    if namespace_has_credential(ns):
+        # Issue #698: the hub would store the name, and each client would get
+        # it back in its snapshot. The log line must not hold it either.
+        from fleet import opqueue  # noqa: PLC0415 - lazy import
+        return _fail_open(event, opqueue.NAMESPACE_SECRET_LIKE,
+                          "the project name looks like a credential; "
+                          "the failure report was not sent", started)
     agent_id = payload.get("agent_id") if agent else None
     if agent and session_id and not _event_text(payload, "agent_id"):
         # Match the local hook's transcript identity without sending a path.
