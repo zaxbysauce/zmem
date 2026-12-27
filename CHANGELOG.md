@@ -434,6 +434,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `turns_parsed` and `lines_skipped`, with a warning when nothing could be read
   (#730).
 
+- A queued `update`, `supersede` or `invalidate` now retires installed
+  procedures built on the changed memory in the same batch, and reports
+  `procedure_retirement_error` on the receipt when it cannot (#726). A queued
+  `add` or `capture` that folds into such a memory reports it too. When the
+  first response is lost, the resent op retries the retirement and reports it
+  again, if its principal may still apply the op. The new
+  read-only `writes-by-tag` command lists the memories that carry a tag and were
+  created since a time (#727).
+
 - Four operator messages now name the real cause (#731, #732, #733, #734). An
   `add`, `update`, `ingest-jsonl`, `entity-card` and `episode-close --summary`
   that cannot use the embedding lease folder exit 77 with
