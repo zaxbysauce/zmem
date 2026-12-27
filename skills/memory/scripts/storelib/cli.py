@@ -332,6 +332,11 @@ def _hermes_capture_correction(namespace: str, session_id: str,
         item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
         if not item_type:
             return False
+        from capture_quality import remote_namespace_refused
+        if remote_namespace_refused(namespace):
+            print("[zmem] hermes: namespace_secret_like; nothing was queued, "
+                  "use another project name", file=sys.stderr)
+            return False
         item = cq.make_item(
             message=text, type_=item_type, patterns=patterns,
             confidence=confidence, sentiment=sentiment, decay_days=decay_days,
@@ -1237,6 +1242,10 @@ def _cmd_ops_enqueue(args) -> int:
         dk = None
     entry = _opqueue.enqueue(principal, args.op, op_args,
                              env=dict(os.environ), dedup_key=dk)
+    if entry.get("status") == "rejected":
+        print("[zmem] ops-enqueue: " + _opqueue.NAMESPACE_REFUSAL,
+              file=sys.stderr)
+        return 2
     out = {"ok": True, "op_id": entry.get("op_id"), "op": args.op,
            "status": entry.get("status", "pending"), "queue": "ops",
            "expired_dropped": entry.get("expired_dropped", 0)}
@@ -7720,6 +7729,13 @@ def main():
                 # The disabled path reads no input, invokes no adapter, opens
                 # no SQLite, touches no queue file (issue #177 Design step 3).
                 _retain_result(0, True)
+                sys.exit(0)
+            # An error in the check ends in the handler below.
+            from capture_quality import remote_namespace_refused
+            if remote_namespace_refused(args.namespace):
+                _retain_err("[zmem] retain: namespace_secret_like; nothing "
+                            "was queued, use another project name\n")
+                _retain_result(0, False, "namespace_secret_like")
                 sys.exit(0)
             if args.input_path is None or args.input_path == "-":
                 raw = _retain_read_stdin()

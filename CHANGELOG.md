@@ -424,6 +424,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- In remote mode, corrections that you type now reach the shared hub, and
+  without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
+  or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
+  failure reports at Stop; `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` does. Corrections
+  that still wait in the queue of an older client are now stored, unless their
+  namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
+  Project names arrive unchanged, and a name that looks like a credential is refused with a message.
+  In remote mode auto-retain, the Hermes correction capture and the failure
+  reports at Stop refuse such a name too (`namespace_secret_like`; for the reports
+  only `broker-log.jsonl` shows it), and a Hermes checkpoint that must be saved
+  then raises. An entry with such a name in the queue of an older client is refused
+  before it is sent.
+  The training capture refuses it too, the local copy that the correction hook keeps
+  when the queue for the hub fails never holds it, and the namespace cache no longer
+  records it. Such a name is found in upper and in lower case. A plain hex or
+  base64 run counts only directly after a label (`token/<run>`).
+  Update the Hermes plugin and the zmem checkout in any order: an older `store.py`
+  captures as before, but does not refuse such a name in MCP mode.
+  Failure reports with a regular expression or a relative path are kept, while
+  a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
+  token is reported as `authorization_denied`, and Hermes remote mode from the
+  config file no longer writes local evidence. (#698, #699, #700, #701)
+
 - OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
   the transcript archive keeps assistant content with secret shapes masked, and
   an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The

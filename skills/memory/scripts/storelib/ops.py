@@ -561,7 +561,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                 prepared[index] = writelib.prepare_add_embedding(
                     conn, content=content,
                     tags=_scrub(_strip_attribution(args.get("tags") or "")),
-                    source_ref=_scrub(str(args.get("source_ref") or "")),
+                    source_ref=_scrub_source_ref(args.get("source_ref")),
                     capture_mode=_capture_mode(args),
                     allow_worker=(not raw.get("depends_on") and write_allowed(effective)),
                 )
@@ -577,7 +577,7 @@ def _prepare_batch_embeddings(conn, ops, principal, effective, batch_types):
                     continue
                 target_ns = _target_namespace(conn, target)
                 tags = _scrub(_strip_attribution(str(args.get("tags") or ""))) or None
-                source_ref = _scrub(str(args.get("source_ref") or "")) or None
+                source_ref = _scrub_source_ref(args.get("source_ref")) or None
                 if target_ns is not None:
                     if not _namespace_allowed(effective, target_ns):
                         continue
@@ -1139,6 +1139,13 @@ def _scrub(value: Optional[str]) -> str:
     return redacted
 
 
+def _scrub_source_ref(value: Any) -> str:
+    """``_scrub``, except that a plain session ID stays (issue #698)."""
+    from redaction import is_hex_session_ref
+    ref = str(value or "")
+    return ref if is_hex_session_ref(ref) else _scrub(ref)
+
+
 def _add_changed_source(conn, args: Any, memory_id: str, applied_at: str) -> bool:
     """Did this recorded add or capture fold into an existing procedure source?
 
@@ -1229,7 +1236,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             content=content,
             tags=_scrub(_strip_attribution(args.get("tags") or "")),
             signal=str(args.get("signal") or "none"),
-            source_ref=_scrub(str(args.get("source_ref") or "")),
+            source_ref=_scrub_source_ref(args.get("source_ref")),
             capture_mode=_capture_mode(args),
             _prepared_embedding=prepared_embedding,
             taint="untrusted_tool",  # network-fed route: client taint claims
@@ -1266,7 +1273,7 @@ def _apply_one(conn: sqlite3.Connection, op_id: str, kind: str,
             namespace=args.get("namespace") or None,
             type_=args.get("type"),
             tags=_scrub(_strip_attribution(str(args.get("tags") or ""))) or None,
-            source_ref=_scrub(str(args.get("source_ref") or "")) or None,
+            source_ref=_scrub_source_ref(args.get("source_ref")) or None,
             signal=args.get("signal"),
             taint="untrusted_tool",
             capture_mode=_capture_mode(args),

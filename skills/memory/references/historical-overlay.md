@@ -3291,6 +3291,12 @@ configured `ZMEM_NAMESPACE=user:global` files to the global queue only when the
 project is unknown, because a known project replaces it. The Hermes provider is
 different: its auto-retain files to the documented `user:global` default.
 
+In remote mode (`ZMEM_REMOTE_URL`, or `ZMEM_CAPTURE_REMOTE=1`, which the Hermes
+lanes set for the child in MCP mode; an older `store.py` ignores it) a namespace
+that looks like a credential, in any case, is refused: nothing is
+queued, and `retain` answers `"ok":false` with
+`"reason":"namespace_secret_like"`. A required Hermes checkpoint then raises.
+
 When a waiting outcome item cannot be updated, `retain` answers `"ok":false`. A
 required Hermes checkpoint then raises although the older item stays queued,
 because the newer evidence is not saved yet; a retry repeats the update.

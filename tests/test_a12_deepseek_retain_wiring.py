@@ -66,7 +66,7 @@ def _scratch():
     atexit.register(shutil.rmtree, scratch, ignore_errors=True)
     plugin = scratch / "plugin"
     plugin.mkdir()
-    for module in (REPO_ROOT / "deepseek-plugin").glob("*.mjs"):
+    for module in (REPO_ROOT / "deepseek-plugin").glob("*.[cm]js"):
         shutil.copy(module, plugin / module.name)
     stub = scratch / "node_modules" / "@deepseek-ai" / "dsh-llm"
     stub.mkdir(parents=True)

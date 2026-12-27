@@ -57,7 +57,13 @@ TOOL_REFUSAL_CODES = ("namespace_not_allowed", "capability_denied",
                       "principal_mismatch")
 
 
-class ToolRefusalError(RuntimeError):
+class ToolAnsweredError(RuntimeError):
+    """The hub answered the call, and the answer is an error."""
+
+    hub_answered = True
+
+
+class ToolRefusalError(ToolAnsweredError):
     """A tool's structured refusal carrying one SAFE machine code.
 
     Still a :class:`RuntimeError`, so every legacy ``except RuntimeError``
@@ -178,7 +184,7 @@ async def _call(url: str, token: str, tool: str, arguments: dict, *,
         ).strip()
         if preview_tool and errs == f"Unknown tool: {tool}":
             return {"ok": False, "reason": "bounded-page-unsupported"}
-        raise RuntimeError(f"tool returned isError=True: {errs[:200]}")
+        raise ToolAnsweredError(f"tool returned isError=True: {errs[:200]}")
     parts = []
     for block in (result.content or []):
         text = getattr(block, "text", None)
@@ -199,10 +205,10 @@ async def _call(url: str, token: str, tool: str, arguments: dict, *,
                 err_text = str(obj["error"])[:200]
                 # A whitelisted refusal code becomes the typed error (the
                 # knowledge transport classifies it without string-guessing);
-                # every other error keeps the legacy RuntimeError.
+                # every other error stays a RuntimeError with its text.
                 if err_text in TOOL_REFUSAL_CODES:
                     raise ToolRefusalError(err_text)
-                raise RuntimeError(err_text)
+                raise ToolAnsweredError(err_text)
             return obj
     raise ValueError("prefetch response was not a JSON object")
 
