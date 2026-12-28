@@ -499,6 +499,17 @@ function appendCheapReadDecision(meta, env = process.env) {
     } catch { /* Best-effort logging cannot change hook admission. */ }
 }
 
+// A namespace can hold a credential (issue #698). Without the mask the name
+// is hidden as a whole.
+function maskedNamespace(namespace) {
+    try {
+        const { maskNamespace } = require("../deepseek-plugin/mask-secrets.cjs");
+        return maskNamespace(namespace);
+    } catch {
+        return namespace ? "[REDACTED_SECRET]" : "";
+    }
+}
+
 // Append the launcher-side outer-timeout decision record. Returns the
 // structured record (the tests/fixtures/timeout/expected_timeout.json shape);
 // a log-write failure fails open (the record is still returned, the hook
@@ -506,7 +517,7 @@ function appendCheapReadDecision(meta, env = process.env) {
 function appendOuterTimeoutDecision(env, hookName, stage, fields = {}) {
     const e = env || {};
     const record = {
-        namespace: e.ZMEM_NAMESPACE || "",
+        namespace: maskedNamespace(e.ZMEM_NAMESPACE),
         outer_timeout: 1,
         reason: "omitted",
         stage: stage || "launcher",
@@ -1588,6 +1599,13 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
             resolveMs: options.namespaceResolveMs,
             requireResolved: options.requireResolvedNamespace === true || hookName === "capture-correction" || hookName === "capture-failure",
         }) : "";
+    // The resolver answers user:global only when the project is unknown. Say
+    // so, unless the operator configured user:global: retention must not file
+    // an unknown project's text there (issue #718). An inherited user:global
+    // that carries the mark is an outer launcher's fallback, not a setting.
+    env.ZMEM_NAMESPACE_FALLBACK = env.ZMEM_NAMESPACE === "user:global"
+        && ((process.env.ZMEM_NAMESPACE || "").trim() !== "user:global"
+            || process.env.ZMEM_NAMESPACE_FALLBACK === "1") ? "1" : "";
     env.ZMEM_SKILLS_DIRS = skillsDirs;
     env.ZMEM_TIER0 = tier0;
     env.ZMEM_CTX_BUDGET = ctxBudget;

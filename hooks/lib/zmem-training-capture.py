@@ -734,6 +734,21 @@ def _clear_correlated(payload: Mapping[str, Any], env: Mapping[str, str],
         return {}
 
 
+def _namespace_refused(payload: Mapping[str, Any], env: Mapping[str, str]) -> bool:
+    """True for a credential in the namespace of a hub client (issue #698).
+
+    A capture stays in a local store, and that would keep the name. Local mode
+    returns before the import, because this path has a short time limit."""
+    if payload.get("remote") is not True and not _text(env.get("ZMEM_REMOTE_URL")):
+        return False
+    scripts = str(_scripts_dir())
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from redaction import namespace_has_credential
+    return namespace_has_credential(
+        _identity_text(payload, "namespace", limit=512))
+
+
 def run_action(payload: Mapping[str, Any], *, env: Mapping[str, str] | None = None,
                api: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Run one adapter action; all host-facing errors are fail-open."""
@@ -742,6 +757,11 @@ def run_action(payload: Mapping[str, Any], *, env: Mapping[str, str] | None = No
         if _text(values.get("ZMEM_CAPTURE"), limit=32).strip() == "0":
             return {}
         action = _first_text(payload, "action", limit=32)
+        # "clear" writes hashed keys only, and it removes older captures. An
+        # error in the check ends in the handler below, which stores nothing.
+        if action != "clear" and _namespace_refused(payload, values):
+            print("namespace_secret_like", file=sys.stderr)
+            return {"error": "namespace_secret_like"}
         loaded = api if api is not None else _load_api()
         if action == "clear":
             return _clear_correlated(payload, values, loaded)

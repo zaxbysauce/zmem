@@ -115,12 +115,19 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                     row = {**row, "embedding": None}
                 if need_opposition_rows:
                     notices.append({"id": row["id"], "content": row["content"]})
+                if expires is None:
+                    # A durable write can fold only into an explicitly durable
+                    # keeper. Older databases omit the marker, so their rows
+                    # are ineligible until the migration is applied.
+                    row = {**row, "projection": {
+                        **row["projection"], "expiring": row.get("expiring") is not False,
+                    }}
                 yield row
             if len(rows) < 16:
                 break
 
     plan = plan_add(candidates(), content=content, tags=tags, type_=type_, confidence=confidence,
-                    taint=taint, signal=signal, embedding=embedding)
+                    taint=taint, signal=signal, embedding=embedding, durable_keeper_only=expires is None)
     warnings.extend(plan["warnings"])
     changes, pairs = [], []
     mid = plan["keeper_id"]
@@ -128,6 +135,9 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         stored = None
         projection = {**plan["keeper_changes"], "taint": plan["keeper_taint"], "last_retrieved": now}
         row = plan["keeper"]
+        left_out = write.join_tags(row["tags"], tags)[1]
+        if left_out:
+            warnings.append(write.tags_truncated_warning(left_out, mid))
         sets = [_entity_set(mid, row["content"], projection.get("tags", row["tags"]),
                             namespace)]
         expires = embedding = space = None

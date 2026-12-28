@@ -99,6 +99,10 @@ function run(argv, opts = {}) {
   // the grace does not alter the already-resolved result.
   const spawnFn = opts.spawn || spawn;
   return new Promise((resolve) => {
+    if (opts.signal?.aborted) {
+      resolve({ code: null, out: "", err: "", aborted: true });
+      return;
+    }
     let settled = false;
     let out = "";
     let err = "";
@@ -124,6 +128,7 @@ function run(argv, opts = {}) {
     const settle = (result) => {
       if (settled) return;
       settled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
       clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
       resolve(result);
@@ -139,10 +144,21 @@ function run(argv, opts = {}) {
       const grace = opts.escalateGraceMs ?? 2000;
       hardTimer = setTimeout(() => { killSafe("SIGKILL"); }, grace);
     }, opts.timeoutMs || 20000);
+    // Host cancel: settle now and clean up the child like a deadline.
+    function onAbort() {
+      settle({ code: null, out, err, aborted: true });
+      killSafe();
+      hardTimer = setTimeout(() => { killSafe("SIGKILL"); },
+        opts.escalateGraceMs ?? 2000);
+    }
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.on("data", (d) => { if (!settled) out += d; });
     child.stderr.on("data", (d) => { if (!settled) err += d; });
     child.on("error", () => { if (hardTimer) clearTimeout(hardTimer); settle({ code: 1, out, err }); });
     child.on("close", (code) => { if (hardTimer) clearTimeout(hardTimer); settle({ code: code ?? 1, out, err }); });
+    // A child that exits without reading breaks the pipe; unheard, that
+    // EPIPE is an uncaught exception in the host.
+    child.stdin.on?.("error", () => {});
     if (opts.stdin) { child.stdin.write(opts.stdin); }
     child.stdin.end();
   });
@@ -158,13 +174,20 @@ function lastJson(text) {
   return null;
 }
 
+// Keep dash-prefixed text attached to its option for argparse.
+export function textOptionArgs(option, value) {
+  return typeof value === "string" && value.startsWith("-")
+    ? [`${option}=${value}`]
+    : [option, value];
+}
+
 // Passive moment through the T-05 CLI seam (both modes; remote_gate routes).
 // opts.env MERGES over the consumer's env defaults (caller keys win,
 // childEnv normalization + ZMEM_HOST still apply) — never replaces them.
 export async function runMoment(moment, { query = "", session, namespace, cwd, env: extraEnv, ...opts } = {}) {
   const args = [process.execPath.startsWith("python") ? process.execPath : "python",
     "-X", "utf8", STORE_PY, "prefetch", "--reserve", "--json",
-    "--query", query || "", "--namespace", namespace || "user:global",
+    ...textOptionArgs("--query", query || ""), "--namespace", namespace || "user:global",
     "--moment", moment, "--lane", "deepseek",
     "--session-id", session || ""];
   if (process.env.ZMEM_PRINCIPAL && !(process.env.ZMEM_REMOTE_URL || "").trim()) {

@@ -1926,6 +1926,10 @@ def _legacy_unscoped_flag(namespace: Optional[str]) -> list[str]:
 _PROMPT_TS_MAX = 64
 
 
+def _query_args(query: str) -> list[str]:
+    return ["--query=" + query] if query.startswith("-") else ["--query", query]
+
+
 def _valid_prompt_timestamp(value: object) -> Optional[str]:
     if not isinstance(value, str):
         return None
@@ -1974,6 +1978,107 @@ def _valid_mcp_namespace(namespace: str) -> bool:
     if ns == "user:global":
         return True
     return bool(_NAMESPACE_VALIDATOR and _NAMESPACE_VALIDATOR(ns))
+
+
+# Issue #699: absolute paths inside failure text. A regular expression, an
+# escaped line break and a relative path are ordinary text. When one text can
+# be both, the path wins.
+_BACKSLASH_START = r"(?:(?<![\w.\\/+*?}])|(?<=\\[nrt]))"
+_SLASH_START = r"(?:(?<![\w.\\/*<@#])|(?<=\\[nrt]))"
+_QUOTED_START = r"""(?:^|(?<=[\s"'`(=[<{|@]))"""
+_NO_CODE = r"(?!x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|\d{1,3}(?![\w.]))"
+_EVIDENCE_PATH_RES = tuple(re.compile(pattern) for pattern in (
+    # C:\x, C:/x, C:x\y and file:/x. "Error:\n" and "port:\d+" have no drive.
+    r"(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))[A-Za-z]:"
+    r"(?:[\\/]|[\w.$~-]+(?:[\\/]|(?: [\w.$~()-]+){1,3}\\))",
+    r"(?i:file:/)",
+    # %USERPROFILE%\x, $env:TEMP\x, ~/x.
+    r"(?i:%\w+%|\$env:\w+|\$\{?home\}?|(?<![\w.])~)[\\/]",
+    # \\srv and \\srv\share. In \\d+ the name has one letter.
+    _BACKSLASH_START + r"\\{2,}" + _NO_CODE
+    + r"(?![nrtb])[A-Za-z0-9](?:\w[\w.-]*|[\w.-]*\\+\w{2})",
+    _QUOTED_START + r"\\{2,}[nrtb]\w+(?!\w|\\+[nrtb](?!\w))",
+    # Two backslashes and then one: a server, not an escaped escape.
+    _BACKSLASH_START + r"\\\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[\w.-]",
+    r"\\\\[.?]\\\w",
+    # A usual root directory, and a text that is one rooted name.
+    r"(?<![\w.\\/])\\+(?i:users|windows|program files|programdata|te?mp)\\",
+    r"^\s*\\+" + _NO_CODE + r"\w[\w.$~ -]+$",
+    # \Users and \secret.txt. A name that starts with n, r, t or b can be an
+    # escape and a word, so it needs more evidence.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[^\W_]\w{2,}",
+    _BACKSLASH_START + r"\\(?i:te?mp)\b",
+    _QUOTED_START + r"\\[nrtb][\w-]*(?:\.[\w-]+)*\.(?:bak|bat|c|cfg|cmd|conf"
+    r"|cpp|cs|csv|db|dll|docx?|env|exe|go|h|html?|ini|java|js|json|jsx|key"
+    r"|lock|log|md|mjs|pdf|pem|pfx|php|ps1|py|rb|rs|sh|sql|sqlite|tmp|toml"
+    r"|tsx?|txt|xlsx?|xml|ya?ml|zip)(?![\w(])",
+    r"(?<=\s)\\+[rtb][\w-]{3,}(?=\s|$)",
+    # \x\name, \.name\name and \name\name.
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrt])\w\\\w{2}",
+    _BACKSLASH_START + r"\\" + _NO_CODE + r"(?![nrtb])[A-Za-z0-9]\w"
+    r"[\w.$~-]*\\\w",
+    _BACKSLASH_START + r"\\[.$~]\w[\w.$~-]*\\[\w-]{2}",
+    _BACKSLASH_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}"
+    r"\\(?:(?![nrt]|b(?!\w)|[dswDSW][+*?{])\w|[.-]\w)",
+    _QUOTED_START + r"\\[nrtb]\w[\w.$~-]*(?: [\w.$~-]+){0,3}\\[nrt]\w",
+    # /srv/app/x. A route after an HTTP method is not a path, unless it starts
+    # with a usual root directory.
+    _SLASH_START + "".join(r"(?<!\b%s )" % method for method in (
+        "GET", "PUT", "POST", "HEAD", "PATCH", "DELETE", "OPTIONS"))
+    + r"/(?:[\w~$@][\w.~$@-]|\w/[\w.-]|\.\w)",
+    r"^\s*/\w",
+    r"(?:(?<![A-Za-z0-9_.\\/*])|(?<=\\[nrt]))/(?:Users|home|private|tmp|var"
+    r"|workspaces?|mnt|opt|root|etc|srv|usr|Volumes)/",
+    r"(?<![\w:/.])//[\w.-]+/\w",
+    r"</[\w.-]+/",
+    r"(?:^|\s)--?[A-Za-z]/\w",
+    # The client's redaction stops at a space, so "C:\data\J Doe\x" arrives
+    # as "[REDACTED_PATH] Doe\x".
+    r"\[REDACTED_PATH\][^\s\\/:,;\"']*(?: +(?!line \d)[^\s\\/:,;\"']+){0,8}"
+    r"[\\/]\w",
+    r"^\.\.$|/\.\./|\\\.\.\\",
+))
+_EVIDENCE_SCAN_CHARS = 4000
+_evidence_functions = None
+
+
+def _load_evidence_functions():
+    """The store checkout's evidence redaction, cached (issue #699)."""
+    global _evidence_functions
+    if _evidence_functions is None:
+        saved_path = sys.path[:]
+        sys.path.insert(0, str(_resolve_store_py().parent))
+        try:
+            from redaction import (  # noqa: PLC0415
+                redact_evidence_text, strip_terminal_codes)
+            _evidence_functions = (redact_evidence_text, strip_terminal_codes)
+        finally:
+            sys.path[:] = saved_path
+    return _evidence_functions
+
+
+def _path_free_evidence(value: object) -> str:
+    """The redacted text, or only a marker when it holds an absolute path.
+
+    The whole field goes, because the end of a path with spaces is unknown.
+    Call this before the length cap, which can cut a path in two.
+    """
+    try:
+        redact, strip_codes = _load_evidence_functions()
+        shown = redact(str(value), _EVIDENCE_SCAN_CHARS)
+        text = strip_codes(str(value)[:_EVIDENCE_SCAN_CHARS])
+    except (Exception, SystemExit) as exc:
+        # An older store checkout. Without this step a path can stay hidden.
+        logger.warning("stop evidence text withheld: %s", type(exc).__name__)
+        return "[REDACTED_PATH]"
+    # JSON doubles a backslash and can escape a slash. A nested code still
+    # hides a path in the first text, so search both.
+    forms = {form for item in (text, shown)
+             for form in (item, re.sub(r"\\([\\/])", r"\1", item))}
+    if any(pattern.search(form) for form in forms
+           for pattern in _EVIDENCE_PATH_RES):
+        return "[REDACTED_PATH]"
+    return shown
 
 
 def _parse_results(r: dict[str, Any]) -> dict[str, Any]:
@@ -2166,6 +2271,33 @@ def _build_snapshot_payload(
         "snapshot_revision": len(rows) + len(revoked),
         "payload_bytes": payload_bytes,
     }
+
+
+_MAP_UNAVAILABLE_LOG_INTERVAL_S = 60.0
+_map_unavailable_logged_at: Optional[float] = None
+
+
+def _principal_map_unavailable(cause: str) -> dict[str, Any]:
+    """The retryable answer of apply_ops to a map fault, with a hub log line.
+
+    No op was applied and no receipt is sent, so the client keeps every op
+    pending (issue #712). ``reason``, not ``error``: the client reports an
+    ``error`` payload as "empty-pool", which would hide the cause in its log.
+
+    Clients retry, so only one line is written in each interval. ``cause`` is
+    fixed text with at most the name of an exception class. The text of an
+    exception can quote the map.
+    """
+    global _map_unavailable_logged_at
+    now = time.monotonic()
+    if (_map_unavailable_logged_at is None or now - _map_unavailable_logged_at
+            >= _MAP_UNAVAILABLE_LOG_INTERVAL_S):
+        _map_unavailable_logged_at = now
+        sys.stderr.write(
+            "zmem-mcp: zmem_mcp_principal_map_unavailable apply_ops refused a "
+            f"batch and applied nothing: {cause}" + chr(10))
+    return {"ok": False, "reason": "principal_map_unavailable",
+            "retryable": True}
 
 
 def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, postgres_writer=None) -> "FastMCP":  # type: ignore[name-defined]
@@ -3101,9 +3233,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("recall: dropping invalid prompt_timestamp")
         n = min(_clamp_limit(limit), _HARD_LIMIT_MAX - _LINK_BUDGET_RESERVED)
+        query_args = _query_args(q[:_MAX_QUERY_CHARS])
         args = [
             "recall",
-            "--query", q[:_MAX_QUERY_CHARS],
+            *query_args,
             "--limit", str(n),
             "--global-limit", "3",
             "--json",
@@ -3111,7 +3244,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if diagnostics:
             args.append("--diagnostics")
         if _include_global_allowed(caller=caller):
-            args.insert(3, "--include-global")
+            args.insert(1 + len(query_args), "--include-global")
         args += _namespace_flag(namespace)
         args += _legacy_unscoped_flag(namespace)
         if prompt_ts:
@@ -3655,9 +3788,10 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("search: dropping invalid prompt_timestamp")
         n = _clamp_limit(limit)
+        query_args = _query_args(q[:_MAX_QUERY_CHARS])
         args = [
             "recall",
-            "--query", q[:_MAX_QUERY_CHARS],
+            *query_args,
             "--limit", str(n),
             "--global-limit", "3",
             "--no-hybrid",
@@ -3671,7 +3805,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             "--json",
         ]
         if _include_global_allowed():
-            args.insert(3, "--include-global")
+            args.insert(1 + len(query_args), "--include-global")
         args += _namespace_flag(namespace)
         args += _legacy_unscoped_flag(namespace)
         if prompt_ts:
@@ -4403,11 +4537,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if denied:
             return denied
         safe_query = (query or "").strip()[:_MAX_QUERY_CHARS]
-        query_arg = (["--query=" + safe_query] if safe_query.startswith("-")
-                     else ["--query", safe_query])
         args = [
             "prefetch",
-            *query_arg,
+            *_query_args(safe_query),
             "--namespace", namespace,
             "--session-id", session_id,
             "--moment", moment,
@@ -4748,6 +4880,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 if principal_map is not None and getattr(
                         resolved, "principal_id", ""):
                     cli_principal = str(resolved.principal_id)
+        denied_receipts: list[dict[str, Any]] = []
+        allowed_ops: list[dict[str, Any]] = []
         for op in ops:
             if not isinstance(op, dict):
                 return _error("each op must be an object")
@@ -4776,10 +4910,39 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             if effective_ns:
                 denied = _guard_namespace(effective_ns, caller=resolved)
                 if denied:
-                    return {"ok": False, **denied}
+                    # Issue #702: the guard's verdict is PER-OP. Record one
+                    # refusal receipt shaped exactly like the engine's
+                    # (storelib/ops.py _receipt) and keep going — the old
+                    # whole-batch return discarded every other op's outcome,
+                    # emitted no receipts, and wedged the client's flush
+                    # (opqueue.flush breaks on ok != true). The decision
+                    # still uses only the allow-list, never store state.
+                    denied_receipts.append({
+                        "op_id": op.get("op_id"),
+                        "op": kind,
+                        "status": "rejected",
+                        "canonical_id": None,
+                        "deduped": False,
+                        "error": denied.get("error", NAMESPACE_NOT_ALLOWED),
+                        "namespace": denied.get("namespace"),
+                        "detail": denied.get("detail"),
+                    })
+                    continue
+            allowed_ops.append(op)
+        if denied_receipts and principal_map is not None:
+            # A receipt is final. When the file is damaged or newer than the
+            # map that denied these ops, it may allow them (issue #712).
+            map_problem = principal_map.file_problem()
+            if map_problem is not None:
+                return _principal_map_unavailable(map_problem)
+        if not allowed_ops:
+            # Nothing routable: no engine call, nothing stored, and no
+            # existence information revealed (AC3: a denied op must not
+            # become a dedup/replay oracle).
+            return {"ok": True, "receipts": denied_receipts}
 
         payload_lines = []
-        for op in ops:
+        for op in allowed_ops:
             payload_lines.append(json.dumps(op, ensure_ascii=False))
         input_text = "\n".join(payload_lines) + "\n"
         args = ["apply-ops", "--in", "-", "--json"]
@@ -4827,6 +4990,13 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             try:
                 parsed = json.loads(result["stdout"])
                 receipts = parsed.get("receipts")
+                if parsed.get("reason") == "principal_map_unavailable":
+                    cause = parsed.get("cause")
+                    return _principal_map_unavailable(
+                        f"the engine cannot use the map ({cause})"
+                        if isinstance(cause, str) and cause.isidentifier()
+                        and len(cause) <= 64
+                        else "the engine cannot use the map")
             except ValueError:
                 receipts = None
         if receipts is None:
@@ -4839,6 +5009,15 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 stderr_line = result["stderr"].strip().splitlines()[-1][:200]
             return {"ok": False, "error": "store_failure",
                     "detail": stderr_line or "no receipts in store output"}
+        # Issue #702: the per-op refusals ride the success envelope —
+        # denied receipts are PREPENDED ahead of the engine's receipts
+        # (which keep their own batch order; denied ops may sit at ANY
+        # batch position). The failure shapes above (deadline,
+        # store_failure) return UNCHANGED — the client resends the whole
+        # batch and the denied receipts are recomputed next flush (no
+        # partial marking of a failed transport call).
+        if denied_receipts:
+            receipts = [*denied_receipts, *receipts]
         return {"ok": True, "receipts": receipts}
 
     @_register_tool
@@ -4856,11 +5035,13 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
 
         The client (fleet broker) extracts failed tool calls from its OWN
         transcript, caps and redacts them (secrets AND paths), and sends
-        them here as DATA. The hub NEVER opens a client-supplied path: any
-        string in the payload that is path-shaped (drive root, absolute or
-        UNC root, a backslash, or a ``..`` segment) is refused BEFORE any
-        store write with ``{"ok": False, "error": "path-shaped-field",
-        "field": <name>}``. Accepted evidence is namespace-guarded like
+        them here as DATA. The hub NEVER opens a client-supplied path. A
+        path-shaped ``namespace``, ``session_id`` or ``agent_id`` (drive root,
+        absolute or UNC root, a backslash, or a ``..`` segment) is refused
+        BEFORE any store write with ``{"ok": False, "error":
+        "path-shaped-field", "field": <name>}``. A detail field that holds an
+        absolute path is replaced by a marker and the rest of the report is
+        kept (issue #699). Accepted evidence is namespace-guarded like
         every mutating tool and recorded as a capture-policy-``auto``
         lesson row (network writes force auto — the #288 AC6 intent
         contract). Parent reports with a colon-free session ID use the
@@ -4878,25 +5059,6 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if deadline is not None and deadline.expired():
             return _deadline_response(deadline)
 
-        def _field_strings() -> list[tuple[str, str]]:
-            out = [("namespace", namespace or ""),
-                   ("session_id", session_id or ""),
-                   ("agent_id", agent_id or "")]
-            details_list = details or []
-            if not isinstance(details_list, list):
-                details_list = [str(details_list)]
-            for idx, detail in enumerate(details_list):
-                name = f"details[{idx}]"
-                if isinstance(detail, dict):
-                    for key, value in detail.items():
-                        if isinstance(key, str):
-                            out.append((f"{name}.{key}", key))
-                        if isinstance(value, str):
-                            out.append((f"{name}.{key}", value))
-                elif isinstance(detail, str):
-                    out.append((name, detail))
-            return out
-
         import re as _re
         _drive_root = _re.compile(r"^[A-Za-z]:[\\/]")
         _abs_root = _re.compile(r"^[\\/]")
@@ -4910,7 +5072,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                 return True
             return False
 
-        for field, value in _field_strings():
+        for field, value in (("namespace", namespace),
+                             ("session_id", session_id),
+                             ("agent_id", agent_id)):
             if value and _is_path_shaped(value):
                 return {
                     "ok": False,
@@ -4931,11 +5095,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         bounded: list[dict[str, str]] = []
         for detail in (details or [])[:5]:
             if isinstance(detail, dict):
-                tool = str(detail.get("tool", "?"))[:100]
-                error_text = str(detail.get("error", ""))[:200]
+                tool = _path_free_evidence(detail.get("tool", "?"))[:100]
+                error_text = _path_free_evidence(detail.get("error", ""))[:200]
                 bounded.append({"tool": tool, "error": error_text})
             elif isinstance(detail, str):
-                bounded.append({"tool": "?", "error": detail[:200]})
+                bounded.append({"tool": "?",
+                                "error": _path_free_evidence(detail)[:200]})
         total = count if isinstance(count, int) and count >= 0 else len(bounded)
         source_ref = f"session:{sid}" + (f":{aid}" if aid else "")
         if sid and (aid or ":" in sid):

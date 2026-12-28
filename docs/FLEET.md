@@ -217,7 +217,7 @@ it, so a matrix-only edit fails CI), never a silent edit.
 |---|---|---|
 | Claude Code | 2.1.283 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
 | Codex CLI | 0.160.0 | Fleet-hub install fact at issue #280 filing (2026-10-05); no in-repo numeric pin exists. |
-| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. |
+| OpenCode | 1.18.30 | Fleet-hub install fact at issue #280 filing (2026-10-05); the native OpenCode plugin registers a split surface — passive recall via `experimental.chat.system.transform`, precompact via `experimental.session.compacting`, explicit recall via `zmem_recall`/`zmem_session_start`, and explicit fleet capture via `zmem_add`. The capture tool derives `session:<OpenCode session>` provenance itself, routes remote writes to the authenticated hub (including its namespace guard and attribution), and has no local fallback; session-start and automatic capture/retention moments remain `capability_gap`. In fleet mode `zmem_recall` calls the hub `recall` tool and names the cause when no search ran. A PostgreSQL hub gives OpenCode no memory: the adapter cannot acknowledge a reservation and the hub has no `recall` tool, so the plugin shows one toast per top-level session and adds a system line, repeated on every step until the final answer of a user turn that carried it completes without error (at most 10 user turns per session, or about 3 turns when the host reports no reply). The archive keeps the first and last 2,000 characters of each tool output. The OpenCode transcript archive masks secret shapes, so it can lose text that only looks like one (for example `PASS: tests/foo.sh` at the start of a line). On Linux and macOS the default archive (`<ZMEM_DATA>/transcripts/opencode`) is private to the user: before each write the adapter sets the folder to 0700 and the session file to 0600, also when an earlier version made them, so other accounts (for example a backup or service user) lose access to that folder. Files of an earlier version stay as they were until the first write after the upgrade. A program that had such a file open before keeps its read access, also to later text, until it closes the file. The adapter writes no turn and prints one line on stderr for each turn when a mount ignores the mode change, or when the folder or the file is a symlink or has another owner; symlinks higher in the path are followed. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another folder: the adapter does not change modes there, so choose a private folder: files there follow your umask, and they now hold assistant text and tool output. A `~` at the start of that variable now means the home folder, as in `mine-history`; files that an earlier version wrote to a folder named `~` are not moved. A nested host that inherits `ZMEM_OPENCODE_TRANSCRIPTS` while its `ZMEM_DATA` differs does not harden the folder; the outer host normally has already made it private. A symlink to the default folder, or another letter case on macOS, counts as another folder. Windows has no such mode bits: there the ACL of the data folder applies, and the adapter does not check it. An explicit `zmem_recall` applies a set `global_limit` to the answer of the hub, except in the `user:global` namespace, where `limit` bounds the rows (0 returns no `user:global` row; the hub matches at most 3 in a project search) and reports the number of removed rows as `global_rows_removed`, with the reason `global-limit` when no row is left. The hub still reads the removed rows and counts them as used (in a search of all namespaces with a set `global_limit` it reads up to 48 rows), and its `omitted` and `arms` totals can include them. The hub leaves out the project rows that an entity card stands for; when the adapter then removes or cuts that card, the answer says that project rows can be missing. In a search of all namespaces with a set `global_limit`, `limit` counts the ranked rows. Linked rows, earlier versions and belief heads come on top, as on the hub, but some of them can be missing, because the hub chooses them from all the rows that it read. With `limit` 0 a hub is not searched: the answer is empty, with the reason `zero-limit`. With a local store, `limit` 0 stops only the project rows. |
 | Hermes | 0.21.1 | In-repo source pin `cdf4c76` (`scripts/host_canary.py` default; `tests/fixtures/canary/hermes/cdf4c76.json`; asserted by `tests/test_host_canary.py`). Present at the issue's pinned base 80b39602 and unchanged at d116a67. |
 | ZCode | 3.15.3 | **Disclosed deviation:** AC4 asks for "the versions their adapters in this repo target", but the repo contains no numeric ZCode host pin anywhere (checked the plugin manifests, the canary, README, and docs/CLAIMS-AUDIT at both 80b39602 and d116a67). The floor recorded here is `ZCode.exe` ProductVersion 3.15.3.8237, probed on the dev box on 2026-10-15 — the host generation the `hooks.zcode.json` process-hook adapter actually runs on — and is a probe, not an adapter-targeted pin. |
 | DeepSeek (dsh) | 0.2.1-rc.2 | Native Cordis adapter (`deepseek-plugin/`, issues #374/#375). The peerDependencies in `deepseek-plugin/package.json` pin the exact published `@deepseek-ai/*` set the adapter was probed against; **preview-scoped** — first-class support claims require the passing native canary at `docs/host-gate-evidence/deepseek/` (currently `win32`/`headless` only). |
@@ -345,16 +345,88 @@ SubagentStop. Stop/SubagentStop send bounded, redacted failure EVIDENCE
 never opened) to the hub's `stop_evidence` tool as data: count plus at most
 5 details, each whitespace-collapsed and capped at 200 chars, with secrets
 AND email AND filesystem paths scrubbed (`redact_training_text`). The hub
-rejects any path-shaped string in the payload before any store write — the
-hub never opens a client-supplied path.
+never opens a client-supplied path. It refuses the call when the namespace,
+session ID or agent ID is path-shaped. When the tool or error text of a detail
+still looks like it holds an absolute path, the hub stores `[REDACTED_PATH]` in
+place of that whole text and keeps the rest of the report (issue #699). The
+client and the hub remove terminal codes (color, cursor, hyperlink, also written
+as text such as `\033[31m`) from this evidence, and only from it: corrections and
+explicit writes keep them. They search for secrets before and after that step.
+When the results differ, the whole text becomes `[REDACTED_SECRET]`, which can
+also hide a harmless colored text. The path search is a pattern check. Common
+regular expressions, escaped line breaks and relative paths stay as they are,
+but a text that can be both counts as a path (for example `/help` or `\server`).
+Known gaps, which stay in the text, include:
+
+- a route after an HTTP method that is really a path (`GET /data/x`);
+- a slash path directly after `*`, and one directly after `<`, `@` or `#`
+  (`@/data/x`) unless it starts with a usual root directory such as `/etc/`;
+- a rooted Windows name or server name that also reads as an escape and a word
+  (`open \new`, `cwd:\backup`, `cwd:\nas\temp`, `cwd:\\nas`);
+- a rooted Windows name of one or two characters (`open \hr`);
+- a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
+  unless it starts with a usual root directory such as `\Windows\`.
 
 Disclosed divergences from the local path (all deliberate):
 
-- **Capture moments stay local.** `capture-correction`,
-  `capture-failure`, and `convention-capture` keep their local behavior in
-  remote mode (their queue writes land in the local correction queue);
-  routing those writes through the durable typed operation queue is T-09
-  (issue #288).
+- **Corrections go to the hub; other capture moments stay local.** In
+  remote mode `capture-correction` redacts the user's text and puts it in the
+  durable operation queue (issue #288). The hub stores it as an untrusted
+  `lesson` with a `correction-<class>` tag, for example `correction-explicit`
+  (issue #698). **These corrections reach the shared hub without closeout
+  review**, with `ZMEM_CAPTURE_MODE` unset, `auto`, `reviewed` or `manual`. To
+  stop that, set `ZMEM_CAPTURE=0` (a trimmed `0`) or `ZMEM_CAPTURE_MODE=off`.
+  The hook then writes nothing, on this machine or on the hub. The DeepSeek
+  capture entry (corrections and failures) has the same rule.
+  `ZMEM_CAPTURE_MODE=off` does not stop the Stop and SubagentStop failure
+  reports. Only `ZMEM_CAPTURE` or `ZMEM_REFLECT` (`0`, `false` or `off`) keeps
+  those from the hub. Operations that are already in the queue are still sent,
+  also corrections that an older client queued: they now arrive as a `lesson`.
+  When their namespace was masked, or `ZMEM_CAPTURE=0` or
+  `ZMEM_CAPTURE_MODE=off` is set at that time, they are sent in the old form and
+  the hub refuses them as before. The hub stores the namespace exactly
+  as the client named it. When a namespace looks like a credential, the op
+  queue refuses the write: it is not queued or sent. Upper and lower case count
+  the same, because a name from a git remote or a folder is in lower case. A
+  plain hex run (32 or more characters) or base64 run (40 or more) counts only
+  directly after a label such as `token/`, `secret:` or `key=`, so a commit or
+  checksum folder stays allowed. In
+  remote mode these automatic producers follow the same rule, and none of them
+  keeps the name on this machine: auto-retain, the Hermes live correction
+  capture, the fallback of the correction hook, the failure reports at Stop and
+  SubagentStop, and the training capture (which records names only with the three
+  `ZMEM_CAPTURE_*` consent settings). They store and send nothing and give the
+  reason `namespace_secret_like`: one line without the name in
+  `broker-log.jsonl` for a failure report (the hook shows nothing), a message in the
+  correction hook, a stderr line in the Hermes hook, one warning per session and
+  the text of the checkpoint error in the Hermes provider. The training capture
+  gives it only to its caller. The Hermes producers also do this in MCP mode;
+  the compat hook knows that mode from `ZMEM_MCP_URL` or
+  `ZMEM_HERMES_MODE=mcp`, not from the config file of the provider. An older
+  `store.py` below a newer Hermes plugin captures as before, without this
+  refusal in MCP mode. The namespace cache never holds such a name, also in
+  local mode; after a git failure the name is then `user:global`. An entry with
+  such a name that an older client queued is refused at the next flush, before
+  it is sent, and the entries that depend on it are blocked. The refused entry
+  stays in the local queue file until its retention ends. A name that a hub
+  already holds is not removed.
+  The rule does not cover:
+  - local mode;
+  - the manual commands: `queue-add` in remote mode, also
+    `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
+  - the knowledge delivery queue;
+  - calls that go directly to the hub: recall, and the Hermes provider and
+    OpenCode tools. They send the name as it is.
+
+  The DeepSeek state file and the
+  hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
+  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  a message, the CLI exits 2, and DeepSeek writes one stderr line per session
+  and sets `lastCaptureResult`. The way out is
+  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
+  git remote or folder name for the hook, which does not read a
+  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
+  keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
   precedence; hub-side ledger hygiene is owned by T-05 acks plus lazy
@@ -401,11 +473,14 @@ before the launcher watchdog — and reports the DISTINCT reason
 `hub-unreachable` in one JSON line appended to
 `<data_dir>/broker-log.jsonl` and in `zmem doctor`'s remote surface check
 (which reports the record's age), never the honest empty-store
-`empty-pool` (issue #287 claim 5). A structured hub refusal (path-shaped
-field, namespace guard, store-write failure) is logged as `hub-refused`;
-a LOCAL misconfiguration (missing `mcp` package, malformed token file)
-keeps the historical `empty-pool` — only a connect-level failure claims
-an outage.
+`empty-pool` (issue #287 claim 5). A structured hub refusal of a report
+(path-shaped identity field, namespace guard, store-write failure) is logged
+as `hub-refused`. HTTP 401 or 403 is `authorization_denied` (issue #700): the
+hook stays silent, the broker log and `doctor --fleet` name the rejected
+token, the offline snapshot is not served, and queued operations stay
+pending. The cached Tier 0 `core.md` is still injected, as before. A LOCAL
+misconfiguration (missing `mcp` package, malformed token file) keeps the
+historical `empty-pool` — only a connect-level failure claims an outage.
 
 Host-gate evidence (AC7, HOST_ONLY): CAPTURED 2026-10-24 — the operator
 ran the T-01 harnesses against the vsan hub (http://<hub-host>:<port>/mcp,
@@ -439,8 +514,39 @@ transaction, idempotently by `(op_id, principal)` (the schema-19
 per principal, so one caller cannot pre-claim or disclose another's
 canonical id), returning per-op receipts
 `{op_id, op, status: committed|rejected|duplicate|blocked, canonical_id,
-deduped}` — a dedup FOLD is `committed` + `deduped: true`; `duplicate` is
-only a replay. A dependent op names `id_or_dep` = an op_id, resolved
+deduped, warning_codes?, procedure_retirement_error?}` — a dedup FOLD is `committed` +
+`deduped: true`; `duplicate` is
+only a replay. `warning_codes` names what a committed write did not store
+(`tags_truncated`, `expiry_not_applied`); a `duplicate` does not repeat it. One
+receipt can have both fields. `procedure_retirement_error` means the change committed but an
+installed procedure built on it may still be active; `ops-flush --local`
+prints it, and a remote client keeps it in the entry's `receipt` in
+`queue/ops-<principal>.jsonl` (run `store.py procedure reconcile --confirm`
+on the hub). A replay retries a pending retirement and reports the result in the
+same way, so a lost response does not hide it. There are six limits:
+
+- A replayed `add` or `capture` reports only when it folded into a memory that
+  already had a procedure. One that created its row, or that found identical
+  content and changed nothing, stays silent.
+- A replayed `add` or `capture` that renewed an expired `state` fact with the same
+  text also stays silent. It did change the memory, but the ledger does not record
+  that. The replay still retries the retirement; only the first receipt reports it.
+- A replay from a principal that could not apply the op now (no `mutate` for a
+  mutating kind, or an unknown principal) gets its recorded verdict, with no
+  retry and no report. A memory outside the principal's namespaces is skipped.
+- If the text of the memory was rewritten in place later (for example by
+  `consolidate`), a replayed `add` or `capture` that changed nothing can report.
+- If the clock of the store's machine stepped back, a replayed `add` or
+  `capture` can report wrongly or stay silent.
+- A replayed `add` or `capture` that cannot be checked (text that is not valid
+  Unicode, or a database error) stays silent.
+
+To see every outcome, run
+`store.py procedure reconcile --confirm` on the machine that holds the store
+(the hub for a remote client); it retries again and prints `retired`,
+`preserved` and `failed`. The value
+`edited skill kept active: <name>` means a user edited that installed skill, so
+it was kept and stays active. A dependent op names `id_or_dep` = an op_id, resolved
 through the canonical-id map so a supersede follows the id the hub
 actually assigned (within the same batch; a dependency committed by an
 EARLIER batch is `blocked`, and the queue entry is retired with that
@@ -467,6 +573,43 @@ newline-separated allow-list the hub forwards from the token config;
 it can only narrow the legacy identity, refuses an explicit empty
 value, and is mutually exclusive with `--principal`.
 
+The engine reads `ZMEM_MCP_TOKENS_FILE` again for each batch of a mapped
+principal (issue #712). When the file is missing, unreadable, or one that the
+hub would refuse to load, the engine refuses the whole batch before it applies
+an op. `apply_ops` then answers `{ok: false, reason: principal_map_unavailable,
+retryable: true}`, and the client keeps every op pending until the queue age
+limit (`ZMEM_OPQUEUE_MAX_AGE_DAYS`, 7 days by default). A later enqueue moves
+older pending ops to the expired journal (see "Op-queue loss visibility"
+below). The hub logs `zmem_mcp_principal_map_unavailable` with the kind of
+fault, at most once per minute.
+
+Reads continue with the hub's previous map, but the hub does not deny an op
+finally with it. Before the hub sends a `namespace_not_allowed` receipt (issue
+#702), it checks that the file can be opened and has the modification time of
+the map that it loaded. If not, it answers `principal_map_unavailable` for the
+whole batch. This covers a failed reload, a missing file, and a new valid file
+that the hub has not loaded yet. The hub checks for a new file at most once per
+second, on a request. The check does not read the file, so a change that keeps
+the modification time is not seen until a SIGHUP or a restart. When the loaded
+map matches the file, an op outside the scope gets its final `rejected` receipt.
+
+The hub does not accept the token of an unknown or revoked principal (HTTP
+401). When a reload removes or revokes a principal after its token was
+accepted, the hub answers `capability_denied` for the whole batch. Neither
+answer has receipts, so the ops stay pending as above. Only the engine gives
+such a principal a final `rejected` receipt for each op: on direct use of
+`apply-ops --principal`, and in the short time before the hub has loaded a map
+that removes or revokes the principal.
+
+A leading `~` in the path means the hub account's home directory, for hub and
+engine. Hub, engine and doctor check the map with `fleet/principal_map.py` of
+the checkout. When that file is missing or damaged, the engine refuses each
+batch as `principal_map_unavailable`, doctor fails the map checks as "cannot be
+checked", and the hub uses its own rules and logs
+`zmem_mcp_principal_map_validator_missing` once at startup. When the validator
+loads but raises, the hub refuses the map: exit 2 at startup, and the previous
+map stays on a reload. The engine and doctor answer as for a damaged file.
+
 Read-your-writes: pending ops overlay the broker's read-moment envelopes
 as bounded, fence-neutralized `[PENDING]` lines — in BOTH hub states,
 including while the hub is unreachable (the offline-recall scenario is
@@ -474,8 +617,11 @@ exactly when an operator needs to see their un-landed write) — and a
 fire-and-forget flush sends the batch in chunks under the remaining
 deadline. The local correction-queue feed reroutes to this queue in
 remote mode (capture intent = `auto`), carrying the candidate's
-namespace, type and confidence, and FALLS BACK to the local correction
-queue when the enqueue itself fails (never a silent drop).
+namespace, detector class (as a tag) and confidence, and FALLS BACK to the
+local correction queue when the enqueue itself fails (never a silent drop).
+The fallback does not store a namespace that looks like a credential.
+A repeat of a pending or applied correction is not queued again. A repeat of
+a refused one is.
 
 Capture mode is chosen by INTENT, identically on both routes (issue AC6):
 explicit agent/user tool writes (`add`/`update` — CLI defaults included)
@@ -559,6 +705,27 @@ subcommand into four bands — no split-brain local store on a remote box:
   REFUSED with exit 2 naming the flag rather than silently dropped.
   `--content -` reads stdin before enqueue; capture-mode resolves the
   `ZMEM_CAPTURE_MODE` intent exactly like the local dispatch.
+  Only the hub's `apply_ops` tool can empty this queue, and a PostgreSQL hub
+  does not have it. When `hello` lists the hub's tools without `apply_ops`,
+  these commands and `ops-enqueue` exit 2, name the missing tool, and queue
+  nothing (issue #713). `add` is refused too. The hub's own `add` tool cannot
+  carry the CLI's capture mode, and the CLI keeps no operation id with which
+  it could resolve a lost response. The answer of the hub is kept in
+  `<data dir>/queue/hub-tools.json`, for one hub URL: 1 hour when the tool is
+  there, 5 minutes when it is not, and 1 minute when the hub did not answer.
+  The question takes at most 3 seconds. Without a valid kept answer, a write
+  to an unreachable hub queues as before. After a hub changes to PostgreSQL,
+  a client can still queue writes for up to 1 hour. Ops that are already
+  queued for such a hub are not deleted. They stay pending, and a later enqueue
+  moves those past the age limit to the expired journal (see "Op-queue loss
+  visibility" below). A refused write does not enqueue, so it moves nothing.
+  Automatic captures do not ask this question. The correction hook
+  (`hooks/zmem-capture-correction.sh`) and the capture entry
+  (`hooks/lib/zmem-capture-entry.py`), which the DeepSeek plugin uses for
+  corrections and failures, still queue directly. On a PostgreSQL hub these
+  captures never arrive, and they expire into the same journal, which
+  `doctor --fleet` reports. DeepSeek's explicit memory tools use
+  `ops-enqueue`, so they are refused.
 - **ROUTE-READ** (`recall`, `search`, `recent`, `list`, `get`): call the
   hub's MCP tools (`recall`/`search`/`recent` exist; the new
   `list_memories`/`get_memory` tools serve list/get, backed by the new
@@ -573,6 +740,7 @@ subcommand into four bands — no split-brain local store on a remote box:
   for get) is refused with exit 2.
   Failures print `{"ok": false, "reason": <r>}` and exit 1:
   `hub-unreachable` for connect-level failures ONLY,
+  `authorization_denied` when the hub rejects the token,
   `hub-response-invalid` for a reachable-but-degraded hub response, and
   (the `get` route only) `hub-refused` for hub-ANSWERED refusals
   (not found / namespace-guard denial) — the transport's reason is
@@ -599,6 +767,46 @@ subcommand into four bands — no split-brain local store on a remote box:
   empty envelope, no store creation — strictly better than base, which
   created a local store on those paths.
 
+Op-queue loss visibility (issues #702–#705): a terminal queue outcome is
+never swallowed or reported at the wrong granularity.
+
+- **Hub refusals are per-op receipts.** The hub's `apply_ops` answers a
+  batch that contains out-of-scope ops with `ok: true` and one `rejected`
+  `namespace_not_allowed` receipt per refused op (the engine's receipt
+  shape) while the allowed ops still commit; a batch with nothing left
+  returns those receipts without an engine call. Transport-failure shapes
+  (deadline, `store_failure`) and `principal_map_unavailable` carry no
+  receipts, so a failed call is still resent whole.
+- **Expiry is journalled, never silent.** The age prune records every
+  aged PENDING row in `queue/ops-<principal>.expired.jsonl` — the
+  fsynced, op_id-deduplicated append lands BEFORE the queue rewrite, and
+  a journal overflow refuses the enqueue with the queue byte-for-byte
+  unchanged — and the enqueue result carries the additive
+  `expired_dropped` count. Aged non-pending rows are dropped without
+  expiry reclassification (the hub's applied-ops ledger is the
+  authoritative receipt history). Rows journalled but still pending after
+  a crash (STAGED) are excluded from every expired count. Both flush
+  surfaces report the durable total as the additive `expired_total` key
+  (the remote `opqueue.flush` result and the local
+  `ops-flush --local --json` aggregate).
+- **Refused and expired ops are visible to the operator.** `doctor
+  --fleet`'s `fleet-op-queue` check warns with numeric `refused` and
+  `expired` counts plus short sample lists; `pass` requires zero pending,
+  refused AND expired entries. The `[PENDING]` overlay shows the NEWEST
+  five pending ops plus one exact `+<n> more queued op(s) not shown`
+  line when more are hidden.
+- **The local flush chunks.** `ops-flush --local` applies the pending
+  list in 256-op apply-ops chunks, marks each chunk's receipts BEFORE the
+  next chunk runs, and exits 1 after a failing chunk with the earlier
+  chunks kept marked (`ok: false` in the aggregate JSON); a caller-side
+  kill loses only the in-flight chunk.
+- **`ops-enqueue --principal` refuses non-local values** (exit 2, stderr
+  refusal, nothing queued): every shipped flush drains
+  `ops-local.jsonl` only, so the flag no longer creates an unreachable
+  data sink. The broker log's read-modify-write holds the opqueue
+  inter-process lock, so concurrent hook processes can no longer erase
+  each other's log lines.
+
 Configuration error: `ZMEM_STORE` set together with `ZMEM_REMOTE_URL`
 exits 2 naming `ZMEM_STORE`, `ZMEM_DATA` and `ZMEM_REMOTE_URL`. `ZMEM_DATA`
 ALONE is legal in remote mode — it names the local data dir (op queue,
@@ -618,6 +826,8 @@ note to the hub `add` tool. A transport failure returns a structured
 agent-visible error, never a silent success. Local-maintenance legs skip
 in MCP mode with a log line (session-end `organize`/`backup`; the native
 and delegation evidence writes — evidence rows live in the hub's store).
+The evidence writes skip whether MCP mode comes from the environment or from
+the provider's config file.
 The compat hooks (`zmem-hermes-reflect.py`, `zmem-hermes-convention.py`)
 carry per-call remote guards: only the memory-table calls skip
 (ack-failure, hermes-convention, the evidence writes, the MCP-url-less
@@ -638,9 +848,17 @@ counts, so a remote read prints the same key set as its local twin.
 ## T-11 delivery: declared offline mode — the revisioned, expiring, revocable broker snapshot (issue #290)
 
 `skills/memory/scripts/fleet/snapshot.py` owns the offline artifacts under
-`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json`. The local-store
-builder keeps `snapshot.prev.sqlite` until it publishes the new metadata.
-A metadata write failure restores the previous pair. The PUBLIC build seam is
+`<data>/broker/`: `snapshot.sqlite` + `snapshot.meta.json`. The sqlite file
+also carries the metadata, and its atomic replace is the commit point: a
+reader ignores a `snapshot.meta.json` whose `build_id` belongs to another
+build, so it never sees a missing or mixed pair. Each build works in its own
+owner-only directory below `payload-src/` and is published only when its row
+count equals the payload's (zero rows is a valid payload; it is how a client
+loses revoked rows). A refresh that crashes or is killed leaves its directory
+there, with decoded memory text. It stays until another refresh runs, and for
+good if none does (issue #714). That refresh keeps a directory younger than 10
+minutes when the volume has no byte locks, and one younger than a day when its
+pid is in use again. The PUBLIC build seam is
 `build_snapshot` — the only `…snapshot…`-named public callable in fleet
 (the T-10 probe shape); it reads a source store read-only, applies the AC5
 dual scope law IN THE BUILDER (`user:global` unconditionally plus
@@ -666,9 +884,24 @@ served offline may be re-delivered live after reconnect by design):
   `reason: "snapshot-expired"`; state none keeps the exact T-08 fail-open.
   Every unreachable moment writes the persisted
   `<data>/broker/hub-unreachable.stamp` — the only cross-moment memory in
-  a per-moment-subprocess fleet. On a SUCCESSFUL hub read the broker
-  best-effort refreshes under `min(2000 ms, remaining // 4)` AFTER the
-  live result is chosen: refresh fires on none / stale (hourly cadence,
+  a per-moment-subprocess fleet. After a SUCCESSFUL hub read, and after
+  the hook has written its answer, `broker_cli` starts a detached process
+  for a best-effort refresh (issue #715). No hook waits for it. The hub has
+  120 s to send the snapshot, and the process ends after 300 s at the
+  latest. `refresh.lock` allows one refresh at a time per data directory.
+  `refresh-backoff.json` (owner-only) holds the last failure, or
+  `unfinished` while a refresh runs and after one died. `doctor --fleet`
+  shows it with a bounded detail. For a refused row this is its index and at
+  most the first 36 characters of its id, escaped. An id that is not a valid
+  UUID can hold any text the hub sent, so treat the detail as private; the
+  other columns of the row never appear in it. A refresh that ran into its
+  limit is reported as `time-limit`, not as `hub-unreachable`, and is not
+  retried before the next interval. `unfinished`, `start-failed`,
+  `worker-error` and `storage-error` block the next refresh for 300 s only,
+  the longest time a refresh can run. A payload that cannot be built waits
+  300 s beside a fresh pair, else for the interval. `storage-error` is a disk
+  or database error on this machine, not a bad payload.
+  Refresh fires on none / stale (hourly cadence,
   `ZMEM_SNAPSHOT_REFRESH_S` override) / the persisted
   unreachable→reachable transition, and the stamp clears ONLY when a
   refresh completed (a skipped or failed refresh re-arms it for the next
@@ -768,7 +1001,8 @@ Surfaces shipped with the fleet-operations release (under
   validate with a fresh child asserting the transport resolves mcp BEFORE
   persisting the configuration.
 - **Health**: `doctor --fleet` reports seven checks (hub reachable, hello
-  compatible, principal, op-queue backlog with oldest age, snapshot age,
+  compatible, principal, op-queue backlog with oldest age plus refused and
+  expired counts, snapshot age,
   stray local core.md, full-disk encryption while a complete snapshot
   pair exists). `ZMEM_FLEET_FDE_PROBE` (`on`/`off`) overrides the
   encryption probe for operators and tests.
@@ -924,8 +1158,16 @@ against the same database and in this order.
 4. `skills/memory/scripts/storelib/postgres_passive_write_v1.sql`
 5. `skills/memory/scripts/storelib/postgres_passive_recent_v1.sql`
 6. `skills/memory/scripts/storelib/postgres_passive_add_v1.sql`
-7. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
-8. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
+7. `skills/memory/scripts/storelib/postgres_passive_add_expiry_v1.sql`
+8. `skills/memory/scripts/storelib/postgres_passive_capture_outcome_v1.sql` (optional)
+9. `skills/memory/scripts/storelib/postgres_embedding_census_v1.sql` (optional)
+
+Existing deployments with passive add installed can apply just the expiry
+migration. Apply it before upgrading the gateway to preserve normal durable
+deduplication throughout the rollout. An older gateway ignores the new field.
+If the gateway is upgraded first, durable adds are stored separately even
+when a durable duplicate exists until the migration is applied. The migration
+preserves existing records and grants.
 
 Apply each migration once, in the listed order, and record it in the database
 deployment log. The scripts run in transactions. If an installation fails,
@@ -1036,7 +1278,8 @@ The `recent` tool prepares its response and records retrieval credit in a databa
 transaction. A lost commit acknowledgment returns an unknown outcome. An automatic
 retry can credit the same read again.
 The PostgreSQL hub advertises capabilities in `hello`. Use MCP tool discovery
-to see its supported tools. Standalone
+to see its supported tools. It has no `apply_ops` tool, so it cannot accept
+queued fleet writes: see ROUTE-WRITE above. Standalone
 SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 ### Check stored embedding coverage on PostgreSQL

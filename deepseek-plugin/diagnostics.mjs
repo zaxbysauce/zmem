@@ -8,10 +8,25 @@ function safeField(value, limit) {
   return cleaned.slice(0, limit) || "-";
 }
 
+export function noteRetainFailure(sessionId, reason) {
+  try {
+    console.error("[zmem] auto-retain failed session="
+      + safeField(sessionId, 128) + " reason=" + safeField(reason, 64));
+  } catch { /* fail-open */ }
+}
+
 export function noteRegistryFailure(sessionId, detail = "") {
   try {
     console.error("[zmem] session identity registration failed session="
       + safeField(sessionId, 128)
       + (detail ? " detail=" + safeField(detail, 64) : ""));
+  } catch { /* fail-open */ }
+}
+
+export function noteCaptureRefusal(sessionId, reason) {
+  try {
+    console.error("[zmem] capture refused session="
+      + safeField(sessionId, 128) + " reason=" + safeField(reason, 64)
+      + "; set ZMEM_NAMESPACE to another project name");
   } catch { /* fail-open */ }
 }

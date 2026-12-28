@@ -226,9 +226,11 @@ non-null only when `rerank_status` is `executed` and stays null for
 separate config fact. The reranked ordering is
 scored as its own `reranked` report beside the rendered one (null unless
 coverage was complete), `paired_reranked_vs_rendered` records the flips, and
-the latency samples include the scorer's wall time (the report's
-`latency_definition` declares the inclusion whenever reranker samples were
-measured).
+the latency samples include wall time for attempted scoring calls. A query
+with fewer than two rendered rows is covered with reason `trivial` and keeps
+the rendered order. An all-trivial arm reports `executed`, with a null
+`reranker`, zero `rerank_scored`, and no scorer calls. Its latency definition
+omits scorer time.
 
 `doctor --verify-embeddings` re-runs the enrolled backend's canary on demand
 (contacts the configured endpoint) and reports `verified` / `unreachable` /
@@ -247,6 +249,7 @@ re-verification from the store CLI.
 `native_index_absent` (exit 0) when the native vector table is absent — the
 frozen audit's own observation state — instead of refusing; the per-revision
 blob output appears only in that state. Native-present output is unchanged.
+A failed declaration probe exits 2 with a diagnostic.
 When the table exists but its vec0 module cannot be loaded, `stats` still
 prints the revision, blob, and live counts and marks the native column
 unavailable.

@@ -100,6 +100,21 @@ def _resolve_store_py() -> Path:
     return root / "skills" / "memory" / "scripts" / "store.py"
 
 
+def _project_namespace(cwd: str) -> str:
+    """The project namespace of `cwd`, or "" — never user:global. Same rule as
+    hooks/lib/zmem-capture-entry.py."""
+    try:
+        if not cwd or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+            return ""
+        sys.path.insert(0, str(_resolve_store_py().parent))
+        import host
+
+        namespace = host.resolve_namespace(cwd)
+    except (OSError, ValueError, TypeError, ImportError):
+        return ""
+    return "" if namespace == "user:global" else namespace or ""
+
+
 def _read_stdin_utf8() -> str:
     """Read stdin as UTF-8.
 
@@ -202,12 +217,28 @@ def _forward(code: int, stderr: str, stage: str) -> None:
     if not detail and code == 0:
         return
     if detail:
-        message = "[zmem] retain: %s: %s" % (stage, detail[0][:200])
+        # A "nothing could be read" warning outranks the per-record lines.
+        first = next((line for line in detail if "retain: warning:" in line),
+                     detail[0])
+        message = "[zmem] retain: %s: %s" % (stage, first[:200])
     else:
         message = "[zmem] retain: %s failed (exit %d)" % (stage, code)
     _log_diagnostic(message)
     sys.stderr.buffer.write((message + "\n").encode("utf-8"))
     sys.stderr.buffer.flush()
+
+
+def _count_unread(answer: str, payload: str) -> str:
+    """Report input the adapter could read nothing from as seen and skipped."""
+    try:
+        result = json.loads(answer)
+        if result["files_seen"] == 0:
+            result["files_seen"] = 1
+            result["lines_skipped"] = sum(
+                1 for line in payload.split("\n") if line.strip())
+        return json.dumps(result, separators=(",", ":")) + "\n"
+    except (ValueError, TypeError, KeyError):
+        return answer
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -218,7 +249,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--session", dest="session", required=True,
                         help="session id for provenance")
     parser.add_argument("--namespace", dest="namespace", required=True,
-                        help="queue namespace")
+                        help="queue namespace; empty resolves it from --cwd")
+    parser.add_argument("--cwd", dest="cwd", default="",
+                        help="project directory, used when --namespace is empty")
     parser.add_argument("--transcript", dest="transcript", default="-",
                         help="raw payload path; - reads stdin")
     args = parser.parse_args(argv)
@@ -229,6 +262,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.buffer.write(b'{"count":0,"ok":true}\n')
             sys.stdout.buffer.flush()
             return 0
+        args.namespace = args.namespace.strip()
+        # The launcher or hook marks a user:global that only stands for an
+        # unknown project; a configured one carries no mark.
+        fallback = (args.namespace == "user:global" and
+                    os.environ.get("ZMEM_NAMESPACE_FALLBACK") == "1")
+        if fallback or not args.namespace:
+            args.namespace = "" if fallback else _project_namespace(args.cwd)
+            if not args.namespace:
+                message = "[zmem] retain: namespace unresolved; " + (
+                    "the project is unknown, nothing queued" if fallback else
+                    "set ZMEM_CWD to the project directory or ZMEM_NAMESPACE")
+                _log_diagnostic(message)
+                sys.stderr.buffer.write((message + "\n").encode("utf-8"))
+                sys.stdout.buffer.write(
+                    b'{"count":0,"ok":false,"reason":"namespace_unresolved"}\n')
+                sys.stdout.buffer.flush()
+                return 0
         store_py = str(_resolve_store_py())
         payload = (
             _read_stdin_utf8()
@@ -258,6 +308,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _forward(code_r, err_r, "classify")
         if code_r != 0:
             return 0
+        if not out_a.strip() and payload.strip():
+            out_r = _count_unread(out_r, payload)
         sys.stdout.buffer.write(
             (out_r if out_r.endswith("\n") or not out_r else out_r + "\n")
             .encode("utf-8"))

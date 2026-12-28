@@ -192,7 +192,8 @@ class ReadOnlyHandle:
 def open_readonly(store_path: Path | str,
                   lock_aware: bool = False,
                   shallow: bool = False,
-                  pin_snapshot: bool = False) -> ReadOnlyHandle:
+                  pin_snapshot: bool = False,
+                  copy_quiet_wal: bool = False) -> ReadOnlyHandle:
     """Open an existing store read-only, sidecar-free by default.
 
     Raises FileNotFoundError when the store does not exist, and
@@ -228,6 +229,11 @@ def open_readonly(store_path: Path | str,
     arm A's own and preserves the late-writer fall-through for real residue.
     Any real residue still follows arm B unchanged; the flag does not refuse
     or alter residue handling.
+
+    ``copy_quiet_wal=True`` is an opt-in for pinned, non-lock-aware,
+    non-shallow callers that need to keep those bootstrap sidecars out of the
+    operator's directory. A quiet WAL store takes arm B's existing verified
+    private-copy path; all other combinations retain the behavior above.
     """
     store = Path(store_path)
     if not store.is_file():
@@ -243,6 +249,16 @@ def open_readonly(store_path: Path | str,
     _sweep_stale_stages()
 
     has_residue = _residue_exists()
+    # A pinned WAL read through mode=ro may create empty bootstrap sidecars in
+    # the live directory. Only callers opting into copy_quiet_wal route a
+    # quiet WAL store through arm B. Keep all existing callers, including
+    # lock-aware and shallow callers, on their existing direct/refusal path.
+    private_wal_snapshot = (
+        copy_quiet_wal and pin_snapshot and not lock_aware and not shallow
+        and not has_residue and _is_wal_store(store)
+    )
+    if private_wal_snapshot:
+        has_residue = True
 
     def _refuse_on_residue() -> None:
         # Reads the CURRENT has_residue, so the re-check fall-throughs below
@@ -329,8 +345,11 @@ def open_readonly(store_path: Path | str,
                 return ReadOnlyHandle(conn, None)
 
     # Arm B: read a private copy so the operator's directory is untouched.
-    print("[zmem] readonly: store has WAL/journal residue; "
-          "read a private snapshot", file=sys.stderr)
+    if private_wal_snapshot:
+        notice = "quiet WAL store; read a private snapshot"
+    else:
+        notice = "store has WAL/journal residue; read a private snapshot"
+    print("[zmem] readonly: " + notice, file=sys.stderr)
     stage = Path(tempfile.mkdtemp(prefix="zmem-readonly-copy-"))
     conn = None
     try:

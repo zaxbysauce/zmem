@@ -295,6 +295,8 @@ def episode_close(
                 )
                 if res.warnings:
                     for w in res.warnings:
+                        if res.deduped and w.get("type") == "tags_truncated":
+                            continue  # the fold already printed it
                         print(f"[zmem] episode summary: {w['message']}",
                               file=sys.stderr)
                 if res.deduped:

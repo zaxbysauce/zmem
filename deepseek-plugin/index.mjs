@@ -5,15 +5,18 @@
 // nudge, compaction serialization, dispose drain. Fail-open everywhere.
 import fs from "node:fs";
 import path from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 const pathJoin = (...a) => a.join(path.sep).split(/[\/]+/).join(path.sep);
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { identity, ledgerKey } from "./identity.mjs";
 import * as backend from "./launcher.mjs";
 import { registerTools, TOOL_SPECS } from "./tools.mjs";
-import { noteRegistryFailure } from "./diagnostics.mjs";
-import { classifyUserCorrection, classifyToolOutcome } from "./capture.mjs";
-import { CAPS, boundReceipts, boundCaptureQueue } from "./state.mjs";
+import { noteCaptureRefusal, noteRegistryFailure, noteRetainFailure }
+  from "./diagnostics.mjs";
+import { classifyUserCorrection, classifyToolOutcome, ownSessionEvents,
+  runRetention } from "./capture.mjs";
+import { CAPS, boundReceipts, boundCaptureQueue, maskNamespace, maskSecrets }
+  from "./state.mjs";
 
 const STATE_SCHEMA = "zmem-deepseek-state-v1";
 const COMPACTION_EVENTS = new Set(["compaction/start", "compaction/end",
@@ -27,12 +30,21 @@ const SOURCE_KIND = "zmem";
 // assertions (sourceKind === "zmem") untouched under default-off.
 const POLICY_SOURCE_KIND = "zmem-policy";
 const CAPTURE_OFF = () =>
-  (process.env.ZMEM_CAPTURE || "") === "0" ||
+  (process.env.ZMEM_CAPTURE || "").trim() === "0" ||
   (process.env.ZMEM_INJECT || "") === "0";
 // Kill-switch parity: ZMEM_CAPTURE gates capture/state-mutation only;
 // passive recall delivery gates on ZMEM_INJECT alone, so an operator
 // disabling capture does not silently disable recall.
 const INJECT_OFF = () => (process.env.ZMEM_INJECT || "") === "0";
+// Waits for `promise` unless the host cancels first.
+const untilAbort = (promise, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  signal?.addEventListener("abort", resolve, { once: true });
+  promise.then(resolve, resolve);
+});
+
+// "~" as the Python side expands it.
+const expandHome = (p) => (p || "").replace(/^~(?=[\\/]|$)/, () => homedir());
 
 function statePath() {
   return process.env.ZMEM_DEEPSEEK_STATE || "";
@@ -91,7 +103,12 @@ export function plugin(ctx, config = {}) {
     // disclosed here at the state-file write site.
     if (!statePath()) return;
     try {
-      fs.writeFileSync(statePath(), JSON.stringify(state, null, 1));
+      // The backend refuses a namespace that holds a credential, but that
+      // answer comes after the first write here, or never (capture off). So
+      // every string is masked on its way to disk (issue #698).
+      fs.writeFileSync(statePath(), JSON.stringify(state,
+        (key, value) => typeof value !== "string" ? value
+          : key === "namespace" ? maskNamespace(value) : maskSecrets(value), 1));
     } catch { /* fail-open observability */ }
   };
   const recordCaptureSuccess = (result) => {
@@ -100,6 +117,18 @@ export function plugin(ctx, config = {}) {
     if (typeof result.op_id === "string") status.op_id = result.op_id;
     if (typeof result.evicted_id === "string") status.evicted_id = result.evicted_id;
     state.lastCaptureResult = status;
+  };
+  const captureRefusalNoted = new Set();
+  const recordCaptureRefusal = (sid, result) => {
+    const reason = String(result.reason || "capture_refused").slice(0, 64);
+    state.lastCaptureResult = { ok: false, retryable: false, reason,
+      hint: String(result.hint || "").slice(0, 200) };
+    // A quoted example is an ordinary refusal and needs no line.
+    if (reason === "namespace_secret_like" && !captureRefusalNoted.has(sid)) {
+      captureRefusalNoted.add(sid);
+      noteCaptureRefusal(sid, reason);
+    }
+    writeState();
   };
   // Effective auto-retain (issue #375 AC2), mirroring retain.py's
   // _retention_enabled + _config_gate_value semantics: exact env "0"/"1"
@@ -111,12 +140,14 @@ export function plugin(ctx, config = {}) {
     if (env === "1") return true;
     if (env === "0" || env) return env === "1";
     try {
-      const dataDir = process.env.ZMEM_DATA
-        || process.env.ZCODE_PLUGIN_DATA
-        || process.env.CLAUDE_PLUGIN_DATA || "";
-      if (!dataDir) return false;
+      // The paths the driver gets: childEnv pins ZMEM_DATA and drops
+      // ZMEM_STORE in remote mode.
+      const child = backend.childEnv();
+      const dataDir = (child.ZMEM_STORE
+        && path.dirname(expandHome(child.ZMEM_STORE)))
+        || expandHome(child.ZMEM_DATA) || pathJoin(homedir(), ".zmem");
       const cfg = JSON.parse(fs.readFileSync(
-        pathJoin(dataDir, "config.json"), "utf8"));
+        pathJoin(dataDir, "config.json"), "utf8").replace(/^\uFEFF/, ""));
       return cfg.auto_retain === true;
     } catch {
       return false;
@@ -256,6 +287,8 @@ export function plugin(ctx, config = {}) {
                 reason: String(r.result.reason || "capture_unavailable"),
                 hint: String(r.result.hint || "") };
               writeState();
+            } else if (r.result && r.result.ok === false) {
+              recordCaptureRefusal(sid, r.result);
             }
           }).catch(() => { /* fail-open */ });
         }
@@ -317,8 +350,11 @@ export function plugin(ctx, config = {}) {
       if (!envelope) {
         state.reason = "no-envelope: code=%s out=%s err=%s".replace(
           "code=%s", "code=" + moment.raw.code)
-          .replace("out=%s", "out=" + (moment.raw.out || "").slice(0, 200))
-          .replace("err=%s", "err=" + (moment.raw.err || "").slice(0, 300));
+          // Mask before the cut: a cut token no longer matches a pattern.
+          .replace("out=%s",
+            "out=" + maskSecrets(moment.raw.out, 200))
+          .replace("err=%s",
+            "err=" + maskSecrets(moment.raw.err, 300));
       }
       const rendered = envelope && envelope.rendered;
       state.envelopeKeys = envelope ? Object.keys(envelope).sort() : [];
@@ -337,9 +373,10 @@ export function plugin(ctx, config = {}) {
       const text = rendered.length > bound
         ? rendered.slice(0, bound) : rendered;
       state.bounded = rendered.length > bound;
-      state.deliveredText = text;
+      // The model gets ``text``; the state keeps a masked copy.
+      state.deliveredText = maskSecrets(rendered, bound);
       state.acked = false;
-      entry.deliveredText = text;
+      entry.deliveredText = state.deliveredText;
       entry.acked = false;
       state.pendingMsgId = null;
       const msg = createUserMessage({
@@ -456,10 +493,26 @@ export function plugin(ctx, config = {}) {
           reason: String(r.result.reason || "capture_unavailable"),
           hint: String(r.result.hint || "") };
         writeState();
+      } else if (r.result && r.result.ok === false) {
+        recordCaptureRefusal(sid, r.result);
       }
     }).catch(() => { /* fail-open */ });
   });
 
+  const retainFailureNoted = new Set();
+  // Fail-open, but visible: recorded in state, one stderr line per session.
+  const noteRetainFailureOnce = (agentId, reason) => {
+    const sid = String(agentId || "");
+    if (retainFailureNoted.has(sid)) return;
+    retainFailureNoted.add(sid);
+    noteRetainFailure(sid, reason);
+  };
+  const reportRetainFailure = (agentId, cause) => {
+    const reason = "retain_error:" + String(cause).slice(0, 40);
+    state.lastRetainResult = { ok: false, count: 0, reason };
+    noteRetainFailureOnce(agentId, reason);
+    writeState();
+  };
   ctx.on("agent/turn-stopping", async (payload) => {
     // Bounded reflection nudge (issue #375 AC3). Eligibility predicate =
     // THIS process captured eligible review evidence (a non-deduped
@@ -470,6 +523,35 @@ export function plugin(ctx, config = {}) {
     // NEVER issues a self-triggered followup/inject (no recursion by
     // construction).
     if (CAPTURE_OFF()) return;
+    // Auto-retain (issue #718) runs on every turn when enabled, like the
+    // other hosts' Stop.
+    const signal = payload.signal;
+    if (state.autoRetainEffective && process.env.ZMEM_REFLECT !== "0") {
+      try {
+        await untilAbort(Promise.allSettled([...pendingCaptures]), signal);
+        const { ident } = sessionOf(payload.agent);
+        const result = await runRetention(ident.session,
+          ownSessionEvents(payload.agent.session), { signal });
+        if (result) {
+          state.lastRetainResult = result;
+          if (result.ok !== true) {
+            noteRetainFailureOnce(payload.agent?.id,
+              result.reason || "not_filed");
+          }
+          writeState();
+        } else if (!signal?.aborted) {
+          // The driver timed out or crashed.
+          reportRetainFailure(payload.agent?.id, "no_result");
+        }
+      } catch (error) {
+        // A host API change would otherwise retain nothing in silence.
+        // Only the error's class is recorded.
+        try {
+          reportRetainFailure(payload.agent?.id, error?.name || "Error");
+        } catch { /* fail-open */ }
+      }
+    }
+    if (signal?.aborted) return;
     if (state.nudgeCount >= state.nudgeBound) return;
     try {
       // Drain this process's in-flight captures first: eligibility must
@@ -494,15 +576,18 @@ export function plugin(ctx, config = {}) {
       // exit status is fail-open by contract and not part of the claim.
       state.reflectHookRan = true;
       try {
-        await backend.runReflect(ident.session, ident.namespace);
+        // Retention ran above with the records; the hook's own stage has
+        // none and no resolved namespace.
+        await backend.runReflect(ident.session, ident.namespace,
+          { env: { ZMEM_AUTO_RETAIN: "0" }, signal });
       } catch { /* fail-open */ }
       let once = false;
       // Host-managed tmpdir, never the process CWD: with no plugin-data
       // env var set the marker must still land somewhere writable without
       // creating ./ops in whatever directory the harness launched from.
       const marker = pathJoin(
-        (process.env.ZMEM_DATA || process.env.ZCODE_PLUGIN_DATA
-          || process.env.CLAUDE_PLUGIN_DATA || tmpdir()), "ops",
+        (expandHome(process.env.ZMEM_DATA || process.env.ZCODE_PLUGIN_DATA
+          || process.env.CLAUDE_PLUGIN_DATA) || tmpdir()), "ops",
         ("nudged-" + ident.session).slice(0, 80));
       try {
         fs.mkdirSync(pathJoin(marker, ".."), { recursive: true });
@@ -564,7 +649,7 @@ export function plugin(ctx, config = {}) {
   try {
     registerTools(ctx, {
       onToolsError: (err) => {
-        state.toolsError = String((err && err.message) || err).slice(0, 300);
+        state.toolsError = maskSecrets((err && err.message) || err, 300);
         writeState();
       },
       onReceipt: (receipt) => {
@@ -594,7 +679,7 @@ export function plugin(ctx, config = {}) {
       },
     });
   } catch (err) {
-    state.toolsError = String((err && err.message) || err).slice(0, 300);
+    state.toolsError = maskSecrets((err && err.message) || err, 300);
     writeState();
   }
 }

@@ -265,7 +265,8 @@ jobs:
         shell: bash
         run: |
           set -e
-          out="$(python -m unittest -v tests/test_session_tools.py tests/test_mcp_server.py tests/test_evidence_association.py tests/test_hermes_mcp_transport_reason.py tests/test_transport_reason_matrix.py 2>&1)" || {
+          out="$({ python -m unittest -v tests/test_session_tools.py tests/test_mcp_server.py tests/test_evidence_association.py tests/test_hermes_mcp_transport_reason.py tests/test_transport_reason_matrix.py &&
+            python -X utf8 tests/test_a12_dash_queries.py -v; } 2>&1)" || {
             printf '%s\n' "$out"
             exit 1
           }
@@ -539,6 +540,10 @@ jobs:
             fi
           fi
           for f in tests/test_*.py; do
+            if [ "$f" = "tests/test_a12_dash_queries.py" ]; then
+              echo "=== $f (runs in the skip-free MCP tool suites step) ==="
+              continue
+            fi
             if [ "$f" = "tests/test_product_lanes.py" ]; then
               echo "=== $f (runs in the skip-free product recall MCP step) ==="
               continue
@@ -1013,7 +1018,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          python -m unittest -v tests/test_consolidate_namespace.py tests/test_consolidate_contested.py tests/test_reembed.py tests/test_purge_vec.py tests/test_rekey_namespace_adversarial.py tests/test_rekey_namespace_map.py
+          python -m unittest -v tests/test_consolidate_namespace.py tests/test_consolidate_contested.py tests/test_consolidate_preview_vectors.py tests/test_reembed.py tests/test_purge_vec.py tests/test_rekey_namespace_adversarial.py tests/test_rekey_namespace_map.py
 
   # Issue #413 (AC6): the provisioned-model lane. The #376 subject-dedup
   # contract's five real-model legs are MODEL_UNAVAILABLE/INCOMPLETE on every

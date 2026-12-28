@@ -20,6 +20,7 @@ import os
 import re
 import sys
 from collections.abc import Iterable, Mapping
+from datetime import datetime, timezone
 from typing import Any
 
 # corrections.py / correction_queue.py / capture_quality.py live in the
@@ -103,6 +104,8 @@ _DECISION_MARKERS = ("because", "so that", "therefore", "rationale:", "reason:")
 # that `clear_queue(drop_stale=True)` uses, so a low-signal outcome can age out
 # instead of being immortalized by an ordering weight.
 _OUTCOME_CONFIDENCE = 0.55
+# Newest evidence ids an outcome item carries.
+_OUTCOME_EVIDENCE_MAX = 20
 
 
 def _warn(message: str) -> None:
@@ -187,6 +190,15 @@ def _has_decision_marker(text: str) -> bool:
     return any(marker in low for marker in _DECISION_MARKERS)
 
 
+def is_evidence_row(row: Any) -> bool:
+    """True when a normalized row carries every field the extractor reads."""
+    return (isinstance(row, dict)
+            and all(isinstance(row.get(k), str) and row[k] for k in
+                    ("evidence_id", "text", "timestamp", "session",
+                     "namespace", "host"))
+            and _normalize_ts(row["timestamp"]) is not None)
+
+
 def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueItem]:
     """Classify normalized evidence rows into review-queue candidates.
 
@@ -198,7 +210,7 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
     staged: list[QueueItem] = []
 
     for index, row in enumerate(evidence_rows or []):
-        if not isinstance(row, dict):
+        if not is_evidence_row(row):
             _warn("skipped invalid evidence row (index %d)" % index)
             continue
         evidence_id = row.get("evidence_id")
@@ -208,15 +220,7 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         namespace = row.get("namespace")
         host = row.get("host")
         kind = row.get("kind")
-        if not all(isinstance(v, str) and v for v in
-                   (evidence_id, text_raw, timestamp, session, namespace, host)):
-            _warn("skipped invalid evidence row (index %d)" % index)
-            continue
-        canonical_ts = _normalize_ts(timestamp)
-        if canonical_ts is None:
-            _warn("skipped invalid evidence row (index %d)" % index)
-            continue
-        timestamp = canonical_ts
+        timestamp = _normalize_ts(timestamp)
 
         source = _strip_zmem_fence(text_raw)
         assessment = _assess_capture_message(source, trim_paste=True)
@@ -297,7 +301,9 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         members = [r for r in runners if r["error_type"] == error_type
                    and r["project_folder"] == group["project_folder"]]
         earliest = min(m["timestamp"] for m in members)
-        ids = sorted({m["evidence_id"] for m in members})
+        newest = sorted(members, key=lambda m: m["timestamp"])
+        ids = sorted({m["evidence_id"]
+                      for m in newest[-_OUTCOME_EVIDENCE_MAX:]})
         message = str(group.get("suggested_guideline") or error_type)
         item = _build_item(
             cls="outcome",
@@ -315,6 +321,7 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
             host=members[0]["host"],
         )
         item["review_priority"] = float(group["review_priority"])
+        item["occurrences"] = int(group["count"])
         staged.append(item)
 
     staged.sort(key=lambda item: (item["timestamp"], item["id"]))
@@ -346,7 +353,11 @@ def _build_item(*, cls: str, legacy: tuple[str, str, float, str, int],
     # Replace the random uuid with the stable key and make_item's wall-clock
     # timestamp with the earliest normalized evidence timestamp, then add the
     # retention provenance fields (issue #177 Design step 2).
-    item["id"] = _stable_id(namespace, session, cls, stored_text, evidence_ids)
+    # An outcome group grows with new errors and shrinks with the host's
+    # window, so its identity is the message alone; otherwise every change
+    # queued it again, reviewed or not.
+    item["id"] = _stable_id(namespace, session, cls, stored_text,
+                            [] if cls == "outcome" else evidence_ids)
     item["timestamp"] = timestamp
     item["evidence_timestamp"] = timestamp
     item["class"] = cls
@@ -398,6 +409,42 @@ def _config_gate_value(config: Mapping[str, Any]) -> bool:
     return False
 
 
+def _codex_user_text(message: Mapping[str, Any]) -> str:
+    """The typed text of a rollout user message.
+
+    Codex also records injected context (AGENTS.md, environment) with the user
+    role. Newer rollouts label each block; unlabelled ones are recognized by
+    how the injected blocks open.
+    """
+    meta = message.get("internal_chat_message_metadata_passthrough")
+    kinds = meta.get("content_item_kinds") if isinstance(meta, dict) else None
+    content = message.get("content")
+    parts = []
+    for i, block in enumerate(content if isinstance(content, list) else []):
+        if not (isinstance(block, dict) and block.get("type") == "input_text"
+                and isinstance(block.get("text"), str)):
+            continue
+        if isinstance(kinds, list):
+            if i >= len(kinds) or kinds[i] != "user.text":
+                continue
+        elif block["text"].lstrip().startswith(
+                ("<", "# AGENTS.md instructions")):
+            continue
+        parts.append(block["text"])
+    return "\n".join(parts)
+
+
+def _epoch_ms_ts(value: Any) -> str:
+    """dsh event ``time`` (Unix epoch milliseconds) -> canonical UTC, or ""."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return ""
+    try:
+        return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
 def normalize_host_payload(payload: Iterable[dict[str, Any]], *, host: str,
                            session: str, namespace: str) -> list[dict[str, Any]]:
     """Normalize raw Claude/Codex/ZCode payload records into evidence rows.
@@ -416,36 +463,6 @@ def normalize_host_payload(payload: Iterable[dict[str, Any]], *, host: str,
             payload, session=session, namespace=namespace, host=host)
     for rec in payload or []:
         if not isinstance(rec, dict):
-            continue
-        if host == "deepseek":
-            # dsh session record (issue #375): flat {"seq","type","data"};
-            # user/message with a user-kind source -> user text,
-            # tool/result with an error -> failure row.
-            data = rec.get("data") if isinstance(rec.get("data"), dict) \
-                else {}
-            if rec.get("type") == "user/message":
-                src = data.get("source") if isinstance(
-                    data.get("source"), dict) else {}
-                if src.get("kind") != "user":
-                    continue
-                evidence_id, timestamp, text = (
-                    str(rec.get("seq")), "",
-                    _flatten_content(data.get("message", {})))
-                ok = bool(text) and len(text) >= 5
-            elif rec.get("type") == "tool/result" and isinstance(
-                    data.get("error"), dict):
-                evidence_id, timestamp, text = (
-                    "err-%s" % rec.get("seq"), "",
-                    str(data["error"].get("message") or ""))
-                ok = bool(text)
-            else:
-                continue
-            if not ok:
-                continue
-            rows.append({
-                "uuid": evidence_id, "timestamp": timestamp,
-                "role": "user", "content": text,
-            })
             continue
         if host == "claude":
             # Match the shape this repo's own proven Claude transcript reader
@@ -466,6 +483,53 @@ def normalize_host_payload(payload: Iterable[dict[str, Any]], *, host: str,
                 and isinstance(evidence_id, str) and evidence_id
                 and isinstance(timestamp, str) and timestamp
                 and isinstance(text, str) and text.strip()
+            )
+        elif host == "deepseek":
+            # dsh session event {"type","seq","time","data"}: a user/message's
+            # data IS the message; a tool/result carries data.error.
+            data = rec.get("data") if isinstance(rec.get("data"), dict) \
+                else {}
+            message = data.get("message") if isinstance(
+                data.get("message"), dict) else {}
+            evidence_id = str(rec.get("seq"))
+            timestamp = _epoch_ms_ts(rec.get("time"))
+            runner_error = None
+            if rec.get("type") == "user/message":
+                src = data.get("source") if isinstance(
+                    data.get("source"), dict) else {}
+                if src.get("kind") != "user":
+                    continue
+                text = _flatten_content(
+                    data.get("content", message.get("content")))
+            elif rec.get("type") == "tool/result" and isinstance(
+                    data.get("error"), dict):
+                evidence_id = "err-%s" % evidence_id
+                text = runner_error = (
+                    data["error"].get("reason")
+                    or data["error"].get("message")
+                    or _flatten_content(message.get("content")))
+            else:
+                continue
+            ok = (rec.get("seq") is not None and bool(timestamp)
+                  and isinstance(text, str) and bool(text.strip()))
+        elif host == "codex" and isinstance(rec.get("payload"), dict):
+            # Real rollout line: {"timestamp","type","payload":{...}}.
+            message = rec["payload"]
+            if (rec.get("type") != "response_item"
+                    or message.get("type") != "message"
+                    or message.get("role") != "user"):
+                continue
+            evidence_id, timestamp = message.get("id"), rec.get("timestamp")
+            text = _codex_user_text(message)
+            if not text:
+                continue
+            if not evidence_id:  # older rollouts carry no message id
+                evidence_id = "codex-" + hashlib.sha256(
+                    ("%s\0%s" % (timestamp, text)).encode("utf-8")
+                ).hexdigest()[:32]
+            ok = (
+                isinstance(evidence_id, str)
+                and isinstance(timestamp, str) and timestamp
             )
         elif host == "codex":
             evidence_id, timestamp, text = (
@@ -503,14 +567,17 @@ def normalize_host_payload(payload: Iterable[dict[str, Any]], *, host: str,
                                      ("host", host))):
             _warn("skipped payload record (provenance mismatch)")
             continue
-        rows.append({
+        row = {
             "evidence_id": evidence_id,
             "text": text,
             "timestamp": timestamp,
             "session": session,
             "namespace": namespace,
             "host": host,
-        })
+        }
+        if host == "deepseek" and runner_error:
+            row["runner_error"] = runner_error
+        rows.append(row)
     return rows
 
 
@@ -566,7 +633,7 @@ def normalize_hermes_messages(messages: Iterable[dict[str, Any]], *,
     return rows
 
 
-def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[int, int]:
+def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[int, int, bool, int]:
     """Append NEW candidates to the review queue, once.
 
     Retention is the first caller of ``append_queue`` that re-runs on an
@@ -582,32 +649,51 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
     SessionEnd and the Hermes background worker are concurrent writers of the
     same file.
 
-    Returns ``(appended, landed, deferred)``:
+    Returns ``(appended, landed, deferred, reviewed)``:
 
     * ``appended`` — how many rows this call actually wrote.
     * ``landed``   — how many of ``candidates`` are in the queue afterwards,
       counting ones an earlier run already stored.  ``landed`` is what the
       caller reports, so a re-run is a successful no-op rather than a
       "queue write failed", and a candidate the 100-item cap evicted is never
-      reported as written.
+      reported as written.  A queued outcome group whose new counts could not
+      be written did not land either.
     * ``deferred`` — True when a live lock holder owned the namespace and
       nothing was attempted.  That is ordinary contention, not a failure: the
       next Stop re-derives the same candidates and the id guard makes that
       safe.  Reporting it as a write failure would escalate benign contention
       into a checkpoint-v2 host abort.
+    * ``reviewed`` — how many candidates were left out because the user already
+      cleared them from the queue (issue #719).
+
+    An unreadable queue or reviewed-id record writes nothing and lands nothing.
     """
-    from correction_queue import load_queue  # type: ignore
+    from correction_queue import (load_handled_ids,  # type: ignore
+                                  load_queue_for_write, refresh_queued_locked)
 
     if not namespace or any(item.get("namespace") != namespace for item in candidates):
-        return 0, 0, False
+        return 0, 0, False, 0
     with _queue_write_lock(namespace) as acquired:
         if not acquired:
-            return 0, 0, True
-        present = {
-            row.get("id")
-            for row in load_queue(namespace)
-            if isinstance(row, dict)
-        }
+            return 0, 0, True, 0
+        try:
+            present = {row.get("id") for row in load_queue_for_write(namespace)}
+            handled = load_handled_ids(namespace)
+        except OSError:
+            _warn("queue unreadable; nothing written")
+            return 0, 0, False, 0
+        total = len(candidates)
+        candidates = [item for item in candidates
+                      if item.get("id") in present
+                      or item.get("id") not in handled]
+        reviewed = total - len(candidates)
+        # A queued outcome group keeps its id while it grows.
+        grown = {item["id"]: item for item in candidates
+                 if item.get("class") == "outcome" and item.get("id") in present}
+        if not grown or refresh_queued_locked(namespace, grown):
+            grown = {}
+        else:
+            _warn("queued outcome counts not updated")
         appended = 0
         for item in candidates:
             item_id = item.get("id")
@@ -619,16 +705,16 @@ def write_candidates(candidates: list[QueueItem], *, namespace: str) -> tuple[in
                 present.add(item_id)
             appended += 1
         # Re-read so a candidate the cap evicted is reported as NOT landed.
-        landed_ids = {
-            row.get("id")
-            for row in load_queue(namespace)
-            if isinstance(row, dict)
-        }
+        try:
+            landed_ids = {row.get("id") for row in load_queue_for_write(namespace)}
+        except OSError:
+            landed_ids = set()
         landed = sum(
             1 for item in candidates
             if isinstance(item.get("id"), str) and item["id"] in landed_ids
+            and item["id"] not in grown
         )
-        return appended, landed, False
+        return appended, landed, False, reviewed
 
 
 @contextlib.contextmanager

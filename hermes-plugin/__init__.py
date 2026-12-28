@@ -999,6 +999,10 @@ def _decode_rendered_envelope(result: Dict[str, Any]) -> Optional[Dict[str, Any]
 _PROMPT_TS_MAX = 64
 
 
+def _query_args(query: str) -> List[str]:
+    return ["--query=" + query] if query.startswith("-") else ["--query", query]
+
+
 def _valid_prompt_timestamp(value: object) -> Optional[str]:
     if not isinstance(value, str):
         return None
@@ -1078,10 +1082,7 @@ def _passive_store_args(
     """
     args = [command]
     if command == "recall":
-        # argparse treats a leading-dash free-text value as another option;
-        # attach only that value to preserve ordinary argv shapes.
-        args.extend(["--query=" + query] if query.startswith("-")
-                    else ["--query", query])
+        args.extend(_query_args(query))
     prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
     if command == "recall" and isinstance(prompt_timestamp, str) \
             and not prompt_ts:
@@ -2857,6 +2858,7 @@ class ZmemMemoryProvider(MemoryProvider):
         self._scheduler = scheduler
         self._deadline = deadline
         self._clock = clock
+        self._refusals_noted: set[str] = set()
         self._deadline_s: float = (
             _transport.resolve_deadline_s() if _transport is not None
             else 6.0)
@@ -3110,6 +3112,10 @@ class ZmemMemoryProvider(MemoryProvider):
         return (_transport is not None
                 and self._mode is _transport.TransportMode.mcp
                 and self._transport is not None)
+
+    def _writes_to_hub(self) -> bool:
+        """MCP mode from the config file, an argument or the environment."""
+        return self._remote_active() or _remote_env_active()
 
     @property
     def name(self) -> str:
@@ -3968,6 +3974,7 @@ class ZmemMemoryProvider(MemoryProvider):
             session_id = str(kwargs.get("session_id") or self._session_id or "").strip()[:_PROVIDER_SESSION_ID_MAX_CHARS]
             _background_training_capture("observe", {
                 "host": "hermes",
+                "remote": self._writes_to_hub(),
                 "hook_name": "post_tool_call",
                 "session_id": session_id,
                 "namespace": self._namespace,
@@ -3979,7 +3986,10 @@ class ZmemMemoryProvider(MemoryProvider):
                 "observation_kind": "post_tool_call",
                 "observation": dict(kwargs),
             })
-            _enqueue_native_evidence(dict(kwargs))
+            # Issue #701: the config file can select remote mode, and the
+            # worker sees the environment only.
+            if not self._remote_active():
+                _enqueue_native_evidence(dict(kwargs))
         except Exception:
             pass
 
@@ -4405,7 +4415,7 @@ class ZmemMemoryProvider(MemoryProvider):
         ns_arg = (args.get("namespace") or "").strip()
         cli_args = [
             "recall",
-            "--query", query[:_MAX_QUERY_CHARS],
+            *_query_args(query[:_MAX_QUERY_CHARS]),
             "--limit", str(limit),
             # PRR-007 fix (issue #58 3.3): search is keyword/lexical BY
             # CONTRACT on every surface (CLI search pins --no-hybrid);
@@ -4977,6 +4987,9 @@ class ZmemMemoryProvider(MemoryProvider):
             # OUTSIDE the closed set (route c, mirroring store-error):
             # the rewrite below must not fold it back into empty-pool.
             reason = "envelope-error"
+        elif remote_start and store_reason == "authorization_denied":
+            # Issue #700: route c again — the hub rejected the token.
+            reason = store_reason
         else:
             budget_dropped = payload.get("budget_dropped", 0)
             if (isinstance(budget_dropped, bool)
@@ -5257,6 +5270,11 @@ class ZmemMemoryProvider(MemoryProvider):
                  "--session", session_id,
                  "--host", "hermes-provider"],
                 input_text=payload,
+                # The child sees ZMEM_REMOTE_URL only, not the other ways to
+                # select MCP mode (issue #698). A variable and not a flag: an
+                # older store.py ignores it and still captures.
+                env=({**os.environ, "ZMEM_CAPTURE_REMOTE": "1"}
+                     if self._writes_to_hub() else None),
                 popen_factory=subprocess.Popen,
                 timeout_s=_RETAIN_SUBPROCESS_TIMEOUT_S,
             )
@@ -5283,9 +5301,19 @@ class ZmemMemoryProvider(MemoryProvider):
             if obj.get("ok") is not True:
                 # Empty or absent stdout is itself the failure signal: the
                 # child refused to claim a count it could not honour.
+                detail = "write incomplete"
+                if obj.get("reason") == "namespace_secret_like":
+                    # A person must solve this one, so it is not silent. The
+                    # name itself is not shown.
+                    detail += ": namespace_secret_like"
+                    if session_id not in self._refusals_noted:
+                        self._refusals_noted.add(session_id)
+                        logger.warning(
+                            "zmem retention refused: namespace_secret_like; "
+                            "nothing was queued, use another project name")
                 if require_checkpoint:
                     raise RuntimeError(
-                        "zmem retention checkpoint failed (write incomplete)")
+                        "zmem retention checkpoint failed (%s)" % detail)
                 return ""
             if count > 0:
                 return "Filed %d retention candidate(s)." % count
@@ -5430,8 +5458,9 @@ class ZmemMemoryProvider(MemoryProvider):
                 "zmem delegation evidence skipped: writer saturated")
             return
         # Issue #289 (T-10): evidence rows live in the hub's memory store
-        # in remote mode — skip the local write.
-        if _remote_env_active():
+        # in remote mode — skip the local write. The provider's own mode
+        # covers a remote mode from the config file (issue #701).
+        if self._remote_active() or _remote_env_active():
             _DELEGATION_INFLIGHT.release()
             logger.debug("zmem delegation evidence skipped (remote mode)")
             return
@@ -5536,6 +5565,7 @@ class ZmemMemoryProvider(MemoryProvider):
                 sid, namespace, _epoch = identity
                 _run_training_capture("start_standalone", {
                     "host": "hermes",
+                    "remote": self._writes_to_hub(),
                     "hook_name": "sync_turn",
                     "session_id": sid,
                     "namespace": namespace,
@@ -5556,6 +5586,7 @@ class ZmemMemoryProvider(MemoryProvider):
                 if not task_id:
                     _run_training_capture("start_standalone", {
                         "host": "hermes",
+                        "remote": self._writes_to_hub(),
                         "hook_name": "sync_turn",
                         "session_id": sid,
                         "namespace": namespace,
@@ -5569,6 +5600,7 @@ class ZmemMemoryProvider(MemoryProvider):
                     return None
                 started = _run_training_capture("start", {
                     "host": "hermes",
+                    "remote": self._writes_to_hub(),
                     "hook_name": "sync_turn",
                     "session_id": sid,
                     "namespace": namespace,
@@ -5594,6 +5626,7 @@ class ZmemMemoryProvider(MemoryProvider):
                         return None
                     _background_training_capture("snapshot", {
                         "host": "hermes",
+                        "remote": self._writes_to_hub(),
                         "hook_name": "prefetch",
                         "session_id": sid,
                         "namespace": namespace,

@@ -72,6 +72,41 @@ except ImportError:
         FORWARD_COMPAT_SCHEMA_VERSION as COMPAT_CEILING,
     )
 
+# The rules for the principal map. The hub and the write engine use the same
+# file. Without it (a partial or damaged tree) doctor still reports, and the map
+# checks fail: an unchecked map must never read as valid.
+_FLEET_MAP_UNCHECKED = (
+    "cannot be checked: the shared map validator fleet/principal_map.py is "
+    "missing or damaged in this install. The hub checks the map with its own "
+    "rules, but the write engine of this install refuses every write of a "
+    "mapped principal. Restore the file.")
+try:
+    from fleet.principal_map import (
+        ALLOWED_FIELDS as _FLEET_PRINCIPAL_ALLOWED_FIELDS,
+        REQUIRED_FIELDS as _FLEET_PRINCIPAL_REQUIRED_FIELDS,
+        MAX_PRINCIPALS as _FLEET_MAX_PRINCIPALS,
+        MAX_NAMESPACES as _FLEET_MAX_NAMESPACES,
+        MAX_NS_UTF8_BYTES as _FLEET_MAX_NS_UTF8_BYTES,
+        MAX_NS_TOTAL_UTF8_BYTES as _FLEET_MAX_NS_TOTAL_UTF8_BYTES,
+        PRINCIPAL_ID_RE as _FLEET_PRINCIPAL_ID_RE,
+        MAX_PRINCIPAL_ID_CHARS as _FLEET_MAX_PRINCIPAL_ID_CHARS,
+        MAX_TAG_VALUE_CHARS as _FLEET_MAX_TAG_VALUE_CHARS,
+        ALLOWED_CAPABILITIES as _FLEET_ALLOWED_CAPABILITIES,
+        MAX_TOKEN_UTF8_BYTES as _FLEET_MAX_TOKEN_UTF8_BYTES,
+        principal_map_problems as _fleet_principal_map_problems,
+    )
+except Exception:  # noqa: BLE001 - a damaged file must not stop doctor
+    _fleet_principal_map_problems = None  # type: ignore[assignment]
+
+
+def _fleet_map_check_failed(exc: Exception) -> str:
+    """Only the class name: the text of the exception can quote the map."""
+    return ("cannot be checked: the shared map validator "
+            f"fleet/principal_map.py failed ({type(exc).__name__}). The hub "
+            "and the write engine of this install refuse the map. Restore the "
+            "file.")
+
+
 try:
     import host_registry
 except ImportError:
@@ -89,6 +124,9 @@ except ImportError:
 # Issue #185: host install-skew / native-memory / orphan-store surface.
 ZMEM_PLUGIN_NAME = "zmem"
 ORPHAN_STORE_FILENAME = "store.sqlite"
+# `--expiring` without a value: rows due in 7 days, plus rows that expired in
+# the last 30 days (issue #721).
+EXPIRING_DEFAULT = "due-and-recent"
 ORPHAN_STORE_ENV_VARS = ("ZCODE_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA")
 # Hook events Codex must approve before they can run in a session or before
 # a tool call: the pair the Codex manifest registers for pre-session/pre-tool
@@ -1664,6 +1702,11 @@ def _check_mcp_token() -> dict:
                 "diagnostic read cap.",
                 mode="principal-map", source="ZMEM_MCP_TOKENS_FILE",
             )
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) {_FLEET_MAP_UNCHECKED}",
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         try:
             problems, principal_count = _fleet_principal_map_problems(raw)
             if problems:
@@ -1704,6 +1747,12 @@ def _check_mcp_token() -> dict:
                 mode="principal-map",
                 source="ZMEM_MCP_TOKENS_FILE",
             )
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "mcp-token", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({tokens_file}) "
+                + _fleet_map_check_failed(exc),
+                mode="principal-map", source="ZMEM_MCP_TOKENS_FILE")
         # An all-revoked map authenticates nobody (MapTokenVerifier refuses
         # every token) — report warn, never pass (swarm-pr-review PRR-001).
         all_revoked = bool(principal_count) and revoked == principal_count
@@ -3133,13 +3182,13 @@ def _snake_event(name: str) -> str:
 
 
 def _norm_key(path: str | Path) -> str:
-    """Platform-normalized comparison key for repo path strings.
+    """Comparison key for hooks file paths.
 
-    normcase alone is a no-op on POSIX, so lowercase explicitly as well:
-    a mixed-case hooks.state key must match the same repo on Linux exactly
-    as the pre-existing _norm_path matcher would (review PRR-012).
+    ``Path`` collapses ``//`` and ``/./``; ``normcase`` folds case and slashes
+    on Windows only. This is looser than Codex, which compares the exact text,
+    so doctor can accept another spelling of the same path that Codex does not.
     """
-    return os.path.normcase(str(Path(path))).lower()
+    return os.path.normcase(str(Path(path)))
 
 
 def _host_registry_status(
@@ -3847,32 +3896,116 @@ def _codex_manifest_hook_ids(path: Path) -> set[str]:
     return {_snake_event(str(name)) for name in events.keys()}
 
 
-def _codex_trusted_events(cfg, repo_root: Path) -> set[str]:
-    """Snake-cased event names trusted for repo_root in the Codex config.
+def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]]:
+    """(event label, group, handler) for each handler registered for event."""
+    found: set[tuple[str, str, str]] = set()
+    for name, groups in manifest.get("hooks", manifest).items():
+        if _snake_event(str(name)) != event or not isinstance(groups, list):
+            continue
+        for g, group in enumerate(groups):
+            handlers = group.get("hooks") if isinstance(group, dict) else None
+            if isinstance(handlers, list):
+                found.update((event, str(g), str(h)) for h in range(len(handlers)))
+    return found
 
-    Repo-specific first (normalized exact match on the hooks.state key);
-    when no entry names this repo, fall back to the union across all
-    entries — read-only inventory so a path-spelling change does not mask
-    an otherwise-trusted surface. Documented trade-off: on a multi-repo box
-    the union can let another repo's approval stand in for this repo's.
+
+def _codex_cached_plugins(home: Path) -> set[str]:
+    """``zmem@*`` ids with a bundle in Codex's plugin cache.
+
+    Raises OSError when a folder cannot be read: unknown is not absent.
+    """
+    cache = home / ".codex" / "plugins" / "cache"
+    found: set[str] = set()
+    try:
+        marketplaces = os.listdir(cache)
+    except (FileNotFoundError, NotADirectoryError):
+        return found
+    for marketplace in marketplaces:
+        try:
+            if os.listdir(cache / marketplace / "zmem"):
+                found.add(f"zmem@{marketplace}")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return found
+
+
+# Why a zmem plugin needs approval, with the advice for the user.
+_CODEX_PLUGIN_ADVICE = {
+    # The plugin can also be uninstalled; its name tells which entry to remove.
+    "listed": "plugins to approve or enable: %s",
+    "unlisted": "in the Codex plugin cache but not in config.toml: %s; approve "
+                "it, or remove the folder if it is a leftover",
+    "default_off": "off only by plugins._default in the user config.toml, the "
+                   "only configuration that doctor reads: %s; approve it if "
+                   "another configuration layer enables it, or remove the "
+                   "folder if it is a leftover",
+}
+
+
+def _codex_zmem_plugins(cfg, cached: set[str]) -> dict[str, str] | None:
+    """``zmem@*`` ids that Codex can load, each with its _CODEX_PLUGIN_ADVICE key.
+
+    None if the config does not tell. Codex's rule: an explicit ``enabled``,
+    else ``[plugins._default]``, else on. Codex applies it to all its config
+    layers and remote installs, but doctor reads only the user's config.toml.
+    So a cached plugin counts unless this file turns it off by name. Known
+    limit: another layer can enable even a plugin that is off by name here.
+    """
+    plugins = cfg.get("plugins") if isinstance(cfg, dict) else None
+    if not isinstance(plugins, dict):
+        plugins = {}
+    default = plugins.get("_default")
+    default_on = default.get("enabled", True) if isinstance(default, dict) else True
+    listed = {name: entry for name, entry in plugins.items()
+              if name.startswith("zmem@") and isinstance(entry, dict)}
+    found: dict[str, str] = {}
+    for name in listed.keys() | cached:
+        entry = listed.get(name, {})
+        enabled = entry.get("enabled", default_on)
+        if name in cached and "enabled" not in entry and enabled is False:
+            found[name] = "default_off"
+        elif enabled is True or (name in cached and enabled is not False):
+            found[name] = "listed" if name in listed else "unlisted"
+    if not listed and not found and default_on is not False:
+        return None
+    return found
+
+
+def _codex_hook_state(cfg, hooks_files: list[Path],
+                      plugins: dict[str, str] | None) -> tuple[dict, dict]:
+    """Approved and disabled handlers of this repo's hook file, per source.
+
+    Codex keys hooks.state per handler: ``{source}:{event}:{group}:{handler}``,
+    where source is ``{plugin_id}:{path in plugin}`` for a plugin and the hooks
+    file path otherwise. Other files and plugins never count, nor does a zmem
+    plugin outside ``plugins`` when that set is given.
     """
     hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
     state = hooks.get("state") if isinstance(hooks, dict) else None
+    approved: dict[str, set] = {}
+    disabled: dict[str, set] = {}
     if not isinstance(state, dict):
-        return set()
-    target = _norm_key(repo_root)
-    has_repo_entry = False
-    matched: set[str] = set()
-    union: set[str] = set()
+        return approved, disabled
+    targets = {_norm_key(p) for f in hooks_files for p in (f, f.absolute())}
     for key, entry in state.items():
-        if not isinstance(entry, dict):
+        parts = str(key).rsplit(":", 3)
+        if len(parts) != 4 or not isinstance(entry, dict):
             continue
-        events = {_snake_event(str(name)) for name in entry.keys()}
-        union |= events
-        if _norm_key(key) == target:
-            has_repo_entry = True
-            matched |= events
-    return matched if has_repo_entry else union
+        source = parts[0]
+        plugin_id, _, relative = source.partition(":")
+        from_plugin = (plugin_id.startswith("zmem@")
+                       and (plugins is None or plugin_id in plugins)
+                       and relative == "hooks/hooks.codex.json")
+        if not from_plugin and _norm_key(source) not in targets:
+            continue
+        handler = tuple(parts[1:])
+        enabled = entry.get("enabled", True)
+        if enabled is False:
+            disabled.setdefault(source, set()).add(handler)
+        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
+                and entry["trusted_hash"]):
+            approved.setdefault(source, set()).add(handler)
+    return approved, disabled
 
 
 def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
@@ -3948,30 +4081,76 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
             config_path=_display_path(config_path),
             error="invalid TOML",
         )
-    registered_all = _codex_manifest_hook_ids(manifest_path)
-    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
-    trusted = _codex_trusted_events(cfg, repo_root)
-    missing = sorted(set(compared) - trusted)
-    if missing:
+    try:
+        cached = _codex_cached_plugins(home)
+    except OSError as exc:
         return _check(
             "untrusted-hook",
             "warn",
-            f"untrusted-hook {','.join(missing)}",
+            "The Codex plugin cache is unreadable; doctor cannot tell which "
+            f"zmem plugins need approval: {type(exc).__name__}: {exc}",
+            manifest_path=_display_path(manifest_path),
+            config_path=_display_path(config_path),
+            error=str(exc),
+        )
+    registered_all = _codex_manifest_hook_ids(manifest_path)
+    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
+    plugins = _codex_zmem_plugins(cfg, cached)
+    approved, disabled = _codex_hook_state(
+        cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
+    # Codex loads every enabled plugin, so each of them needs its own approval.
+    required = [f"{name}:hooks/hooks.codex.json" for name in sorted(plugins or ())]
+    trusted: list[str] = []
+    missing: list[str] = []
+    off: list[str] = []
+    unapproved: set[str] = set()
+    for event in compared:
+        handlers = _codex_hook_handlers(manifest_data, event)
+        # A source must approve every handler; an event with none never passes.
+        if required:
+            trust = all(handlers <= approved.get(name, set()) for name in required)
+        else:
+            trust = any(handlers <= seen for seen in approved.values())
+        if handlers and trust:
+            trusted.append(event)
+            continue
+        missing.append(event)
+        unapproved.update(name for name in plugins or ()
+                          if not handlers <= approved.get(
+                              f"{name}:hooks/hooks.codex.json", set()))
+        if any(handlers & disabled.get(name, set()) for name in required or disabled):
+            off.append(event)
+    if missing:
+        summary = f"untrusted-hook {','.join(missing)}"
+        if off:
+            summary += f" (disabled in Codex: {','.join(off)})"
+        for why, advice in _CODEX_PLUGIN_ADVICE.items():
+            names = sorted(name for name in unapproved if plugins[name] == why)
+            if names:
+                summary += f" ({advice % ','.join(names)})"
+        return _check(
+            "untrusted-hook",
+            "warn",
+            summary,
             manifest_path=_display_path(manifest_path),
             config_path=_display_path(config_path),
             registered=compared,
-            trusted=sorted(trusted),
+            trusted=trusted,
             missing=missing,
+            disabled=off,
         )
     return _check(
         "untrusted-hook",
         "pass",
-        "All registered Codex hook events are trusted.",
+        "All registered Codex pre-approval hooks have a recorded approval. "
+        "doctor does not compute Codex's hash, so an approval can be for "
+        "older plugin contents. Reapprove the hooks after every upgrade.",
         manifest_path=_display_path(manifest_path),
         config_path=_display_path(config_path),
         registered=compared,
-        trusted=sorted(trusted),
+        trusted=trusted,
         missing=[],
+        disabled=[],
     )
 
 
@@ -5137,8 +5316,8 @@ def _recommendations(checks: list[dict]) -> list[str]:
         )
     if by_id.get("untrusted-hook", {}).get("status") == "warn":
         notes.append(
-            "Codex has not approved every registered hook event; reapprove "
-            "the listed events in Codex so each hook runs with explicit, "
+            "A registered Codex hook is not approved or is disabled; approve "
+            "or enable the listed events in Codex so each runs with explicit, "
             "reviewable consent (issue #185)."
         )
     orphan = by_id.get("orphan-store", {})
@@ -5361,6 +5540,17 @@ def _render_human(report: dict) -> str:
                 f"({row['expiry_class']}) {row['namespace']} "
                 f"{row['content_preview']}"
             )
+    recently_expired = report.get("recently_expired_states")
+    if recently_expired is not None:
+        lines.append("")
+        lines.append(f"Expired in the last 30 days: {len(recently_expired)}")
+        for row in recently_expired:
+            lines.append(
+                f"- {row['inject_until']} {row['memory_id']} "
+                f"({row['expiry_class']}) {row['namespace']} "
+                f"{row['content_preview']}"
+            )
+        lines.append("Keep a fact that is still true: store.py renew --id <id>")
     unreadable_states = report.get("unreadable_expiry_states")
     if unreadable_states:
         lines.append("")
@@ -6131,29 +6321,6 @@ _FLEET_PROBE_TIMEOUT_S = 3.0
 _FLEET_FDE_PROBE_ENV = "ZMEM_FLEET_FDE_PROBE"
 _FLEET_HELPER_TIMEOUT_S = 10.0
 
-# Principal-map parity constants (issue #291): doctor mirrors
-# hermes-plugin/server/auth.py's parser limits WITHOUT importing server auth
-# (its loader exits on error). A supp test imports auth's constants and pins
-# these equal, so the two rule sets cannot drift.
-_FLEET_PRINCIPAL_ALLOWED_FIELDS = frozenset(
-    {"principal", "host", "harness", "namespaces", "capabilities", "revoked"})
-_FLEET_PRINCIPAL_REQUIRED_FIELDS = frozenset(
-    {"principal", "host", "harness"})
-_FLEET_MAX_PRINCIPALS = 256
-_FLEET_MAX_NAMESPACES = 128
-_FLEET_MAX_NS_UTF8_BYTES = 256
-_FLEET_MAX_NS_TOTAL_UTF8_BYTES = 8192
-# Grammar parity with auth (review round 1): the hub refuses maps on these
-# rules, so the doctor lane and the issuer must too — a map the hub would
-# exit-2 on must never report "valid".
-import re as _re_fleet  # noqa: E402  (module-level, beside its constant)
-_FLEET_PRINCIPAL_ID_RE = _re_fleet.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_FLEET_MAX_PRINCIPAL_ID_CHARS = 64
-_FLEET_MAX_TAG_VALUE_CHARS = 128
-_FLEET_ALLOWED_CAPABILITIES = frozenset(
-    {"read", "passive", "write", "mutate", "admin"})
-_FLEET_MAX_TOKEN_UTF8_BYTES = 4096
-
 
 def _fleet_remote_url() -> str:
     """The configured hub URL (issue #287 chain: ZMEM_REMOTE_URL, else the
@@ -6275,10 +6442,9 @@ def _fleet_hello_once() -> tuple[str, str, dict]:
     the transport's ACTUAL envelopes: the hub's SUCCESS payload carries
     negotiation fields with NO ``ok`` member (detected by shape), connect
     failures collapse to ``{'ok': False, 'reason': 'hub-unreachable'}``
-    (skip — fleet-hub-reachable owns that verdict), and EVERY other
-    reachable-but-unsuccessful result — including the 401-collapsed
-    ``empty-pool`` — is a FAIL: the transport cannot distinguish auth
-    failure, so a failed authenticated hello is a compatibility failure
+    (skip — fleet-hub-reachable owns that verdict), rejected credentials
+    are ``authorization_denied`` (FAIL, naming the token settings — issue
+    #700), and EVERY other reachable-but-unsuccessful result is a FAIL
     (the plan-critic round-3 taxonomy).
     """
     try:
@@ -6318,6 +6484,10 @@ def _fleet_hello_once() -> tuple[str, str, dict]:
     details["elapsed_s"] = round(_hello_elapsed, 2)
     if reason == fleet_transport.REASON_HUB_UNREACHABLE:
         return ("skip", "Hub unreachable (see fleet-hub-reachable).", details)
+    if reason == "authorization_denied":
+        return ("fail", "The hub rejected the token (HTTP 401 or 403). Check "
+                "ZMEM_MCP_TOKEN or ZMEM_MCP_TOKEN_FILE on this machine.",
+                details)
     if reason == fleet_transport.REASON_EMPTY_POOL and (
             _hello_elapsed >= deadline_s * 0.95):
         # DeadlineExecutor returns None on a deadline hit and hello maps a
@@ -6578,6 +6748,11 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
             return _check("fleet-principal", "fail",
                           f"ZMEM_MCP_TOKENS_FILE ({str(path)}) exceeds the "
                           "4 MiB diagnostic read cap.")
+        if _fleet_principal_map_problems is None:
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) {_FLEET_MAP_UNCHECKED}",
+                principal_count=0)
         # PRR-015 (swarm-pr-review): the validator encodes token keys to
         # UTF-8 and can raise on escaped-surrogate keys — contain it to a
         # structured verdict like the mcp-token branch does (the hub's own
@@ -6589,6 +6764,12 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
                 "fleet-principal", "fail",
                 f"ZMEM_MCP_TOKENS_FILE ({str(path)}) cannot be validated: "
                 f"{exc}",
+                principal_count=0)
+        except Exception as exc:  # noqa: BLE001 - a damaged validator
+            return _check(
+                "fleet-principal", "fail",
+                f"ZMEM_MCP_TOKENS_FILE ({str(path)}) "
+                + _fleet_map_check_failed(exc),
                 principal_count=0)
         if problems:
             return _check("fleet-principal", "fail",
@@ -6630,154 +6811,72 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
                   "(neither ZMEM_MCP_TOKENS_FILE nor a broker credential).")
 
 
-def _fleet_principal_map_problems(raw: str) -> tuple[list[str], int]:
-    """Structural validation of a principal map with auth-parser parity.
+_FLEET_QUEUE_SAMPLE_CAP = 5
 
-    Mirrors hermes-plugin/server/auth.py _parse_principal_map's load-bearing
-    rules (allowed/required field split, revoked boolean, duplicate ids,
-    normalized-token collisions, count limits, per-namespace and aggregate
-    namespace UTF-8 byte budgets). A supp test pins this rule set against
-    the server parser's constants. Token VALUES never leave this function.
-    """
-    import hashlib
-    import json as _json
 
-    problems: list[str] = []
-    try:
-        obj = _json.loads(raw)
-    except RecursionError:
-        return (["map is nested too deeply to parse (the hub parser would "
-                 "refuse it)"], 0)
-    except ValueError as exc:
-        return ([f"map is not valid JSON ({exc})"], 0)
-    if not isinstance(obj, dict):
-        return (["map must be a JSON object mapping tokens to principals"], 0)
-    if not obj:
-        return (["map is empty — a map that authenticates nobody is a "
-                 "misconfiguration"], 0)
-    allowed = _FLEET_PRINCIPAL_ALLOWED_FIELDS
-    required = _FLEET_PRINCIPAL_REQUIRED_FIELDS
-    seen_ids: set[str] = set()
-    seen_tokens: set[str] = set()
-    for token, entry in obj.items():
-        if not isinstance(token, str) or not token.strip():
-            problems.append("map keys must be non-empty token strings")
-            continue
-        if len(token.encode("utf-8")) > _FLEET_MAX_TOKEN_UTF8_BYTES:
-            problems.append(
-                f"a token exceeds {_FLEET_MAX_TOKEN_UTF8_BYTES} UTF-8 bytes")
-        norm = hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
-        if norm in seen_tokens:
-            problems.append("duplicate normalized token")
-        seen_tokens.add(norm)
-        if not isinstance(entry, dict):
-            problems.append("entry must be a JSON object")
-            continue
-        unknown = sorted(set(entry) - allowed)
-        if unknown:
-            problems.append(f"unknown field(s) {unknown}")
-        missing = required - set(entry)
-        if missing:
-            problems.append(f"missing required field(s) {sorted(missing)}")
-        entry_ns_bytes = 0
-        pid = entry.get("principal")
-        if isinstance(pid, str) and pid.strip():
-            pid = pid.strip()
-            if pid in seen_ids:
-                problems.append(f"duplicate principal id {pid!r}")
-            seen_ids.add(pid)
-            if (len(pid) > _FLEET_MAX_PRINCIPAL_ID_CHARS
-                    or not _FLEET_PRINCIPAL_ID_RE.match(pid)):
-                problems.append(
-                    f"'principal' must match [A-Za-z0-9][A-Za-z0-9._-]* and "
-                    f"be at most {_FLEET_MAX_PRINCIPAL_ID_CHARS} characters")
-        elif "principal" in entry:
-            problems.append("'principal' must be a non-empty string")
-        for field in ("host", "harness"):
-            value = entry.get(field)
-            if not isinstance(value, str):
-                if field in entry:
-                    problems.append(
-                        f"'{field}' must be a string matching "
-                        "[A-Za-z0-9][A-Za-z0-9._-]* (at most "
-                        f"{_FLEET_MAX_TAG_VALUE_CHARS} characters)")
-            else:
-                value = value.strip()
-                if (not value
-                        or len(value) > _FLEET_MAX_TAG_VALUE_CHARS
-                        or not _FLEET_PRINCIPAL_ID_RE.match(value)):
-                    problems.append(
-                        f"'{field}' must match "
-                        "[A-Za-z0-9][A-Za-z0-9._-]* and be at most "
-                        f"{_FLEET_MAX_TAG_VALUE_CHARS} characters")
-        revoked = entry.get("revoked")
-        if revoked is not None and not isinstance(revoked, bool):
-            problems.append("'revoked' must be a boolean when present")
-        namespaces = entry.get("namespaces")
-        if namespaces is not None:
-            if (not isinstance(namespaces, list)
-                    or not namespaces
-                    or not all(isinstance(n, str) for n in namespaces)):
-                problems.append(
-                    "'namespaces' must be a NON-EMPTY list of strings")
-            else:
-                if any(not n.strip() for n in namespaces):
-                    problems.append("'namespaces' entries must be non-empty")
-                if len(namespaces) > _FLEET_MAX_NAMESPACES:
-                    problems.append(
-                        f"'namespaces' exceeds the maximum of "
-                        f"{_FLEET_MAX_NAMESPACES} entries")
-                from schema_meta import is_valid_namespace  # noqa: PLC0415
-                for ns in namespaces:
-                    if not is_valid_namespace(ns):
-                        problems.append(
-                            f"namespace {ns[:40]!r} is not a valid scoped "
-                            "namespace (the hub parser would refuse it)")
-                    ns_bytes = len(ns.encode("utf-8"))
-                    if ns_bytes > _FLEET_MAX_NS_UTF8_BYTES:
-                        problems.append(
-                            f"a namespace exceeds {_FLEET_MAX_NS_UTF8_BYTES} "
-                            "UTF-8 bytes")
-                    entry_ns_bytes += ns_bytes
-        if entry_ns_bytes > _FLEET_MAX_NS_TOTAL_UTF8_BYTES:
-            problems.append(
-                f"an entry's namespaces exceed the per-entry aggregate of "
-                f"{_FLEET_MAX_NS_TOTAL_UTF8_BYTES} UTF-8 bytes")
-        capabilities = entry.get("capabilities")
-        if capabilities is not None:
-            if (not isinstance(capabilities, list) or not capabilities
-                    or not all(isinstance(c, str) for c in capabilities)
-                    or any(c not in _FLEET_ALLOWED_CAPABILITIES
-                           for c in capabilities)):
-                problems.append(
-                    "'capabilities' must be a NON-EMPTY list from "
-                    + ", ".join(sorted(_FLEET_ALLOWED_CAPABILITIES)))
-    if len(obj) > _FLEET_MAX_PRINCIPALS:
-        problems.append(
-            f"map exceeds the maximum of {_FLEET_MAX_PRINCIPALS} principals")
-    return (problems, len(obj))
+def _queue_refusal_head(entry: dict) -> str:
+    """The refusal short-list content head (display-only): whitespace-
+    collapsed first words of the op's content/reason, capped."""
+    args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
+    head = args.get("content") or args.get("reason") or ""
+    return re.sub(r"\s+", " ", str(head)).strip()[:60]
 
 
 def _check_fleet_op_queue(resolved_store: Path,
                           now_epoch: float | None = None) -> dict:
-    """Backlog semantics: depth counts ONLY status=='pending' entries
-    (receipts flip status in place — history is not backlog)."""
+    """Queue-loss semantics (issue #703): depth counts ONLY
+    status=='pending' entries; ``refused`` counts rejected-receipt rows —
+    a rejected op is a FAILED write, never healthy history; ``expired``
+    counts the durable expired-journal rows (ops-*.expired.jsonl) whose
+    op_id is no longer pending — STAGED rows (journalled but still
+    pending after a crash between the journal fsync and the queue
+    rewrite) are EXCLUDED; ``retired`` counts committed/duplicate
+    history. The verdict passes only when depth, refused and expired are
+    all zero (receipts flip status in place — history is not backlog)."""
     import json as _json
 
-    queue_dir = resolved_store.parent / "queue"
+    # Issue #703 alignment: the runtime queue/journal home follows
+    # opqueue.queue_dir's data-dir-limb rule (ZMEM_DATA >
+    # CLAUDE_PLUGIN_DATA > ZCODE_PLUGIN_DATA, the store parent only the
+    # FALLBACK) — inspect the SAME directory the runtime queues into.
+    # A ZMEM_STORE co-set with a data limb at a DIFFERENT path otherwise
+    # makes this check read an empty store-parent directory while the
+    # real queue (and its expired journals) live under the data limb —
+    # the #703 visibility defect recurs for exactly that config. The
+    # store path is injected so the fallback limb resolves THIS check's
+    # store (a --store override resolves identically).
+    from fleet import opqueue  # noqa: PLC0415 - lazy: the runtime rule
+    _queue_env = dict(os.environ)
+    _queue_env["ZMEM_STORE"] = str(resolved_store)
+    try:
+        queue_dir = opqueue.queue_dir(_queue_env)
+    except Exception:  # noqa: BLE001 - a refused data limb (an existing
+        # FILE behind a ZMEM_STORE-only config) keeps the pre-alignment
+        # store-parent inspection instead of crashing the --fleet report
+        # (the store-resolution refusal path degrades to skip rows the
+        # same way).
+        queue_dir = resolved_store.parent / "queue"
     depth = 0
     retired = 0
+    refused = 0
+    refused_rows: list[dict[str, object]] = []
     malformed_lines = 0
     malformed_ts = 0
     oldest: float | None = None
     now = now_epoch if now_epoch is not None else time.time()
     unreadable_files = 0
+    pending_ids: set[object] = set()
+    queue_paths: list[Path] = []
+    expired_paths: list[Path] = []
     try:
-        paths = sorted(queue_dir.glob("ops-*.jsonl"))
+        for path in sorted(queue_dir.glob("ops-*.jsonl")):
+            # The expired journals match the ops-*.jsonl glob; they are
+            # read separately below and never classified as queue rows.
+            (expired_paths if path.name.endswith(".expired.jsonl")
+             else queue_paths).append(path)
     except OSError:
-        paths = []
         unreadable_files = 1
-    for path in paths:
+    for path in queue_paths:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -6795,8 +6894,12 @@ def _check_fleet_op_queue(resolved_store: Path,
             if not isinstance(entry, dict):
                 malformed_lines += 1
                 continue
-            if entry.get("status") == "pending":
+            status = entry.get("status")
+            if status == "pending":
                 depth += 1
+                op_id = entry.get("op_id")
+                if isinstance(op_id, str):
+                    pending_ids.add(op_id)
                 ts = entry.get("enqueued_at")
                 if isinstance(ts, (int, float)) and not isinstance(ts, bool):
                     if ts <= now + 300:  # future timestamps are malformed
@@ -6805,9 +6908,56 @@ def _check_fleet_op_queue(resolved_store: Path,
                         malformed_ts += 1
                 else:
                     malformed_ts += 1
+            elif status == "rejected":
+                refused += 1
+                if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
+                    receipt = entry.get("receipt") if isinstance(
+                        entry.get("receipt"), dict) else {}
+                    refused_rows.append({
+                        "op": entry.get("op", "op"),
+                        "error": str(receipt.get("error") or "unknown"),
+                        "content": _queue_refusal_head(entry),
+                    })
             else:
+                # Terminal non-rejected history: committed/duplicate (and
+                # any other terminal receipt state) — not backlog.
                 retired += 1
-    details: dict[str, object] = {"depth": depth, "retired": retired}
+    # Expired journals: the durable expiry evidence, minus STAGED rows
+    # (op_id still pending — recoverable, not lost). Journal rows are
+    # display-only here; the durable record stays complete.
+    expired = 0
+    expired_rows: list[dict[str, object]] = []
+    for path in expired_paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = _json.loads(line)
+            except ValueError:
+                continue  # a torn tail is tolerated like the queue's
+            if not isinstance(row, dict):
+                continue
+            if row.get("op_id") in pending_ids:
+                continue  # STAGED: journalled, still pending
+            expired += 1
+            expired_rows.append({
+                "op_id": row.get("op_id"),
+                "op": row.get("op", "op"),
+            })
+    expired_rows = expired_rows[-_FLEET_QUEUE_SAMPLE_CAP:]
+    details: dict[str, object] = {
+        "depth": depth, "retired": retired,
+        "refused": refused, "expired": expired,
+    }
+    if refused_rows:
+        details["refused_sample"] = refused_rows
+    if expired_rows:
+        details["expired_sample"] = expired_rows
     if malformed_lines:
         details["malformed_lines"] = malformed_lines
     if unreadable_files:
@@ -6816,16 +6966,24 @@ def _check_fleet_op_queue(resolved_store: Path,
         return _check("fleet-op-queue", "warn",
                       f"{unreadable_files} queue file(s) unreadable - the "
                       "backlog could not be measured.", **details)
-    if depth == 0:
+    if depth == 0 and refused == 0 and expired == 0:
         return _check("fleet-op-queue", "pass",
-                      "Op queue drained (no pending entries).", **details)
+                      "Op queue drained (no pending, refused or expired "
+                      "entries).", **details)
     if oldest is not None:
         details["oldest_age_s"] = int(now - oldest)
     if malformed_ts:
         details["malformed_timestamps"] = malformed_ts
+    parts = []
+    if depth:
+        parts.append(f"{depth} pending op-queue entrie(s)")
+    if refused:
+        parts.append(f"{refused} refused op(s)")
+    if expired:
+        parts.append(f"{expired} expired op(s)")
     return _check("fleet-op-queue", "warn",
-                  f"{depth} pending op-queue entrie(s); oldest age in "
-                  "details — flush with a hub connection.", **details)
+                  "; ".join(parts) + "; oldest age in details - flush "
+                  "with a hub connection.", **details)
 
 
 def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
@@ -6839,15 +6997,13 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
     meta_exists = meta_path.is_file()
     if not snap_exists and not meta_exists:
         return ("absent", {})
-    if snap_exists != meta_exists:
+    if not snap_exists:
         return ("incomplete", {})
-    meta: dict = {}
+    meta = None
     try:
         meta = _json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ("corrupt", {})
-    if not isinstance(meta, dict):
-        return ("corrupt", {})
+        pass
     # The sqlite half must actually BE a snapshot: a truncated or foreign
     # file with no memory table is corrupt, never fresh (PRR-020).
     try:
@@ -6855,15 +7011,25 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
         if _snap_conn is None:
             return ("corrupt", {})
         try:
-            _snap_row = _snap_conn.execute(
+            _tables = {row[0] for row in _snap_conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name='memory'").fetchone()
+                "AND name IN ('memory', 'snapshot_build')")}
+            if "snapshot_build" in _tables:
+                # Same rule as fleet.snapshot._load: a publish that ended
+                # between its two files leaves the sidecar of another build.
+                embedded = _json.loads(_snap_conn.execute(
+                    "SELECT meta FROM snapshot_build").fetchone()[0])
+                if (not isinstance(meta, dict)
+                        or meta.get("build_id") != embedded["build_id"]):
+                    meta = embedded
         finally:
             _snap_conn.close()
-        if _snap_row is None:
+        if "memory" not in _tables:
             return ("corrupt", {})
-    except sqlite3.Error:
+    except (sqlite3.Error, ValueError, TypeError, KeyError):
         return ("corrupt", {})
+    if not isinstance(meta, dict):
+        return ("corrupt" if meta_exists else "incomplete", {})
     issued = meta.get("issued_at")
     expires = meta.get("expires_at")
     if (not isinstance(issued, (int, float)) or isinstance(issued, bool)
@@ -6876,34 +7042,83 @@ def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
     return ("valid", meta)
 
 
+def _fleet_refresh_failure(resolved_store: Path,
+                           now: float) -> tuple[str, str, float]:
+    """(reason, detail, age in seconds) of the last failed snapshot refresh,
+    or ("", "", 0.0). The reason is ``unfinished`` while a refresh runs and
+    after one died."""
+
+    def text(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        if not (value.isascii() and value.isprintable()):
+            value = ascii(value)
+        return value[:200]
+
+    marker = resolved_store.parent / "broker" / "refresh-backoff.json"
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        failed_at = float(data["failed_at"])
+        if not math.isfinite(failed_at):
+            return "", "", 0.0
+        # The marker of an older release has only the kind.
+        reason = text(data.get("reason")) or text(data.get("kind"))
+        return (reason or "unknown", text(data.get("detail")),
+                max(0.0, now - failed_at))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        return "", "", 0.0
+
+
 def _check_fleet_snapshot_age(resolved_store: Path,
                               now_epoch: float | None = None) -> dict:
     state, meta = _fleet_snapshot_state(resolved_store)
+    now = now_epoch if now_epoch is not None else time.time()
+    failure, detail, failure_age = _fleet_refresh_failure(resolved_store, now)
+    from fleet.snapshot import WORKER_LIMIT_S
+    running = failure == "unfinished" and failure_age <= WORKER_LIMIT_S
+    failed: dict = {}
+    note = ""
+    if failure and not running:
+        failed = {"last_failure": failure,
+                  "last_failure_age_s": int(failure_age)}
+        if detail:
+            failed["last_failure_detail"] = detail
+        note = (f" The last refresh failed {int(failure_age)}s ago: {failure}"
+                + (f" ({detail})." if detail else "."))
+    if state == "absent" and running:
+        return _check("fleet-snapshot-age", "skip",
+                      "No offline snapshot on this machine yet; a refresh "
+                      "is in progress.")
+    if state == "absent" and failure:
+        return _check("fleet-snapshot-age", "warn",
+                      "No offline snapshot on this machine." + note, **failed)
     if state == "absent":
         return _check("fleet-snapshot-age", "skip",
                       "No offline snapshot on this machine yet.")
     if state == "incomplete":
         return _check("fleet-snapshot-age", "warn",
                       "Incomplete snapshot pair (exactly one of "
-                      "snapshot.sqlite / snapshot.meta.json present).")
+                      "snapshot.sqlite / snapshot.meta.json present)."
+                      + note, **failed)
     if state == "corrupt":
         return _check("fleet-snapshot-age", "warn",
                       "snapshot.meta.json is unparseable or carries "
-                      "non-numeric timestamps.")
-    now = now_epoch if now_epoch is not None else time.time()
+                      "non-numeric timestamps." + note, **failed)
     details = {
         "revision": meta.get("snapshot_revision"),
         "age_s": int(now - float(meta["issued_at"])),
         "expires_in_s": int(float(meta["expires_at"]) - now),
+        **failed,
     }
     if state == "expired":
         return _check("fleet-snapshot-age", "warn",
                       f"Offline snapshot expired (revision "
-                      f"{details['revision']}); offline reads are degraded.",
+                      f"{details['revision']}); offline reads are degraded."
+                      + note,
                       **details)
     return _check("fleet-snapshot-age", "pass",
                   f"Offline snapshot fresh (revision {details['revision']}, "
-                  f"{details['age_s']}s old).", **details)
+                  f"{details['age_s']}s old)." + note, **details)
 
 
 def _check_fleet_tier0_local() -> dict:
@@ -7051,6 +7266,92 @@ def _parse_now_epoch(now: str | None) -> float | None:
         return dt.timestamp()
     except (OSError, OverflowError, ValueError):
         return None
+
+
+def _queued_capture_ids(resolved_store: Path) -> set[str]:
+    """Operation IDs that the capture queue of this store still holds.
+
+    Reads the queue without its lock and without creating files. Raises when
+    a queue exists but cannot be read.
+    """
+    from storelib import capture_backlog
+
+    # The path rule of capture_backlog.target_identity. That function cannot
+    # be used: doctor's connection can be a private copy in another folder.
+    directory = capture_backlog._queue_directory(
+        {"path": os.path.normcase(os.path.realpath(os.path.abspath(resolved_store)))})
+    try:
+        os.lstat(directory / "queue.ready")
+    except FileNotFoundError:
+        return set()  # The queue accepts work only after this marker exists.
+    queue = _open_store_ro(directory / "queue.sqlite3")
+    if queue is None:
+        raise RuntimeError("the capture queue is missing or unreadable")
+    try:
+        return capture_backlog._active_ids(queue)
+    finally:
+        queue.close()
+
+
+def _check_capture_receipts(resolved_store: Path) -> dict:
+    """Issue #732: headroom under the capture receipt limit (read-only).
+
+    Only untimed (legacy) receipts warn: they never age out. Time-stamped ones
+    are retired when the total limit is reached. Queued captures reserve a
+    slot each, so they count as the write path counts them.
+    """
+    # TypeError: a queued ID that is not text.
+    errors = (ImportError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
+    queued: set[str] = set()
+    queue_error = None
+    # The queue is read first: a capture that is applied between the two reads
+    # is then in both, and counted once, instead of in neither.
+    try:
+        queued = _queued_capture_ids(resolved_store)
+    except errors as exc:
+        queue_error = exc
+    conn = _open_store_ro(resolved_store)
+    if conn is None:
+        return _check(
+            "capture-receipts",
+            "skip",
+            "Store not available; skipped capture receipt headroom check.",
+        )
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                        "AND name='meta'").fetchone() is None:
+            return _check("capture-receipts", "skip",
+                          "No meta table; skipped capture receipt headroom check.")
+        if queue_error is not None:
+            raise queue_error
+        from storelib import capture_write
+
+        status = capture_write.receipt_status(conn)
+        reserved = capture_write.legacy_reserved(conn, queued)
+    except errors as exc:
+        return _check(
+            "capture-receipts",
+            "warn",
+            f"Capture receipts could not be counted: {type(exc).__name__}: {exc}",
+        )
+    finally:
+        conn.close()
+    count, limit = status["legacy_count"], status["legacy_limit"]
+    status["legacy_reserved"] = reserved
+    summary = f"Capture receipts without a timestamp: {count} of {limit} used."
+    if reserved:
+        summary += f" Queued captures reserve {reserved} more."
+    if (count + reserved) * 100 < limit * 80:
+        return _check("capture-receipts", "pass", summary, **status)
+    when = ("are refused now" if count + reserved >= limit
+            else "will be refused once the limit is reached")
+    return _check(
+        "capture-receipts",
+        "warn",
+        f"{summary} New captures with such operation IDs (for example from "
+        f"Hermes) {when}.",
+        **status,
+    )
 
 
 def build_report(
@@ -7206,6 +7507,8 @@ def build_report(
     checks.append(_check_ns_migration(resolved_store))
     # v13 (issue #65, 10.7/10.10): episode storage + MCP token scope.
     checks.append(_check_episode_tables(resolved_store))
+    # Issue #732: capture receipt headroom.
+    checks.append(_check_capture_receipts(resolved_store))
     checks.append(_check_mcp_token())
     # Issue #94: the miss-rate join — OPT-IN only (--miss-rate). Without the
     # flag doctor's behavior is byte-identical to pre-#94. The check refuses
@@ -7280,8 +7583,13 @@ def _finish_report(
     # `_expiring_states` stays the module-global call seam (the frozen
     # observability test monkeypatches exactly that name).
     if expiring is not None:
+        default_window = expiring == EXPIRING_DEFAULT
         try:
-            expiring_rows = _expiring_states(resolved_store, expiring, now)
+            expiring_rows = _expiring_states(
+                resolved_store, "7d" if default_window else expiring, now)
+            if default_window:
+                report["recently_expired_states"] = _recently_expired_states(
+                    resolved_store, now)
         except (sqlite3.Error, RuntimeError) as exc:
             # RuntimeError: the lock-aware sidecar-free open REFUSED (issue
             # #342 fail-closed contract held on a residue store, PR #422
@@ -7451,6 +7759,21 @@ def _unreadable_expiry_states(store_path: Path, now: str | None) -> list:
     already-computed expiring rows (PR review R05/B-001).
     """
     return _scan_expiry_states(store_path, "36500d", now)[1]
+
+
+def _recently_expired_states(store_path: Path, now: str | None) -> list:
+    """Live state rows whose deadline passed in the last 30 days (issue #721)."""
+    from datetime import datetime, timezone
+    from storelib.schema import _parse_iso_to_epoch, now_iso
+
+    days = 30
+    start = _parse_iso_to_epoch(now if now is not None else now_iso()) - days * 86400
+    if start <= 0:
+        return []
+    # The same scan, started 30 days ago: start < inject_until <= now.
+    return _scan_expiry_states(
+        store_path, f"{days}d",
+        datetime.fromtimestamp(start, timezone.utc).isoformat())[0]
 
 
 def _expiring_states(store_path: Path, horizon: str, now: str | None) -> list:
@@ -7737,8 +8060,11 @@ def main(argv: list[str] | None = None) -> int:
         "--expiring",
         dest="expiring",
         type=str,
+        nargs="?",
+        const=EXPIRING_DEFAULT,
         default=None,
-        help="show state rows expiring within N days, for example 7d",
+        help="show state rows expiring within N days, for example 7d; without "
+        "a value, show rows due in 7 days and rows that expired in the last 30 days",
     )
     ap.add_argument(
         "--miss-db",
@@ -7864,7 +8190,8 @@ def main(argv: list[str] | None = None) -> int:
         # PR #341 review (PRR-015): bound the magnitude here too, so an
         # absurd value is refused by argparse (exit 2) instead of reaching
         # the horizon arithmetic and raising OverflowError.
-        if not _m_exp or int(_m_exp.group(1)) > 36500:
+        if args.expiring != EXPIRING_DEFAULT and (
+                not _m_exp or int(_m_exp.group(1)) > 36500):
             ap.error("--expiring must be a nonnegative decimal integer followed by d")
         expiring_horizon = args.expiring
     # Issue #174: doctor is read-only, so the TEST clock seam is a READ:

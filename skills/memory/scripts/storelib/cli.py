@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable
+from storelib.prepared_embedding import (EmbeddingLeaseDenied, StalePreparedEmbedding,
+                                         VectorPreparationUnavailable)
 
 import argparse
 import calendar
@@ -58,8 +59,10 @@ from storelib.promote import promote_memory
 from storelib.recall import (_reembed, cross_project_surface_enabled,
                              explain_recall, get_memory, list_memory,
                              recall_memory, recent_memory, stats)
+from storelib import fts_maintenance
 from storelib.retain import (RETAIN_HOSTS, _retention_enabled,
-                             extract_candidates, normalize_host_payload,
+                             extract_candidates, is_evidence_row,
+                             normalize_host_payload,
                              write_candidates)
 from storelib.inject import (INJECTION_LANES, INJECTION_MOMENTS,
                              _injection_data_dir, inject_recent_floor,
@@ -328,6 +331,11 @@ def _hermes_capture_correction(namespace: str, session_id: str,
             return False
         item_type, patterns, confidence, sentiment, decay_days = assessment.pattern
         if not item_type:
+            return False
+        from capture_quality import remote_namespace_refused
+        if remote_namespace_refused(namespace):
+            print("[zmem] hermes: namespace_secret_like; nothing was queued, "
+                  "use another project name", file=sys.stderr)
             return False
         item = cq.make_item(
             message=text, type_=item_type, patterns=patterns,
@@ -725,7 +733,23 @@ def _cmd_apply_ops(conn, args) -> int:
         default_principal = opslib.LegacyPrincipal()
         default_principal.namespaces = frozenset(scopes)
         default_principal.scoped = True
-    lookup = opslib.principal_lookup_from_env()
+    lookup = None
+    if args.principal:
+        try:
+            lookup = opslib.principal_lookup_from_env()
+        except opslib.PrincipalMapUnavailable as exc:
+            # Nothing is applied and no op gets a receipt, so the client
+            # keeps every op pending: a receipt is final (issue #712).
+            # No path and no parser text: the hub forwards this line.
+            print("[zmem] apply-ops: the principal map is not usable now;"
+                  " nothing was applied, retry later", file=_sys.stderr)
+            if args.json:
+                refusal = {"ok": False, "reason": exc.reason,
+                           "retryable": True}
+                if exc.__cause__ is not None:  # for the log of the hub
+                    refusal["cause"] = type(exc.__cause__).__name__
+                print(_json.dumps(refusal))
+            return 1
     if len(parsed) > 256:
         print("[zmem] apply-ops: batch exceeds the 256-op limit",
               file=_sys.stderr)
@@ -754,6 +778,8 @@ def _cmd_apply_ops(conn, args) -> int:
         for receipt in result["receipts"]:
             _sys.stderr.write(
                 "[zmem] apply-ops: {op_id} {op} -> {status}".format(**receipt)
+                + "".join(f" [{code}]"
+                          for code in receipt.get("warning_codes", ()))
                 + "\n")
     return 0
 
@@ -1185,8 +1211,19 @@ def _cmd_ops_enqueue(args) -> int:
     Remote mode: remote_gate routes this as an ALLOW-LOCAL sidecar write
     and the caller receives the pending receipt. --dedup-key (64-hex)
     maps verbatim to opqueue.enqueue's dedup_key replay suppression.
+    Issue #704: a non-local --principal is REFUSED (exit 2, nothing
+    queued) — every shipped flush drains ops-local.jsonl only, so the
+    flag must not keep creating an unreachable data sink; it stays for
+    future use with the refusal documenting the contract.
     """
     import json as _json
+    principal = args.principal or "local"
+    if principal != "local":
+        print('[zmem] ops-enqueue: refusing principal "%s" — every shipped '
+              'flush reads ops-local.jsonl (broker flush and ops-flush '
+              '--local both drain "local" only); queue nothing' % principal,
+              file=sys.stderr)
+        return 2
     from fleet import opqueue as _opqueue
     try:
         op_args = _json.loads(args.args_json)
@@ -1203,17 +1240,35 @@ def _cmd_ops_enqueue(args) -> int:
             return 2
     else:
         dk = None
-    entry = _opqueue.enqueue(args.principal or "local", args.op, op_args,
+    entry = _opqueue.enqueue(principal, args.op, op_args,
                              env=dict(os.environ), dedup_key=dk)
+    if entry.get("status") == "rejected":
+        print("[zmem] ops-enqueue: " + _opqueue.NAMESPACE_REFUSAL,
+              file=sys.stderr)
+        return 2
     out = {"ok": True, "op_id": entry.get("op_id"), "op": args.op,
-           "status": entry.get("status", "pending"), "queue": "ops"}
+           "status": entry.get("status", "pending"), "queue": "ops",
+           "expired_dropped": entry.get("expired_dropped", 0)}
     sys.stdout.write(_json.dumps(out) + chr(10))
     return 0
 
 
+# Issue #705: the local flush shares the base single-call subprocess
+# budget (120 s) across its apply-ops chunks; each chunk gets
+# min(chunk cap, remaining whole-flush budget). The DeepSeek caller's
+# 60-second flushLocal bound is caller-side: a caller kill loses only the
+# in-flight chunk, and per-chunk receipt marking bounds that loss.
+_FLUSH_BUDGET_S = 120.0
+_FLUSH_CHUNK_TIMEOUT_S = 120.0
+
+
 def _cmd_ops_flush(conn, args) -> int:
-    """Apply pending queued operations to the LOCAL store and mark their
-    queue receipts (issue #374). No entry is left permanently pending."""
+    """Apply pending queued operations to the LOCAL store in
+    _FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
+    (issue #374, #705). A failing chunk keeps the earlier chunks' receipts
+    marked and leaves the rest pending; the aggregate JSON carries
+    ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
+    the durable expired-journal rows no longer pending."""
     import json as _json
     from fleet import opqueue as _opqueue
     if not getattr(args, "local", False):
@@ -1222,34 +1277,66 @@ def _cmd_ops_flush(conn, args) -> int:
         return 2
     env = dict(os.environ)
     pending = _opqueue.pending("local", env)
+    # The staged-row exclusion is pinned to the pending state THIS flush
+    # observed (issue #703 PC-4): a staged row (journalled but still
+    # pending) whose op this flush commits has recovered — computing
+    # after the receipt marking would wrongly count it expired.
+    flushed_ids = {e.get("op_id") for e in pending}
     if not pending:
-        sys.stdout.write(_json.dumps({"ok": True, "receipts": [],
-                                      "count": 0}) + chr(10))
+        sys.stdout.write(_json.dumps(
+            {"ok": True, "receipts": [], "count": 0,
+             "expired_total": _opqueue._expired_total("local", env,
+                                                      flushed_ids)}) + chr(10))
         return 0
-    batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
-              "args": e.get("args", {})} for e in pending]
-    payload = chr(10).join(_json.dumps(op) for op in batch)
-    import subprocess as _sp
     store_py = Path(__file__).resolve().parents[1] / "store.py"
-    r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
-                 "apply-ops", "--in", "-", "--json"],
-                input=payload, capture_output=True, text=True,
-                cwd=str(store_py.parent), timeout=120)
-    if r.returncode != 0:
-        print("[zmem] ops-flush: apply-ops failed: %s"
-              % (r.stderr or "").strip()[:200], file=sys.stderr)
-        return 1
-    try:
-        result = _json.loads(r.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        print("[zmem] ops-flush: unparseable apply-ops output",
-              file=sys.stderr)
-        return 1
-    receipts = result.get("receipts", [])
-    _opqueue.mark_receipts("local", receipts, env)
-    sys.stdout.write(_json.dumps({"ok": True, "count": len(receipts),
-                                  "receipts": receipts}) + chr(10))
-    return 0
+    import subprocess as _sp
+    flush_started = time.monotonic()
+    all_receipts: list = []
+    chunk_index = 0
+    ok = True
+    for start in range(0, len(pending), _opqueue._FLUSH_CHUNK):
+        chunk = pending[start:start + _opqueue._FLUSH_CHUNK]
+        chunk_index += 1
+        batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
+                  "args": e.get("args", {})} for e in chunk]
+        payload = chr(10).join(_json.dumps(op) for op in batch)
+        remaining_s = _FLUSH_BUDGET_S - (time.monotonic() - flush_started)
+        chunk_timeout = max(1.0, min(_FLUSH_CHUNK_TIMEOUT_S, remaining_s))
+        try:
+            r = _sp.run([sys.executable, "-X", "utf8", str(store_py),
+                         "apply-ops", "--in", "-", "--json"],
+                        input=payload, capture_output=True,
+                        encoding="utf-8", errors="replace",
+                        cwd=str(store_py.parent), timeout=chunk_timeout)
+        except _sp.TimeoutExpired:
+            print("[zmem] ops-flush: apply-ops chunk %d timed out "
+                  "(earlier chunks stay marked; the rest stays pending)"
+                  % chunk_index, file=sys.stderr)
+            ok = False
+            break
+        if r.returncode != 0:
+            print("[zmem] ops-flush: apply-ops failed: %s"
+                  % (r.stderr or "").strip()[:200], file=sys.stderr)
+            ok = False
+            break
+        try:
+            result = _json.loads(r.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            print("[zmem] ops-flush: unparseable apply-ops output",
+                  file=sys.stderr)
+            ok = False
+            break
+        chunk_receipts = result.get("receipts", [])
+        # AC10: mark THIS chunk before the next one runs — a failing later
+        # chunk keeps the earlier receipts marked and leaves the rest
+        # pending.
+        _opqueue.mark_receipts("local", chunk_receipts, env)
+        all_receipts.extend(chunk_receipts)
+    expired_total = _opqueue._expired_total("local", env, flushed_ids)
+    sys.stdout.write(_json.dumps(
+        {"ok": ok, "count": len(all_receipts), "receipts": all_receipts,
+         "expired_total": expired_total}) + chr(10))
+    return 0 if ok else 1
 
 def cmd_hermes_reflect(*, payload: object) -> int:
     """Capture one Hermes payload and return one prepare result as JSON.
@@ -3279,6 +3366,32 @@ def _versioned_stop_session(source_ref: str) -> str:
     return ""
 
 
+def _cmd_renew(conn: sqlite3.Connection, args) -> int:
+    from storelib import correction, procedure_cli
+
+    try:
+        # Under --json, stdout carries only the result object.
+        with contextlib.redirect_stdout(sys.stderr if args.json else sys.stdout):
+            result, inject_until = correction.renew_state(
+                conn, mid=args.id, expiry_class=args.expiry_class,
+                inject_until=args.inject_until, capture_mode=_intent_capture_mode())
+    except (StalePreparedEmbedding, VectorPreparationUnavailable):
+        print("[zmem] vector_preparation_retry: retry the renewal", file=sys.stderr)
+        return 75
+    except ValueError as exc:
+        print(f"[zmem] renew refused: {exc}", file=sys.stderr)
+        return 2
+    _session_write_marker("")
+    for memory_id in (args.id, str(result)):
+        procedure_cli.reconcile_after_source_change(conn, memory_id)
+    if args.json:
+        print(json.dumps({"id": str(result), "result": "renewed", "renewed_from": args.id,
+                          "inject_until": inject_until, "warnings": result.warnings}))
+    else:
+        print(f"[zmem] renewed {args.id} as {result}; active until {inject_until}")
+    return 0
+
+
 def _session_write_marker(session_ref: str) -> None:
     """Best-effort `<sha256(sid)[:32]>.wrote` stamp for issue #398.
 
@@ -4071,6 +4184,13 @@ def _print_bounded_preview(conn, args, **kwargs):
     else:
         sys.stdout.write(data.decode("utf-8"))
     return 0
+
+
+def _exit_if_lease_denied(exc):
+    """Issue #731: a denied lease folder is permanent, so never say retry."""
+    if isinstance(exc, EmbeddingLeaseDenied):
+        print(f"[zmem] {exc}", file=sys.stderr)
+        sys.exit(77)
 
 
 def main():
@@ -4937,6 +5057,23 @@ def main():
     p_upd.add_argument("--inject-until", type=str, dest="inject_until", default=None,
                        help="explicit UTC ISO8601 injection expiry timestamp")
 
+    p_renew = _add_parser(
+        "renew",
+        help="keep a true state fact alive: same text, new expiry date (issue #721)",
+        description="Replaces a live state memory by a successor with the same text "
+                    "and a new injection expiry. The old row stays as history. Taint, "
+                    "trust and evidence carry over. Without options the new date is "
+                    "the default of the row's expiry class, from now. "
+                    "`doctor.py --expiring` lists the candidates. Local mode only.")
+    p_renew.add_argument("--id", required=True, help="id of the live state memory to renew")
+    p_renew.add_argument("--expiry-class", dest="expiry_class", default=None,
+                         choices=list(STATE_EXPIRY_CLASSES),
+                         help="new expiry class (default: keep the row's class)")
+    p_renew.add_argument("--inject-until", dest="inject_until", default=None,
+                         help="explicit future UTC ISO8601 expiry (default: class default)")
+    p_renew.add_argument("--json", action="store_true",
+                         help="print id, result, renewed_from, inject_until, and warnings as JSON")
+
     p_get = _add_parser(
         "get",
         help="show a memory by id",
@@ -5180,6 +5317,28 @@ def main():
 
     _add_parser("rebuild-fts", help="rebuild the FTS5 index from scratch")
 
+    p_fts_maintenance = _add_parser(
+        "fts-maintenance", help="preview, merge, or inspect the FTS5 index")
+    fts_mode = p_fts_maintenance.add_mutually_exclusive_group(required=True)
+    fts_mode.add_argument("--preview", action="store_true",
+                          help="report FTS state without writing")
+    fts_mode.add_argument("--confirm", action="store_true",
+                          help="run one bounded FTS5 merge slice")
+    fts_mode.add_argument("--status", action="store_true",
+                          help="report structural FTS convergence")
+    p_fts_maintenance.add_argument("--budget-pages", type=int,
+                                   help="approximate page budget for one merge slice")
+    p_fts_maintenance.add_argument("--json", action="store_true",
+                                   help="emit a machine-readable result")
+    # PC-fix (CF-9, CI census): NO set_defaults(no_auto_rekey=True) here —
+    # argparse's set_defaults mutates the matched ACTION object's default,
+    # and the --no-auto-rekey action is SHARED across every subcommand via
+    # the rekey parent parser, so a set_defaults here flipped stats (and
+    # every other subcommand) to no_auto_rekey=True and silently disabled
+    # the near-miss auto-rekey (test_auto_rekey CI census failure). The
+    # fts-maintenance handler early-dispatches and exits before the
+    # auto-rekey site, so the exemption is unnecessary.
+
     # Issue #63, 8.3: reembed grew flags. Flagless remains the legacy backfill
     # with byte-identical behavior; --all is the operator-grade rebuild.
     p_reembed = _add_parser(
@@ -5227,7 +5386,8 @@ def main():
     p_consolidate.add_argument("--prune", action="store_true",
                                help="also supersede low-value never-retrieved memories")
     p_consolidate.add_argument("--dry-run", action="store_true",
-                               help="show what would be consolidated without changing anything")
+                               help="preview without writing; scoped cosine previews can "
+                                    "rank the initial vector index and check eligibility live")
     p_consolidate.add_argument("--namespace", default=None,
                                help="limit consolidation to a specific namespace")
     p_consolidate.add_argument(
@@ -5460,18 +5620,37 @@ def main():
             "evidence rows and would re-insert the fragment.\n"
             "\n"
             "Exit codes:\n"
-            "  0  purged, compacted, byte-verified clean\n"
+            "  0  purged and compacted; no residue found. WARNING lines name\n"
+            "     what still holds a word of the text that is not counted as\n"
+            "     residue (for a text of one word: the whole text), and edited\n"
+            "     installed procedures\n"
             "  2  bad usage (missing --id or a required companion option)\n"
             "  3  unknown id (names the ids; nothing was changed)\n"
-            "  4  refused: maintenance/schema/backup/consolidate lock or live writer\n"
+            "  4  refused: maintenance/schema/backup/consolidate lock or live\n"
+            "     writer, or the purge would delete a row or evidence, or edit\n"
+            "     merged text, of another namespace (see\n"
+            "     --allow-cross-namespace); nothing was deleted\n"
             "  5  residue detected after compaction (store or ledger)\n"
-            "  6  compaction or backup-scrub step failed\n"
+            "  6  compaction, procedure or backup-scrub step failed\n"
             "  7  strict scrub found restore recovery directories\n"
+            "After the deletion every clean-up step runs; the code is that of\n"
+            "the first failure, so 6 can hide a later 5. Fix every FAILED\n"
+            "line, then run the same command again.\n"
+            "The second run does not search the live store: its exit 0 does\n"
+            "not show that a place named by the first run is clean.\n"
         ))
     p_purge.add_argument("--id", dest="ids", action="append", required=True,
                          metavar="ID",
                          help="memory id to purge (repeatable). Ids ONLY — "
                               "purge never accepts content text")
+    p_purge.add_argument("--allow-cross-namespace", action="store_true",
+                         help="also delete or change rows of another "
+                              "namespace than the --id row that leads to them "
+                              "(older versions, episode summaries, evidence "
+                              "of an episode, merged text in a kept row). "
+                              "Without this flag purge names these rows, "
+                              "deletes nothing and returns 4. An import can "
+                              "make such a link: check the rows first")
     p_purge.add_argument("--scrub-backups", action="store_true",
                          help="also rewrite matching backup snapshots "
                               "(store-* AND prerestore-*) in --out-dir in "
@@ -5883,6 +6062,15 @@ def main():
                                     help="namespace to scan")
     p_convention_drift.add_argument("--json", action="store_true",
                                     help="emit {\"candidates\": [{\"id\": ...}]}")
+
+    p_by_tag = _add_parser(
+        "writes-by-tag",
+        help="list the memories that carry a tag and were created since a time "
+             "(read-only; tags are claims, not proof)")
+    p_by_tag.add_argument("--tag", required=True, help="one tag, matched exactly")
+    p_by_tag.add_argument("--since", required=True,
+                          help="UTC start time, YYYY-MM-DDTHH:MM:SSZ (inclusive)")
+    p_by_tag.add_argument("--json", action="store_true", help="emit JSON")
 
     p_source_exists = _add_parser(
         "source-exists", help="check whether a live source reference exists")
@@ -6661,7 +6849,7 @@ def main():
                 check_conn = open_readonly_store(STORE_PATH)
             assert_store_schema_compatible(check_conn, STORE_PATH)
             load_vec_extension(check_conn)
-            declared_dim = _declared_vec0_dim(check_conn)
+            declared_dim = _declared_vec0_dim(check_conn, strict_probe=True)
             if declared_dim is None:
                 if as_json:
                     # Issue #558 census contract: the native index being
@@ -6745,6 +6933,71 @@ def main():
             if check_handle is not None:
                 check_handle.close()
 
+    if args.cmd == "fts-maintenance":
+        if not getattr(args, "json", False):
+            ap.error("fts-maintenance requires --json")
+        fts_mode_name = ("preview" if args.preview else
+                         "status" if args.status else "merge")
+        lease = None
+        handle = None
+        conn_fts = None
+        try:
+            if args.confirm:
+                if args.budget_pages is None:
+                    raise ValueError("--confirm requires --budget-pages N")
+                if args.budget_pages <= 0:
+                    raise ValueError("--budget-pages must be a positive integer")
+            elif args.budget_pages is not None:
+                raise ValueError("--budget-pages is only valid with --confirm")
+            if _schema_host is not None:
+                _schema_host.assert_local_fs(STORE_PATH.resolve().parent)
+            if args.confirm:
+                _wait_for_maintenance_clear("fts-maintenance")
+                lease = _acquire_writer_lease("fts-maintenance")
+                conn_fts = _connect_existing_store()
+            else:
+                handle = open_readonly_snapshot(
+                    STORE_PATH, pin_snapshot=True, copy_quiet_wal=True)
+                conn_fts = handle.conn
+                # Pin one coherent WAL-aware view before schema compatibility
+                # and FTS accounting issue their separate read statements.
+                conn_fts.execute("BEGIN DEFERRED")
+            assert_store_schema_compatible(conn_fts, STORE_PATH)
+            if args.preview:
+                payload = fts_maintenance.preview(conn_fts)
+            elif args.status:
+                payload = fts_maintenance.status(conn_fts)
+            else:
+                payload = fts_maintenance.merge_slice(
+                    conn_fts, args.budget_pages)
+            print(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False))
+            sys.exit(0)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+            if args.confirm and _setup_sqlite_reason(exc) == "store_busy":
+                print(json.dumps({
+                    "ok": True, "mode": "merge", "budget_pages": args.budget_pages,
+                    "elapsed_ms": 0, "active_index_bytes_before": 0,
+                    "active_index_bytes_after": 0, "merge_changes": 0,
+                    "work_remaining": "unknown",
+                    "next_action": "Yield while the store is locked, then retry the same budget.",
+                    "busy": True,
+                }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+                sys.exit(0)
+            print(json.dumps({
+                "ok": False, "mode": fts_mode_name, "error": str(exc),
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            sys.exit(2)
+        finally:
+            # RF-4 (reviewer): the readonly path's handle owns conn_fts
+            # (ReadOnlyHandle.close closes the same connection) — close the
+            # handle once; close the raw conn only on the confirm path.
+            if handle is not None:
+                handle.close()
+            elif conn_fts is not None:
+                conn_fts.close()
+            _release_writer_lease(lease)
+
     # Issue #137: --llm-local drives the maintenance action adapter and has no
     # meaning without --belief-heads; refused at parse time, before any
     # maintenance lock or store work.
@@ -6758,6 +7011,11 @@ def main():
     # before every normal connect/migration/lease/rekey path.
     if args.cmd == "page":
         _dispatch_page(ap, args)
+
+    if args.cmd == "writes-by-tag":
+        from storelib import tag_review
+        sys.exit(tag_review.run(args, STORE_PATH, assert_store_schema_compatible,
+                                _schema_host))
 
     if args.cmd == "convention-drift":
         drift_handle = None
@@ -7076,7 +7334,8 @@ def main():
         from storelib.purge import cmd_purge
         sys.exit(cmd_purge(ids=args.ids, scrub_backups=args.scrub_backups,
                            strict_scrub=args.strict_scrub,
-                           out_dir=args.out_dir, as_json=args.as_json))
+                           out_dir=args.out_dir, as_json=args.as_json,
+                           allow_cross_namespace=args.allow_cross_namespace))
 
     # `sweep` removes stale cooldown markers (pure file maintenance) PLUS —
     # since issue #128 — a best-effort meta-prune phase that opens the store
@@ -7305,11 +7564,14 @@ def main():
                 continue
             try:
                 rows.append(json.loads(line))
-            except ValueError:
+            except (ValueError, RecursionError):
                 _retain_err("[zmem] retain: skipped malformed row\n")
         return rows
 
-    def _retain_result(count: int, ok: bool) -> None:
+    # Issue #730: what was read, reported once input has been read.
+    retain_yield: dict = {}
+
+    def _retain_result(count: int, ok: bool, reason: str = "") -> None:
         """Emit the single stdout line both retention verbs return.
 
         ``ok`` is what separates "the gate is off / nothing new to retain"
@@ -7317,7 +7579,10 @@ def main():
         Without it the hook lanes and the Hermes checkpoint v2 caller saw
         empty stdout for every failure and could not tell them apart.
         """
-        _retain_out('{"count":%d,"ok":%s}\n' % (count, "true" if ok else "false"))
+        _retain_out('{"count":%d,"ok":%s%s}\n' % (
+            count, "true" if ok else "false",
+            (',"reason":"%s"' % reason if reason else "")
+            + "".join(',"%s":%d' % item for item in retain_yield.items())))
 
     def _retain_now_ts() -> str:
         """Current UTC instant in the canonical ``...THH:MM:SSZ`` shape."""
@@ -7409,7 +7674,7 @@ def main():
             if stripped.startswith("{") or stripped.startswith("["):
                 try:
                     whole = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     whole = None
                 if isinstance(whole, list) and args.host in (
                         "hermes-provider", "hermes-compat"):
@@ -7430,6 +7695,9 @@ def main():
                     records = whole["messages"]
             if records is None:
                 records = _retain_jsonl(raw)
+                seen = sum(1 for line in raw.split("\n") if line.strip())
+            else:
+                seen = len(records)
             rows = normalize_host_payload(
                 records, host=args.host, session=args.session,
                 namespace=args.namespace)
@@ -7437,6 +7705,10 @@ def main():
                 json.dumps(row, separators=(",", ":"),
                            ensure_ascii=False) + "\n" for row in rows)
             _retain_out(payload_out)
+            if seen and not rows:
+                _retain_err(
+                    "[zmem] retain: warning: no turns read from %d %s "
+                    "record(s)\n" % (seen, args.host))
         except SystemExit:
             raise
         except Exception:
@@ -7459,17 +7731,36 @@ def main():
                 # no SQLite, touches no queue file (issue #177 Design step 3).
                 _retain_result(0, True)
                 sys.exit(0)
+            # An error in the check ends in the handler below.
+            from capture_quality import remote_namespace_refused
+            if remote_namespace_refused(args.namespace):
+                _retain_err("[zmem] retain: namespace_secret_like; nothing "
+                            "was queued, use another project name\n")
+                _retain_result(0, False, "namespace_secret_like")
+                sys.exit(0)
             if args.input_path is None or args.input_path == "-":
                 raw = _retain_read_stdin()
             else:
                 raw = open(args.input_path, "r", encoding="utf-8").read()
             rows = _retain_jsonl(raw)
+            lines = sum(1 for line in raw.split("\n") if line.strip())
+            turns = sum(1 for row in rows if is_evidence_row(row))
+            retain_yield.update(files_seen=int(lines > 0), turns_parsed=turns,
+                                lines_skipped=lines - turns)
+            if not turns:
+                # Issue #718: "nothing could be read" is not "nothing found".
+                if lines:
+                    _retain_err(
+                        "[zmem] retain: warning: no turns read from the %s "
+                        "input\n" % args.host)
+                _retain_result(0, True, "no_readable_records")
+                sys.exit(0)
             candidates = extract_candidates(rows)
             if args.dry_run:
                 _retain_result(len(candidates), True)
                 sys.exit(0)
             total = len(candidates)
-            _appended, landed, deferred = write_candidates(
+            _appended, landed, deferred, reviewed = write_candidates(
                 candidates, namespace=args.namespace)
             if deferred:
                 # Ordinary contention: another writer holds this namespace.
@@ -7479,8 +7770,9 @@ def main():
                 # benign contention into a checkpoint-v2 host abort.
                 _retain_err(
                     "[zmem] retain: queue busy, deferred to the next run\n")
-                _retain_result(0, True)
+                _retain_result(0, True, "queue_busy")
                 sys.exit(0)
+            total -= reviewed
             if landed < total:
                 _retain_err(
                     "[zmem] retain: queue write failed; written=%d; total=%d\n"
@@ -7833,7 +8125,7 @@ def main():
     # loop embeds fresh vectors via _detect_duplicate and inserts into
     # memory_vec, so an unmatched active profile could previously write
     # wrong-dim blobs with the vec-row insert silently swallowed.
-    if args.cmd in {"add", "update", "recall", "search", "consolidate",
+    if args.cmd in {"add", "update", "renew", "recall", "search", "consolidate",
                     "organize", "ingest-jsonl", "apply-ops"} or args.cmd == "reembed" \
             or args.cmd == "entity-card" \
             or (args.cmd == "episode-close" and args.summary):
@@ -7855,7 +8147,7 @@ def main():
             raise
 
     if (
-        args.cmd in {"add", "supersede", "invalidate", "update", "rebuild-fts", "ingest-jsonl",
+        args.cmd in {"add", "supersede", "invalidate", "update", "renew", "rebuild-fts", "fts-maintenance", "ingest-jsonl",
         "apply-ops",
                      "capture-training-delivery", "capture-training-acknowledge",
                      "capture-training-completion", "capture-training-review",
@@ -8355,7 +8647,8 @@ def main():
             except capture_write.AdmissionUnavailable:
                 print("[zmem] capture_backlog_unavailable", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the add", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -8454,6 +8747,8 @@ def main():
                 _session_write_marker("")
                 procedure_cli.reconcile_after_source_change(conn, args.id)
             sys.exit(0 if ok else 1)
+        elif args.cmd == "renew":
+            sys.exit(_cmd_renew(conn, args))
         elif args.cmd == "update":
             from storelib import correction
 
@@ -8574,7 +8869,8 @@ def main():
                 else:
                     print("[zmem] correction_busy: store busy; retry the same operation", file=sys.stderr)
                 sys.exit(75)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the update", file=sys.stderr)
                 sys.exit(75)
             except CapturePolicyRefusal as exc:
@@ -8995,12 +9291,15 @@ def main():
                         lock_busy = True
                 if not lock_busy:
                     try:
-                        c_report = consolidate(
-                            conn, threshold=args.threshold, prune=args.prune,
-                            dry_run=args.dry_run, namespace=args.namespace,
-                            force=args.force, merge_contested=args.merge_contested,
-                            belief_heads=args.belief_heads,
-                            llm_local=args.llm_local, lexical_safe=args.lexical_safe)
+                        with contextlib.ExitStack() as preview_resources:
+                            c_report = consolidate(
+                                conn, threshold=args.threshold, prune=args.prune,
+                                dry_run=args.dry_run, namespace=args.namespace,
+                                force=args.force, merge_contested=args.merge_contested,
+                                belief_heads=args.belief_heads, llm_local=args.llm_local,
+                                lexical_safe=args.lexical_safe,
+                                preview_resources=preview_resources,
+                            )
                         if not args.dry_run:
                             procedure_cli.reconcile_after_source_change(conn)
                     except (_beliefs.BeliefActionError,
@@ -9399,7 +9698,8 @@ def main():
                             allow_tombstones=args.allow_tombstones,
                             capture_mode=args.capture_mode,
                             trust_policy=_trust_policy)
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the ingest", file=sys.stderr)
                 sys.exit(75)
             sys.exit(rc)
@@ -9438,7 +9738,8 @@ def main():
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the entity-card "
                       "operation", file=sys.stderr)
                 sys.exit(75)
@@ -9534,7 +9835,8 @@ def main():
                               f"tokens={row['token_count']}"
                               + (f" summary={row['summary_memory_id']}"
                                  if row["summary_memory_id"] else "") + ")")
-            except (StalePreparedEmbedding, VectorPreparationUnavailable):
+            except (StalePreparedEmbedding, VectorPreparationUnavailable) as exc:
+                _exit_if_lease_denied(exc)
                 print("[zmem] vector_preparation_retry: retry the episode close", file=sys.stderr)
                 sys.exit(75)
             except EpisodeError as exc:

@@ -62,20 +62,38 @@ def neighbor_tags(tags, type_, row):
     return row["tags"]
 
 
-def sqlite_candidates(conn, namespace):
-    """Read the same transaction-local candidate shape on the standalone hub."""
+def sqlite_candidates(conn, namespace, *, include_expiry: bool = False,
+                      live_at: str | None = None):
+    """Read the transaction-local candidate shape on the standalone hub.
+
+    With ``live_at``, a state row whose deadline has passed is marked expired.
+    """
+    from storelib.write import deadline_passed
+
+    expiry_projection = (
+        ", EXISTS (SELECT 1 FROM memory_expiry WHERE memory_id=memory.id) AS expiring"
+        if include_expiry else ""
+    )
+    if live_at is not None:
+        expiry_projection += (
+            ", (SELECT inject_until FROM memory_expiry WHERE memory_id=memory.id) AS inject_until")
     for row in conn.execute(
         "SELECT rowid AS ordinal, id, content, embedding, source_ref, tags, type, "
-        "confidence, signal, taint, trust_score, ingestion_ts FROM memory "
+        f"confidence, signal, taint, trust_score, ingestion_ts{expiry_projection} FROM memory "
         "WHERE namespace=? AND superseded_at IS NULL ORDER BY rowid", (namespace,),
     ):
         record = dict(row)
+        if live_at is not None:
+            inject_until = record.pop("inject_until")
+            if record["type"] == "state":
+                record["expired"] = deadline_passed(inject_until, live_at)
         yield {"order": record.pop("ordinal"), "id": record.pop("id"),
                "content": record.pop("content"), "embedding": record.pop("embedding"),
                "projection": record}
 
 
-def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, embedding=None):
+def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, embedding=None,
+             durable_keeper_only=False):
     """Plan against a stream of live rows from one authorized namespace."""
     from storelib import write
     from storelib.consolidate import (
@@ -109,7 +127,8 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
         previous_order = row["order"]
         if row["protected"]:
             continue
-        if keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
+        eligible_keeper = not durable_keeper_only or not candidate["projection"].get("expiring")
+        if eligible_keeper and keeper is None and exact_count < write.SUBJECT_MAX_EXACT_CANDIDATES:
             if write._normalize_content(row["content"]) == normalized:
                 exact_count += 1
                 if admit_candidate(row, 1.0):
@@ -128,7 +147,9 @@ def plan_add(candidates, *, content, tags, type_, confidence, taint, signal, emb
                 linked.append(_neighbor(row, score))
                 linked.sort(key=lambda edge: (-edge["score"], edge["order"]))
                 del linked[_VECTOR_LINK_LIMIT:]
-            if score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score):
+            # An expired row that is only similar must not hide a live one (#720).
+            if (eligible_keeper and not candidate["projection"].get("expired")
+                    and score >= write.DEDUP_SIMILARITY_THRESHOLD and admit_candidate(row, score)):
                 best.append((row, score))
                 best.sort(key=lambda pair: (-pair[1], pair[0]["order"]))
                 del best[2:]

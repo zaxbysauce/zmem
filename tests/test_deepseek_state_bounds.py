@@ -179,6 +179,11 @@ elif "ops-flush" in sys.argv:
     with open(state_path, "w", encoding="utf-8") as fh:
         json.dump(state, fh)
     receipts = [{"op_id": k, "status": v} for k, v in state["ops"].items()]
+    if os.environ.get("STUB_FLUSH_VECTOR_RETRY") == "1":
+        for receipt in receipts:
+            receipt.update(status="rejected", error="vector_preparation_retry")
+    if os.environ.get("STUB_FLUSH_NO_RECEIPT") == "1":
+        receipts = []
     print(json.dumps({"ok": True, "receipts": receipts}))
 else:
     print("")
@@ -285,7 +290,15 @@ const calls = Math.max(Math.ceil((capR + 12) / 2), 8);
 for (let i = 0; i < calls; i++) {
   const r = await add.execute({ namespace: "user:global",
     text: "receipt probe " + i });
-  if (!r || r.isError) {
+  // The stub feeds pending receipts into the ledger every fourth operation.
+  // The receipt remains part of the bounds probe even though the tool errors.
+  if ((i + 1) % 4 === 0) {
+    if (r?.isError !== true ||
+        r.error?.message !== "zmem local apply failed: pending") {
+      throw new Error("zmem_add should report the stub's pending receipt: "
+        + JSON.stringify(r).slice(0, 200));
+    }
+  } else if (!r || r.isError) {
     throw new Error("zmem_add execute failed: "
       + JSON.stringify(r).slice(0, 200));
   }
@@ -515,6 +528,29 @@ class StateBoundsTest(unittest.TestCase):
                                              proc.stderr[-600:]))
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
         return json.loads(lines[-1])
+
+    def test_local_apply_reports_retry_and_unconfirmed_outcomes(self):
+        probe = """
+const { registerTools } = await import(new URL("./tools.mjs", process.env.PLUGIN_URL));
+const tools = new Map();
+registerTools({ tools: { register: spec => tools.set(spec.name, spec) } });
+const result = await tools.get("zmem_add").execute({ content: "retry probe" });
+console.log(JSON.stringify(result));
+"""
+        cases = (
+            ("STUB_FLUSH_VECTOR_RETRY", "vector_preparation_retry",
+             "operation stays queued for retry; do not resubmit"),
+            ("STUB_FLUSH_NO_RECEIPT", "apply_failed",
+             "local apply unconfirmed (do not resubmit)"),
+        )
+        for knob, code, message in cases:
+            with self.subTest(code=code):
+                self._write_tree()
+                result = self._run_node(probe, env={**self._env(),
+                                        "STUB_ENQUEUE_STATUS": "pending", knob: "1"})
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["error"]["info"]["code"], code)
+                self.assertIn(message, result["error"]["message"])
 
     def test_arrays_bounded_per_ledger_mechanism(self):
         # (1) LIVE leg: the REAL index.mjs arrays equal the oracle

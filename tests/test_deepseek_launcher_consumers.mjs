@@ -182,6 +182,14 @@ test("runMoment: normal forwarding preserves query/session/namespace/env", async
   assert.ok(!result.raw.timedOut);
 });
 
+test("runMoment: dash-prefixed queries stay attached to the option", async () => {
+  const s = wellBehavedSeam({ out: "{}\n" });
+  await runMoment("turn-start", { query: "-cobalt", spawn: s.spawn });
+  const [, args] = s.calls[0];
+  assert.ok(args.includes("--query=-cobalt"));
+  assert.ok(!args.includes("--query"));
+});
+
 test("runMoment: caller env MERGES over the consumer env defaults", async () => {
   const s = wellBehavedSeam({ out: "{}\n" });
   const result = await runMoment("turn-start", {

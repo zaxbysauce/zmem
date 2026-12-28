@@ -21,9 +21,9 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.entity import relink_memory
-from storelib.schema import _clear_content_norm_dirty, _commit, _embeddings, _env_float, _normalize_content, now_iso, worse_taint
+from storelib.schema import _clear_content_norm_dirty, _commit, _embeddings, _env_float, _load_vec, _normalize_content, _parse_iso_to_epoch, now_iso, worse_taint
 from storelib.sync import INGEST_MAX_CONTENT_CHARS
-from storelib.write import _clear_expiry, _merge_on_dedup, supersede_memory
+from storelib.write import _clear_expiry, _merge_on_dedup, report_left_out_tags, supersede_memory
 from storelib import generation as _store_generation
 
 CONSOLIDATE_DEFAULT_THRESHOLD = _env_float("ZMEM_CONSOLIDATE_THRESHOLD", 0.80)
@@ -77,6 +77,12 @@ CONSOLIDATE_LEXICAL_THRESHOLD = _env_float("ZMEM_CONSOLIDATE_LEXICAL_THRESHOLD",
 
 CONSOLIDATE_MAX_ROWS_PER_NAMESPACE = 5000
 
+# Limit the private cache independently of the store size and candidate cap.
+_PREVIEW_VECTOR_ROWS = 25_000
+_PREVIEW_VECTOR_BYTES = 48 * 1024 * 1024
+_PREVIEW_MIN_SEEDS = 128
+_PREVIEW_BUILD_SECONDS = 15.0
+
 
 _LEXICAL_STOPWORDS = {
     "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
@@ -95,9 +101,10 @@ _LEXICAL_STOPWORDS = {
 # retrieval_count, surfaced_count, last_retrieved, last_surfaced.
 _DECISION_FIELDS = (
     "namespace", "content", "tags", "type", "confidence", "signal",
-    "taint", "source_ref", "embedding", "embedding_model", "ingestion_ts",
+    "taint", "source_ref", "embedding", "embedding_model", "ingestion_ts", "inject_until",
 )
 _DECISION_FIELDS_SQL = ", ".join(_DECISION_FIELDS)
+_EXPIRY_PROJECTION = "(SELECT inject_until FROM memory_expiry WHERE memory_id=memory.id) AS inject_until"
 
 
 def _lexical_tokens(text: str | None) -> set[str]:
@@ -464,8 +471,23 @@ def _absorb_into_keeper(
         # content (re-read above), so the projection is current. Append.
         separator = f"\n\n--- merged from {absorbed['id']} ---\n"
         new_content = keeper_content + separator + absorbed_content
-        conn.execute("UPDATE memory SET content=?, content_norm=? WHERE id=?",
-                     (new_content, _normalize_content(new_content), keeper_id))
+        conn.execute(
+            "UPDATE memory SET content=?, content_norm=?, embedding=NULL, "
+            "embedding_model='', embedded_at=NULL WHERE id=?",
+            (new_content, _normalize_content(new_content), keeper_id),
+        )
+        # Invalidate both vector representations in the append transaction.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_vec'").fetchone():
+            try:
+                conn.execute("DELETE FROM memory_vec WHERE memory_id=?", (keeper_id,))
+            except sqlite3.OperationalError as exc:
+                # A connection without vec0 can still see the virtual table in
+                # sqlite_master. In that one case, the primary embedding is
+                # already NULL and shared KNN excludes the stale index row until
+                # reembed rebuilds it. Other operational failures must roll back
+                # the cluster instead of leaving the vector state ambiguous.
+                if str(exc).casefold() != "no such module: vec0":
+                    raise
         _clear_content_norm_dirty(conn, keeper_id)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
 
@@ -497,7 +519,9 @@ def _absorb_into_keeper(
     # a multi-absorb cluster can never mix clock reads (previously each absorb
     # plus the consolidated_at write read now_iso() independently).
     tx_now = now
-    _merge_on_dedup(conn, keeper_id, absorbed["confidence"], absorbed["signal"], absorbed["tags"], now=tx_now)
+    report_left_out_tags(_merge_on_dedup(
+        conn, keeper_id, absorbed["confidence"], absorbed["signal"], absorbed["tags"], now=tx_now,
+    ), keeper_id)
 
     # Worst-of taint propagation (issue #59, 4.7): consolidation folds the
     # absorbed row INTO the keeper permanently, so the keeper's taint becomes
@@ -578,6 +602,67 @@ def _lexical_safe_groups(
     return by_id
 
 
+class _PreviewVectorSnapshot:
+    """A fixed global ranking cohort. Eligibility is checked on the live store."""
+
+    def __init__(self, vectors: sqlite3.Connection):
+        self.vectors = vectors
+
+    def close(self) -> None:
+        self.vectors.close()
+
+    def top_k(self, embedding: bytes, k: int, threshold: float) -> list[sqlite3.Row]:
+        # Filter before ranking to avoid sorting or returning below-threshold
+        # vectors. The stable rowid tie-break avoids a separate on-disk search.
+        return self.vectors.execute(
+            "SELECT rowid AS vector_rowid, memory_id, "
+            "vec_distance_cosine(embedding, ?1) AS distance FROM vectors "
+            "WHERE 1.0 - vec_distance_cosine(embedding, ?1) >= ?2 "
+            "ORDER BY distance, rowid LIMIT ?3",
+            (embedding, threshold, k),
+        ).fetchall()
+
+    def embedding_at(self, rowid: int) -> bytes:
+        return self.vectors.execute(
+            "SELECT embedding FROM vectors WHERE rowid = ?", (rowid,),
+        ).fetchone()[0]
+
+
+def _open_preview_vector_snapshot(conn: sqlite3.Connection) -> _PreviewVectorSnapshot | None:
+    """Copy one consistent index read without holding a store transaction."""
+    deadline = time.monotonic() + _PREVIEW_BUILD_SECONDS
+    try:
+        with contextlib.ExitStack() as resources:
+            cache = resources.enter_context(contextlib.closing(sqlite3.connect(":memory:")))
+            cache.row_factory = sqlite3.Row
+            _load_vec(cache)
+            cache.execute("CREATE TABLE vectors (memory_id TEXT NOT NULL, embedding BLOB NOT NULL)")
+            total_bytes = 0
+            # A single statement has a consistent view even if a writer
+            # commits during the copy. Close its cursor before the scan so
+            # every subsequent store read sees committed changes.
+            with contextlib.closing(conn.execute(
+                "SELECT rowid, memory_id, embedding FROM memory_vec LIMIT ?",
+                (_PREVIEW_VECTOR_ROWS + 1,),
+            )) as source:
+                for count, (rowid, memory_id, embedding) in enumerate(source, start=1):
+                    if not isinstance(memory_id, str) or not isinstance(embedding, bytes):
+                        return None
+                    total_bytes += len(embedding) + len(memory_id.encode("utf-8"))
+                    if (count > _PREVIEW_VECTOR_ROWS or total_bytes > _PREVIEW_VECTOR_BYTES
+                            or time.monotonic() >= deadline):
+                        return None
+                    cache.execute(
+                        "INSERT INTO vectors(rowid, memory_id, embedding) VALUES (?, ?, ?)",
+                        (rowid, memory_id, embedding),
+                    )
+            cache.commit()
+            resources.pop_all()
+            return _PreviewVectorSnapshot(cache)
+    except (ImportError, RuntimeError, sqlite3.DatabaseError):
+        return None
+
+
 def _gather_neighbors(
     conn: sqlite3.Connection,
     seed: sqlite3.Row,
@@ -588,6 +673,8 @@ def _gather_neighbors(
     effective_threshold: float,
     absorbed: set[str],
     restrict_ids: set[str] | None = None,
+    include_expiry: bool = False,
+    preview_vectors: _PreviewVectorSnapshot | None = None,
 ) -> tuple[list[tuple[sqlite3.Row, float]], bool]:
     """Return the qualifying neighbors of ``seed`` among ``rows``, plus whether the
     vec0 KNN hit its k cap with every returned row still above threshold.
@@ -646,27 +733,34 @@ def _gather_neighbors(
     else:
         if seed["embedding"] is None:
             return [], False
-        results = []
-        k = 10
         k_cap = min(max(len(rows), 10), 500)
-        while True:
+        if preview_vectors is not None:
             try:
-                results = conn.execute(
-                    "SELECT memory_id, distance FROM memory_vec "
-                    "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-                    [seed["embedding"], k],
-                ).fetchall()
+                results = preview_vectors.top_k(seed["embedding"], k_cap, effective_threshold)
             except sqlite3.OperationalError:
-                results = []
-                break
-            if len(results) < k:
-                break  # vec0 exhausted — this is every row it can offer
-            if any((1.0 - r["distance"]) < effective_threshold for r in results):
-                break  # saw the cutoff — the qualifying set is complete
-            if k >= k_cap:
-                knn_truncated = True
-                break
-            k = min(k * 5, k_cap)
+                return [], False
+            knn_truncated = len(results) == k_cap
+        else:
+            results = []
+            k = 10
+            while True:
+                try:
+                    results = conn.execute(
+                        "SELECT memory_id, distance FROM memory_vec "
+                        "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                        [seed["embedding"], k],
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    results = []
+                    break
+                if len(results) < k:
+                    break  # vec0 exhausted — this is every row it can offer
+                if any((1.0 - r["distance"]) < effective_threshold for r in results):
+                    break  # saw the cutoff — the qualifying set is complete
+                if k >= k_cap:
+                    knn_truncated = True
+                    break
+                k = min(k * 5, k_cap)
         for r in results:
             mid = r["memory_id"]
             if mid == seed["id"] or mid in absorbed:
@@ -688,13 +782,16 @@ def _gather_neighbors(
                 # OLD namespace (violating #507 AC1 on the default
                 # embeddings path). The refresh projection (_refresh_live_row)
                 # is the reference; gather the same columns here.
-                row = conn.execute(
+                expiry_projection = f", {_EXPIRY_PROJECTION}" if include_expiry else ""
+                lookup = (
                     "SELECT id, namespace, content, tags, type, rowid, "
                     "confidence, signal, retrieval_count, surfaced_count, "
                     "embedding, embedding_model, ingestion_ts, taint, "
-                    "source_ref "
-                    "FROM memory "
+                    f"source_ref{expiry_projection} FROM memory "
                     "WHERE id=? AND superseded_at IS NULL AND namespace=? "
+                    # A module-less append clears the primary embedding even
+                    # if it cannot remove the corresponding vec0 entry.
+                    "AND embedding IS NOT NULL "
                     # PR1 (knowledge companion): pointer rows are never
                     # NEIGHBORS either — the working set excludes them as
                     # seeds, but the vec0 KNN is prefix-blind and would
@@ -703,9 +800,21 @@ def _gather_neighbors(
                     # related-graph, so both callers are covered in one
                     # predicate.
                     "AND (source_ref IS NULL OR source_ref NOT LIKE "
-                    f"'{POINTER_SOURCE_REF_PREFIX}%')",
-                    (mid, seed["namespace"]),
-                ).fetchone()
+                    f"'{POINTER_SOURCE_REF_PREFIX}%')"
+                )
+                params = [mid, seed["namespace"]]
+                if preview_vectors is not None:
+                    # Verify both sides of the live index mapping before
+                    # admitting a candidate scored against the snapshot.
+                    rowid = r["vector_rowid"]
+                    ranked_embedding = preview_vectors.embedding_at(rowid)
+                    lookup += (
+                        " AND memory.embedding = ? AND EXISTS ("
+                        "SELECT 1 FROM memory_vec "
+                        "WHERE rowid = ? AND memory_id = ? AND embedding = ?)"
+                    )
+                    params.extend((ranked_embedding, rowid, mid, ranked_embedding))
+                row = conn.execute(lookup, params).fetchone()
                 if row:
                     neighbors.append((row, sim))
 
@@ -719,10 +828,17 @@ def _refresh_live_row(conn, row_id):
     return conn.execute(
         "SELECT id, namespace, content, tags, type, rowid, confidence, signal, "
         "retrieval_count, surfaced_count, embedding, embedding_model, "
-        "ingestion_ts, taint, source_ref FROM memory "
+        f"ingestion_ts, taint, source_ref, {_EXPIRY_PROJECTION} FROM memory "
         "WHERE id=? AND superseded_at IS NULL",
         (row_id,),
     ).fetchone()
+
+
+def _mergeable_expiry(keeper, neighbor, now_epoch: float) -> bool:
+    cutoff = keeper["inject_until"]
+    return cutoff == neighbor["inject_until"] and (
+        cutoff is None or _parse_iso_to_epoch(cutoff) > now_epoch
+    )
 
 
 def _admitted_neighbors(seed, neighbors):
@@ -1090,6 +1206,7 @@ def consolidate(
     llm_local: bool = False,
     adapter=None,
     lexical_safe: bool = False,
+    preview_resources: contextlib.ExitStack | None = None,
 ) -> dict:
     """Merge near-duplicate memories via embedding similarity (or a lexical
     token-overlap fallback when embeddings are unavailable — Phase 10).
@@ -1106,6 +1223,9 @@ def consolidate(
     ``merged`` in a ``contested_clusters`` entry is a plain fact-claim about
     the store: True only after that cluster's transaction COMMITted; False in
     dry runs, after a rollback, and for parked contested clusters.
+    A scoped semantic dry run that uses an initial global ranking snapshot
+    reports `vector_ranking: preview_snapshot`. Eligibility is checked live;
+    vectors added or changed during the scan are ranked on the next preview.
     ``contested_clusters`` lists clusters whose
     members differ in negation polarity (see ``_polarity_signature``): they
     are NEVER auto-merged — not even with ``force`` (which bypasses only the
@@ -1365,6 +1485,7 @@ def consolidate(
                       confidence, signal,
                       retrieval_count, surfaced_count, embedding,
                       embedding_model, ingestion_ts, taint, source_ref,
+                      {_EXPIRY_PROJECTION},
                       ROW_NUMBER() OVER (
                           PARTITION BY namespace
                           ORDER BY confidence * (retrieval_count + surfaced_count) DESC,
@@ -1375,7 +1496,7 @@ def consolidate(
            )
            SELECT id, namespace, content, tags, type, rowid, confidence, signal,
                   retrieval_count, surfaced_count, embedding, embedding_model,
-                  ingestion_ts, taint, source_ref
+                  ingestion_ts, taint, source_ref, inject_until
            FROM ranked
            WHERE rn <= ?
            ORDER BY confidence * (retrieval_count + surfaced_count) DESC, confidence DESC,
@@ -1401,12 +1522,13 @@ def consolidate(
                 (r["content"] or "") + " " + (r["tags"] or "")
             )
 
-    # Track which memories have been absorbed (to skip them as seeds).
-    absorbed = set()
+    # Exclude absorbed rows and rows from rolled-back clusters from later seed
+    # and neighbor selection during this run.
+    unavailable_ids = set()
     # Members of contested (mixed-polarity) clusters excluded from merging this
     # run (issue #49): they do not re-seed (no duplicate mirror report) but are
-    # deliberately NOT in `absorbed`, so they stay live and remain eligible as
-    # neighbors of later clusters formed around a fresh seed.
+    # deliberately NOT in `unavailable_ids`, so they stay live and remain
+    # eligible as neighbors of later clusters formed around a fresh seed.
     contested_ids = set()
     merged_count = 0
     pruned_count = 0
@@ -1430,8 +1552,20 @@ def consolidate(
     # --namespace at all. Without the seed-namespace check below, that run could
     # supersede one project's memory into an unrelated project's memory.
     exact_groups = _lexical_safe_groups(rows) if lexical_safe else {}
+    # A dry run never mutates the index. Keep globally ranked candidates in
+    # the cache, then apply the same live eligibility checks as the direct path.
+    preview_vectors = None
+    if (preview_resources is not None and dry_run and namespace
+            and not use_lexical and not conn.in_transaction
+            and len(rows) >= _PREVIEW_MIN_SEEDS):
+        preview_vectors = _open_preview_vector_snapshot(conn)
+        if preview_vectors is not None:
+            preview_resources.enter_context(contextlib.closing(preview_vectors))
+            report["vector_ranking"] = "preview_snapshot"
+            print("[zmem] preview ranks the initial vector index and checks live eligibility")
+    eligibility_now = _parse_iso_to_epoch(now_iso())
     for seed in rows:
-        if seed["id"] in absorbed or seed["id"] in contested_ids:
+        if seed["id"] in unavailable_ids or seed["id"] in contested_ids:
             continue
 
 
@@ -1442,7 +1576,7 @@ def consolidate(
         if lexical_safe:
             neighbors = [
                 (row, 1.0) for row in exact_groups.get(seed["id"], ())
-                if row["id"] != seed["id"] and row["id"] not in absorbed
+                if row["id"] != seed["id"] and row["id"] not in unavailable_ids
             ]
         else:
             neighbors, knn_local = _gather_neighbors(
@@ -1450,9 +1584,11 @@ def consolidate(
                 use_lexical=use_lexical,
                 lexical_tokens=lexical_tokens,
                 effective_threshold=effective_threshold,
-                absorbed=absorbed,
+                absorbed=unavailable_ids,
                 # Bound vec0 neighbors to the episode when a working set exists.
                 restrict_ids=working_ids,
+                include_expiry=True,
+                preview_vectors=preview_vectors,
             )
             if knn_local:
                 knn_truncated = True
@@ -1515,7 +1651,10 @@ def consolidate(
         # task:issue42 is then refused). Applied identically to the dry-run
         # and real paths below (both consume this filtered list), so the
         # preview claims no merge the real run refuses.
-        admitted = _admitted_neighbors(seed, neighbors)
+        expiry_eligible = [
+            (nb, sim) for nb, sim in neighbors if _mergeable_expiry(seed, nb, eligibility_now)
+        ]
+        admitted = _admitted_neighbors(seed, expiry_eligible)
 
         # Contradiction guard (issue #49 Deliverable A): similarity cannot
         # distinguish "always X" from "never X" — they are near-duplicates by
@@ -1554,19 +1693,6 @@ def consolidate(
                 if member_pols[i][2] != member_pols[j][2]
             ]
             if pair_relations and all(r == "restatement" for r in pair_relations):
-                verb = "would merge (uncontested restatement)" if dry_run \
-                    else "merged (uncontested restatement)"
-                print(f"[zmem] consolidate: cluster around [{seed['id'][:8]}] "
-                      f"polarity differs but every pair is a same-predicate "
-                      f"restatement (issue #71 G); {verb}")
-                # PRR-004: in a REAL run the counter increments only AFTER the
-                # cluster COMMITs (post-commit block below) — a rollback must
-                # never leave a phantom merge count. In dry-run there is no
-                # commit, so the counterfactual is counted here (the report
-                # qualifies it with dry_run).
-                if dry_run:
-                    report["uncontested_restatements"] += 1
-                contested_override = True
                 restatement_override = True
             else:
                 # Issue #62, 7.5: optional LOCAL contradiction judge. When
@@ -1581,11 +1707,19 @@ def consolidate(
                 # complete a merge whose contradiction check was never run.
                 _nli_unpark = _nli_judge_all_entail(member_pols, budget=nli_budget)
                 if _nli_unpark:
+                    if not admitted:
+                        # The polarity check resolved the heuristic conflict,
+                        # but no expiry-eligible, subject-admitted row can be
+                        # merged. Leave members available for later seeds.
+                        continue
                     print(f"[zmem] consolidate: NLI judge: entailment resolves the "
-                          f"contested cluster around [{seed['id'][:8]}] - merging "
-                          f"(contradiction judged false)")
+                          f"contested cluster around [{seed['id'][:8]}]")
                     contested_override = True
                 elif merge_contested and not nli_budget.exhausted():
+                    if not admitted:
+                        # An empty eligible set is not a contested park and
+                        # must not suppress another member's valid later seed.
+                        continue
                     # Explicit override for a confirmed heuristic false positive:
                     # merge like any other cluster. The report entry is appended
                     # only AFTER the outcome is known (dry run → merged: False —
@@ -1689,16 +1823,14 @@ def consolidate(
                     print("        empty content; nothing to append (id recorded)")
                 else:
                     print("        already represented in keeper; nothing to append")
-                absorbed.add(nb_row["id"])  # track in dry-run too
+                unavailable_ids.add(nb_row["id"])  # track in dry-run too
             merged_count += len(admitted)
             if collect_run_ids and grew_preview:
                 consolidated_ids.append(seed["id"])
-            if contested_override and restatement_override:
-                # PRR-004 critic follow-up: a dry-run restatement cluster is
-                # counted at classification (counterfactual, qualified by
-                # dry_run) and must NOT also appear as a contested cluster —
-                # the same self-contradictory report the real-run path fixed.
-                pass
+            if restatement_override:
+                report["uncontested_restatements"] += 1
+                print(f"[zmem] consolidate: would merge restatement cluster around "
+                      f"[{seed['id'][:8]}] (same-predicate restatement)")
             elif contested_override:
                 # Dry run: nothing merged — merged must be False (PRR-001).
                 # The print is the only override-preview trace; the report
@@ -1721,14 +1853,16 @@ def consolidate(
         # write lock is taken BEFORE any in-transaction re-read, so the
         # compare-and-set below compares against rows no concurrent writer
         # can change between the read and the write.
+        cluster_attempted_ids: list[str] = []
+        cluster_committed = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             keeper_grew = False
-            cluster_absorbed = 0
             # v15 (#173 PR-review F30): ONE clock for the whole cluster
             # transaction — every absorb tombstone/merge and the
             # consolidated_at stamp below share it (contract line 137/AC7).
             cluster_now = now_iso()
+            cluster_epoch = _parse_iso_to_epoch(cluster_now)
 
             # Issue #507: re-read the KEEPER under the lock with a liveness
             # predicate and a decision-field CAS. Dead: the whole cluster is
@@ -1810,7 +1944,10 @@ def consolidate(
                           f"changed after selection; absorb refused, row left "
                           f"as it is", file=sys.stderr)
                     continue
+                if not _mergeable_expiry(seed, _locked_nb, cluster_epoch):
+                    continue
                 nb_row = _locked_nb
+                cluster_attempted_ids.append(nb_row["id"])
                 decision = _absorb_into_keeper(conn, seed, nb_row, now=cluster_now)
                 # Issue #62, 7.4 (c76 no-op-absorb blast radius): only a keeper
                 # whose content actually GREW this run is a valid compression
@@ -1819,8 +1956,7 @@ def consolidate(
                 # must not truncate a keeper this run did not touch (which
                 # would also churn the summary member ids for nothing).
                 keeper_grew = keeper_grew or decision["will_append"]
-                absorbed.add(nb_row["id"])
-                cluster_absorbed += 1
+            cluster_absorbed = len(cluster_attempted_ids)
             # Issue #507: zero rows absorbed -> ROLLBACK: no consolidated_at,
             # no merge or restatement message, report["merged"] unchanged (a
             # cluster that refused every absorb is not a merge).
@@ -1853,6 +1989,8 @@ def consolidate(
             # writer must not turn this cluster's COMMIT into an immediate
             # rollback; the ROLLBACK path below stays the atomic backstop.
             _commit(conn)
+            cluster_committed = True
+            unavailable_ids.update(cluster_attempted_ids)
             # Issue #376 (final-critic round 1): count the ABSORBS THAT
             # LANDED, not the admitted neighbor count — the per-absorb
             # revalidation above can veto a neighbor (concurrent tag change),
@@ -1861,7 +1999,7 @@ def consolidate(
             merged_count += cluster_absorbed
             if collect_run_ids and keeper_grew:
                 consolidated_ids.append(seed["id"])
-            if contested_override and restatement_override:
+            if restatement_override:
                 # PRR-004/PRR-002: a restatement merge is NOT a contested
                 # cluster — it gets its own truthful print here (post-COMMIT)
                 # and the counter increment; it never enters
@@ -1870,7 +2008,7 @@ def consolidate(
                 report["uncontested_restatements"] += 1
                 print(f"[zmem] consolidate: merged restatement cluster around "
                       f"[{seed['id'][:8]}] (same-predicate restatement, "
-                      f"issue #71 G; {cluster_absorbed + 1} members absorbed)")
+                      f"issue #71 G; {cluster_absorbed} neighbors absorbed)")
             elif contested_override:
                 # Appended only after the successful COMMIT, and printed so a
                 # real-run override is never invisible in human output (the
@@ -1878,7 +2016,7 @@ def consolidate(
                 # trail; PRR-001).
                 print(f"[zmem] consolidate: merged CONTESTED cluster around "
                       f"[{seed['id'][:8]}] (--merge-contested override; "
-                      f"{cluster_absorbed + 1} members absorbed)")
+                      f"{cluster_absorbed} neighbors absorbed)")
                 report["contested_clusters"].append({
                     "keeper": seed["id"],
                     "namespace": seed["namespace"],
@@ -1911,6 +2049,13 @@ def consolidate(
             # line below is what the operator sees.
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
+            if cluster_attempted_ids and not cluster_committed and not contested_override:
+                # SQLite may already have rolled back. Keep an ordinary failed
+                # cluster from retrying under a lower-ranked participant in
+                # this run. Contested parking below already prevents reseeding
+                # while preserving neighbor eligibility for independent seeds.
+                unavailable_ids.add(seed["id"])
+                unavailable_ids.update(cluster_attempted_ids)
             print(f"[zmem] consolidate: cluster around [{seed['id'][:8]}] failed "
                   f"({type(exc).__name__}: {exc}); rolled back, will retry next run",
                   file=sys.stderr)

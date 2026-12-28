@@ -211,33 +211,42 @@ def _delegation_prompt(payload: Mapping[str, Any]) -> str:
 
 
 def _data_dir() -> Path:
-    """The broker's data directory: the resolved store path's parent (the
-    same chain the hooks document: ZMEM_STORE > ZMEM_DATA > plugin data >
-    ~/.zmem)."""
-    import host  # noqa: PLC0415 - lazy: reads env at call time
-    return Path(host.resolve_store_path()).expanduser().parent
+    """The broker's data directory: the SAME data-dir limb opqueue.queue_dir
+    applies to the queue/journal home (ZMEM_DATA > CLAUDE_PLUGIN_DATA >
+    ZCODE_PLUGIN_DATA), with the resolved store path's parent as the
+    FALLBACK (issue #703 alignment: a ZMEM_STORE co-set with a data limb at
+    a different path keeps the broker log beside the queue it diagnoses
+    instead of splitting the diagnostics across two directories)."""
+    from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+    return opqueue.queue_dir().parent
 
 
 def _log_record(record: dict[str, Any]) -> None:
     """Append one JSON line to ``<data_dir>/broker-log.jsonl`` (append-only,
     line-capped ring; every write failure is swallowed — logging must never
-    break the fail-open hook contract)."""
+    break the fail-open hook contract). The read-modify-write-replace holds
+    the opqueue inter-process lock over the log path (issue #704b — the
+    codebase's own queue-race primitive, sibling reuse): two concurrent hook
+    processes otherwise interleave read/write and the last os.replace erases
+    the other's line."""
     try:
         directory = _data_dir()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / _BROKER_LOG_NAME
         line = json.dumps(record, ensure_ascii=False, sort_keys=True)
-        try:
-            existing = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            existing = ""
-        lines = [l for l in existing.splitlines() if l.strip()]
-        lines.append(line)
-        if len(lines) > _BROKER_LOG_MAX_LINES:
-            lines = lines[-_BROKER_LOG_MAX_LINES:]
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
+        with opqueue._queue_lock(path):
+            try:
+                existing = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                existing = ""
+            lines = [l for l in existing.splitlines() if l.strip()]
+            lines.append(line)
+            if len(lines) > _BROKER_LOG_MAX_LINES:
+                lines = lines[-_BROKER_LOG_MAX_LINES:]
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
     except Exception:  # noqa: BLE001 - fail-open logging
         pass
 
@@ -482,6 +491,17 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     # compose — the overlay is what the operator queued and every line is
     # neutralized, so the hub being unreachable never suppresses it.
     overlay = pending_overlay("local", env)
+    if envelope.get("reason") == transport.REASON_AUTHORIZATION_DENIED:
+        # Issue #700: the hub is up and refused this client. The offline
+        # snapshot must not stand in for that answer, and a flush would be
+        # refused too.
+        if observation is not None:
+            observation["reason"] = "provider-unavailable"
+        denied = _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                            "the hub rejected the client token", started)
+        if overlay:
+            denied["additionalContext"] = _neutralize(overlay)
+        return denied
     if envelope.get("reason") == transport.REASON_HUB_UNREACHABLE:
         if observation is not None:
             observation["reason"] = "provider-unavailable"
@@ -531,21 +551,10 @@ def _handle_read(http: transport.McpHttp, env: Mapping[str, str], event: str,
     if observation is not None and not has_rendered_memory:
         observation["reason"] = "empty-retrieval"
     _flush_queue(http, env, started)
-    # Issue #290 (T-11): a successful hub contact is a (re)connection —
-    # best-effort snapshot refresh under a bounded slice AFTER the live
-    # result was chosen (never blocks the moment).  _maybe_refresh fires
-    # only on none/stale/the persisted transition, and clears the stamp
-    # only when a refresh completed.
-    from fleet import snapshot as fleet_snapshot  # noqa: PLC0415
-    try:
-        # Recompute the slice AFTER the live read: the entry-time
-        # remaining_ms is stale by the hub call's duration and would let
-        # the refresh run past the moment's own deadline.
-        fleet_snapshot._maybe_refresh(  # noqa: SLF001
-            http, env,
-            budget_ms=max(1, min(2000, _remaining_ms(started, env) // 4)))
-    except Exception:  # noqa: BLE001 - refresh is best-effort, never fatal
-        pass
+    # Issue #290 (T-11): a successful hub contact is a (re)connection, so
+    # _finish_read may refresh the offline snapshot once the answer is out.
+    if observation is not None:
+        observation["hub_answered"] = "yes"
     if overlay:
         base_text = result.get("additionalContext", "")
         result = {"additionalContext": _neutralize(
@@ -594,10 +603,10 @@ def _extract_evidence(payload: Mapping[str, Any], *,
         # prefix (the secret patterns need the full token shape). The raw
         # text is bounded at a generous read cap first so redaction cost
         # stays bounded.
-        error_text, _count = redaction.redact_training_text(
-            str(detail.get("error", ""))[:_RAW_EVIDENCE_CAP])
-        tool_text, _tool_count = redaction.redact_training_text(
-            str(detail.get("tool", "?"))[:_RAW_EVIDENCE_CAP])
+        error_text = redaction.redact_evidence_text(
+            str(detail.get("error", "")), _RAW_EVIDENCE_CAP)
+        tool_text = redaction.redact_evidence_text(
+            str(detail.get("tool", "?")), _RAW_EVIDENCE_CAP)
         bounded.append({"tool": _clean_field(tool_text),
                         "error": _clean_field(error_text)})
     return bounded, len(details)
@@ -629,6 +638,14 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
         return {"additionalContext": ""}
     evidence, true_total = evidence_pack
     ns = _namespace(payload, env)
+    from redaction import namespace_has_credential  # noqa: PLC0415 - lazy
+    if namespace_has_credential(ns):
+        # Issue #698: the hub would store the name, and each client would get
+        # it back in its snapshot. The log line must not hold it either.
+        from fleet import opqueue  # noqa: PLC0415 - lazy import
+        return _fail_open(event, opqueue.NAMESPACE_SECRET_LIKE,
+                          "the project name looks like a credential; "
+                          "the failure report was not sent", started)
     agent_id = payload.get("agent_id") if agent else None
     if agent and session_id and not _event_text(payload, "agent_id"):
         # Match the local hook's transcript identity without sending a path.
@@ -651,6 +668,10 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
                 transport.REASON_HUB_UNREACHABLE):
             return _fail_open(event, transport.REASON_HUB_UNREACHABLE,
                               "stop_evidence unreachable", started)
+        if isinstance(result, dict) and result.get("reason") == (
+                transport.REASON_AUTHORIZATION_DENIED):
+            return _fail_open(event, transport.REASON_AUTHORIZATION_DENIED,
+                              "the hub rejected the client token", started)
         # A structured hub refusal (path-shaped field, namespace guard,
         # deadline, protocol): log it loudly but never block the hook.
         detail = str(result.get("error") or result.get("reason")
@@ -675,8 +696,9 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
 # --- Tier 0 (hub-owned core.md) ----------------------------------------
 
 def _tier0_cache_paths() -> tuple[Path, Path]:
-    # Under the resolved data dir (the ZMEM_STORE > ZMEM_DATA > plugin data
-    # > ~/.zmem chain), NOT Path.home() — a reconfigured box would otherwise
+    # Under the resolved data dir (_data_dir: the opqueue data-dir limb
+    # ZMEM_DATA > plugin data, store parent as the fallback — issue #703
+    # alignment), NOT Path.home() — a reconfigured box would otherwise
     # keep the cache outside its configured store and share it across
     # distinct stores.
     return _data_dir() / "broker" / "core.md", \
@@ -853,12 +875,25 @@ def _finish_read(result: dict[str, str], pending_acks: list[Callable[[], str]],
         except Exception:
             pass
 
+    def after_output() -> None:
+        record_observation()
+        if observation.get("hub_answered"):
+            # Only now, because even the start of a process would delay the
+            # answer. The download can take minutes, so the hook leaves it to
+            # that process and ends.
+            from fleet import snapshot as fleet_snapshot  # noqa: PLC0415
+            try:
+                fleet_snapshot._start_refresh(dict(source))  # noqa: SLF001
+            except Exception:  # noqa: BLE001 - refresh is best-effort
+                pass
+
     if defer_observation is None:
         # Direct broker callers own their output lifecycle. The CLI supplies
         # defer_observation so it can persist only after its envelope flush.
+        # Without it nothing says when the answer is out: no refresh starts.
         record_observation()
     else:
-        defer_observation(record_observation)
+        defer_observation(after_output)
     return result
 
 

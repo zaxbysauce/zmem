@@ -449,6 +449,14 @@ def _parse_budget_ms() -> int:
     return value
 
 
+def _verified_summary(row: dict) -> str | None:
+    """Project the verified summary for scoring without changing the result row."""
+    from storelib.knowledge import verified_writer_payload
+
+    payload = verified_writer_payload(row)
+    return payload["summary"].strip() if payload is not None else None
+
+
 def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
     """Rerank `rows` (recall result dicts exposing 'content') by cross-encoder
     score. All-or-nothing: valid scores reorder descending (stable, ties keep
@@ -458,9 +466,9 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
 
     Issue #125 additions: a 250 ms (default, env-overridable) wall-clock
     budget sampled from `clock` (default time.monotonic) before scorer
-    resolution, after resolution, after the result, and after each
-    score-vector element; all-or-nothing FINITE-real validation; and exactly
-    one terminal reason line per attempt
+    resolution, after resolution, after each knowledge projection, after the
+    result, and after each score-vector element; all-or-nothing FINITE-real
+    validation; and exactly one terminal reason line per attempt
     (`[zmem] cross-encoder reason=<applied|missing-model|load-error|invalid-score|budget-exhausted>`).
     A zero budget emits one
     `budget-exhausted` reason and returns the original list without any
@@ -534,7 +542,23 @@ def maybe_rerank(query: str, rows: list, *, clock=None) -> list:
             emit_reason(_last_load_failure or "missing-model")
             return rows
     try:
-        texts = [r.get("content") or "" for r in rows]
+        texts = []
+        projection_warned = False
+        for row in rows:
+            content = row.get("content") or ""
+            source_ref = row.get("source_ref")
+            if isinstance(source_ref, str) and source_ref.startswith("knowledge:"):
+                try:
+                    content = _verified_summary(row) or content
+                except Exception:
+                    # Keep this row's raw content and avoid logging any payload data.
+                    if not projection_warned:
+                        _emit_stderr("[zmem] cross-encoder warning=knowledge-projection-failed")
+                        projection_warned = True
+                if expired():
+                    emit_reason("budget-exhausted")
+                    return rows
+            texts.append(content)
         raw = fn(query, texts)
         if expired():
             emit_reason("budget-exhausted")

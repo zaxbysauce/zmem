@@ -9,6 +9,8 @@ Read this only when `queue-list` shows an item with `source: "history-mine"`,
 recovered from an older transcript by `mine-history`. Judge it exactly like a
 live correction. Its `occurrences` field counts the transcripts that contained
 the same message; that is context, not evidence. Save with `--signal user`.
+On an auto-retain `class: outcome` item, `occurrences` counts the errors in
+the group instead.
 
 ## Error patterns
 

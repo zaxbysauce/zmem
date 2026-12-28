@@ -169,6 +169,7 @@ if [ -z "$NS" ]; then
     NS="project:$(basename "$PROJECT")"
   else
     NS="user:global"
+    export ZMEM_NAMESPACE_FALLBACK=1  # read by the retention driver
   fi
 fi
 

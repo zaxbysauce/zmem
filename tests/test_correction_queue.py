@@ -192,8 +192,11 @@ class TestQueueRoundTrip(unittest.TestCase):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("{ not valid json ]", encoding="utf-8")
         self.assertEqual(cq.load_queue(ns, queue_dir=d), [])
-        # appending over a corrupt file replaces it cleanly
+        # appending keeps the corrupt bytes aside, then starts a new queue (#717)
         self.assertTrue(cq.append_queue(ns, _make_item(), queue_dir=d))
+        kept = list(p.parent.glob(p.name + ".corrupt-*"))
+        self.assertEqual([k.read_text(encoding="utf-8") for k in kept],
+                         ["{ not valid json ]"])
         self.assertEqual(len(cq.load_queue(ns, queue_dir=d)), 1)
 
     def test_non_list_json_fails_open(self):

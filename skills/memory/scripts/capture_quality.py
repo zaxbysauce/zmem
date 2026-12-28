@@ -50,6 +50,33 @@ def capture_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return str(values.get("ZMEM_CAPTURE", "1")).strip() != "0"
 
 
+def remote_capture_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether a captured text may go to the shared hub (issue #698).
+
+    ``ZMEM_CAPTURE_MODE=off`` is an opt-out here too.
+    """
+
+    values = os.environ if environ is None else environ
+    mode = str(values.get("ZMEM_CAPTURE_MODE", "")).strip().lower()
+    return capture_enabled(values) and mode != "off"
+
+
+def remote_namespace_refused(namespace: str) -> bool:
+    """Return whether a hub client must not keep *namespace* on its disk.
+
+    True for a name that holds a credential, when captures go to a hub: with
+    ``ZMEM_REMOTE_URL``, or with ``ZMEM_CAPTURE_REMOTE=1`` from a parent that
+    selected the hub in another way. An error means that the check did not
+    run: the caller must then store nothing.
+    """
+
+    if not (os.environ.get("ZMEM_REMOTE_URL", "").strip()
+            or os.environ.get("ZMEM_CAPTURE_REMOTE", "").strip() == "1"):
+        return False
+    from redaction import namespace_has_credential
+    return namespace_has_credential(namespace)
+
+
 def infer_signal(command: str, *, exit_code: int | None = None) -> str:
     """Map an exact recognized command prefix to its evidence signal.
 

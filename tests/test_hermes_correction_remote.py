@@ -601,6 +601,22 @@ class HermesRemotePrefetchTest(unittest.TestCase):
             (self._COMPAT / "expected-rendered.txt").read_text(
                 encoding="utf-8"))
 
+    def test_compat_prefetch_binds_dash_prefixed_query(self):
+        with tempfile.TemporaryDirectory(prefix="zmem-compat-dash-") as tmp:
+            self._seed_compat_store(tmp)
+            fake = subprocess.CompletedProcess(
+                args=[], returncode=0,
+                stdout=(self._COMPAT / "remote-response.json").read_text(encoding="utf-8"),
+                stderr="",
+            )
+            _, _, rc, cmds = self._drive_reflect_inprocess(
+                tmp, {"session_id": self._SID, "user_message": "-cobalt"}, fake,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(cmds), 1, cmds)
+            self.assertIn("--query=-cobalt", cmds[0])
+            self.assertNotIn("--query", cmds[0])
+
     def test_success_merges_failure_and_rendered_context(self):
         """AC2: context bytes equal expected-context.json (failure nudge
         first, two-LF join, then the selector's rendered fence); the real

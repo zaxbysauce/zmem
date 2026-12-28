@@ -63,7 +63,7 @@ export function upgrade(profileRoot, newPluginDir) {
   const shipped = new Set(["plugin.json", "package.json", "package-lock.json",
     "index.mjs", "launcher.mjs", "identity.mjs", "tools.mjs", "capture.mjs",
     "install.mjs", "canary.mjs", "report-scrub.mjs", "diagnostics.mjs",
-    "node_modules"]);
+    "state.mjs", "mask-secrets.cjs", "node_modules"]);
   const preserved = fs.readdirSync(profile)
     .filter((f) => !shipped.has(f));
   fs.cpSync(path.resolve(newPluginDir), profile, { recursive: true,

@@ -52,6 +52,53 @@ def _explicit_two_part_fixture() -> list[dict]:
 
 
 class LocomoComparisonFeedbackTests(unittest.TestCase):
+    def test_latency_definition_distinguishes_trivial_and_attempted_scoring(self) -> None:
+        ids = ("q1", "q2")
+        questions = [
+            {"id": key, "category": 1, "evidence_ids": ["turn"], "missing_evidence_ids": []}
+            for key in ids
+        ]
+        queries = [
+            {"id": key, "namespace": "project:test", "question": "What happened?"}
+            for key in ids
+        ]
+        answers = [{"id": key, "answer": "answer"} for key in ids]
+        base_result = {
+            "status": "available",
+            "observations": [
+                {"id": key, "rendered_ids": ["turn"], "reranked_ids": ["turn"]}
+                for key in ids
+            ],
+            "resources": {},
+            "latency_samples_ms": [12.0, 12.0],
+        }
+        for status, reason, samples, claims_scoring in (
+            ("executed", "trivial", [0.0, 0.0], False),
+            ("executed", "applied", [0.0, 2.0], True),
+            ("partial", "partial-coverage", [0.0, 2.0], True),
+            ("not-run", None, [], False),
+        ):
+            with self.subTest(status=status, reason=reason):
+                hybrid_result = {
+                    **base_result,
+                    "rerank_status": status,
+                    "rerank_reason": reason,
+                    "rerank_latency_samples_ms": samples,
+                }
+
+                def worker(*args, arm, **kwargs):
+                    return hybrid_result if arm == "hybrid" else base_result
+
+                with patch.object(eval_locomo, "retrieve_comparison_arm", side_effect=worker):
+                    _, arms, _ = eval_locomo._comparison_report(
+                        [], questions, answers, queries,
+                        top_k=1, token_budget=512, responses={}, model_dir=None, rerank=True,
+                    )
+                self.assertEqual(
+                    "includes the reranker scoring call" in arms["hybrid"]["latency_definition"],
+                    claims_scoring,
+                )
+
     def test_explicit_two_part_question_gets_both_sources_in_four_arm_run(self) -> None:
         with tempfile.TemporaryDirectory(prefix="zmem-comparison-feedback-") as scratch:
             scratch_path = Path(scratch)

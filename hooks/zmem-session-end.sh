@@ -28,6 +28,7 @@ if command -v cygpath >/dev/null 2>&1 && [[ "$(uname -s 2>/dev/null)" == MINGW* 
 else
     STORE_PY="$PLUGIN_ROOT/skills/memory/scripts/store.py"
 fi
+if [ -z "${ZMEM_NAMESPACE:-}" ]; then export ZMEM_NAMESPACE_FALLBACK=1; fi
 NS="${ZMEM_NAMESPACE:-user:global}"
 BUDGET="${ZMEM_CTX_BUDGET:-25000}"
 

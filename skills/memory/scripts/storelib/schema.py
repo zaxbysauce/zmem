@@ -708,13 +708,15 @@ def _vec_knn_in_namespace(
     """Shared namespace-aware vec0 KNN for recall + dedup (issue #58, 3.1).
 
     Over-fetches ``max(k * overfetch, k + 1)`` from vec0, joins to ``memory``
-    to filter by ``namespace IN (...)`` (skipped when ``namespaces is None``)
-    and ``superseded_at IS NULL`` (always applied), and truncates to k. Each
-    returned tuple is ``(memory_id, distance)``, ordered by vec0 ascending
-    distance (closest first).
+    to filter by ``namespace IN (...)`` (skipped when ``namespaces is None``),
+    ``superseded_at IS NULL``, and a non-NULL primary ``memory.embedding``
+    (always applied). Requiring the primary blob keeps stale vec0 rows out of
+    recall and dedup until reembed restores both copies. The result truncates
+    to k. Each returned tuple is ``(memory_id, distance)``, ordered by vec0
+    ascending distance (closest first).
 
-    ``namespaces=None`` is the unscoped path (no namespace filter, but
-    ``superseded_at IS NULL`` is still applied). The caller decides whether
+    ``namespaces=None`` is unscoped (no namespace filter); the live-row and
+    non-NULL primary embedding filters remain. The caller decides whether
     ``None`` is meaningful — recall passes the per-tier expanded alias set;
     dedup passes a single namespace.
 
@@ -772,12 +774,16 @@ def _vec_knn_in_namespace(
         # distance`` after a JOIN against the vec0 virtual table raises
         # ``OperationalError: near "BY": syntax error`` (vec0 syntax
         # restriction). The caller iterates by the returned order.
+        # A cleared primary embedding marks a stale vec0 entry (for example,
+        # after consolidation when vec0 is unavailable on the connection).
+        # Keep it out of recall and dedup until reembed restores both copies.
         rows = conn.execute(
             "SELECT mv.memory_id AS memory_id, mv.distance AS distance "
             "FROM memory_vec mv "
             "JOIN memory m ON m.id = mv.memory_id "
             "WHERE mv.embedding MATCH ? AND k = ? "
-            "  AND m.superseded_at IS NULL"
+            "  AND m.superseded_at IS NULL "
+            "  AND m.embedding IS NOT NULL"
             + ns_clause,
             [embedding, raw_k, *ns_params],
         ).fetchall()
@@ -1777,6 +1783,22 @@ def init_db(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> Non
     # executescript() does not accept parameter binding, so set created_at separately.
     conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('created_at', ?)", (now_iso(),))
     conn.commit()
+    # Fresh-store direct callers may not run migrate() before inserting rows.
+    # Keep the embedding carrier aligned with the existing v3 migration.
+    if _au_stamp < 3:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(memory)")}
+        if "embedding" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedding BLOB")
+        if "embedding_model" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedding_model TEXT DEFAULT ''")
+        if "embedded_at" not in cols:
+            conn.execute("ALTER TABLE memory ADD COLUMN embedded_at TEXT")
+        try:
+            _load_vec(conn)
+            _ensure_vec0(conn)
+        except Exception:
+            pass
+        conn.commit()
     # Ensure the content_norm column + its partial index exist (v8, #39 E4).
     # On a fresh store the CREATE TABLE above already added the column; on a
     # legacy pre-v8 store it is absent until migrate()'s v8 block runs. Probe
@@ -3091,6 +3113,16 @@ _BELIEF_SCHEMA_DDL = (
 # v-independent additive table (issue #255): the purge deny-list. Rows are
 # written by `purge` and consulted by ingest-jsonl's absent-id branch so a
 # purged id cannot be re-inserted from a peer export.
+#
+# ``purged_at`` is the time of the run, then what the id was, and for a memory a
+# hash of its namespace (issue #710). They are not columns of their own, because
+# purge never migrates a backup. An older client writes only the time, so its
+# evidence ids look like memory ids. It also leaves an entry that is there: if
+# it purges a memory whose id is listed as evidence, the entry stays evidence
+# and does not block an import of that memory.
+PURGED_MEMORY = " memory"
+PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
+PURGED_EVIDENCE = " evidence"
 _PURGE_SCHEMA_DDL = (
     """
     CREATE TABLE IF NOT EXISTS purged_id (

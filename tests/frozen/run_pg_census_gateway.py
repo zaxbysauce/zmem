@@ -43,7 +43,7 @@ def install(owner):
         CREATE ROLE zmem_passive_owner NOLOGIN NOSUPERUSER;
         GRANT CREATE ON DATABASE postgres TO zmem_passive_owner;
     """)
-    for name in ("v1", "projection_v1", "session_v1", "write_v1", "recent_v1", "add_v1"):
+    for name in ("v1", "projection_v1", "session_v1", "write_v1", "recent_v1", "add_v1", "add_expiry_v1"):
         apply_migration(owner, f"postgres_passive_{name}.sql")
     owner.execute("SELECT zmem_passive.set_grant_v1(%s, %s, false)", (PRINCIPAL, [NAMESPACE]))
     for number, namespace, embedded, superseded, expired in (

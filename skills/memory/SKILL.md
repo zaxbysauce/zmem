@@ -42,6 +42,8 @@ and options.
 - At task end, use the closeout workflow to review capture candidates and record
   only durable lessons.
 - Use doctor and read-only inspection commands before changing store state.
+- For local SQLite FTS maintenance, start with `fts-maintenance --preview --json`.
+  The [CLI reference](references/cli-reference.md) covers merge slices and status.
 - For remote stores, follow the remote-mode restrictions in the CLI reference.
 
 ## Safety and data handling
