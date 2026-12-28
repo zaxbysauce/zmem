@@ -901,7 +901,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          python -m unittest -v tests/test_consolidate_namespace.py tests/test_consolidate_contested.py tests/test_reembed.py tests/test_purge_vec.py tests/test_rekey_namespace_adversarial.py tests/test_rekey_namespace_map.py
+          python -m unittest -v tests/test_consolidate_namespace.py tests/test_consolidate_contested.py tests/test_consolidate_preview_vectors.py tests/test_reembed.py tests/test_purge_vec.py tests/test_rekey_namespace_adversarial.py tests/test_rekey_namespace_map.py
 
   # Issue #413 (AC6): the provisioned-model lane. The #376 subject-dedup
   # contract's five real-model legs are MODEL_UNAVAILABLE/INCOMPLETE on every

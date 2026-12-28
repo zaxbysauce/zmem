@@ -5386,7 +5386,8 @@ def main():
     p_consolidate.add_argument("--prune", action="store_true",
                                help="also supersede low-value never-retrieved memories")
     p_consolidate.add_argument("--dry-run", action="store_true",
-                               help="show what would be consolidated without changing anything")
+                               help="preview without writing; scoped cosine previews can "
+                                    "rank the initial vector index and check eligibility live")
     p_consolidate.add_argument("--namespace", default=None,
                                help="limit consolidation to a specific namespace")
     p_consolidate.add_argument(
@@ -9290,12 +9291,15 @@ def main():
                         lock_busy = True
                 if not lock_busy:
                     try:
-                        c_report = consolidate(
-                            conn, threshold=args.threshold, prune=args.prune,
-                            dry_run=args.dry_run, namespace=args.namespace,
-                            force=args.force, merge_contested=args.merge_contested,
-                            belief_heads=args.belief_heads,
-                            llm_local=args.llm_local, lexical_safe=args.lexical_safe)
+                        with contextlib.ExitStack() as preview_resources:
+                            c_report = consolidate(
+                                conn, threshold=args.threshold, prune=args.prune,
+                                dry_run=args.dry_run, namespace=args.namespace,
+                                force=args.force, merge_contested=args.merge_contested,
+                                belief_heads=args.belief_heads, llm_local=args.llm_local,
+                                lexical_safe=args.lexical_safe,
+                                preview_resources=preview_resources,
+                            )
                         if not args.dry_run:
                             procedure_cli.reconcile_after_source_change(conn)
                     except (_beliefs.BeliefActionError,
