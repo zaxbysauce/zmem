@@ -6814,145 +6814,144 @@ def _check_fleet_principal(hello: tuple[str, str, dict]) -> dict:
 _FLEET_QUEUE_SAMPLE_CAP = 5
 
 
-def _queue_refusal_head(entry: dict) -> str:
-    """The refusal short-list content head (display-only): whitespace-
-    collapsed first words of the op's content/reason, capped."""
-    args = entry.get("args") if isinstance(entry.get("args"), dict) else {}
-    head = args.get("content") or args.get("reason") or ""
-    return re.sub(r"\s+", " ", str(head)).strip()[:60]
-
-
 def _check_fleet_op_queue(resolved_store: Path,
                           now_epoch: float | None = None) -> dict:
-    """Queue-loss semantics (issue #703): depth counts ONLY
-    status=='pending' entries; ``refused`` counts rejected-receipt rows —
-    a rejected op is a FAILED write, never healthy history; ``expired``
-    counts the durable expired-journal rows (ops-*.expired.jsonl) whose
-    op_id is no longer pending — STAGED rows (journalled but still
-    pending after a crash between the journal fsync and the queue
-    rewrite) are EXCLUDED; ``retired`` counts committed/duplicate
-    history. The verdict passes only when depth, refused and expired are
-    all zero (receipts flip status in place — history is not backlog)."""
-    import json as _json
+    """Report active queue depth and complete terminal loss totals."""
+    from fleet import opqueue
 
-    # Issue #703 alignment: the runtime queue/journal home follows
-    # opqueue.queue_dir's data-dir-limb rule (ZMEM_DATA >
-    # CLAUDE_PLUGIN_DATA > ZCODE_PLUGIN_DATA, the store parent only the
-    # FALLBACK) — inspect the SAME directory the runtime queues into.
-    # A ZMEM_STORE co-set with a data limb at a DIFFERENT path otherwise
-    # makes this check read an empty store-parent directory while the
-    # real queue (and its expired journals) live under the data limb —
-    # the #703 visibility defect recurs for exactly that config. The
-    # store path is injected so the fallback limb resolves THIS check's
-    # store (a --store override resolves identically).
-    from fleet import opqueue  # noqa: PLC0415 - lazy: the runtime rule
-    _queue_env = dict(os.environ)
-    _queue_env["ZMEM_STORE"] = str(resolved_store)
+    queue_env = {**os.environ, "ZMEM_STORE": str(resolved_store)}
     try:
-        queue_dir = opqueue.queue_dir(_queue_env)
-    except Exception:  # noqa: BLE001 - a refused data limb (an existing
-        # FILE behind a ZMEM_STORE-only config) keeps the pre-alignment
-        # store-parent inspection instead of crashing the --fleet report
-        # (the store-resolution refusal path degrades to skip rows the
-        # same way).
-        queue_dir = resolved_store.parent / "queue"
-    depth = 0
-    retired = 0
-    refused = 0
-    refused_rows: list[dict[str, object]] = []
-    malformed_lines = 0
-    malformed_ts = 0
+        queue_dir = opqueue.queue_dir(queue_env)
+    except (OSError, ValueError, RuntimeError):
+        return _check("fleet-op-queue", "warn",
+                      "The selected store's queue location could not be resolved.",
+                      depth=0, retired=0, refused=None, expired=None,
+                      unreadable_files=1)
+
+    def queue_files(directory: Path) -> list[Path]:
+        try:
+            return sorted(path for path in directory.iterdir()
+                          if path.name.startswith("ops-")
+                          and path.name.endswith(".jsonl"))
+        except FileNotFoundError:
+            return []
+
+    legacy_locations = []
+    legacy_incomplete = False
+    try:
+        from stat import S_ISREG
+        for directory in opqueue.legacy_queue_dirs(queue_env):
+            for path in queue_files(directory):
+                try:
+                    info = path.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if S_ISREG(info.st_mode) and info.st_size:
+                    legacy_locations.append(str(directory))
+                    break
+    except (OSError, ValueError, RuntimeError):
+        legacy_incomplete = True
+
+    depth = retired = refused = expired = 0
+    malformed_lines = malformed_ts = unreadable_files = 0
     oldest: float | None = None
-    now = now_epoch if now_epoch is not None else time.time()
-    unreadable_files = 0
-    pending_ids: set[object] = set()
-    queue_paths: list[Path] = []
-    expired_paths: list[Path] = []
+    now = time.time() if now_epoch is None else now_epoch
+    held_ids: set[tuple[str, str]] = set()
+    refused_ids: set[tuple[str, str]] = set()
+    expired_ids: set[tuple[str, str]] = set()
+    refused_rows: list[dict[str, object]] = []
+    expired_rows: list[dict[str, object]] = []
     try:
-        for path in sorted(queue_dir.glob("ops-*.jsonl")):
-            # The expired journals match the ops-*.jsonl glob; they are
-            # read separately below and never classified as queue rows.
-            (expired_paths if path.name.endswith(".expired.jsonl")
-             else queue_paths).append(path)
+        paths = queue_files(queue_dir)
     except OSError:
-        unreadable_files = 1
-    for path in queue_paths:
+        paths = []
+        unreadable_files += 1
+    journals = []
+    for path in paths:
+        if path.name.endswith((".expired.jsonl", ".refused.jsonl")):
+            journals.append(path)
+            continue
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             unreadable_files += 1
             continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
+        for line in text.split("\n"):
+            if not line.strip():
                 continue
             try:
-                entry = _json.loads(line)
+                entry = json.loads(line)
             except ValueError:
                 malformed_lines += 1
                 continue
             if not isinstance(entry, dict):
                 malformed_lines += 1
                 continue
+            op_id = entry.get("op_id")
+            key = (path.stem, op_id) if isinstance(op_id, str) else None
+            if key is not None:
+                held_ids.add(key)
             status = entry.get("status")
             if status == "pending":
                 depth += 1
-                op_id = entry.get("op_id")
-                if isinstance(op_id, str):
-                    pending_ids.add(op_id)
-                ts = entry.get("enqueued_at")
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-                    if ts <= now + 300:  # future timestamps are malformed
-                        oldest = ts if oldest is None else min(oldest, ts)
-                    else:
-                        malformed_ts += 1
+                timestamp = entry.get("enqueued_at")
+                if (isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool)
+                        and timestamp <= now + 300):
+                    oldest = timestamp if oldest is None else min(oldest, timestamp)
                 else:
                     malformed_ts += 1
             elif status == "rejected":
+                if key is not None and key in refused_ids:
+                    continue
+                if key is not None:
+                    refused_ids.add(key)
                 refused += 1
                 if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
-                    receipt = entry.get("receipt") if isinstance(
-                        entry.get("receipt"), dict) else {}
                     refused_rows.append({
-                        "op": entry.get("op", "op"),
-                        "error": str(receipt.get("error") or "unknown"),
-                        "content": _queue_refusal_head(entry),
+                        **opqueue.refusal_metadata(entry),
+                        "content": opqueue.operation_preview(entry, limit=60),
                     })
             else:
-                # Terminal non-rejected history: committed/duplicate (and
-                # any other terminal receipt state) — not backlog.
                 retired += 1
-    # Expired journals: the durable expiry evidence, minus STAGED rows
-    # (op_id still pending — recoverable, not lost). Journal rows are
-    # display-only here; the durable record stays complete.
-    expired = 0
-    expired_rows: list[dict[str, object]] = []
-    for path in expired_paths:
+
+    expiry_incomplete = refusal_incomplete = bool(unreadable_files)
+    for path in journals:
+        is_expiry = path.name.endswith(".expired.jsonl")
+        kind = ".expired.jsonl" if is_expiry else ".refused.jsonl"
+        queue_name = path.name.removesuffix(kind)
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            rows = opqueue.read_journal(path, queue_env)
+        except (OSError, opqueue.QueueOverflowError):
+            unreadable_files += 1
+            if is_expiry:
+                expiry_incomplete = True
+            else:
+                refusal_incomplete = True
             continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
+        for row in rows:
+            op_id = row.get("op_id")
+            if not isinstance(op_id, str):
                 continue
-            try:
-                row = _json.loads(line)
-            except ValueError:
-                continue  # a torn tail is tolerated like the queue's
-            if not isinstance(row, dict):
-                continue
-            if row.get("op_id") in pending_ids:
-                continue  # STAGED: journalled, still pending
-            expired += 1
-            expired_rows.append({
-                "op_id": row.get("op_id"),
-                "op": row.get("op", "op"),
-            })
-    expired_rows = expired_rows[-_FLEET_QUEUE_SAMPLE_CAP:]
+            key = (queue_name, op_id)
+            if is_expiry:
+                if key in held_ids or key in expired_ids:
+                    continue
+                expired_ids.add(key)
+                expired += 1
+                if len(expired_rows) == _FLEET_QUEUE_SAMPLE_CAP:
+                    expired_rows.pop(0)
+                expired_rows.append({"op_id": op_id, "op": row.get("op", "op")})
+            elif key not in refused_ids:
+                refused_ids.add(key)
+                refused += 1
+                if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
+                    refused_rows.append(opqueue.refusal_metadata(row))
+
     details: dict[str, object] = {
-        "depth": depth, "retired": retired,
-        "refused": refused, "expired": expired,
+        "depth": depth,
+        "retired": retired,
+        "refused": None if refusal_incomplete else refused,
+        "expired": None if expiry_incomplete else expired,
     }
     if refused_rows:
         details["refused_sample"] = refused_rows
@@ -6960,30 +6959,35 @@ def _check_fleet_op_queue(resolved_store: Path,
         details["expired_sample"] = expired_rows
     if malformed_lines:
         details["malformed_lines"] = malformed_lines
-    if unreadable_files:
-        details["unreadable_files"] = unreadable_files
-    if depth == 0 and unreadable_files:
-        return _check("fleet-op-queue", "warn",
-                      f"{unreadable_files} queue file(s) unreadable - the "
-                      "backlog could not be measured.", **details)
-    if depth == 0 and refused == 0 and expired == 0:
-        return _check("fleet-op-queue", "pass",
-                      "Op queue drained (no pending, refused or expired "
-                      "entries).", **details)
-    if oldest is not None:
-        details["oldest_age_s"] = int(now - oldest)
     if malformed_ts:
         details["malformed_timestamps"] = malformed_ts
-    parts = []
+    if oldest is not None:
+        details["oldest_age_s"] = int(now - oldest)
+    if unreadable_files:
+        details["unreadable_files"] = unreadable_files
+    if legacy_locations:
+        details["legacy_queue_dirs"] = len(legacy_locations)
+        details["legacy_queue_paths"] = legacy_locations
+    if legacy_incomplete:
+        details["legacy_inventory_incomplete"] = True
+
+    messages = []
     if depth:
-        parts.append(f"{depth} pending op-queue entrie(s)")
-    if refused:
-        parts.append(f"{refused} refused op(s)")
-    if expired:
-        parts.append(f"{expired} expired op(s)")
-    return _check("fleet-op-queue", "warn",
-                  "; ".join(parts) + "; oldest age in details - flush "
-                  "with a hub connection.", **details)
+        messages.append(f"Pending operations: {depth}. Flush with a hub connection.")
+    if refused and not refusal_incomplete:
+        messages.append(f"Refused operations: {refused}.")
+    if expired and not expiry_incomplete:
+        messages.append(f"Expired operations: {expired}.")
+    if unreadable_files:
+        messages.append(f"Queue measurements are incomplete. Unreadable files: {unreadable_files}.")
+    if legacy_locations:
+        messages.append("Earlier queue locations contain evidence that requires operator review.")
+    if legacy_incomplete:
+        messages.append("Earlier queue locations could not all be inspected.")
+    if messages:
+        return _check("fleet-op-queue", "warn", " ".join(messages), **details)
+    return _check("fleet-op-queue", "pass",
+                  "Op queue drained (no pending, refused or expired entries).", **details)
 
 
 def _fleet_snapshot_state(resolved_store: Path) -> tuple[str, dict]:
