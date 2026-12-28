@@ -9,6 +9,7 @@ Runs standalone: python tests/test_host_canary.py
 """
 import atexit
 from contextlib import contextmanager
+import errno
 import importlib.util
 import json
 import os
@@ -1592,15 +1593,135 @@ class CanaryHelperUnitTest(unittest.TestCase):
         escape = self._data_dir("inv-escape")
         (escape / "operator-config").mkdir(parents=True)
         (escape / "host-roots").mkdir(parents=True)
-        if os.name == "nt":
-            self.skipTest("symlink creation needs privileges on Windows")
         target = Path(tempfile.mkdtemp(prefix="zmem-escape-"))
         atexit.register(shutil.rmtree, target, True)
-        os.symlink(str(target), str(escape / "host-roots" / "escaped"))
-        result = mod.run_zcode_duplicate_lane(
-            REPO_ROOT, escape, None, command_runner=self._fake_runner())
-        notes = result["notes"]
-        self.assertIn("symlink-escape", notes, notes)
+        link = escape / "host-roots" / "escaped"
+
+        def make_junction(path, destination):
+            subprocess.run(
+                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink",
+                 "/J", str(path), str(destination)],
+                cwd=escape, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=True)
+
+        try:
+            try:
+                os.symlink(str(target), str(link), target_is_directory=True)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                make_junction(link, target)
+            result = mod.run_zcode_duplicate_lane(
+                REPO_ROOT, escape, None, command_runner=self._fake_runner())
+            notes = result["notes"]
+            self.assertIn("symlink-escape", notes, notes)
+        finally:
+            if os.path.lexists(link):
+                if os.name == "nt":
+                    os.rmdir(link)
+                else:
+                    link.unlink()
+
+        if os.name == "nt":
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\C:\fixture"),
+                             r"C:\fixture")
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\UNC\server\share\fixture"),
+                             r"\\server\share\fixture")
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\Volume{abc}\fixture"),
+                             r"\\?\Volume{abc}\fixture")
+            # Exercise an in-root junction even when symlink creation is allowed.
+            host_root = escape / "host-roots"
+            inside = host_root / "inside"
+            inside.mkdir()
+            (inside / "marker").write_text("fixture", encoding="utf-8")
+            junction = host_root / "junction"
+            try:
+                make_junction(junction, inside)
+                entries = mod.snapshot_root(host_root)
+                by_path = {entry["path"]: entry for entry in entries}
+                self.assertEqual(by_path["junction"]["kind"], "symlink")
+                self.assertNotIn("junction/marker", by_path)
+                self.assertIn("inside/marker", by_path)
+                self.assertFalse(mod._symlink_escape(entries, host_root))
+            finally:
+                if os.path.lexists(junction):
+                    os.rmdir(junction)
+
+    def test_inventory_directory_errors_do_not_produce_partial_results(self):
+        mod = self._load()
+        root = self._data_dir("inventory-scan")
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        (nested / "child").write_text("child", encoding="utf-8")
+        scan = os.scandir
+
+        def open_with_failure(target, error):
+            def open_directory(path):
+                if Path(path) == target:
+                    raise error
+                return scan(path)
+            return unittest.mock.patch.object(os, "scandir", new=open_directory)
+
+        for target in (root, nested):
+            for error in (PermissionError(errno.EACCES, "injected refusal"),
+                          OSError(errno.EIO, "injected scan error")):
+                with self.subTest(target=target.name, error=error), open_with_failure(target, error):
+                    with self.assertRaises(type(error)) as caught:
+                        mod.snapshot_root(root)
+                    self.assertIs(caught.exception, error)
+
+        with open_with_failure(nested, FileNotFoundError("vanished directory")):
+            self.assertEqual(mod.snapshot_root(root), [])
+        self.assertEqual(mod.snapshot_root(root / "absent"), [])
+
+        for error in (OSError(errno.EIO, "injected iteration error"),
+                      FileNotFoundError("directory disappeared during enumeration")):
+            @contextmanager
+            def open_with_iteration_failure(path):
+                with scan(path) as rows:
+                    def partial_rows():
+                        yield next(rows)
+                        raise error
+                    yield partial_rows() if Path(path) == nested else rows
+
+            with self.subTest(error=error), unittest.mock.patch.object(
+                    os, "scandir", new=open_with_iteration_failure):
+                with self.assertRaises(type(error)) as caught:
+                    mod.snapshot_root(root)
+                self.assertIs(caught.exception, error)
+
+    def test_inventory_entry_errors_do_not_produce_partial_results(self):
+        mod = self._load()
+        root = self._data_dir("inventory-entry-errors")
+        file_path = root / "sample"
+        file_path.write_text("sample", encoding="utf-8")
+        denial = PermissionError(errno.EACCES, "injected entry refusal")
+
+        with unittest.mock.patch.object(Path, "read_bytes", side_effect=denial):
+            with self.assertRaises(PermissionError) as caught:
+                mod.snapshot_root(root)
+            self.assertIs(caught.exception, denial)
+
+        metadata = unittest.mock.Mock(side_effect=denial)
+        fake_entry = types.SimpleNamespace(path=str(file_path), stat=metadata)
+
+        @contextmanager
+        def one_entry(path):
+            self.assertEqual(Path(path), root)
+            yield iter([fake_entry])
+
+        with unittest.mock.patch.object(os, "scandir", new=one_entry):
+            with self.assertRaises(PermissionError) as caught:
+                mod.snapshot_root(root)
+            self.assertIs(caught.exception, denial)
+            metadata.assert_called_once_with(follow_symlinks=False)
+
+            metadata.side_effect = None
+            metadata.return_value = types.SimpleNamespace(st_mode=mod.stat.S_IFLNK)
+            with unittest.mock.patch.object(os, "readlink", side_effect=denial):
+                with self.assertRaises(PermissionError) as caught:
+                    mod.snapshot_root(root)
+                self.assertIs(caught.exception, denial)
 
     def test_ids_grounding_is_field_scoped(self):
         """F-001: the seeded row must ground ONLY via the ids=[...] field —

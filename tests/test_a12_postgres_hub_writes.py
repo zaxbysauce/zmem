@@ -11,9 +11,11 @@ call.
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -65,6 +67,35 @@ class streamablehttp_client:
         return False
 '''
 
+# The child keeps normal Python startup and the real CLI entry point. Observe
+# requests because Windows chmod cannot establish the POSIX mode contract.
+_CACHE_MODE_OBSERVER = r"""
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+
+receipt, cache = map(Path, sys.argv[1:3])
+
+def observe(event, args):
+    if event != "os.chmod":
+        return
+    name, mode, _ = args
+    if isinstance(name, int):
+        return
+    path = Path(os.path.abspath(os.fsdecode(name)))
+    is_temporary = path.parent == cache.parent and path.name.startswith(cache.name + ".tmp.")
+    if path == cache.parent or path == cache or is_temporary:
+        with receipt.open("a", encoding="utf-8") as target:
+            target.write(json.dumps([str(path), mode]) + "\n")
+
+sys.addaudithook(observe)
+sys.argv = sys.argv[3:]
+sys.path[0] = os.path.dirname(sys.argv[0])
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
 WRITES = {
     "update": ("update", "--id", "row-1", "--content", "a12 new text"),
     "supersede": ("supersede", "--id", "row-1", "--reason", "a12"),
@@ -81,8 +112,9 @@ SQLITE_HELLO = {"protocol": 1, "capabilities": ["apply-ops"],
 class Client:
     """The CLI in remote mode, against a hub that gives one fixed answer."""
 
-    def __init__(self, root, hello):
+    def __init__(self, root, hello, *, observe_cache_modes=False):
         root = Path(root)
+        self.cache_mode_log = root / "cache-modes.jsonl" if observe_cache_modes else None
         package = root / "fake-sdk" / "mcp"
         (package / "client").mkdir(parents=True)
         (package / "__init__.py").write_text(_FAKE_CLIENT, encoding="utf-8")
@@ -101,7 +133,13 @@ class Client:
         self._hello.write_text(json.dumps(hello), encoding="utf-8")
 
     def run(self, command):
-        return a12.run_store(self.env, *command)
+        if self.cache_mode_log is None:
+            return a12.run_store(self.env, *command)
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", _CACHE_MODE_OBSERVER,
+             str(self.cache_mode_log), str(self.cache()), str(a12.STORE_PY), *command],
+            env=self.env, input="", capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120)
 
     def queued(self):
         return [json.loads(line) for path in self.data.rglob("ops-*.jsonl")
@@ -215,14 +253,33 @@ def test_a_sqlite_hub_with_the_real_sdk_offers_the_tool():
 
 
 def test_a_refusal_keeps_the_queue_folder_private():
-    if os.name == "nt":
-        raise unittest.SkipTest("POSIX file modes")
+    windows = os.name == "nt"
     with a12.scratch() as root:
-        client = Client(root, _without_apply_ops())
+        client = Client(root, _without_apply_ops(), observe_cache_modes=windows)
         _assert_refused(client, "update", WRITES["update"])
-        modes = [path.stat().st_mode & 0o777
-                 for path in (client.cache().parent, client.cache())]
-        assert modes == [0o700, 0o600], [oct(mode) for mode in modes]
+        cache = client.cache()
+        if windows:
+            log = client.cache_mode_log
+            lines = log.read_text(encoding="utf-8").splitlines() if log.is_file() else []
+            requests = [(Path(path), mode) for path, mode in map(json.loads, lines)]
+            assert len(requests) == 3, ("CACHE_MODE_REQUESTS", requests)
+            temporary, mode = requests[1]
+            assert (requests[0] == (cache.parent, 0o700)
+                    and temporary.parent == cache.parent
+                    and re.fullmatch(r"hub-tools\.json\.tmp\.[0-9a-f]{8}", temporary.name)
+                    and mode == 0o600
+                    and requests[2] == (cache, 0o600)), ("CACHE_MODE_REQUESTS", requests)
+            assert not list(cache.parent.glob(cache.name + ".tmp.*")), "CACHE_TEMP_LEFTOVER"
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            assert cached["apply_ops"] is False
+            assert cached["hub"] == hashlib.sha256(
+                client.env["ZMEM_REMOTE_URL"].encode("utf-8")).hexdigest()
+            assert client.calls() == ["hello"]
+            assert client.queued() == []
+        else:
+            modes = [path.stat().st_mode & 0o777
+                     for path in (client.cache().parent, client.cache())]
+            assert modes == [0o700, 0o600], [oct(mode) for mode in modes]
 
 
 def test_add_and_ops_enqueue_are_refused():

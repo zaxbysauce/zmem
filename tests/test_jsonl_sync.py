@@ -1969,22 +1969,32 @@ class IngestHarvestChildEncodingTest(unittest.TestCase):
         """INVERTED PRECONDITION TEST -- it asserts store.py *fails*.
 
         Its only job is to prove this fixture still reproduces the hazard, so
-        that the test below is actually testing something. If store.py's own
-        stdio is ever hardened (a good change), this becomes a SKIP with an
-        explanation rather than a mystery red -- the fix under test here is
-        ingest_harvest.py's, and it stays valid either way.
+        that the test below is actually testing something. The CLI now
+        reconfigures ordinary streams to UTF-8. Use a real, non-reconfigurable
+        strict cp1252 writer so the legacy failure remains observable.
         """
+        strict_child = """
+import codecs, runpy, sys, traceback
+class StrictConsole(codecs.getwriter('cp1252')):
+    def write(self, text):
+        try:
+            return super().write(text)
+        except UnicodeEncodeError:
+            # CLI catches ValueError (including UnicodeEncodeError) and prints
+            # only its message. Preserve the actual exception for the assertion.
+            traceback.print_exc()
+            raise
+sys.stdout = StrictConsole(sys.stdout.buffer, 'strict')
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
         r = subprocess.run(
-            [PYTHON, str(STORE_PY), "add", "--namespace", self.NS_NON_CP1252,
+            [PYTHON, "-c", strict_child, str(STORE_PY), "add", "--namespace", self.NS_NON_CP1252,
              "--type", "fact", "--content", "control row", "--signal", "test"],
             env=self.env, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=60,
         )
-        if r.returncode == 0:
-            self.skipTest(
-                "store.py no longer dies on a non-cp1252 namespace under a "
-                "strict-stdio child; this fixture can no longer demonstrate "
-                "the hazard that ingest_harvest.py's env fix defends against")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("UnicodeEncodeError", r.stderr)
         # ...and it died AFTER the write: the row is in the store anyway.
         # That is what makes the bug nasty -- the caller sees a failure for a

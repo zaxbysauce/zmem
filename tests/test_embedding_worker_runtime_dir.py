@@ -214,8 +214,10 @@ class RuntimeDirectoryTests(unittest.TestCase):
             with RuntimeDirectory(alias / "runtime") as directory:
                 directory.read()
 
-    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires POSIX chown privilege")
+    @unittest.skipUnless(os.name == "posix", "POSIX uid ownership")
     def test_posix_wrong_owner_refused(self):
+        if os.geteuid() != 0:
+            self.skipTest("requires POSIX chown privilege")
         file = self.publish()
         for item in (self.path, file):
             os.chown(item, 1, -1)

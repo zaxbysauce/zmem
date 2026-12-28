@@ -567,8 +567,25 @@ class CiWorkflowContractTest(unittest.TestCase):
         names = {b.split(":")[0] for b in blocks}
         self.assertTrue(
             {"test", "test-embeddings", "test-source-hermes",
-             "test-real-model"} <= names, names)
+             "test-real-model", "windows-container", "paired-comparison"} <= names, names)
         for b in blocks:
+            if b.startswith("windows-container:"):
+                # A reusable-workflow caller cannot set timeout-minutes.
+                # Check every actual runner in the called matrix instead.
+                self.assertIn("\n    uses: ./.github/workflows/windows-container-ci.yml\n", b)
+                called = (REPO_ROOT / ".github/workflows/windows-container-ci.yml").read_text(
+                    encoding="utf-8")
+                self.assertRegex(called, r"(?m)^  workflow_call:$")
+                body = called.split("\njobs:\n", 1)[1]
+                self.assertEqual(re.findall(r"^  ([\w-]+):$", body, re.M), ["test"])
+                self.assertIn("\n    timeout-minutes: ${{ matrix.timeout }}\n", body)
+                rows = re.split(r"^          - suite: ", body, flags=re.M)[1:]
+                self.assertCountEqual([row.splitlines()[0] for row in rows], [
+                    "model-absent-pre-post", "model-absent-python-1",
+                    "model-absent-python-2", "model-absent-python-3", "embeddings"])
+                for row in rows:
+                    self.assertRegex(row, r"(?m)^            timeout: [1-9]\d*$")
+                continue
             m = re.search(r"^    timeout-minutes: (.+)$", b, re.MULTILINE)
             self.assertIsNotNone(
                 m, "job %r lacks timeout-minutes" % b.split(":")[0])

@@ -384,24 +384,69 @@ class PublishTest(SnapshotCase):
 
 class ScratchTest(SnapshotCase):
     def test_scratch_is_owner_only(self):
-        if os.name == "nt":
-            self.skipTest("POSIX mode bits")
+        windows = os.name == "nt"
         modes = {}
+        observed = set()
+        main_files = {"src.sqlite", "snapshot.sqlite", "snapshot.meta.json"}
 
         def record():
             for path in self.scratch.rglob("*"):
-                modes[path.name] = stat.S_IMODE(path.stat().st_mode)
+                if windows:
+                    if path.name in main_files:
+                        observed.add(path)
+                else:
+                    modes[path.name] = stat.S_IMODE(path.stat().st_mode)
 
         payload = make_payload(2, "row", HookedPayload)
         payload.hooks = {"expiry": record, "principal": record}
         old_mask = os.umask(0o022)
         try:
-            self.assertTrue(self.refresh(payload)[0])
+            if windows:
+                self._assert_windows_scratch_requests(payload, observed)
+            else:
+                self.assertTrue(self.refresh(payload)[0])
         finally:
             os.umask(old_mask)
-        self.assertTrue(modes)
-        for name, mode in modes.items():
-            self.assertFalse(mode & 0o077, f"{name}: {oct(mode)}")
+        if not windows:
+            self.assertTrue(modes)
+            for name, mode in modes.items():
+                self.assertFalse(mode & 0o077, f"{name}: {oct(mode)}")
+
+    def _assert_windows_scratch_requests(self, payload, observed):
+        # Assert the actual mode requests and publication, not Windows ACLs.
+        directories, files = [], []
+        mkdir, chmod = os.mkdir, os.chmod
+
+        def observe_mkdir(path, mode=0o777, **kwargs):
+            candidate = Path(path)
+            if candidate.parent == self.scratch:
+                directories.append((candidate, mode))
+            return mkdir(path, mode, **kwargs)
+
+        def observe_chmod(path, mode, **kwargs):
+            candidate = Path(path)
+            if candidate.parent.parent == self.scratch:
+                files.append((candidate, mode))
+            return chmod(path, mode, **kwargs)
+
+        with mock.patch.object(os, "mkdir", new=observe_mkdir), \
+                mock.patch.object(os, "chmod", new=observe_chmod):
+            accepted, diagnostic = self.refresh(payload)
+        self.assertTrue(accepted, diagnostic)
+        self.assertEqual(len(directories), 2, "SNAPSHOT_DIR_MODES")
+        source, publish = (path for path, _ in directories)
+        self.assertNotEqual(source, publish, "SNAPSHOT_DIR_MODES")
+        self.assertEqual([mode for _, mode in directories], [0o700, 0o700],
+                         "SNAPSHOT_DIR_MODES")
+        self.assertCountEqual(files, [(source / "src.sqlite", 0o600),
+                                      (publish / "snapshot.sqlite", 0o600),
+                                      (publish / "snapshot.meta.json", 0o600)],
+                              "SNAPSHOT_FILE_MODES")
+        self.assertIn(source / "src.sqlite", observed)
+        self.assertTrue(observed <= {path for path, _ in files})
+        self.assertEqual(self.served()[0], {"row 0", "row 1"})
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(list(self.scratch.iterdir()), [])
 
     def crash(self):
         child = self.run_child(

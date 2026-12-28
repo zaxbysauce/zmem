@@ -785,18 +785,24 @@ class AvailabilityStatusTests(unittest.TestCase):
     def test_status_unavailable_when_deps_absent(self):
         """In a bare interpreter (e.g. CI) the status must report unavailable
         with reason='imports_missing', naming the missing modules — this is the
-        default CI outcome and one of issue #22's triggers. Only runs when the
-        host interpreter actually lacks the deps. Calls availability_status()
-        IN-PROCESS (not via the subprocess helper, which would inherit a
-        different interpreter state).
+        default CI outcome and one of issue #22's triggers. On equipped hosts
+        run this exact test in a bare interpreter, keeping the in-process probe.
 
         Does NOT hard-code the full set of three: a partial install (e.g. only
         numpy missing, which also breaks onnxruntime's import) reports a subset.
         Asserts the reason is imports_missing, at least one module is reported,
         and every reported module is one of the three candidates."""
         if _EMBEDDING_DEPS_IMPORTABLE:
-            self.skipTest("embedding deps ARE installed here; this asserts the "
-                          "bare-interpreter (CI) behavior")
+            self.assertFalse(sys.flags.no_site, "bare Python still imports embedding dependencies")
+            child = subprocess.run(
+                [sys.executable, "-E", "-S", "-X", "utf8", __file__, "-v",
+                 f"{type(self).__name__}.{self._testMethodName}"],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertIn("Ran 1 test in ", child.stderr)
+            self.assertEqual(child.stderr.strip().splitlines()[-1], "OK", child.stderr)
+            return
         d = Path(self.tmp) / "bare"
         d.mkdir()
         os.environ["ZMEM_MODELS_DIR"] = str(d)
