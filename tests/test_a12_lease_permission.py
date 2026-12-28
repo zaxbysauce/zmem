@@ -190,16 +190,46 @@ def test_a_windows_drive_fault_is_retryable(tmp_path, monkeypatch, winerror, den
     assert isinstance(caught.value, prepared.EmbeddingLeaseDenied) is denied
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor mode check")
 def test_the_refusing_parent_is_named(tmp_path, monkeypatch):
     parent = tmp_path / "shared"
     parent.mkdir()
-    os.chmod(parent, 0o777)
-    monkeypatch.setattr(prepared, "_lease_path", lambda: parent / "lease")
+    leaf = parent / "lease"
+    if os.name == "nt":
+        from embedding_runtime_dir import _WindowsDirectory
+
+        # Inject a refusal at the parent while the real traversal runs.
+        open_component = _WindowsDirectory._open
+
+        def normalize(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        parent_key = normalize(parent)
+        refused = []
+        opened = []
+
+        def refuse_parent(runtime, path, /, *args, **kwargs):
+            if normalize(path) == parent_key:
+                refused.append(path)
+                raise PermissionError(errno.EACCES, "injected parent refusal")
+            handle = open_component(runtime, path, *args, **kwargs)
+            opened.append(path)
+            return handle
+
+        monkeypatch.setattr(_WindowsDirectory, "_open", refuse_parent)
+    else:
+        os.chmod(parent, 0o777)
+    monkeypatch.setattr(prepared, "_lease_path", lambda: leaf)
     with pytest.raises(prepared.EmbeddingLeaseDenied) as caught:
         prepared._LocalInferenceLease(timeout=0.1).__enter__()
-    assert str(caught.value.path) == str(parent)
-    assert "writable runtime ancestor" in str(caught.value)
+    assert str(caught.value.path) == str(parent), "LEASE_PARENT_PATH"
+    if os.name == "nt":
+        assert caught.value.path != leaf
+        assert "injected parent refusal" in str(caught.value)
+        assert len(refused) == 1
+        assert any(path in parent.parents for path in opened)
+        assert not leaf.exists()
+    else:
+        assert "writable runtime ancestor" in str(caught.value)
 
 
 if __name__ == "__main__":
