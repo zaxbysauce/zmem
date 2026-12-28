@@ -308,17 +308,22 @@ class QueueCustodyEdgesTest(unittest.TestCase):
 
         queued = self.enqueue("held through expired cutoff")
         before = self.queue.read_bytes()
+        pending_ids = {row["op_id"] for row in opqueue.pending("local", self.env)}
+        positive_logs = [dict(record) for record in logs]
+        cutoff_logs = []
         with (
             mock.patch.object(broker, "_remaining_ms", return_value=0),
-            mock.patch.object(broker, "_log_record", side_effect=logs.append),
+            mock.patch.object(broker, "_log_record", side_effect=cutoff_logs.append),
             mock.patch.object(opqueue, "flush") as flush,
         ):
             broker._flush_queue(object(), self.env, time.monotonic() - 1)
         self.assertEqual(flush.call_count, 0)
-        self.assertEqual(logs, [])
+        self.assertEqual(cutoff_logs, [])
+        self.assertEqual(logs, positive_logs)
         self.assertEqual(self.queue.read_bytes(), before)
-        self.assertIn(queued["op_id"], {
-            row["op_id"] for row in opqueue.pending("local", self.env)})
+        self.assertIn(queued["op_id"], pending_ids)
+        self.assertEqual({row["op_id"] for row in opqueue.pending("local", self.env)},
+                         pending_ids)
 
         sentinel = "PRIVATE-BROKER-PAYLOAD-761"
         for result, expected in (
