@@ -85,6 +85,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -937,24 +938,34 @@ def snapshot_root(root):
     entries = []
     if not root.exists():
         return entries
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root).as_posix()
-        if path.is_symlink():
-            try:
-                target = os.readlink(path)
-            except OSError:
-                target = ""
-            entries.append({"path": rel, "kind": "symlink", "target": target})
-        elif path.is_dir():
-            entries.append({"path": rel, "kind": "directory"})
-        else:
-            try:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                size = path.stat().st_size
-            except OSError:
-                continue
-            entries.append({"path": rel, "kind": "file",
-                            "size": size, "sha256": digest})
+    def walk(directory):
+        with os.scandir(directory) as children:
+            for child in children:
+                path = Path(child.path)
+                rel = path.relative_to(root).as_posix()
+                try:
+                    metadata = child.stat(follow_symlinks=False)
+                    is_link = stat.S_ISLNK(metadata.st_mode) or (
+                        getattr(metadata, "st_reparse_tag", None)
+                        == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
+                    if is_link:
+                        try:
+                            target = os.readlink(path)
+                        except OSError:
+                            target = ""
+                        entries.append({"path": rel, "kind": "symlink", "target": target})
+                    elif stat.S_ISDIR(metadata.st_mode):
+                        entries.append({"path": rel, "kind": "directory"})
+                        walk(path)
+                    else:
+                        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                        size = path.stat().st_size
+                        entries.append({"path": rel, "kind": "file",
+                                        "size": size, "sha256": digest})
+                except OSError:
+                    continue
+
+    walk(root)
     entries.sort(key=lambda e: e["path"])
     return entries
 
@@ -964,12 +975,25 @@ def inventory_digest(entries):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _normalize_windows_link_target(target):
+    # Junction readlink returns extended paths. Convert only ordinary
+    # drive and UNC forms; leave other device namespaces untouched.
+    if target[:8].lower() == "\\\\?\\unc\\":
+        return "\\\\" + target[8:]
+    if re.match(r"^\\\\\?\\[A-Za-z]:\\", target):
+        return target[4:]
+    return target
+
+
 def _symlink_escape(entries, root):
     root = Path(root).resolve()
     for entry in entries:
         if entry.get("kind") != "symlink":
             continue
-        resolved = (root / entry["path"]).parent / entry.get("target", "")
+        target = entry.get("target", "")
+        if os.name == "nt":
+            target = _normalize_windows_link_target(target)
+        resolved = (root / entry["path"]).parent / target
         try:
             resolved = resolved.resolve()
         except OSError:
@@ -977,7 +1001,6 @@ def _symlink_escape(entries, root):
         if root != resolved and root not in resolved.parents:
             return True
     return False
-
 
 INVENTORY_ROOTS = (
     ("canary-data", "."),

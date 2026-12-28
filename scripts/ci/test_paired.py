@@ -1,4 +1,6 @@
-"""Local controls, not CI evidence. Run: python scripts/ci/test_paired.py"""
+"""Local paired-shell controls, also run in CI. Run: python scripts/ci/test_paired.py. Windows requires full Git Bash."""
+import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -245,6 +247,281 @@ if __name__ == '__main__': unittest.main()
                     paired.read(root, "linux", "a" * 40, "123:1")
             (root / "manifest").write_text(meta)
             self.assertEqual(paired.read(root, "linux", "a" * 40, "123:1"), {FILE: LOG})
+
+
+
+    @staticmethod
+    def _bash_executable():
+        discovered = shutil.which('bash')
+        candidates = []
+        if sys.platform == 'win32':
+            if discovered:
+                normalized = str(Path(discovered).resolve()).replace('/', '\\').lower()
+                if '\\windows\\system32\\bash.exe' not in normalized and \
+                   '\\windows\\syswow64\\bash.exe' not in normalized and \
+                   '\\windowsapps\\' not in normalized:
+                    candidates.append(discovered)
+            for variable in ('ProgramFiles', 'ProgramFiles(x86)'):
+                base = os.environ.get(variable)
+                if base:
+                    candidates.extend([
+                        str(Path(base) / 'Git' / 'bin' / 'bash.exe'),
+                        str(Path(base) / 'Git' / 'usr' / 'bin' / 'bash.exe'),
+                    ])
+        elif discovered:
+            candidates.append(discovered)
+        for candidate in candidates:
+            if Path(candidate).is_file():
+                return str(Path(candidate).resolve())
+        raise RuntimeError('paired controls require Bash; Windows requires full Git Bash, not the WSL stub')
+
+    def _run_bash(self, script, *args):
+        return subprocess.run(
+            [self._bash_executable(), '-c', script, 'test-paired', *map(str, args)],
+            cwd=Path(paired.__file__).resolve().parents[2],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=10,
+            check=False,
+        )
+
+    def test_paired_absent_failure_survives_caller_pipefail_off(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+paired_dir=$scratch/evidence
+mkdir -p "$paired_dir" || exit 4
+python() {
+  printf 'Ran 1 test in 0.001s\n'
+  return 37
+}
+set +o pipefail
+before=$(set +o)
+if paired_absent "$scratch/fake_test.py"; then
+  status=0
+else
+  status=$?
+fi
+after=$(set +o)
+[[ $status -ne 0 && $before == "$after" ]] || exit 5
+[[ $(<"$paired_dir/absent/fake_test.py.log") == 'Ran 1 test in 0.001s' ]] || exit 6
+'''
+            result = self._run_bash(script, temp)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_paired_standalone_lifecycle_has_no_manifest(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+unset GITHUB_ACTIONS GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+dir=$scratch/standalone
+raw=$scratch/raw.log
+printf 'standalone diagnostics\n' > "$raw" || exit 4
+paired_start "$dir" local standalone || exit 5
+paired_save tests/paired-control-unlisted.py "$raw" 0 || exit 6
+paired_end 0 || exit 7
+[[ ! -e "$dir/manifest" ]] || exit 8
+[[ $(<"$dir/paired-control-unlisted.py.log") == 'standalone diagnostics' ]] || exit 9
+GITHUB_ACTIONS=true
+export GITHUB_ACTIONS
+if output=$(paired_start "$scratch/hosted-standalone" local standalone 2>&1); then
+  exit 10
+fi
+[[ -z $output && ! -e "$scratch/hosted-standalone" ]] || exit 11
+'''
+            result = self._run_bash(script, temp)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_paired_ci_identity_rejected_before_artifacts_or_output(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+case_name=$2
+unset GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+case "$case_name" in
+  missing-sha) GITHUB_RUN_ID=123; GITHUB_RUN_ATTEMPT=2 ;;
+  missing-run) GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; GITHUB_RUN_ATTEMPT=2 ;;
+  missing-attempt) GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; GITHUB_RUN_ID=123 ;;
+  invalid-sha) GITHUB_SHA=GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG; GITHUB_RUN_ID=123; GITHUB_RUN_ATTEMPT=2 ;;
+  invalid-run) GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; GITHUB_RUN_ID=0; GITHUB_RUN_ATTEMPT=2 ;;
+  invalid-attempt) GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; GITHUB_RUN_ID=123; GITHUB_RUN_ATTEMPT=0 ;;
+  *) exit 10 ;;
+esac
+git() { printf '%s\n' "${GITHUB_SHA:-}"; }
+if output=$(paired_start "$scratch/$case_name" linux ci 2>&1); then
+  exit 11
+fi
+[[ -z $output && ! -e "$scratch/$case_name" ]] || exit 12
+'''
+            for case_name in (
+                'missing-sha', 'missing-run', 'missing-attempt',
+                'invalid-sha', 'invalid-run', 'invalid-attempt',
+            ):
+                with self.subTest(case_name=case_name):
+                    result = self._run_bash(script, temp, case_name)
+                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_paired_ci_lifecycle_retains_exact_provenance(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+GITHUB_RUN_ID=123
+GITHUB_RUN_ATTEMPT=2
+export GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+git() { printf '%s\n' "$GITHUB_SHA"; }
+dir=$scratch/ci
+raw=$scratch/raw.log
+printf 'ci diagnostics\n' > "$raw" || exit 4
+paired_start "$dir" linux ci || exit 5
+[[ ${paired_inventory[tests/test_host_canary.py]:-} ]] || exit 6
+paired_save tests/paired-control-unlisted.py "$raw" 0 || exit 7
+paired_end 0 || exit 8
+expected=$(printf 'linux %s 123 2\npaired-control-unlisted.py.log 0\nEND 0' "$GITHUB_SHA")
+actual=$(<"$dir/manifest")
+[[ $actual == "$expected" ]] || exit 9
+[[ $(<"$dir/paired-control-unlisted.py.log") == 'ci diagnostics' ]] || exit 10
+'''
+            result = self._run_bash(script, temp)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_paired_routes_share_common_proofs_and_preserve_plain_overrides(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+GITHUB_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+GITHUB_RUN_ID=456
+GITHUB_RUN_ATTEMPT=3
+export GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+git() { printf '%s\n' "$GITHUB_SHA"; }
+paired_absent() { return 0; }
+models=(
+  tests/test_final_critic_fixes.py
+  tests/test_global_union.py
+  tests/test_model_fallback.py
+  tests/test_subject_dedup_supp.py
+)
+for platform in linux windows; do
+  dir=$scratch/$platform
+  raw=$scratch/$platform.log
+  if [[ $platform == windows ]]; then
+    model_python=python
+  else
+    model_python=$scratch/$platform-model-python
+  fi
+  paired_start "$dir" "$platform" ci || exit 4
+  for suite in "${models[@]}"; do
+    command=(python "$suite")
+    paired_route "$suite" "$raw" "$platform" "$model_python" || exit 5
+    [[ ${command[0]:-} == "$model_python" ]] || exit 6
+    [[ ${command[1]:-} == scripts/ci/paired_models.py ]] || exit 7
+    [[ ${command[2]:-} == "$raw.runner" && ${command[3]:-} == "$suite" ]] || exit 8
+  done
+
+  suite=tests/test_source_hermes_default.py
+  command=(python "$suite")
+  paired_route "$suite" "$raw" "$platform" "$model_python" || exit 9
+  [[ ${command[0]:-} == paired_provider ]] || exit 10
+  [[ " ${command[*]} " == *' scripts/ci/paired_run.py '* && \
+     " ${command[*]} " == *" $suite "* ]] || exit 11
+
+  suite=tests/test_installer_e2e.py
+  command=(python "$suite")
+  paired_route "$suite" "$raw" "$platform" "$model_python" || exit 12
+  [[ " ${command[*]} " == *' scripts/ci/paired_run.py '* && \
+     " ${command[*]} " == *" $suite "* ]] || exit 13
+  for argument in "${command[@]}"; do
+    [[ $argument != -v ]] || exit 14
+  done
+
+  suite=tests/test_release_prep_evidence.py
+  command=(python "$suite")
+  paired_route "$suite" "$raw" "$platform" "$model_python" || exit 15
+  [[ ${#command[@]} -eq 2 && ${command[0]} == python && ${command[1]} == "$suite" ]] || exit 16
+  command+=(-vv -rs)
+  [[ ${command[2]} == -vv && ${command[3]} == -rs ]] || exit 17
+
+  suite=tests/not_paired.py
+  command=(python "$suite")
+  paired_route "$suite" "$raw" "$platform" "$model_python" || exit 18
+  [[ ${#command[@]} -eq 2 && ${command[0]} == python && ${command[1]} == "$suite" ]] || exit 19
+done
+'''
+            result = self._run_bash(script, temp)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_paired_routes_keep_linux_canary_owner_and_absent_failure_tag(self):
+        with TemporaryDirectory() as temp:
+            script = r'''
+source scripts/ci/paired.sh || exit 2
+if command -v cygpath >/dev/null 2>&1; then
+  scratch=$(cygpath -u -- "$1") || exit 3
+else
+  scratch=$1
+fi
+GITHUB_SHA=cccccccccccccccccccccccccccccccccccccccc
+GITHUB_RUN_ID=789
+GITHUB_RUN_ATTEMPT=1
+export GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+git() { printf '%s\n' "$GITHUB_SHA"; }
+paired_absent() { return 0; }
+dir=$scratch/linux
+raw=$scratch/linux.log
+model_python=$scratch/provisioned-python
+paired_start "$dir" linux ci || exit 4
+
+suite=tests/test_host_canary.py
+command=(python "$suite")
+paired_route "$suite" "$raw" linux "$model_python" || exit 5
+[[ ${command[0]:-} == "$model_python" && \
+   ${command[1]:-} == scripts/ci/paired_run.py && \
+   ${command[2]:-} == "$raw.runner" && \
+   ${command[3]:-} == "$suite" ]] || exit 6
+
+suite=tests/test_embedding_worker_runtime_dir.py
+command=(python "$suite")
+paired_route "$suite" "$raw" linux "$model_python" || exit 7
+[[ ${command[0]:-} == bash && \
+   ${command[1]:-} == scripts/ci/paired_owner.sh && \
+   ${command[2]:-} == "$raw.runner" ]] || exit 8
+
+paired_absent() { return 31; }
+suite=tests/test_final_critic_fixes.py
+command=(python "$suite")
+failed=0
+failed_list=
+paired_route "$suite" "$raw" linux "$model_python" || exit 9
+[[ $failed == 1 && $failed_list == *'tests/test_final_critic_fixes.py(model-absent)'* ]] || exit 10
+'''
+            result = self._run_bash(script, temp)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 FILE = "test_sample.py.log"

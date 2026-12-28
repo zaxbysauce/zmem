@@ -20,7 +20,7 @@ import re
 import sys
 
 # Explicit per-case review only: (filename.py.log, full unittest ID, exact reason).
-# Source-reviewed platform contracts observed on 179aa1dad0089a7b2910a6e279872de8ee37fc5c.
+# Reviewed exclusions are standing policy and require explicit review before any change.
 # This is not evidence: require a fresh ordinary Linux pass for each Windows skip.
 # Installer legs require Linux private mounts over /etc/systemd/system, not just sudo.
 # Privilege, dependency and dynamic capability gaps remain blockers.

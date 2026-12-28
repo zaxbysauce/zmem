@@ -38,7 +38,6 @@ printf '\n=== Fetch pinned provenance base (knowledge policy hooks) ===\n'
 # object is unreachable on the shallow checkout (round-3 FB-026).
 # Fetch the exact commit so provenance RUNS in CI instead of
 # silently skipping.
-# --depth=1 would make a full checkout shallow again and skip the full-clone guard.
 git fetch --no-tags origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 )
 
@@ -284,7 +283,7 @@ set -uo pipefail
 failed=0
 failed_list=""
 source scripts/ci/paired.sh || exit 1
-paired_start /c/evidence/paired "$entrypoint" || exit 1
+paired_start /c/evidence/paired "$entrypoint" "${ZMEM_PAIRED_MODE:-standalone}" || exit 1
 # Match paired.py sorting without changing the test processes' locale.
 paired_glob() {
   local LC_ALL=C
@@ -349,24 +348,10 @@ for f in "${python_files[@]}"; do
   # runs in this loop.)
   echo "=== $f ==="
   log="$(mktemp)"
-  command=(python "$f")
-  if [[ ${paired_inventory[$f]:-} ]]; then
-    command=(python scripts/ci/paired_run.py "$log.runner" "$f")
-    if [[ $f != tests/test_installer_e2e.py ]]; then command+=(-v); fi
-  fi
+  paired_route "$f" "$log" windows python || exit 1
   case "$f" in
-    tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
-      # Keep the original model-absent invocation in addition to the provisioned proof.
-      if ! paired_absent "$f"; then
-        failed=1; failed_list="$failed_list $f(model-absent)"
-      fi
-      command=(python scripts/ci/paired_models.py "$log.runner" "$f")
-      ;;
     tests/test_release_prep_evidence.py)
       command+=(-vv -rs)  # Preserve the direct pytest entrypoint and report node IDs.
-      ;;
-    tests/test_source_hermes_default.py)
-      command=(paired_provider "${command[@]}")
       ;;
     tests/test_open_path_*.py|tests/test_recall_hook_lock_wait_budget.py|tests/test_schema_lock_release_loud.py|tests/test_audit_capture_route.py|tests/test_audit_feedback_authority.py|tests/test_fallback_interprocess_lease.py|tests/test_vector_failure_matrix.py|tests/test_reservation_incarnation.py|tests/test_broker_ack_output.py)
       command=(python -X utf8 -m pytest -vv -rs "$f")
@@ -423,8 +408,8 @@ for f in "${python_files[@]}"; do
     paired_save "$f" "$log" "$status" || exit 1
     # Only a reviewed, successful runner receipt may await the mandatory
     # same-attempt comparison. Standalone runs retain the zero-skip gate.
-    if [[ $status == 0 && $python_shard -ge 0 && ${paired_inventory[$f]:-} &&
-          ${ZMEM_PAIRED_GATE:-} == "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" ]] &&
+    if [[ $paired_mode == ci && $status == 0 && $python_shard -ge 0 && ${paired_inventory[$f]:-} &&
+          ${ZMEM_PAIRED_GATE:-} == "${GITHUB_RUN_ID:-}:${GITHUB_RUN_ATTEMPT:-}" ]] &&
        python scripts/ci/paired.py --pending "$paired_dir/${f##*/}.log"; then
       echo "$f: reviewed skips pending Linux proof"
     else

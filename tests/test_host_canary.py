@@ -1594,12 +1594,57 @@ class CanaryHelperUnitTest(unittest.TestCase):
         (escape / "host-roots").mkdir(parents=True)
         target = Path(tempfile.mkdtemp(prefix="zmem-escape-"))
         atexit.register(shutil.rmtree, target, True)
-        os.symlink(str(target), str(escape / "host-roots" / "escaped"),
-                   target_is_directory=True)
-        result = mod.run_zcode_duplicate_lane(
-            REPO_ROOT, escape, None, command_runner=self._fake_runner())
-        notes = result["notes"]
-        self.assertIn("symlink-escape", notes, notes)
+        link = escape / "host-roots" / "escaped"
+
+        def make_junction(path, destination):
+            subprocess.run(
+                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink",
+                 "/J", str(path), str(destination)],
+                cwd=escape, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=10, check=True)
+
+        try:
+            try:
+                os.symlink(str(target), str(link), target_is_directory=True)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                make_junction(link, target)
+            result = mod.run_zcode_duplicate_lane(
+                REPO_ROOT, escape, None, command_runner=self._fake_runner())
+            notes = result["notes"]
+            self.assertIn("symlink-escape", notes, notes)
+        finally:
+            if os.path.lexists(link):
+                if os.name == "nt":
+                    os.rmdir(link)
+                else:
+                    link.unlink()
+
+        if os.name == "nt":
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\C:\fixture"),
+                             r"C:\fixture")
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\UNC\server\share\fixture"),
+                             r"\\server\share\fixture")
+            self.assertEqual(mod._normalize_windows_link_target(r"\\?\Volume{abc}\fixture"),
+                             r"\\?\Volume{abc}\fixture")
+            # Exercise an in-root junction even when symlink creation is allowed.
+            host_root = escape / "host-roots"
+            inside = host_root / "inside"
+            inside.mkdir()
+            (inside / "marker").write_text("fixture", encoding="utf-8")
+            junction = host_root / "junction"
+            try:
+                make_junction(junction, inside)
+                entries = mod.snapshot_root(host_root)
+                by_path = {entry["path"]: entry for entry in entries}
+                self.assertEqual(by_path["junction"]["kind"], "symlink")
+                self.assertNotIn("junction/marker", by_path)
+                self.assertIn("inside/marker", by_path)
+                self.assertFalse(mod._symlink_escape(entries, host_root))
+            finally:
+                if os.path.lexists(junction):
+                    os.rmdir(junction)
 
     def test_ids_grounding_is_field_scoped(self):
         """F-001: the seeded row must ground ONLY via the ids=[...] field —

@@ -1,11 +1,22 @@
 # Sourced only in the model-absent Python loop. Do not change shell options.
 paired_start() {
+  [[ $# == 3 ]] || return 1
+  local lane=$2 mode=$3 head line
+  [[ $mode == ci || $mode == standalone ]] || return 1
+  [[ ${GITHUB_ACTIONS:-} != true || $mode == ci ]] || return 1
+  if [[ $mode == ci ]]; then
+    [[ ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ &&
+       ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ &&
+       ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] || return 1
+    head=$(git rev-parse --verify HEAD 2>/dev/null) || return 1
+    [[ $head =~ ^[0-9a-f]{40}$ && $head == "$GITHUB_SHA" ]] || return 1
+  fi
   paired_dir=$1
-  local head line
-  head=$(git rev-parse --verify HEAD) || return 1
-  [[ $head == "$GITHUB_SHA" ]] || return 1
+  declare -g paired_mode="$mode"
   mkdir "$paired_dir" || return 1
-  printf '%s %s %s %s\n' "$2" "$head" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$paired_dir/manifest" || return 1
+  if [[ $mode == ci ]]; then
+    printf '%s %s %s %s\n' "$lane" "$head" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$paired_dir/manifest" || return 1
+  fi
   declare -gA paired_inventory=()
   while IFS= read -r line; do
     paired_inventory["${line%$'\r'}"]=1
@@ -18,7 +29,7 @@ paired_start() {
 paired_absent() {
   local log="$paired_dir/absent/${1##*/}.log"
   mkdir -p "$paired_dir/absent" || return 1
-  python "$1" -v 2>&1 | tee "$log" || return 1
+  (set -o pipefail; python "$1" -v 2>&1 | tee "$log") || return 1
   grep -Eq '^Ran [1-9][0-9]* tests? in ' "$log" && ! grep -Eq '^Ran 0 tests' "$log"
 }
 
@@ -37,6 +48,48 @@ paired_provider() (
   ZMEM_TEST_HERMES_PROVIDER_ROOT="$provider_native" "$@"
 )
 
+paired_route() {
+  local suite=$1 raw=$2 platform=$3 model_python=$4
+  command=(python "$suite")
+  [[ ${paired_inventory[$suite]:-} ]] || return 0
+
+  command=(python scripts/ci/paired_run.py "$raw.runner" "$suite")
+  if [[ $suite != tests/test_installer_e2e.py ]]; then command+=(-v); fi
+  case "$platform" in
+    linux|windows) ;;
+    *) return 1 ;;
+  esac
+  case "$suite" in
+    tests/test_source_hermes_default.py)
+      command=(paired_provider "${command[@]}")
+      ;;
+    tests/test_final_critic_fixes.py|tests/test_global_union.py|tests/test_model_fallback.py|tests/test_subject_dedup_supp.py)
+      if ! paired_absent "$suite"; then
+        failed=1; failed_list="$failed_list $suite(model-absent)"
+      fi
+      command=("$model_python" scripts/ci/paired_models.py "$raw.runner" "$suite")
+      ;;
+    *)
+      if [[ $platform == linux ]]; then
+        case "$suite" in
+          tests/test_host_canary.py)
+            if ! paired_absent "$suite"; then
+              failed=1; failed_list="$failed_list $suite(model-absent)"
+            fi
+            command=("$model_python" scripts/ci/paired_run.py "$raw.runner" "$suite" -v)
+            ;;
+          tests/test_embedding_worker_runtime_dir.py)
+            if ! paired_absent "$suite"; then
+              failed=1; failed_list="$failed_list $suite(unprivileged)"
+            fi
+            command=(bash scripts/ci/paired_owner.sh "$raw.runner")
+            ;;
+        esac
+      fi
+      ;;
+  esac
+}
+
 paired_save() {
   local name=${1##*/}.log
   local receipt=$2
@@ -53,9 +106,13 @@ paired_save() {
   else
     cp "$2" "$paired_dir/$name" || return 1
   fi
-  printf '%s %s\n' "$name" "$3" >> "$paired_dir/manifest"
+  if [[ $paired_mode == ci ]]; then
+    printf '%s %s\n' "$name" "$3" >> "$paired_dir/manifest"
+  fi
 }
 
 paired_end() {
-  printf 'END %s\n' "$1" >> "$paired_dir/manifest"
+  if [[ $paired_mode == ci ]]; then
+    printf 'END %s\n' "$1" >> "$paired_dir/manifest"
+  fi
 }

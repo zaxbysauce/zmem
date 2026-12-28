@@ -103,7 +103,7 @@ jobs:
             '-e', 'GITHUB_RUN_ID', '-e', 'GITHUB_RUN_ATTEMPT',
             '-e', 'GITHUB_EVENT_NAME', '-e', 'GITHUB_REF', '-e', 'GITHUB_SHA',
             '-e', 'GITHUB_BASE_SHA', '-e', 'PR_AUTHOR_ID', '-e', 'RELEASE_APP_BOT_ID', '-e', 'PR_LABELS_JSON',
-            '-e', 'CI=true', '-e', 'GITHUB_ACTIONS=true',
+            '-e', 'CI=true', '-e', 'GITHUB_ACTIONS=true', '-e', 'ZMEM_PAIRED_MODE=ci',
             '-e', 'ZMEM_PAIRED_GATE=${{ github.run_id }}:${{ github.run_attempt }}',
             $env:TEST_IMAGE,
             'C:\Program Files\Git\bin\bash.exe', 'scripts/ci/windows-container/${{ matrix.script }}'
