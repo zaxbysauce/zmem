@@ -820,13 +820,41 @@ def test_unexpected_error_is_reported_before_the_lock_is_free():
 
 
 def test_marker_is_owner_only():
-    if os.name == "nt":
-        raise unittest.SkipTest("POSIX mode bits")
     with client() as c:
-        for _marker in ("a new one", "one that an older release wrote"):
-            fsnap._write_backoff_marker(c.env, "refused", "payload-invalid")
-            assert stat.S_IMODE(c.marker.stat().st_mode) == 0o600, _marker
-            c.marker.chmod(0o644)
+        real_open = fsnap.os.open
+        scratch_root = c.marker.parent / "payload-src"
+        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        reasons = ("payload-invalid", "hub-refused")
+        for index, reason in enumerate(reasons):
+            scratch_opens = []
+            final_opens = []
+
+            def observe_open(path, flags, mode=0o777, **kwargs):
+                if isinstance(path, (str, os.PathLike)):
+                    opened = Path(path)
+                    if opened == c.marker:
+                        final_opens.append(opened)
+                    if (opened.name == c.marker.name
+                            and opened.parent.parent == scratch_root
+                            and flags == create_flags):
+                        scratch_opens.append((opened, mode))
+                return real_open(path, flags, mode, **kwargs)
+
+            with mock.patch.object(fsnap.os, "open", new=observe_open):
+                assert fsnap._write_backoff_marker(c.env, "refused", reason) is True
+            assert not final_opens, "the marker must be published by replacement"
+            assert len(scratch_opens) == 1, "expected exactly one marker scratch open"
+            scratch, requested_mode = scratch_opens[0]
+            assert requested_mode == 0o600, "marker scratch mode must be 0600"
+            marker = json.loads(c.marker.read_text(encoding="utf-8"))
+            assert marker["reason"] == reason, "published marker reason differs"
+            assert not scratch.exists(), "published scratch marker remains"
+
+            # Windows does not expose POSIX ownership bits in stat().
+            if os.name != "nt":
+                assert stat.S_IMODE(c.marker.stat().st_mode) == 0o600, reason
+                if index == 0:
+                    c.marker.chmod(0o644)
 
 
 def test_marker_reason_is_optional():
