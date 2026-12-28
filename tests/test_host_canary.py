@@ -9,6 +9,7 @@ Runs standalone: python tests/test_host_canary.py
 """
 import atexit
 from contextlib import contextmanager
+import errno
 import importlib.util
 import json
 import os
@@ -1645,6 +1646,82 @@ class CanaryHelperUnitTest(unittest.TestCase):
             finally:
                 if os.path.lexists(junction):
                     os.rmdir(junction)
+
+    def test_inventory_directory_errors_do_not_produce_partial_results(self):
+        mod = self._load()
+        root = self._data_dir("inventory-scan")
+        nested = root / "nested"
+        nested.mkdir(parents=True)
+        (nested / "child").write_text("child", encoding="utf-8")
+        scan = os.scandir
+
+        def open_with_failure(target, error):
+            def open_directory(path):
+                if Path(path) == target:
+                    raise error
+                return scan(path)
+            return unittest.mock.patch.object(os, "scandir", new=open_directory)
+
+        for target in (root, nested):
+            for error in (PermissionError(errno.EACCES, "injected refusal"),
+                          OSError(errno.EIO, "injected scan error")):
+                with self.subTest(target=target.name, error=error), open_with_failure(target, error):
+                    with self.assertRaises(type(error)) as caught:
+                        mod.snapshot_root(root)
+                    self.assertIs(caught.exception, error)
+
+        with open_with_failure(nested, FileNotFoundError("vanished directory")):
+            self.assertEqual(mod.snapshot_root(root), [])
+        self.assertEqual(mod.snapshot_root(root / "absent"), [])
+
+        for error in (OSError(errno.EIO, "injected iteration error"),
+                      FileNotFoundError("directory disappeared during enumeration")):
+            @contextmanager
+            def open_with_iteration_failure(path):
+                with scan(path) as rows:
+                    def partial_rows():
+                        yield next(rows)
+                        raise error
+                    yield partial_rows() if Path(path) == nested else rows
+
+            with self.subTest(error=error), unittest.mock.patch.object(
+                    os, "scandir", new=open_with_iteration_failure):
+                with self.assertRaises(type(error)) as caught:
+                    mod.snapshot_root(root)
+                self.assertIs(caught.exception, error)
+
+    def test_inventory_entry_errors_do_not_produce_partial_results(self):
+        mod = self._load()
+        root = self._data_dir("inventory-entry-errors")
+        file_path = root / "sample"
+        file_path.write_text("sample", encoding="utf-8")
+        denial = PermissionError(errno.EACCES, "injected entry refusal")
+
+        with unittest.mock.patch.object(Path, "read_bytes", side_effect=denial):
+            with self.assertRaises(PermissionError) as caught:
+                mod.snapshot_root(root)
+            self.assertIs(caught.exception, denial)
+
+        metadata = unittest.mock.Mock(side_effect=denial)
+        fake_entry = types.SimpleNamespace(path=str(file_path), stat=metadata)
+
+        @contextmanager
+        def one_entry(path):
+            self.assertEqual(Path(path), root)
+            yield iter([fake_entry])
+
+        with unittest.mock.patch.object(os, "scandir", new=one_entry):
+            with self.assertRaises(PermissionError) as caught:
+                mod.snapshot_root(root)
+            self.assertIs(caught.exception, denial)
+            metadata.assert_called_once_with(follow_symlinks=False)
+
+            metadata.side_effect = None
+            metadata.return_value = types.SimpleNamespace(st_mode=mod.stat.S_IFLNK)
+            with unittest.mock.patch.object(os, "readlink", side_effect=denial):
+                with self.assertRaises(PermissionError) as caught:
+                    mod.snapshot_root(root)
+                self.assertIs(caught.exception, denial)
 
     def test_ids_grounding_is_field_scoped(self):
         """F-001: the seeded row must ground ONLY via the ids=[...] field —

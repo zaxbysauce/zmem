@@ -936,11 +936,14 @@ def snapshot_root(root):
     """Sorted inventory of one isolation root (POSIX-relative paths)."""
     root = Path(root)
     entries = []
-    if not root.exists():
-        return entries
+
     def walk(directory):
-        with os.scandir(directory) as children:
-            for child in children:
+        try:
+            children = os.scandir(directory)
+        except FileNotFoundError:
+            return False
+        with children as iterator:
+            for child in iterator:
                 path = Path(child.path)
                 rel = path.relative_to(root).as_posix()
                 try:
@@ -949,21 +952,19 @@ def snapshot_root(root):
                         getattr(metadata, "st_reparse_tag", None)
                         == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1))
                     if is_link:
-                        try:
-                            target = os.readlink(path)
-                        except OSError:
-                            target = ""
-                        entries.append({"path": rel, "kind": "symlink", "target": target})
+                        entry = {"path": rel, "kind": "symlink", "target": os.readlink(path)}
                     elif stat.S_ISDIR(metadata.st_mode):
-                        entries.append({"path": rel, "kind": "directory"})
-                        walk(path)
+                        entry = {"path": rel, "kind": "directory"}
                     else:
                         digest = hashlib.sha256(path.read_bytes()).hexdigest()
                         size = path.stat().st_size
-                        entries.append({"path": rel, "kind": "file",
-                                        "size": size, "sha256": digest})
-                except OSError:
+                        entry = {"path": rel, "kind": "file", "size": size, "sha256": digest}
+                except FileNotFoundError:
                     continue
+                if entry["kind"] == "directory" and not walk(path):
+                    continue
+                entries.append(entry)
+        return True
 
     walk(root)
     entries.sort(key=lambda e: e["path"])
