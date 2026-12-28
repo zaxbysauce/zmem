@@ -338,12 +338,17 @@ def _discard_stale_expiries(journal: Path, ids: set[str], max_bytes: int) -> Non
     """Remove expiry records superseded by terminal outcomes under the queue lock."""
     if not ids:
         return
+    try:
+        journal.stat()
+    except FileNotFoundError:
+        return
     journal.with_name(journal.name + ".tmp.rewrite").unlink(missing_ok=True)
     rows, torn = _read_file(journal, max_bytes=max_bytes)
     kept = [row for row in rows
             if not isinstance(row.get("op_id"), str) or row["op_id"] not in ids]
-    if len(kept) != len(rows):
-        _write_entries(journal, kept, torn, max_bytes=max_bytes, strict_sync=True)
+    # A previous replace can be visible even if its parent sync failed.
+    # Re-establish durability before releasing terminal custody on retry.
+    _write_entries(journal, kept, torn, max_bytes=max_bytes, strict_sync=True)
 
 
 def _partition_by_age(entries: list[dict[str, Any]], max_age_days: float

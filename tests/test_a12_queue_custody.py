@@ -228,6 +228,56 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         self.assertIn(current["op_id"], {
             row["op_id"] for row in opqueue.pending("local", self.env)})
 
+    def test_terminal_prune_retries_a_visible_journal_removal(self):
+        recovered = self.enqueue("will be delivered")
+        journal = opqueue.expired_journal_path("local", self.env)
+        journal.write_text(json.dumps({**recovered, "status": "expired"}) + "\n",
+                           encoding="utf-8")
+        opqueue.mark_receipts("local", [{
+            "op_id": recovered["op_id"], "status": "committed",
+        }], self.env)
+        self.age_rows({recovered["op_id"]})
+        before = self.queue.read_bytes()
+        native_parent_sync = opqueue._sync_parent_directory
+
+        def fail_journal_parent(path):
+            if path == journal:
+                raise OSError("synthetic removal directory sync failure")
+            native_parent_sync(path)
+
+        with mock.patch.object(opqueue, "_sync_parent_directory",
+                               side_effect=fail_journal_parent):
+            with self.assertRaisesRegex(OSError, "removal directory sync"):
+                self.enqueue("terminal prune cannot settle")
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertEqual(opqueue.read_journal(journal, self.env), [])
+
+        with mock.patch.object(opqueue.os, "replace", wraps=os.replace) as replace:
+            self.enqueue("terminal prune now durable")
+        self.assertEqual([call.args[1] for call in replace.call_args_list],
+                         [journal, self.queue])
+        self.assertEqual(opqueue.expired_total("local", self.env), 0)
+
+    def test_late_receipt_retries_a_visible_journal_removal(self):
+        expired = self.enqueue("will be sent before prune")
+        self.age_rows({expired["op_id"]})
+        self.enqueue("prune while an ordinary delivery is in flight")
+        journal = opqueue.expired_journal_path("local", self.env)
+        receipt = {"op_id": expired["op_id"], "status": "committed"}
+        before = self.queue.read_bytes()
+
+        with mock.patch.object(opqueue, "_sync_parent_directory",
+                               side_effect=OSError("synthetic late receipt sync failure")):
+            with self.assertRaisesRegex(OSError, "late receipt sync"):
+                opqueue.mark_receipts("local", [receipt], self.env)
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertEqual(opqueue.read_journal(journal, self.env), [])
+
+        with mock.patch.object(opqueue.os, "replace", wraps=os.replace) as replace:
+            opqueue.mark_receipts("local", [receipt], self.env)
+        self.assertEqual([call.args[1] for call in replace.call_args_list], [journal])
+        self.assertEqual(opqueue.expired_total("local", self.env), 0)
+
     def test_broker_noop_expired_cutoff_and_safe_expiry_logs(self):
         logs = []
         with (
