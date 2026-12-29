@@ -77,25 +77,25 @@ def _env_data_dir_checked(varname: str, value: str) -> Path:
     return p
 
 
-def resolve_store_path() -> Path:
-    """Resolve the store.sqlite path. See module docstring for the priority chain."""
-    explicit = _env("ZMEM_STORE")
+def configured_data_dir(env=None) -> Path | None:
+    """Return the configured directory limb, if one was selected."""
+    get = _env if env is None else env.get
+    for varname in ("ZMEM_DATA", "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA"):
+        value = get(varname)
+        if value:
+            return _env_data_dir_checked(varname, value)
+    return None
+
+
+def resolve_store_path(env=None) -> Path:
+    """Resolve the store path using the caller's configuration."""
+    get = _env if env is None else env.get
+    explicit = get("ZMEM_STORE")
     if explicit:
         return Path(explicit).expanduser()
-
-    zmem_data = _env("ZMEM_DATA")
-    if zmem_data:
-        return _env_data_dir_checked("ZMEM_DATA", zmem_data) / "store.sqlite"
-
-    claude_data = _env("CLAUDE_PLUGIN_DATA")
-    if claude_data:
-        return (_env_data_dir_checked("CLAUDE_PLUGIN_DATA", claude_data)
-                / "store.sqlite")
-
-    zcode_data = _env("ZCODE_PLUGIN_DATA")
-    if zcode_data:
-        return (_env_data_dir_checked("ZCODE_PLUGIN_DATA", zcode_data)
-                / "store.sqlite")
+    data_dir = configured_data_dir(env)
+    if data_dir is not None:
+        return data_dir / "store.sqlite"
 
     home = Path(os.path.expanduser("~"))
     zmem_default = home / ".zmem" / "store.sqlite"

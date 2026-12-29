@@ -211,14 +211,12 @@ def _delegation_prompt(payload: Mapping[str, Any]) -> str:
 
 
 def _data_dir() -> Path:
-    """The broker's data directory: the SAME data-dir limb opqueue.queue_dir
-    applies to the queue/journal home (ZMEM_DATA > CLAUDE_PLUGIN_DATA >
-    ZCODE_PLUGIN_DATA), with the resolved store path's parent as the
-    FALLBACK (issue #703 alignment: a ZMEM_STORE co-set with a data limb at
-    a different path keeps the broker log beside the queue it diagnoses
-    instead of splitting the diagnostics across two directories)."""
-    from fleet import opqueue  # noqa: PLC0415 - lazy sibling reuse
-    return opqueue.queue_dir().parent
+    """The broker core cache and log directory: the configured data-dir limb
+    first, then the selected store's parent. Queue custody has its own
+    store-scoped resolver and must not relocate these broker artifacts."""
+    import host  # noqa: PLC0415 - lazy sibling reuse
+    configured = host.configured_data_dir()
+    return configured if configured is not None else host.resolve_store_path().parent
 
 
 def _log_record(record: dict[str, Any]) -> None:
@@ -309,36 +307,67 @@ def pending_overlay(principal: str, env=None) -> str:
 
 def _flush_queue(http: transport.McpHttp, env: Mapping[str, str],
                  started: float) -> None:
-    """Fire-and-forget op-queue flush under the REMAINING deadline; broker-log
-    lines carry reason + op count only, never op content."""
+    """Fire-and-forget op-queue flush under the caller's monotonic cutoff.
+    Broker-log lines carry bounded reasons and numeric queue diagnostics only."""
+    opqueue = None
+
+    def expiry_value(result: Any = None) -> int | None:
+        if isinstance(result, dict) and "expired_total" in result:
+            value = result["expired_total"]
+            return value if type(value) is int and value >= 0 else None
+        if opqueue is None:
+            return None
+        try:
+            value = opqueue.expired_total("local", env)
+        except Exception:  # noqa: BLE001 - unknown is a safe diagnostic
+            return None
+        return value if type(value) is int and value >= 0 else None
+
+    def log_result(reason: str, pending_count: int, total: int | None) -> None:
+        record: dict[str, Any] = {
+            "ts": int(time.time()), "event": "opqueue-flush",
+            "reason": reason, "pending": pending_count,
+            "elapsed_ms": int((time.monotonic() - started) * 1000.0),
+            "expired_total": total if total is not None else "unknown",
+        }
+        _log_record(record)
+
     try:
-        from fleet import opqueue  # noqa: PLC0415 - lazy import
+        from fleet import opqueue as _opqueue  # noqa: PLC0415 - lazy import
+        opqueue = _opqueue
+        cutoff = started + transport.resolve_deadline_s(env)
         remaining_ms = _remaining_ms(started, env)
-        if remaining_ms <= 0:
+        if remaining_ms <= 0 or time.monotonic() >= cutoff:
             return
         rows = opqueue.pending("local", env)
         if not rows:
+            if expiry_value() is None:
+                log_result("expiry-unknown", 0, None)
             return
-        result = opqueue.flush("local", http, env,
-                               deadline_ms=remaining_ms)
-        if isinstance(result, dict) and result.get("ok") is not True:
-            # The hub's refusal shapes carry `error` (not `reason`) — log
-            # whichever is present so a stuck queue is diagnosable.
-            reason = str(result.get("error") or result.get("reason")
-                         or "flush-failed")[:80]
-            _log_record({
-                "ts": int(time.time()), "event": "opqueue-flush",
-                "reason": reason,
-                "pending": len(rows),
-                "elapsed_ms": int((time.monotonic() - started) * 1000.0),
-            })
+        result = opqueue.flush(
+            "local", http, env, deadline_ms=remaining_ms,
+            absolute_deadline=cutoff)
+        total = expiry_value(result)
+        failed = isinstance(result, dict) and result.get("ok") is not True
+        if failed:
+            reason = result.get("error") or result.get("reason")
+            if reason not in ("hub-unreachable", "deadline", "store_failure",
+                              "namespace_not_allowed", "principal_map_unavailable",
+                              "dependency_replay_unavailable", "dependency_replay_too_large"):
+                reason = "flush-failed"
+            log_result(reason, len(rows), total)
+        elif total is None or (isinstance(result, dict) and total > 0):
+            log_result("expiry-unknown" if total is None else "expired",
+                       len(rows), total)
     except Exception as exc:  # noqa: BLE001 - fire-and-forget
-        _log_record({
+        total = expiry_value()
+        record = {
             "ts": int(time.time()), "event": "opqueue-flush",
-            "reason": "flush-error",
-            "detail": type(exc).__name__,
+            "reason": "flush-error", "detail": type(exc).__name__,
             "elapsed_ms": int((time.monotonic() - started) * 1000.0),
-        })
+            "expired_total": total if total is not None else "unknown",
+        }
+        _log_record(record)
 
 
 def _fail_open(event: str, reason: str, detail: str,
@@ -696,11 +725,11 @@ def _handle_stop(http: transport.McpHttp, env: Mapping[str, str], event: str,
 # --- Tier 0 (hub-owned core.md) ----------------------------------------
 
 def _tier0_cache_paths() -> tuple[Path, Path]:
-    # Under the resolved data dir (_data_dir: the opqueue data-dir limb
-    # ZMEM_DATA > plugin data, store parent as the fallback — issue #703
-    # alignment), NOT Path.home() — a reconfigured box would otherwise
-    # keep the cache outside its configured store and share it across
-    # distinct stores.
+    # Under the broker data dir (_data_dir: configured data-dir limb,
+    # selected store parent as fallback), NOT Path.home() — a reconfigured
+    # box would otherwise keep the cache outside its configured store and
+    # share it across distinct stores. This remains independent of opqueue
+    # custody directories.
     return _data_dir() / "broker" / "core.md", \
         _data_dir() / "broker" / "core.md.revision"
 

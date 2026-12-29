@@ -113,7 +113,8 @@ class Client:
     """The CLI in remote mode, against a hub that gives one fixed answer."""
 
     def __init__(self, root, hello, *, observe_cache_modes=False):
-        root = Path(root)
+        # Observe the canonical cache paths used by queue custody.
+        root = Path(root).resolve(strict=True)
         self.cache_mode_log = root / "cache-modes.jsonl" if observe_cache_modes else None
         package = root / "fake-sdk" / "mcp"
         (package / "client").mkdir(parents=True)

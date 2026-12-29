@@ -1,50 +1,20 @@
-"""Durable typed operation queue — the client half (issue #288, T PR 9).
+"""Durable client operation queue and its per-principal loss journals.
 
-Append-only JSONL under the queue directory of the CALLER'S env —
-``<data dir>/queue/ops-<principal>.jsonl`` where the data dir follows the
-env's directory limb (ZMEM_DATA, then the plugin-data vars, read from the
-``env`` PARAMETER, never ambient ``os.environ``) and falls back to the
-store parent only when no directory limb is set (so a ZMEM_STORE-only
-setup keeps the queue beside the store):
-entries are redacted BEFORE they touch disk (every string arg is run
-through ``redact_training_text`` — secrets AND emails AND paths; only the
-namespace and a plain session ID keep their form, see ``_redact_args``), ASCII-
-escaped on write and split on ``\\n`` on read (a U+2028/U+2029 in content
-can never tear the journal the way ``splitlines`` would), bounded by a
-PROJECTED size check and an age bound with LOUD refusal on overflow
-(``QueueOverflowError`` — the caller relies on the write landing; never a
-silent drop), and carry a monotonic per-principal ``client_seq``.
-Enqueue and the read-modify-write rewrites hold an inter-process lock so
-a concurrent broker flush cannot destroy a concurrent hook append, and a
-torn tail (crash mid-append) is tolerated on read, never fused by the
-next append, and preserved across rewrites. ``pending``/``mark_receipts``
-give the broker read-your-writes; ``flush`` sends the pending batch to
-the hub's ``apply_ops`` tool in 256-op chunks (the hub's batch limit)
-under the caller's REMAINING deadline.
+The selected default store keeps its historical sibling queue. Custom store
+filenames have independent queues so sharing a data directory does not share
+pending operations or loss evidence.
 
-Expiry is LOUD, never a silent drop (issue #703): the age prune records
-every aged PENDING row in a per-principal journal
-(``ops-<principal>.expired.jsonl``, same directory) — the fsynced,
-op_id-deduplicated append is durable BEFORE the queue rewrite removes
-the rows, all under the queue lock, so a crash that preserves the
-removal cannot lose the expiry evidence. Aged NON-pending rows
-(committed/rejected history) are dropped WITHOUT expiry
-reclassification: terminal history has no local retention promise (the
-hub's applied-ops ledger holds the authoritative receipts). A journal
-append that would exceed ``_max_bytes`` raises ``QueueOverflowError``
-BEFORE the queue rewrite (loud refusal — the only failing bound on the
-prune path), and a journal-file fsync failure refuses the enqueue with
-the queue unchanged. Rows that crossed the crash boundary between the
-journal fsync and the queue rewrite are STAGED (journalled but still
-pending): the next enqueue re-expires them WITHOUT duplicating journal
-rows, and the expired counts (``flush``'s ``expired_total`` and the
-doctor's ``expired``) subtract rows whose op_id is still pending —
-staged rows are recoverable, not lost.
+Queue mutations use an inter-process lock. Records are redacted before they
+reach disk and JSONL writes have projected byte limits. Readers can resume
+after a torn record. Staged expiry and refusal records are written before the
+queue is replaced. A retry rewrites previously staged evidence durably before
+it can prune, and a terminal receipt resolves any staged expiry for that op.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -62,7 +32,8 @@ _PENDING_LIMIT = 5
 _LINE_CAP = 200
 # The hub refuses any batch over 256 ops (mcp_server apply_ops) — the
 # flush chunks to that limit so a large backlog drains instead of wedging.
-_FLUSH_CHUNK = 256
+FLUSH_CHUNK = 256
+REFUSAL_STATUSES = ("rejected", "blocked")
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
 NAMESPACE_REFUSAL = ("the namespace looks like a credential; nothing was "
                      "queued. Give another namespace, for example with "
@@ -83,59 +54,57 @@ def _source(env=None):
     return os.environ if env is None else env
 
 
-def queue_dir(env=None) -> Path:
-    # Self-healing path bootstrap: a caller may have removed SCRIPTS_DIR
-    # from sys.path after importing this module (the loader discipline in
-    # the t-series tests does exactly that), and host.py lives there.
+def _host_config():
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
-    import host  # noqa: PLC0415 - lazy: resolves the pinned store parent
-    source = _source(env)
-    # Sync ONLY the vars host.resolve_store_path actually reads, and CLEAR
-    # the lower-precedence ones the caller's env leaves unset — syncing
-    # ZMEM_HOME (which host never reads) or leaving ambient
-    # CLAUDE_PLUGIN_DATA/ZCODE_PLUGIN_DATA in place makes a pinned env
-    # resolve into the real user profile instead of the sandbox.
-    keys = ("ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA",
-            "ZCODE_PLUGIN_DATA")
-    saved = None
-    if env is not None:
-        saved = {k: os.environ.get(k) for k in keys}
-        for k in keys:
-            if source.get(k) is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = source[k]
-    try:
-        # The queue directory follows the ENV'S DATA-DIR limb, read from
-        # the env PARAMETER (never ambient os.environ): a pinned ZMEM_DATA
-        # is the queue's home even when ZMEM_STORE also names a store file
-        # — two stores whose files share one parent directory must not
-        # share one queue/journal (the #703 zero-expiry-control defect:
-        # a store-parent-only resolution made the second fixture's
-        # expired_total read the FIRST fixture's journal). host's
-        # resolve_store_path gives ZMEM_STORE absolute precedence, so it
-        # cannot serve this rule; it stays as the FALLBACK so a
-        # ZMEM_STORE-only setup keeps the queue beside the store
-        # (unchanged behavior). The directory limbs share host's file-shape
-        # kind check (issue #291): a dir var naming an existing FILE is
-        # refused, never silently composed into <file>/queue.
-        base = None
-        for var in ("ZMEM_DATA", "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA"):
-            raw = source.get(var)
-            if raw:
-                base = host._env_data_dir_checked(var, raw)
-                break
-        if base is None:
-            base = Path(host.resolve_store_path()).expanduser().parent
-    finally:
-        if saved is not None:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-    return base / QUEUE_DIR_NAME
+    import host
+    return host
+
+
+def _store_queue_dir(store: Path) -> Path:
+    base = store.parent / QUEUE_DIR_NAME
+    filename = os.path.normcase(store.name)
+    if filename == "store.sqlite":
+        return base
+    # The containing directory already scopes the identity. Keying only the
+    # resolved filename keeps a store and its queue together on relocation.
+    identity = filename.encode("utf-8", errors="surrogatepass")
+    return base / "stores" / hashlib.sha256(identity).hexdigest()
+
+
+def queue_dir(env=None) -> Path:
+    """Resolve custody by the selected store, without modifying the environment."""
+    store = _host_config().resolve_store_path(env).resolve()
+    return _store_queue_dir(store)
+
+
+def queue_directory_hints(env=None) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return legacy and ambiguous queue locations for read-only diagnosis."""
+    host = _host_config()
+    selected = host.resolve_store_path(env)
+    active = _store_queue_dir(selected.resolve()).resolve()
+    paths = [selected.parent / QUEUE_DIR_NAME]
+    data_dir = host.configured_data_dir(env)
+    if data_dir is not None:
+        paths.append(data_dir / QUEUE_DIR_NAME)
+    candidates = {}
+    sibling_queues = set()
+    for path in paths:
+        candidate = path.resolve()
+        if candidate != active:
+            candidates[candidate] = None
+        sibling = path.parent / "store.sqlite"
+        if sibling.is_file():
+            sibling_queues.add(_store_queue_dir(sibling.resolve()).resolve())
+    legacy = tuple(path for path in candidates if path not in sibling_queues)
+    ambiguous = tuple(path for path in candidates if path in sibling_queues)
+    return legacy, ambiguous
+
+
+def legacy_queue_dirs(env=None) -> tuple[Path, ...]:
+    """Return only the earlier locations without a known active sibling."""
+    legacy, _ = queue_directory_hints(env)
+    return legacy
 
 
 def queue_path(principal: str, env=None) -> Path:
@@ -143,13 +112,18 @@ def queue_path(principal: str, env=None) -> Path:
     return queue_dir(env) / f"ops-{safe or 'local'}.jsonl"
 
 
-def _max_bytes(env=None) -> int:
-    raw = _source(env).get("ZMEM_OPQUEUE_MAX_BYTES", "").strip()
+def _max_bytes(env=None, key: str = "ZMEM_OPQUEUE_MAX_BYTES",
+               default: int = _DEFAULT_MAX_BYTES) -> int:
+    raw = _source(env).get(key, "").strip()
     try:
         value = int(raw)
-        return value if value > 0 else _DEFAULT_MAX_BYTES
+        return value if value > 0 else default
     except ValueError:
-        return _DEFAULT_MAX_BYTES
+        return default
+
+
+def _refused_max_bytes(env=None) -> int:
+    return _max_bytes(env, "ZMEM_OPQUEUE_REFUSED_MAX_BYTES", _max_bytes(env))
 
 
 def _max_age_days(env=None) -> float:
@@ -200,15 +174,25 @@ def _queue_lock(path: Path):
         handle.close()
 
 
-def _read_file(path: Path) -> tuple[list[dict[str, Any]], str]:
-    """Read the queue as (entries, torn_tail): well-formed lines parse as
-    entries; a torn line (crash mid-append) is skipped and its RAW text
-    carried as the tail so a rewrite preserves it — but the walk RESYNCS
-    on the next newline, so one torn record never masks (and a rewrite
-    never deletes) the intact entries after it."""
+def _read_file(path: Path, *, max_bytes: int | None = None,
+               strict: bool = False) -> tuple[list[dict[str, Any]], str]:
+    """Read intact JSONL rows and carry torn lines through any rewrite."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        if max_bytes is None:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        else:
+            with path.open("rb") as handle:
+                size = os.fstat(handle.fileno()).st_size
+                _check_queue_size(path, size, max_bytes)
+                raw = handle.read(size + 1)
+                if len(raw) != size:
+                    raise OSError(f"{path.name} changed during journal read")
+            text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    except FileNotFoundError:
+        return [], ""
     except OSError:
+        if strict or max_bytes is not None:
+            raise
         return [], ""
     entries: list[dict[str, Any]] = []
     torn_parts: list[str] = []
@@ -240,13 +224,15 @@ def _sync_parent_directory(path: Path) -> None:
 
 
 def _write_entries(path: Path, entries: list[dict[str, Any]],
-                   torn_tail: str = "", *, max_bytes: int | None = None) -> None:
+                   torn_tail: str = "", *, max_bytes: int | None = None,
+                   strict_sync: bool = False) -> None:
     body = "".join(json.dumps(e, ensure_ascii=True) + "\n" for e in entries)
     if torn_tail:
         body += ("" if torn_tail.startswith("\n") else "\n") + torn_tail
     if max_bytes is not None:
         _check_queue_size(path, len(body.replace("\n", os.linesep).encode("utf-8")), max_bytes)
-    tmp = path.with_name(path.name + ".tmp." + uuid.uuid4().hex[:8])
+    suffix = ".tmp.rewrite" if strict_sync else ".tmp." + uuid.uuid4().hex[:8]
+    tmp = path.with_name(path.name + suffix)
     try:
         with tmp.open("w", encoding="utf-8") as handle:
             handle.write(body)
@@ -254,7 +240,9 @@ def _write_entries(path: Path, entries: list[dict[str, Any]],
             os.fsync(handle.fileno())
         _harden(tmp)
         os.replace(tmp, path)
-        if max_bytes is not None:
+        if strict_sync:
+            _sync_parent_directory(path)
+        elif max_bytes is not None:
             try:
                 _sync_parent_directory(path)
             except OSError as exc:
@@ -275,105 +263,131 @@ def _check_queue_size(path: Path, projected_bytes: int, max_bytes: int) -> None:
 
 
 def expired_journal_path(principal: str, env=None) -> Path:
-    """The per-principal expired journal (issue #703): one durable row per
-    expiry, deduplicated by op_id — ``ops-<principal>.expired.jsonl`` in
-    the queue directory, sibling of the queue file."""
-    path = queue_path(principal, env)
-    return path.with_name(path.name.replace(".jsonl", ".expired.jsonl"))
+    return queue_path(principal, env).with_suffix(".expired.jsonl")
 
 
-def _expired_total(principal: str, env=None,
-                   pending_ids: Optional[set] = None) -> int:
-    """Count the durable expiries the queue no longer holds: journal rows
-    whose op_id is NOT still pending. STAGED rows (journalled but still
-    pending after a crash between the journal fsync and the queue rewrite)
-    are EXCLUDED — they are recoverable, not lost.
-
-    ``pending_ids`` pins the pending set the caller observed BEFORE its
-    receipt marking: a flush that commits a staged row has RECOVERED it,
-    so the report is computed against the pre-flush pending state, never
-    the post-marking state."""
-    rows = _read_entries(expired_journal_path(principal, env))
-    if not rows:
-        return 0
-    if pending_ids is None:
-        pending_ids = {e.get("op_id") for e in pending(principal, env)}
-    return sum(1 for row in rows if row.get("op_id") not in pending_ids)
+def refused_journal_path(principal: str, env=None) -> Path:
+    return queue_path(principal, env).with_suffix(".refused.jsonl")
 
 
-def _append_expired_journal(journal: Path,
-                            expired_rows: list[dict[str, Any]],
-                            max_bytes: int) -> None:
-    """Append the expired pending rows to the journal DURABLY: fsynced,
-    deduplicated by op_id (rows already journalled are skipped — a retry
-    after a crash boundary never duplicates), and torn-tail safe exactly
-    like the queue. The append happens BEFORE the queue rewrite, so a
-    journal overflow (projected size over ``max_bytes`` →
-    ``QueueOverflowError``) or a journal fsync failure refuses the enqueue
-    loudly with the queue unchanged — durable removal requires durable
-    expiry evidence."""
-    if not expired_rows:
-        return
-    journalled = {row.get("op_id") for row in _read_entries(journal)}
-    fresh: list[dict[str, Any]] = []
-    for entry in expired_rows:
-        op_id = entry.get("op_id")
-        if op_id in journalled:
-            continue
-        record = dict(entry)
-        record["status"] = "expired"
-        record["expired_at"] = time.time()
-        fresh.append(record)
-        journalled.add(op_id)
-    if not fresh:
-        return
-    body = "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in fresh)
+def read_journal(path: Path, env=None) -> list[dict[str, Any]]:
+    """Read an entire loss journal within its bound, or report incomplete I/O."""
+    limit = (_refused_max_bytes(env) if path.name.endswith(".refused.jsonl")
+             else _max_bytes(env))
+    return _read_file(path, max_bytes=limit)[0]
+
+
+def expired_total(principal: str, env=None,
+                  queue_ids: set[str] | None = None) -> int | None:
+    """Count only journal rows with no matching queue row, or report unknown."""
     try:
-        size_before = journal.stat().st_size
-    except OSError:
-        size_before = 0
-    _check_queue_size(journal, size_before + len(body.encode("utf-8")),
-                      max_bytes)
-    journal.parent.mkdir(parents=True, exist_ok=True)
-    with journal.open("a", encoding="utf-8") as handle:
-        # Torn-tail fusion guard (the queue's rule): a journal whose last
-        # byte is not \n gets a separator newline first — the crash
-        # fragment keeps its own unchanged line and the appended expiry
-        # stays a separate parseable JSON row.
-        if size_before > 0:
-            with journal.open("rb") as probe:
+        if queue_ids is None:
+            entries, _ = _read_file(queue_path(principal, env), strict=True)
+            queue_ids = _entry_ids(entries)
+        rows = read_journal(expired_journal_path(principal, env), env)
+    except (OSError, QueueOverflowError):
+        return None
+    return len(_entry_ids(rows) - queue_ids)
+
+
+def _entry_ids(rows: list[dict[str, Any]]) -> set[str]:
+    return {row["op_id"] for row in rows if isinstance(row.get("op_id"), str)}
+
+
+def refusal_metadata(entry: Mapping[str, Any]) -> dict[str, str]:
+    """Return operational identifiers without retaining arbitrary error text."""
+    op = entry.get("op")
+    if op not in ("add", "capture", "update", "supersede", "invalidate"):
+        op = "op"
+    receipt = entry.get("receipt")
+    error = receipt.get("error") if isinstance(receipt, Mapping) else entry.get("error")
+    if error not in ("namespace_not_allowed", NAMESPACE_SECRET_LIKE,
+                     "capability_denied", "dependency_not_committed",
+                     "vector_preparation_retry", "invalid_operation",
+                     "principal_map_unavailable"):
+        error = "operation_rejected"
+    return {"op": op, "error": error}
+
+
+def _append_loss_journal(journal: Path, records: list[dict[str, Any]],
+                         max_bytes: int) -> None:
+    """Commit requested evidence before a queue mutation can discard its rows."""
+    if not records:
+        return
+    journal.with_name(journal.name + ".tmp.rewrite").unlink(missing_ok=True)
+    existing, torn = _read_file(journal, max_bytes=max_bytes)
+    recorded = _entry_ids(existing)
+    retry = bool(recorded & _entry_ids(records))
+    fresh = []
+    for record in records:
+        op_id = record["op_id"]
+        if op_id not in recorded:
+            fresh.append(record)
+            recorded.add(op_id)
+    if retry:
+        # A visible append may have survived a failed writeback. Rewriting
+        # through a new synced file makes the evidence durable on retry.
+        _write_entries(journal, [*existing, *fresh], torn,
+                       max_bytes=max_bytes, strict_sync=True)
+        return
+
+    body = "".join(json.dumps(record, ensure_ascii=True) + "\n" for record in fresh)
+    try:
+        with journal.open("rb") as probe:
+            size = os.fstat(probe.fileno()).st_size
+            if size:
                 probe.seek(-1, os.SEEK_END)
                 if probe.read(1) != b"\n":
-                    handle.write("\n")
+                    body = "\n" + body
+    except FileNotFoundError:
+        size = 0
+    projected = size + len(body.replace("\n", os.linesep).encode("utf-8"))
+    _check_queue_size(journal, projected, max_bytes)
+    with journal.open("a", encoding="utf-8") as handle:
         handle.write(body)
         handle.flush()
         os.fsync(handle.fileno())
     _harden(journal)
+    _sync_parent_directory(journal)
 
 
-def _unexpired_entries(entries: list[dict[str, Any]], max_age_days: float
-                       ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Select the live entries and the expired PENDING rows separately
-    without modifying the queue.
+def _discard_stale_expiries(journal: Path, ids: set[str], max_bytes: int) -> None:
+    """Remove expiry records superseded by terminal outcomes under the queue lock."""
+    if not ids:
+        return
+    try:
+        journal.stat()
+    except FileNotFoundError:
+        return
+    journal.with_name(journal.name + ".tmp.rewrite").unlink(missing_ok=True)
+    rows, torn = _read_file(journal, max_bytes=max_bytes)
+    kept = [row for row in rows
+            if not isinstance(row.get("op_id"), str) or row["op_id"] not in ids]
+    # A previous replace can be visible even if its parent sync failed.
+    # Re-establish durability before releasing terminal custody on retry.
+    _write_entries(journal, kept, torn, max_bytes=max_bytes, strict_sync=True)
 
-    ONLY rows with ``status == "pending"`` older than the cutoff become
-    ``expired``; aged non-pending rows (committed/rejected history) are
-    dropped WITHOUT expiry reclassification — terminal history has no
-    local retention promise (the hub's applied-ops ledger holds the
-    authoritative receipts)."""
+
+def _partition_by_age(entries: list[dict[str, Any]], max_age_days: float
+                      ) -> tuple[list[dict[str, Any]], list[dict[str, Any]],
+                                 list[dict[str, Any]]]:
+    """Separate current rows and aged pending/terminal outcomes."""
     cutoff = time.time() - max_age_days * 86400.0
     kept: list[dict[str, Any]] = []
     expired: list[dict[str, Any]] = []
+    retired: list[dict[str, Any]] = []
     for entry in entries:
         try:
             ts = float(entry.get("enqueued_at", 0))
         except (TypeError, ValueError):
             ts = 0.0
-        if ts >= cutoff:
+        if ts >= cutoff or not isinstance(entry.get("op_id"), str):
             kept.append(entry)
         elif entry.get("status") == "pending":
             expired.append(entry)
-    return kept, expired
+        else:
+            retired.append(entry)
+    return kept, expired, retired
 
 
 def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -439,9 +453,8 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             env=None, dedup_key: Optional[str] = None,
             legacy_dedup_key: Optional[str] = None) -> dict[str, Any]:
     """Append one redacted op entry; returns the entry as queued plus the
-    additive ``expired_dropped`` key — the count of expired PENDING rows
-    pruned by THIS call (aged non-pending history is dropped silently,
-    never journalled).
+    additive ``expired_dropped`` count for aged pending rows pruned here.
+    Aged refusals retain separate, bounded operational evidence.
 
     ``dedup_key`` (issue #374 capture replay suppression): when a live
     entry already carries the same key the enqueue is a no-op that returns
@@ -465,13 +478,13 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
     with _queue_lock(path):
         # Preserve the pre-reap sequence high-water mark even if every prior
         # entry has expired, but never deduplicate against an expired entry.
-        prior_entries, torn_tail = _read_file(path)
+        prior_entries, torn_tail = _read_file(path, strict=True)
         seqs = [int(e.get("client_seq", 0)) for e in prior_entries
                 if isinstance(e.get("client_seq"), int)]
-        entries, expired_rows = _unexpired_entries(
+        entries, expired_rows, retired_rows = _partition_by_age(
             prior_entries, _max_age_days(env))
         live = [e for e in entries
-                if e.get("status") not in ("rejected", "blocked")]
+                if e.get("status") not in REFUSAL_STATUSES]
         if dedup_key:
             for e in live:
                 if e.get("dedup_key") == dedup_key:
@@ -509,19 +522,20 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         if dedup_key:
             entry["dedup_key"] = dedup_key
         max_bytes = _max_bytes(env)
-        if len(entries) != len(prior_entries):
-            # Issue #703: journal every expired PENDING row FIRST — the
-            # fsynced, op_id-deduplicated append must be durable BEFORE
-            # the queue rewrite (a crash that preserves the removal must
-            # not lose the expiry evidence). Journal overflow and journal
-            # fsync failures refuse the enqueue loudly with the queue
-            # unchanged; the staged rows left behind stay pending and the
-            # next enqueue re-expires them without journal duplicates.
-            # Aged NON-pending rows are dropped silently (no journaling).
-            _append_expired_journal(
-                expired_journal_path(principal, env), expired_rows, max_bytes)
-            # Commit pruning together with the new sequence. A refusal or a
-            # dedup return leaves the on-disk high-water mark intact.
+        if expired_rows or retired_rows:
+            now = time.time()
+            expiry_journal = expired_journal_path(principal, env)
+            # Preserve durable refusal custody before touching expiry evidence.
+            _append_loss_journal(refused_journal_path(principal, env), [
+                {"op_id": row["op_id"], "status": row["status"],
+                 "refused_at": now, **refusal_metadata(row)}
+                for row in retired_rows if row.get("status") in REFUSAL_STATUSES
+            ], _refused_max_bytes(env))
+            _append_loss_journal(expiry_journal, [
+                {**row, "status": "expired", "expired_at": now}
+                for row in expired_rows
+            ], max_bytes)
+            _discard_stale_expiries(expiry_journal, _entry_ids(retired_rows), max_bytes)
             _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)
             return {**entry, "expired_dropped": len(expired_rows)}
         size_before = path.stat().st_size if path.exists() else 0
@@ -558,9 +572,15 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
     rewrite; a torn tail is preserved, never deleted)."""
     path = queue_path(principal, env)
     with _queue_lock(path):
-        entries, torn = _read_file(path)
-        by_op = {r.get("op_id"): r for r in receipts
-                 if isinstance(r, Mapping)}
+        entries, torn = _read_file(path, strict=True)
+        by_op = {r["op_id"]: r for r in receipts
+                 if isinstance(r, Mapping) and isinstance(r.get("op_id"), str)}
+        queued_ids = _entry_ids(entries)
+        late_delivered = {op_id for op_id, receipt in by_op.items()
+                          if op_id not in queued_ids
+                          and receipt.get("status") in ("committed", "duplicate")}
+        _discard_stale_expiries(expired_journal_path(principal, env),
+                                late_delivered, _max_bytes(env))
         # A retryable vector failure must stay queued, along with blocked
         # descendants. Include the last receipt on still-pending entries so
         # the relationship survives separately receipted flush chunks.
@@ -607,9 +627,14 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
         _write_entries(path, entries, torn)
 
 
-def _collapse(text: str) -> str:
+def operation_preview(entry: Mapping[str, Any], limit: int = _LINE_CAP) -> str:
+    """Collapse the existing redacted live text to the caller's display limit."""
     import re
-    return re.sub(r"\s+", " ", str(text)).strip()[:_LINE_CAP]
+    args = entry.get("args")
+    if not isinstance(args, Mapping):
+        return ""
+    head = args.get("content") or args.get("reason") or ""
+    return re.sub(r"\s+", " ", str(head)).strip()[:limit]
 
 
 def render_pending(overlay_text: str, principal: str, env=None) -> str:
@@ -626,35 +651,17 @@ def render_pending(overlay_text: str, principal: str, env=None) -> str:
     lines = [overlay_text] if overlay_text else []
     lines.append("[PENDING] queued ops not yet confirmed by the hub:")
     for row in shown:
-        args = row.get("args") or {}
-        head = args.get("content") or args.get("reason") or ""
-        lines.append(f"[PENDING] {row.get('op', 'op')}: {_collapse(head)}")
+        lines.append(f"[PENDING] {row.get('op', 'op')}: {operation_preview(row)}")
     if hidden > 0:
         lines.append(f"+{hidden} more queued op(s) not shown")
     return "\n".join(lines)
 
 
-def _with_expired_total(principal: str, env,
-                        result: Optional[dict[str, Any]],
-                        flushed_ids: Optional[set] = None
-                        ) -> Optional[dict[str, Any]]:
-    """Return the flush result with the additive ``expired_total`` key
-    attached (issue #703, PC-4): the durable expiry count after the
-    staged-row exclusion, computed against the pending state the flush
-    OBSERVED (``flushed_ids``) — a staged row the flush commits has
-    recovered and must not be counted expired. ``None`` (nothing was
-    flushed) stays None — the additive key never reshapes the no-flush
-    return the broker reads.
-
-    The key rides a COPY: ``result`` is the hub transport's own answer,
-    whose fail-closed envelope (``{"ok": False, "reason":
-    "hub-unreachable"}``) is a pinned transport contract — mutating that
-    object in place would leak the additive key into every holder of the
-    same dict (the t14 reconnect probes observe the transport answer
-    verbatim)."""
+def _with_expired_total(principal: str, env, result: Optional[dict[str, Any]],
+                        queue_ids: set[str]) -> Optional[dict[str, Any]]:
+    """Copy a transport result before adding the locally observed loss total."""
     if isinstance(result, dict):
-        return {**result,
-                "expired_total": _expired_total(principal, env, flushed_ids)}
+        return {**result, "expired_total": expired_total(principal, env, queue_ids)}
     return result
 
 
@@ -679,11 +686,7 @@ def flush(principal: str, http, env=None,
     rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
         return None
-    # The staged-row exclusion is pinned to the pending state THIS flush
-    # observed: a staged row (journalled but still pending) whose op this
-    # flush commits has recovered — computing after the receipt marking
-    # would wrongly count it expired.
-    flushed_ids = {row.get("op_id") for row in rows}
+    queue_ids = _entry_ids(all_entries)
     result: Optional[dict[str, Any]] = None
     # A transiently failed child can outlive its committed parent in the
     # pending view. Replay the exact ancestor operations so the hub rebuilds
@@ -713,7 +716,7 @@ def flush(principal: str, http, env=None,
                             principal, env,
                             {"ok": False,
                              "error": "dependency_replay_unavailable"},
-                            flushed_ids)
+                            queue_ids)
                     seen.add(dependency)
                     ancestor = entries_by_id.get(dependency)
                     if ancestor is None or ancestor.get("status") not in (
@@ -722,7 +725,7 @@ def flush(principal: str, http, env=None,
                             principal, env,
                             {"ok": False,
                              "error": "dependency_replay_unavailable"},
-                            flushed_ids)
+                            queue_ids)
                     ancestors.append(ancestor)
                     # apply_ops checks the replay ledger before dependency
                     # resolution. Replaying the nearest committed ancestor
@@ -735,13 +738,13 @@ def flush(principal: str, http, env=None,
                 ancestors.reverse()
             additions = [entry for entry in [*ancestors, row]
                          if entry.get("op_id") not in included]
-            if len(chunk) + len(additions) > _FLUSH_CHUNK:
+            if len(chunk) + len(additions) > FLUSH_CHUNK:
                 if chunk:
                     break
                 return _with_expired_total(
                     principal, env,
                     {"ok": False, "error": "dependency_replay_too_large"},
-                    flushed_ids)
+                    queue_ids)
             for entry in additions:
                 chunk.append(entry)
                 included.add(entry.get("op_id"))
@@ -777,4 +780,4 @@ def flush(principal: str, http, env=None,
             mark_receipts(principal, result.get("receipts") or [], env)
         else:
             break
-    return _with_expired_total(principal, env, result, flushed_ids)
+    return _with_expired_total(principal, env, result, queue_ids)

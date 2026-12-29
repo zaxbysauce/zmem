@@ -478,6 +478,24 @@ def _prepare_mcp_client() -> None:
         pass
 
 
+def _report_expired_total(opqueue, env, result: Any) -> None:
+    """Write only a bounded expiry count/status to stderr; stdout stays the
+    hub or offline prefetch envelope."""
+    if isinstance(result, dict) and "expired_total" in result:
+        total = result["expired_total"]
+        if type(total) is not int or total < 0:
+            total = None
+    else:
+        try:
+            total = opqueue.expired_total("local", env)
+        except Exception:  # noqa: BLE001 - an unreadable journal is unknown
+            total = None
+    if type(total) is int and (total == 0 or not isinstance(result, dict)):
+        return
+    shown = str(total) if type(total) is int and total > 0 else "unknown"
+    print(f"[zmem] ops-flush expired_total={shown}", file=sys.stderr)
+
+
 def _route_prefetch(args: Any) -> None:
     """Remote prefetch (issue #374): forwarded = query, namespace,
     optional nondefault row and token bounds,
@@ -538,20 +556,28 @@ def _route_prefetch(args: Any) -> None:
     prepared = not preparation.is_alive()
     remaining_ms = int((deadline - time.monotonic()) * 1000)
     reconnect_result = None
+    flush_result = None
     if prepared and remaining_ms > 1:
         try:
             if deepseek:
                 reconnect_result = opqueue.flush(
                     "local", http, env=env, absolute_deadline=deadline)
+                flush_result = reconnect_result
             else:
-                opqueue.flush("local", http, env=env,
-                              deadline_ms=max(1, min(2000, remaining_ms // 4)))
+                flush_slice_ms = max(1, min(2000, remaining_ms // 4))
+                flush_cutoff = min(
+                    deadline, time.monotonic() + flush_slice_ms / 1000.0)
+                flush_result = opqueue.flush(
+                    "local", http, env=env,
+                    deadline_ms=flush_slice_ms,
+                    absolute_deadline=flush_cutoff)
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
-            pass
+            flush_result = {}  # Preserve reporting for a failed attempt.
+        _report_expired_total(opqueue, env, flush_result)
     try:
         if not prepared:
             raise TimeoutError("MCP client preparation did not finish")
-        if isinstance(reconnect_result, dict):
+        if deepseek and isinstance(reconnect_result, dict):
             if reconnect_result.get("reason") == "hub-unreachable":
                 raise TimeoutError("reconnect flush could not reach the hub")
             if reconnect_result.get("ok") is True:
@@ -757,11 +783,20 @@ def _route_read(cmd: str, args: Any) -> None:
     deadline_s = transport.resolve_deadline_s(dict(os.environ))
     remaining_ms = int(max(0.0, deadline_s - (time.monotonic() - started)) * 1000)
     if remaining_ms > 1:
+        flush_result = None
+        flush_env = dict(os.environ)
+        flush_slice_ms = max(1, min(2000, remaining_ms // 2))
+        flush_cutoff = min(
+            started + deadline_s,
+            time.monotonic() + flush_slice_ms / 1000.0)
         try:
-            opqueue.flush("local", http, env=dict(os.environ),
-                          deadline_ms=max(1, min(2000, remaining_ms // 2)))
+            flush_result = opqueue.flush(
+                "local", http, env=flush_env,
+                deadline_ms=flush_slice_ms,
+                absolute_deadline=flush_cutoff)
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
-            pass
+            flush_result = {}  # Preserve reporting for a failed attempt.
+        _report_expired_total(opqueue, flush_env, flush_result)
     # The read gets its OWN full deadline window (the flush shares only its
     # bounded slice), so a healthy-hub read is never starved by the flush.
     kw = {"deadline_ms": int(deadline_s * 1000)}

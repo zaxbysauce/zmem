@@ -497,17 +497,25 @@ C1-C6 prove the wired equivalence; the matrix rows for these moments are
 
 ## T-09 delivery: durable typed operation queue (issue #288)
 
-Remote-mode writes travel as TYPED OPERATIONS, not exported rows. The
-correction-capture hook enqueues `{op_id, op: add|update|supersede|
-invalidate|capture, args, depends_on?, client_seq}` entries into an
-append-only JSONL queue under `<data dir>/queue/ops-<principal>.jsonl` —
-redacted BEFORE disk (EVERY string arg through `redact_training_text`),
-owner-only, ASCII-escaped on write and read on `\n` boundaries only (a
-U+2028 in content cannot tear the journal), with a monotonic
-per-principal `client_seq` and a projected 10 MB / 7-day bound (overflow
-REFUSES loudly). The broker's read moments flush pending ops to the hub
-in 256-op chunks (the hub batch limit) under the moment's REMAINING
-deadline. The hub's `apply_ops` (MCP tool and
+The correction-capture hook appends typed operations with an ID,
+arguments, an optional dependency, and a per-principal sequence to JSONL.
+The queue follows the selected store. A default `store.sqlite` uses the
+historical `<store parent>/queue/ops-<principal>.jsonl`. A custom store
+filename uses `<store parent>/queue/stores/<filename hash>/ops-<principal>.jsonl`.
+The normalized resolved filename determines the hash. Moving a store
+directory with its queue keeps the relative queue path intact.
+
+`doctor --fleet` lists earlier locations that still contain queue evidence.
+An earlier queue location may also be active for a sibling default store.
+Doctor reports evidence there as shared with ambiguous ownership. Keep a
+backup and quiesce writers before inspecting these files. Queue ownership
+and recovery require operator review.
+
+Queue text is redacted before disk, owner-only, ASCII-escaped, and read
+on JSONL line boundaries. The projected queue limit defaults to 10 MiB
+and pending rows age out after seven days unless configured otherwise.
+The broker flushes up to 256 operations per chunk inside the caller's
+remaining monotonic deadline. The hub's `apply_ops` (MCP tool and
 `store.py apply-ops --in <jsonl-or-->`) applies each batch under ONE
 transaction, idempotently by `(op_id, principal)` (the schema-19
 `applied_ops` primary key is the at-most-once record — ids are scoped
@@ -777,29 +785,36 @@ never swallowed or reported at the wrong granularity.
   returns those receipts without an engine call. Transport-failure shapes
   (deadline, `store_failure`) and `principal_map_unavailable` carry no
   receipts, so a failed call is still resent whole.
-- **Expiry is journalled, never silent.** The age prune records every
-  aged PENDING row in `queue/ops-<principal>.expired.jsonl` — the
-  fsynced, op_id-deduplicated append lands BEFORE the queue rewrite, and
-  a journal overflow refuses the enqueue with the queue byte-for-byte
-  unchanged — and the enqueue result carries the additive
-  `expired_dropped` count. Aged non-pending rows are dropped without
-  expiry reclassification (the hub's applied-ops ledger is the
-  authoritative receipt history). Rows journalled but still pending after
-  a crash (STAGED) are excluded from every expired count. Both flush
-  surfaces report the durable total as the additive `expired_total` key
-  (the remote `opqueue.flush` result and the local
-  `ops-flush --local --json` aggregate).
-- **Refused and expired ops are visible to the operator.** `doctor
-  --fleet`'s `fleet-op-queue` check warns with numeric `refused` and
-  `expired` counts plus short sample lists; `pass` requires zero pending,
-  refused AND expired entries. The `[PENDING]` overlay shows the NEWEST
-  five pending ops plus one exact `+<n> more queued op(s) not shown`
-  line when more are hidden.
-- **The local flush chunks.** `ops-flush --local` applies the pending
-  list in 256-op apply-ops chunks, marks each chunk's receipts BEFORE the
-  next chunk runs, and exits 1 after a failing chunk with the earlier
-  chunks kept marked (`ok: false` in the aggregate JSON); a caller-side
-  kill loses only the in-flight chunk.
+- **Expiry evidence precedes pruning.** Each aged pending row gets a
+  deduplicated record in `ops-<principal>.expired.jsonl` before the queue
+  drops it. When a retry finds a staged row, it syncs a new journal file,
+  atomically installs it, then syncs the parent directory where supported.
+  On Windows, this path syncs the file and preserves replacement order.
+  Read or sync failures and projected overflow keep the queue
+  unchanged. The enqueue reports its expiries in `expired_dropped`.
+- **Recovered operations stay out of expiry totals.** A staged journal
+  ID still held by the queue is excluded. A delivered operation remains
+  excluded after history is pruned. A late definitive success receipt
+  resolves its matching expiry. Local and remote flush results report
+  `expired_total` when available. Unreadable evidence makes the total
+  unknown. Broker logs and foreground stderr report positive totals from
+  actual flush attempts without operation content. Idle reads keep unknown
+  status visible and leave historical totals to doctor.
+- **Refusals retain separate evidence.** Pruning aged rejections or
+  terminal dependency blocks stores bounded metadata in
+  `ops-<principal>.refused.jsonl`. The archive omits
+  arguments and arbitrary error text. `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`
+  falls back to `ZMEM_OPQUEUE_MAX_BYTES` when missing or invalid. No
+  records are automatically evicted. Reaching the cap refuses the prune.
+- **Doctor reports what it can measure.** `doctor --fleet` warns about
+  pending, refused, expired, or unreadable evidence. Live and archived
+  refusals count once per ID. Samples can include a short live refusal
+  preview. Oldest age and flush guidance apply to pending operations.
+  The `[PENDING]` overlay shows the newest five plus the number hidden.
+- **The local flush preserves completed chunks.** `ops-flush --local`
+  marks each chunk's receipts before starting another. It stops at its
+  total budget or a failing chunk and returns exit 1 with `ok: false`.
+  Earlier receipts stay marked.
 - **`ops-enqueue --principal` refuses non-local values** (exit 2, stderr
   refusal, nothing queued): every shipped flush drains
   `ops-local.jsonl` only, so the flag no longer creates an unreachable
