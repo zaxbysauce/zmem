@@ -1264,7 +1264,7 @@ _FLUSH_CHUNK_TIMEOUT_S = 120.0
 
 def _cmd_ops_flush(conn, args) -> int:
     """Apply pending queued operations to the LOCAL store in
-    _FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
+    FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
     (issue #374, #705). A failing chunk keeps the earlier chunks' receipts
     marked and leaves the rest pending; the aggregate JSON carries
     ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports

@@ -78,8 +78,8 @@ def queue_dir(env=None) -> Path:
     return _store_queue_dir(store)
 
 
-def legacy_queue_dirs(env=None) -> tuple[Path, ...]:
-    """Return earlier candidate locations for read-only operator diagnosis."""
+def queue_directory_hints(env=None) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Return legacy and ambiguous queue locations for read-only diagnosis."""
     host = _host_config()
     selected = host.resolve_store_path(env)
     active = _store_queue_dir(selected.resolve()).resolve()
@@ -88,13 +88,23 @@ def legacy_queue_dirs(env=None) -> tuple[Path, ...]:
     if data_dir is not None:
         paths.append(data_dir / QUEUE_DIR_NAME)
     candidates = {}
-    active_queues = {active}
+    sibling_queues = set()
     for path in paths:
-        candidates[path.resolve()] = None
+        candidate = path.resolve()
+        if candidate != active:
+            candidates[candidate] = None
         sibling = path.parent / "store.sqlite"
         if sibling.is_file():
-            active_queues.add(_store_queue_dir(sibling.resolve()).resolve())
-    return tuple(path for path in candidates if path not in active_queues)
+            sibling_queues.add(_store_queue_dir(sibling.resolve()).resolve())
+    legacy = tuple(path for path in candidates if path not in sibling_queues)
+    ambiguous = tuple(path for path in candidates if path in sibling_queues)
+    return legacy, ambiguous
+
+
+def legacy_queue_dirs(env=None) -> tuple[Path, ...]:
+    """Return only the earlier locations without a known active sibling."""
+    legacy, _ = queue_directory_hints(env)
+    return legacy
 
 
 def queue_path(principal: str, env=None) -> Path:

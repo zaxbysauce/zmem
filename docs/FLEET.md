@@ -506,9 +506,10 @@ The normalized resolved filename determines the hash. Moving a store
 directory with its queue keeps the relative queue path intact.
 
 `doctor --fleet` lists earlier locations that still contain queue evidence.
-A custom store’s own diagnosis skips the recognized queue of an existing
-sibling default store. Keep a backup and quiesce writers before inspecting legacy files.
-Any decision about legacy queue ownership requires operator review.
+An earlier queue location may also be active for a sibling default store.
+Doctor reports evidence there as shared with ambiguous ownership. Keep a
+backup and quiesce writers before inspecting these files. Queue ownership
+and recovery require operator review.
 
 Queue text is redacted before disk, owner-only, ASCII-escaped, and read
 on JSONL line boundaries. The projected queue limit defaults to 10 MiB

@@ -474,9 +474,22 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         custom_store = self.root / "custom.sqlite"
         custom_env = {**self.env, "ZMEM_STORE": str(custom_store)}
         self.assertNotIn(self.queue.parent, opqueue.legacy_queue_dirs(custom_env))
-        with mock.patch.dict(os.environ, custom_env, clear=True):
-            details = doctor._check_fleet_op_queue(custom_store)["details"]
+        original_open = Path.open
+
+        def read_selected_only(path, *args, **kwargs):
+            if path == self.queue:
+                self.fail("doctor read an ambiguous queue file")
+            return original_open(path, *args, **kwargs)
+
+        with (mock.patch.dict(os.environ, custom_env, clear=True),
+              mock.patch.object(Path, "open", read_selected_only)):
+            report = doctor._check_fleet_op_queue(custom_store)
+        details = report["details"]
+        self.assertEqual(report["status"], "warn")
+        self.assertEqual(details["ambiguous_queue_dirs"], 1)
         self.assertNotIn("legacy_queue_paths", details)
+        self.assertEqual(details["ambiguous_queue_paths"], [str(self.queue.parent)])
+        self.assertIn("ownership is ambiguous", report["summary"])
         self.assertEqual(details["depth"], 0)
         self.assertEqual(self.queue.read_bytes(), queue_before)
 
@@ -498,6 +511,42 @@ class QueueCustodyEdgesTest(unittest.TestCase):
 
         with mock.patch.object(Path, "resolve", resolve_default_elsewhere):
             self.assertIn(self.queue.parent, opqueue.legacy_queue_dirs(custom_env))
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            active = doctor._check_fleet_op_queue(default_store)["details"]
+        self.assertNotIn("ambiguous_queue_paths", active)
+        self.assertEqual(active["depth"], 1)
+
+        self.queue.write_bytes(b"")
+        symlink_stub = self.queue.parent / "ops-symlink.jsonl"
+        symlink_stub.write_bytes(b"nonempty")
+        real_stat = Path.stat
+
+        def stat_with_symlink(path, *args, **kwargs):
+            if path == symlink_stub:
+                self.assertIs(kwargs.get("follow_symlinks"), False)
+                return mock.Mock(st_mode=stat.S_IFLNK, st_size=8)
+            return real_stat(path, *args, **kwargs)
+
+        with (mock.patch.dict(os.environ, custom_env, clear=True),
+              mock.patch.object(Path, "stat", stat_with_symlink)):
+            empty = doctor._check_fleet_op_queue(custom_store)
+        self.assertNotIn("ambiguous_queue_paths", empty["details"])
+        self.assertEqual(empty["status"], "pass")
+
+        real_iterdir = Path.iterdir
+
+        def limited_iterdir(path):
+            if path == self.queue.parent:
+                raise OSError("shared location unavailable")
+            return real_iterdir(path)
+
+        with (mock.patch.dict(os.environ, custom_env, clear=True),
+              mock.patch.object(Path, "iterdir", limited_iterdir)):
+            incomplete = doctor._check_fleet_op_queue(custom_store)
+        self.assertEqual(incomplete["status"], "warn")
+        self.assertTrue(incomplete["details"]["legacy_inventory_incomplete"])
+        self.assertIn("Earlier or shared queue locations", incomplete["summary"])
 
     def test_foreground_known_idle_expiry_is_quiet(self):
         from contextlib import redirect_stderr

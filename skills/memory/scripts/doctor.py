@@ -6837,18 +6837,21 @@ def _check_fleet_op_queue(resolved_store: Path,
             return []
 
     legacy_locations = []
+    ambiguous_locations = []
     legacy_incomplete = False
     try:
         from stat import S_ISREG
-        for directory in opqueue.legacy_queue_dirs(queue_env):
-            for path in queue_files(directory):
-                try:
-                    info = path.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if S_ISREG(info.st_mode) and info.st_size:
-                    legacy_locations.append(str(directory))
-                    break
+        legacy, ambiguous = opqueue.queue_directory_hints(queue_env)
+        for directories, locations in ((legacy, legacy_locations), (ambiguous, ambiguous_locations)):
+            for directory in directories:
+                for path in queue_files(directory):
+                    try:
+                        info = path.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if S_ISREG(info.st_mode) and info.st_size:
+                        locations.append(str(directory))
+                        break
     except (OSError, ValueError, RuntimeError):
         legacy_incomplete = True
 
@@ -6968,6 +6971,9 @@ def _check_fleet_op_queue(resolved_store: Path,
     if legacy_locations:
         details["legacy_queue_dirs"] = len(legacy_locations)
         details["legacy_queue_paths"] = legacy_locations
+    if ambiguous_locations:
+        details["ambiguous_queue_dirs"] = len(ambiguous_locations)
+        details["ambiguous_queue_paths"] = ambiguous_locations
     if legacy_incomplete:
         details["legacy_inventory_incomplete"] = True
 
@@ -6982,8 +6988,11 @@ def _check_fleet_op_queue(resolved_store: Path,
         messages.append(f"Queue measurements are incomplete. Unreadable files: {unreadable_files}.")
     if legacy_locations:
         messages.append("Earlier queue locations contain evidence that requires operator review.")
+    if ambiguous_locations:
+        messages.append(
+            "Shared queue ownership is ambiguous. Use --format json to review the paths before recovery.")
     if legacy_incomplete:
-        messages.append("Earlier queue locations could not all be inspected.")
+        messages.append("Earlier or shared queue locations could not all be inspected.")
     if messages:
         return _check("fleet-op-queue", "warn", " ".join(messages), **details)
     return _check("fleet-op-queue", "pass",
