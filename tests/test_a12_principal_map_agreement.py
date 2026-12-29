@@ -480,6 +480,38 @@ def test_a_map_that_the_hub_loads_is_usable():
                 assert _state(tokens) == "usable", name
 
 
+def test_issuer_observes_the_hubs_utf8_limits_on_existing_maps():
+    # 32 * 248 + 256 normalized bytes. Padding counts for each individual
+    # namespace, but not for their sum or the token key.
+    names = ["  project:%s%02d " % ("b" * 238, n) for n in range(32)]
+    names.append("project:" + "c" * 248)
+    key = "é" * 2048
+    issuer = a12.REPO_ROOT / "scripts" / "fleet" / "issue-principal.py"
+    cases = [
+        ("padded limits", " " + key + " ", names, 0),
+        ("token over", key + "x", names, 2),
+        ("total over", key, [names[0].strip() + "x", *names[1:]], 2),
+        ("single name over", key, [names[-1] + " "], 2),
+    ]
+    with a12.scratch() as root:
+        path = Path(root) / "tokens.json"
+        for label, token, namespaces, expected in cases:
+            original = a12.entry(namespaces=namespaces)
+            a12.write_map(path, {token: original})
+            before = path.read_bytes()
+            result = _run([str(issuer)], a12.clean_env(root),
+                          "--map", str(path), "--principal", "second",
+                          "--host", "test", "--harness", "test",
+                          "--namespaces", a12.NAMESPACE, "--capabilities", "read")
+            assert result.returncode == expected, label
+            if expected:
+                assert not result.stdout and path.read_bytes() == before, label
+            else:
+                updated = json.loads(path.read_text(encoding="utf-8"))
+                assert len(updated) == 2 and updated[token] == original
+                assert _state(path) == "usable"
+
+
 def test_an_unreadable_file_is_unavailable():
     with a12.scratch() as root:
         tokens = Path(root) / "tokens.json"

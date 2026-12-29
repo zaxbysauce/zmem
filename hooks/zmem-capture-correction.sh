@@ -209,6 +209,11 @@ if os.environ.get("ZMEM_REMOTE_URL", "").strip():
     # NOTE: keep every string below DOUBLE-quoted - this python block
     # rides inside a bash single-quoted string.
     try:
+        from storelib.remote_gate import capture_hub_refusal
+        _reason = capture_hub_refusal(sys.argv[3])
+        if _reason:
+            print(json.dumps({"additionalContext": "zmem: correction was not captured. " + _reason}))
+            sys.exit(0)
         from fleet import opqueue as _oq
         from redaction import redact_training_text as _rt
         _v = (os.environ.get("ZMEM_CAPTURE_MODE", "") or "").strip().lower()

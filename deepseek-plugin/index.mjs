@@ -124,8 +124,10 @@ export function plugin(ctx, config = {}) {
     state.lastCaptureResult = { ok: false, retryable: false, reason,
       hint: String(result.hint || "").slice(0, 200) };
     // A quoted example is an ordinary refusal and needs no line.
-    if (reason === "namespace_secret_like" && !captureRefusalNoted.has(sid)) {
-      captureRefusalNoted.add(sid);
+    const key = JSON.stringify([sid, reason]);
+    if ((reason === "namespace_secret_like" || reason === "hub_missing_apply_ops")
+        && !captureRefusalNoted.has(key)) {
+      captureRefusalNoted.add(key);
       noteCaptureRefusal(sid, reason);
     }
     writeState();

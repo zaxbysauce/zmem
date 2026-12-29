@@ -123,15 +123,13 @@ def main() -> int:
             from capture_quality import remote_capture_enabled
             if not remote_capture_enabled():
                 return 0
-            sys.path.insert(
-                0, os.path.join(_store_scripts_dir(), "fleet"))
-            # fleet package lives as sibling modules; import via path
-            import importlib.util
-            spec = importlib.util.spec_from_file_location(
-                "zmem_opqueue", os.path.join(
-                    _store_scripts_dir(), "fleet", "opqueue.py"))
-            opqueue = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(opqueue)
+            from storelib.remote_gate import capture_hub_refusal
+            refusal = capture_hub_refusal(namespace)
+            if refusal:
+                print(json.dumps({"ok": False, "retryable": False,
+                                  "reason": "hub_missing_apply_ops", "hint": refusal}))
+                return 0
+            from fleet import opqueue
             entry = opqueue.enqueue(
                 "local", "capture",
                 {"namespace": namespace, "type": "fact",

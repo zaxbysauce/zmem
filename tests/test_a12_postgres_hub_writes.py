@@ -220,6 +220,99 @@ def _assert_queued(client, command, count):
     assert len(client.queued()) == count, client.queued()
 
 
+def _auto_capture(client, source, **extra):
+    """Run either real capture process against the same SDK as the CLI."""
+    prompt = "no, use bun not npm for installs in this project from now on"
+    env = dict(client.env, ZMEM_NAMESPACE=a12.NAMESPACE, ZMEM_SESSION="auto",
+               ZMEM_CAPTURE_FEEDBACK="1")
+    env.update(extra)
+    if source == "hook":
+        from test_recall_hook_behavior import _resolve_bash
+        bash = _resolve_bash()
+        assert bash, "the correction hook needs bash"
+        command = [bash, str(a12.REPO_ROOT / "hooks/zmem-capture-correction.sh")]
+        payload = {"prompt": prompt}
+    else:
+        command = [sys.executable, "-X", "utf8",
+                   str(a12.REPO_ROOT / "hooks/lib/zmem-capture-entry.py")]
+        payload = {"kind": "correction", "text": prompt, "namespace": env["ZMEM_NAMESPACE"],
+                   "session": "auto"}
+    result = subprocess.run(command, env=env, input=json.dumps(payload),
+                            capture_output=True, text=True, encoding="utf-8", timeout=12)
+    assert result.returncode == 0, result.stderr[-600:]
+    if source == "hook":
+        envelope = re.fullmatch(r"<<<ZMEM_JSON>>>(.*)<<<END>>>", result.stdout.strip())
+        assert envelope, result.stdout
+        return json.loads(envelope[1])
+    return json.loads(result.stdout or "{}")
+
+
+def test_correction_hook_refuses_an_unsupported_hub():
+    with a12.scratch() as root:
+        client = Client(root, _postgres_hello(root))
+        result = _auto_capture(client, "hook", ZMEM_CAPTURE_FEEDBACK="0")
+        assert "apply_ops" in result.get("additionalContext", ""), result
+        assert not client.queued(), "the hook left an undeliverable write"
+        assert client.calls() == ["hello"]
+
+
+def test_deepseek_capture_refuses_an_unsupported_hub():
+    with a12.scratch() as root:
+        client = Client(root, _postgres_hello(root))
+        result = _auto_capture(client, "deepseek")
+        assert result.get("ok") is False and result.get("retryable") is False, result
+        assert result["reason"] == "hub_missing_apply_ops", result
+        assert "apply_ops" in result["hint"] and "status" not in result
+        assert not client.queued(), "DeepSeek left an undeliverable write"
+        _assert_refused(client, "update", WRITES["update"])
+        assert client.calls() == ["hello"], "the CLI and capture must share the answer"
+
+
+def test_capture_reuses_the_hub_answer_across_hooks():
+    with a12.scratch() as root:
+        client = Client(root, SQLITE_HELLO)
+        result = _auto_capture(client, "hook")
+        assert "queued for the hub" in result["additionalContext"], result
+        client.answer("down")
+        result = _auto_capture(client, "deepseek")
+        assert result["ok"] and result["status"] == "pending", result
+        assert len(client.queued()) == 2
+        assert client.calls() == ["hello"]
+
+
+def test_invalid_namespace_is_refused_before_asking_the_hub():
+    with a12.scratch() as root:
+        client = Client(root, _without_apply_ops())
+        name = "project:ghp_" + "a1B2c3D4e5" * 4  # synthetic, as in #698
+        hook = _auto_capture(client, "hook", ZMEM_NAMESPACE=name)
+        assert "namespace" in hook["additionalContext"] and name not in str(hook)
+        ds = _auto_capture(client, "deepseek", ZMEM_NAMESPACE=name)
+        assert ds["reason"] == "namespace_secret_like" and name not in str(ds)
+        assert not client.calls() and not client.queued()
+
+
+def test_capture_opt_out_does_not_probe_or_queue():
+    with a12.scratch() as root:
+        client = Client(root, SQLITE_HELLO)
+        for source in ("hook", "deepseek"):
+            assert not _auto_capture(client, source, ZMEM_CAPTURE_MODE="off")
+        assert not client.calls() and not client.queued()
+
+
+def test_a_slow_hub_does_not_block_auto_capture():
+    """Unknown capabilities preserve offline writes within the hook watchdog."""
+    for source in ("hook", "deepseek"):
+        with a12.scratch() as root:
+            client = Client(root, "slow")
+            result = _auto_capture(client, source)
+            assert client.calls() == ["hello"], "a cold capture must ask the hub"
+            assert [row["status"] for row in client.queued()] == ["pending"], result
+            if source == "hook":
+                assert "queued for the hub" in result["additionalContext"], result
+            else:
+                assert result["ok"] and result["status"] == "pending", result
+
+
 def test_unsupported_write_is_refused():
     """#713 AC1."""
     with a12.scratch() as root:

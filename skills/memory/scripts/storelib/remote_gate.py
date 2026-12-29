@@ -923,6 +923,20 @@ def _hub_offers_apply_ops() -> Optional[bool]:
     return offered
 
 
+def capture_hub_refusal(namespace: str) -> Optional[str]:
+    """A remote capture must not promise delivery to a hub without apply_ops.
+
+    Let enqueue report an invalid namespace locally, without probing the hub.
+    Unknown capabilities (including a timed out hello) retain offline writes.
+    The same three-second budget as the CLI fits the 12 s hook watchdog and
+    the DeepSeek capture launcher's 15 s timeout.
+    """
+    from redaction import namespace_has_credential
+    if not namespace_has_credential(namespace) and _hub_offers_apply_ops() is False:
+        return "The hub does not offer apply_ops. Nothing was queued."
+    return None
+
+
 def _refuse_undeliverable_write() -> None:
     if _hub_offers_apply_ops() is False:
         _refuse("the hub does not offer the apply_ops tool, so a queued "

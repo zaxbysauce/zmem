@@ -162,7 +162,9 @@ def _validate_entry(entry: dict) -> list[str]:
                 problems.append(
                     f"a namespace exceeds 256 UTF-8 bytes (the hub parser "
                     "would refuse it)")
-            ns_total += ns_bytes
+            # The hub measures individual names as supplied, but sums
+            # their normalized UTF-8 lengths.
+            ns_total += len(ns.strip().encode("utf-8"))
         if len(namespaces) > 128:
             problems.append(
                 "'namespaces' exceeds the maximum of 128 entries (the hub "
@@ -265,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         seen_norm_tokens = set()
         for tok, other in existing.items():
             if (not isinstance(tok, str) or not tok.strip()
-                    or len(tok.encode("utf-8")) > 4096):
+                    or len(tok.strip().encode("utf-8")) > 4096):
                 return _refuse(
                     "existing map carries a token key the hub parser "
                     "would refuse (empty or over 4096 UTF-8 bytes); fix "
@@ -331,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"maximum of {_MAX_PRINCIPALS} principals - refusing")
             for tok, other in existing.items():
                 if (not isinstance(tok, str) or not tok.strip()
-                        or len(tok.encode("utf-8")) > 4096):
+                        or len(tok.strip().encode("utf-8")) > 4096):
                     return _refuse(
                         "map re-read under the lock found a token key the "
                         "hub parser would refuse")
