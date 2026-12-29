@@ -1,0 +1,93 @@
+name: Native DeepSeek evidence for release PR 762
+on:
+  push:
+    branches: [codex/validation-762-dsh-1ea6863f8868]
+permissions:
+  contents: read
+jobs:
+  deepseek:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      EVIDENCE_BASE: efb11dfa95c3b5677c312dec0576e4351829a27a
+      RELEASE_PROPOSAL: 1ea6863f8868b28960f96a8a94817c5208d9d032
+      RELEASE_VERSION: '0.176.1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: 3.11.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+      - name: Bind the prepared bytes to the release base
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $validationHead = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $validationHead -ne $env:GITHUB_SHA) { throw 'Unexpected diagnostic commit' }
+          git merge-base --is-ancestor $env:EVIDENCE_BASE $env:RELEASE_PROPOSAL
+          if ($LASTEXITCODE -ne 0) { throw 'The proposal does not include the release base' }
+          git reset --soft $env:EVIDENCE_BASE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git restore --source $env:EVIDENCE_BASE --staged --worktree -- .github/workflows/zmem-release-evidence-762.yml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --quiet $env:RELEASE_PROPOSAL --
+          if ($LASTEXITCODE -ne 0) { throw 'Diagnostic bytes do not match the App proposal' }
+          python scripts/release_gate.py --emit-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = Get-Content -Raw -LiteralPath release-manifest.json | ConvertFrom-Json
+          if ($manifest.version -ne $env:RELEASE_VERSION) { throw 'Unexpected prepared version' }
+          git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install the pinned native runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm ci --prefix deepseek-plugin --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run native canary and verify its receipt
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $artifactDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'evidence-762')
+          $ownedTemp = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'canary-temp-762')
+          $env:TEMP = $ownedTemp.FullName
+          $env:TMP = $ownedTemp.FullName
+          $env:TMPDIR = $ownedTemp.FullName
+          $reportPath = Join-Path $artifactDir.FullName 'canary-report.json'
+          node deepseek-plugin/canary.mjs --out $reportPath
+          $nativeExit = $LASTEXITCODE
+          $residue = @(Get-ChildItem -LiteralPath $ownedTemp.FullName -Force | Select-Object -First 2)
+          if ($residue.Count -ne 0) { throw 'Native canary left temporary files' }
+          Remove-Item -LiteralPath $ownedTemp.FullName
+          if ($nativeExit -ne 0) { exit $nativeExit }
+          if ((Get-Item -LiteralPath $reportPath).Length -gt 65536) { throw 'Oversized canary report' }
+          $report = Get-Content -Raw -LiteralPath $reportPath | ConvertFrom-Json
+          $lanes = @($report.lanes.PSObject.Properties)
+          if ($report.git_sha -ne $env:EVIDENCE_BASE -or $report.zmem_version -ne $env:RELEASE_VERSION -or
+              $lanes.Count -ne 8 -or @($lanes | Where-Object { $_.Value.status -ne 'pass' }).Count -ne 0 -or
+              $report.corrections_leg.ok -ne $true) { throw 'Native evidence failed identity or lane checks' }
+          $canaryHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $reportPath).Hash.ToLowerInvariant()
+          if ($canaryHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Bad report hash' }
+          $receipt = @{
+            tested_checkout_sha = $env:GITHUB_SHA
+            base_sha = $env:EVIDENCE_BASE
+            release_proposal_sha = $env:RELEASE_PROPOSAL
+            release_version = $env:RELEASE_VERSION
+            native_exit = $nativeExit
+            cleanup_verified = $true
+            canary_sha256 = $canaryHash
+          }
+          $receipt | ConvertTo-Json -WarningAction Stop | Set-Content -Encoding utf8 -LiteralPath (Join-Path $artifactDir.FullName 'receipt.json')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zmem-native-dsh-762
+          path: ${{ runner.temp }}/evidence-762/
+          if-no-files-found: error
+          retention-days: 14
