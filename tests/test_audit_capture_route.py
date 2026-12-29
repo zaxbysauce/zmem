@@ -148,30 +148,24 @@ def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_pat
                         env=env, dedup_key="same-key")
     assert queue_file.read_bytes() == original_bytes
 
-    # PC-5 (planned, disclosed amendment for #703): the old global fsync
-    # COUNT ([False, True]) cannot name WHICH file each sync targeted now
-    # that the expiry journal fsyncs BEFORE the queue rewrite. The sync
-    # targets are identified by inode instead: the journal file is fsynced
-    # BEFORE the queue tmp file, and the queue tmp file BEFORE the parent
-    # directory; a JOURNAL or QUEUE-FILE fsync failure leaves the queue
-    # byte-for-byte unchanged; the directory-fsync commit-with-warning
-    # contract stays pinned by
-    # test_directory_fsync_failure_keeps_committed_prune_and_append below.
+    # Identify the synced files by inode so a journal rewrite cannot
+    # satisfy a queue-file failure test. On hosts with directory sync,
+    # sync the journal and its parent before the queue rewrite starts.
     journal_file = queue_file.with_name(
         queue_file.name.replace(".jsonl", ".expired.jsonl"))
+    journal_tmp = journal_file.with_name(journal_file.name + ".tmp.rewrite")
 
     def sync_target(fd):
-        """TARGET-IDENTIFYING classification of one fsync fd: directory,
-        expired journal, queue tmp file, or another queue regular file."""
         st = opqueue.os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
             return "directory"
-        try:
-            jst = journal_file.stat()
-            if (st.st_dev, st.st_ino) == (jst.st_dev, jst.st_ino):
-                return "journal"
-        except OSError:
-            pass
+        for target, label in ((journal_file, "journal"), (journal_tmp, "journal-tmp")):
+            try:
+                target_stat = target.stat()
+            except FileNotFoundError:
+                continue
+            if (st.st_dev, st.st_ino) == (target_stat.st_dev, target_stat.st_ino):
+                return label
         try:
             for tmp in queue_file.parent.glob(queue_file.name + ".tmp.*"):
                 tst = tmp.stat()
@@ -197,10 +191,8 @@ def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_pat
             opqueue.enqueue("local", "capture", args, env=env, dedup_key="same-key")
     assert queue_file.read_bytes() == original_bytes
 
-    # A QUEUE-FILE fsync failure refuses the enqueue loudly too: the row
-    # staged by the failed journal sync above is DEDUPLICATED away (no
-    # second journal fsync, no duplicate journal row) and the tmp sync
-    # fails; the queue stays byte-for-byte unchanged.
+    # The retry rewrites and syncs the staged journal row first. A failure
+    # syncing the queue temp file then leaves the original queue intact.
     seen = []
 
     def fail_queue_file_sync(fd):
@@ -215,13 +207,18 @@ def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_pat
         with pytest.raises(OSError, match="queue fsync failed"):
             opqueue.enqueue("local", "capture", args, env=env, dedup_key="same-key")
     assert queue_file.read_bytes() == original_bytes
-    assert "journal" not in seen, (
-        f"the staged journal row must be deduplicated (saw syncs: {seen})")
+    assert "journal" not in seen
+    assert seen == (["journal-tmp", "directory", "queue-tmp"]
+                    if hasattr(opqueue.os, "O_DIRECTORY")
+                    else ["journal-tmp", "queue-tmp"]), seen
+    retry_rows = [
+        json.loads(line) for line in journal_file.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["op_id"] for row in retry_rows] == [expired["op_id"]]
 
-    # The fresh-journal continuation (the staged row above was lost with
-    # its file): the accepted enqueue journals the expiry AGAIN, with the
-    # target-identifying fsync sequence — journal BEFORE queue tmp BEFORE
-    # parent directory — and records the expiry exactly once.
+    # With the journal absent, the accepted enqueue syncs the journal and
+    # its parent before syncing the queue temp file and replacing the
+    # queue. The last directory sync makes that replacement durable.
     journal_file.unlink(missing_ok=True)
     syncs = []
 
@@ -233,7 +230,7 @@ def test_expired_high_sequence_invalid_explicit_sequence_preserves_queue(tmp_pat
         write.setattr(opqueue.os, "fsync", record_sync)
         accepted = opqueue.enqueue("local", "capture", args,
                                    env=env, dedup_key="same-key")
-    assert syncs == (["journal", "queue-tmp", "directory"]
+    assert syncs == (["journal", "directory", "queue-tmp", "directory"]
                      if hasattr(opqueue.os, "O_DIRECTORY")
                      else ["journal", "queue-tmp"]), syncs
     assert accepted["client_seq"] == 11
