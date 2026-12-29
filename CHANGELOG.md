@@ -5,6 +5,31 @@ All notable changes to the **zmem** plugin are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **capture:** keep the correction queue safe and retain from every host ([#717](https://github.com/zaxbysauce/zmem/issues/717), [#718](https://github.com/zaxbysauce/zmem/issues/718), [#719](https://github.com/zaxbysauce/zmem/issues/719)) ([#747](https://github.com/zaxbysauce/zmem/issues/747)) ([64e1c55](https://github.com/zaxbysauce/zmem/commit/64e1c55b4da9798c92e44f9b597e346540f7fbba))
+* **doctor,cli:** name the real cause in four operator messages ([#749](https://github.com/zaxbysauce/zmem/issues/749)) ([e2c368a](https://github.com/zaxbysauce/zmem/commit/e2c368ad969fc46d4b561b9a4641846a26c722e0))
+* **eval:** report rerank coverage and declaration failures accurately ([#745](https://github.com/zaxbysauce/zmem/issues/745)) ([618fa3c](https://github.com/zaxbysauce/zmem/commit/618fa3c8fec493054a06901206c990500aed77f9))
+* **export:** recheck memory eligibility during a training export ([#736](https://github.com/zaxbysauce/zmem/issues/736)) ([#746](https://github.com/zaxbysauce/zmem/issues/746)) ([1314a2a](https://github.com/zaxbysauce/zmem/commit/1314a2ae5ec361ba5cc73f06840d9d072b86662d))
+* **fleet:** CI remediation — manifest regeneration, per-op test adaptation, transport envelope fix, rebase onto main ([1d56969](https://github.com/zaxbysauce/zmem/commit/1d56969b820ea384976541181cf75d5832606c67))
+* **fleet:** make queued writes visible, bounded, and correct ([74b48dc](https://github.com/zaxbysauce/zmem/commit/74b48dc853b40bcd2ad8f7dce6c27fb2ff930e24))
+* **fleet:** make queued writes visible, bounded, and correct ([69f7aae](https://github.com/zaxbysauce/zmem/commit/69f7aaed37feb2b0890a9b67c755377a2f9b4a7a))
+* **fleet:** make queued writes visible, bounded, and correct ([#761](https://github.com/zaxbysauce/zmem/issues/761)) ([74b48dc](https://github.com/zaxbysauce/zmem/commit/74b48dc853b40bcd2ad8f7dce6c27fb2ff930e24))
+* **fleet:** preserve queue custody and durable loss reporting ([#773](https://github.com/zaxbysauce/zmem/issues/773)) ([efb11df](https://github.com/zaxbysauce/zmem/commit/efb11dfa95c3b5677c312dec0576e4351829a27a))
+* **fleet:** publish complete offline snapshots without blocking the prompt ([#714](https://github.com/zaxbysauce/zmem/issues/714), [#715](https://github.com/zaxbysauce/zmem/issues/715)) ([#748](https://github.com/zaxbysauce/zmem/issues/748)) ([fad4965](https://github.com/zaxbysauce/zmem/commit/fad4965ff84ac6f2d56eccd9eb453eb60879b3b7))
+* **fleet:** review revisions — per-op denial legs, dir alignment, staged-row flush controls ([44a8a5d](https://github.com/zaxbysauce/zmem/commit/44a8a5d3cf7f39de819f55959fcfe98eb1d1bd4a))
+* **memory:** finish semantic previews under concurrent writes ([#763](https://github.com/zaxbysauce/zmem/issues/763)) ([e27f7b0](https://github.com/zaxbysauce/zmem/commit/e27f7b0718e02420c287ad180e51e9df3be8338f))
+* **mine:** find every project folder and offer each correction once ([#754](https://github.com/zaxbysauce/zmem/issues/754)) ([5767aee](https://github.com/zaxbysauce/zmem/commit/5767aee348fdf0ff8f2a315e77bced4b9f5718e9))
+* **opencode:** explain PostgreSQL hubs, archive answers, search on recall ([#751](https://github.com/zaxbysauce/zmem/issues/751)) ([fd3fece](https://github.com/zaxbysauce/zmem/commit/fd3fecea2566b20e2132b3d0c5adb99c8e12812f))
+* **ops:** retire procedures after queued changes and list writes by tag ([#752](https://github.com/zaxbysauce/zmem/issues/752)) ([3ff5f4d](https://github.com/zaxbysauce/zmem/commit/3ff5f4d33eab089d1fbd04cd0183801fe94479bd))
+* **purge:** follow moved rows and fail only on real residue ([#756](https://github.com/zaxbysauce/zmem/issues/756)) ([ff81080](https://github.com/zaxbysauce/zmem/commit/ff81080a7b16b494192adb418eb1bb7edf981994))
+* **remote:** keep queued writes on a map fault and refuse writes the hub cannot store ([#755](https://github.com/zaxbysauce/zmem/issues/755)) ([fdd70cf](https://github.com/zaxbysauce/zmem/commit/fdd70cffb212b5a463cb899bcc2adef08628037e))
+* **remote:** store typed corrections and name hub refusals ([#750](https://github.com/zaxbysauce/zmem/issues/750)) ([fee0078](https://github.com/zaxbysauce/zmem/commit/fee0078685b263c07ef43aed5a7737ec28009fbd))
+* **store:** renew expired state facts and bound joined tags ([#753](https://github.com/zaxbysauce/zmem/issues/753)) ([3f18ec3](https://github.com/zaxbysauce/zmem/commit/3f18ec38c6520cccf88f26308ad41310b0cc5567))
+
 ## [0.176.0](https://github.com/zaxbysauce/zmem/compare/v0.175.0...v0.176.0) (2026-12-25)
 
 
