@@ -515,15 +515,16 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         if expired_rows or retired_rows:
             now = time.time()
             expiry_journal = expired_journal_path(principal, env)
-            _append_loss_journal(expiry_journal, [
-                {**row, "status": "expired", "expired_at": now}
-                for row in expired_rows
-            ], max_bytes)
+            # Preserve durable refusal custody before touching expiry evidence.
             _append_loss_journal(refused_journal_path(principal, env), [
                 {"op_id": row["op_id"], "status": row["status"],
                  "refused_at": now, **refusal_metadata(row)}
                 for row in retired_rows if row.get("status") in REFUSAL_STATUSES
             ], _refused_max_bytes(env))
+            _append_loss_journal(expiry_journal, [
+                {**row, "status": "expired", "expired_at": now}
+                for row in expired_rows
+            ], max_bytes)
             _discard_stale_expiries(expiry_journal, _entry_ids(retired_rows), max_bytes)
             _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)
             return {**entry, "expired_dropped": len(expired_rows)}

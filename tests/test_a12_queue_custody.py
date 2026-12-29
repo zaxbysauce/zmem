@@ -341,6 +341,17 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         self.assertEqual({row["op_id"] for row in opqueue.pending("local", self.env)},
                          pending_ids)
 
+        no_chunk_logs = []
+        with (
+            mock.patch.object(broker, "_remaining_ms", return_value=250),
+            mock.patch.object(broker, "_log_record", side_effect=no_chunk_logs.append),
+            mock.patch.object(opqueue, "flush", return_value=None) as flush,
+        ):
+            broker._flush_queue(object(), self.env, time.monotonic())
+        flush.assert_called_once()
+        self.assertEqual(no_chunk_logs, [], "BROKER_NO_CHUNK_REPEATED_HISTORY")
+        self.assertEqual(self.queue.read_bytes(), before)
+
         sentinel = "PRIVATE-BROKER-PAYLOAD-761"
         for result, expected in (
             ({"ok": True, "expired_total": 3, "detail": sentinel}, 3),
@@ -414,6 +425,7 @@ class QueueCustodyEdgesTest(unittest.TestCase):
 
     def test_blocked_outcome_archives_before_stale_expiry_removal(self):
         row = self.enqueue("private blocked operation")
+        pending = self.enqueue("different pending operation")
         self.age_rows({row["op_id"]})
         expiry = opqueue.expired_journal_path("local", self.env)
         refusal = opqueue.refused_journal_path("local", self.env)
@@ -430,13 +442,16 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         opqueue.mark_receipts("local", [{
             "op_id": row["op_id"], "status": "blocked", "error": "dependency_not_committed",
         }], self.env)
+        self.age_rows({pending["op_id"]})
         before = self.queue.read_bytes()
+        expiry_before = expiry.read_bytes()
         with mock.patch.dict(os.environ, self.env, clear=True):
             live = doctor._check_fleet_op_queue(self.root / "store.sqlite")["details"]
         self.assertEqual(live["refused"], 1)
         with self.assertRaises(opqueue.QueueOverflowError):
             self.enqueue("archive must fit", {**self.env, "ZMEM_OPQUEUE_REFUSED_MAX_BYTES": "1"})
         self.assertEqual(self.queue.read_bytes(), before)
+        self.assertEqual(expiry.read_bytes(), expiry_before, "MIXED_REFUSAL_FAILURE_CHANGED_EXPIRY")
         self.assertEqual([entry["op_id"] for entry in opqueue.read_journal(expiry, self.env)],
                          [row["op_id"]])
 
@@ -445,10 +460,11 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         self.assertEqual([(entry["op_id"], entry["status"], entry["error"]) for entry in archived],
                          [(row["op_id"], "blocked", "dependency_not_committed")])
         self.assertNotIn("private blocked operation", json.dumps(archived))
-        self.assertEqual(opqueue.read_journal(expiry, self.env), [])
+        self.assertEqual([entry["op_id"] for entry in opqueue.read_journal(expiry, self.env)],
+                         [pending["op_id"]])
         with mock.patch.dict(os.environ, self.env, clear=True):
             details = doctor._check_fleet_op_queue(self.root / "store.sqlite")["details"]
-        self.assertEqual((details["refused"], details["expired"]), (1, 0))
+        self.assertEqual((details["refused"], details["expired"]), (1, 1))
 
     def test_custom_store_does_not_claim_active_default_queue_as_legacy(self):
         default_store = self.root / "store.sqlite"

@@ -356,7 +356,7 @@ def _flush_queue(http: transport.McpHttp, env: Mapping[str, str],
                               "dependency_replay_unavailable", "dependency_replay_too_large"):
                 reason = "flush-failed"
             log_result(reason, len(rows), total)
-        elif total is None or total > 0:
+        elif total is None or (isinstance(result, dict) and total > 0):
             log_result("expiry-unknown" if total is None else "expired",
                        len(rows), total)
     except Exception as exc:  # noqa: BLE001 - fire-and-forget
