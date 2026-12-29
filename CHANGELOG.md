@@ -424,6 +424,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- The correction hook and DeepSeek capture now report when the hub lacks
+  `apply_ops` and leave no undeliverable write in the queue. If the hub
+  cannot answer in time, captures still queue for offline delivery. The
+  principal issuer now counts padded UTF-8 values as the hub does (#767).
 - In remote mode, corrections that you type now reach the shared hub, and
   without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
   or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the

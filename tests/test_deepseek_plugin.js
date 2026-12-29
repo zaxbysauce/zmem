@@ -47,12 +47,17 @@ async function main() {
   console.error = (...args) => { errors.push(args.join(" ")); };
   try {
     mod.noteRegistryFailure("sid-ds-608-failure", "code=0");
+    mod.noteCaptureRefusal("capture", "hub_missing_apply_ops");
   } finally {
     console.error = originalError;
   }
   ok("a failed registration is reported on the host console",
     errors.some((line) => line.includes("session identity registration failed")
       && line.includes("sid-ds-608-failure")), errors.join(" | "));
+
+  ok("a hub refusal names the missing tool without suggesting a namespace change",
+    errors.some((line) => line.includes("hub_missing_apply_ops")
+      && line.includes("nothing was queued") && !line.includes("ZMEM_NAMESPACE")));
 
   const hostile = [];
   console.error = (...args) => { hostile.push(args.join(" ")); };

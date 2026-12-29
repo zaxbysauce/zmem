@@ -27,6 +27,8 @@ export function noteCaptureRefusal(sessionId, reason) {
   try {
     console.error("[zmem] capture refused session="
       + safeField(sessionId, 128) + " reason=" + safeField(reason, 64)
-      + "; set ZMEM_NAMESPACE to another project name");
+      + (reason === "hub_missing_apply_ops"
+        ? "; the hub does not offer apply_ops, nothing was queued"
+        : "; set ZMEM_NAMESPACE to another project name"));
   } catch { /* fail-open */ }
 }
