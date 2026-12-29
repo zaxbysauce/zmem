@@ -25,7 +25,8 @@ class QueueCustodyEdgesTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="zmem-a12-custody-")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        # Broker paths retain configured spelling, while queue custody resolves it.
+        self.root = Path(scratch.name).resolve(strict=True)
         self.env = {
             "ZMEM_STORE": str(self.root / "store.sqlite"),
             "ZMEM_DATA": str(self.root / "data"),
