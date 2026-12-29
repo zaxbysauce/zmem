@@ -506,7 +506,8 @@ The normalized resolved filename determines the hash. Moving a store
 directory with its queue keeps the relative queue path intact.
 
 `doctor --fleet` lists earlier locations that still contain queue evidence.
-Keep a backup and quiesce writers before inspecting legacy files.
+A custom store’s own diagnosis skips the recognized queue of an existing
+sibling default store. Keep a backup and quiesce writers before inspecting legacy files.
 Any decision about legacy queue ownership requires operator review.
 
 Queue text is redacted before disk, owner-only, ASCII-escaped, and read
@@ -795,10 +796,12 @@ never swallowed or reported at the wrong granularity.
   excluded after history is pruned. A late definitive success receipt
   resolves its matching expiry. Local and remote flush results report
   `expired_total` when available. Unreadable evidence makes the total
-  unknown. Broker logs and foreground stderr report positive totals
-  without operation content.
-- **Refusals retain separate evidence.** Pruning aged rejections stores
-  bounded metadata in `ops-<principal>.refused.jsonl`. The archive omits
+  unknown. Broker logs and foreground stderr report positive totals from
+  actual flush attempts without operation content. Idle reads keep unknown
+  status visible and leave historical totals to doctor.
+- **Refusals retain separate evidence.** Pruning aged rejections or
+  terminal dependency blocks stores bounded metadata in
+  `ops-<principal>.refused.jsonl`. The archive omits
   arguments and arbitrary error text. `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`
   falls back to `ZMEM_OPQUEUE_MAX_BYTES` when missing or invalid. No
   records are automatically evicted. Reaching the cap refuses the prune.

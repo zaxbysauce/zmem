@@ -303,10 +303,26 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         ):
             broker._flush_queue(object(), self.env, time.monotonic())
         self.assertEqual(flush.call_count, 0)
-        self.assertEqual(len(logs), 1)
-        self.assertEqual(logs[0].get("expired_total"), 1)
+        self.assertEqual(logs, [])
+
+        with (
+            mock.patch.object(broker, "_remaining_ms", return_value=250),
+            mock.patch.object(broker, "_log_record", side_effect=logs.append),
+            mock.patch.object(opqueue, "expired_total", return_value=None),
+        ):
+            broker._flush_queue(object(), self.env, time.monotonic())
+        self.assertEqual([row["expired_total"] for row in logs], ["unknown"])
+        logs.clear()
 
         queued = self.enqueue("held through expired cutoff")
+        with (
+            mock.patch.object(broker, "_remaining_ms", return_value=250),
+            mock.patch.object(broker, "_log_record", side_effect=logs.append),
+            mock.patch.object(opqueue, "flush", return_value={"ok": True, "expired_total": 1}) as flush,
+        ):
+            broker._flush_queue(object(), self.env, time.monotonic())
+        flush.assert_called_once()
+        self.assertEqual([row["expired_total"] for row in logs], [1])
         before = self.queue.read_bytes()
         pending_ids = {row["op_id"] for row in opqueue.pending("local", self.env)}
         positive_logs = [dict(record) for record in logs]
@@ -395,6 +411,94 @@ class QueueCustodyEdgesTest(unittest.TestCase):
         self.assertNotEqual(active_queue, holding_queue)
         self.assertIn(holding_queue.resolve(), opqueue.legacy_queue_dirs(holding_env))
         self.assertEqual(held_path.read_bytes(), held_bytes)
+
+    def test_blocked_outcome_archives_before_stale_expiry_removal(self):
+        row = self.enqueue("private blocked operation")
+        self.age_rows({row["op_id"]})
+        expiry = opqueue.expired_journal_path("local", self.env)
+        refusal = opqueue.refused_journal_path("local", self.env)
+        real_replace = os.replace
+
+        def fail_queue_replace(source, target):
+            if Path(target) == self.queue:
+                raise OSError("queue rewrite failed")
+            return real_replace(source, target)
+
+        with mock.patch.object(opqueue.os, "replace", side_effect=fail_queue_replace):
+            with self.assertRaisesRegex(OSError, "queue rewrite failed"):
+                self.enqueue("prune attempt")
+        opqueue.mark_receipts("local", [{
+            "op_id": row["op_id"], "status": "blocked", "error": "dependency_not_committed",
+        }], self.env)
+        before = self.queue.read_bytes()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            live = doctor._check_fleet_op_queue(self.root / "store.sqlite")["details"]
+        self.assertEqual(live["refused"], 1)
+        with self.assertRaises(opqueue.QueueOverflowError):
+            self.enqueue("archive must fit", {**self.env, "ZMEM_OPQUEUE_REFUSED_MAX_BYTES": "1"})
+        self.assertEqual(self.queue.read_bytes(), before)
+        self.assertEqual([entry["op_id"] for entry in opqueue.read_journal(expiry, self.env)],
+                         [row["op_id"]])
+
+        self.enqueue("archive succeeds")
+        archived = opqueue.read_journal(refusal, self.env)
+        self.assertEqual([(entry["op_id"], entry["status"], entry["error"]) for entry in archived],
+                         [(row["op_id"], "blocked", "dependency_not_committed")])
+        self.assertNotIn("private blocked operation", json.dumps(archived))
+        self.assertEqual(opqueue.read_journal(expiry, self.env), [])
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            details = doctor._check_fleet_op_queue(self.root / "store.sqlite")["details"]
+        self.assertEqual((details["refused"], details["expired"]), (1, 0))
+
+    def test_custom_store_does_not_claim_active_default_queue_as_legacy(self):
+        default_store = self.root / "store.sqlite"
+        default_store.touch()
+        self.enqueue("default store work")
+        queue_before = self.queue.read_bytes()
+        custom_store = self.root / "custom.sqlite"
+        custom_env = {**self.env, "ZMEM_STORE": str(custom_store)}
+        self.assertNotIn(self.queue.parent, opqueue.legacy_queue_dirs(custom_env))
+        with mock.patch.dict(os.environ, custom_env, clear=True):
+            details = doctor._check_fleet_op_queue(custom_store)["details"]
+        self.assertNotIn("legacy_queue_paths", details)
+        self.assertEqual(details["depth"], 0)
+        self.assertEqual(self.queue.read_bytes(), queue_before)
+
+        physical_queue = self.root / "aliased-default-queue"
+        real_resolve = Path.resolve
+
+        def resolve_with_alias(path, *args, **kwargs):
+            if path == self.queue.parent:
+                return physical_queue
+            return real_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", resolve_with_alias):
+            self.assertNotIn(physical_queue, opqueue.legacy_queue_dirs(custom_env))
+
+        def resolve_default_elsewhere(path, *args, **kwargs):
+            if path == default_store:
+                return self.root / "other" / "store.sqlite"
+            return real_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", resolve_default_elsewhere):
+            self.assertIn(self.queue.parent, opqueue.legacy_queue_dirs(custom_env))
+
+    def test_foreground_known_idle_expiry_is_quiet(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        from storelib import remote_gate
+
+        stderr = StringIO()
+        with redirect_stderr(stderr), mock.patch.object(opqueue, "expired_total", return_value=3):
+            remote_gate._report_expired_total(opqueue, self.env, None)
+            remote_gate._report_expired_total(opqueue, self.env, {"ok": True, "expired_total": 3})
+            remote_gate._report_expired_total(opqueue, self.env, {})
+        self.assertEqual(stderr.getvalue(), "[zmem] ops-flush expired_total=3\n" * 2)
+        stderr = StringIO()
+        with redirect_stderr(stderr), mock.patch.object(opqueue, "expired_total", return_value=None):
+            remote_gate._report_expired_total(opqueue, self.env, None)
+        self.assertEqual(stderr.getvalue(), "[zmem] ops-flush expired_total=unknown\n")
 
 
 if __name__ == "__main__":

@@ -6900,17 +6900,17 @@ def _check_fleet_op_queue(resolved_store: Path,
                     oldest = timestamp if oldest is None else min(oldest, timestamp)
                 else:
                     malformed_ts += 1
-            elif status == "rejected":
+            elif status in opqueue.REFUSAL_STATUSES:
                 if key is not None and key in refused_ids:
                     continue
                 if key is not None:
                     refused_ids.add(key)
                 refused += 1
                 if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
-                    refused_rows.append({
-                        **opqueue.refusal_metadata(entry),
-                        "content": opqueue.operation_preview(entry, limit=60),
-                    })
+                    sample = opqueue.refusal_metadata(entry)
+                    if status == "rejected":
+                        sample["content"] = opqueue.operation_preview(entry, limit=60)
+                    refused_rows.append(sample)
             else:
                 retired += 1
 

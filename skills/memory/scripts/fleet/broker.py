@@ -341,9 +341,8 @@ def _flush_queue(http: transport.McpHttp, env: Mapping[str, str],
             return
         rows = opqueue.pending("local", env)
         if not rows:
-            total = expiry_value()
-            if total is None or total > 0:
-                log_result("expiry-unknown" if total is None else "expired", 0, total)
+            if expiry_value() is None:
+                log_result("expiry-unknown", 0, None)
             return
         result = opqueue.flush(
             "local", http, env, deadline_ms=remaining_ms,

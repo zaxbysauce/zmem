@@ -33,6 +33,7 @@ _LINE_CAP = 200
 # The hub refuses any batch over 256 ops (mcp_server apply_ops) — the
 # flush chunks to that limit so a large backlog drains instead of wedging.
 FLUSH_CHUNK = 256
+REFUSAL_STATUSES = ("rejected", "blocked")
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
 NAMESPACE_REFUSAL = ("the namespace looks like a credential; nothing was "
                      "queued. Give another namespace, for example with "
@@ -81,13 +82,19 @@ def legacy_queue_dirs(env=None) -> tuple[Path, ...]:
     """Return earlier candidate locations for read-only operator diagnosis."""
     host = _host_config()
     selected = host.resolve_store_path(env)
-    active = _store_queue_dir(selected.resolve())
+    active = _store_queue_dir(selected.resolve()).resolve()
     paths = [selected.parent / QUEUE_DIR_NAME]
     data_dir = host.configured_data_dir(env)
     if data_dir is not None:
         paths.append(data_dir / QUEUE_DIR_NAME)
-    candidates = dict.fromkeys(path.resolve() for path in paths)
-    return tuple(path for path in candidates if path != active)
+    candidates = {}
+    active_queues = {active}
+    for path in paths:
+        candidates[path.resolve()] = None
+        sibling = path.parent / "store.sqlite"
+        if sibling.is_file():
+            active_queues.add(_store_queue_dir(sibling.resolve()).resolve())
+    return tuple(path for path in candidates if path not in active_queues)
 
 
 def queue_path(principal: str, env=None) -> Path:
@@ -467,7 +474,7 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
         entries, expired_rows, retired_rows = _partition_by_age(
             prior_entries, _max_age_days(env))
         live = [e for e in entries
-                if e.get("status") not in ("rejected", "blocked")]
+                if e.get("status") not in REFUSAL_STATUSES]
         if dedup_key:
             for e in live:
                 if e.get("dedup_key") == dedup_key:
@@ -513,9 +520,9 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                 for row in expired_rows
             ], max_bytes)
             _append_loss_journal(refused_journal_path(principal, env), [
-                {"op_id": row["op_id"], "status": "rejected",
+                {"op_id": row["op_id"], "status": row["status"],
                  "refused_at": now, **refusal_metadata(row)}
-                for row in retired_rows if row.get("status") == "rejected"
+                for row in retired_rows if row.get("status") in REFUSAL_STATUSES
             ], _refused_max_bytes(env))
             _discard_stale_expiries(expiry_journal, _entry_ids(retired_rows), max_bytes)
             _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)

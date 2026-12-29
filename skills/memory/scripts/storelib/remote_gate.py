@@ -490,7 +490,7 @@ def _report_expired_total(opqueue, env, result: Any) -> None:
             total = opqueue.expired_total("local", env)
         except Exception:  # noqa: BLE001 - an unreadable journal is unknown
             total = None
-    if type(total) is int and total == 0:
+    if type(total) is int and (total == 0 or not isinstance(result, dict)):
         return
     shown = str(total) if type(total) is int and total > 0 else "unknown"
     print(f"[zmem] ops-flush expired_total={shown}", file=sys.stderr)
@@ -572,7 +572,7 @@ def _route_prefetch(args: Any) -> None:
                     deadline_ms=flush_slice_ms,
                     absolute_deadline=flush_cutoff)
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
-            pass
+            flush_result = {}  # Preserve reporting for a failed attempt.
         _report_expired_total(opqueue, env, flush_result)
     try:
         if not prepared:
@@ -795,7 +795,7 @@ def _route_read(cmd: str, args: Any) -> None:
                 deadline_ms=flush_slice_ms,
                 absolute_deadline=flush_cutoff)
         except Exception:  # noqa: BLE001 - flush is best-effort, never fatal
-            pass
+            flush_result = {}  # Preserve reporting for a failed attempt.
         _report_expired_total(opqueue, flush_env, flush_result)
     # The read gets its OWN full deadline window (the flush shares only its
     # bounded slice), so a healthy-hub read is never starved by the flush.
