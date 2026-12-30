@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "2aa4ac5b3ddb0f51e93e9cf4fe9d595333ae006a8a7d10254eac1cbee8fda80c",
+  "digest": "b2477fc0ae73a00b2321c774d2c86a478eec982088934816efa32a8d1ec92dcf",
   "files": {
     ".agents/plugins/marketplace.json": "599c2fe809d975610997b613c66a4f232187d7babe1298adb638be18cafd9091",
     ".claude-plugin/marketplace.json": "7fb65274611f988e2f7a1c8946b5156c66ba82344a0d5d4160f96f1a5501a2dc",
@@ -222,7 +222,7 @@
     "skills/memory/scripts/storelib/procedure_cli.py": "d3cc45183e2a445faa804ddb8343df17479b8f478390fffadedfaa62051330af",
     "skills/memory/scripts/storelib/procedures.py": "af63fc254f6c8b5423641249ebac1060b5a4ec10b280dfb014a134db6cc52ab9",
     "skills/memory/scripts/storelib/promote.py": "0a5706cd30a1593d84d954e0e4c874680eb7809fe9cfbb95be8f51788961878a",
-    "skills/memory/scripts/storelib/purge.py": "f2c6c1e7d31ee2eb626ad9b522a08300f39233e087f44701716361d2957e78b5",
+    "skills/memory/scripts/storelib/purge.py": "4322a2b4e68150ddf6ddacd2925dac9d6353ad5669eed6068c520a859d8ee53b",
     "skills/memory/scripts/storelib/query_ambiguity.py": "7c22244534e72977a05de600b7601a0652a471c705f29fcde27b47dcc65aa325",
     "skills/memory/scripts/storelib/readonly.py": "d070d28193e97de48ec9d7ad81be6e7fe7bdbb5097851ba340a680f999267d10",
     "skills/memory/scripts/storelib/recall.py": "14f94b4a954cb1a1d2628e7acf72a09c1b059b5a4413e8f4f824c56e5ac6694f",
@@ -233,7 +233,7 @@
     "skills/memory/scripts/storelib/reservation_receipt.py": "7cc280a63dfc787859b84cb93d35e7340206826b76db19f8497ebf29f4af86bb",
     "skills/memory/scripts/storelib/response_budget.py": "123af9fe35848c5fe92297ac477aad8f36384a73f106eda562137673de0b1145",
     "skills/memory/scripts/storelib/retain.py": "05f50f0b065ff566efef03c72dd6f294d3b68b28e5f4d0a26e6fc8f28fa07c77",
-    "skills/memory/scripts/storelib/schema.py": "a3509c89e04734fe43f46f306202e539e92426d5da06d7188aca7857bb43cf95",
+    "skills/memory/scripts/storelib/schema.py": "ef9d32251549912f3b4ce55052b602a96ea99dbff415e64a801b189919c7a549",
     "skills/memory/scripts/storelib/scoped_add.py": "1af96491ecf6b2f7d9c06979f0a66ea51e05cdc1f0021990c8876aeeddfcf4ba",
     "skills/memory/scripts/storelib/session_receipt.py": "fc488fa2c42cec610dc66b2ef2603c83aba5ff1919fd3b66f4017da40c907bd5",
     "skills/memory/scripts/storelib/session_registry.py": "0082995a80892d22594079d187320808b223b58bf8c075169594641544c7b84e",
