@@ -1249,17 +1249,29 @@ def _schema_shape_is_current(conn: sqlite3.Connection, version: int | None) -> b
 
 
 def _remember_schema_shape(conn: sqlite3.Connection, version: int | None) -> None:
+    """Best-effort: the memo is an optimization, never a reason to fail an open.
+
+    A store whose meta table refuses the write (e.g. an ABORT trigger on meta)
+    must still open exactly as before; the next open simply runs the full path
+    again.
+    """
     if version != SUPPORTED_SCHEMA_VERSION:
         return
     cookie = _schema_shape_cookie(conn)
     if cookie is None:
         return
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES (?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (_SCHEMA_SHAPE_MEMO_KEY, str(cookie)),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_SCHEMA_SHAPE_MEMO_KEY, str(cookie)),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
 
 
 def _prepare_store(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> None:
