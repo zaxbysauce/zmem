@@ -63,7 +63,7 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 * **opencode:** explain PostgreSQL hubs, archive answers, search on recall ([#751](https://github.com/zaxbysauce/zmem/issues/751)) ([fd3fece](https://github.com/zaxbysauce/zmem/commit/fd3fecea2566b20e2132b3d0c5adb99c8e12812f))
 * **ops:** retire procedures after queued changes and list writes by tag ([#752](https://github.com/zaxbysauce/zmem/issues/752)) ([3ff5f4d](https://github.com/zaxbysauce/zmem/commit/3ff5f4d33eab089d1fbd04cd0183801fe94479bd))
 * **purge:** follow moved rows and fail only on real residue ([#756](https://github.com/zaxbysauce/zmem/issues/756)) ([ff81080](https://github.com/zaxbysauce/zmem/commit/ff81080a7b16b494192adb418eb1bb7edf981994))
-* **remote:** keep queued writes on a map fault and refuse explicit writes when `apply_ops` is unavailable ([#755](https://github.com/zaxbysauce/zmem/issues/755)) ([fdd70cf](https://github.com/zaxbysauce/zmem/commit/fdd70cffb212b5a463cb899bcc2adef08628037e))
+* **remote:** keep queued writes on a map fault and refuse explicit writes when the capability check reports no `apply_ops` ([#755](https://github.com/zaxbysauce/zmem/issues/755)) ([fdd70cf](https://github.com/zaxbysauce/zmem/commit/fdd70cffb212b5a463cb899bcc2adef08628037e))
 * **remote:** store typed corrections and name hub refusals ([#750](https://github.com/zaxbysauce/zmem/issues/750)) ([fee0078](https://github.com/zaxbysauce/zmem/commit/fee0078685b263c07ef43aed5a7737ec28009fbd))
 * **store:** renew expired state facts and bound joined tags ([#753](https://github.com/zaxbysauce/zmem/issues/753)) ([3f18ec3](https://github.com/zaxbysauce/zmem/commit/3f18ec38c6520cccf88f26308ad41310b0cc5567))
 
@@ -241,9 +241,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   damaged map validator (`fleet/principal_map.py`) gives the same retryable
   refusal; the hub logs it at startup and `doctor` reports that the map cannot
   be checked. In remote mode,
-  the CLI and `ops-enqueue` refuse a write with exit 2 when the hub does not
-  offer the `apply_ops` tool, for example a PostgreSQL hub, instead of queueing
-  an op that can never arrive. A write to an unreachable hub still queues (#713).
+  the CLI and `ops-enqueue` refuse a write with exit 2 when a fresh or cached
+  capability answer reports that the hub lacks `apply_ops`. Without a valid
+  cached answer, a write to an unreachable hub still queues. A positive answer
+  is cached for up to one hour, so explicit writes can still queue during that
+  window after a hub switches to PostgreSQL (#713).
 
 - Automatic capture hooks still queue without checking for `apply_ops`. On a
   PostgreSQL hub, these captures cannot flush and can expire in the queue.
