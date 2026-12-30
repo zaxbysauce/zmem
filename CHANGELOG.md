@@ -117,19 +117,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - `purge` no longer fails because a word of the purged text is part of the
   store's own schema text (the SQL with its comments, or a fixed key), if no
   cell holds that word. It emits a generic schema warning without showing the
-  matched word. A counted word in a kept row, including inside a longer word,
-  is a code-5 residue finding. Purge also detects text it missed before: in a
-  long row, inside JSON, or in punctuated single-word text. A word that purge
-  does not count, such as a whole word in a kept row or a whole word of the
-  schema SQL, gives a warning. After deletion, cleanup continues after a
-  failure. Each recorded failure is reported, and the first determines the
-  exit code. For live-database residue, the diagnostic lists a capped set of
-  locations without printing the matching plaintext. A snapshot that
-  disappears during purge is named in a backup scrub failure with recovery
-  instructions. Before, purge put an empty file in its place and could call
-  it clean. A vanished snapshot or failure to retire an installed procedure
-  is a code-6 failure. An edited procedure that is kept gives a warning. The
-  recovery instructions retain the deny-list. (#711)
+  matched word. It can also warn about tokens in rows kept by design. A whole
+  word in a retained row can suppress the corresponding token search without
+  excluding a match of the complete purged text. The verifier can also detect
+  residue inside longer words, long rows, JSON, and punctuated single-word
+  text. After deletion, cleanup continues after a failure. Each recorded
+  failure is reported, and the first determines the exit code. Live-database
+  residue is a code-5 failure. Its diagnostic lists a capped set of locations
+  without printing the matching plaintext. If a previously discovered snapshot
+  disappears during `--scrub-backups`, purge names it in the backup scrub
+  failure and gives recovery instructions. Before, purge put an empty file in
+  its place and could call it clean. A failure to scrub that missing snapshot
+  or to retire an installed procedure is a code-6 failure. Purge warns about
+  edited procedures it keeps. The recovery instructions say to keep the IDs
+  in the deny-list. (#711)
 
 - A damaged or unreadable correction queue is no longer treated as empty and
   overwritten, DeepSeek auto-retain now receives the turn's records, and
