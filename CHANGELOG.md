@@ -93,38 +93,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   configuration does not disable by name, and no longer accepts the approval of
   another repository. `rekey` closes its lock file after a fatal lock error.
 
-- A damaged or unreadable correction queue is no longer treated as empty and
-  overwritten, DeepSeek auto-retain now receives the turn's records, and
-  reviewed auto-retain candidates are not queued again, unless the record of
-  reviewed candidates is damaged (#717, #718, #719).
-  Visible changes: a repeated-error candidate has a stable id, and any candidate
-  cleared before the upgrade can return once (one still queued then can appear
-  twice); `queue-list` reports a damaged or
-  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
-  copies, but refuses (exit 2) one that cannot be read, and names the copies
-  that it already deleted when it stops part way; an unexpected `queue-clear`
-  failure now exits 2; Codex messages without an id are
-  now read (auto-retain found nothing in real Codex rollouts before).
-  When the project is unknown, auto-retain queues nothing (the Hermes provider
-  still files to its `user:global` default).
-- A training export stops when a selected memory gets the `untrusted_web` label
-  or passes its expiry date while the export runs, and a snapshot name is bound
-  to that eligibility. A name that an earlier version bound is refused if a
-  memory of any capture in its scope is ineligible now; export again with a new
-  `--snapshot-id`. (#736)
-
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after
   an empty contested override, and prevent a failed cluster from immediately
   retrying under a lower-ranked keeper. (#716)
-
-- The offline fleet snapshot is stored complete, or the previous one stays.
-  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
-  A separate process downloads it with 120 seconds for the hub, so no prompt
-  waits for it and a slow hub still gets its snapshot stored. A refresh that
-  runs out of time is reported as `time-limit` and a disk or database error as
-  `storage-error`, and `doctor --fleet` shows the last failure (#715).
 
 - The Windows doctor UNC-path test fixture now fails closed instead of
   letting an unrecognized share root reach the real `os.stat` (#680).
@@ -234,11 +207,40 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   does not count (a kept row holds it as a whole word, or it is a whole word of
   the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
   runs after an earlier failure, and the output names each row that still holds
-  a word. A snapshot that disappears during the purge always gives exit 6, and
-  the message names it and says what to do. Before, purge put an empty file in
-  its place and could call it clean. An installed procedure that could not be
-  retired gives exit 6, and an edited one that is kept gives a WARNING. The
-  advice no longer tells you to clear the deny-list. (#711)
+  a word. A snapshot that disappears during purge is reported by name as a
+  backup scrub failure, with recovery instructions. Before, purge put an
+  empty file in its place and could call it clean. A vanished snapshot or a
+  failure to retire an installed procedure gives exit 6 only if it is the
+  first failure. An edited procedure that is kept gives a WARNING. The advice
+  no longer tells you to clear the deny-list. (#711)
+
+- A damaged or unreadable correction queue is no longer treated as empty and
+  overwritten, DeepSeek auto-retain now receives the turn's records, and
+  reviewed auto-retain candidates are not queued again, unless the record of
+  reviewed candidates is damaged (#717, #718, #719).
+  Visible changes: a repeated-error candidate has a stable id, and any candidate
+  cleared before the upgrade can return once (one still queued then can appear
+  twice); `queue-list` reports a damaged or
+  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
+  copies, but refuses (exit 2) one that cannot be read, and names the copies
+  that it already deleted when it stops part way; an unexpected `queue-clear`
+  failure now exits 2; Codex messages without an id are
+  now read (auto-retain found nothing in real Codex rollouts before).
+  When the project is unknown, auto-retain queues nothing (the Hermes provider
+  still files to its `user:global` default).
+
+- A training export stops when a selected memory gets the `untrusted_web` label
+  or passes its expiry date while the export runs, and a snapshot name is bound
+  to that eligibility. A name that an earlier version bound is refused if a
+  memory of any capture in its scope is ineligible now; export again with a new
+  `--snapshot-id`. (#736)
+
+- The offline fleet snapshot is stored complete, or the previous one stays.
+  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
+  A separate process downloads it with 120 seconds for the hub, so no prompt
+  waits for it and a slow hub still gets its snapshot stored. A refresh that
+  runs out of time is reported as `time-limit` and a disk or database error as
+  `storage-error`, and `doctor --fleet` shows the last failure (#715).
 
 ## [0.176.0](https://github.com/zaxbysauce/zmem/compare/v0.175.0...v0.176.0) (2026-12-25)
 
