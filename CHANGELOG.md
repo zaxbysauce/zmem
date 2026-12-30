@@ -25,6 +25,141 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Preserve SQLite memory expiry boundaries during consolidation and durable adds.
+  When a merge grows the keeper text, mark its embedding for rebuild even if
+  the connection cannot load sqlite-vec. Keep eligible merges available after
+  an empty contested override, and prevent a failed cluster from immediately
+  retrying under a lower-ranked keeper. (#716)
+
+- The Windows doctor UNC-path test fixture now fails closed instead of
+  letting an unrecognized share root reach the real `os.stat` (#680).
+- `stats` pins its multi-SELECT census read (totals, namespaces, signals,
+  embedding coverage, per-revision membership) to one explicit read
+  transaction so a concurrent writer cannot produce mixed totals (#609).
+- The session identity registry and closeout sidecars are hardened (#608):
+  every JSONL append repairs a torn line boundary before writing, the shared
+  reader recovers concatenated complete records, a failed registry write is
+  recorded on the decision log (or stderr), and a corrupt marker or receipts
+  file refuses with the documented rc 2 JSON report instead of a traceback.
+- Give dispatched DeepSeek reconnect writes a bounded response window and
+  preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
+
+## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **capture:** keep the correction queue safe and retain from every host ([#717](https://github.com/zaxbysauce/zmem/issues/717), [#718](https://github.com/zaxbysauce/zmem/issues/718), [#719](https://github.com/zaxbysauce/zmem/issues/719)) ([#747](https://github.com/zaxbysauce/zmem/issues/747)) ([64e1c55](https://github.com/zaxbysauce/zmem/commit/64e1c55b4da9798c92e44f9b597e346540f7fbba))
+* **doctor,cli:** name the real cause in four operator messages ([#749](https://github.com/zaxbysauce/zmem/issues/749)) ([e2c368a](https://github.com/zaxbysauce/zmem/commit/e2c368ad969fc46d4b561b9a4641846a26c722e0))
+* **eval:** report rerank coverage and declaration failures accurately ([#745](https://github.com/zaxbysauce/zmem/issues/745)) ([618fa3c](https://github.com/zaxbysauce/zmem/commit/618fa3c8fec493054a06901206c990500aed77f9))
+* **export:** recheck memory eligibility during a training export ([#736](https://github.com/zaxbysauce/zmem/issues/736)) ([#746](https://github.com/zaxbysauce/zmem/issues/746)) ([1314a2a](https://github.com/zaxbysauce/zmem/commit/1314a2ae5ec361ba5cc73f06840d9d072b86662d))
+* **fleet:** CI remediation — manifest regeneration, per-op test adaptation, transport envelope fix, rebase onto main ([1d56969](https://github.com/zaxbysauce/zmem/commit/1d56969b820ea384976541181cf75d5832606c67))
+* **fleet:** make queued writes visible, bounded, and correct ([#761](https://github.com/zaxbysauce/zmem/issues/761)) ([74b48dc](https://github.com/zaxbysauce/zmem/commit/74b48dc853b40bcd2ad8f7dce6c27fb2ff930e24)) ([69f7aae](https://github.com/zaxbysauce/zmem/commit/69f7aaed37feb2b0890a9b67c755377a2f9b4a7a))
+* **fleet:** preserve queue custody and durable loss reporting ([#773](https://github.com/zaxbysauce/zmem/issues/773)) ([efb11df](https://github.com/zaxbysauce/zmem/commit/efb11dfa95c3b5677c312dec0576e4351829a27a))
+* **fleet:** publish complete offline snapshots without blocking the prompt ([#714](https://github.com/zaxbysauce/zmem/issues/714), [#715](https://github.com/zaxbysauce/zmem/issues/715)) ([#748](https://github.com/zaxbysauce/zmem/issues/748)) ([fad4965](https://github.com/zaxbysauce/zmem/commit/fad4965ff84ac6f2d56eccd9eb453eb60879b3b7))
+* **fleet:** review revisions — per-op denial legs, dir alignment, staged-row flush controls ([44a8a5d](https://github.com/zaxbysauce/zmem/commit/44a8a5d3cf7f39de819f55959fcfe98eb1d1bd4a))
+* **memory:** finish semantic previews under concurrent writes ([#763](https://github.com/zaxbysauce/zmem/issues/763)) ([e27f7b0](https://github.com/zaxbysauce/zmem/commit/e27f7b0718e02420c287ad180e51e9df3be8338f))
+* **mine:** find every project folder and offer each correction once ([#754](https://github.com/zaxbysauce/zmem/issues/754)) ([5767aee](https://github.com/zaxbysauce/zmem/commit/5767aee348fdf0ff8f2a315e77bced4b9f5718e9))
+* **opencode:** explain PostgreSQL hubs, archive answers, search on recall ([#751](https://github.com/zaxbysauce/zmem/issues/751)) ([fd3fece](https://github.com/zaxbysauce/zmem/commit/fd3fecea2566b20e2132b3d0c5adb99c8e12812f))
+* **ops:** retire procedures after queued changes and list writes by tag ([#752](https://github.com/zaxbysauce/zmem/issues/752)) ([3ff5f4d](https://github.com/zaxbysauce/zmem/commit/3ff5f4d33eab089d1fbd04cd0183801fe94479bd))
+* **purge:** follow moved rows and fail only on real residue ([#756](https://github.com/zaxbysauce/zmem/issues/756)) ([ff81080](https://github.com/zaxbysauce/zmem/commit/ff81080a7b16b494192adb418eb1bb7edf981994))
+* **remote:** keep queued writes on a map fault and refuse explicit writes when `apply_ops` is unavailable ([#755](https://github.com/zaxbysauce/zmem/issues/755)) ([fdd70cf](https://github.com/zaxbysauce/zmem/commit/fdd70cffb212b5a463cb899bcc2adef08628037e))
+* **remote:** store typed corrections and name hub refusals ([#750](https://github.com/zaxbysauce/zmem/issues/750)) ([fee0078](https://github.com/zaxbysauce/zmem/commit/fee0078685b263c07ef43aed5a7737ec28009fbd))
+* **store:** renew expired state facts and bound joined tags ([#753](https://github.com/zaxbysauce/zmem/issues/753)) ([3f18ec3](https://github.com/zaxbysauce/zmem/commit/3f18ec38c6520cccf88f26308ad41310b0cc5567))
+
+### Compatibility and operator notes
+
+- OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
+  the transcript archive keeps assistant content with secret shapes masked, and
+  an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
+  delivery reservation of #723 AC2 is not part of this change.
+  Visible changes on Linux and macOS: the default archive folder becomes 0700
+  and a session file 0600 at the next write, also when an earlier version made
+  them. Files stay as they were until the first write after the upgrade. Other
+  accounts (for example a backup or service user) lose access to this folder; a
+  program that already had a file open keeps its read access until it closes it.
+  The adapter writes no turn, and prints one line on stderr for each turn, when
+  the mount ignores the mode change, or when the folder or file is a symlink or
+  has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
+  folder; the adapter does not change modes there, so choose a private folder:
+  files there follow your umask, and they now hold assistant text and tool
+  output. A nested host that inherits this variable while its `ZMEM_DATA` differs
+  does not harden the folder; the outer host normally has already made it private.
+  On all systems, a `~` at the start of that variable now means the home folder,
+  as in `mine-history`. Files that an earlier version wrote to a folder named `~`
+  are not moved.
+  An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
+  and reports removed rows as `global_rows_removed`. In a search of all
+  namespaces (`*`) it then reads up to 48 rows on the hub, which counts them as
+  used. `limit: 0` returns an empty
+  answer with the reason `zero-limit` on a hub; with a local store it stops only
+  the project rows.
+
+- `purge` can now remove a row that was moved to another namespace, together
+  with its superseded versions there: use the new flag
+  `--allow-cross-namespace`. Without it, purge names the rows of other
+  namespaces that it would delete, deletes nothing, changes no backup, and
+  returns 4. An imported row can name an unrelated superseded row as its older
+  version. Purge also refuses now, without the flag, if it would change another
+  namespace than that of the purged row in one of these ways: delete an episode
+  summary, delete the evidence of an episode, or remove merged text from a kept
+  row. The same applies if a backup has another row with the id, in another
+  namespace. `--json` gives the `kind` of each row. The rows are checked again in
+  the transaction that deletes them. (#710)
+- The id of evidence that `purge` deleted no longer blocks the import of a
+  memory with the same id, and a second run no longer treats it as a purged
+  memory. For this, `purged_at` in the deny-list now also says what the id was,
+  and for a memory it has a hash of its namespace. A second run over a backup
+  needs `--allow-cross-namespace` if the backup holds the row in another
+  namespace than the store had, for example after a rename. Entries from older
+  versions do not say what the id was: a second run can then ask for the flag
+  too before it changes a backup. (#710)
+- `purge` no longer fails because a word of the purged text is part of the
+  store's own schema text (the SQL with its comments, or a fixed key), if no
+  cell holds that word. It emits a generic schema warning without showing the
+  matched word. A word in a kept row, also inside a longer word, gives exit 5.
+  Purge now
+  also fails for text that it missed before: a long row, a copy inside JSON, and
+  a text of one word that is written with other punctuation. A word that purge
+  does not count (a kept row holds it as a whole word, or it is a whole word of
+  the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
+  runs after an earlier failure. Output reports a capped list of surviving
+  locations without printing the matching plaintext. A snapshot that disappears
+  during purge is reported by name as a
+  backup scrub failure, with recovery instructions. Before, purge put an
+  empty file in its place and could call it clean. A vanished snapshot or a
+  failure to retire an installed procedure gives exit 6 only if it is the
+  first failure. An edited procedure that is kept gives a WARNING. The advice
+  no longer tells you to clear the deny-list. (#711)
+
+- A damaged or unreadable correction queue is no longer treated as empty and
+  overwritten, DeepSeek auto-retain now receives the turn's records, and
+  reviewed auto-retain candidates are not queued again, unless the record of
+  reviewed candidates is damaged (#717, #718, #719).
+  Visible changes: a repeated-error candidate has a stable id, and any candidate
+  cleared before the upgrade can return once (one still queued then can appear
+  twice); `queue-list` reports a damaged or
+  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
+  copies, but refuses (exit 2) one that cannot be read, and names the copies
+  that it already deleted when it stops part way; an unexpected `queue-clear`
+  failure now exits 2; Codex messages without an id are
+  now read (auto-retain found nothing in real Codex rollouts before).
+  When the project is unknown, auto-retain queues nothing (the Hermes provider
+  still files to its `user:global` default).
+
+- A training export stops when a selected memory gets the `untrusted_web` label
+  or passes its expiry date while the export runs, and a snapshot name is bound
+  to that eligibility. A name that an earlier version bound is refused if a
+  memory of any capture in its scope is ineligible now; export again with a new
+  `--snapshot-id`. (#736)
+
+- The offline fleet snapshot is stored complete, or the previous one stays.
+  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
+  A separate process downloads it with 120 seconds for the hub, so no prompt
+  waits for it and a slow hub still gets its snapshot stored. A refresh that
+  runs out of time is reported as `time-limit` and a disk or database error as
+  `storage-error`, and `doctor --fleet` shows the last failure (#715).
+
 - In remote mode, corrections that you type now reach the shared hub, and
   without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
   or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
@@ -93,24 +228,6 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   configuration does not disable by name, and no longer accepts the approval of
   another repository. `rekey` closes its lock file after a fatal lock error.
 
-- Preserve SQLite memory expiry boundaries during consolidation and durable adds.
-  When a merge grows the keeper text, mark its embedding for rebuild even if
-  the connection cannot load sqlite-vec. Keep eligible merges available after
-  an empty contested override, and prevent a failed cluster from immediately
-  retrying under a lower-ranked keeper. (#716)
-
-- The Windows doctor UNC-path test fixture now fails closed instead of
-  letting an unrecognized share root reach the real `os.stat` (#680).
-- `stats` pins its multi-SELECT census read (totals, namespaces, signals,
-  embedding coverage, per-revision membership) to one explicit read
-  transaction so a concurrent writer cannot produce mixed totals (#609).
-- The session identity registry and closeout sidecars are hardened (#608):
-  every JSONL append repairs a torn line boundary before writing, the shared
-  reader recovers concatenated complete records, a failed registry write is
-  recorded on the decision log (or stderr), and a corrupt marker or receipts
-  file refuses with the documented rc 2 JSON report instead of a traceback.
-- Give dispatched DeepSeek reconnect writes a bounded response window and
-  preserve live prefetch after a successful flush ([#647](https://github.com/zaxbysauce/zmem/issues/647)).
 - A hub whose token map file cannot be read no longer makes clients lose queued
   writes. The op engine refuses the whole batch with the retryable reason
   `principal_map_unavailable`, and the client keeps every op pending until the
@@ -128,119 +245,18 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   offer the `apply_ops` tool, for example a PostgreSQL hub, instead of queueing
   an op that can never arrive. A write to an unreachable hub still queues (#713).
 
-## [0.176.1](https://github.com/zaxbysauce/zmem/compare/v0.176.0...v0.176.1) (2026-12-29)
+- Automatic capture hooks still queue without checking for `apply_ops`. On a
+  PostgreSQL hub, these captures cannot flush and can expire in the queue.
+  Check `doctor --fleet` for pending or expired operations. Explicit CLI
+  writes and `ops-enqueue` follow the refusal rules above. (#755)
 
-
-### Bug Fixes
-
-* **capture:** keep the correction queue safe and retain from every host ([#717](https://github.com/zaxbysauce/zmem/issues/717), [#718](https://github.com/zaxbysauce/zmem/issues/718), [#719](https://github.com/zaxbysauce/zmem/issues/719)) ([#747](https://github.com/zaxbysauce/zmem/issues/747)) ([64e1c55](https://github.com/zaxbysauce/zmem/commit/64e1c55b4da9798c92e44f9b597e346540f7fbba))
-* **doctor,cli:** name the real cause in four operator messages ([#749](https://github.com/zaxbysauce/zmem/issues/749)) ([e2c368a](https://github.com/zaxbysauce/zmem/commit/e2c368ad969fc46d4b561b9a4641846a26c722e0))
-* **eval:** report rerank coverage and declaration failures accurately ([#745](https://github.com/zaxbysauce/zmem/issues/745)) ([618fa3c](https://github.com/zaxbysauce/zmem/commit/618fa3c8fec493054a06901206c990500aed77f9))
-* **export:** recheck memory eligibility during a training export ([#736](https://github.com/zaxbysauce/zmem/issues/736)) ([#746](https://github.com/zaxbysauce/zmem/issues/746)) ([1314a2a](https://github.com/zaxbysauce/zmem/commit/1314a2ae5ec361ba5cc73f06840d9d072b86662d))
-* **fleet:** CI remediation — manifest regeneration, per-op test adaptation, transport envelope fix, rebase onto main ([1d56969](https://github.com/zaxbysauce/zmem/commit/1d56969b820ea384976541181cf75d5832606c67))
-* **fleet:** make queued writes visible, bounded, and correct ([#761](https://github.com/zaxbysauce/zmem/issues/761)) ([74b48dc](https://github.com/zaxbysauce/zmem/commit/74b48dc853b40bcd2ad8f7dce6c27fb2ff930e24)) ([69f7aae](https://github.com/zaxbysauce/zmem/commit/69f7aaed37feb2b0890a9b67c755377a2f9b4a7a))
-* **fleet:** preserve queue custody and durable loss reporting ([#773](https://github.com/zaxbysauce/zmem/issues/773)) ([efb11df](https://github.com/zaxbysauce/zmem/commit/efb11dfa95c3b5677c312dec0576e4351829a27a))
-* **fleet:** publish complete offline snapshots without blocking the prompt ([#714](https://github.com/zaxbysauce/zmem/issues/714), [#715](https://github.com/zaxbysauce/zmem/issues/715)) ([#748](https://github.com/zaxbysauce/zmem/issues/748)) ([fad4965](https://github.com/zaxbysauce/zmem/commit/fad4965ff84ac6f2d56eccd9eb453eb60879b3b7))
-* **fleet:** review revisions — per-op denial legs, dir alignment, staged-row flush controls ([44a8a5d](https://github.com/zaxbysauce/zmem/commit/44a8a5d3cf7f39de819f55959fcfe98eb1d1bd4a))
-* **memory:** finish semantic previews under concurrent writes ([#763](https://github.com/zaxbysauce/zmem/issues/763)) ([e27f7b0](https://github.com/zaxbysauce/zmem/commit/e27f7b0718e02420c287ad180e51e9df3be8338f))
-* **mine:** find every project folder and offer each correction once ([#754](https://github.com/zaxbysauce/zmem/issues/754)) ([5767aee](https://github.com/zaxbysauce/zmem/commit/5767aee348fdf0ff8f2a315e77bced4b9f5718e9))
-* **opencode:** explain PostgreSQL hubs, archive answers, search on recall ([#751](https://github.com/zaxbysauce/zmem/issues/751)) ([fd3fece](https://github.com/zaxbysauce/zmem/commit/fd3fecea2566b20e2132b3d0c5adb99c8e12812f))
-* **ops:** retire procedures after queued changes and list writes by tag ([#752](https://github.com/zaxbysauce/zmem/issues/752)) ([3ff5f4d](https://github.com/zaxbysauce/zmem/commit/3ff5f4d33eab089d1fbd04cd0183801fe94479bd))
-* **purge:** follow moved rows and fail only on real residue ([#756](https://github.com/zaxbysauce/zmem/issues/756)) ([ff81080](https://github.com/zaxbysauce/zmem/commit/ff81080a7b16b494192adb418eb1bb7edf981994))
-* **remote:** keep queued writes on a map fault and refuse writes the hub cannot store ([#755](https://github.com/zaxbysauce/zmem/issues/755)) ([fdd70cf](https://github.com/zaxbysauce/zmem/commit/fdd70cffb212b5a463cb899bcc2adef08628037e))
-* **remote:** store typed corrections and name hub refusals ([#750](https://github.com/zaxbysauce/zmem/issues/750)) ([fee0078](https://github.com/zaxbysauce/zmem/commit/fee0078685b263c07ef43aed5a7737ec28009fbd))
-* **store:** renew expired state facts and bound joined tags ([#753](https://github.com/zaxbysauce/zmem/issues/753)) ([3f18ec3](https://github.com/zaxbysauce/zmem/commit/3f18ec38c6520cccf88f26308ad41310b0cc5567))
-
-### Compatibility and operator notes
-
-- OpenCode adapter: a PostgreSQL hub that refuses a prefetch now shows a notice,
-  the transcript archive keeps assistant content with secret shapes masked, and
-  an explicit `zmem_recall` runs a real hub search (#723, #724, #725). The
-  delivery reservation of #723 AC2 is not part of this change.
-  Visible changes on Linux and macOS: the default archive folder becomes 0700
-  and a session file 0600 at the next write, also when an earlier version made
-  them. Files stay as they were until the first write after the upgrade. Other
-  accounts (for example a backup or service user) lose access to this folder; a
-  program that already had a file open keeps its read access until it closes it.
-  The adapter writes no turn, and prints one line on stderr for each turn, when
-  the mount ignores the mode change, or when the folder or file is a symlink or
-  has another owner. The remedy is to set `ZMEM_OPENCODE_TRANSCRIPTS` to another
-  folder; the adapter does not change modes there, so choose a private folder:
-  files there follow your umask, and they now hold assistant text and tool
-  output. A nested host that inherits this variable while its `ZMEM_DATA` differs
-  does not harden the folder; the outer host normally has already made it private.
-  On all systems, a `~` at the start of that variable now means the home folder,
-  as in `mine-history`. Files that an earlier version wrote to a folder named `~`
-  are not moved.
-  An explicit `zmem_recall` on a hub applies a set `global_limit` to the answer
-  and reports removed rows as `global_rows_removed`. In a search of all
-  namespaces (`*`) it then reads up to 48 rows on the hub, which counts them as
-  used. `limit: 0` returns an empty
-  answer with the reason `zero-limit` on a hub; with a local store it stops only
-  the project rows.
-
-- `purge` can now remove a row that was moved to another namespace, together
-  with its superseded versions there: use the new flag
-  `--allow-cross-namespace`. Without it, purge names the rows of other
-  namespaces that it would delete, deletes nothing, changes no backup, and
-  returns 4. An imported row can name an unrelated superseded row as its older
-  version. Purge also refuses now, without the flag, if it would change another
-  namespace than that of the purged row in one of these ways: delete an episode
-  summary, delete the evidence of an episode, or remove merged text from a kept
-  row. The same applies if a backup has another row with the id, in another
-  namespace. `--json` gives the `kind` of each row. The rows are checked again in
-  the transaction that deletes them. (#710)
-- The id of evidence that `purge` deleted no longer blocks the import of a
-  memory with the same id, and a second run no longer treats it as a purged
-  memory. For this, `purged_at` in the deny-list now also says what the id was,
-  and for a memory it has a hash of its namespace. A second run over a backup
-  needs `--allow-cross-namespace` if the backup holds the row in another
-  namespace than the store had, for example after a rename. Entries from older
-  versions do not say what the id was: a second run can then ask for the flag
-  too before it changes a backup. (#710)
-- `purge` no longer fails because a word of the purged text is part of the
-  store's own schema text (the SQL with its comments, or a fixed key), if no
-  cell holds that word. It reports the word and does not call the store clean. A
-  word in a kept row, also inside a longer word, still gives exit 5. Purge now
-  also fails for text that it missed before: a long row, a copy inside JSON, and
-  a text of one word that is written with other punctuation. A word that purge
-  does not count (a kept row holds it as a whole word, or it is a whole word of
-  the schema SQL such as `confidence`) now gives a WARNING. Every clean-up step
-  runs after an earlier failure, and the output names each row that still holds
-  a word. A snapshot that disappears during purge is reported by name as a
-  backup scrub failure, with recovery instructions. Before, purge put an
-  empty file in its place and could call it clean. A vanished snapshot or a
-  failure to retire an installed procedure gives exit 6 only if it is the
-  first failure. An edited procedure that is kept gives a WARNING. The advice
-  no longer tells you to clear the deny-list. (#711)
-
-- A damaged or unreadable correction queue is no longer treated as empty and
-  overwritten, DeepSeek auto-retain now receives the turn's records, and
-  reviewed auto-retain candidates are not queued again, unless the record of
-  reviewed candidates is damaged (#717, #718, #719).
-  Visible changes: a repeated-error candidate has a stable id, and any candidate
-  cleared before the upgrade can return once (one still queued then can appear
-  twice); `queue-list` reports a damaged or
-  unreadable queue; `queue-clear --all` deletes a damaged queue and its kept
-  copies, but refuses (exit 2) one that cannot be read, and names the copies
-  that it already deleted when it stops part way; an unexpected `queue-clear`
-  failure now exits 2; Codex messages without an id are
-  now read (auto-retain found nothing in real Codex rollouts before).
-  When the project is unknown, auto-retain queues nothing (the Hermes provider
-  still files to its `user:global` default).
-
-- A training export stops when a selected memory gets the `untrusted_web` label
-  or passes its expiry date while the export runs, and a snapshot name is bound
-  to that eligibility. A name that an earlier version bound is refused if a
-  memory of any capture in its scope is ineligible now; export again with a new
-  `--snapshot-id`. (#736)
-
-- The offline fleet snapshot is stored complete, or the previous one stays.
-  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
-  A separate process downloads it with 120 seconds for the hub, so no prompt
-  waits for it and a slow hub still gets its snapshot stored. A refresh that
-  runs out of time is reported as `time-limit` and a disk or database error as
-  `storage-error`, and `doctor --fleet` shows the last failure (#715).
+- After upgrading (#761, #773), custom stores use a separate queue directory.
+  Run `doctor --fleet` to locate earlier queue evidence and check pending,
+  refused, expired, or unreadable evidence. An earlier directory may also
+  serve a sibling default store. Back it up and quiesce writers before
+  inspecting it. The refusal archive retains metadata only; the expiry
+  journal retains queued operation data. A full refusal archive blocks
+  pruning. See the [fleet queue recovery guide](https://github.com/zaxbysauce/zmem/blob/efb11dfa95c3b5677c312dec0576e4351829a27a/docs/FLEET.md#t-09-delivery-durable-typed-operation-queue-issue-288).
 
 ## [0.176.0](https://github.com/zaxbysauce/zmem/compare/v0.175.0...v0.176.0) (2026-12-25)
 
