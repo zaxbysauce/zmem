@@ -926,7 +926,7 @@ _FIXED_META_KEYS = frozenset({
     "content_norm_pass_saw_stale", "content_norm_pass_state",
     "content_norm_tracker_revision", "content_norm_repair_162",
     "content_norm_verify_163", "ns_migration_v5",
-    "capture_backlog_source_floor_ms"})
+    "capture_backlog_source_floor_ms", "schema_shape_cookie"})
 # Tables whose row ids are printed. An id elsewhere can hold any text.
 _ROW_LABELS = {"memory": ("row", "id"), "evidence": ("evidence", "id"),
                "entity": ("entity", "id"),

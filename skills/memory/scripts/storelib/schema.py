@@ -1220,6 +1220,48 @@ def _record_store_open(wait_ms: float, hold_ms: float, catchup_ms: float,
             _host.release_lock(lock, token)
 
 
+# Issue #546 follow-up: a clean store re-ran the idempotent DDL ensures on
+# every open (about twenty CREATE ... IF NOT EXISTS plus their probes) while
+# holding the schema lock. When the store's schema stamp and SQLite's schema
+# cookie (PRAGMA schema_version -- it changes whenever an object is added,
+# dropped or altered) already match the cookie recorded after the last full
+# init_db + migrate pass, those ensures can only be no-ops, so only the data
+# lanes run. A dropped trigger or index bumps the cookie and the full pass
+# (with its self-heal) runs again.
+_SCHEMA_SHAPE_MEMO_KEY = "schema_shape_cookie"
+
+
+def _schema_shape_cookie(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("PRAGMA schema_version").fetchone()
+    return int(row[0]) if row else None
+
+
+def _schema_shape_is_current(conn: sqlite3.Connection, version: int | None) -> bool:
+    if version != SUPPORTED_SCHEMA_VERSION:
+        return False
+    cookie = _schema_shape_cookie(conn)
+    if cookie is None:
+        return False
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key=?", (_SCHEMA_SHAPE_MEMO_KEY,)
+    ).fetchone()
+    return bool(row) and str(row[0]) == str(cookie)
+
+
+def _remember_schema_shape(conn: sqlite3.Connection, version: int | None) -> None:
+    if version != SUPPORTED_SCHEMA_VERSION:
+        return
+    cookie = _schema_shape_cookie(conn)
+    if cookie is None:
+        return
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (_SCHEMA_SHAPE_MEMO_KEY, str(cookie)),
+    )
+    conn.commit()
+
+
 def _prepare_store(conn: sqlite3.Connection, *, track_content_norm: bool = True) -> None:
     """Serialize cold-open WAL/init/migrate work behind the schema lock."""
     started = time.monotonic()
@@ -1237,7 +1279,7 @@ def _prepare_store(conn: sqlite3.Connection, *, track_content_norm: bool = True)
     try:
         # Recheck under the lock on the connection that will be prepared.
         # connect() already probes the path before it opens SQLite.
-        _check_connection_schema_version(conn, STORE_PATH)
+        version = _check_connection_schema_version(conn, STORE_PATH)
         if _host is not None:
             _host.busy_retry(lambda: conn.execute("PRAGMA journal_mode=WAL").fetchone())
         else:
@@ -1245,8 +1287,15 @@ def _prepare_store(conn: sqlite3.Connection, *, track_content_norm: bool = True)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
         if track_content_norm:
-            init_db(conn)
-            catchup_ms, pending = migrate(conn) or (0.0, False)
+            if _schema_shape_is_current(conn, version):
+                catchup_ms, pending = _heal_content_norms_incremental(conn)
+                _retry_pending_ns_migration(conn)
+            else:
+                init_db(conn)
+                catchup_ms, pending = migrate(conn) or (0.0, False)
+                _remember_schema_shape(
+                    conn, _check_connection_schema_version(conn, STORE_PATH)
+                )
         else:
             init_db(conn, track_content_norm=False)
             migrate(conn, track_content_norm=False)
