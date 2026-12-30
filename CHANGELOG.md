@@ -123,10 +123,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   residue inside longer words, long rows, JSON, and punctuated single-word
   text. After deletion, cleanup continues after a failure. Each recorded
   failure is reported, and the first determines the exit code. Live-database
-  residue is a code-5 failure. Its diagnostic lists a capped set of locations
-  without printing the matching plaintext. If a previously discovered snapshot
-  disappears during `--scrub-backups`, purge names it in the backup scrub
-  failure and gives recovery instructions. Before, purge put an empty file in
+  residue is a code-5 failure. Its diagnostic caps the location list and gives
+  one matched needle's length and hash prefix. If a previously discovered snapshot
+  disappears during `--scrub-backups`, purge names it in the backup scrub failure.
+  It includes advice to move a relocated snapshot back only when it verifies
+  that the snapshot, its WAL, and its rollback journal are absent. Before,
+  purge put an empty file in
   its place and could call it clean. A failure to scrub that missing snapshot
   or to retire an installed procedure is a code-6 failure. Purge warns about
   edited procedures it keeps. The recovery instructions say to keep the IDs
@@ -160,12 +162,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   runs out of time is reported as `time-limit` and a disk or database error as
   `storage-error`, and `doctor --fleet` shows the last failure (#715).
 
-- In remote mode, corrections that you type now reach the shared hub, and
-  without closeout review; the hub refused all of them before. `ZMEM_CAPTURE=0`
-  or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode does not stop the
-  failure reports at Stop; `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` does. Corrections
-  that still wait in the queue of an older client are now stored, unless their
-  namespace was masked, or `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` is set.
+- In remote mode, typed corrections can now reach a shared hub that supports
+  `apply_ops` without closeout review; the hub previously refused these entries.
+  `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode
+  does not stop the failure reports at Stop; `ZMEM_CAPTURE=0` or
+  `ZMEM_REFLECT=0` does. Corrections still queued by an older client can also
+  reach a hub that supports `apply_ops`, unless their namespace was masked or
+  capture for these corrections is disabled.
   Project names arrive unchanged, and a name that looks like a credential is refused with a message.
   In remote mode auto-retain, the Hermes correction capture and the failure
   reports at Stop refuse such a name too (`namespace_secret_like`; for the reports
@@ -211,9 +214,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A queued `update`, `supersede` or `invalidate` now retires installed
   procedures built on the changed memory in the same batch, and reports
   `procedure_retirement_error` on the receipt when it cannot (#726). A queued
-  `add` or `capture` that folds into such a memory reports it too. When the
-  first response is lost, the resent op retries the retirement and reports it
-  again, if its principal may still apply the op. The new
+  `add` or `capture` that folds into such a memory reports it too. After a lost
+  response, an authorized resend can retry retirement. A replay of a
+  same-text state renewal can retry without reporting a retirement failure
+  on its receipt. The new
   read-only `writes-by-tag` command lists the memories that carry a tag and were
   created since a time (#727).
 
@@ -253,9 +257,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   writes and `ops-enqueue` follow the refusal rules above. (#755)
 
 - After upgrading (#761, #773), custom stores use a separate queue directory.
-  Run `doctor --fleet` to locate earlier queue evidence and check pending,
-  refused, expired, or unreadable evidence. An earlier directory may also
-  serve a sibling default store. Back it up and quiesce writers before
+  Run `doctor --fleet --format json` to list discovered earlier or shared
+  queue paths and check the active queue for pending, refused, expired, or
+  unreadable evidence. An earlier directory may also serve a sibling default
+  store. Back it up and quiesce writers before
   inspecting it. The refusal archive retains metadata only; the expiry
   journal retains queued operation data. A full refusal archive blocks
   pruning. See the [fleet queue recovery guide](https://github.com/zaxbysauce/zmem/blob/efb11dfa95c3b5677c312dec0576e4351829a27a/docs/FLEET.md#t-09-delivery-durable-typed-operation-queue-issue-288).

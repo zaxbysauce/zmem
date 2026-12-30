@@ -28,7 +28,7 @@
   },
   "identity": {
    "status": "pass",
-   "detail": "concurrent-agent + same-store principal isolation"
+   "detail": "two-agent identity and lifecycle scenario completed under one principal configuration"
   },
   "tools": {
    "status": "pass",
