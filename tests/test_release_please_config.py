@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -108,6 +111,28 @@ class ReleasePleaseConfigTests(unittest.TestCase):
         for path in YAML_VERSION_PATHS:
             with self.subTest(path=path):
                 self.assertEqual(_yaml_version((ROOT / path).read_text(encoding="utf-8")), manifest["."])
+
+    def test_windows_pr_guards_without_configured_release_app(self):
+        # Avoid Windows' WSL launcher, which can also be named bash.exe.
+        search_path = None
+        if os.name == "nt":
+            search_path = str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git/bin")
+        bash = shutil.which("bash", path=search_path)
+        if not bash:
+            self.skipTest("bash unavailable")
+        script = (ROOT / "scripts/ci/windows-container/run-model-absent.sh").read_text(encoding="utf-8")
+        # Run both real guards against HEAD without the container's network fetches.
+        start = script.index("pending_label=")
+        end = script.index("\n", script.index('--labels-json "$PR_LABELS_JSON"', start))
+        env = dict(os.environ, PR_AUTHOR_ID="123", PR_LABELS_JSON='["autorelease: pending"]')
+        env.pop("RELEASE_APP_BOT_ID", None)
+        result = subprocess.run(
+            [bash, "-euo", "pipefail", "-c", "BASE=HEAD\n" + script[start:end]],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[work-pr-guard] no version reservation", result.stdout)
+        self.assertIn("[release-pr-guard] OK", result.stdout)
 
     def test_only_the_exact_pending_label_and_app_author_authorize_managed_versions(self):
         self.assertTrue(_release_app_authorized("12345", "12345", ["autorelease: pending"]))

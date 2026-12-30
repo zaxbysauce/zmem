@@ -63,6 +63,8 @@ if not isinstance(labels, list) or not all(isinstance(label, str) for label in l
 print("true" if "autorelease: pending" in labels else "false")
 PY
 )"
+# Windows containers can drop an empty optional bot ID from the environment.
+RELEASE_APP_BOT_ID="${RELEASE_APP_BOT_ID:-}"
 app_pending="false"
 if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" && "$pending_label" == "true" ]]; then
   app_pending="true"
