@@ -134,5 +134,24 @@ def test_24_concurrent_clean_opens_measure_schema_open_and_lock_hold():
             raise AssertionError(f"runner too slow: single clean open took {single['open_s']:.3f}s, over 0.050s")
 
         observations = _measure_opens(store, root / "parallel", 24)
-        assert statistics.median(row["open_s"] for row in observations) <= 0.250
-        assert max(row["hold_s"] for row in observations) <= 1.0
+        median_open = statistics.median(row["open_s"] for row in observations)
+        if median_open > 0.250:
+            raise AssertionError(
+                f"median concurrent open {median_open:.3f}s over 0.250s\n"
+                + _describe(observations)
+            )
+        max_hold = max(row["hold_s"] for row in observations)
+        if max_hold > 1.0:
+            raise AssertionError(
+                f"max schema-lock hold {max_hold:.3f}s over 1.0s\n"
+                + _describe(observations)
+            )
+
+
+def _describe(observations):
+    rows = sorted(observations, key=lambda row: row["open_s"])
+    return "\n".join(
+        f"open={row['open_s'] * 1000:.1f}ms wait={row.get('wait_s', 0.0) * 1000:.1f}ms "
+        f"hold={row.get('hold_s', 0.0) * 1000:.1f}ms"
+        for row in rows
+    )
