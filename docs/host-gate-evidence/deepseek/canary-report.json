@@ -20,11 +20,11 @@
  "lanes": {
   "delivered": {
    "status": "pass",
-   "detail": "first accepted pre-step fenced delivery"
+   "detail": "first_request_delivery driver scenario completed"
   },
   "acked": {
    "status": "pass",
-   "detail": "reservation acknowledged after observed admission"
+   "detail": "first-request delivery state reports acknowledgment"
   },
   "identity": {
    "status": "pass",
@@ -32,19 +32,19 @@
   },
   "tools": {
    "status": "pass",
-   "detail": "explicit zmem_* tools committed receipt"
+   "detail": "local reflection_and_closeout scenario state recorded a committed receipt"
   },
   "capture": {
    "status": "pass",
-   "detail": "redacted deduped capture entries"
+   "detail": "corrections scenario recorded a nonempty capture queue"
   },
   "compaction": {
    "status": "pass",
-   "detail": "synthetic compaction marker serialization (real compactor package not in 0.2.1-rc.2 — disclosed)"
+   "detail": "identity scenario reported compaction resets from synthetic markers (real compactor unavailable in the canary host package)"
   },
   "offline": {
    "status": "pass",
-   "detail": "T-11 snapshot labelled offline delivery"
+   "detail": "offline_snapshot driver scenario completed"
   },
   "policy": {
    "status": "pass",

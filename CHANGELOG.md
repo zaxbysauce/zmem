@@ -126,10 +126,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   residue is a code-5 failure. Its diagnostic caps the location list and gives
   one matched needle's length and hash prefix. If a previously discovered snapshot
   disappears during `--scrub-backups`, purge names it in the backup scrub failure.
-  It includes advice to move a relocated snapshot back only when it verifies
-  that the snapshot, its WAL, and its rollback journal are absent. Before,
-  purge put an empty file in
-  its place and could call it clean. A failure to scrub that missing snapshot
+  Move-back advice depends on a directory listing check for the exact names
+  of the snapshot, its WAL, and its rollback journal. Previously, purge put
+  an empty file in its place and could call it clean. A failure to scrub that
+  missing snapshot
   or to retire an installed procedure is a code-6 failure. Purge warns about
   edited procedures it keeps. The recovery instructions say to keep the IDs
   in the deny-list. (#711)
@@ -149,26 +149,32 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   When the project is unknown, auto-retain queues nothing (the Hermes provider
   still files to its `user:global` default).
 
-- A training export stops when a selected memory gets the `untrusted_web` label
-  or passes its expiry date while the export runs, and a snapshot name is bound
-  to that eligibility. A name that an earlier version bound is refused if a
-  memory of any capture in its scope is ineligible now; export again with a new
-  `--snapshot-id`. (#736)
+- A training export rechecks the eligibility of selected memories, including
+  `untrusted_web` and expiration, and binds the snapshot name to that eligibility.
+  The export stops if its final check detects a change in eligibility. That
+  expiry check uses the time sampled before publishing the files.
+  A name an earlier version bound is refused if a memory in any capture
+  in its scope is now ineligible. Export again with a new `--snapshot-id`. (#736)
 
-- The offline fleet snapshot is stored complete, or the previous one stays.
-  Overlapping refreshes can no longer publish a partial or mixed pair (#714).
-  A separate process downloads it with 120 seconds for the hub, so no prompt
-  waits for it and a slow hub still gets its snapshot stored. A refresh that
-  runs out of time is reported as `time-limit` and a disk or database error as
-  `storage-error`, and `doctor --fleet` shows the last failure (#715).
+- An offline fleet refresh publishes the SQLite snapshot with an atomic file
+  replace. It replaces the metadata sidecar separately. The offline reader
+  uses the metadata embedded in the snapshot when build IDs differ (#714).
+  A separate worker refreshes the snapshot with a 120-second hub fetch deadline.
+  A hub timeout reports `time-limit`. Disk or database failures report
+  `storage-error`. `doctor --fleet` shows the last failure. If a worker stops
+  with its `unfinished` marker in place, that marker counts as a failure
+  when it is older than the 300-second worker limit (#715).
 
 - In remote mode, typed corrections can now reach a shared hub that supports
   `apply_ops` without closeout review; the hub previously refused these entries.
-  `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` stops these corrections. The mode
-  does not stop the failure reports at Stop; `ZMEM_CAPTURE=0` or
-  `ZMEM_REFLECT=0` does. Corrections still queued by an older client can also
-  reach a hub that supports `apply_ops`, unless their namespace was masked or
-  capture for these corrections is disabled.
+  `ZMEM_CAPTURE=0` or `ZMEM_CAPTURE_MODE=off` stops new correction enqueues.
+  Already queued `lesson` entries can still be delivered. Older-format
+  corrections can be converted for delivery when capture is enabled and
+  their namespace is unmasked. `ZMEM_CAPTURE=0` or `ZMEM_REFLECT=0` disables
+  failure reporting at Stop. Setting only `ZMEM_CAPTURE_MODE=off` leaves Stop
+  failure reporting enabled.
+  During a flush, disabling capture skips legacy conversion and sends those
+  entries in their original format.
   Project names arrive unchanged, and a name that looks like a credential is refused with a message.
   In remote mode auto-retain, the Hermes correction capture and the failure
   reports at Stop refuse such a name too (`namespace_secret_like`; for the reports
@@ -181,8 +187,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   base64 run counts only directly after a label (`token/<run>`).
   Update the Hermes plugin and the zmem checkout in any order: an older `store.py`
   captures as before, but does not refuse such a name in MCP mode.
-  Failure reports with a regular expression or a relative path are kept, while
-  a text with an absolute path is replaced by `[REDACTED_PATH]`. A rejected
+  The Stop evidence redactor uses pattern checks on tool and error text.
+  When it detects an absolute path, it replaces that whole field with
+  `[REDACTED_PATH]`. A rejected
   token is reported as `authorization_denied`, and Hermes remote mode from the
   config file no longer writes local evidence. (#698, #699, #700, #701)
 
@@ -259,9 +266,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - After upgrading (#761, #773), custom stores use a separate queue directory.
   Run `doctor --fleet --format json` to list discovered earlier or shared
   queue paths and check the active queue for pending, refused, expired, or
-  unreadable evidence. An earlier directory may also serve a sibling default
-  store. Back it up and quiesce writers before
-  inspecting it. The refusal archive retains metadata only; the expiry
+  unreadable evidence. Doctor reports journal read errors. It can skip
+  malformed journal rows, so the totals can omit those records. An earlier
+  directory may also serve a sibling default store. Back it up and quiesce
+  writers before inspecting it. The refusal archive retains metadata only; the expiry
   journal retains queued operation data. A full refusal archive blocks
   pruning. See the [fleet queue recovery guide](https://github.com/zaxbysauce/zmem/blob/efb11dfa95c3b5677c312dec0576e4351829a27a/docs/FLEET.md#t-09-delivery-durable-typed-operation-queue-issue-288).
 
