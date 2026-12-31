@@ -11,6 +11,7 @@ from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -413,7 +414,7 @@ def test_edited_header():
             cat.sql("UPDATE memory SET content=? WHERE type='entity_card' "
                     "AND superseded_at IS NULL", (head + legacy,))
             with _in_process(cat) as conn:
-                from storelib import organize
+                organize = importlib.import_module("storelib.organize")
                 counts = organize.refresh_entity_cards(conn)
             assert counts["refreshed"] == 1, (head, counts)
             assert _live_cards(cat)["e1"] == legacy, head
