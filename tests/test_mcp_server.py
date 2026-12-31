@@ -1025,6 +1025,22 @@ class McpServerToolSurfaceTest(unittest.TestCase):
         self.assertNotIn("session_id", ss_required)
         self.assertNotIn("lane", ss_required)
 
+    def test_recall_global_limit_reaches_the_strict_check(self):
+        """Issue #769: FastMCP must list the argument (the client looks for it
+        in the schema) and must not turn True or "2" into a number."""
+        tools = {t.name: t.parameters
+                 for t in self.server._tool_manager.list_tools()}
+        for name in ("recall", "recall_preview"):
+            self.assertIn("global_limit", tools[name]["properties"])
+            self.assertNotIn("global_limit", tools[name].get("required", []))
+        for bad in (True, "2", 1.5, -1, 51):
+            answer = self._call("recall", query="q", namespace=self._ns(),
+                                global_limit=bad)
+            self.assertIn("global_limit must be", answer.get("error", ""), bad)
+        answer = self._call("recall", query="q", namespace=self._ns(),
+                            global_limit=0)
+        self.assertNotIn("error", answer)
+
     # -- #36 M4: capture-mode auto + warning surfacing ---------------------
 
     def test_add_secret_content_redacted_and_warnings_surfaced(self):

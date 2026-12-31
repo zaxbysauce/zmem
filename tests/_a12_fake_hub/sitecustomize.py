@@ -27,11 +27,46 @@ def _envelope(reason, rendered="", results=()):
     }
 
 
+def _capped(query, arguments):
+    """An answer of a hub that applied ``global_limit`` itself."""
+    glob = dict(_ROW, namespace="user:global")
+    stub = {"type": "fact", "confidence": 0.9, "signal": "user",
+            "namespace": "project:allowed", "content": "",
+            "withheld_for_secret": True}
+    cap = arguments["global_limit"]
+    rows = {
+        # The rows that a card stands for come back when no card is selected.
+        "card": ([dict(glob, id="g-card", type="entity_card",
+                       source_ref="card:e1")] if cap
+                 else [dict(_ROW, id="p0"), dict(_ROW, id="p1")]),
+        "crowded": ([dict(glob, id="g%d" % i) for i in range(min(10, cap))]
+                    + [dict(_ROW, id="p%d" % i) for i in range(5)]
+                    )[:arguments["limit"]],
+        "many-global": [dict(_ROW, id="p0")] + [
+            dict(glob, id="g%d" % i) for i in range(cap)],
+        "withheld-kept": [dict(_ROW, id="p1", update_of="p1-a"),
+                          dict(stub, id="p1-a", unfold_hop=1),
+                          dict(stub, id="p1-b", unfold_hop=2)],
+        "nothing": [],
+    }[query]
+    return {"results": rows, "count": len(rows), "omitted": 0,
+            "injection_risk": 0}
+
+
 class _Refusal(RuntimeError):
     safe_code = "namespace_not_allowed"
 
 
+class _NoGlobalLimit(RuntimeError):
+    prefetch_bounds_unsupported = True
+
+
 async def _call(url, token, tool, arguments, **_kwargs):
+    # Mode "offers" is a hub whose recall tool has the argument (issue #769).
+    # For the others the real client stops at the tool schema, before a search.
+    if (tool == "recall" and "global_limit" in arguments
+            and _MODE in ("sqlite", "postgres")):
+        raise _NoGlobalLimit("hub-bounds-unsupported")
     with open(os.environ["A12_CALLS"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(
             {"tool": tool, "token": token, "arguments": arguments}) + "\n")
@@ -55,6 +90,8 @@ async def _call(url, token, tool, arguments, **_kwargs):
         if _MODE == "postgres":  # a PostgreSQL hub registers no recall tool
             raise RuntimeError("tool returned isError=True: Unknown tool")
         query = arguments.get("query")
+        if _MODE == "offers" and "global_limit" in arguments:
+            return _capped(query, arguments)
         if query in ("mixed", "what changed"):
             # Like the real hub: at least one row of the asked namespace, then
             # up to 3 user:global rows, whatever the client wants. A change
@@ -103,6 +140,11 @@ async def _call(url, token, tool, arguments, **_kwargs):
                                 dict(_ROW, id="p1", update_of="p1-a"),
                                 dict(stub, id="p1-a", unfold_hop=1),
                                 dict(stub, id="p1-b", unfold_hop=2)],
+            "withheld-kept": [dict(_ROW, id="p1", update_of="p1-a"),
+                              dict(_ROW, id="p0"),
+                              dict(stub, id="p1-a", unfold_hop=1),
+                              dict(stub, id="p1-b", unfold_hop=2),
+                              dict(stub, id="p1-c", unfold_hop=3)],
             "withheld-both": [dict(_ROW, id="p0", update_of="p0-a"),
                               dict(_ROW, id="p1", update_of="p1-a"),
                               dict(_ROW, id="p0-a", update_of="p0-b",
