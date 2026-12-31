@@ -2008,8 +2008,8 @@ def _decision_baseline(decisions):
 
 def _fresh_injected_decision(decisions, pre_size, seeded_row):
     """True when the decision log grew past ``pre_size`` with a line that
-    says ``seeded_row`` was injected. An unknown baseline (``None``) proves nothing
-    about which lines are new."""
+    says ``seeded_row`` was injected. An unknown baseline (``None``) proves
+    nothing about which lines are new."""
     if pre_size is None:
         return False
     try:
