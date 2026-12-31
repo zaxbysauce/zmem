@@ -156,9 +156,10 @@ class TrainingCaptureHostIntegrationTests(unittest.TestCase):
         self.assertTrue(started["capture_id"])
 
         # The production launcher deliberately detaches observe/snapshot. Poll
-        # every persisted surface until the child commits, bounded by the same
-        # short host-integration wall time expected from this detached path.
-        deadline = time.monotonic() + 8.0
+        # every persisted surface until the child commits. Windows containers
+        # start the detached Python child slowly under load, so allow a wide
+        # wall-clock bound while still failing on a stuck child.
+        deadline = time.monotonic() + 30.0
         capture = delivery = sidecar = None
         last_state = "store or sidecar not ready"
         while time.monotonic() < deadline:

@@ -88,12 +88,12 @@ function envWith(overrides) {
         "ZMEM_STORE present: " + Object.prototype.hasOwnProperty.call(out, "ZMEM_STORE"));
 }
 
-function runLauncher(hook, payload, env) {
+function runLauncher(hook, payload, env, timeout = 30000) {
     return spawnSync("node", [LAUNCHER, hook], {
         input: payload,
         env,
         encoding: "utf8",
-        timeout: 30000,
+        timeout: timeout,
     });
 }
 
@@ -826,8 +826,16 @@ console.log("\n[7] Phase 5: reflect (Stop) + capture-failure (PostToolUseFailure
             JSON.stringify({ session_id: "p5-cf-" + Date.now(), tool_name: "Bash",
                 tool_input: { command: "pytest tests/test_example.py" }, error: "Exit code 1" }),
             envWith({ ZMEM_DATA: DATA, CLAUDE_PLUGIN_ROOT: REPO, CLAUDE_PROJECT_DIR: PROJ,
-                ZMEM_LAUNCHER_WATCHDOG_MS: "25000" }));
+                // Cold Python imports on a loaded Windows runner can exceed the
+                // 25 s budget; keep a margin above the spawnSync timeout.
+                ZMEM_LAUNCHER_WATCHDOG_MS: "60000" }), 70000);
         let obj = null; try { obj = JSON.parse(r.stdout.trim()); } catch (e) { /* */ }
+        if (obj === null) {
+            console.log("  DIAG capture-failure raw", JSON.stringify(String(r.stdout).slice(0, 400)),
+                "stderr", JSON.stringify(String(r.stderr).slice(0, 400)),
+                "status", r.status, "signal", r.signal,
+                "error", r.error && r.error.message);
+        }
         eq("capture-failure/claude: hookEventName == PostToolUseFailure",
             obj && obj.hookSpecificOutput && obj.hookSpecificOutput.hookEventName, "PostToolUseFailure");
         ok("capture-failure/claude: prompt mentions auto-capture",
