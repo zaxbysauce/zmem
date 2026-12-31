@@ -395,14 +395,16 @@ SELECT jsonb_build_object(
                         WHERE n.nspname = 'zmem_passive'
                           AND p.proname = 'add_candidates_v1'
                           AND position('AS expiring' IN p.prosrc) > 0),
-  'routines', (SELECT coalesce(jsonb_object_agg(p.proname, """ + _pg_digest("""
-      jsonb_build_array(p.prosrc, p.prosecdef, (
-        SELECT jsonb_agg(r.rolname ORDER BY r.rolname)
-        FROM aclexplode(p.proacl) a JOIN pg_roles r ON r.oid = a.grantee
-        WHERE a.privilege_type = 'EXECUTE'
-          AND r.rolname = ANY(%s::text[])))""") + """), '{}')
+  'routines', (SELECT coalesce(jsonb_object_agg(f.proname, f.digest), '{}') FROM (
+      SELECT p.proname, """ + _pg_digest("""jsonb_agg(jsonb_build_array(
+        pg_get_function_identity_arguments(p.oid), p.prosrc, p.prosecdef, (
+          SELECT jsonb_agg(r.rolname ORDER BY r.rolname)
+          FROM aclexplode(p.proacl) a JOIN pg_roles r ON r.oid = a.grantee
+          WHERE a.privilege_type = 'EXECUTE'
+            AND r.rolname = ANY(%s::text[])))
+        ORDER BY pg_get_function_identity_arguments(p.oid) COLLATE "C")""") + """ AS digest
       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'zmem_passive')
+      WHERE n.nspname = 'zmem_passive' GROUP BY p.proname) f)
 )"""
 _PG_AUTHORITY = """
 SELECT jsonb_build_object(
@@ -444,7 +446,8 @@ SELECT m.id::text,
   """ + _pg_digest("""jsonb_build_array(m.surfaced_count,
       extract(epoch FROM m.expires_at), m.projection - %s::text[])""") + """
 FROM zmem_passive.memory m LIMIT %s"""
-_PG_RECEIPTS = ("SELECT " + _pg_digest("jsonb_build_array(principal_id, operation_id)")
+_PG_RECEIPTS = ("SELECT " + _pg_digest("jsonb_build_array(principal_id, operation_id, "
+                                       "authority_instance)")
                 + ", extract(epoch FROM created_at)::float8, "
                 + _pg_digest("jsonb_build_array(outcome, memory_id, "
                              "encode(payload_hash, 'hex'))")
