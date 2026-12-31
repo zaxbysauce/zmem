@@ -641,6 +641,20 @@ def _with_policy_marker(tags: str, marker: str) -> str:
     return ",".join(sorted({t.strip() for t in (tags or "").split(",") if t.strip()} | {marker}))
 
 
+def keep_safety_tags(tags: str, stored_tags: str) -> str:
+    """Add to ``tags`` the safety markers that ``stored_tags`` has (issue #766).
+
+    For a writer that replaces the tags of an existing row. Like
+    ``_with_policy_marker`` it has no limit; the caller bounds the result.
+    """
+    present, stored = ({t.strip() for t in (value or "").split(",")}
+                       for value in (tags, stored_tags))
+    for marker in _SAFETY_TAGS:
+        if marker in stored - present:
+            tags = _with_policy_marker(tags, marker)
+    return tags
+
+
 def _has_injection_risk_tag(tags: str) -> bool:
     """True if the comma-separated `tags` string carries the
     `prompt-injection-risk` tag. Used at READ time to surface the flag in
@@ -840,6 +854,7 @@ def apply_capture_policy(
     tags: str,
     capture_mode: str,
     exempt_values: frozenset[str] = frozenset(),
+    derive_identity: bool = True,
 ) -> tuple[str, str, str, list[dict]]:
     """Apply capture-time redaction/labeling while preserving provenance.
 
@@ -881,6 +896,11 @@ def apply_capture_policy(
     + key=value), and an output that no longer matches any pattern emits
     no redaction warning at all. Counts are detections, never byte
     changes.
+
+    ``derive_identity=False`` keeps the ``zmem:captured:`` tags as given, but
+    drops one that holds a redaction placeholder. It is for a caller that has
+    only the tags of a row, because an identity is derived from the content
+    (issue #766).
     """
     mode = _normalize_capture_mode(capture_mode)
     allowlisted, allow_scheme = _source_ref_allowlisted(source_ref)
@@ -962,7 +982,10 @@ def apply_capture_policy(
     # identifier in the post-redaction content. This runs before write-side
     # semantic deduplication on add, update and sync imports.
     from storelib import subject as _subject
-    out_tags = _subject.derive_capture_identity(out_tags, out_content)
+    if derive_identity:
+        out_tags = _subject.derive_capture_identity(out_tags, out_content)
+    else:
+        out_tags = _subject.without_masked_capture_tags(out_tags)
     # Scan content, source_ref, AND tags for injection risk: tags are free-form
     # text that is FTS-indexed and surfaced verbatim into model context via
     # recall, so injection text confined to tags must also be tagged. (Symmetric

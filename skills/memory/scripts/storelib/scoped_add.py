@@ -54,12 +54,13 @@ def _neighbor(row, score):
 
 
 def neighbor_tags(tags, type_, row):
+    """Return the tags of a linked row and how many new ones did not fit."""
     from storelib import subject, write
 
     propagated = subject.without_derived_capture_tags(tags).strip()
     if propagated and not subject.incompatible(tags, type_, row["tags"], row["type"]):
-        return write._merge_tag_strings(row["tags"], propagated)
-    return row["tags"]
+        return write.join_tags(row["tags"], propagated)
+    return row["tags"], 0
 
 
 def sqlite_candidates(conn, namespace, *, include_expiry: bool = False,
