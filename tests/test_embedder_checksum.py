@@ -251,6 +251,7 @@ class TamperedModelRefusal(unittest.TestCase):
         store_dir.mkdir()
         env = dict(os.environ)
         env.pop("CLAUDE_CONFIG_DIR", None)
+        env.pop("CODEX_HOME", None)
         env["ZMEM_DATA"] = str(store_dir)
         env["ZMEM_MODEL_AUTODOWNLOAD"] = "0"
         r = subprocess.run(
