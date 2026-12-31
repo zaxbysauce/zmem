@@ -399,7 +399,7 @@ def test_retained_commit_on_its_own_line():
 
 # --- mined errors ---------------------------------------------------------
 
-def _mine(data, texts):
+def _mine(data, texts, **extra):
     """Queue the tool errors of one OpenCode session; the queue afterwards."""
     import host
     project = data / "project"
@@ -413,7 +413,7 @@ def _mine(data, texts):
     done = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "store.py"), "mine-history",
          "--source", "opencode", "--transcript-dir", str(archive), "--queue"],
-        env=_env(data), cwd=data, capture_output=True, text=True,
+        env=_env(data, **extra), cwd=data, capture_output=True, text=True,
         encoding="utf-8", timeout=120)
     assert done.returncode == 0, done.stderr
     path = correction_queue.queue_path_for(
@@ -429,11 +429,12 @@ def test_mined_error_keeps_no_text_in_its_key():
     data = _data("mined")
     _path, items = _mine(data, [
         "Connection refused: password=" + WORD + "  for host one",
-        "Connection refused: host two"])
+        "Connection refused: host two"], ZMEM_CAPTURE_MODE="auto")
     assert len({item["dedup_key"] for item in items}) == 2, items
     for item in items:
         assert "refused" not in item["dedup_key"], item["dedup_key"]
-    assert _files_with(data / "queue", WORD) == []
+    # The "auto" mode masks the message, so the key was the only clear copy.
+    assert _files_with(data / "queue", WORD) == [], items
 
 
 def test_mined_error_is_queued_once_with_an_old_or_a_new_key():
