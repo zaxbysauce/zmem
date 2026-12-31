@@ -25,6 +25,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- CI now runs the tests that need the embedding model in a job that has the
+  model, and that job fails when one of them is skipped. The cross-encoder test
+  model is a real file again; it was a Git LFS pointer, and a skip hid that. The
+  Windows test job runs in three parts at the same time
+  ([#735](https://github.com/zaxbysauce/zmem/issues/735)).
+
+- `mine-history --queue` for the Claude Code source now takes one lock for the
+  whole run, so overlapping runs no longer offer a correction
+  twice. A second run waits 3 seconds, then offers nothing, says `another run is
+  in progress` and gives exit 75. If the lock cannot be used, the exit code is
+  2. A repeated `chunk_id` no longer hides corrections, and after a checkpoint
+  is removed the whole transcript is offered again
+  ([#770](https://github.com/zaxbysauce/zmem/issues/770)).
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after

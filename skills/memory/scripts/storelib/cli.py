@@ -6200,7 +6200,9 @@ def main():
                         help="append candidates to the PR-2 review queue "
                              "(source=history-mine; resolves the store namespace "
                              "from the current project's git origin, so it may "
-                             "spawn one short `git` subprocess)")
+                             "spawn one short `git` subprocess). With the default "
+                             "--source, one run at a time: exit 75 means that "
+                             "another run is in progress and nothing was offered")
     p_mine.add_argument("--source",
                         choices=["claude", "codex", "hermes", "deepseek",
                                  "opencode"],
