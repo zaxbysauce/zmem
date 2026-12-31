@@ -3686,8 +3686,9 @@ value and keep the surrounding syntax; everything else whole-match-replaces:
 | `ssh`/`mysql`/`psql` `-p<value>` (attached) | value replaced | `-P<token>`; other commands' `-p`; spaced `-p <value>` |
 | `scheme://user:password@host` | password replaced | URLs without userinfo |
 | key=value (`password=`, `api_key=`, … compound names like `DB_PASSWORD=` included) | value replaced (8+ chars) | bare keywords with no `[:=]` |
-| PEM block (BEGIN…END) | whole block replaced | — |
-| token prefixes (`gh*_`, `sk-`, `AKIA`, JWT, …) | whole token replaced | — |
+| JSON member (`"password": "…"`, also inside a JSON string with `\"`) | value replaced (8+ chars) | single-quoted Python dictionaries |
+| PEM block (BEGIN…END; without END up to the last line of the key) | whole block replaced | prose after the key |
+| token prefixes (`gh*_`, `sk-`, `AKIA`/`ASIA`, JWT, `glpat-`, `npm_`, `hf_`, `sk_live_`/`rk_live_`, `xapp-`, `SG.`, `pypi-`, `dop_v1_`, `shpat_`, `ya29.`, `ATATT3x`, …), also directly after a terminal color code | whole token replaced | short names such as `npm_scripts`, `hf_datasets` |
 
 Known accepted over-redaction (issue-mandated matrix, fail-safe direction):
 for `ssh` and `psql` the lowercase `-p` is actually the PORT flag, so

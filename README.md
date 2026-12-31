@@ -2097,8 +2097,10 @@ The global switch covers those five named capture surfaces. In remote mode
 (`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture and
 the DeepSeek capture entry, because that text goes to the shared hub without
 closeout review;
-`ZMEM_CAPTURE_MODE=off` stops it too. In local mode the correction queue and the
-Hermes convention-compatibility cadence are separate legacy paths; use their own
+`ZMEM_CAPTURE_MODE=off` stops it too. `ZMEM_CAPTURE_MODE=off` does not stop
+auto-retain (`ZMEM_AUTO_RETAIN`, off by default), which writes candidates to the
+local correction queue: `ZMEM_CAPTURE=0` does. In local mode the correction queue
+and the Hermes convention-compatibility cadence are separate legacy paths; use their own
 capture-mode/interval controls when auditing them.
 
 Capture adapters use two public, machine-readable bridge commands rather than

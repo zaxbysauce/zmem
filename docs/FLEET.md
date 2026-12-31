@@ -388,9 +388,14 @@ Disclosed divergences from the local path (all deliberate):
   as the client named it. When a namespace looks like a credential, the op
   queue refuses the write: it is not queued or sent. Upper and lower case count
   the same, because a name from a git remote or a folder is in lower case. A
+  percent code such as `%5F` counts as its character, also when it is coded more
+  than once. A `/` in a `gh*_` or `npm_` token does not hide it. A
   plain hex run (32 or more characters) or base64 run (40 or more) counts only
-  directly after a label such as `token/`, `secret:` or `key=`, so a commit or
-  checksum folder stays allowed. In
+  in the part after a label such as `token/`, `secret:` or `key=`, also after a
+  longer or plural label (`deploy-token/`, `tokens/`) and after other text
+  (`token/v1-<run>`). There a base64 run that `-`, `_` or `/` splits counts too,
+  when its letters and digits alternate as in a random value. So a commit or
+  checksum folder without a label stays allowed. In
   remote mode these automatic producers follow the same rule, and none of them
   keeps the name on this machine: auto-retain, the Hermes live correction
   capture, the fallback of the correction hook, the failure reports at Stop and
@@ -408,19 +413,28 @@ Disclosed divergences from the local path (all deliberate):
   local mode; after a git failure the name is then `user:global`. An entry with
   such a name that an older client queued is refused at the next flush, before
   it is sent, and the entries that depend on it are blocked. The refused entry
-  stays in the local queue file until its retention ends. A name that a hub
+  stays in the local queue file until its retention ends, with the credential in
+  its name masked. An entry that an older version refused keeps the name until
+  then. A name that a hub
   already holds is not removed.
   The rule does not cover:
   - local mode;
-  - the manual commands: `queue-add` in remote mode, also
-    `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
-  - the knowledge delivery queue;
-  - calls that go directly to the hub: recall, and the Hermes provider and
-    OpenCode tools. They send the name as it is.
+  - `mine-history --queue` and `queue-add` in a shell without `ZMEM_REMOTE_URL`;
+  - recall, which goes directly to the hub and sends the name as it is.
+
+  In remote mode `queue-add` refuses such a name with exit 2 and
+  `namespace_secret_like` on stderr, and writes no file. Knowledge `capture` and
+  `retry` refuse it before the journal and the delivery queue. The write tools of
+  the Hermes provider (`zmem_add`, `zmem_update`, `zmem_session_end`) and of
+  OpenCode refuse it before the call to the hub. They still send an update
+  without a namespace, a supersede and an invalidate, which name a row by its
+  ID.
 
   The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
-  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  name can have that shape too: `sk-` and 20 or more characters, or a commit
+  folder directly below a label (`auth/<commit>`). It is refused as well, and no
+  setting makes an exception, because the two look the same. The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session
   and sets `lastCaptureResult`. The way out is
   another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
