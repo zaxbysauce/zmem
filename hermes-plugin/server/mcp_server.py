@@ -5172,9 +5172,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     and isinstance(add_result.get("stdout"), str)):
                 return failed_write
             write = _write_response(add_result, ok_result="")
-            memory_id = write.get("id")
-            if (write.get("result") not in ("stored", "deduped")
-                    or not isinstance(memory_id, str) or not memory_id.strip()):
+            if not _confirmed_add(write):
                 return failed_write
         return {"ok": True, "recorded": True, "dedup": dedup}
 

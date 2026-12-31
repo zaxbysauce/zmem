@@ -333,6 +333,11 @@ def test_no_spelling_action_without_difference_evidence(cli, tmp_path, server_mo
     same = add(cli, padded, *ASK)
     _assert_fold(same, keeper["id"], [])
 
+    # A value that is not a digest would report a difference that is not there.
+    _, error = cli("add", "--namespace", NS, "--type", "fact", "--content", padded,
+                   "--json", "--inspect-spelling", "A" * 64, expected=2, parse=False)
+    assert "lowercase SHA-256" in error
+
     # The adapters trim their input. The caller sent the stored bytes.
     put = _sqlite_server(server_module)
     _assert_fold(put(padded, include_outcome=True, inspect_spelling=True), keeper["id"], [])
