@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "43604c335c913acc1fdab74df2277bea8a22d50f66f3026dca882f6434fee5d1",
+  "digest": "c4289c61c55b6b117c5ab6dde0196753f2d9d6f99ac605aa43c101a82841d7c1",
   "files": {
     ".agents/plugins/marketplace.json": "cb71dd42aaa26292ae5fa0098524d8e133e4df9cb44716b8f57f5a3b9dc82029",
     ".claude-plugin/marketplace.json": "cb6d87ae2a273a4be4dc1e5beb62227ac4e439a81f6a2612956ec4ef59b72464",
@@ -129,7 +129,7 @@
     "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
     "skills/memory/scripts/corrections.py": "d1ebe3640941e188148b4d43af4dbfc2936a191c574b566da628e89eca8d99d0",
     "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
-    "skills/memory/scripts/doctor.py": "e9cf4a0abf7b165d11d0b3e7bd6ec8ab9de1398ddd2aaeff27cc2e6879bffafb",
+    "skills/memory/scripts/doctor.py": "07cf0ff4aaf8823271e00dbb24c39f140b07393fcae51fe685d219bea099aafe",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "502946b4b10640cb1631cd7f2b7a216004e5ccb75e347ff9ccd8afb6b04942ee",
     "skills/memory/scripts/embedding_client.py": "e248763259d36bebade0792c0d4909a3069f9dfb8d9b6248a77b316f8f62777c",
