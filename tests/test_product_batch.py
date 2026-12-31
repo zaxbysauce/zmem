@@ -26,12 +26,14 @@ os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
 import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
 
 import hashlib
+import http.server
 import json
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -47,7 +49,7 @@ SNAPSHOT_NOTICE = "read a private snapshot"
 TARGETS = ("vault-a", "vault-b", "vault-c", "vault-d")
 
 _DRIVER = r'''
-import atexit, json, os, runpy, signal, sys, time
+import atexit, json, os, runpy, signal, sqlite3, sys, time
 from pathlib import Path
 
 scripts, control = sys.argv[1], Path(sys.argv[2])
@@ -105,6 +107,59 @@ if "at_close" in actions:  # signal as the handle is about to close
         original_close(store)
 
     workflow._BatchStore.close = closing
+if "sigterm_at_open" in actions:  # signal inside one store open
+    counted_open = readonly.open_readonly
+
+    def signalled_open(*args, **kwargs):
+        if counts["open"] + 1 == actions["sigterm_at_open"]:
+            signal.raise_signal(signal.SIGTERM)
+        return counted_open(*args, **kwargs)
+
+    readonly.open_readonly = signalled_open
+if "touch_before_note" in actions:  # a commit between two notes
+    from knowledge import workflow
+    original_note = workflow._batch_note
+    notes_seen = []
+
+    def touching(*args, **kwargs):
+        notes_seen.append(1)
+        if len(notes_seen) == actions["touch_before_note"]:
+            conn = sqlite3.connect(os.environ["ZMEM_STORE"], timeout=10.0)
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                         "VALUES ('batch_test_touch', '1')")
+            conn.commit()
+            conn.close()
+        return original_note(*args, **kwargs)
+
+    workflow._batch_note = touching
+if "sigterm_at_setup" in actions:  # signal before the first store open
+    from knowledge import workflow
+    original_parse = workflow._parse_batch
+
+    def signalled_parse(*args, **kwargs):
+        signal.raise_signal(signal.SIGTERM)
+        return original_parse(*args, **kwargs)
+
+    workflow._parse_batch = signalled_parse
+if "sigterm_at_write" in actions:  # signal as the reply is encoded to write
+    from storelib import response_budget
+    original_encode = response_budget.cli_response_bytes
+
+    def signalled_encode(payload):
+        if sys._getframe(1).f_code.co_name == "_knowledge_read_many":
+            signal.raise_signal(signal.SIGTERM)
+        return original_encode(payload)
+
+    response_budget.cli_response_bytes = signalled_encode
+if "vanish_at_open" in actions:  # the file goes after the existence check
+    original_bounded = documents._read_bounded
+
+    def vanishing(path, max_bytes, what):
+        if counts["read"] == actions["vanish_at_open"] and what == "note file":
+            os.unlink(str(path))
+        return original_bounded(path, max_bytes, what)
+
+    documents._read_bounded = vanishing
 atexit.register(lambda: (control / "counts.json").write_text(
     json.dumps(counts), encoding="utf-8"))
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -305,6 +360,16 @@ def test_batch():
         assert result.counts == {"open": 1, "sweep": 1, "read": 10}
         assert world.stages() == []
 
+        # Ten valid locators, in one call.
+        pinned_order = ["%s:%s" % (s.split(":")[0], world.locators[s])
+                        for s in order]
+        result = world.read_many(pinned_order)
+        assert result.code == 0, (result.raw[-800:], result.err[-1500:])
+        assert len(result.entries()) == 10
+        for spec, entry in zip(order, result.entries()):
+            _assert_body(world, spec, entry)
+        assert result.counts == {"open": 1, "sweep": 1, "read": 10}
+
         # A pinned locator that is still current reads like its key.
         pinned = "vault-a:%s" % world.locators[specs[0]]
         entry = world.read_many([pinned]).entries()[0]
@@ -414,6 +479,159 @@ def _change_case(staged: bool) -> None:
 def test_change():
     _change_case(staged=False)
     _change_case(staged=True)
+
+
+def test_vanished_during_read():
+    world = _World()
+    try:
+        specs = world.notes(2)
+        result = world.read_many(specs, actions={"vanish_at_open": 1})
+        assert result.code == 1, result.err[-1500:]
+        _assert_no_body(result.entries()[0], "missing", "no-version")
+        _assert_body(world, specs[1], result.entries()[1])
+    finally:
+        world.close()
+
+
+class _KB(http.server.BaseHTTPRequestHandler):
+    """The kb-http wire contract, enough for one create and reads."""
+
+    def log_message(self, *args):
+        pass
+
+    def _answer(self, status, obj):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.server.notes[self.path] = body["content"]
+        self._answer(201, {})
+
+    def do_GET(self):  # noqa: N802
+        if self.path in self.server.notes:
+            self._answer(200, {"content": self.server.notes[self.path]})
+        else:
+            self._answer(404, {})
+
+
+def test_http_target():
+    world = _World()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KB)
+    server.notes = {}
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    try:
+        token = world.root / "kb.token"
+        token.write_text("fixture", encoding="utf-8")
+        config_path = world.root / "config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["knowledge"]["targets"]["kb-a"] = {
+            "kind": "kb-http", "allow_http": True, "token_file": str(token),
+            "endpoint": "http://127.0.0.1:%d/api/notes" % server.server_port}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        spec = "kb-a:remote-note"
+        world.capture(spec, "a note held by the endpoint\n")
+
+        result = world.read_many([spec])
+        assert result.code == 0, (result.raw, result.err[-1500:])
+        entry = result.entries()[0]
+        assert entry["content"] == "a note held by the endpoint\n"
+        assert entry["digest"] == hashlib.sha256(
+            entry["content"].encode("utf-8")).hexdigest()
+
+        held, server.notes = server.notes, {}
+        _assert_no_body(world.read_many([spec]).entries()[0],
+                        "missing", "no-version")
+        server.notes = held
+
+        token.unlink()  # a configuration fault, not an absent note
+        result = world.read_many([spec])
+        assert result.code == 1, result.err[-1500:]
+        _assert_no_body(result.entries()[0], "unavailable", "target-error")
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=30)
+        world.close()
+
+
+def test_signal_at_reopen():
+    world = _World()
+    holder = None
+    try:
+        specs = world.notes(4)
+        holder = world.hold_residue()
+        result = world.read_many(
+            specs, actions={"touch_before_note": 2, "sigterm_at_open": 2})
+        assert result.code == 1, (result.code, result.err[-1500:])
+        assert result.counts["open"] == 2
+        assert result.counts["read"] == 1, "a note was read after the signal"
+        _assert_body(world, specs[0], result.entries()[0])
+        assert _statuses(result)[1:] == [("unprocessed", "cancelled")] * 3
+        assert world.stages() == []
+    finally:
+        if holder is not None:
+            holder.close()
+        world.close()
+
+
+def test_signal_at_setup():
+    world = _World()
+    try:
+        specs = world.notes(2)
+        result = world.read_many(specs, actions={"sigterm_at_setup": 1})
+        assert result.code == 1, (result.code, result.err[-1500:])
+        assert _statuses(result) == [("unprocessed", "cancelled")] * 2
+        assert result.counts["read"] == 0
+        assert world.stages() == []
+    finally:
+        world.close()
+
+
+def test_signal_at_write():
+    world = _World()
+    try:
+        specs = world.notes(2)
+        result = world.read_many(specs, actions={"sigterm_at_write": 1})
+        assert result.code == 0, (result.code, result.err[-1500:])
+        for spec, entry in zip(specs, result.entries()):
+            _assert_body(world, spec, entry)
+    finally:
+        world.close()
+
+
+def _assert_json_refusal(result: _Result) -> None:
+    assert result.code == 2, (result.code, result.err[-1500:])
+    assert result.reply()["ok"] is False
+    assert "Traceback" not in result.err
+
+
+def test_bad_config_reply():
+    world = _World()
+    try:
+        (world.root / "config.json").write_text("{", encoding="utf-8")
+        _assert_json_refusal(world.read_many(["vault-a:note-0"]))
+    finally:
+        world.close()
+
+
+def test_bad_namespace_reply():
+    if os.name == "nt":
+        return  # Windows argv cannot carry a non-UTF-8 byte
+    world = _World()
+    try:
+        result = world.read_many(["vault-a:note-0"],
+                                 "--namespace", "user:\udcff")
+        _assert_json_refusal(result)
+        assert result.counts["open"] == 0
+    finally:
+        world.close()
 
 
 def _statuses(result: _Result) -> list[tuple]:
@@ -540,7 +758,11 @@ def test_close():
 
 if __name__ == "__main__":
     _failed = 0
-    for _case in (test_batch, test_change, test_close):
+    _cases = (test_batch, test_change, test_close, test_vanished_during_read,
+              test_http_target, test_signal_at_reopen, test_signal_at_setup,
+              test_signal_at_write, test_bad_config_reply,
+              test_bad_namespace_reply)
+    for _case in _cases:
         try:
             _case()
         except Exception:  # noqa: BLE001 - report every node
@@ -552,5 +774,5 @@ if __name__ == "__main__":
         else:
             print("ok   %s" % _case.__name__)
     shutil.rmtree(_TMP, ignore_errors=True)
-    print("Ran 3 tests, %d failed" % _failed)
+    print("Ran %d tests, %d failed" % (len(_cases), _failed))
     sys.exit(1 if _failed else 0)
