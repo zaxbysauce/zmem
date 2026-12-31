@@ -126,7 +126,8 @@ CLAUDE_CODE_DISABLE_AUTO_MEMORY=1
 
 ### Codex
 
-Disable the current Codex memory knobs in `~/.codex/config.toml`:
+Disable the current Codex memory knobs in `~/.codex/config.toml` (or
+`$CODEX_HOME/config.toml` when `CODEX_HOME` is set):
 
 ```toml
 [features]
