@@ -1,11 +1,12 @@
-"""Issue #735: every test runs in at least one CI lane.
+"""Issue #735: the known model-dependent tests run in a CI lane that has the model.
 
 The main loop has no embedding model, so it leaves out some files and skips
 some tests. These checks read the workflow as data and compare the two sides:
 
 - a file that the main loop leaves out has a step of its own;
 - a file that needs the model or its runtime is in the job that has them, and
-  that job does not permit a skip;
+  that job does not permit a skip. The list of such files is hand-written, so
+  add a new one to test_model_files_are_in_a_model_lane;
 - the column-absent fixture of tests/test_content_norm_backfill.py can be built.
 
 Run: python -X utf8 tests/test_a36_no_orphan_skips.py

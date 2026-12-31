@@ -1180,7 +1180,8 @@ jobs:
         # Issue #735: the model-absent loop skips a test in each of these files.
         # paired_models.py gives a private copy of the file the pinned model
         # from ZMEM_MODELS_CACHE, and fails when any of its tests is skipped.
-        # tests/test_a36_no_orphan_skips.py compares this list with the skips.
+        # tests/test_a36_no_orphan_skips.py holds a hand-written list of these
+        # files; add a new model-dependent file there and here.
         shell: bash
         run: |
           failed=0
