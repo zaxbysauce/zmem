@@ -151,7 +151,7 @@ class _World:
         for index in range(count):
             spec = "%s:note-%d" % (TARGETS[index % len(TARGETS)], index)
             self.capture(spec, "note %d body -- caf\u00e9 \u00e9t\u00e9 %s\n"
-                         % (index, "x" * 200))
+                         % (index, "plain words " * 16))
             specs.append(spec)
         return specs
 
