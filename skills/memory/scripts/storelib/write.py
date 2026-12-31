@@ -892,9 +892,10 @@ def apply_capture_policy(
     no redaction warning at all. Counts are detections, never byte
     changes.
 
-    ``derive_identity=False`` keeps the ``zmem:captured:`` tags as given. It is
-    for a caller that has only the tags of a row, because an identity is
-    derived from the content (issue #766).
+    ``derive_identity=False`` keeps the ``zmem:captured:`` tags as given, but
+    drops one that holds a redaction placeholder. It is for a caller that has
+    only the tags of a row, because an identity is derived from the content
+    (issue #766).
     """
     mode = _normalize_capture_mode(capture_mode)
     allowlisted, allow_scheme = _source_ref_allowlisted(source_ref)
@@ -978,6 +979,13 @@ def apply_capture_policy(
     if derive_identity:
         from storelib import subject as _subject
         out_tags = _subject.derive_capture_identity(out_tags, out_content)
+    else:
+        # A masked identity is the same text for each secret, so two rows
+        # about different subjects would look like one. Drop it.
+        out_tags = ",".join(
+            token for token in out_tags.split(",")
+            if not (token.strip().casefold().startswith("zmem:captured:")
+                    and "[REDACTED_" in token))
     # Scan content, source_ref, AND tags for injection risk: tags are free-form
     # text that is FTS-indexed and surfaced verbatim into model context via
     # recall, so injection text confined to tags must also be tagged. (Symmetric

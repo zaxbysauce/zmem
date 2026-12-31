@@ -4004,7 +4004,8 @@ class StateUpdateTagTest(_TwoStoreCase):
         self._sync(self.a, self.b, "--capture-mode", "auto", merged=True)
         kept = self._tags(self.b, mid)
         self.assertNotIn(run, kept)
-        self.assertIn("auto-redacted", kept.split(","))
+        # A masked identity would be equal for two different subjects.
+        self.assertEqual(kept, "auto-redacted,wire")
 
 
 def mod_rows(conn):
