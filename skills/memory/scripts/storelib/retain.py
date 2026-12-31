@@ -39,7 +39,7 @@ try:
     from correction_queue import _append_queue_locked
     from correction_queue import make_item as _make_item
     from capture_quality import strip_zmem_fence as _strip_zmem_fence
-    from redaction import redact_secret_like_text as _redact_secret_like_text
+    from redaction import redact_credentials as _redact_credentials
 except ImportError:  # pragma: no cover - direct-module loads in tests
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from corrections import (  # type: ignore
@@ -54,7 +54,7 @@ except ImportError:  # pragma: no cover - direct-module loads in tests
     from correction_queue import _append_queue_locked  # type: ignore
     from correction_queue import make_item as _make_item  # type: ignore
     from capture_quality import strip_zmem_fence as _strip_zmem_fence  # type: ignore
-    from redaction import redact_secret_like_text as _redact_secret_like_text  # type: ignore
+    from redaction import redact_credentials as _redact_credentials  # type: ignore
 
 QueueItem = dict[str, Any]
 
@@ -225,8 +225,9 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         timestamp = _normalize_ts(timestamp)
 
         # Mask before the lines are joined and the text is cut: some rules need
-        # the start of a line or a whole key block (issue #758).
-        source, masked = _redact_secret_like_text(_strip_zmem_fence(text_raw))
+        # the start of a line or a whole key block (issue #758). make_item
+        # applies the rules for a plain run, which need the joined text.
+        source, masked = _redact_credentials(_strip_zmem_fence(text_raw))
         assessment = _assess_capture_message(source, trim_paste=True)
         text = _normalize_text(assessment.text)
         if assessment.refusal or not text:

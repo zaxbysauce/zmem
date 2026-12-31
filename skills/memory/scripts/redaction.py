@@ -157,6 +157,10 @@ _MORE_TOKEN_SHAPES = (
     r"ya29\.[A-Za-z0-9_-]{20,}",
     r"ATATT3x[A-Za-z0-9_=-]{20,}",
 )
+# The plain rule for a long run also hides text that a "/" joins to a token. A
+# token rule comes first, so it has to take that text too. Not in the
+# JavaScript ports, which do not have the plain rule.
+_JOINED_RUN = r"(?:[+/][A-Za-z0-9+/]{19,}={0,2})?"
 
 
 class _JwtPattern:
@@ -238,7 +242,8 @@ _AFTER_CODE_VALUE_SPAN_PATTERN = re.compile(
     r"|\\[nrt](?!sk-(?!ant-|proj-)[a-z]+-))"
     r"((?:" + "|".join(_TOKEN_SHAPES + _MORE_TOKEN_SHAPES + (
         r"eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}",
-        r"[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._+/~-]{16,}")) + r"))")
+        r"[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._+/~-]{16,}")) + r")"
+    + _JOINED_RUN + ")")
 
 SECRET_CREDENTIAL_PATTERNS = [
     # First, because a key=value rule would take the first word of a key block
@@ -277,7 +282,8 @@ SECRET_CREDENTIAL_PATTERNS = [
     _BASIC_CREDENTIAL_SCANNER,
     *(re.compile(r"(?<![A-Za-z0-9_])" + shape) for shape in _TOKEN_SHAPES),
     # One pattern, because every row is checked at recall.
-    re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(_MORE_TOKEN_SHAPES) + ")"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(_MORE_TOKEN_SHAPES) + ")"
+               + _JOINED_RUN),
     _JwtPattern(r"(?<![A-Za-z0-9_])"),
     _AFTER_CODE_VALUE_SPAN_PATTERN,
 ]
@@ -558,6 +564,7 @@ def _redact_secret_like_text_with_positions(
     text: str,
     positions: list[int],
     exempt_values: frozenset[str] = frozenset(),
+    patterns: list | None = None,
 ) -> tuple[str, int, list[int]]:
     """Redact with the canonical pattern sequence and map selected positions.
 
@@ -575,7 +582,7 @@ def _redact_secret_like_text_with_positions(
     redacted = text or ""
     mapped = list(positions)
     count = 0
-    for pattern in SECRET_PATTERNS:
+    for pattern in SECRET_PATTERNS if patterns is None else patterns:
         chunks: list[str] = []
         ordered = sorted(enumerate(mapped), key=lambda item: item[1])
         next_mapped = [0] * len(mapped)
@@ -651,6 +658,18 @@ def redact_secret_like_text(
     """
     redacted, count, _positions = _redact_secret_like_text_with_positions(
         text, [], exempt_values=exempt_values)
+    return redacted, count
+
+
+def redact_credentials(text: str) -> tuple[str, int]:
+    """As ``redact_secret_like_text``, without the plain hex and base64 rules.
+
+    For a text whose lines are joined later: a label such as "commit" on the
+    line before a run counts only after the join (issue #758).
+    """
+    redacted, count, _positions = _redact_secret_like_text_with_positions(
+        text, [], patterns=SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
+        + SECRET_REFUSAL_PATTERNS)
     return redacted, count
 
 
