@@ -2176,11 +2176,11 @@ def _capped(places) -> str:
 
 def _why(exc: Exception) -> str:
     """The text of an unexpected exception can quote what it failed on. So can
-    that of sqlite3: a decode error holds the text of the cell."""
-    if isinstance(exc, sqlite3.Error):
-        return " ".join(filter(None, (
-            type(exc).__name__, getattr(exc, "sqlite_errorname", None))))
-    if isinstance(exc, (OSError, RuntimeError, ValueError)):
+    one of sqlite3: its decode error holds the text of the cell."""
+    if isinstance(exc, sqlite3.Error) and str(exc).startswith(
+            "Could not decode"):
+        return "a text value in the store is not UTF-8"
+    if isinstance(exc, (sqlite3.Error, OSError, RuntimeError, ValueError)):
         return _esc(exc)
     return type(exc).__name__
 
@@ -2470,11 +2470,11 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     return _refuse_foreign(
                         [{**row, "found_in": STORE_PATH.name}
                          for row in e.rows], as_json)
-                except RuntimeError as e:
-                    # A transaction refusal rolls back all writes, including
-                    # the target deletion and entity reaping. A sqlite3.Error
-                    # does too: see the end of this function.
-                    print("[zmem] %s" % e, file=sys.stderr)
+                except (RuntimeError, sqlite3.Error) as e:
+                    # A transaction refusal or SQLite failure rolls back all
+                    # writes, including the target deletion and entity reaping.
+                    print("[zmem] %s" % (_why(e) if isinstance(
+                        e, sqlite3.Error) else e), file=sys.stderr)
                     return 4
             else:
                 # A prior purge may have committed the row deletion before a

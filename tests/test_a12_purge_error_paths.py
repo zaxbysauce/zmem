@@ -22,7 +22,7 @@ BAD_STAMPS = (
     "X'00ff'",
     # A BLOB that looks like an evidence entry is still not one.
     "CAST('2026-01-01T00:00:00Z evidence' AS BLOB)",
-    "CAST(X'ff206576696465 6e6365' AS TEXT)",
+    "CAST(X'ff2065766964656e6365' AS TEXT)",
     "NULL", "5", "1.5", "''", "'garbage evidence'",
     "'2026-01-01 00:00:00'", "'2026-01-01 evidence'",
 )
