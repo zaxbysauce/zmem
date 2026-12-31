@@ -81,6 +81,38 @@ function isEnvelope(value) {
 
 // --- Canonical env (issue #66 design step 3) --------------------------------
 
+// `skills` of a Claude Code moved with CLAUDE_CONFIG_DIR, or null when that
+// adds nothing: blank, not a directory, the same directory as ~/.claude, or
+// already listed. Follows host.py resolve_skills_dirs(), except that a
+// `~user` value is not supported here: Node cannot look up another home.
+function relocatedClaudeSkills(home, listed) {
+  let root = (process.env.CLAUDE_CONFIG_DIR || "").trim();
+  if (!root) return null;
+  if (root.startsWith("~")) {
+    if (root !== "~" && !root.startsWith("~/") && !root.startsWith(`~${path.sep}`)) return null;
+    root = path.join(home, root.slice(1));
+  }
+  root = path.resolve(root);
+  // The list is one delimited string: such a path would become two.
+  if (root.includes(path.delimiter)) return null;
+  let info;
+  try {
+    info = fs.statSync(root, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (!info.isDirectory()) return null;
+  try {
+    const standard = fs.statSync(path.join(home, ".claude"), { bigint: true });
+    if (standard.dev === info.dev && standard.ino === info.ino) return null;
+  } catch {
+    // no default directory to be the same as
+  }
+  const skills = path.join(root, "skills");
+  const key = (dir) => path.resolve(dir).toLowerCase();
+  return listed.some((dir) => key(dir) === key(skills)) ? null : skills;
+}
+
 export function buildOpenCodeEnv(input) {
   const storeDirectory = (input && input.storeDirectory)
     || path.join(homeDir(), ".zmem");
@@ -89,6 +121,14 @@ export function buildOpenCodeEnv(input) {
   const dataDir = expandHome(storeDirectory);
   const delimiter = path.delimiter;
   const home = homeDir();
+  const skillsDirs = [
+    path.join(home, ".codex", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".zcode", "skills"),
+    path.join(home, ".config", "opencode", "skills"),
+  ];
+  const relocatedSkills = relocatedClaudeSkills(home, skillsDirs);
+  if (relocatedSkills) skillsDirs.splice(2, 0, relocatedSkills);
   return {
     ZMEM_HOST: "opencode",
     ZMEM_TIER0: "native",
@@ -99,12 +139,7 @@ export function buildOpenCodeEnv(input) {
     ZMEM_OPENCODE_TRANSCRIPTS:
       process.env.ZMEM_OPENCODE_TRANSCRIPTS
       || path.join(dataDir, "transcripts", "opencode"),
-    ZMEM_SKILLS_DIRS: process.env.ZMEM_SKILLS_DIRS || [
-      path.join(home, ".codex", "skills"),
-      path.join(home, ".claude", "skills"),
-      path.join(home, ".zcode", "skills"),
-      path.join(home, ".config", "opencode", "skills"),
-    ].join(delimiter),
+    ZMEM_SKILLS_DIRS: process.env.ZMEM_SKILLS_DIRS || skillsDirs.join(delimiter),
   };
 }
 
@@ -681,18 +716,59 @@ const CAPTURE_KEYVALUE_SECRET = /(api[_-]?key|secret|token|password|passwd|pwd|(
 const CAPTURE_BARE_PASS = /((?<![^\n\r\v\f\x1c-\x1e\x85\u2028\u2029])[ \t]*pass[ \t]*[:=][ \t]*)(\S{8,})/gi;
 const CAPTURE_SSHPASS = /((?<![A-Za-z0-9_])[sS][sS][hH][pP][aA][sS][sS](?![A-Za-z0-9_])\s+-p\s+)(\S+)/g;
 const CAPTURE_BASIC = /(?<![A-Za-z0-9_])Basic\s+[A-Za-z0-9._+/=~-]{4,}(?![A-Za-z0-9._+/=~-])/gi;
+// The token shapes of redaction.py (_TOKEN_SHAPES).
+// tests/test_a12_masker_parity.mjs compares the ports.
+const CAPTURE_TOKEN_SHAPES = [
+  String.raw`gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])`,
+  String.raw`github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])`,
+  String.raw`xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])`,
+  String.raw`sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])`,
+  String.raw`AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])`,
+  String.raw`AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`,
+  String.raw`glpat-(?=[a-z_-]{0,63}[A-Z0-9])[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?`,
+  String.raw`npm_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])`,
+  String.raw`ASIA[0-9A-Z]{16}(?![A-Za-z0-9_])`,
+  String.raw`hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])`,
+  String.raw`[rs]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])`,
+  String.raw`xapp-[0-9]+-[A-Za-z0-9-]{40,}`,
+  String.raw`SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{32,64}(?![A-Za-z0-9_-])`,
+  String.raw`pypi-[A-Za-z0-9_-]{50,}`,
+  String.raw`do[opr]_v1_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])`,
+  String.raw`shp(?:at|ca|pa|ss)_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])`,
+  String.raw`ya29\.[A-Za-z0-9_-]{20,}`,
+  String.raw`ATATT3x[A-Za-z0-9_=-]{20,}`,
+];
 const CAPTURE_SECRET_SIMPLE = [
   /\bBearer\s+[A-Za-z0-9._+/~-]{16,}(?![A-Za-z0-9._+/~-])/gi,
-  /\bgh[pousr]_[A-Za-z0-9]{36,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])/g,
-  /\bsk-(?:ant|proj)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-  /\bsk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g,
+  ...CAPTURE_TOKEN_SHAPES.map((shape) =>
+    new RegExp("(?<![A-Za-z0-9_])" + shape, "g")),
 ];
+// A JSON member ("password": "value"), also inside a JSON string, where each
+// quote has a backslash. The closing quote is not required.
+const CAPTURE_JSON_KEY = String.raw`((?:api[_-]?key|secret|token|password|passwd|pwd|(?<=["_-])pass|private[_-]?key)`;
+const CAPTURE_NOT_MASKED = String.raw`(?!\[REDACTED_SECRET\](?:["\\]|$))`;
+const CAPTURE_JSON = [
+  new RegExp(CAPTURE_JSON_KEY + String.raw`"\s*:\s*")` + CAPTURE_NOT_MASKED
+    + String.raw`(?=(?:[^"\\\r\n]|\\.){8})((?:[^"\\\r\n]*\\.)*[^"\\\r\n]*)`, "gi"),
+  new RegExp(CAPTURE_JSON_KEY + String.raw`\\"\s*:\s*\\")` + CAPTURE_NOT_MASKED
+    + String.raw`(?=(?:[^"\\\r\n]|\\\\\\?.){8})((?:[^"\\\r\n]*\\\\\\?.)*[^"\\\r\n]*)`,
+  "gi"),
+];
+// A token directly after a terminal code (ESC[31m) or an escaped line break:
+// the last letter of the code looks like a part of the word.
+const CAPTURE_AFTER_CODE = new RegExp(
+  String.raw`(\[[0-9;:]{0,32}m|(?:(?:\x1b|\\x1[bB]|\\u001[bB]|\\033|\\e)\[|\x9b)[0-?]{0,32}[ -/]{0,4}[@-~]|\\[nrt](?!sk-(?!ant-|proj-)[a-z]+-))`
+  + "(" + [...CAPTURE_TOKEN_SHAPES,
+    String.raw`eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}`,
+    String.raw`[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._+/~-]{16,}`].join("|") + ")", "g");
 const PEM_BEGIN = /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
 const PEM_END = /-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/g;
+// One line of a key without its END line: base64 or a header. Then lines that
+// were joined with spaces: long pieces and the short last one.
+const PEM_BODY = [
+  /(?:(?:\r\n|\r(?!\n)|\n|(?:\\+r)?\\+n)[ \t>|]*)+(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\"']*)[ \t]*(?=[\r\n\\"'`<]|$)/y,
+  /(?:[ \t]*[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=]))+(?:[ \t]+[A-Za-z0-9+/=]+(?![^\s\\"'`<]))?/y,
+];
 
 // /\beyJ[\w-]{40,}\.[\w-]{10,}/ by maximal runs: the regex is quadratic on
 // repeated "-eyJ".
@@ -718,18 +794,32 @@ function redactJwts(text) {
   return { text: out + text.slice(cursor), count };
 }
 
-// BEGIN..END whole blocks. Stops at the first BEGIN with no END after it: a
-// lazy regex rescans to the end of the text for every later BEGIN.
+function pemBodyEnd(text, start) {
+  let end = start;
+  const more = (piece) => {
+    piece.lastIndex = end;
+    if (!piece.test(text)) return false;
+    end = piece.lastIndex;
+    return true;
+  };
+  while (PEM_BODY.some(more));
+  return end;
+}
+
+// A block up to its END line, or without one up to the last line of the key.
+// A failed search for END is not done again: that would be quadratic.
 function redactPemBlocks(text) {
   let out = "";
   let cursor = 0;
   let count = 0;
+  let ends = true;
   PEM_BEGIN.lastIndex = 0;
   for (let b = PEM_BEGIN.exec(text); b; b = PEM_BEGIN.exec(text)) {
-    PEM_END.lastIndex = PEM_BEGIN.lastIndex;
-    if (!PEM_END.exec(text)) break;
     out += text.slice(cursor, b.index) + REDACTED_SECRET;
-    cursor = PEM_END.lastIndex;
+    cursor = PEM_BEGIN.lastIndex;
+    PEM_END.lastIndex = cursor;
+    ends = ends && PEM_END.test(text);
+    cursor = ends ? PEM_END.lastIndex : pemBodyEnd(text, cursor);
     PEM_BEGIN.lastIndex = cursor;
     count += 1;
   }
@@ -787,6 +877,16 @@ function redactUrlPasswords(text) {
 function redactCaptureText(text) {
   let out = String(text == null ? "" : text);
   let count = 0;
+  const maskValue = (match, lead, value) => {
+    count += 1;
+    return value === REDACTED_SECRET ? match : lead + REDACTED_SECRET;
+  };
+  // First, because the key=value rule would take the first word of a key
+  // block and leave its body.
+  const keys = redactPemBlocks(out);
+  out = keys.text;
+  count += keys.count;
+  for (const re of CAPTURE_JSON) out = out.replace(re, maskValue);
   // key=value span semantics (issue #180 parity): keep key + separator,
   // mask only the value; a value already equal to the marker is detected
   // (counted) but not rewritten.
@@ -796,10 +896,6 @@ function redactCaptureText(text) {
       if (value === REDACTED_SECRET) return match;
       return key + sep + REDACTED_SECRET;
     });
-  const maskValue = (match, lead, value) => {
-    count += 1;
-    return value === REDACTED_SECRET ? match : lead + REDACTED_SECRET;
-  };
   out = out.replace(CAPTURE_BARE_PASS, maskValue);
   out = out.replace(CAPTURE_BASIC, (match) => {
     if (!isBasicCredential(match.split(/\s+/)[1])) return match;
@@ -812,15 +908,10 @@ function redactCaptureText(text) {
       return match === REDACTED_SECRET ? match : REDACTED_SECRET;
     });
   }
-  for (const scan of [redactJwts, redactPemBlocks]) {
-    const found = scan(out);
-    out = found.text;
-    count += found.count;
-  }
-  out = out.replace(PEM_BEGIN, () => {
-    count += 1;
-    return REDACTED_SECRET;
-  });
+  const jwts = redactJwts(out);
+  out = jwts.text;
+  count += jwts.count;
+  out = out.replace(CAPTURE_AFTER_CODE, maskValue);
   out = out.replace(CAPTURE_SSHPASS, maskValue);
   const urls = redactUrlPasswords(out);
   return { text: urls.text, count: count + urls.count };

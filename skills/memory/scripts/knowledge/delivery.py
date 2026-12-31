@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from knowledge.locking import try_lock_nb as _try_lock_nb, unlock as _unlock
+from redaction import namespace_has_credential
 
 __all__ = [
     "CAPABILITY",
@@ -375,6 +376,9 @@ class KnowledgeDelivery:
         for field in required:
             if field not in entry:
                 raise DeliveryError("queue entry missing %r" % field)
+        if namespace_has_credential(str(entry["namespace"] or "")):
+            raise DeliveryError(
+                "namespace_secret_like: the namespace holds a credential")
         stored = dict(entry)
         # A missing/empty op_id mints a fresh one here (one op id per
         # delivery attempt; retries of the same intent reuse the queued

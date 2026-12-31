@@ -20,6 +20,8 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+// The default skills list follows CLAUDE_CONFIG_DIR: clear an inherited one.
+delete process.env.CLAUDE_CONFIG_DIR;
 
 const REPO = path.resolve(__dirname, "..");
 const LAUNCHER = path.join(REPO, "hooks", "zmem-launch.js");

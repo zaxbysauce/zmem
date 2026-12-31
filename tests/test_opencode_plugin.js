@@ -18,6 +18,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { pathToFileURL } = require("url");
+// The default skills list follows CLAUDE_CONFIG_DIR: clear an inherited one.
+delete process.env.CLAUDE_CONFIG_DIR;
 
 const REPO = path.resolve(__dirname, "..");
 const PLUGIN_URL = pathToFileURL(

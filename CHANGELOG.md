@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `store.py cutover plan` and `store.py cutover compare` give read-only advice
+  before a move to a PostgreSQL hub or after a restore. They list the missing
+  steps, the lost or changed records and the reasons that block. They never
+  switch or change a store
+  ([#631](https://github.com/zaxbysauce/zmem/issues/631)).
+
 - `add --json --inspect-spelling` tells you when a new memory was folded into a
   stored one that has the same normalized text but a different spelling. The
   receipt then offers `inspect_keeper`, so you can look at the stored text. The
@@ -41,6 +47,36 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- zmem masks passwords and tokens in more places: in JSON text, directly after
+  terminal color codes, and in private keys without an END line. It also knows
+  the tokens of GitLab, npm, AWS sessions, Hugging Face, Stripe, Slack apps,
+  SendGrid, PyPI, DigitalOcean, Shopify, Google OAuth and Atlassian. Secret
+  warnings and the queue keys of mined errors no longer show any of the text.
+  In remote mode, a project name that looks like a credential is refused before
+  zmem writes a file or calls the hub.
+  **What you can notice:** an older memory with one of these shapes is now
+  withheld at recall, also a harmless one such as
+  `"token": "string, required"`. `get --id` still shows it, and `update` can
+  reword it. If your git remote URL holds a password with a raw `@` or `/`, the
+  project name can change; README tells you how to move its memories. The write
+  tools of Hermes need a zmem checkout of this version or newer
+  ([#758](https://github.com/zaxbysauce/zmem/issues/758)).
+
+- The hub `get_memory` tool reads the store once and checks the namespace in
+  that same record, and store commands build only the options that they need.
+  Hub error messages no longer repeat what a failed or stopped store command
+  printed: on a shared hub, such a message of `get_memory`, `supersede`,
+  `update` or `invalidate` could show a memory of another project
+  ([#623](https://github.com/zaxbysauce/zmem/issues/623)).
+
+- zmem now follows a Claude Code installation that you moved with
+  `CLAUDE_CONFIG_DIR`. The host refresh, skill promotion and `mine-history` use
+  the moved directory, and `doctor` reports an unreadable plugin registry as
+  unreadable. If you already set this variable, `mine-history` no longer reads
+  `~/.claude/projects`, and the host refresh needs a registry that lists zmem in
+  the moved directory
+  ([#649](https://github.com/zaxbysauce/zmem/issues/649)).
 
 - The Hermes lanes of the host canary no longer report a delivery that did not
   happen. Each run seeds its own row with its own tag, and only evidence that

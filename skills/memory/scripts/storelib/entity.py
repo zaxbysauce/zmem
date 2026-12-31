@@ -449,11 +449,9 @@ _DISPLAY_ASSIGN_SEP_RE = re.compile(r"[ \t]*[:=][ \t]*")
 # `password＝12345` — same probe) onto their ASCII forms before the
 # separator classes see them. The fold strips the WHOLE Cf category —
 # a four-code-point whitelist left the rest of the family bypassable
-# (delta-review round 2).
-_DISPLAY_CF_CHARS = frozenset(
-    chr(cp) for cp in range(0x110000)
-    if unicodedata.category(chr(cp)) == "Cf"
-)
+# (delta-review round 2). The fold asks for the category of each character;
+# a table of the category cost every store.py start a scan of all code
+# points (issue #623).
 
 
 def _display_fold(value: str) -> str:
@@ -471,7 +469,7 @@ def _display_fold(value: str) -> str:
     v = unicodedata.normalize("NFKC", value or "").strip().casefold()
     if v.isascii():
         return re.sub(r"\s+", " ", v)
-    v = "".join(ch for ch in v if ch not in _DISPLAY_CF_CHARS)
+    v = "".join(ch for ch in v if unicodedata.category(ch) != "Cf")
     return re.sub(r"\s+", " ", v)
 
 

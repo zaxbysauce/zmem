@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import re
 from urllib.parse import unquote
 
@@ -100,8 +101,156 @@ _BARE_PASS_VALUE_SPAN_PATTERN = re.compile(
     r"[ \t]*pass[ \t]*[:=][ \t]*(\S{8,})"
 )
 
+KEYVALUE_VALUE_SPAN_PATTERN = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)\s*[:=]\s*(\S{8,})")
+
+# A JSON member ("password": "value"), also inside a JSON string, where each
+# quote has a backslash (issue #758). The closing quote is not required, because
+# a captured text can be cut. A value that is only the marker does not match, so
+# a row that was masked in another way stays visible in recall.
+# The rules start at the quote after the key, because every row is checked at
+# recall: the search then goes from quote to quote.
+_JSON_KEYS = ("apikey", "api[_-]key", "secret", "token", "password", "passwd",
+              "pwd", '["_-]pass', "privatekey", "private[_-]key")
+_NOT_MASKED = r"(?!\[REDACTED_SECRET\](?:[\"\\]|$))"
+_JSON_VALUE_SPAN_PATTERNS = (
+    re.compile('(?i)"(?:' + "|".join('(?<=%s")' % key for key in _JSON_KEYS)
+               + r')\s*:\s*"' + _NOT_MASKED
+               + r'(?=(?:[^"\\\r\n]|\\.){8})'
+               r'((?:[^"\\\r\n]*+\\.)*+[^"\\\r\n]*+)'),
+    re.compile(r'(?i)\\"(?:'
+               + "|".join(r'(?<=%s\\")' % key for key in _JSON_KEYS)
+               + r')\s*:\s*\\"' + _NOT_MASKED
+               + r'(?=(?:[^"\\\r\n]|\\\\\\?.){8})'
+               r'((?:[^"\\\r\n]*+\\\\\\?+.)*+[^"\\\r\n]*+)'))
+
+# Tokens with a start of their own, without the boundary before them: the lists
+# below add it for a text, for a namespace and after a terminal code. No shape
+# may hold a capture group.
+_TOKEN_SHAPES = (
+    r"gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])",
+    r"github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])",
+    r"xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])",
+    # These token alphabets include ``-``.  A trailing word boundary therefore
+    # cannot consume a terminal hyphen (and the generic form can fail to match
+    # altogether); use the same alphabet-boundary convention as Bearer below.
+    r"sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"sk-proj-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
+    r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])",
+)
+_MORE_TOKEN_SHAPES = (
+    # Issue #758. The length floors keep ordinary names such as npm_scripts,
+    # hf_datasets and xapp-2-frontend, and a glpat- value of only small letters
+    # is a name too.
+    r"glpat-(?=[a-z_-]{0,63}[A-Z0-9])[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?",
+    r"npm_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])",
+    r"ASIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
+    r"hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])",
+    r"[rs]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])",
+    r"xapp-[0-9]+-[A-Za-z0-9-]{40,}",
+    r"SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{32,64}(?![A-Za-z0-9_-])",
+    r"pypi-[A-Za-z0-9_-]{50,}",
+    r"do[opr]_v1_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])",
+    r"shp(?:at|ca|pa|ss)_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])",
+    r"ya29\.[A-Za-z0-9_-]{20,}",
+    r"ATATT3x[A-Za-z0-9_=-]{20,}",
+)
+# The plain rule for a long run also hides text that a "/" joins to a token. A
+# token rule comes first, so it has to take that text too. Not in the
+# JavaScript ports, which do not have the plain rule.
+_JOINED_RUN = r"(?:[+/][A-Za-z0-9+/]{19,}={0,2})?"
+
+
+class _JwtPattern:
+    """``eyJ<header and payload>.<signature>``, duck-typed like the scanners.
+
+    As one regex the shape is quadratic on repeated ``-eyJ``. Here a run
+    without a signature is consumed whole: a later ``eyJ`` in the same run has
+    the same end, so it has no signature either.
+    """
+
+    pattern = r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}"
+
+    def __init__(self, before: str, flags: int = 0):
+        self._run = re.compile(before + r"eyJ[A-Za-z0-9_-]{40,}"
+                               r"(\.[A-Za-z0-9_-]{10,})?", flags)
+
+    def finditer(self, text):
+        return (match for match in self._run.finditer(text or "") if match[1])
+
+    def search(self, text):
+        return next(self.finditer(text), None)
+
+
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----")
+# One line of a key: base64 only, or a header of an encrypted key. The line
+# break can be escaped text, and blank lines and quote marks can come before.
+_PEM_LINE_RE = re.compile(
+    r"(?:(?:\r\n|\r(?!\n)|\n|(?:\\+r)?\\+n)[ \t>|]*)+"
+    r"(?:[A-Za-z0-9+/=]+|(?:Proc-Type|DEK-Info):[^\r\n\\\"']*)"
+    r"[ \t]*(?=[\r\n\\\"'`<]|$)")
+# Lines that were joined with spaces: long pieces, then the short last one.
+_PEM_JOINED_RE = re.compile(
+    r"(?:[ \t]*[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=]))+"
+    r"(?:[ \t]+[A-Za-z0-9+/=]+(?![^\s\\\"'`<]))?")
+_SPAN_RE = re.compile(r"[\s\S]+")
+
+
+class _PemPattern:
+    """A private key block, duck-typed like the scanners.
+
+    Up to its END line, or without one up to the last line that can belong to
+    the key (issue #758). As one regex a repeated BEGIN without END is
+    quadratic, so a failed search for END is not done again.
+    """
+
+    pattern = (_PEM_BEGIN_RE.pattern + r"[\s\S]*?" + _PEM_END_RE.pattern)
+
+    def finditer(self, text):
+        text = text or ""
+        ends = True
+        begin = _PEM_BEGIN_RE.search(text)
+        while begin:
+            stop = begin.end()
+            end = _PEM_END_RE.search(text, stop) if ends else None
+            if end:
+                stop = end.end()
+            else:
+                ends = False
+                while piece := (_PEM_LINE_RE.match(text, stop)
+                                or _PEM_JOINED_RE.match(text, stop)):
+                    stop = piece.end()
+            yield _SPAN_RE.match(text, begin.start(), stop)
+            begin = _PEM_BEGIN_RE.search(text, stop)
+
+    def search(self, text):
+        return next(self.finditer(text), None)
+
+
+# A token directly after a terminal code: the last letter of the code ("m" in
+# ESC[31m, "K" in ESC[K) looks like a part of the word (issue #758). The code can
+# be escaped text, and a colour can have lost its ESC. The letter of an escaped
+# line break hides a token in the same way; after it a path such as
+# C:\tsk-some-name is not a token. The code stays, group 1 is the token.
+_AFTER_CODE_VALUE_SPAN_PATTERN = re.compile(
+    r"(?:\[[0-9;:]{0,32}m"
+    r"|(?:(?:\x1b|\\x1[bB]|\\u001[bB]|\\033|\\e)\[|\x9b)"
+    r"[0-?]{0,32}[ -/]{0,4}[@-~]"
+    r"|\\[nrt](?!sk-(?!ant-|proj-)[a-z]+-))"
+    r"((?:" + "|".join(_TOKEN_SHAPES + _MORE_TOKEN_SHAPES + (
+        r"eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}",
+        r"[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._+/~-]{16,}")) + r")"
+    + _JOINED_RUN + ")")
+
 SECRET_CREDENTIAL_PATTERNS = [
-    re.compile(r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd|(?<=[_-])pass|private[_-]?key)\s*[:=]\s*(\S{8,})"),
+    # First, because a key=value rule would take the first word of a key block
+    # and leave its body.
+    _PemPattern(),
+    *_JSON_VALUE_SPAN_PATTERNS,
+    KEYVALUE_VALUE_SPAN_PATTERN,
     # A bare pass key is limited to a logical-line assignment. This closes
     # the residual bare-key shape without treating prose such as CI pass=
     # or all checks pass: as a credential label.
@@ -131,23 +280,12 @@ SECRET_CREDENTIAL_PATTERNS = [
     # semantics like Bearer; the alphabet-boundary convention is copied
     # verbatim.
     _BASIC_CREDENTIAL_SCANNER,
-    # PEM: prefer the FULL block (BEGIN..END, whole-match) so the body dies
-    # with the header; the header-only shape remains as fallback for a
-    # truncated paste. Both are non-capturing so no group logic can misfire.
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
-    re.compile(r"(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])xox[abprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
-    # These token alphabets include ``-``.  A trailing word boundary therefore
-    # cannot consume a terminal hyphen (and the generic form can fail to match
-    # altogether); use the same alphabet-boundary convention as Bearer above.
-    re.compile(r"(?<![A-Za-z0-9_])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_])sk-proj-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])"),
-    re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"),
+    *(re.compile(r"(?<![A-Za-z0-9_])" + shape) for shape in _TOKEN_SHAPES),
+    # One pattern, because every row is checked at recall.
+    re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(_MORE_TOKEN_SHAPES) + ")"
+               + _JOINED_RUN),
+    _JwtPattern(r"(?<![A-Za-z0-9_])"),
+    _AFTER_CODE_VALUE_SPAN_PATTERN,
 ]
 SECRET_GENERIC_PATTERNS = [
     re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b"),
@@ -220,7 +358,8 @@ def is_identifier_context_match(
     if not _IDENTIFIER_CONTEXT_RE.search(prefix):
         return False
     # Posted-review F-001: the labeled value must BE a digest-shaped run.
-    value = text[match_start:].split(None, 1)[0] if text[match_start:] else ""
+    # Bounded: a copy of the rest of the text for each match is quadratic.
+    value = (text[match_start:match_start + 160].split(None, 1) or [""])[0]
     if not _is_identifier_value_shape(value.rstrip(".,;)")):
         return False
     # A credential word in the window refuses the exemption (the label may
@@ -400,19 +539,15 @@ SECRET_PATTERNS = (
 # source_ref_unsafe_path) plus the shape names documented in SKILL.md's
 # capture-policy table; no parallel label mapping is kept here.
 
-# The broad key=value pattern has a captured VALUE span (group 1).
-# Reference it by this named constant at use sites:
-# a positional slice like ``SECRET_CREDENTIAL_PATTERNS[:1]`` would silently
-# change span semantics if the list were reordered (cubic review round).
-KEYVALUE_VALUE_SPAN_PATTERN = SECRET_CREDENTIAL_PATTERNS[0]
-
 # Identity membership: exactly the value-capturing patterns. A frozenset of
 # pattern objects (re.Pattern hashes by identity) — never a "has group 1"
 # heuristic, which would misfire on unrelated grouped patterns, and never a
 # positional slice, which would silently flip span semantics when the
 # credential list is reordered.
 _VALUE_SPAN_PATTERNS = frozenset(
-    (KEYVALUE_VALUE_SPAN_PATTERN, _BARE_PASS_VALUE_SPAN_PATTERN)
+    (KEYVALUE_VALUE_SPAN_PATTERN, _BARE_PASS_VALUE_SPAN_PATTERN,
+     _AFTER_CODE_VALUE_SPAN_PATTERN)
+    + _JSON_VALUE_SPAN_PATTERNS
     + tuple(SECRET_COMMAND_PATTERNS))
 
 
@@ -429,6 +564,7 @@ def _redact_secret_like_text_with_positions(
     text: str,
     positions: list[int],
     exempt_values: frozenset[str] = frozenset(),
+    patterns: list | None = None,
 ) -> tuple[str, int, list[int]]:
     """Redact with the canonical pattern sequence and map selected positions.
 
@@ -446,7 +582,7 @@ def _redact_secret_like_text_with_positions(
     redacted = text or ""
     mapped = list(positions)
     count = 0
-    for pattern in SECRET_PATTERNS:
+    for pattern in SECRET_PATTERNS if patterns is None else patterns:
         chunks: list[str] = []
         ordered = sorted(enumerate(mapped), key=lambda item: item[1])
         next_mapped = [0] * len(mapped)
@@ -525,6 +661,18 @@ def redact_secret_like_text(
     return redacted, count
 
 
+def redact_credentials(text: str) -> tuple[str, int]:
+    """As ``redact_secret_like_text``, without the plain hex and base64 rules.
+
+    For a text whose lines are joined later: a label such as "commit" on the
+    line before a run counts only after the join (issue #758).
+    """
+    redacted, count, _positions = _redact_secret_like_text_with_positions(
+        text, [], patterns=SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
+        + SECRET_REFUSAL_PATTERNS)
+    return redacted, count
+
+
 def has_credential_shape(text: str) -> bool:
     """True for an explicit credential, command or URL password shape.
 
@@ -537,39 +685,126 @@ def has_credential_shape(text: str) -> bool:
 
 
 # host.py writes a namespace from a git remote or a folder in lower case, so
-# the exact case of a token is gone (issue #698). These copies are for a
-# namespace only: in text, "akia" and "eyj" need their real case.
-_NAMESPACE_CREDENTIAL_PATTERNS = [
-    re.compile(pattern.pattern, pattern.flags | re.IGNORECASE)
-    for pattern in SECRET_CREDENTIAL_PATTERNS
-    if isinstance(pattern, re.Pattern)]
-# The words of _CREDENTIAL_WINDOW_RE as one whole name part, with the next part
-# in group 1. "session" is left out: hosts name folders after a session ID.
+# the exact case of a token is gone (issue #698). These rules are for a
+# namespace only: in text, "akia" and "eyj" need their real case. A "_" can
+# stand before a token here ("x_ghp_"). In any case "asia" and 16 letters, or
+# "glpat-" and some words, is an ordinary name, so that body needs a digit
+# (issue #758).
+_NAMESPACE_BEFORE = r"(?<![A-Za-z0-9])"
+
+
+@functools.lru_cache(maxsize=None)
+def _namespace_patterns() -> tuple:
+    """Compiled at the first use: most processes check text only."""
+    shapes = "|".join(_TOKEN_SHAPES + _MORE_TOKEN_SHAPES).replace(
+        "ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])").replace("[A-Z0-9])", "[0-9])")
+    return (re.compile(_NAMESPACE_BEFORE + "(?:" + shapes + ")", re.IGNORECASE),
+            _JwtPattern(_NAMESPACE_BEFORE, re.IGNORECASE),
+            re.compile(_PEM_BEGIN_RE.pattern, re.IGNORECASE))
+
+
+# A long token that one "/" splits. Only the shapes without "-" in their body.
+_NAMESPACE_SPLIT_RE = re.compile(
+    _NAMESPACE_BEFORE + r"(?:gh[pousr]|npm)_([A-Za-z0-9]{0,64})/([A-Za-z0-9]+)"
+    r"(?![A-Za-z0-9_])", re.IGNORECASE)
+# The words of _CREDENTIAL_WINDOW_RE as the end of a name part ("token/",
+# "db_password/", "tokens/"), with the next part in group 1. "session" is left
+# out: hosts name folders after a session ID.
 _NAMESPACE_LABEL_RE = re.compile(
-    r"(?i)(?<![\w.-])(?:secret|password|passwd|pwd|pass|passphrase"
+    r"(?i)(?<![^\W_])(?<!\.)(?:secret|password|passwd|pwd|pass|passphrase"
     r"|bearer|credential|auth|hmac|signing|cookie"
     r"|(?:(?:access|auth|api)[_-]?)?token"
     r"|(?:(?:api|private|ssh|gpg|pgp|aes|master|encryption|decryption|access"
-    r"|cipher|secret)[_-]?)?key)[/:=]+(?=([^/:=]+))")
+    r"|cipher|secret)[_-]?)?key)s?[/:=]+(?=([^/:=]+))")
+# A hex run of 32 or a base64 run of 40, also after other text ("v1-<run>").
+_NAMESPACE_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[0-9a-fA-F]{32,}(?![A-Za-z0-9])|[A-Za-z0-9+]{40,})")
+_NAMESPACE_REST_RE = re.compile(r"[A-Za-z0-9+/_=-]+")
+_UUID_RE = re.compile(
+    r"(?i)(?<![0-9a-z])[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9a-z])")
+_HEX_RE = re.compile(r"[0-9a-fA-F]{7,}")
+_DIGIT_CHANGE_RE = re.compile(
+    r"(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])")
+
+
+def _is_split_run(rest: str) -> bool:
+    """True for a base64 value of 40 characters or more that "-", "_" or "/"
+    splits. The length alone also fits an ordinary path. A random value changes
+    between letters and digits about once in four characters, and words do not.
+    A UUID and a hash do too, so they do not count."""
+    parts = [part for part in re.findall(r"[A-Za-z0-9]+", _UUID_RE.sub("", rest))
+             if not _HEX_RE.fullmatch(part)]
+    size = sum(map(len, parts))
+    changes = sum(len(_DIGIT_CHANGE_RE.findall(part))
+                  for part in parts if len(part) >= 6)
+    return size >= 40 and changes >= 6 and changes * 8 >= size
+
+
+def _mask_matches(pattern, text: str) -> str:
+    chunks, cursor = [], 0
+    for match in pattern.finditer(text):
+        chunks += [text[cursor:match.start()], _value_span_replacement(match)
+                   if pattern in _VALUE_SPAN_PATTERNS else REDACTED_SECRET]
+        cursor = match.end()
+    return "".join(chunks) + text[cursor:]
+
+
+def _mask_split_token(match: "re.Match[str]") -> str:
+    body = match[1] + match[2]
+    if (len(body) < 36 or not re.search("[0-9]", body)
+            or _is_identifier_value_shape(match[2])):
+        return match[0]
+    return REDACTED_SECRET
+
+
+def _mask_name(name: str) -> str:
+    """One reading of a namespace, with each credential replaced."""
+    for pattern in (*SECRET_CREDENTIAL_PATTERNS, *SECRET_COMMAND_PATTERNS,
+                    *SECRET_REFUSAL_PATTERNS, *_namespace_patterns()):
+        name = _mask_matches(pattern, name)
+    name = _NAMESPACE_SPLIT_RE.sub(_mask_split_token, name)
+    chunks, cursor = [], 0
+    for label in _NAMESPACE_LABEL_RE.finditer(name):
+        start = label.end()
+        if start < cursor:
+            continue
+        if _NAMESPACE_RUN_RE.search(label[1]):
+            end = label.end(1)
+        else:
+            # Bounded, so that many labels in one name stay linear.
+            rest = _NAMESPACE_REST_RE.match(name, start, start + 256)
+            if rest is None or not _is_split_run(rest[0]):
+                continue
+            end = _NAMESPACE_REST_RE.match(name, start).end()
+        chunks += [name[cursor:start], REDACTED_SECRET]
+        cursor = end
+    return "".join(chunks) + name[cursor:]
+
+
+def mask_namespace(namespace: str) -> str:
+    """The namespace with each credential replaced, in any case.
+
+    A remote URL can write a token with percent codes ("ghp%5F"), also coded
+    more than once, so the decoded name counts too. A name that still changes
+    after five rounds is masked whole. A generic hex or base64 run counts only
+    after a credential label ("token/<run>"). Without a label it stays, because
+    a commit or checksum folder has the same shape.
+    """
+    form = namespace or ""
+    for _round in range(5):
+        masked = _mask_name(form)
+        if masked != form:
+            return masked
+        plain = unquote(form)
+        if plain == form:
+            return namespace or ""
+        form = plain
+    return REDACTED_SECRET
 
 
 def namespace_has_credential(namespace: str) -> bool:
-    """``has_credential_shape`` for a namespace, in any case.
-
-    A remote URL can write a token with percent codes ("ghp%5F"), so the
-    decoded name counts too. A generic hex or base64 run counts only directly
-    after a credential label ("token/<run>"). Without a label it stays allowed,
-    because a commit or checksum folder has the same shape.
-    """
-    name = namespace or ""
-    return any(
-        has_credential_shape(form)
-        or any(pattern.search(form)
-               for pattern in _NAMESPACE_CREDENTIAL_PATTERNS)
-        or any(pattern.match(label[1])
-               for label in _NAMESPACE_LABEL_RE.finditer(form)
-               for pattern in SECRET_GENERIC_PATTERNS)
-        for form in {name, unquote(name)})
+    """``has_credential_shape`` for a namespace: see ``mask_namespace``."""
+    return mask_namespace(namespace) != (namespace or "")
 
 
 def is_hex_session_ref(value: str) -> bool:
