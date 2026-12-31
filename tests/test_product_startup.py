@@ -1,17 +1,21 @@
-"""Issue #623: one store child for a scoped get, and a pure-read entry point.
+"""Issue #623: one store child for a scoped get, and less work at CLI start.
 
-The tests call the real hub tool over a scratch store and count the store
+The hub tests call the real tool over a scratch store and count the store
 processes that it starts. Only the ``mcp`` SDK is a stand-in
 (tests/support/fake_mcp_hub.py), also where the real package is installed.
+The start-up test checks what a command builds, not how long it takes.
 
 Run: python tests/test_product_startup.py
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import atexit
+import builtins
 import contextlib
+import dis
 import hashlib
 import json
 import os
@@ -21,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 import uuid
 from pathlib import Path
@@ -204,8 +209,144 @@ def test_single():
             assert children.started[0].returncode == 0
 
 
+_BUILT = """
+import argparse, json, runpy, sys, unicodedata
+built, looked_up = [], [0]
+add_parser, category = argparse._SubParsersAction.add_parser, unicodedata.category
+
+def recorded(self, name, **kwargs):
+    if self.dest == "cmd":
+        built.append(name)
+    return add_parser(self, name, **kwargs)
+
+def counted(char):
+    looked_up[0] += 1
+    return category(char)
+
+argparse._SubParsersAction.add_parser = recorded
+unicodedata.category = counted
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit:
+    pass
+sys.stderr.write(chr(10) + json.dumps([built, looked_up[0]]))
+"""
+
+_FULL_MAIN = """
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import store
+store.main()
+"""
+
+
+def _built(*argv):
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", _BUILT, str(STORE_PY), *argv],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
+    return json.loads(done.stderr.decode("utf-8").splitlines()[-1])
+
+
+def _commands(parser):
+    return next(action for action in parser._actions
+                if isinstance(action, argparse._SubParsersAction)).choices
+
+
+def _grammar(parser):
+    """All that a parser accepts and shows, with its nested parsers."""
+    rows = [parser.prog, parser.format_help(), parser._defaults]
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            rows.append((action.dest, action.required, {
+                name: _grammar(child) for name, child in action.choices.items()}))
+        else:
+            rows.append((type(action), {
+                key: value for key, value in vars(action).items()
+                if key != "container"}))
+    return rows
+
+
+def test_startup():
+    """AC2: a command builds only its own parser, with the same behaviour."""
+    folder = Path(tempfile.mkdtemp(prefix="cli-", dir=_SCRATCH))
+    env = {**fake_mcp_hub.strip_zmem_env(os.environ),
+           "ZMEM_STORE": str(folder / "store.sqlite"), "ZMEM_DATA": str(folder),
+           "ZMEM_MODELS_DIR": str(folder / "missing-models"),
+           "ZMEM_MODEL_AUTODOWNLOAD": "0", "COLUMNS": "100"}
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("Relay h\u00f6st \u6f22\u5b57 \U0001f527 holds steady", OWN)
+        query = ("relay h\u00f6st \u6f22\u5b57", "--namespace", OWN, "--json",
+                 "--no-bump")
+        for command, options in {
+                "get": ("--id", mid), "list": ("--json",),
+                "search": ("--text", *query), "recall": ("--query", *query),
+                "recent": ("--namespace", OWN, "--json", "--no-bump")}.items():
+            built, looked_up = _built(command, *options)
+            assert built == [command], (
+                f"{command} built {len(built)} subcommand parsers")
+            # The import looked up the category of all 1114112 code points.
+            assert looked_up < 10000, f"{looked_up} category look-ups"
+
+        _check_parsers()
+        _check_same_answers(mid, query)
+
+
+def _check_parsers():
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        from storelib import cli, entity
+    finally:
+        sys.path.remove(str(SCRIPTS))
+    full = _commands(cli._build_parser()[0])
+    assert len(full) > 90, len(full)
+    for argv in ((), ("--help",), ("no-such-command",)):
+        assert _built(*argv)[0][-len(full):] == list(full), argv
+    for command, parser in full.items():
+        lean = _commands(cli._build_parser(command)[0])
+        assert list(lean) == [command]
+        assert _grammar(lean[command]) == _grammar(parser), command
+
+    # main() reads only names that exist, also in branches no test enters.
+    unknown = {step.argval for step in dis.get_instructions(cli.main)
+               if step.opname == "LOAD_GLOBAL"
+               and not hasattr(cli, step.argval)
+               and not hasattr(builtins, step.argval)}
+    assert not unknown, unknown
+
+    # The display mask still drops each format character, and only those.
+    for char in map(chr, range(0x110000)):
+        if unicodedata.category(char) == "Cf":
+            assert entity._display_fold(f"pass{char}word") == "password", ascii(char)
+    assert entity._display_fold("\u4e2d\u0301\u6587") == "\u4e2d\u0301\u6587"
+
+
+def _check_same_answers(mid, query):
+    for argv in (
+            (), ("--help",), ("ge",), ("--", "get", "--id", mid),
+            ("get",), ("get", "--help"), ("get", "--i", mid),
+            ("get", "--id", "no-such-id"), ("get", "--id", mid, "--bogus"),
+            ("get", "--id", mid, "h\u00f6st"), ("list", "--limit", "-1"),
+            ("list", "--li", "3", "--json"), ("search", "--text", *query),
+            ("recall", "--query", *query),
+            ("recall", "--query", "x", "--diagnostics"),
+            ("prefetch", "--limit", "51"),
+            ("add", "--namespace", OWN, "--type", "fact", "--content", "x",
+             "--include-outcome"),
+            ("update", "--id", mid, "--content", "x", "--operation-id", "y"),
+            ("source", "--id", "x", "--bogus"), ("entity-card",)):
+        answers = []
+        for start in ((str(STORE_PY),), ("-c", _FULL_MAIN, str(SCRIPTS))):
+            done = subprocess.run(
+                [sys.executable, "-X", "utf8", *start, *argv],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
+            answers.append((done.returncode, done.stdout, done.stderr))
+        assert answers[0] == answers[1], (argv, answers)
+        assert answers[0][1] or answers[0][2], argv
+
+
 def test_refusals_unchanged():
-    """Each refusal keeps the words, the shape and the single child of today."""
+    """Each refusal has the words and the shape that it had before #623."""
     with _hub() as hub:
         foreign = _add(FOREIGN_TEXT, FOREIGN)
         retired = _add("Relay nine was the spare before the rebuild", OWN)
@@ -214,7 +355,8 @@ def test_refusals_unchanged():
 
         def answer(caller, mid):
             result, children = hub.get(caller, mid)
-            assert len(children.started) == 1, (caller, mid)
+            if "error" in result:
+                assert len(children.started) == 1, (caller, mid)
             return result
 
         assert answer("reader", foreign) == _denied(FOREIGN)
