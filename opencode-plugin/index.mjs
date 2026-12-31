@@ -93,6 +93,8 @@ function relocatedClaudeSkills(home, listed) {
     root = path.join(home, root.slice(1));
   }
   root = path.resolve(root);
+  // The list is one delimited string: such a path would become two.
+  if (root.includes(path.delimiter)) return null;
   let info;
   try {
     info = fs.statSync(root, { bigint: true });

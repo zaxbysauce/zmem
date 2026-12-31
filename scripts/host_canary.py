@@ -181,8 +181,6 @@ STRIP_VARS = (
     "ZMEM_NS_MIGRATION_MAP",
     "ZMEM_CORE_MD",
     "ZMEM_SKILLS_DIRS",
-    # The launcher and store.py follow it to the operator's Claude Code.
-    "CLAUDE_CONFIG_DIR",
     "ZMEM_CAPTURE_MODE",
     "ZMEM_AUTO_REKEY",
     # Issue #66/#351: OPENCODE_PLUGIN_ROOT is a launcher host-detection

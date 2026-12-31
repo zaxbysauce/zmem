@@ -1528,8 +1528,9 @@ The refresh command mirrors one checkout into version-pinned host directories:
   registry at `~/.claude/plugins/installed_plugins.json`. When
   `CLAUDE_CONFIG_DIR` is set, both are under that directory in place of
   `~/.claude`. The directory must already hold the registry, and it must not
-  be reached through a symlink. A scheduled refresh needs the variable in its
-  own environment.
+  be reached through a symlink. Its registry must list zmem, or the refresh
+  of every selected host fails. Use a full path: Claude Code does not
+  expand `~`. A scheduled refresh needs the variable in its own environment.
 - **ZCode**: `~/.zcode/cli/plugins/cache/zmem/zmem/<version>/`, with the
   registry at `~/.zcode/cli/plugins/installed_plugins.json` and the checkout's
   `marketplace.json` plus `.claude-plugin/marketplace.json` copied into the
@@ -1874,6 +1875,11 @@ have existing Claude Code transcripts on this machine, `mine-history` (issue
 # sweep everything, not just the current project
 <interpreter> <store.py> mine-history --all-projects --days 90 --queue
 ```
+
+With `CLAUDE_CONFIG_DIR` set, the transcripts come from `projects` under that
+directory, and `~/.claude/projects` is not read. Transcripts that you copied
+there are scanned again, so the queue can offer an item that you already
+reviewed.
 
 Then run the **closeout** skill (`/closeout`) to review the queued candidates:
 the Step 2 closeout bar applies to mined candidates exactly as to live ones —

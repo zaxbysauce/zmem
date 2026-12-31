@@ -95,6 +95,13 @@ for (const [name, build] of Object.entries(BUILDERS)) {
       assert.equal(build().ZMEM_SKILLS_DIRS, path.join(root, "only"));
     }));
 
+  test(`${name}: a root that holds the list delimiter adds nothing`, () => {
+    const entry = { dirs: [`a${path.delimiter}b`], value: `{ROOT}/a${path.delimiter}b`,
+      skills: null };
+    withCase(entry, (root) => assert.deepEqual(
+      build().ZMEM_SKILLS_DIRS.split(path.delimiter), expected(root, entry)));
+  });
+
   test(`${name}: a symlink to the default root adds nothing`, (t) => {
     const entry = cases.find((c) => c.name === "same as default");
     withCase(entry, (root) => {
