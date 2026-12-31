@@ -462,7 +462,8 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
                     (ep["summary_memory_id"],)).fetchone()
                 if srow is not None and (_tokens(srow["content"]) & ptok):
                     summary_deletes.append(
-                        {"episode_id": ep["id"], "summary_id": srow["id"]})
+                        {"episode_id": ep["id"], "summary_id": srow["id"],
+                         "content": srow["content"]})
                     summary_reach.setdefault(
                         (srow["id"], srow["namespace"]), set()).update(
                             reach[pid])
@@ -728,6 +729,11 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
         keys = {mid: _namespace_key(ns) for mid, ns in conn.execute(
             "SELECT id, namespace FROM memory WHERE id IN (%s)" % dph, dargs)}
 
+        # A derived summary has text of its own: search for it too.
+        summary_rows = {mid: {"content": content} for mid, content in (
+            conn.execute("SELECT id, content FROM memory WHERE id IN (%s)"
+                         % _placeholders(summary_ids), summary_ids)
+            if summary_ids else ())}
         conn.execute("DELETE FROM memory WHERE id IN (%s)" % ph, chain)
         _store_generation.bump_mutation_generation(conn)  # issue #474 census
         if summary_ids:
@@ -857,6 +863,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
         "head_rebuilds": head_rebuilds,
         "head_deletes": head_deletes,
         "summary_deletes": res["summary_deletes"],
+        "summary_rows": summary_rows,
         "successor_updates": res["successor_updates"],
         "deleted_evidence": deleted_evidence,
         "gone_entities": gone_entities,
@@ -878,8 +885,6 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     SURVIVORS (kept memory rows, kept evidence excerpts, kept entity names,
     kept belief-head content). Deleted-derived rows cannot suppress a needle
     because they are already gone when this runs."""
-    chain = applied["chain"]
-    rows = applied["rows"]
     surviving: set[str] = set()
     for r in conn.execute("SELECT content, content_norm FROM memory"):
         surviving |= _tokens(r["content"] or "")
@@ -909,10 +914,7 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     # the store's own DDL text (contrived single-word contents like
     # "namespace") would false-exit 5 on bytes that are schema, not residue.
     needles: set[str] = set()
-    for pid in chain:
-        content = rows[pid].get("content") or ""
-        if not content:
-            continue
+    for content in _deleted_texts(applied):
         if content.lower() not in schema_blob:
             # Original-case full content: the byte scans ASCII-fold BOTH
             # sides, so a str.lower()-ed needle could never meet non-ASCII
@@ -928,10 +930,15 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     return sorted(needles)
 
 
+def _deleted_texts(applied: dict[str, Any]) -> list[str]:
+    """The text of each row of the run and of each derived summary."""
+    rows = [applied["rows"][pid] for pid in applied["chain"]]
+    rows += applied.get("summary_rows", {}).values()
+    return [row["content"] for row in rows if row.get("content")]
+
+
 def _purged_contents(applied: dict[str, Any]) -> frozenset[str]:
-    return frozenset(
-        applied["rows"][pid].get("content") or "" for pid in applied["chain"]
-    ) - {""}
+    return frozenset(_deleted_texts(applied))
 
 
 # --------------------------------------------------------------------------
@@ -2026,7 +2033,10 @@ def _texts_in_backups(backup_dir: Path, paths: list[Path], ids: list[str],
         except Exception:  # noqa: BLE001 - the scrub reports it
             continue
         foreign = {row["id"] for row in res["foreign"]}
-        for mid, row in res["rows"].items():
+        rows = dict(res["rows"])
+        for sd in res["summary_deletes"]:
+            rows.setdefault(sd["summary_id"], sd)
+        for mid, row in rows.items():
             if mid not in foreign and row["content"]:
                 texts.setdefault(mid, set()).add(row["content"])
     return texts
@@ -2720,7 +2730,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             texts = _texts_in_backups(
                 bdir, found_snapshots, snapshot_targets, claims,
                 derived) if retry_run_ids else {}
-            for mid, row in applied["rows"].items():
+            for mid, row in {**applied.get("summary_rows", {}),
+                             **applied["rows"]}.items():
                 if row.get("content"):
                     texts.setdefault(mid, set()).add(row["content"])
             for snap in found_snapshots:
@@ -2844,8 +2855,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                       % ", ".join(retry_ids))
                 print("[zmem] purge: recovery phases completed; live "
                       "byte-verify NOT re-run (rows absent, no live needles "
-                      "derivable; --scrub-backups verifies each snapshot "
-                      "against its own copy of the row)")
+                      "derivable; --scrub-backups searches each snapshot, or "
+                      "says NOT verified)")
             else:
                 print("[zmem] purge: removed %d row(s): %s" % (
                     len(applied["chain"]), ", ".join(applied["chain"])))

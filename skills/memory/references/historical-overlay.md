@@ -2878,7 +2878,8 @@ What one purge does:
   re-insert them from a peer export (child records referencing a purged id
   are skipped or blanked, never fatal). `purged_at` is the time of the run and
   what the id was: `memory`, `flagged` (a memory of another namespace) or
-  `evidence`. A memory also has a hash of its namespace. The hash is not
+  `evidence`. A memory also has a hash of its namespace, and before it the
+  words `summary` (a derived episode summary) and `verified` (see below). The hash is not
   salted. A person who has the store or a backup can confirm a guessed namespace
   name. The id of deleted evidence does not block a memory with the same id. A
   version before this one writes only the time, and each of its ids blocks both.
@@ -2953,8 +2954,8 @@ still shared with kept text or the schema text, or not checked); **2** bad usage
 id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
 writer, a locked or damaged store, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
-compaction/scrub step failed, a snapshot disappeared, or an installed procedure
-was not retired. The code is that of the first failure, so 6 can hide a later
+compaction/scrub step failed, a snapshot disappeared, a snapshot is NOT
+verified, or an installed procedure was not retired. The code is that of the first failure, so 6 can hide a later
 5: read every FAILED line.
 
 Post-commit cleanup failures leave the deny-list entry in place by design;

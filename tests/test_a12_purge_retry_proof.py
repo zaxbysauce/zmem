@@ -145,6 +145,59 @@ def test_retry_keeps_the_earlier_version_of_a_deleted_summary():
             assert box.ids(snapshot) == box.ids(), forget
 
 
+def test_text_of_a_summary_is_searched_before_it_is_recorded():
+    text = "episode summary: quibbleflux zorblatting appendix"
+    for only_backup in (False, True):
+        with purge_store() as box:
+            member = box.add(TARGET, ns=A)
+            summary = box.add(text, ns=A)
+            kept = box.add("an unrelated note", ns=A)
+            box.sql("INSERT INTO episode (id, namespace, started_at, "
+                    "summary_memory_id) VALUES ('ep', ?, 'x', ?)",
+                    (A, summary))
+            box.sql("INSERT INTO episode_memory (episode_id, memory_id) "
+                    "VALUES ('ep', ?)", (member,))
+            box.share_evidence(EVIDENCE, text, kept)
+            snapshot = box.backup("store-1.sqlite")
+            if only_backup:
+                _drop_evidence(box)
+            result = box.purge(member, extra=_backups(box))
+            assert result.returncode == (6 if only_backup else 5), (
+                only_backup, result.returncode, result.stderr)
+            path = snapshot if only_backup else box.store
+            stamps = box.sql("SELECT purged_at FROM purged_id", path=path)
+            assert stamps and not any(
+                "verified" in stamp for (stamp,) in stamps), stamps
+
+
+# -- the record is for each id ------------------------------------------------
+
+def test_one_id_without_proof_fails_a_snapshot_that_has_another():
+    with purge_store() as box:
+        first = box.add(TARGET)
+        second = box.add("gribblenock snorkelwump other row")
+        snapshot = box.backup("store-1.sqlite")
+        assert box.purge(second).returncode == 0
+        box.sql("DELETE FROM memory WHERE id=?", (second,), path=snapshot)
+        box.sql("INSERT INTO purged_id VALUES (?, "
+                "'2026-01-01T00:00:00Z memory 0000000000000000')", (second,),
+                path=snapshot)
+        _not_verified(box.purge(first, second, extra=_backups(box)),
+                      "store-1.sqlite")
+        assert first not in box.ids(snapshot)
+
+
+def test_snapshot_without_a_deny_list_cannot_keep_the_record():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        snapshot = box.backup("store-1.sqlite")
+        box.sql("DROP TABLE IF EXISTS purged_id", path=snapshot)
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stderr
+        _not_verified(box.purge(target, extra=_backups(box)),
+                      "store-1.sqlite")
+
+
 # -- finding 9: a word that is also a part of the schema SQL -----------------
 
 def _plant(box, path=None):
