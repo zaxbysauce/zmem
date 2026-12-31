@@ -142,7 +142,7 @@ store or host config. Checks:
   Registries are read through the #184 strict codecs; missing registries
   skip and malformed ones warn — doctor never edits host state
 - Codex manifest hook trust (`untrusted-hook` check, issue #185): compares
-  the pre-approval events (SessionStart, PreToolUse) with the per-handler
+  the pre-approval events (SessionStart and PreToolUse only) with the per-handler
   `hooks.state` entries the Codex config keeps for the `zmem` plugin or this
   repo's hook file. Each plugin needs the handlers of its own cached manifest
   (the version Codex loads); without one, doctor uses the repo manifest and

@@ -53,12 +53,17 @@ python skills/memory/scripts/doctor.py --project <repo> --format human
   (the registry names an install directory that no longer exists) warns with
   the exact registry path, plugin name, version, and missing path; the
   warning never fails the report
+- Codex checks read the config of the Codex home (`$CODEX_HOME` when set and
+  non-empty, else `~/.codex`) and the report names it; a damaged config or
+  manifest warns
 - Codex manifest hook trust: the manifest registers nine events (SessionStart,
   UserPromptSubmit, PreToolUse `Bash|apply_patch`, PostToolUse
   `Edit|Write|MultiEdit|NotebookEdit|Bash|apply_patch`, Stop, SubagentStart,
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
-  subset (SessionStart, PreToolUse) against the config's per-handler
-  `hooks.state` entries for the `zmem` plugin or this repo's hook file —
+  subset (SessionStart, PreToolUse, and those two only) against the config's
+  per-handler `hooks.state` entries for the `zmem` plugin or this repo's hook
+  file. Each plugin needs the handlers of its own cached manifest (the version
+  Codex loads); without one, doctor uses the repo manifest and says so —
   unapproved or disabled pre-approval events warn
   `untrusted-hook <ids>`; the approval hash itself is not verified, so
   reapprove hooks manually after an upgrade (issue #185)
