@@ -127,6 +127,25 @@ def test_a_cut_excerpt_does_not_hide_the_words_of_its_memory():
         assert "zorblat" not in result.stderr, result.stderr
 
 
+def test_a_cut_excerpt_behind_a_wrapper_does_not_hide_the_words():
+    with purge_store() as box:
+        target = box.add(LONG)
+        kept = box.add("an unrelated note")
+        box.share_evidence(
+            EVIDENCE, ("tool call: add --content " + LONG)[:400], target, kept)
+        result = box.purge(target)
+        assert result.returncode == 5, (result.returncode, result.stdout)
+
+
+def test_a_memory_that_looks_like_a_card_is_searched_by_its_words():
+    with purge_store() as box:
+        target = box.add("Card: compact notes about the snorkelwump valve")
+        box.sql("INSERT INTO meta (key, value) VALUES "
+                "('zz_note', 'snorkelwump')")
+        result = box.purge(target)
+        assert result.returncode == 5, (result.returncode, result.stdout)
+
+
 # -- only a real derived summary is deleted ----------------------------------
 
 def test_a_member_that_is_the_summary_is_not_deleted():

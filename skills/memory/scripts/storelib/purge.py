@@ -889,6 +889,9 @@ def _schema_sql(conn: sqlite3.Connection) -> str:
         "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")).lower()
 
 
+_CUT_TAIL = 32
+
+
 def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     """Byte-verify needles: full content + tokens absent from SANCTIONED
     SURVIVORS (kept memory rows, kept evidence excerpts, kept entity names,
@@ -909,9 +912,10 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     if _table_exists(conn, "evidence"):
         for r in conn.execute("SELECT excerpt FROM evidence"):
             excerpt = r["excerpt"] or ""
-            # Nor may an excerpt that is a cut of a longer deleted text.
+            # Nor may an excerpt that was cut inside a deleted text. A
+            # wrapper can precede the text, so the end of the excerpt tells.
             if len(excerpt) >= EVIDENCE_MAX_EXCERPT_CHARS and any(
-                    excerpt in text and excerpt != text for text in deleted):
+                    excerpt[-_CUT_TAIL:] in text for text in deleted):
                 continue
             surviving |= _tokens(excerpt)
     if _table_exists(conn, "entity"):
@@ -925,6 +929,9 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
         for r in conn.execute("SELECT content FROM belief_head"):
             surviving |= _tokens(r["content"] or "")
     schema_blob = _schema_sql(conn)
+    cards = set(applied.get("cards", ())) | {
+        row.get("content") for row in applied["rows"].values()
+        if row.get("type") == "entity_card"}
     # The store's own DDL vocabulary (CREATE TABLE/INDEX/VIRTUAL TABLE text in
     # sqlite_schema) outlives every purge and byte-matches ordinary words
     # ("namespace", "confidence", "evidence", ...) — those tokens are not
@@ -947,7 +954,7 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
         # emitted needle keeps the original bytes.
         # A card is searched as a whole: its ids, times and labels are
         # also in cells that must stay.
-        if not _is_card(content):
+        if content not in cards:
             needles |= {
                 t for t in _long_words(content) if t.lower() not in surviving
             }
@@ -955,13 +962,7 @@ def _needles(conn: sqlite3.Connection, applied: dict[str, Any]) -> list[str]:
     return sorted(needles)
 
 
-def _is_card(content: str) -> bool:
-    """True for the text of an entity card, compact or legacy."""
-    return content.startswith("Card: compact ") or (
-        content.startswith("Entity: ") and "\nSources:\n" in content)
-
-
-def _card_hint(path: Path, ids: list[str]) -> str:
+def _card_hint(path: Path, ids: list[str], backup: bool = False) -> str:
     """How to get rid of the entity cards that still quote the ids."""
     try:
         conn = _open_existing(path)
@@ -975,10 +976,17 @@ def _card_hint(path: Path, ids: list[str]) -> str:
         return ""
     if not cards:
         return ""
+    remedy = _capped(
+        "purge --id %s%s" % (mid, " --scrub-backups" if backup else "")
+        for mid in cards)
+    if backup:
+        return (". An entity card in this backup quotes the purged text. "
+                "Remove it: %s (with the same --out-dir). If purge says that "
+                "the id is unknown, only this backup has the card: delete the "
+                "backup if you do not need it" % remedy)
     return (". An entity card quotes the purged text. Remove it: %s. Then "
             "build it again if you need it (entity-card refresh alone keeps "
-            "the old card as history)" % _capped(
-                "purge --id %s" % mid for mid in cards))
+            "the old card as history)" % remedy)
 
 
 def _deleted_texts(applied: dict[str, Any]) -> list[str]:
@@ -2074,7 +2082,7 @@ def _mark_verified(path: Path, ids: set[str], verified: bool = True) -> None:
 
 def _texts_in_backups(backup_dir: Path, paths: list[Path], ids: list[str],
                       claims: dict[str, Any], derived: dict[str, bool],
-                      ) -> dict[str, set[str]]:
+                      cards: set[str]) -> dict[str, set[str]]:
     """The text of each row that the snapshots still have for ``ids``. A
     scrub removes these copies, so read them all before the first one."""
     from storelib.readonly import open_readonly
@@ -2098,6 +2106,8 @@ def _texts_in_backups(backup_dir: Path, paths: list[Path], ids: list[str],
         for mid, row in rows.items():
             if mid not in foreign and row["content"]:
                 texts.setdefault(mid, set()).add(row["content"])
+                if row.get("type") == "entity_card":
+                    cards.add(row["content"])
     return texts
 
 
@@ -2163,6 +2173,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                     claims: dict[str, Any] | None = None,
                     derived: dict[str, bool] | None = None,
                     texts: dict[str, set[str]] | None = None,
+                    cards: frozenset[str] = frozenset(),
                     ) -> dict[str, str]:
     """Apply the SAME remediation inside one snapshot file, in place.
 
@@ -2239,7 +2250,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
             contents = contents | _purged_contents(applied)
         if copies:
             borrowed = {"chain": list(range(len(copies))),
-                        "cited": sorted({*chain, *known}),
+                        "cited": sorted({*chain, *known}), "cards": cards,
                         "rows": {i: {"content": text}
                                  for i, text in enumerate(copies)}}
             local_needles |= set(_needles(conn, borrowed))
@@ -2279,7 +2290,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
             % (path.name, sum(residue.values()), _capped(places),
                "; words of the text are also in: " + _capped(warnings)
                if warnings else "",
-               _card_hint(path, sorted({*chain, *known}))))
+               _card_hint(path, sorted({*chain, *known}), backup=True)))
     status = "compacted" if applied is None else "scrubbed"
     remarks = ""
     if outside:
@@ -2745,7 +2756,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                                  hashlib.sha256(
                                      worst_n.encode("utf-8")).hexdigest()[:16],
                                  len(residue), _capped(residue_places),
-                                 _card_hint(STORE_PATH, applied["chain"]))))
+                                 _card_hint(STORE_PATH, sorted(searched)))))
 
         data_dir = STORE_PATH.parent
         drop_ids = set(applied["chain"])
@@ -2807,8 +2818,11 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             except OSError as e:
                 found_snapshots = []
                 failures.append((6, "backup scrub failed (%s)" % _esc(e)))
+            cards = {row["content"] for row in applied["rows"].values()
+                     if row.get("type") == "entity_card"}
             texts = _texts_in_backups(
-                bdir, found_snapshots, snapshot_targets, claims, derived)
+                bdir, found_snapshots, snapshot_targets, claims, derived,
+                cards)
             for mid, row in {**applied.get("summary_rows", {}),
                              **applied["rows"]}.items():
                 if row.get("content"):
@@ -2821,7 +2835,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids),
                         allow_cross_namespace=allow_cross_namespace,
-                        claims=claims, derived=derived, texts=texts))
+                        claims=claims, derived=derived, texts=texts,
+                        cards=frozenset(cards)))
                 except Exception as e:  # noqa: BLE001 - reported below
                     why = _why(e)
                     if _is_gone(snap):
@@ -2975,9 +2990,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                                    led["files_scrubbed"]))
             if unrecorded:
                 print("[zmem] purge: WARNING - the live store has no record "
-                      "of a clean search for %s. It was not searched in this "
-                      "run, and purge cannot search it again: it no longer "
-                      "has the text. Check it yourself" % _capped(unrecorded))
+                      "of a clean search for %s, and this run did not search "
+                      "it. Check it yourself" % _capped(unrecorded))
             _print_snapshots(snapshots, sys.stdout)
             _print_warnings(warnings, sys.stdout)
             _print_edited(edited, sys.stdout)
@@ -2988,7 +3002,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             print("[zmem] purge FAILED: the deletion was committed, but the "
                   "clean-up is incomplete (%s). Run the same command again "
                   "to repeat the clean-up steps. It does not search the live "
-                  "store again, because the text is gone: check it yourself"
+                  "store again: check that yourself"
                   % _why(exc), file=sys.stderr)
             return 6
         print("[zmem] purge REFUSED: the store is locked, damaged or of "
