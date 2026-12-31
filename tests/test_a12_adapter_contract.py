@@ -337,12 +337,11 @@ def table_problems(tools, rows):
         covering = [row for row in mine if row["tool"] == name]
         if not covering:
             problems.append("tool %s has no row" % name)
-        elif not any(row.get("excluded") for row in covering):
-            unused = set(params) - {key for row in covering
-                                    for key in row["args"]}
-            if unused:
-                problems.append("tool %s: no row passes %s"
-                                % (name, sorted(unused)))
+            continue
+        unused = set(params) - {key for row in covering for key in row["args"]}
+        if unused:
+            problems.append("tool %s: no row passes %s"
+                            % (name, sorted(unused)))
     problems += ["row %s names the unknown tool %s" % (row["id"], row["tool"])
                  for row in mine if row["tool"] not in tools]
     return problems
@@ -366,8 +365,6 @@ def test_every_row():
     assert {row["adapter"] for row in ROWS} == {"deepseek", "correction-hook"}
     failures, skipped = [], []
     for row in ROWS:
-        if row.get("excluded"):
-            continue
         try:
             run_row(row)
         except unittest.SkipTest as exc:
@@ -383,9 +380,6 @@ def test_table_is_complete():
     tools = _adapter_tools()
     assert tools, "the adapter registered no tool"
     assert len({row["id"] for row in ROWS}) == len(ROWS), "row ids repeat"
-    for row in ROWS:
-        if "excluded" in row:
-            assert str(row["excluded"]).strip(), "%s: no reason" % row["id"]
     problems = table_problems(tools, ROWS)
     assert not problems, "; ".join(problems)
 

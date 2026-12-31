@@ -1,11 +1,11 @@
 {
-  "about": "Issue #709. One row for each call of the DeepSeek tools and the correction hook. A row holds the input of the adapter, never the payload: tests/test_a12_adapter_contract.py takes the payload from the adapter code. A tool that cannot run here needs a row with an 'excluded' reason. $SEED_ID is the id of the memory that the runner stores first.",
+  "about": "Issue #709. One row for each call of the DeepSeek tools and the correction hook. A row holds the input of the adapter, never the payload: tests/test_a12_adapter_contract.py takes the payload from the adapter code. Each tool needs a row. $SEED_ID is the id of the memory that the runner stores first.",
   "seed": {"namespace": "user:global", "type": "fact", "content": "cobalt windlass contract memory"},
   "rows": [
     {"id": "recall", "adapter": "deepseek", "tool": "zmem_recall", "args": {"query": "cobalt windlass"}, "expect": {}, "note": "Proves acceptance only: the local read is scoped to the zmem install folder; tracked in issue #772."},
     {"id": "recall-dash", "adapter": "deepseek", "tool": "zmem_recall", "args": {"query": "-cobalt windlass"}, "expect": {}, "note": "Proves acceptance only: the local read is scoped to the zmem install folder; tracked in issue #772."},
     {"id": "search", "adapter": "deepseek", "tool": "zmem_search", "args": {"query": "cobalt"}, "expect": {"contains": "cobalt windlass contract memory"}},
-    {"id": "search-dash", "adapter": "deepseek", "tool": "zmem_search", "args": {"query": "-cobalt"}, "expect": {}},
+    {"id": "search-dash", "adapter": "deepseek", "tool": "zmem_search", "args": {"query": "-cobalt"}, "expect": {}, "note": "Proves only that a query with a leading dash is accepted."},
     {"id": "get", "adapter": "deepseek", "tool": "zmem_get", "args": {"id": "$SEED_ID"}, "expect": {"contains": "cobalt windlass contract memory"}},
     {"id": "list", "adapter": "deepseek", "tool": "zmem_list", "args": {}, "expect": {"contains": "cobalt windlass contract memory"}},
     {"id": "list-namespace", "adapter": "deepseek", "tool": "zmem_list", "args": {"namespace": "user:global"}, "expect": {"contains": "cobalt windlass contract memory"}},
