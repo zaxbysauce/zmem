@@ -639,6 +639,24 @@ class TestMineHistorySubcommand(unittest.TestCase):
         self.assertFalse((Path(self.tmp) / "history-checkpoints").exists())
         self.assertFalse((Path(self.root) / "history-checkpoints").exists())
 
+    def test_interrupted_queue_run_frees_the_run_lock(self):
+        self._write_fixture()
+        root = Path(self.tmp) / "lock-root"
+        globals_ = store_mod.cmd_mine_history.__globals__
+        for error in KeyboardInterrupt, RuntimeError:
+            with self.subTest(error=error.__name__), \
+                    mock.patch.object(globals_["_schema"], "STORE_PATH",
+                                      root / "store.sqlite"), \
+                    mock.patch.dict(globals_, {
+                        "_queue_mined": mock.Mock(side_effect=error)}):
+                with self.assertRaises(error):
+                    store_mod.cmd_mine_history(
+                        transcript_dir=self.root, all_projects=True, days=None,
+                        min_count=2, limit=None, queue=True, as_json=True)
+                lock = hm.acquire_run_lock(root, timeout=0)
+                self.assertIsNotNone(lock, "the run lock was not freed")
+                hm.release_run_lock(lock)
+
     def test_split_transcript_and_data_roots_place_and_sweep_checkpoints(self):
         self._write_fixture()
         data_dir = Path(self.tmp) / "store-data"
@@ -1100,8 +1118,13 @@ class HistorySuffixTest(unittest.TestCase):
 
         def write(state):
             try:
-                hm.write_suffix_checkpoint(
-                    self.root, self.transcript, self.session, state)
+                # Each writer is a run, and a run holds the run lock.
+                lock = hm.acquire_run_lock(self.root)
+                try:
+                    hm.write_suffix_checkpoint(
+                        self.root, self.transcript, self.session, state)
+                finally:
+                    hm.release_run_lock(lock)
             except Exception as exc:  # pragma: no cover - asserted below
                 errors.append(exc)
 
