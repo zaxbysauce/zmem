@@ -2,7 +2,8 @@
 """Cold-start transcript mining for zmem (issue #48, PR 3/4 of the
 claude-reflect port).
 
-Walks a box's existing Claude Code transcripts (~/.claude/projects/**/*.jsonl)
+Walks a box's existing Claude Code transcripts (projects/**/*.jsonl under
+CLAUDE_CONFIG_DIR, else ~/.claude)
 so store.py's `mine-history` subcommand can produce a single merged candidate
 report (corrections + rejections + error_patterns) for an agent to REVIEW
 before anything enters the store. Read-only against transcripts AND the store;
@@ -33,10 +34,8 @@ import uuid
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+import host
 import sidecar_lock
-
-# Claude Code's transcript root (only host with a CC-shape substrate we read).
-DEFAULT_TRANSCRIPT_DIR = "~/.claude/projects"
 
 
 def _checkpoint_identity(transcript: Path, session: str) -> tuple[str, str, Path]:
@@ -424,10 +423,15 @@ def write_suffix_checkpoint(
 
 
 def resolve_transcript_root(transcript_dir: Optional[str] = None) -> Path:
-    """Transcript root to scan. `--transcript-dir` wins; else ~/.claude/projects."""
+    """Transcript root to scan. `--transcript-dir` wins; else `projects` under
+    the effective Claude Code root (CLAUDE_CONFIG_DIR, else ~/.claude). Claude
+    Code is the only host with a CC-shape substrate we read."""
     if transcript_dir:
         return Path(transcript_dir).expanduser()
-    return Path(os.path.expanduser(DEFAULT_TRANSCRIPT_DIR))
+    root, _error = host.claude_config_dir(Path(os.path.expanduser("~")))
+    # An unresolvable value stays literal, so the "no transcript directory"
+    # message names it instead of silently reading ~/.claude.
+    return root / "projects"
 
 
 def encode_project_folder(project_dir=None) -> str:

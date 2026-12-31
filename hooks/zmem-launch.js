@@ -33,7 +33,7 @@
 const { spawn, execFileSync } = require("child_process");
 const { createHash, randomUUID } = require("crypto");
 const { existsSync, mkdirSync, appendFileSync, readFileSync, statSync } = require("fs");
-const { join, dirname, basename, resolve, delimiter, isAbsolute } = require("path");
+const { join, dirname, basename, resolve, delimiter, isAbsolute, sep } = require("path");
 const { homedir } = require("os");
 const { performance } = require("perf_hooks");
 
@@ -555,6 +555,38 @@ function expandHome(p) {
     if (s === "~") return homedir();
     if (s.startsWith("~/") || s.startsWith("~\\")) return join(homedir(), s.slice(2));
     return s;
+}
+
+// `skills` of a Claude Code moved with CLAUDE_CONFIG_DIR, or null when that
+// adds nothing: blank, not a directory, the same directory as ~/.claude, or
+// already listed. Follows host.py resolve_skills_dirs(), except that a
+// `~user` value is not supported here: Node cannot look up another home.
+function relocatedClaudeSkills(home, listed) {
+    let root = (process.env.CLAUDE_CONFIG_DIR || "").trim();
+    if (!root) return null;
+    if (root.startsWith("~")) {
+        if (root !== "~" && !root.startsWith("~/") && !root.startsWith(`~${sep}`)) return null;
+        root = join(home, root.slice(1));
+    }
+    root = resolve(root);
+    // The list is one delimited string: such a path would become two.
+    if (root.includes(delimiter)) return null;
+    let info;
+    try {
+        info = statSync(root, { bigint: true });
+    } catch {
+        return null;
+    }
+    if (!info.isDirectory()) return null;
+    try {
+        const standard = statSync(join(home, ".claude"), { bigint: true });
+        if (standard.dev === info.dev && standard.ino === info.ino) return null;
+    } catch {
+        // no default directory to be the same as
+    }
+    const skills = join(root, "skills");
+    const key = (dir) => resolve(dir).toLowerCase();
+    return listed.some((dir) => key(dir) === key(skills)) ? null : skills;
 }
 
 function hookEventNameFor(host, hookName) {
@@ -1552,7 +1584,8 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
 
     // ZMEM_SKILLS_DIRS: existing env wins (mirrors ZMEM_DATA above); else the
     // box-wide default of ALL FOUR host skills dirs (issue #66 unified the
-    // old host-conditional split into one box-wide list), delimiter-joined
+    // old host-conditional split into one box-wide list), plus a relocated
+    // CLAUDE_CONFIG_DIR's `skills` after ~/.claude/skills, delimiter-joined
     // the same way host.py's resolve_skills_dirs() parses it (os.pathsep —
     // ';' on win32, ':' elsewhere), so hook-context and skill-context
     // (store.py invoked directly by a skill/agent) always agree on the same
@@ -1565,6 +1598,8 @@ function buildCanonicalEnv(host, meta, hookName, options = {}) {
         join(homedir(), ".zcode", "skills"),
         join(homedir(), ".config", "opencode", "skills"),
     ];
+    const relocatedSkills = relocatedClaudeSkills(homedir(), defaultSkillsDirs);
+    if (relocatedSkills) defaultSkillsDirs.splice(2, 0, relocatedSkills);
     const skillsDirs = process.env.ZMEM_SKILLS_DIRS || defaultSkillsDirs.join(delimiter);
     const tier0 = host === "zcode" ? "zmem" : "native";
     // Respect an operator-set ZMEM_CTX_BUDGET so resolveBudget() can actually

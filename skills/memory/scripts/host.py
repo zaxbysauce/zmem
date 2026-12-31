@@ -187,6 +187,41 @@ def resolve_core_md_path() -> Path:
     return resolve_store_path().parent / "core.md"
 
 
+def claude_config_dir(home: Path) -> tuple[Path, str | None]:
+    """The effective Claude Code configuration root, and an error when the
+    configured value cannot be resolved to a path.
+
+    CLAUDE_CONFIG_DIR, else <home>/.claude. A blank value counts as unset,
+    `~` is expanded and a relative value stays relative to the current
+    directory. doctor._effective_claude_config_dir applies the same rule."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not configured:
+        return Path(home) / ".claude", None
+    try:
+        return Path(configured).expanduser(), None
+    except RuntimeError as exc:
+        # An override naming a home that cannot be resolved (~unknown-user).
+        return Path(configured), f"{type(exc).__name__}: {exc}"
+
+
+def _relocated_claude_skills(home: Path) -> str | None:
+    """The `skills` directory of a relocated Claude Code, or None when the
+    effective root is unresolvable, is not a directory, or is the default."""
+    root, error = claude_config_dir(home)
+    default = Path(home) / ".claude"
+    if error is not None or root == default:
+        return None
+    root = Path(os.path.abspath(str(root)))
+    if not os.path.isdir(root):
+        return None
+    try:
+        if os.path.samefile(root, default):
+            return None
+    except OSError:
+        pass  # no default directory to be the same as
+    return str(root / "skills")
+
+
 def resolve_skills_dirs() -> list[Path]:
     """Resolve the skills dirs promotion writes SKILL.md into.
 
@@ -196,6 +231,9 @@ def resolve_skills_dirs() -> list[Path]:
     deliberately not host-conditional (unlike resolve_store_path) — a
     promoted skill is meant to be usable by whichever tool is in front of
     the user next, not just the one that promoted it.
+
+    A Claude Code moved with CLAUDE_CONFIG_DIR to an existing directory adds
+    that directory's `skills`, directly after `~/.claude/skills`.
 
     Override: ZMEM_SKILLS_DIRS, an os.pathsep-delimited list of directories
     (matches zmem-launch.js's ZMEM_SKILLS_DIRS export so hook-context and
@@ -213,6 +251,12 @@ def resolve_skills_dirs() -> list[Path]:
             str(home / ".zcode" / "skills"),
             str(home / ".config" / "opencode" / "skills"),
         ]
+        relocated = _relocated_claude_skills(home)
+        # A relocated root that is another default root adds nothing and
+        # leaves the order alone.
+        if relocated is not None and _norm(Path(relocated)) not in {
+                _norm(Path(p)) for p in raw}:
+            raw.insert(2, relocated)
 
     seen: set[str] = set()
     dirs: list[Path] = []
