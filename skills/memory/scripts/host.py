@@ -450,24 +450,31 @@ def _get_git_remote_url(project_dir: Path) -> str | None:
     return _get_git_remote_status(project_dir)[0]
 
 
-def _without_user_info(rest: str) -> str:
-    """The part of a URL after "://", without "user:password@".
+def _password_end(rest: str) -> int:
+    """Where "user:password@" ends in the part of a URL after "://", or 0.
 
-    A password can hold a raw "@" or "/" (issue #758). The user info ends at
-    the last "@" before the first "/". Without an "@" there, "name:text" is not
-    a host and its port, so the password goes on after the "/". Any other "@"
-    is in the path (".../@scope/x") and stays.
+    A password can hold a raw "@" or "/" (issue #758). A stored memory is found
+    by its namespace, so the answer is 0 unless a password or a token is really
+    there: a plain user name, "host:port" and an "@" in the path stay as before.
     """
-    authority = rest.partition("/")[0]
-    if authority.startswith("["):  # an IPv6 host
-        return rest
-    if "@" in authority:
-        return rest[authority.rindex("@") + 1:]
-    if ":" in authority and not re.fullmatch(r"[^:]*:\d+", authority):
-        ends = list(re.finditer(r"(?<!/)@", rest)) or list(re.finditer("@", rest))
-        if ends:
-            return rest[ends[-1].end():]
-    return rest
+    info = rest.partition("/")[0].rpartition("@")[0]
+    if info:
+        secret = ":" in info
+        if "@" in info and not secret:  # the older rule removes one "name@"
+            try:
+                from redaction import namespace_has_credential
+                secret = namespace_has_credential(info)
+            except Exception:
+                pass
+        end = len(info) + 1
+        return end if secret and re.match(r"[^/]+/.", rest[end:]) else 0
+    # "name:text/" where text is no port. A name with a dot is a host, and one
+    # letter is a drive. The next host has a dot, a port or an IPv6 address.
+    if re.match(r"(?:[^/:.\[]{2,})?:(?!\d*/)", rest):
+        for part in re.finditer(r"/([^/]*@)([^/@]+)(?=/.)", rest):
+            if re.search(r"\.|:\d+$|^\[", part[2]):
+                return part.end(1)
+    return 0
 
 
 def _normalize_remote(url: str) -> str:
@@ -538,10 +545,11 @@ def _normalize_remote(url: str) -> str:
         host, path = m.group(1), m.group(2)
     else:
         # Any scheme://[user@]host/path form (https, ssh, git, http, ...).
-        scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", u)
-        if scheme:
-            u = scheme.group(0) + _without_user_info(u[scheme.end():])
-        m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]+)/(.+)$", u)
+        scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", u)
+        if scheme and scheme[1].lower() != "file":
+            rest = u[scheme.end():]
+            u = scheme[0] + rest[_password_end(rest):]
+        m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
         if m2:
             host, path = m2.group(1), m2.group(2)
         else:
