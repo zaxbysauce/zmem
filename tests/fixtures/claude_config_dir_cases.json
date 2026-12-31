@@ -1,0 +1,22 @@
+{
+  "comment": "Shared CLAUDE_CONFIG_DIR cases for the Python and JavaScript resolvers. Paths in dirs, files, config and skills are relative to a temp root; HOME is <root>/home and the working directory is <root>/cwd. value: null means unset, {ROOT} is the temp root. config: the effective Claude root (null: the value cannot be resolved). skills: the root whose skills directory is added to the default list (null: nothing added).",
+  "cases": [
+    {"name": "unset", "value": null, "dirs": [], "config": "home/.claude", "skills": null},
+    {"name": "blank", "value": "   ", "dirs": [], "config": "home/.claude", "skills": null},
+    {"name": "empty", "value": "", "dirs": [], "config": "home/.claude", "skills": null},
+    {"name": "absolute", "value": "{ROOT}/moved", "dirs": ["moved"], "config": "moved", "skills": "moved"},
+    {"name": "padded", "value": "  {ROOT}/moved  ", "dirs": ["moved"], "config": "moved", "skills": "moved"},
+    {"name": "tilde path", "value": "~/moved", "dirs": ["home/moved"], "config": "home/moved", "skills": "home/moved"},
+    {"name": "tilde alone", "value": "~", "dirs": [], "config": "home", "skills": "home"},
+    {"name": "relative", "value": "rel/claude", "dirs": ["cwd/rel/claude"], "config": "cwd/rel/claude", "skills": "cwd/rel/claude"},
+    {"name": "missing directory", "value": "{ROOT}/nope", "dirs": [], "config": "nope", "skills": null},
+    {"name": "regular file", "value": "{ROOT}/a-file", "dirs": [], "files": ["a-file"], "config": "a-file", "skills": null},
+    {"name": "same as default", "value": "{ROOT}/home/.claude", "dirs": ["home/.claude"], "config": "home/.claude", "skills": null},
+    {"name": "same as default, trailing slash", "value": "{ROOT}/home/.claude/", "dirs": ["home/.claude"], "config": "home/.claude", "skills": null},
+    {"name": "another default root", "value": "{ROOT}/home/.codex", "dirs": ["home/.codex"], "config": "home/.codex", "skills": null},
+    {"name": "last default root", "value": "{ROOT}/home/.config/opencode", "dirs": ["home/.config/opencode"], "config": "home/.config/opencode", "skills": null},
+    {"name": "spaces", "value": "{ROOT}/claude config dir", "dirs": ["claude config dir"], "config": "claude config dir", "skills": "claude config dir"},
+    {"name": "non-ASCII", "value": "{ROOT}/cl\u00e4ude-\u043a\u043e\u0444\u0435", "dirs": ["cl\u00e4ude-\u043a\u043e\u0444\u0435"], "config": "cl\u00e4ude-\u043a\u043e\u0444\u0435", "skills": "cl\u00e4ude-\u043a\u043e\u0444\u0435"},
+    {"name": "unknown user", "value": "~zmem-no-such-user", "dirs": [], "config": null, "skills": null}
+  ]
+}

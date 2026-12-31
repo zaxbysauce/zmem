@@ -29,6 +29,9 @@ import host_registry  # noqa: E402
 import release_gate  # noqa: E402
 import refresh_hosts  # noqa: E402
 
+# A relocated Claude Code must not redirect this fake-home suite.
+os.environ.pop("CLAUDE_CONFIG_DIR", None)
+
 
 HOSTS = ("codex", "claude", "zcode")
 VERSION = "0.36.0"

@@ -2654,7 +2654,17 @@ def _check_plugin_registries(home: Path, repo_root: Path) -> dict:
             })
             registries[host_name] = record
             continue
-        if path.exists():
+        # Tri-state: a registry that cannot be read is not an absent one.
+        state, unreadable, _is_directory = _probe_path(path)
+        if state == "unreadable":
+            any_present = True
+            record["status"] = "warn"
+            record["warnings"].append({
+                "kind": "registry-unreadable",
+                "registry_path": _display_path(path),
+                "reason": _display_path(unreadable),
+            })
+        elif state == "present":
             any_present = True
             if host_registry is None:
                 record["status"] = "warn"

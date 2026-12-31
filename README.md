@@ -1274,7 +1274,7 @@ Paths / store resolution:
 | `ZMEM_STORE` | Override the store SQLite path directly (wins over `ZMEM_DATA`). A **bare filename** (`ZMEM_STORE=store.sqlite`) is kept verbatim by `host.resolve_store_path` — a relative path resolved against the process working directory, with no directory qualification of its own (the store lands wherever the process runs) — so operators must provide a directory-qualified path (e.g. `<dir>/store.sqlite`). | — |
 | `ZMEM_BACKUP_DIR` | Override the directory snapshots are written to (`store.py backup`). Off-volume recommended for drive-loss protection. | `<store dir>/backups` |
 | `ZMEM_CORE_MD` | Override the Tier-0 `core.md` path directly (wins over the store-dir default). | `<data dir>/core.md` |
-| `ZMEM_SKILLS_DIRS` | Extra directories searched for skill-promotion scanning (`;`-delimited on Windows, `:` elsewhere). | derived |
+| `ZMEM_SKILLS_DIRS` | Replaces the default skills directories used by skill promotion (`;`-delimited on Windows, `:` elsewhere). The default is the `skills` directory of Codex, Claude Code, ZCode and OpenCode, plus that of a `CLAUDE_CONFIG_DIR` that names an existing directory. | derived |
 | `ZMEM_PROMOTION_REVIEW_DIR` | Directory holding promotion-review artifacts (the `promote` flow). | derived |
 
 Namespace / host:
@@ -1530,7 +1530,12 @@ The refresh command mirrors one checkout into version-pinned host directories:
 
 - **Codex**: `~/.codex/plugins/cache/personal/zmem/<version>/`.
 - **Claude Code**: `~/.claude/plugins/cache/zmem/zmem/<version>/`, with the
-  registry at `~/.claude/plugins/installed_plugins.json`.
+  registry at `~/.claude/plugins/installed_plugins.json`. When
+  `CLAUDE_CONFIG_DIR` is set, both are under that directory in place of
+  `~/.claude`. The directory must already hold the registry, and it must not
+  be reached through a symlink. Its registry must list zmem, or the refresh
+  of every selected host fails. Use a full path: Claude Code does not
+  expand `~`. A scheduled refresh needs the variable in its own environment.
 - **ZCode**: `~/.zcode/cli/plugins/cache/zmem/zmem/<version>/`, with the
   registry at `~/.zcode/cli/plugins/installed_plugins.json` and the checkout's
   `marketplace.json` plus `.claude-plugin/marketplace.json` copied into the
@@ -1876,6 +1881,11 @@ have existing Claude Code transcripts on this machine, `mine-history` (issue
 <interpreter> <store.py> mine-history --all-projects --days 90 --queue
 ```
 
+With `CLAUDE_CONFIG_DIR` set, the transcripts come from `projects` under that
+directory, and `~/.claude/projects` is not read. Transcripts that you copied
+there are scanned again, so the queue can offer an item that you already
+reviewed.
+
 Then run the **closeout** skill (`/closeout`) to review the queued candidates:
 the Step 2 closeout bar applies to mined candidates exactly as to live ones —
 recall-before-write, supersede what's wrong, 0–5 rows per review sitting (a
@@ -2155,7 +2165,8 @@ rollback is a re-pin, not a download:
 - **Claude Code**: point the installed plugin back at the previous cache dir
   (`~/.claude/plugins/cache/zmem/zmem/<old-version>/`, recorded with its
   `gitCommitSha` in `~/.claude/plugins/installed_plugins.json`) or reinstall
-  from the release git tag, then restart the session.
+  from the release git tag, then restart the session. With
+  `CLAUDE_CONFIG_DIR` set, use that directory in place of `~/.claude`.
 - **ZCode**: point the installed plugin back to
   `~/.zcode/cli/plugins/cache/zmem/zmem/<old-version>/` (+ the
   `installed_plugins.json` next to it); or reinstall

@@ -49,6 +49,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `update` or `invalidate` could show a memory of another project
   ([#623](https://github.com/zaxbysauce/zmem/issues/623)).
 
+- zmem now follows a Claude Code installation that you moved with
+  `CLAUDE_CONFIG_DIR`. The host refresh, skill promotion and `mine-history` use
+  the moved directory, and `doctor` reports an unreadable plugin registry as
+  unreadable. If you already set this variable, `mine-history` no longer reads
+  `~/.claude/projects`, and the host refresh needs a registry that lists zmem in
+  the moved directory
+  ([#649](https://github.com/zaxbysauce/zmem/issues/649)).
+
 - The Hermes lanes of the host canary no longer report a delivery that did not
   happen. Each run seeds its own row with its own tag, and only evidence that
   names this row counts. Before, a rewritten delivery ledger or the row of
