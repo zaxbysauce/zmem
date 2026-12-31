@@ -159,9 +159,13 @@ def _resolve_skills_dirs() -> list[Path]:
             return dirs
         skills = root / "skills"
         default = home / ".claude"
-        same = root.is_dir() and default.is_dir() and os.path.samefile(root, default)
+        try:
+            same = os.path.samefile(root, default)
+        except OSError:
+            same = False  # no default directory to be the same as
         listed = {os.path.abspath(str(d)).lower() for d in dirs}
-        if root.is_dir() and not same and str(skills).lower() not in listed:
+        # os.path.isdir answers False for a path it cannot inspect.
+        if os.path.isdir(root) and not same and str(skills).lower() not in listed:
             dirs.insert(2, skills)
     return dirs
 

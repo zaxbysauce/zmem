@@ -82,9 +82,9 @@ function isEnvelope(value) {
 // --- Canonical env (issue #66 design step 3) --------------------------------
 
 // `skills` of a Claude Code moved with CLAUDE_CONFIG_DIR, or null when that
-// adds nothing: blank, unresolvable (`~user`), not a directory, the same
-// directory as ~/.claude, or already listed. Same rule as host.py
-// resolve_skills_dirs().
+// adds nothing: blank, not a directory, the same directory as ~/.claude, or
+// already listed. Follows host.py resolve_skills_dirs(), except that a
+// `~user` value is not supported here: Node cannot look up another home.
 function relocatedClaudeSkills(home, listed) {
   let root = (process.env.CLAUDE_CONFIG_DIR || "").trim();
   if (!root) return null;
