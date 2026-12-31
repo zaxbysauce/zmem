@@ -4320,9 +4320,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     ) -> dict[str, Any]:
         """Show one memory row by id (issue #289, T-10 remote read route).
 
-        Serves the remote ``store.py get`` subcommand.  For a SCOPED token
-        the target row's namespace is read first and must be in the token's
-        allow-list (the supersede tool's get-first guard, read-only variant).
+        Serves the remote ``store.py get`` subcommand with one store read.
+        For a SCOPED token the namespace in that same payload must be in the
+        token's allow-list, so the row that was checked is the row returned.
         """
         if not _protocol_allowed(client_protocol):
             return _protocol_refusal(client_protocol)
@@ -4334,31 +4334,28 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         mid = (id or "").strip()
         if not mid:
             return _error("id is required")
-        caller = current_principal()
-        if caller.scoped:
-            gr = await _run_store_async(["get", "--id", mid],
-                                        deadline=deadline, pool="read")
-            if not gr["ok"]:
-                return _error(
-                    _sanitize_store_error(gr) or f"memory id {mid} not found")
-            try:
-                target_ns = (json.loads((gr["stdout"] or "").strip())
-                             .get("namespace") or "")
-            except (json.JSONDecodeError, AttributeError):
-                target_ns = ""
-            denied = _guard_namespace(target_ns)
-            if denied:
-                return denied
         r = await _run_store_async(["get", "--id", mid],
                                    deadline=deadline, pool="read")
         if not r["ok"]:
             sanitized = _sanitize_store_error(r)
             return _error(sanitized or f"memory id {mid} not found")
         stdout = (r["stdout"] or "").strip()
+        parsed = None
+        malformed = None
         try:
             parsed = json.loads(stdout) if stdout else None
         except json.JSONDecodeError as exc:
-            return _error(f"non-JSON from store.py get: {exc}")
+            malformed = _error(f"non-JSON from store.py get: {exc}")
+        # Issue #623: guard the payload that this call returns. The guard
+        # resolves the principal after the read, so a scope change or a
+        # revocation during the read also applies. It runs before the shape
+        # errors: a scoped caller gets the same denial for unusable output.
+        row = parsed if isinstance(parsed, dict) else {}
+        denied = _guard_namespace(row.get("namespace") or "")
+        if denied:
+            return denied
+        if malformed is not None:
+            return malformed
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected get payload shape")
 
