@@ -474,11 +474,13 @@ the Draft 2020-12 contract
 [`eval/counterfactual-schema.json`](eval/counterfactual-schema.json) (on the
 committed fixture: 0.0/1.0 with memory, 1.0/0.0 without). The evaluator is
 read-only (read-only store URI, store SHA-256 verified before and after) and
-refuses the operator home store before opening anything. A real model id is
-only ever resolved with `--allow-model-calls`; without it the evaluator
+refuses the operator home store before opening anything. The replay measures
+delivery, not benefit: the stub succeeds exactly when the right memory's ID is
+in the delivered text. The `--allow-model-calls` switch is reserved. The
+repository has no adapter for a real model, so a non-stub model id with the
+switch exits 2 (`no adapter registered`). Without the switch, a non-stub id
 prints exactly `SKIPPED: model calls disabled` and exits 0 (writing the
-skipped report when `--json-out` is given) without importing
-or downloading any adapter. The oracle pair
+skipped report when `--json-out` is given). The oracle pair
 `tests/fixtures/counterfactual/tasks.json`/`expected.json` (+ `store.sqlite`)
 is written only by `tests/fixtures/counterfactual/generate.py`, a
 developer-side generator CI never runs.
@@ -566,9 +568,17 @@ versions, and profile. Injection also matches its effective admission floors.
 The build can change. `--scorecard-paired PATH` takes an object
 with `schema_version` set to 1 and a `pairs` list. Each row has an eligible
 `id` and two booleans, `baseline_passed` and `candidate_passed`. Injection
-uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
-counts and build/input fingerprints. The existing detailed report can
-contain query text, so use the summary row when sharing only counts.
+uses gold IDs and replay uses `lane:moment` IDs.
+
+To import results for other tasks, add a `set_name` string and a `task_ids`
+list to the same object. Each row `id` must then be in `task_ids`, and each
+declared ID needs exactly one row. A file that breaks either rule is refused.
+The scorecard reports the set name, pair count, wins, losses and ties under
+`external_paired`, apart from `paired`. These are counts only; a small set
+does not show that either side is better. The scorecard carries
+counts, build/input fingerprints and, for such a file, its `set_name`. The
+existing detailed report can contain query text, so use the summary row when
+sharing only counts, and choose a `set_name` that you can share.
 
 Scorecard mode stages all requested files before atomically replacing each
 destination. Use regular file destinations in writable directories. A report
@@ -880,7 +890,9 @@ Codex does not need a second physical store. Point it at the same canonical
 store directory the plugin hosts use.
 
 1. Disable Codex native memories in your own `~/.codex/config.toml` before
-   cutover. The current doctor inspects these keys read-only:
+   cutover. The current doctor inspects these keys read-only, in the config of
+   the Codex home (`$CODEX_HOME` when it is set and non-empty, else
+   `~/.codex`). The report names that home, and a damaged `config.toml` warns:
    ```toml
    [features]
    memories = false
@@ -926,13 +938,17 @@ store directory the plugin hosts use.
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
   subset of those (SessionStart, PreToolUse — the events that can execute
   code before you approve) with the `hooks.state` entry Codex keeps for each
-  handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
+  handler (`<source>:<event>:<group>:<handler>`). It compares those two
+  events only. Each plugin needs the handlers of its own cached manifest (the
+  version Codex loads); without one, doctor uses the repo manifest and says so;
+  a damaged config or manifest warns. The source is the `zmem`
   plugin or this repository's `hooks/hooks.codex.json`; other files and
   plugins do not count. When `config.toml` lists `zmem` plugins under
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
-  not count. Doctor reads only the user-level `~/.codex/config.toml`, but Codex
-  also uses other configuration layers and remote installs. So a `zmem` plugin
-  in `~/.codex/plugins/cache` needs approval too when `config.toml` does not
+  not count. Doctor reads only the user `config.toml` of the Codex home
+  (`$CODEX_HOME` when set, else `~/.codex`), but Codex also uses other
+  configuration layers and remote installs. So a `zmem` plugin in that home's
+  `plugins/cache` needs approval too when `config.toml` does not
   list it, or turns it off only through `[plugins._default]`; remove a leftover
   folder. Only `enabled = false` for the plugin itself exempts it. Doctor does
   not see another layer that enables such a plugin again. A handler

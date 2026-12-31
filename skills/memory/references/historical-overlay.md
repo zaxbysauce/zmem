@@ -128,7 +128,9 @@ store or host config. Checks:
   MCP token scope advisory (`mcp-token` check: warns `unscoped_token: true`
   on full-access operator tokens; in principal-map mode (`ZMEM_MCP_TOKENS_FILE`)
   reports scoped/unscoped/revoked counts instead — never a token value)
-- Claude/Codex native-memory conflicts via read-only config inspection
+- Claude/Codex native-memory conflicts via read-only config inspection (every
+  Codex check reads `CODEX_HOME` when it is set and non-empty, else `~/.codex`,
+  and the report names that home; a damaged `config.toml` warns)
 - ZCode native memory (`zcode-native-memory` check, issue #185):
   `~/.zcode/v2/setting.json` `memoryEnabled: true` fails cutover, explicit
   `false` passes; unreadable/missing setting warns — never auto-edited
@@ -140,12 +142,14 @@ store or host config. Checks:
   Registries are read through the #184 strict codecs; missing registries
   skip and malformed ones warn — doctor never edits host state
 - Codex manifest hook trust (`untrusted-hook` check, issue #185): compares
-  the pre-approval events the repo manifest registers (SessionStart,
-  PreToolUse) with the per-handler `hooks.state` entries the Codex config
-  keeps for the `zmem` plugin or this repo's hook file (the approval hash is
-  not verified, so a pass can cover older plugin contents; doctor reads only the
-  user-level `config.toml`, not Codex's other layers). Unapproved or disabled
-  events warn `untrusted-hook <ids>`; reapproval is always manual
+  the pre-approval events (SessionStart and PreToolUse only) with the per-handler
+  `hooks.state` entries the Codex config keeps for the `zmem` plugin or this
+  repo's hook file. Each plugin needs the handlers of its own cached manifest
+  (the version Codex loads); without one, doctor uses the repo manifest and
+  says so; a damaged one warns. The approval hash is not verified, so a pass
+  can cover older plugin contents; doctor reads only the user `config.toml` of
+  that Codex home, not Codex's other layers. Unapproved or disabled events warn
+  `untrusted-hook <ids>`; reapproval is always manual
 - orphan-store inventory (issue #185): warns with `schema=`/`rows=` for
   every non-canonical SQLite store on the known host paths (plugin-data env
   dirs, `~/.zcode/memory/store.sqlite`); inspect then merge with
@@ -4691,8 +4695,8 @@ memory. In that mode:
 
 ## Codex shared-store mode
 For Codex, the safe cutover shape is:
-- **Disable Codex native memories yourself** in `~/.codex/config.toml`; do not
-  let zmem auto-edit Codex config.
+- **Disable Codex native memories yourself** in `~/.codex/config.toml` (or
+  `$CODEX_HOME/config.toml`); do not let zmem auto-edit Codex config.
 - **Use one canonical physical store path** shared with the plugin hosts.
 - **Treat `ZMEM_TIER0=native` as the target shape**: keep Codex's own project
   instruction surface native, and use zmem for shared Tier 2 durable memory.
