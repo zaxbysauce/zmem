@@ -3990,6 +3990,7 @@ class StateUpdateTagTest(_TwoStoreCase):
     def test_state_update_does_not_judge_the_stored_source_ref(self):
         # `auto` refuses this source_ref for a new row. The row is already here,
         # and a state update does not write its source_ref.
+        self.a.env["ZMEM_CAPTURE_MODE"] = "manual"  # `add` alone would refuse it
         mid = self._shared_row(self.RISKY, "wire", source_ref="file:/srv/notes.txt")
         self._feedback(mid)
         r = self._sync(self.a, self.b, "--capture-mode", "auto", merged=True)
