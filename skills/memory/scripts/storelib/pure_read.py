@@ -23,6 +23,8 @@ of that:
 """
 from __future__ import annotations
 
+import sqlite3
+
 from storelib import schema
 from storelib.readonly import open_readonly
 from storelib.recall import memory_record
@@ -51,21 +53,26 @@ def pure_read_memory(memory_id: str, *, version: int) -> dict | None:
         raise RuntimeError(str(exc)) from exc
     try:
         before = _file_state(path)
-        record = _read(path, memory_id)
-        if _file_state(path) != before:
-            # The direct read holds no lock, so it can mix two states of a
-            # store that changed. A private copy cannot.
-            record = _read(path, memory_id, pin_snapshot=True, copy_quiet_wal=True)
-        return record
+        if not before[-1]:
+            # The direct read holds no lock. If the store changes during it,
+            # its record or its error can come from two mixed states.
+            try:
+                record = _read(path, memory_id)
+                if _file_state(path) == before:
+                    return record
+            except (OSError, RuntimeError, sqlite3.Error):
+                if _file_state(path) == before:
+                    raise
+        return _read(path, memory_id, pin_snapshot=True, copy_quiet_wal=True)
     finally:
         schema._release_writer_lease(lease)
 
 
 def _file_state(path) -> tuple:
-    """What a commit or a checkpoint of another process changes."""
+    """What a commit of another process changes; the last item is "in use"."""
     info = path.stat()
-    return (info.st_mtime_ns, info.st_size, *(
-        path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal")))
+    return info.st_mtime_ns, info.st_size, any(
+        path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal"))
 
 
 def _read(path, memory_id: str, **mode) -> dict | None:
