@@ -94,7 +94,8 @@ def test_doctor_report_includes_the_check(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("ZMEM_", "CLAUDE_PLUGIN", "ZCODE_PLUGIN"))}
+           if not k.startswith(("ZMEM_", "CLAUDE_PLUGIN", "ZCODE_PLUGIN"))
+           and k != "CODEX_HOME"}
     env.update(HOME=str(home), USERPROFILE=str(home), PYTHONIOENCODING="utf-8")
     result = subprocess.run(
         [sys.executable, "-X", "utf8", str(SCRIPTS / "doctor.py"),

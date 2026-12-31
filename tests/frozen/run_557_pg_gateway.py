@@ -811,6 +811,38 @@ def run(owner, fixture):
             recent_with_expired = await postgres_call("recent", namespace=ADD_NAMESPACE, limit=10)
             assert state["id"] in {row["id"] for row in recent_with_expired["results"]}
 
+            # Issue #766: a linked row that is full reports the tags it left out.
+            # The writer is called directly: the MCP tool adds host and agent tags.
+            full = ",".join("-".join(["copper"] * count) for count in range(1, 34))
+            full += f",{'copper-' * 24}x"
+            assert len(full) == 4096, len(full)
+            relay = []
+            with patch("storelib.prepared_embedding.prepare_embedding", return_value=SimpleNamespace(
+                content="", availability=None, profile="default", model_identity=None,
+                vector_for=lambda _content: None,
+            )):
+                for number, (name, relay_tags) in enumerate((("one", full), ("two", "gallery,wire"))):
+                    receipt = await writer.add_memory(PRINCIPAL, UUID(int=100020 + number), ADD_NAMESPACE, {
+                        "type": "fact", "tags": relay_tags, "signal": "test", "source_ref": "",
+                        "content": f"Harbour relay {name} uses copper wire beside the northern lantern gallery",
+                        "taint": "trusted_internal", "expiry_class": None, "inject_until": None,
+                    }, budget_s=10)
+                    assert receipt["status"] == "committed", receipt
+                    assert receipt["response"]["result"] == "stored", receipt
+                    relay.append(receipt["response"])
+            assert owner.execute(
+                "SELECT count(*) FROM zmem_passive.memory_link WHERE src_id=%s AND dst_id=%s",
+                (UUID(relay[1]["id"]), UUID(relay[0]["id"])),
+            ).fetchone() == (1,), relay
+            left_out = [warning for warning in relay[1].get("warnings", [])
+                        if warning["type"] == "tags_truncated"]
+            assert [warning["count"] for warning in left_out] == [2], relay
+            assert relay[0]["id"] in left_out[0]["message"], relay
+            assert owner.execute(
+                "SELECT projection->>'tags' FROM zmem_passive.memory WHERE id=%s", (UUID(relay[0]["id"]),),
+            ).fetchone() == (full,)
+            print("PASS_POSTGRES_NEIGHBOR_TAG_LOSS_IS_REPORTED", flush=True)
+
             operation = UUID(int=100010)
             request = {"type": "fact", "content": "Authoritative ordinary-add receipt fixture.",
                        "tags": "", "signal": "test", "source_ref": "", "taint": "trusted_internal",

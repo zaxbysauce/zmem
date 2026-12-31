@@ -31,6 +31,44 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   another run was enough
   ([#666](https://github.com/zaxbysauce/zmem/issues/666)).
 
+- Two causes no longer block the queue of offline writes. A write whose ID the
+  store cannot hold is refused alone, and the other writes of the batch go
+  through. A full journal of expired writes no longer refuses each new write:
+  records that expired more than 30 days ago are removed, then the oldest ones
+  until the journal fits. `doctor` keeps the count of removed records.
+  `ops-enqueue` refuses text that cannot be sent
+  ([#765](https://github.com/zaxbysauce/zmem/issues/765),
+  [#768](https://github.com/zaxbysauce/zmem/issues/768)).
+
+- A synced state update no longer removes the safety tags of a memory. The
+  receiver keeps its own `prompt-injection-risk` and `auto-redacted` tags,
+  finds a lost one again in its stored text at the next newer revision, and
+  keeps the `zmem:captured:` tags of the sender. `organize` keeps the safety
+  tags of a summary too, and a write to a PostgreSQL hub reports the tags that
+  did not fit on a neighbour row
+  ([#766](https://github.com/zaxbysauce/zmem/issues/766)).
+
+- CI now runs the tests that need the embedding model in a job that has the
+  model, and that job fails when one of them is skipped. The cross-encoder test
+  model is a real file again; it was a Git LFS pointer, and a skip hid that. The
+  Windows test job runs in three parts at the same time
+  ([#735](https://github.com/zaxbysauce/zmem/issues/735)).
+
+- `doctor` judges the Codex configuration that Codex uses. It reads the Codex
+  home from `CODEX_HOME`, else `~/.codex`, and names it in the report. A project
+  path that differs only in case is no longer trusted on Linux and macOS, and
+  approvals of a repository with a similar path no longer count. Each `zmem`
+  plugin needs approval for the handlers of its own cached manifest
+  ([#764](https://github.com/zaxbysauce/zmem/issues/764)).
+
+- `--scorecard-paired` also takes results for tasks outside the replay set.
+  Such a file names its set and lists its task IDs. Its counts are reported
+  under `external_paired`, apart from `paired`, and do not change a metric. A
+  file with an unlisted, repeated or missing ID is refused and the ID is named.
+  The README and the claims audit now say that the counterfactual replay has no
+  adapter for a real model
+  ([#737](https://github.com/zaxbysauce/zmem/issues/737)).
+
 - `mine-history --queue` for the Claude Code source now takes one lock for the
   whole run, so overlapping runs no longer offer a correction
   twice. A second run waits 3 seconds, then offers nothing, says `another run is
