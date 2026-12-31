@@ -67,6 +67,7 @@ from storelib.schema import (
     _strict_acquire_lock,
     _wait_for_open_connections,
     now_iso,
+    parse_purged_at,
     read_purged,
 )
 from storelib.backup import (
@@ -952,10 +953,6 @@ _MAX_JSON_LISTED = 200
 _WORD_RE = re.compile(r"[^\W_]+")
 _EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dt[\d:.]+(?:z|[+-]\d\d:?\d\d)?")
-# What purge writes in the deny-list: its words are schema text, not a copy.
-_PURGED_AT_RE = re.compile(
-    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
-    r" (evidence|(?:memory|flagged) [0-9a-f]{16})")
 
 
 def _fold(text: str) -> str:
@@ -1099,11 +1096,14 @@ class _CellSearch:
                         cell in _FIXED_META_KEYS):
                     self._schema.append(cell)
                     continue
-                written = ((table, column) == ("purged_id", "purged_at")
-                           and _PURGED_AT_RE.fullmatch(cell))
-                if written:
-                    cell, words = written.groups()
-                    self._schema.append(words)
+                # What purge writes in the deny-list: its words are schema
+                # text, not a copy.
+                if (table, column) == ("purged_id", "purged_at"):
+                    stamp = parse_purged_at(cell)
+                    if stamp.kind:
+                        cell = stamp.time
+                        self._schema.append(
+                            (stamp.kind + " " + stamp.key).strip())
                 for form in _folds(cell):
                     cells.append(form)
                     owners.append((column, row_id))
@@ -2421,7 +2421,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 print("[zmem] purge: WARNING - an older client purged these "
                       "ids at the same time as a named id: %s. Its entries do "
                       "not say that it was one run, so backups keep their "
-                      "rows. If they must go too, name them with --id"
+                      "rows. Some can be ids of evidence, which an unrelated "
+                      "memory can also have: check the row in the backup "
+                      "before you name an id with --id"
                       % _capped(left), file=sys.stderr)
             for mid, row in res["rows"].items():
                 claims[mid] = (
@@ -2470,11 +2472,11 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     return _refuse_foreign(
                         [{**row, "found_in": STORE_PATH.name}
                          for row in e.rows], as_json)
-                except (RuntimeError, sqlite3.Error) as e:
-                    # A transaction refusal or SQLite failure rolls back all
-                    # writes, including the target deletion and entity reaping.
-                    print("[zmem] %s" % (_why(e) if isinstance(
-                        e, sqlite3.Error) else e), file=sys.stderr)
+                except RuntimeError as e:
+                    # A transaction refusal rolls back all writes, including
+                    # the target deletion and entity reaping. A sqlite3.Error
+                    # does too: see the end of this function.
+                    print("[zmem] %s" % e, file=sys.stderr)
                     return 4
             else:
                 # A prior purge may have committed the row deletion before a
@@ -2747,13 +2749,17 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             _print_warnings(warnings, sys.stdout)
             _print_edited(edited, sys.stdout)
         return artifact_status
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, RuntimeError) as exc:
+        # RuntimeError: connect() refuses a schema_version that it cannot use.
         if committed:
-            raise
-        print("[zmem] purge REFUSED: the store is locked or damaged (%s). "
-              "Nothing was deleted. Stop other users of the store, or check "
-              "it with doctor.py, then run the same command again"
-              % _why(exc), file=sys.stderr)
+            print("[zmem] purge FAILED: the deletion was committed, but the "
+                  "clean-up is incomplete (%s). Run the same command again"
+                  % _why(exc), file=sys.stderr)
+            return 6
+        print("[zmem] purge REFUSED: the store is locked, damaged or of "
+              "another schema (%s). Nothing was deleted. Stop other users of "
+              "the store, or check it with doctor.py, then run the same "
+              "command again" % _why(exc), file=sys.stderr)
         return 4
     finally:
         if c_token is not None:

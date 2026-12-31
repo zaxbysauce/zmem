@@ -167,6 +167,41 @@ def test_locked_store_is_a_refusal():
         assert target in box.ids()
 
 
+def test_store_that_another_writer_holds_is_a_refusal():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        with contextlib.closing(sqlite3.connect(
+                box.store, isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            _refused(box.purge(target), "quibbleflux")
+            holder.execute("ROLLBACK")
+        assert target in box.ids()
+
+
+def test_schema_version_that_cannot_be_used_is_a_refusal():
+    for version in ("garbage", "99999"):
+        with purge_store() as box:
+            target = box.add(TARGET)
+            box.sql("UPDATE meta SET value=? WHERE key='schema_version'",
+                    (version,))
+            _refused(box.purge(target), "quibbleflux")
+            assert target in box.ids()
+
+
+def test_error_after_the_deletion_says_that_it_was_committed():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        fault = ("import sqlite3\n"
+                 "def broken(applied):\n"
+                 "    raise sqlite3.OperationalError('injected')\n"
+                 "purge._purged_contents = broken")
+        result = box.purge_with_fault(fault, target)
+        assert result.returncode == 6, (result.returncode, result.stderr)
+        _clean(result, "quibbleflux")
+        assert "was committed" in result.stderr, result.stderr
+        assert target not in box.ids()
+
+
 def test_file_that_is_no_database_is_a_refusal():
     with purge_store() as box:
         target = box.add(TARGET)

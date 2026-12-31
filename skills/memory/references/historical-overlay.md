@@ -2935,7 +2935,9 @@ consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
 A locked or damaged store is exit **4** with one REFUSED line: nothing was
-deleted. The line gives the SQLite error name, never a value of a row.
+deleted. So is a store whose `schema_version` this client cannot use. The line
+gives the message of the error. The decode error of SQLite quotes the value, so
+for that one the line does not. A SQLite error after the deletion is exit **6**.
 
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
 still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
