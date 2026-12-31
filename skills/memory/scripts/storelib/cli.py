@@ -5470,6 +5470,10 @@ def main():
     from storelib import procedure_cli
 
     procedure_cli.add_arguments(_add_parser)
+
+    from storelib import cutover
+
+    cutover.add_arguments(_add_parser)
     p_promote = _add_parser("promote", help="promote high-confidence lessons to SKILL.md files")
     # Issue #71 E: merge a leftover second store into this (canonical) one.
     p_promote_store = _add_parser(
@@ -7101,6 +7105,12 @@ def main():
     # before every normal connect/migration/lease/rekey path.
     if args.cmd == "page":
         _dispatch_page(ap, args)
+
+    # Issue #631: reads only the stores and files that its arguments name, so
+    # it dispatches before any open of the configured store.
+    if args.cmd == "cutover":
+        from storelib import cutover
+        sys.exit(cutover.run(args))
 
     if args.cmd == "writes-by-tag":
         from storelib import tag_review
