@@ -691,6 +691,30 @@ request the projection without changing the committed capture. PostgreSQL
 replays preserve the committed fold relation and content disposition from
 the receipt and set `write_outcome` to `replayed`.
 
+### Spelling inspection (issue #644)
+
+A normalized-equal fold keeps the stored spelling, so `/Data` can stand for
+`/data`. A caller that must know this opts in: `inspect_spelling: true` on the
+MCP and Hermes add tools, or `add --json --inspect-spelling` on the CLI. The
+option implies the outcome projection. Send `include_outcome` too, so that an
+endpoint that ignores the new option still returns version 1.
+
+The opt-in returns `add_outcome_version: 2`. Version 2 has the version 1 fields
+and one more rule: a fresh `normalized_equal` fold offers `inspect_keeper` when
+the text that the caller sent differs from the stored text of the keeper. That
+includes outer whitespace that an adapter trims and text that automatic capture
+redacts. The stored text, keeper and `result` do not change, and the response
+carries neither text.
+
+A version 2 receipt without the action is not proof that the texts are equal.
+A SQLite replay has no historical comparison and offers no action. A
+PostgreSQL replay keeps the committed comparison, and the text sent is part of
+that operation's payload: a retry with other text under the same key is a
+payload mismatch. An adapter whose installed helper predates version 2 keeps
+the confirmed ID and reports `add_outcome_status: unavailable`. Version 1
+receipts are unchanged. A local `store.py` that predates the option refuses it
+without a write.
+
 ## T-10 delivery: the CLI and explicit tools route through the backend (issue #289)
 
 When `ZMEM_REMOTE_URL` is set, `store.py` gains a remote-mode gate (one

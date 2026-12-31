@@ -36,7 +36,7 @@ def _add_replay(receipt, include_outcome):
     # Keep the default receipt identical to what the database stored.
     if include_outcome and receipt.get("status") == "committed":
         response = receipt.get("response")
-        if isinstance(response, dict) and response.get("add_outcome_version") == 1:
+        if isinstance(response, dict) and response.get("add_outcome_version") in (1, 2):
             return {**receipt, "response": {**response, "write_outcome": "replayed"}}
     return receipt
 
@@ -197,7 +197,16 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     if include_outcome:
         from storelib.add_outcome import describe_add
 
-        response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"]))
+        spelling = {}
+        sent = request.get("inspect_spelling")
+        if sent is not None:  # an older storelib still serves plain outcomes
+            from storelib.add_outcome import content_digest
+
+            spelling["spelling_differs"] = (
+                plan["keeper"] is not None
+                and content_digest(plan["keeper"]["content"]) != sent)
+        response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"],
+                                     **spelling))
     if warnings:
         response["warnings"] = warnings
     return authority._fetch_json(conn, deadline,
