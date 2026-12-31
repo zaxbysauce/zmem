@@ -2,7 +2,7 @@
 
 Every check runs the real command in a new process. The SQLite sides are real
 stores. PostgreSQL is a stand-in at the driver boundary: a ``psycopg`` module
-that answers the command's four queries from a file. It proves the report and
+that answers the queries of the command from a file. It proves the report and
 the read-only session, not the SQL. The SQL runs against a real server in
 tests/frozen/run_557_pg_gateway.py.
 """
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 import _store_guard  # noqa: F401
 
@@ -59,7 +60,7 @@ ROUTINES = {name: "same" for name in (
     "embedding_census_v1")}
 
 STAND_IN = '''
-import json, os
+import json, os, re
 class Error(Exception):
     pass
 class _Rows:
@@ -74,18 +75,18 @@ class _Connection:
                 raise Error("the first statement must make the transaction read-only")
             self.begun = True
             return _Rows([])
-        if not statement.lstrip().startswith("SELECT"):
-            raise Error("not a read")
-        if params is not None and statement.count("%s") != len(params):
-            raise Error("parameters")
-        for mark, name in (("'routines'", "shape"), ("'grant_count'", "authority")):
+        if not statement.lstrip().startswith(("SELECT", "WITH")) or params is not None:
+            raise Error("not a plain read")
+        for mark, name in (("'objects'", "shape"), ("'grant_count'", "authority")):
             if mark in statement:
                 return _Rows([(self.state[name],)])
-        name = "receipts" if "zmem_passive.write_receipt" in statement else "records"
-        return _Rows([tuple(row) for row in self.state[name]])
+        table = re.search(r'FROM zmem_passive\\."(\\w+)"', statement).group(1)
+        return _Rows([tuple(row) for row in self.state["rows"].get(table, [])])
     def close(self): pass
 def connect(conninfo="", **options):
-    if options["sslmode"] != "verify-full" or "default_transaction_read_only=on" not in options["options"]:
+    if options["sslmode"] != "verify-full" or not all(
+            f"-c {setting}=" + value in options["options"] for setting, value in (
+                ("default_transaction_read_only", "on"), ("row_security", "off"))):
         raise Error("unsafe session")
     with open(os.environ["ZMEM_TEST_PG"], encoding="utf-8") as file:
         services = json.load(file)
@@ -95,16 +96,23 @@ def connect(conninfo="", **options):
 '''
 
 
-def _pg(endpoint="a", *, routines=ROUTINES, records=(), receipts=(), **authority):
+def _pg(endpoint="a", *, routines=ROUTINES, records=(), receipts=(), position=5,
+        objects=("index:memory_add_scope", "constraint:memory.add_embedding_pair"),
+        primary=True, **authority):
     return {
-        "shape": {"primary": True, "endpoint": endpoint, "bytes": 4096,
+        "shape": {"primary": primary, "endpoint": endpoint, "bytes": 4096,
                   "roles": ["zmem_passive_grant_admin", "zmem_passive_owner",
                             "zmem_passive_runtime", "zmem_passive_writer"],
-                  "tables": ["memory"], "triggers": ["advance_projection_revision"],
-                  "add_expiry": "add_candidates_v1" in routines, "routines": routines},
-        "authority": {"instance": _id(900), "generation": 1, "grant_count": 1,
-                      "grants": "g", "embeddings": True, "reservations": 0, **authority},
-        "records": records, "receipts": receipts}
+                  "add_expiry": "add_candidates_v1" in routines,
+                  "objects": {**{f"routine:{name}": value for name, value in routines.items()},
+                              **dict.fromkeys(objects, "same")},
+                  "sequences": ["memory_add_order_seq"],
+                  "columns": {"memory": [["id", False, True]],
+                              "write_receipt": [["operation_id", False, True]]}},
+        "authority": {"instance": _id(900), "grant_count": 1, "embeddings": True,
+                      "reservations": 0, **authority},
+        "rows": {"memory": records, "write_receipt": receipts,
+                 "memory_add_order_seq": [[position, True]]}}
 
 
 class Case:
@@ -248,7 +256,7 @@ def test_plan():
             "gap": _pg(routines={key: value for key, value in ROUTINES.items()
                                  if key != "finish_add_v1"}),
             "nogrant": _pg(grant_count=0),
-            "standby": {**_pg(), "shape": {**_pg()["shape"], "primary": False}},
+            "standby": _pg(primary=False),
         }), encoding="utf-8")
 
         # A default installation: SQLite is active and nothing else is set up.
@@ -298,7 +306,7 @@ def test_plan():
         _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:nogrant")
         assert blocked == {"grants_missing"}
         _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:standby")
-        assert blocked == {"target_is_a_standby"}
+        assert blocked == {"database_is_a_standby"}
         _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:away")
         assert blocked == {"target_incomplete"}
 
@@ -341,6 +349,9 @@ def test_diff():
             conn.commit()
 
         # Control, in the documented order: manifest, backup, restore, compare.
+        # The first backup makes it a store that the command line has opened.
+        done = case.run("backup", "--out-dir", case.root / "first", data=source.parent)
+        assert done.returncode == 0, done.stderr
         manifest = case.manifest(source)
         done = case.run("backup", "--out-dir", case.root / "backups", data=source.parent)
         assert done.returncode == 0, done.stderr
@@ -433,7 +444,7 @@ def test_diff():
 
         # PostgreSQL against PostgreSQL (stand-in): records, receipts, grants.
         def _row(number, identity="i", lineage="l", credit="c", created=BEFORE):
-            return [_id(number), created, None, None, None, None, identity, lineage, credit]
+            return [_id(number), created, None, None, None, identity, lineage, credit]
 
         whole = [_row(1, "one"), _row(2, "two"), _row(3), _row(4, created=AFTER)]
         old = NOW - 7200
@@ -442,6 +453,7 @@ def test_diff():
             "same": _pg("b", records=whole, receipts=[["r1", old, "s"], ["r2", old, "s"]]),
             "other": _pg("c", records=[_row(1, "two"), _row(2, "one"), _row(3, credit="d")],
                          receipts=[["r1", old, "s"]],
+                         position=1, objects=("index:memory_add_scope",),
                          routines={**ROUTINES, "recent_v1": "no grant"}),
         }), encoding="utf-8")
         manifest = case.manifest("pg-service:source")
@@ -450,8 +462,11 @@ def test_diff():
         report, blocked = case.compare(manifest, "pg-service:other")
         assert blocked == {"unexpected_differences", "capabilities_differ", "uncertain_work"}
         assert _totals(report["unexpected"]) == {
-            "identity": 2, "credits": 1, "pending_work": 1, "capabilities": 1}
-        assert report["unexpected"]["capabilities"]["names"] == ["routine:recent_v1"]
+            "identity": 2, "credits": 1, "pending_work": 1, "other_records": 1,
+            "capabilities": 2}
+        assert report["unexpected"]["capabilities"]["names"] == [
+            "constraint:memory.add_embedding_pair", "routine:recent_v1"]
+        assert report["unexpected"]["other_records"]["tables"] == {"memory_add_order_seq": 1}
         assert report["uncertain"]["missing"]["ids"] == [_id(4)]
 
 
@@ -465,7 +480,7 @@ def test_decision():
 
         def _blocked(expected, *, using=manifest, candidate=good, cut=CUT, compared=False):
             report, conditions = case.compare(using, candidate, cut)
-            assert conditions == {expected}, (expected, conditions)
+            assert conditions == set(expected.split()), (expected, conditions)
             # No difference is reported as "none" when nothing was compared.
             assert (report["unexpected"] is not None) is compared, expected
 
@@ -476,7 +491,7 @@ def test_decision():
                  using=case.reseal(manifest, captured_at=NOW - 2 * 86400))
         # Incomplete: a changed or cut off manifest, or a damaged candidate.
         _blocked("source_manifest_damaged",
-                 using=case.reseal(manifest, seal=False, records={}))
+                 using=case.reseal(manifest, seal=False, classes={}))
         short = case.root / "short.json"
         short.write_bytes(manifest.read_bytes()[:-40])
         _blocked("source_manifest_damaged", using=short)
@@ -499,16 +514,17 @@ def test_decision():
                 source, name, f"UPDATE meta SET value='{version}' WHERE key='schema_version'"))
         case.services.write_text(json.dumps({
             "a": _pg("a"), "moved": _pg("b", instance=_id(901)), "blank": _pg(routines={}),
-            "standby": {**_pg(), "shape": {**_pg()["shape"], "endpoint": "c",
-                                           "primary": False}},
+            "standby": _pg("c", primary=False), "standby2": _pg("d", primary=False),
         }), encoding="utf-8")
         _blocked("backend_mismatch", candidate="pg-service:a")
         authority = case.manifest("pg-service:a")
         _blocked("authority_changed", using=authority, candidate="pg-service:moved",
                  compared=True)
         _blocked("migrations_missing", using=authority, candidate="pg-service:blank")
-        _blocked("capabilities_differ", using=authority, candidate="pg-service:standby",
-                 compared=True)
+        _blocked("capabilities_differ database_is_a_standby", using=authority,
+                 candidate="pg-service:standby", compared=True)
+        _blocked("database_is_a_standby", using=case.manifest("pg-service:standby"),
+                 candidate="pg-service:standby2", compared=True)
         # The driver's error text names the server; the report does not.
         _blocked("candidate_incomplete", using=authority, candidate="pg-service:away")
         # A source that is compared with itself always looks complete.
@@ -542,8 +558,231 @@ def test_decision():
         assert case.files() == before
 
 
+def test_unknown_queue_blocks():
+    """Only a queue that never existed is empty."""
+    from storelib import capture_backlog
+
+    with _case() as case:
+        source = case.store("source", 1)
+        manifest = case.manifest(source)
+        candidates = {name: case.copy(source, name) for name in (
+            "never_used", "not_a_folder", "not_an_object", "no_status", "lost_database")}
+        (candidates["not_a_folder"].parent / "queue").write_text("", encoding="utf-8")
+        case.queue(candidates["not_an_object"], '["op"]\n')
+        case.queue(candidates["no_status"], '{"op_id": "q1"}\n')
+        lost = capture_backlog._queue_directory({"path": os.path.normcase(
+            os.path.realpath(candidates["lost_database"]))})
+        lost.mkdir()
+        (lost / "queue.ready").write_text("", encoding="utf-8")
+        found = {name: case.compare(manifest, path)[1] for name, path in candidates.items()}
+        assert found == {**dict.fromkeys(candidates, {"in_flight_unknown"}),
+                         "never_used": set()}, found
+
+
+def test_queues_are_counted_before_and_after_the_snapshot():
+    """An operation that is stored while the command reads is still in doubt."""
+    from storelib import cutover, readonly
+
+    with _case() as case:
+        store = case.store("source", 1)
+        case.queue(store)
+        opened = readonly.open_readonly
+
+        def _drain_then_open(path, **options):
+            (store.parent / "queue" / "ops-local.jsonl").unlink(missing_ok=True)
+            return opened(path, **options)
+
+        with mock.patch.object(readonly, "open_readonly", _drain_then_open):
+            state = cutover._sqlite_state(store)
+        assert state["in_flight"] == {"fleet_operations": 1, "captures": 0}
+
+
+def test_lost_rows_outside_memory_block():
+    receipt = "correction_receipt:00000000-0000-4000-8000-000000000001"
+    with _case() as case:
+        source = case.store("source", 2)
+        case.change(
+            source,
+            ("INSERT INTO evidence(id, session_id, moment, kind, ts, hash, excerpt, ref_path) "
+             "VALUES ('e1', 's', 'm', 'edit', ?, 'h', ?, 'p')", (BEFORE, PRIVATE)),
+            ("INSERT INTO evidence(id, session_id, moment, kind, ts, hash, excerpt, ref_path) "
+             "VALUES ('e2', 's', 'm', 'edit', ?, 'h', ?, 'p')", (AFTER, PRIVATE)),
+            ("INSERT INTO memory_link VALUES (?, ?, 'related', 0.5, ?)",
+             (_id(1), _id(2), BEFORE)),
+            ("INSERT INTO meta VALUES (?, ?)", (receipt, json.dumps(["f", _id(1)]))))
+        manifest = case.manifest(source)
+        found = {}
+        for name, statement in {
+                "old_evidence": "DELETE FROM evidence WHERE id='e1'",
+                "new_evidence": "DELETE FROM evidence WHERE id='e2'",
+                "reason": "UPDATE memory SET supersede_reason='x' WHERE id LIKE '%1'",
+                "score": "UPDATE memory_link SET score=0.4",
+                "receipt": "DELETE FROM meta WHERE key LIKE 'correction%'",
+                "index": "DROP INDEX idx_memory_live"}.items():
+            report, blocked = case.compare(manifest, case.copy(source, name, statement))
+            found[name] = (blocked, {**_totals(report["unexpected"]),
+                                     **_totals(report["uncertain"])})
+        differ = {"unexpected_differences"}
+        assert found == {
+            "old_evidence": (differ, {"other_records": 1}),
+            "new_evidence": ({"uncertain_work"}, {"other_records": 1}),
+            "reason": (differ, {"lineage": 1}), "score": (differ, {"lineage": 1}),
+            "receipt": (differ, {"pending_work": 1}),
+            "index": ({"capabilities_differ"}, {"capabilities": 1})}, found
+
+
+def test_every_sqlite_column_is_compared_or_named():
+    """The tables and columns come from the store, so a new one that is
+    neither compared nor named in the report fails here."""
+    from storelib import cutover, links, procedures, reservation_receipt
+
+    values = {"INTEGER": (1, 2), "REAL": (1.0, 2.0), "BLOB": (b"1", b"2")}
+    with _case() as case:
+        store = case.store("source")
+        report, _ = case.report("plan", "--source", store)
+        named = {kind: set(names.split(", ")) for kind, _, names in (
+            line.partition(": ") for line in report["not_checked"])
+            if kind.startswith("sqlite ")}
+        columns, tables = (named.get(f"sqlite {kind}", set()) for kind in ("columns", "tables"))
+        with contextlib.closing(sqlite3.connect(store)) as conn:
+            links._ensure_contradiction_authority(conn)
+            reservation_receipt.ensure_table(conn)
+            procedures.ensure_procedure_schema(conn)
+            for (name,) in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+                conn.execute(f"DROP TRIGGER {name}")
+            found = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table' "
+                                 "AND name NOT LIKE 'sqlite%'").fetchall()
+            virtual = [name for name, sql in found if sql.startswith("CREATE VIRTUAL")]
+            assert set(virtual) <= tables, virtual
+            conn.execute("PRAGMA ignore_check_constraints=1")
+            checked = {}
+            for table, _sql in found:
+                if table in tables or table.startswith(tuple(f"{name}_" for name in virtual)):
+                    continue
+                checked[table] = {item[1]: values.get(item[2].upper(), ("1", "2"))
+                                  for item in conn.execute(f"PRAGMA table_xinfo({table})")}
+                conn.execute(
+                    f"INSERT INTO {table}({','.join(checked[table])}) "
+                    f"VALUES ({','.join('?' * len(checked[table]))})",
+                    [first for first, _ in checked[table].values()])
+            conn.commit()
+            assert {"memory", "evidence", "applied_ops", "procedure_approval",
+                    "training_capture", "reservation_receipt_v1"} <= checked.keys()
+            before = cutover._sqlite_state(store)
+            missed = set()
+            for table, kinds in checked.items():
+                where = " WHERE key IN ('1','2')" if table == "meta" else ""
+                for column, (first, second) in kinds.items():
+                    conn.execute(f"UPDATE {table} SET {column}=?{where}", (second,))
+                    conn.commit()
+                    unexpected, uncertain = cutover._differences(
+                        before, cutover._sqlite_state(store), NOW)
+                    if not any(unexpected.values()) and not any(uncertain.values()):
+                        missed.add(f"{table}.{column}")
+                    conn.execute(f"UPDATE {table} SET {column}=?{where}", (first,))
+                    conn.commit()
+        assert missed == columns, sorted(missed ^ columns)
+
+
+def _migration_columns() -> dict:
+    """The tables and columns that the shipped migrations make."""
+    found = {}
+    for name in REQUIRED + OPTIONAL:
+        text = (SCRIPTS / "storelib" / name).read_text(encoding="utf-8")
+        for table, body in re.findall(
+                r"^CREATE TABLE zmem_passive\.(\w+) \((.*?)\);$", text, re.M | re.S):
+            found[table] = re.findall(
+                r"^\s*([a-z][a-z_]*) (?:uuid|text|bigint|smallint|integer|boolean|bytea|jsonb"
+                r"|timestamptz|double)", body, re.M)
+        for table, body in re.findall(
+                r"^ALTER TABLE zmem_passive\.(\w+)(.*?);$", text, re.M | re.S):
+            found[table] += re.findall(r"ADD COLUMN (\w+)", body)
+    return found
+
+
+def test_every_postgres_column_is_read_or_named():
+    """The command takes the columns from the catalog. This checks the
+    statements that it makes from the columns of the shipped migrations."""
+    from storelib import cutover
+
+    tables = _migration_columns()
+    assert len(tables) == 17 and "add_response" in tables["write_receipt"], sorted(tables)
+    assert {"projection", "add_embedding"} <= set(tables["memory"])
+    with _case() as case:
+        report, _ = case.report("plan", "--source", case.store("source"))
+    named = {name for line in report["not_checked"]
+             if line.startswith("postgresql columns: ")
+             for name in line.partition(": ")[2].split(", ")}
+    missed = set()
+    for table, columns in tables.items():
+        statement = cutover._pg_table(table, [[name, False, False] for name in columns])
+        missed |= {f"{table}.{name}" for name in columns
+                   if f't."{name}"' not in statement and f"t.{name} -" not in statement}
+        if table == "memory":
+            removed = re.search(r"t\.projection - '\{(.*?)\}'", statement).group(1).split(",")
+            missed |= {f"memory.projection.{name}" for name in removed
+                       if f"t.projection->'{name}'" not in statement}
+    assert missed == named, sorted(missed ^ named)
+
+
+def test_ids_that_cannot_be_told_apart():
+    shown = "sha256:" + hashlib.sha256(PRIVATE.encode()).hexdigest()[:32]
+    with _case() as case:
+        source, twice = case.store("source"), case.store("twice")
+        for path, contents in ((source, ["same"]), (twice, ["lost", "same"])):
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                for content in contents:
+                    case.add(conn, None, content=content)  # an import can bring this
+                conn.commit()
+        _, blocked = case.compare(case.manifest(source), twice)
+        assert blocked == {"duplicate_ids"}, blocked
+        # An ID that looks like the shown digest of another ID is not that ID.
+        source, other = case.store("text"), case.store("digest")
+        for path, key in ((source, PRIVATE), (other, shown)):
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                case.add(conn, key, content="same")
+                conn.commit()
+        _, blocked = case.compare(case.manifest(source), other)
+        assert blocked == {"confirmed_loss", "unexpected_differences"}, blocked
+
+
+def test_import_is_blocked_by_rows_outside_memory():
+    with _case() as case:
+        store = case.store("source")
+        case.change(store, ("INSERT INTO entity VALUES ('e', 'tool', ?, ?, ?)",
+                            (PRIVATE, BEFORE, BEFORE)))
+        report, blocked = case.report("plan", "--source", store)
+        assert report["source"]["records"] == 0
+        assert blocked == {"import_unavailable", "target_not_named"}, blocked
+
+
+def test_manifest_file_names():
+    with _case() as case:
+        store = case.store("source")
+        for name in ("store.sqlite-WAL", "store.sqlite-Shm.", "store.sqlite:x"):
+            case.invalid("plan", "--source", store, "--manifest-out", store.parent / name)
+
+
+def test_restart_limit_is_in_the_report():
+    with _case() as case:
+        report, _ = case.report("plan", "--source", case.store("source"))
+        assert any("not restarted since the manifest" in text for text in report["limits"])
+
+
+def test_manifest_with_missing_fields_is_invalid():
+    with _case() as case:
+        source = case.store("source", 1)
+        manifest, good = case.manifest(source), case.copy(source, "good")
+        for change in ({"in_flight": {}}, {"classes": {}}, {"captured_at": float("nan")},
+                       {"captured_at": None}, {"capabilities": None}, {"authority": 1}):
+            case.invalid("compare", "--manifest", case.reseal(manifest, **change),
+                         "--candidate", good, "--cut", CUT)
+
+
 if __name__ == "__main__":
-    for check in (test_plan, test_diff, test_decision):
+    checks = [check for name, check in list(globals().items()) if name.startswith("test_")]
+    for check in checks:
         check()
         print(f"{check.__name__}: ok", flush=True)
-    print("Ran 3 tests")
+    print(f"Ran {len(checks)} tests")
