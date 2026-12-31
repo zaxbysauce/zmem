@@ -23,7 +23,7 @@ import host  # noqa: E402
 
 
 ENV_KEYS = ["ZMEM_STORE", "ZMEM_DATA", "CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA", "ZMEM_CORE_MD",
-            "ZMEM_SKILLS_DIRS", "OneDrive"]
+            "ZMEM_SKILLS_DIRS", "OneDrive", "CLAUDE_CONFIG_DIR"]
 
 
 class TestStorePathPrecedence(unittest.TestCase):

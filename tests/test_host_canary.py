@@ -1826,6 +1826,10 @@ class CanaryHelperUnitTest(unittest.TestCase):
         env = mod.build_child_env("claude", REPO_ROOT, d)
         # The regression pin itself: absent at base.
         self.assertEqual(env.get("ZMEM_NAMESPACE_RESOLVE_MS"), "30000")
+        # Issue #649: the real `claude` child needs a relocated login.
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(d)}):
+            moved = mod.build_child_env("claude", REPO_ROOT, d)
+        self.assertEqual(moved.get("CLAUDE_CONFIG_DIR"), str(d))
         # The discriminating delay window: beyond the old 2000ms default,
         # within the pinned budget.
         delay_ms = 2100
