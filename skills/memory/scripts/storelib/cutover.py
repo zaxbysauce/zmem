@@ -526,12 +526,14 @@ def _pg_digest(expression: str) -> str:
     return f"left(encode(sha256(convert_to(({expression})::text, 'UTF8')), 'hex'), 32)"
 
 
-def _pg_acl(column: str) -> str:
-    """Rights of the hub roles and of PUBLIC. Other logins may differ."""
+def _pg_acl(column: str, kind: str, owner: str) -> str:
+    """Rights of the hub roles and of PUBLIC. Other logins may differ. A dump
+    leaves out rights that equal the default, and a restore then stores NULL."""
     return f"""(SELECT jsonb_agg(
         jsonb_build_array(coalesce(r.rolname, 'PUBLIC'), x.privilege_type)
         ORDER BY r.rolname, x.privilege_type)
-      FROM aclexplode({column}) x LEFT JOIN pg_roles r ON r.oid = x.grantee
+      FROM aclexplode(coalesce({column}, acldefault({kind}, {owner}))) x
+      LEFT JOIN pg_roles r ON r.oid = x.grantee
       WHERE x.grantee = 0 OR r.rolname = ANY('{{{",".join(_ROLES)}}}'::text[]))"""
 
 
@@ -540,13 +542,15 @@ WITH ns AS (SELECT * FROM pg_namespace WHERE nspname = 'zmem_passive'),
 rel AS (SELECT c.* FROM pg_class c JOIN ns ON ns.oid = c.relnamespace),
 objects(name, digest) AS (
   SELECT 'schema:' || nspname, """ + _pg_digest(
-    "jsonb_build_array(pg_get_userbyid(nspowner), " + _pg_acl("nspacl") + ")") + """
+    "jsonb_build_array(pg_get_userbyid(nspowner), " + _pg_acl("nspacl", "'n'", "nspowner") + ")") + """
     FROM ns
   UNION ALL
   SELECT CASE relkind WHEN 'r' THEN 'table:' WHEN 'S' THEN 'sequence:'
       ELSE 'relation:' END || relname, """ + _pg_digest(
     "jsonb_build_array(relkind, relpersistence, relrowsecurity, relforcerowsecurity, "
-    "pg_get_userbyid(relowner), " + _pg_acl("relacl") + ")") + """
+    "pg_get_userbyid(relowner), " + _pg_acl(
+        "relacl", """CASE relkind WHEN 'S' THEN 's' ELSE 'r' END::"char\"""",
+        "relowner") + ")") + """
     FROM rel WHERE relkind NOT IN ('i', 'I')
   UNION ALL
   SELECT 'column:' || rel.relname || '.' || a.attname, """ + _pg_digest(
@@ -571,7 +575,7 @@ objects(name, digest) AS (
   UNION ALL
   SELECT 'routine:' || p.proname, """ + _pg_digest(
     """jsonb_agg(jsonb_build_array(pg_get_functiondef(p.oid),
-      pg_get_userbyid(p.proowner), """ + _pg_acl("p.proacl") + """)
+      pg_get_userbyid(p.proowner), """ + _pg_acl("p.proacl", "'f'", "p.proowner") + """)
       ORDER BY pg_get_function_identity_arguments(p.oid) COLLATE "C")""") + """
     FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace GROUP BY p.proname
 )

@@ -253,4 +253,5 @@ jobs:
           ZMEM557_PG_CI_PORT: ${{ job.services.postgres.ports[5432] }}
           ZMEM557_PG_CI_PASSWORD: zmem-ci-local-service
           ZMEM557_PG_CI_CA: ${{ steps.postgres-tls.outputs.ca }}
+          ZMEM557_PG_CI_CONTAINER: ${{ job.services.postgres.id }}
         run: python -B -X utf8 tests/frozen/run_557_pg_ci.py "$ZMEM557_CASE"

@@ -362,8 +362,17 @@ def check_cutover(owner, fixture, database):
                        "--candidate", f"pg-service:{name}", "--cut", cut)
 
     assert compare("source")[1] == {"candidate_is_the_source"}
-    owner.execute(sql.SQL("CREATE DATABASE zmem_cutover_copy TEMPLATE {}").format(sql.Identifier(database)))
+    container = os.environ.get("ZMEM557_PG_CI_CONTAINER")
+    owner.execute(sql.SQL("CREATE DATABASE zmem_cutover_copy TEMPLATE {}").format(
+        sql.Identifier("template1" if container else database)))
     try:
+        if container:  # a real dump and restore, with the tools of the server
+            subprocess.run(
+                ["docker", "exec", container, "bash", "-o", "pipefail", "-c",
+                 'pg_dump -U "$1" -Fc -n zmem_passive "$2" | '
+                 'pg_restore -U "$1" --exit-on-error -d zmem_cutover_copy',
+                 "restore", owner.info.user, database], check=True, timeout=120)
+            print("PASS_POSTGRES_CUTOVER_DUMP_AND_RESTORE", flush=True)
         report, blocked = compare("copy")
         assert blocked == set() and report["candidate"]["records"] == records, report
         with connect_postgres(

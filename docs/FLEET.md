@@ -1454,8 +1454,8 @@ The connection is read-only and requires `sslmode=verify-full` on TCP.
 the way back. `active_backend` comes from the two PostgreSQL connection settings
 in the environment of this command. It does not prove what a running hub uses:
 check `hello` for that. There is no import from SQLite to PostgreSQL, so a
-SQLite source with records is always blocked. `found` for a migration means that
-its function exists. The hub makes the full check when it starts.
+SQLite source that holds any data is always blocked. `found` for a migration
+means that its function exists. The hub makes the full check when it starts.
 
 To compare a restore:
 
@@ -1492,7 +1492,8 @@ one, unless `not_checked` in the report names it:
 | `other_records` | the rows of all other tables, and the position of a PostgreSQL sequence, counted by table |
 | `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also roles, owners, and rights |
 
-Each list shows at most 20 IDs or names, with the total.
+Each list shows at most 20 IDs or names, with the total. A store with more than
+100,000 rows in one table is not compared, and the report is blocked.
 
 | Exit code | Meaning |
 |---|---|

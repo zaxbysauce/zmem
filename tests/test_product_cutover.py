@@ -610,6 +610,7 @@ def test_lost_rows_outside_memory_block():
              "VALUES ('e2', 's', 'm', 'edit', ?, 'h', ?, 'p')", (AFTER, PRIVATE)),
             ("INSERT INTO memory_link VALUES (?, ?, 'related', 0.5, ?)",
              (_id(1), _id(2), BEFORE)),
+            ("INSERT INTO memory_expiry VALUES (?, ?, 'day')", (_id(2), _at(86400))),
             ("INSERT INTO meta VALUES (?, ?)", (receipt, json.dumps(["f", _id(1)]))))
         manifest = case.manifest(source)
         found = {}
@@ -618,6 +619,7 @@ def test_lost_rows_outside_memory_block():
                 "new_evidence": "DELETE FROM evidence WHERE id='e2'",
                 "reason": "UPDATE memory SET supersede_reason='x' WHERE id LIKE '%1'",
                 "score": "UPDATE memory_link SET score=0.4",
+                "expiry": "DELETE FROM memory_expiry",
                 "receipt": "DELETE FROM meta WHERE key LIKE 'correction%'",
                 "index": "DROP INDEX idx_memory_live"}.items():
             report, blocked = case.compare(manifest, case.copy(source, name, statement))
@@ -628,6 +630,8 @@ def test_lost_rows_outside_memory_block():
             "old_evidence": (differ, {"other_records": 1}),
             "new_evidence": ({"uncertain_work"}, {"other_records": 1}),
             "reason": (differ, {"lineage": 1}), "score": (differ, {"lineage": 1}),
+            # A limit in the future is not a time of late work.
+            "expiry": (differ, {"credits": 1}),
             "receipt": (differ, {"pending_work": 1}),
             "index": ({"capabilities_differ"}, {"capabilities": 1})}, found
 
