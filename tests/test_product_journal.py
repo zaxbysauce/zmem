@@ -1,0 +1,638 @@
+"""Repeated knowledge publication next to a local editor (issue #632).
+
+test_conflict   an outside edit before, during and after a publication
+test_unchanged  a repeated capture is skipped only when file, pointer row,
+                version and digest all still match
+test_retired    absent, retired, interrupted and restored are different
+                states; a retirement is reversed only with a matching token
+
+Every case drives the real ``store.py`` command in a subprocess.  A small
+driver can edit the note file, or stop the command, at a named boundary.
+Expected digests come from the test's own text, never from a reply.
+
+Run: python tests/test_product_journal.py
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+
+# Scratch store BEFORE the isolation guard import.
+_TMP = tempfile.mkdtemp(prefix="zmem-pjournal-")
+os.environ["ZMEM_STORE"] = os.path.join(_TMP, "store.sqlite")
+os.environ.setdefault("ZMEM_MODEL_AUTODOWNLOAD", "0")
+
+import _store_guard  # noqa: F401,E402  (issue #244 isolation guard)
+
+import hashlib
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
+STORE_PY = SCRIPTS_DIR / "store.py"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+from storelib import knowledge as store_knowledge  # noqa: E402
+
+TARGET = "vault"
+NAMESPACE = "user:global"
+DRIVER_STOP = 9
+
+# action: [boundary, "edit", path, text] or [boundary, "stop"]
+_DRIVER = r'''
+import json, os, runpy, sys
+from pathlib import Path
+
+scripts, action = sys.argv[1], json.loads(sys.argv[2])
+sys.argv = [os.path.join(scripts, "store.py")] + sys.argv[3:]
+sys.path.insert(0, scripts)
+
+from knowledge import documents
+from storelib import knowledge as store_knowledge
+
+
+def reach(boundary):
+    if action[0] != boundary:
+        return
+    action[0] = None
+    if action[1] == "stop":
+        raise SystemExit(9)
+    path = Path(action[2])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(action[3].encode("utf-8"))
+
+
+def around(owner, name, before, after):
+    original = getattr(owner, name)
+
+    def hooked(*args, **kwargs):
+        reach(before)
+        result = original(*args, **kwargs)
+        reach(after)
+        return result
+
+    setattr(owner, name, hooked)
+
+
+around(documents.MarkdownStore, "create", "before-create", "after-create")
+around(os, "link", "before-file-link", "after-file-link")
+around(store_knowledge, "link_pointer", "before-pointer", "after-pointer")
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class _Reply:
+    def __init__(self, proc) -> None:
+        self.code = proc.returncode
+        self.out = proc.stdout.decode("utf-8", "replace")
+        self.err = proc.stderr.decode("utf-8", "replace")
+
+    @property
+    def body(self) -> dict:
+        assert self.out.strip(), (self.code, self.err[-1500:])
+        return json.loads(self.out)
+
+    def hides(self, *texts: str) -> None:
+        for text in texts:
+            assert text.strip() not in self.out + self.err, \
+                "note text in a reply"
+
+
+class _World:
+    """One scratch store and one Markdown vault."""
+
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="zmem-pjournal-"))
+        self.vault = self.root / "vault"
+        self.vault.mkdir()
+        (self.root / "config.json").write_text(json.dumps({
+            "knowledge": {"enabled": True, "targets": {
+                TARGET: {"kind": "markdown", "root": str(self.vault)}}},
+        }), encoding="utf-8")
+        self.driver = self.root / "driver.py"
+        self.driver.write_text(_DRIVER, encoding="utf-8")
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith("ZMEM_")}
+        self.env.update({
+            "ZMEM_HOME": str(REPO_ROOT),
+            "ZMEM_STORE": str(self.root / "store.sqlite"),
+            "ZMEM_DATA": str(self.root),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0",
+            "PYTHONIOENCODING": "utf-8",
+        })
+        proc = self._run([str(STORE_PY), "init"])
+        assert proc.code == 0, proc.err[-500:]
+
+    def _run(self, argv, env=None) -> _Reply:
+        return _Reply(subprocess.run(
+            [sys.executable, *argv], capture_output=True,
+            env={**self.env, **(env or {})}, cwd=str(REPO_ROOT),
+            timeout=180))
+
+    def knowledge(self, command: str, key: str, *extra, action=None,
+                  env=None) -> _Reply:
+        head = ([str(self.driver), str(SCRIPTS_DIR), json.dumps(action)]
+                if action else [str(STORE_PY)])
+        return self._run([*head, "knowledge", command, "--target", TARGET,
+                          "--key", key, *extra, "--json"], env)
+
+    def capture(self, key: str, text: str, *, action=None) -> _Reply:
+        return self.knowledge("capture", key, "--content", text,
+                              action=action)
+
+    def publish(self, key: str, text: str, status: str = "created") -> dict:
+        reply = self.capture(key, text)
+        assert reply.code == 0, (reply.out, reply.err[-1500:])
+        assert reply.body["pointer"]["status"] == status, reply.body
+        assert reply.body["digest"] == _sha(text)
+        return reply.body
+
+    def path(self, body: dict) -> Path:
+        return self.vault.joinpath(*body["locator"].split("/"))
+
+    def files(self) -> dict[str, bytes]:
+        return {p.relative_to(self.vault).as_posix(): p.read_bytes()
+                for p in self.vault.rglob("*") if p.is_file()}
+
+    def snapshot(self) -> dict[str, bytes]:
+        """Every byte that a command could change: store, sidecars, vault."""
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for p in self.root.rglob("*") if p.is_file()}
+
+    def records(self) -> tuple:
+        """The same for a command that opens the store for writing: the
+        rows stand for the store file, which a checkpoint can rewrite."""
+        conn = self._open()
+        try:
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT * FROM memory ORDER BY id")]
+        finally:
+            conn.close()
+        sidecars = {p.name: p.read_bytes()
+                    for p in (self.root / "knowledge").glob("*.json")}
+        return rows, sidecars, self.files()
+
+    def _open(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.env["ZMEM_STORE"], timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def pointer(self, key: str):
+        conn = self._open()
+        try:
+            return store_knowledge.get_pointer(conn, NAMESPACE, TARGET, key)
+        finally:
+            conn.close()
+
+    def retire(self, key: str) -> str:
+        """The product's own retirement path (the secret rescan uses it)."""
+        conn = self._open()
+        try:
+            pointer = store_knowledge.get_pointer(
+                conn, NAMESPACE, TARGET, key)
+            conn.execute("BEGIN IMMEDIATE")
+            assert store_knowledge.quarantine_pointer_row(
+                conn, pointer.row_id, reason="test retire")
+            conn.commit()
+            return pointer.row_id
+        finally:
+            conn.close()
+
+    def journal(self, key: str) -> list[tuple]:
+        data = json.loads((self.root / "knowledge" / "journal.json")
+                          .read_text(encoding="utf-8"))
+        return [(e["seq"], e["state"], e["digest"]) for e in data["entries"]
+                if e["logical_key"] == key]
+
+    def state(self, key: str) -> dict:
+        """The preview, which must not change one byte."""
+        before = self.snapshot()
+        reply = self.knowledge("reconcile", key)
+        assert reply.code == 0, (reply.out, reply.err[-1500:])
+        assert self.snapshot() == before, "a preview wrote something"
+        assert reply.body["applied"] is False
+        return reply.body
+
+    def close(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+V1 = "first published text\n"
+V2 = "second published text\n"
+EDIT = "text typed in the local editor\n"
+
+
+def _assert_conflict(reply: _Reply, *, note: dict, expected: str,
+                     found: str, pending: str, version: int,
+                     published: bool) -> None:
+    assert reply.code == 1, (reply.code, reply.out, reply.err[-1500:])
+    body = reply.body
+    assert body["ok"] is False and body["completed"] is False
+    assert body["pointer"]["status"] == "conflict", body["pointer"]
+    conflict = body["conflict"]
+    assert conflict["locator"] == note["locator"]
+    assert conflict["expected_digest"] == _sha(expected)
+    assert conflict["actual_digest"] == _sha(found)
+    assert conflict["pending"]["digest"] == _sha(pending)
+    assert conflict["pending"]["version"] == version
+    assert body.get("doc_published", published) is published
+    assert body["next_actions"]
+    reply.hides(expected, found, pending)
+
+
+def _conflict_before(world: _World) -> None:
+    note = world.publish("before", V1)
+    path = world.path(note)
+    path.write_bytes(EDIT.encode("utf-8"))
+    before = world.records()
+    reply = world.capture("before", V2)
+    _assert_conflict(reply, note=note, expected=V1, found=EDIT, pending=V2,
+                     version=2, published=False)
+    assert world.records() == before, "a refused publication wrote something"
+
+    # Safe action 1: publish the edited text.
+    kept = world.publish("before", EDIT, "advanced")
+    assert kept["version"] == 2
+    assert path.read_bytes() == EDIT.encode("utf-8")
+    assert world.state("before")["state"] == "current"
+
+    # Safe action 2: move the edited file away, then repeat the capture.
+    note = world.publish("move-away", V1)
+    path = world.path(note)
+    path.write_bytes(EDIT.encode("utf-8"))
+    assert world.capture("move-away", V2).code == 1
+    aside = path.with_name("my-edit.md")
+    os.replace(path, aside)
+    moved = world.publish("move-away", V2, "advanced")
+    assert moved["previous_note"] == "absent"
+    assert aside.read_bytes() == EDIT.encode("utf-8")
+
+    # Negative controls: no edit, and an edit of line ends only.
+    world.publish("control", V1)
+    clean = world.publish("control", V2, "advanced")
+    assert "conflict" not in clean and clean["previous_note"] == "current"
+    world.path(clean).write_bytes(V2.replace("\n", "\r\n").encode("utf-8"))
+    assert world.publish("control", V1, "advanced")["version"] == 3
+
+
+def _conflict_during(world: _World) -> None:
+    for boundary in ("before-create", "after-create"):
+        key = "during-" + boundary
+        note = world.publish(key, V1)
+        path = world.path(note)
+        reply = world.capture(
+            key, V2, action=[boundary, "edit", str(path), EDIT])
+        _assert_conflict(reply, note=note, expected=V1, found=EDIT,
+                         pending=V2, version=2, published=True)
+        assert path.read_bytes() == EDIT.encode("utf-8")
+        assert world.path(reply.body).read_bytes() == V2.encode("utf-8")
+        assert world.pointer(key).version == 1
+        assert world.journal(key)[-1][1] == "quarantined"
+
+        # The pending version stays pending while the edit is there.
+        before = world.records()
+        for command in ("retry", "capture"):
+            extra = ("--content", V2) if command == "capture" else ()
+            again = world.knowledge(command, key, *extra)
+            _assert_conflict(again, note=note, expected=V1, found=EDIT,
+                             pending=V2, version=2, published=True)
+            assert "knowledge retry" in again.body["next_actions"][-1]
+        assert world.records() == before
+
+        os.replace(path, path.with_name("my-edit.md"))
+        landed = world.knowledge("retry", key)
+        assert landed.code == 0, (landed.out, landed.err[-1500:])
+        assert world.pointer(key).full_sha256 == _sha(V2)
+
+    # Another writer takes the place of the new file at the last moment.
+    probe = world.publish("taken-probe", V1)
+    name = probe["locator"].split("/")[-1]
+    path = world.vault / "taken" / name
+    reply = world.capture(
+        "taken", V1, action=["before-file-link", "edit", str(path), EDIT])
+    assert path.read_bytes() == EDIT.encode("utf-8"), "bytes were replaced"
+    _assert_conflict(reply, note={"locator": "taken/" + name}, expected=V1,
+                     found=EDIT, pending=V1, version=1, published=False)
+    assert world.pointer("taken") is None
+    os.replace(path, path.with_name("my-edit.md"))
+    world.publish("taken", V1)
+
+
+def _conflict_after(world: _World) -> None:
+    note = world.publish("after", V1)
+    path = world.path(note)
+    path.write_bytes(EDIT.encode("utf-8"))
+    before = world.records()
+    reply = world.capture("after", V1)
+    _assert_conflict(reply, note=note, expected=V1, found=EDIT, pending=V1,
+                     version=1, published=False)
+    assert world.records() == before
+
+    # Documented window: an edit after the last compare is kept, and a
+    # check of that version reports it.
+    note = world.publish("window", V1)
+    path = world.path(note)
+    reply = world.capture(
+        "window", V2, action=["before-pointer", "edit", str(path), EDIT])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    assert path.read_bytes() == EDIT.encode("utf-8")
+    check = world.knowledge("check", "window", "--locator", note["locator"])
+    assert check.code == 1 and check.body["actual_digest"] == _sha(EDIT)
+
+    # A file that cannot be checked is a refusal, not an absent file.
+    note = world.publish("blocked", V1)
+    path = world.path(note)
+    path.unlink()
+    path.mkdir()
+    before = world.records()
+    for reply in (world.capture("blocked", V2),
+                  world.knowledge("reconcile", "blocked")):
+        assert reply.code == 2, (reply.code, reply.out)
+        assert "absent" not in reply.out
+    assert world.records() == before
+
+
+def test_conflict():
+    world = _World()
+    try:
+        _conflict_before(world)
+        _conflict_during(world)
+        _conflict_after(world)
+    finally:
+        world.close()
+
+
+def test_unchanged():
+    world = _World()
+    try:
+        first = world.publish("note", V1)
+        path = world.path(first)
+        journal = world.journal("note")
+        assert [e[1:] for e in journal] == [("applied", _sha(V1))]
+        row = world.pointer("note").row_id
+
+        before = world.records()
+        body = world.publish("note", V1, "noop")
+        assert body.get("unchanged") is True, body
+        assert body["existed_match"] is True and body["version"] == 1
+        assert body["pointer"]["row_id"] == row
+        assert world.records() == before, "an unchanged note was rewritten"
+
+        # Same length, other bytes, same modification time.
+        stat = path.stat()
+        edited = V1.replace("first", "FIRST")
+        path.write_bytes(edited.encode("utf-8"))
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert path.stat().st_size == stat.st_size
+        before = world.records()
+        reply = world.capture("note", V1)
+        _assert_conflict(reply, note=first, expected=V1, found=edited,
+                         pending=V1, version=1, published=False)
+        assert world.records() == before
+
+        # Renamed: the version is put back, and the renamed file stays.
+        path.write_bytes(V1.encode("utf-8"))
+        renamed = path.with_name("renamed.md")
+        os.replace(path, renamed)
+        body = world.publish("note", V1, "noop")
+        assert "unchanged" not in body, body
+        assert body["existed_match"] is False
+        assert body["previous_note"] == "absent"
+        assert path.read_bytes() == renamed.read_bytes() == V1.encode("utf-8")
+        assert world.journal("note") == journal, "journal identity changed"
+        assert world.pointer("note").row_id == row
+
+        # The same digest at another generation is a new publication.
+        world.publish("note", V2, "advanced")
+        body = world.publish("note", V1, "advanced")
+        assert "unchanged" not in body and body["version"] == 3
+        assert world.publish("note", V1, "noop").get("unchanged") is True
+
+        # Same digest and version, but the recorded row is not the live row
+        # (the sidecar came from a backup).
+        sidecar = world.root / "knowledge" / "delivery.json"
+        saved = sidecar.read_bytes()
+        row = world.retire("note")
+        token = world.state("note")["confirm"]
+        assert world.knowledge("reconcile", "note", "--confirm",
+                               token).code == 0
+        sidecar.write_bytes(saved)
+        body = world.publish("note", V1, "noop")
+        assert "unchanged" not in body, body
+        assert body["pointer"]["row_id"] == world.pointer("note").row_id != row
+
+        # A publication that stopped after the link is completed first.
+        reply = world.capture("crash", V1, action=["after-pointer", "stop"])
+        assert reply.code == DRIVER_STOP, (reply.code, reply.err[-1500:])
+        assert "unchanged" not in world.publish("crash", V1, "noop")
+        assert world.journal("crash")[-1][1] == "applied"
+        assert world.publish("crash", V1, "noop").get("unchanged") is True
+    finally:
+        world.close()
+
+
+def _expect(world: _World, event: str, key: str, state: str, note) -> dict:
+    report = world.state(key)
+    assert (report["state"], report["note"]) == (state, note), (event, report)
+    assert (report["confirm"] is not None) is (
+        state == "retired" and note == "current"), (event, report)
+    return report
+
+
+def _lifecycle_events(world: _World) -> None:
+    """The twelve events of one note.  The issue gives only the number."""
+    assert world.state("life")["state"] == "unlinked"
+    first = world.publish("life", V1)
+    _expect(world, "1 published", "life", "current", "current")
+    world.publish("life", V1, "noop")
+    _expect(world, "2 repeated", "life", "current", "current")
+    second = world.publish("life", V2, "advanced")
+    report = _expect(world, "3 advanced", "life", "current", "current")
+    assert report["pointer"]["version"] == 2
+
+    path = world.path(second)
+    path.write_bytes(EDIT.encode("utf-8"))
+    report = _expect(world, "4 edited", "life", "edited", "edited")
+    assert report["pointer"]["actual_digest"] == _sha(EDIT)
+    path.write_bytes(V2.encode("utf-8"))
+    renamed = path.with_name("renamed.md")
+    os.replace(path, renamed)
+    report = _expect(world, "5 renamed", "life", "absent", "absent")
+    assert report["pointer"]["live"] is True
+    os.replace(renamed, path)
+    _expect(world, "6 put back", "life", "current", "current")
+    path.unlink()
+    _expect(world, "7 deleted", "life", "absent", "absent")
+    status = world.knowledge("status", "life").body["pointers"][0]
+    assert status["pointer"] is not None and status["retired"] is False
+
+    for event, boundary in (("8 stopped before the file", "before-create"),
+                            ("9 stopped before the pointer",
+                             "before-pointer")):
+        reply = world.capture("stopped", V1, action=[boundary, "stop"])
+        assert reply.code == DRIVER_STOP, (reply.code, reply.err[-1500:])
+        _expect(world, event, "stopped", "interrupted", None)
+        assert world.pointer("stopped") is None
+    world.publish("stopped", V1)
+    _expect(world, "10 resumed", "stopped", "current", "current")
+
+    world.publish("life", V2, "noop")
+    world.retire("life")
+    report = _expect(world, "11 retired", "life", "retired", "current")
+    assert report["pointer"]["live"] is False
+    status = world.knowledge("status", "life").body["pointers"][0]
+    assert status["pointer"] is None and status["retired"] is True
+    reply = world.knowledge("reconcile", "life", "--confirm",
+                            report["confirm"])
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    _expect(world, "12 restored", "life", "restored", "current")
+    assert world.path(first).read_bytes() == V1.encode("utf-8")
+
+
+def _confirmation(world: _World) -> None:
+    note = world.publish("token", V1)
+    path = world.path(note)
+    world.publish("other", V1)
+    world.retire("other")
+    other = world.state("other")["confirm"]
+    retired_row = world.retire("token")
+    token = world.state("token")["confirm"]
+    assert token != other
+
+    def refused(value: str, *, env=None, code: int = 1) -> _Reply:
+        before = world.snapshot()
+        reply = world.knowledge("reconcile", "token", "--confirm", value,
+                                env=env)
+        assert reply.code == code, (value, reply.code, reply.out)
+        assert reply.body["ok"] is False
+        assert world.snapshot() == before, "a refused token wrote something"
+        return reply
+
+    for value in ("", "wrong", other, token[:-1]):
+        assert refused(value).body["error"] == "stale_confirmation"
+        assert world.pointer("token") is None
+
+    # The file changed after the preview, then it came back.
+    path.write_bytes(EDIT.encode("utf-8"))
+    assert refused(token).body["error"] == "stale_confirmation"
+    assert world.state("token")["note"] == "edited"
+    path.unlink()
+    assert refused(token).body["error"] == "stale_confirmation"
+    assert (world.state("token")["state"],
+            world.state("token")["note"]) == ("retired", "absent")
+    path.write_bytes(V1.encode("utf-8"))
+
+    refused(token, env={"ZMEM_CAPTURE": "0"}, code=2)
+    assert world.knowledge("reconcile", "token",
+                           env={"ZMEM_CAPTURE": "0"}).code == 0
+
+    files, stat = world.files(), path.stat()
+    reply = world.knowledge("reconcile", "token", "--confirm", token)
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    body = reply.body
+    assert body["applied"] is True and body["state"] == "restored"
+    assert world.files() == files, "a note file changed"
+    assert path.stat().st_mtime_ns == stat.st_mtime_ns
+    live = world.pointer("token")
+    assert live.row_id == body["pointer"]["row_id"] != retired_row
+    assert (live.version, live.full_sha256) == (1, _sha(V1))
+    assert world.publish("token", V1, "noop").get("unchanged") is True
+
+    assert refused(token).body["error"] == "stale_confirmation"
+    world.retire("token")
+    assert refused(token).body["error"] == "stale_confirmation"
+    assert world.state("token")["confirm"] not in (None, token)
+
+
+def _rescanned_summary(world: _World) -> None:
+    """A retirement for a secret-like summary never brings the summary back."""
+    leaked = "api_key=abcdEFGH1234 leaked"
+    world.publish("rescan", V1)
+    row = world.retire("rescan")
+    conn = world._open()
+    try:
+        content = json.loads(conn.execute(
+            "SELECT content FROM memory WHERE id=?", (row,)).fetchone()[0])
+        content["summary"] = leaked
+        conn.execute("UPDATE memory SET content=? WHERE id=?",
+                     (json.dumps(content), row))
+        conn.commit()
+    finally:
+        conn.close()
+    token = world.state("rescan")["confirm"]
+    reply = world.knowledge("reconcile", "rescan", "--confirm", token)
+    assert reply.code == 0, (reply.out, reply.err[-1500:])
+    reply.hides(leaked)
+    assert world.pointer("rescan").summary == "knowledge note rescan"
+
+
+def _remote_refusal(world: _World) -> None:
+    del world.env["ZMEM_STORE"]  # remote mode refuses a local store path
+    remote = {"ZMEM_REMOTE_URL": "http://127.0.0.1:9/mcp"}
+    before = world.snapshot()
+    reply = world.knowledge("reconcile", "life", env=remote)
+    assert reply.code == 2 and "local store only" in reply.body["error"]
+    name = "project:ghp_" + "Ab3" * 12
+    reply = world.knowledge("reconcile", "life", "--namespace", name,
+                            env=remote)
+    assert reply.code == 2, (reply.code, reply.out)
+    assert "namespace_secret_like" in reply.body["error"]
+    reply.hides(name)
+    assert world.snapshot() == before
+
+
+def test_retired():
+    world = _World()
+    try:
+        # A repeated capture must not reverse a retirement silently.
+        note = world.publish("silent", V1)
+        path = world.path(note)
+        world.retire("silent")
+        reply = world.capture("silent", V1)
+        assert world.pointer("silent") is None, \
+            "a repeated capture reversed the retirement"
+        assert reply.code == 1, (reply.code, reply.out)
+        assert reply.body["pointer"]["status"] == "retired"
+        path.unlink()
+        assert world.capture("silent", V1).body["pointer"]["status"] == \
+            "retired"
+        assert path.read_bytes() == V1.encode("utf-8")
+        assert "reconcile" in reply.body["next_actions"][0]
+        # Control: new text for a retired key is an ordinary publication.
+        assert world.publish("silent", V2)["previous_note"] == "retired"
+
+        _lifecycle_events(world)
+        _confirmation(world)
+        _rescanned_summary(world)
+        _remote_refusal(world)
+    finally:
+        world.close()
+
+
+if __name__ == "__main__":
+    _failed = 0
+    _cases = (test_conflict, test_unchanged, test_retired)
+    for _case in _cases:
+        try:
+            _case()
+        except Exception:  # noqa: BLE001 - report every node
+            import traceback
+
+            traceback.print_exc()
+            _failed += 1
+            print("FAIL %s" % _case.__name__)
+        else:
+            print("ok   %s" % _case.__name__)
+    shutil.rmtree(_TMP, ignore_errors=True)
+    print("Ran %d tests, %d failed" % (len(_cases), _failed))
+    sys.exit(1 if _failed else 0)
