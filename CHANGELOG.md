@@ -25,6 +25,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- `doctor` judges the Codex configuration that Codex uses. It reads the Codex
+  home from `CODEX_HOME`, else `~/.codex`, and names it in the report. A project
+  path that differs only in case is no longer trusted on Linux and macOS, and
+  approvals of a repository with a similar path no longer count. Each `zmem`
+  plugin needs approval for the handlers of its own cached manifest
+  ([#764](https://github.com/zaxbysauce/zmem/issues/764)).
+
 - `--scorecard-paired` also takes results for tasks outside the replay set.
   Such a file names its set and lists its task IDs. Its counts are reported
   under `external_paired`, apart from `paired`, and do not change a metric. A

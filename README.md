@@ -890,7 +890,9 @@ Codex does not need a second physical store. Point it at the same canonical
 store directory the plugin hosts use.
 
 1. Disable Codex native memories in your own `~/.codex/config.toml` before
-   cutover. The current doctor inspects these keys read-only:
+   cutover. The current doctor inspects these keys read-only, in the config of
+   the Codex home (`$CODEX_HOME` when it is set and non-empty, else
+   `~/.codex`). The report names that home, and a damaged `config.toml` warns:
    ```toml
    [features]
    memories = false
@@ -936,13 +938,17 @@ store directory the plugin hosts use.
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
   subset of those (SessionStart, PreToolUse — the events that can execute
   code before you approve) with the `hooks.state` entry Codex keeps for each
-  handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
+  handler (`<source>:<event>:<group>:<handler>`). It compares those two
+  events only. Each plugin needs the handlers of its own cached manifest (the
+  version Codex loads); without one, doctor uses the repo manifest and says so;
+  a damaged config or manifest warns. The source is the `zmem`
   plugin or this repository's `hooks/hooks.codex.json`; other files and
   plugins do not count. When `config.toml` lists `zmem` plugins under
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
-  not count. Doctor reads only the user-level `~/.codex/config.toml`, but Codex
-  also uses other configuration layers and remote installs. So a `zmem` plugin
-  in `~/.codex/plugins/cache` needs approval too when `config.toml` does not
+  not count. Doctor reads only the user `config.toml` of the Codex home
+  (`$CODEX_HOME` when set, else `~/.codex`), but Codex also uses other
+  configuration layers and remote installs. So a `zmem` plugin in that home's
+  `plugins/cache` needs approval too when `config.toml` does not
   list it, or turns it off only through `[plugins._default]`; remove a leftover
   folder. Only `enabled = false` for the plugin itself exempts it. Doctor does
   not see another layer that enables such a plugin again. A handler
