@@ -795,12 +795,17 @@ Semantics every consumer should know:
   callback, e.g. `pre_llm_call`).
 - **Hermes delivery.** Each Hermes lane seeds its isolated store with one
   row and runs with passive injection enabled (`ZMEM_CAPTURE=0`,
-  `ZMEM_AUTO_RETAIN=0`). The prompt names the seeded row's marker. A lane
-  passes only on delivery evidence written after the probe began: a decision
-  line that reports an injection, or a delivery ledger holding rows that is
-  new or changed. Session registrations, store-open timing and operation-ring
-  entries are not delivery. A store that cannot be seeded is
-  `reason=hermes-seed-failed`.
+  `ZMEM_AUTO_RETAIN=0`). Every run seeds its own row, also on a reused
+  `--data-dir`, and the prompt names that row's marker and run tag. A lane
+  passes only on delivery evidence that names this run's row: a decision line
+  written after the probe began that reports its injection, or a delivery
+  ledger file that is new or changed since the probe began and holds its
+  entry. A ledger file that was rewritten counts as changed even when its
+  rows are old, so entries for other rows are ignored. Do not run two lanes at
+  the same time on one `--data-dir`: each could deliver the row of the other.
+  Session registrations,
+  store-open timing and operation-ring entries are not delivery. A store that
+  cannot be seeded is `reason=hermes-seed-failed`.
 - **Derived hook identifiers.** `manifest_hook_ids` (the full
   `<event>:<command-basename>` set derived from the host's real manifest,
   e.g. `PreCompact:zmem-launch.js`) and `fired_hook_ids` (the runtime-fired
