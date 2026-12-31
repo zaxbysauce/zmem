@@ -165,6 +165,7 @@ class DoctorCliTest(unittest.TestCase):
             "CLAUDE_PLUGIN_OPTION_STOREDIRECTORY",
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
             "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
             "OneDrive",
             "OneDriveConsumer",
             "OneDriveCommercial",
@@ -4208,6 +4209,64 @@ class EmbeddingsAvailabilityFailureDiagnosticsTest(unittest.TestCase):
         ):
             check = self.doctor._check_embeddings()
         self.assertEqual(check["details"]["requested_profile"], " Invalid PROFILE ")
+
+
+class DoctorCodexPathTest(unittest.TestCase):
+    """Issue #764: the Codex trust path comparisons, under both case rules."""
+
+    def setUp(self):
+        import doctor
+        from unittest import mock
+        self.doctor, self.mock = doctor, mock
+        self.tmp = Path(tempfile.mkdtemp(prefix="zmem-764-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CODEX_HOME", None)
+
+    def _case_rules(self):
+        import ntpath
+        import posixpath
+        for windows, rules in ((False, posixpath), (True, ntpath)):
+            with self.subTest(windows=windows), self.mock.patch.object(
+                    self.doctor.os.path, "normcase", rules.normcase):
+                yield windows
+
+    def _trust_check(self, config: str, project: Path, repo: Path) -> dict:
+        _write_text(self.tmp / ".codex" / "config.toml", config)
+        checks = self.doctor._check_codex_memory_and_trust(self.tmp, project, repo)
+        return next(c for c in checks if c["id"] == "codex-hook-trust")
+
+    def test_project_trust_follows_the_platform_case_rule(self):
+        config = (f"[projects.'{self.tmp / 'x' / 'repo'}']\n"
+                  'trust_level = "trusted"\n')
+        for windows in self._case_rules():
+            check = self._trust_check(config, self.tmp / "x" / "Repo", self.tmp)
+            self.assertEqual(check["status"], "pass" if windows else "warn", check)
+            same = self._trust_check(config, self.tmp / "x" / "repo", self.tmp)
+            self.assertEqual(same["status"], "pass", same)
+
+    def test_hook_state_counts_whole_paths_only(self):
+        base = self.tmp / "x"
+        repo = base / "repo"
+        hooks = Path("hooks") / "hooks.codex.json"
+        keys = [
+            f"{repo / hooks}:pre_tool_use:0:0",
+            f"{repo}:session_start:0:0",
+            f"{base / 'repo2' / hooks}:pre_tool_use:0:0",
+            f"{base / 'Repo' / hooks}:pre_tool_use:0:0",
+            "zmem@mk:hooks/hooks.codex.json:pre_tool_use:0:0",
+        ]
+        config = "".join(f"[hooks.state.'{k}']\ntrusted_hash = 'x'\n" for k in keys)
+        repo.mkdir(parents=True)
+        # A plugin source is not a path, even when doctor runs inside the repo.
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(repo)
+        for windows in self._case_rules():
+            check = self._trust_check(config, repo, repo)
+            self.assertEqual(check["details"]["approved_hook_entries"],
+                             3 if windows else 2, check)
 
 
 if __name__ == "__main__":

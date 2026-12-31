@@ -23,6 +23,11 @@ PLUGIN_SOURCE = "zmem@zmem:hooks/hooks.codex.json"
 APPROVED = {"trusted_hash": "sha256:abc"}
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_codex_home(monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+
 def _labels(event):
     """(event label, group, handler) for every handler of the shipped file."""
     groups = json.loads(MANIFEST.read_text(encoding="utf-8"))["hooks"][event]
@@ -341,6 +346,162 @@ def test_an_unreadable_plugin_cache_is_not_a_pass(tmp_path, monkeypatch):
     check = _check(tmp_path, _all(OLD_SOURCE), plugins={"zmem@old": ON})
     assert check["status"] == "warn", check
     assert "plugin cache" in check["summary"], check
+
+
+# Issue #764: the Codex home, unreadable files and each plugin's own handlers.
+def _relocate(tmp_path, monkeypatch):
+    """A CODEX_HOME folder, and an empty ~/.codex that must not be read."""
+    home = tmp_path / "home"
+    _home(home, {})
+    elsewhere = tmp_path / "elsewhere"
+    _home(elsewhere, _all(PLUGIN_SOURCE), {"zmem@zmem": ON})
+    codex_home = elsewhere / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    return home, codex_home
+
+
+def test_codex_home_is_read_and_named(tmp_path, monkeypatch):
+    home, codex_home = _relocate(tmp_path, monkeypatch)
+    check = doctor._check_codex_manifest_trust(home, REPO_ROOT)
+    assert check["status"] == "pass", check
+    assert check["details"]["codex_home"] == str(codex_home), check
+    for other in doctor._check_codex_memory_and_trust(home, tmp_path, REPO_ROOT):
+        assert other["details"]["codex_home"] == str(codex_home), other
+        assert other["details"]["config_path"] == str(codex_home / "config.toml")
+
+
+def test_codex_home_covers_the_plugin_cache(tmp_path, monkeypatch):
+    home, codex_home = _relocate(tmp_path, monkeypatch)
+    (codex_home / "plugins" / "cache" / "new" / "zmem" / "1.0.0").mkdir(parents=True)
+    check = doctor._check_codex_manifest_trust(home, REPO_ROOT)
+    assert "zmem@new" in check["summary"], check
+    release = codex_home / "plugins" / "cache" / "personal" / "zmem" / "9.9.9"
+    release.mkdir(parents=True)
+    found = doctor._check_release_directories(home)
+    assert found["details"]["codex_home"] == str(codex_home), found
+    paths = [entry["path"] for entry in found["details"]["offending"]]
+    assert str(release) in paths, found
+
+
+def test_an_empty_codex_home_means_the_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", "")
+    check = _check(tmp_path, _all(PLUGIN_SOURCE))
+    assert check["status"] == "pass", check
+    assert check["details"]["codex_home"] == str(tmp_path / ".codex"), check
+
+
+def _not_toml(path):
+    path.write_text("[features\nmemories = = true\n", encoding="utf-8")
+
+
+def _not_utf8(path):
+    path.write_bytes(b"\xff\xfe[features]\n")
+
+
+def _not_a_file(path):
+    path.mkdir()
+
+
+@pytest.mark.parametrize("damage", [_not_toml, _not_utf8, _not_a_file])
+def test_a_damaged_config_warns_and_is_named(tmp_path, damage):
+    if damage is _not_toml and doctor._tomllib is None:
+        pytest.skip("without tomllib doctor cannot tell that TOML is invalid")
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    damage(config)
+    checks = doctor._check_codex_memory_and_trust(tmp_path, tmp_path, REPO_ROOT)
+    checks.append(doctor._check_codex_manifest_trust(tmp_path, REPO_ROOT))
+    assert [c["id"] for c in checks] == [
+        "codex-native-memory", "codex-hook-trust", "untrusted-hook"]
+    for check in checks:
+        assert check["status"] == "warn", check
+        assert str(config) in check["summary"], check
+
+
+CACHED = "zmem@mk:hooks/hooks.codex.json"
+
+
+def _plugin(tmp_path, content, version="1.0.0", marketplace="mk"):
+    """A cached plugin whose own hooks manifest holds ``content``."""
+    path = (tmp_path / ".codex" / "plugins" / "cache" / marketplace / "zmem"
+            / version / "hooks" / "hooks.codex.json")
+    path.parent.mkdir(parents=True)
+    if content is not None:
+        text = content if isinstance(content, str) else json.dumps(content)
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _shipped():
+    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+
+def _one_more():
+    manifest = _shipped()
+    manifest["hooks"]["PreToolUse"].append(
+        {"hooks": [{"type": "command", "command": "x"}]})
+    return manifest
+
+
+def test_a_handler_that_only_the_cached_plugin_has_needs_approval(tmp_path):
+    _plugin(tmp_path, _one_more())
+    check = _check(tmp_path, _all(CACHED), plugins={"zmem@mk": ON})
+    assert check["status"] == "warn", check
+    assert check["details"]["missing"] == ["pre_tool_use"], check
+    assert "zmem@mk" in check["summary"], check
+    assert check["details"]["missing_by_plugin"] == {
+        "zmem@mk": ["pre_tool_use"]}, check
+    index = len(_shipped()["hooks"]["PreToolUse"])
+    state = {**_all(CACHED), f"{CACHED}:pre_tool_use:{index}:0": APPROVED}
+    assert _check(tmp_path, state, plugins={"zmem@mk": ON})["status"] == "pass"
+
+
+def test_an_event_that_only_the_cached_plugin_registers(tmp_path):
+    handler = {"hooks": [{"type": "command", "command": "x"}]}
+    _plugin(tmp_path, {"hooks": {"PreToolUse": [handler]}})
+    repo = tmp_path / "repo"
+    (repo / "hooks").mkdir(parents=True)
+    (repo / "hooks" / "hooks.codex.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [handler]}}), encoding="utf-8")
+    check = _check(tmp_path, {}, repo, plugins={"zmem@mk": ON})
+    assert check["details"]["registered"] == ["pre_tool_use"], check
+    assert check["details"]["missing"] == ["pre_tool_use"], check
+    state = {f"{CACHED}:pre_tool_use:0:0": APPROVED}
+    assert _check(tmp_path, state, repo, plugins={"zmem@mk": ON})["status"] == "pass"
+
+
+@pytest.mark.parametrize("content", [
+    "{not json", [], {"hooks": []}, {"hooks": {"PreToolUse": "x"}},
+    {"hooks": {"PreToolUse": [{}]}},
+])
+def test_a_malformed_cached_manifest_warns_and_is_named(tmp_path, content):
+    path = _plugin(tmp_path, content)
+    check = _check(tmp_path, _all(CACHED), plugins={"zmem@mk": ON})
+    assert check["status"] == "warn", check
+    assert str(path) in check["summary"], check
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_a_missing_cached_manifest_is_said(tmp_path, cached):
+    if cached:
+        _plugin(tmp_path, None)
+    check = _check(tmp_path, _all(CACHED), plugins={"zmem@mk": ON})
+    assert check["status"] == "pass", check
+    assert "no cached hooks manifest for zmem@mk" in check["summary"], check
+    assert check["details"]["checkout_handlers_for"] == ["zmem@mk"], check
+
+
+@pytest.mark.parametrize("older,active", [
+    ("0.9.0", "0.10.0"),
+    ("1.0.0-rc.1", "1.0.0"),
+    ("1.0.0-rc.2", "1.0.0-rc.10"),
+    ("9.0.0", "local"),
+])
+def test_the_manifest_of_the_version_that_codex_loads(tmp_path, older, active):
+    _plugin(tmp_path, _shipped(), version=older)
+    _plugin(tmp_path, _one_more(), version=active)
+    check = _check(tmp_path, _all(CACHED), plugins={"zmem@mk": ON})
+    assert check["details"]["missing"] == ["pre_tool_use"], check
 
 
 if __name__ == "__main__":
