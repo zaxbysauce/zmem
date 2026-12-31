@@ -6603,6 +6603,8 @@ def main():
     if args.cmd == "add" and args.inspect_spelling is not None:
         if args.inspect_spelling and not re.fullmatch(r"[0-9a-f]{64}", args.inspect_spelling):
             ap.error("add --inspect-spelling takes no value or a lowercase SHA-256")
+        if not args.json:
+            ap.error("add --inspect-spelling requires --json")
         args.include_outcome = True
     if args.cmd == "add" and args.include_outcome and not args.json:
         ap.error("add --include-outcome requires --json")

@@ -337,6 +337,9 @@ def test_no_spelling_action_without_difference_evidence(cli, tmp_path, server_mo
     _, error = cli("add", "--namespace", NS, "--type", "fact", "--content", padded,
                    "--json", "--inspect-spelling", "A" * 64, expected=2, parse=False)
     assert "lowercase SHA-256" in error
+    _, error = cli("add", "--namespace", NS, "--type", "fact", "--content", padded,
+                   "--inspect-spelling", expected=2, parse=False)
+    assert "--inspect-spelling requires --json" in error
 
     # The adapters trim their input. The caller sent the stored bytes.
     put = _sqlite_server(server_module)

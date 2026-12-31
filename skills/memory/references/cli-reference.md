@@ -118,7 +118,8 @@ Fleet writes use the configured hub and its receipt path.
 receipt. `add --json --inspect-spelling` returns version 2 of those details.
 It offers `inspect_keeper` when a normalized-equal fold kept other text than
 the caller sent. An adapter that changes the text before the CLI passes the
-SHA-256 of the text it received as the option value. Neither option works in
+SHA-256 of the text it received as the option value. Without a value, text from
+stdin (`--content -`) is compared after CRLF becomes LF. Neither option works in
 fleet mode. See `docs/FLEET.md` for the fields.
 
 ## Diagnostics

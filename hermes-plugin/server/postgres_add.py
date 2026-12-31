@@ -181,15 +181,18 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
 
     response = {"result": outcome, "id": mid}
     if include_outcome:
-        from storelib.add_outcome import content_digest, describe_add
+        from storelib.add_outcome import describe_add
 
-        spelling = None
+        spelling = {}
         sent = request.get("inspect_spelling")
-        if sent is not None:
-            spelling = (plan["keeper"] is not None
-                        and content_digest(plan["keeper"]["content"]) != sent)
+        if sent is not None:  # an older storelib still serves plain outcomes
+            from storelib.add_outcome import content_digest
+
+            spelling["spelling_differs"] = (
+                plan["keeper"] is not None
+                and content_digest(plan["keeper"]["content"]) != sent)
         response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"],
-                                     spelling_differs=spelling))
+                                     **spelling))
     if warnings:
         response["warnings"] = warnings
     return authority._fetch_json(conn, deadline,
