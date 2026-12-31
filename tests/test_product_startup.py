@@ -149,22 +149,25 @@ class _Hub:
         self.write_map(scopes)
         assert self.server.token_verifier._map.force_reload()
 
-    async def call(self, caller, mid, children, **arguments):
+    async def call(self, caller, mid, children, tool="get_memory", **arguments):
+        if mid is not None:
+            arguments["id"] = mid
         context = sys.modules["mcp.server.auth.middleware.auth_context"]
         with mock.patch.object(context, "get_access_token",
                                lambda: SimpleNamespace(client_id=caller)), \
                 mock.patch("subprocess.Popen", children.popen()):
-            return await self.server.tools["get_memory"](id=mid, **arguments)
+            return await self.server.tools[tool](**arguments)
 
     def get(self, caller, mid, children=None, **arguments):
         children = children or _Children()
         return asyncio.run(self.call(caller, mid, children, **arguments)), children
 
     @contextlib.contextmanager
-    def canned_store(self, reply="", error="", code=0, hold=False):
+    def canned_store(self, reply="", error="", code=0, hold=False, linger=False):
         """Replace store.py by a script with a fixed answer.
 
         With ``hold`` the script answers only after the file ``go`` exists.
+        With ``linger`` it answers, makes the file ``printed`` and stays.
         """
         folder = Path(tempfile.mkdtemp(prefix="canned-", dir=self.folder))
         (folder / "reply").write_text(reply, encoding="utf-8")
@@ -177,6 +180,9 @@ class _Hub:
             "while time.monotonic() < end and not (here / 'go').exists():\n"
             "    time.sleep(0.02)\n"
             "sys.stdout.buffer.write((here / 'reply').read_bytes())\n"
+            "sys.stdout.buffer.flush()\n"
+            "(here / 'printed').touch()\n"
+            f"time.sleep({WAIT_S if linger else 0})\n"
             "sys.stderr.buffer.write((here / 'error').read_bytes())\n"
             f"sys.exit({code})\n", encoding="utf-8")
         with mock.patch.object(self.module, "_resolve_store_py",
@@ -472,9 +478,72 @@ def _check_cancelled_reads(hub):
     hub.module._read_semaphore = None
     with hub.canned_store(json.dumps(row), hold=True):
         result, children = hub.get("reader", "x", deadline_ms=3000)
-    assert set(result) == {"error"} and "timed out" in result["error"], result
+    assert set(result) == {"error", "deadline_ms", "detail"}, result
+    assert result["error"] == "deadline_exceeded", result
+    assert "timed out" in result["detail"], result
     assert len(children.started) == 1
     assert children.started[0].returncode not in (None, 0)
+
+
+def test_error_text():
+    """The error of a failed store process holds no row that it printed."""
+    with _hub() as hub:
+        foreign = _add("[zmem] " + FOREIGN_TEXT, FOREIGN)
+        row = json.dumps(_shown(foreign), indent=2)
+        calls = {
+            "get_memory": {}, "supersede": {}, "invalidate": {"reason": "old"},
+            "update": {"content": "new text"},
+            "recall": {"query": "relay", "namespace": OWN},
+            "search": {"query": "relay", "namespace": OWN},
+            "recent": {"namespace": OWN}, "list_memories": {"namespace": OWN}}
+        leaks = []
+
+        def ask(tool, caller, **more):
+            mid = "x" if tool in ("get_memory", "supersede", "invalidate",
+                                  "update") else None
+            children = _Children()
+            result = asyncio.run(hub.call(
+                caller, mid, children, tool=tool, **calls[tool], **more))
+            assert "error" in result and len(children.started) == 1, (tool, result)
+            shown = json.dumps(result)
+            if any(part in shown for part in (foreign, FOREIGN, FOREIGN_TEXT)):
+                leaks.append((tool, caller, sorted(more), shown[:120]))
+            return result
+
+        for reply in (row, "[zmem] " + FOREIGN_TEXT):
+            with hub.canned_store(reply, code=1):
+                for tool in calls:
+                    for caller in ("reader", "operator"):
+                        result = ask(tool, caller)
+                        if not leaks:
+                            assert result["error"] == (
+                                "store command failed (no diagnostic)"), result
+        for tool in ("get_memory", "supersede", "invalidate", "update", "recall"):
+            with hub.canned_store(row, linger=True) as folder:
+                result = ask(tool, "reader", deadline_ms=5000)
+                assert (folder / "printed").exists(), "killed before it printed"
+                if not leaks:
+                    assert result["error"] == "deadline_exceeded", result
+        # The time limit of the hub itself has no deadline mark.
+        with hub.canned_store(row, linger=True) as folder, \
+                mock.patch.object(hub.module, "_STORE_TIMEOUT_S", 5):
+            ask("get_memory", "reader")
+            assert (folder / "printed").exists(), "killed before it printed"
+        with hub.canned_store("[zmem] " + FOREIGN_TEXT, linger=True):
+            ask("get_memory", "reader", deadline_ms=5000)
+        assert not leaks, "\n".join(map(str, leaks))
+
+        # A killed write still names the change that it reported.
+        with hub.canned_store("[zmem] superseded x\n", linger=True):
+            result = ask("supersede", "operator", deadline_ms=5000)
+        assert "[zmem] superseded x" in result["detail"], result
+        # knowledge --json reports its failure as an object on stdout.
+        with hub.canned_store('{"ok": false, "error": "store unavailable: busy"}',
+                              code=2):
+            result = asyncio.run(hub.call(
+                "reader", None, _Children(), tool="knowledge_pointer",
+                target="notes", key="run/a", namespace=OWN))
+        assert "store unavailable: busy" in result["error"], result
 
 
 _PURE_READ = """
@@ -502,13 +571,82 @@ def _pure_read(mid, env):
         env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
 
 
+def _pure_env(folder):
+    """A store in ``folder``; its private copies go to a folder beside it."""
+    scratch = folder.with_name(folder.name + "-tmp")
+    scratch.mkdir()
+    return {**fake_mcp_hub.strip_zmem_env(os.environ),
+            "ZMEM_STORE": str(folder / "store.sqlite"), "ZMEM_DATA": str(folder),
+            "ZMEM_MODELS_DIR": str(folder / "missing-models"),
+            "ZMEM_MODEL_AUTODOWNLOAD": "0", "TMPDIR": str(scratch),
+            "TMP": str(scratch), "TEMP": str(scratch)}
+
+
+def _files(folder):
+    """Each path below ``folder``, with the bytes of all but the -shm file."""
+    return {path.relative_to(folder).as_posix(): (
+        path.read_bytes() if path.is_file() and not path.name.endswith("-shm")
+        else None) for path in folder.rglob("*")}
+
+
+def test_pure_read_leaves_no_file():
+    """The pure read adds, changes and leaves no file beside the store."""
+    folder = Path(tempfile.mkdtemp(prefix="quiet-", dir=_SCRATCH))
+    env = _pure_env(folder)
+    store, scratch = Path(env["ZMEM_STORE"]), Path(env["TMPDIR"])
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("Relay fourteen feeds the spare pump", OWN)
+        with contextlib.closing(sqlite3.connect(store)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert store.read_bytes()[18:20] == b"\x02\x02", "not a WAL store"
+        before = _files(folder)
+        assert not [name for name in before if name.endswith(("-wal", "-shm"))]
+        done = _pure_read(mid, env)
+        assert done.returncode == 0, done.stderr[-800:]
+        assert sorted(_files(folder)) == sorted(before), "quiet WAL store"
+        assert _files(folder) == before
+        assert not list(scratch.iterdir()), "a copy of the store is left"
+
+        # A writer that is still open keeps its commit in the -wal file.
+        with contextlib.closing(sqlite3.connect(store)) as conn:
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("UPDATE memory SET content='in the log' WHERE id=?", (mid,))
+            conn.commit()
+            before = _files(folder)
+            assert before["store.sqlite-wal"], "the store has no residue"
+            done = _pure_read(mid, env)
+            assert done.returncode == 0, done.stderr[-800:]
+            assert json.loads(done.stdout)["found"]["content"] == "in the log"
+            assert _files(folder) == before
+        assert not list(scratch.iterdir()), "a copy of the store is left"
+
+
+def test_pure_read_refuses():
+    """A store that is not migrated or not local gives RuntimeError."""
+    folder = Path(tempfile.mkdtemp(prefix="stamp-", dir=_SCRATCH))
+    env = _pure_env(folder)
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("Relay fifteen feeds the old pump", OWN)
+        assert _pure_read(mid, env).returncode == 0
+        synced = {key: value for key, value in env.items()
+                  if key.upper() != "ONEDRIVE"}
+        away = _pure_read(mid, {**synced, "OneDrive": str(folder)})
+        assert away.returncode and b"RuntimeError: zmem: refusing" in away.stderr, (
+            away.stderr[-800:])
+        for change in ("UPDATE meta SET value=CAST(value AS INTEGER) - 1 "
+                       "WHERE key='schema_version'",
+                       "DELETE FROM meta WHERE key='schema_version'"):
+            with contextlib.closing(sqlite3.connect(env["ZMEM_STORE"])) as conn, conn:
+                assert conn.execute(change).rowcount == 1
+            done = _pure_read(mid, env)
+            assert done.returncode and b"RuntimeError: store schema" in done.stderr, (
+                change, done.stdout, done.stderr[-800:])
+
+
 def test_pure_read():
     """The version 1 pure read for #634: same record, no store or fleet effect."""
     folder = Path(tempfile.mkdtemp(prefix="pure-", dir=_SCRATCH))
-    env = {**fake_mcp_hub.strip_zmem_env(os.environ),
-           "ZMEM_STORE": str(folder / "store.sqlite"), "ZMEM_DATA": str(folder),
-           "ZMEM_MODELS_DIR": str(folder / "missing-models"),
-           "ZMEM_MODEL_AUTODOWNLOAD": "0"}
+    env = _pure_env(folder)
     remote = {**env, "ZMEM_REMOTE_URL": "http://hub.invalid/mcp"}
 
     absent = _pure_read("x", env)
@@ -540,6 +678,10 @@ def test_pure_read():
         assert contents() == before
         assert _shown(stray)["namespace"] == "user:global"
         assert contents() != before, "the control command changed nothing"
+
+        # Like get, it shows history: the caller decides what it releases.
+        _cli("supersede", "--id", mid, "--reason", "rebuilt")
+        assert json.loads(_pure_read(mid, env).stdout)["found"] == _shown(mid)
 
 
 if __name__ == "__main__":
