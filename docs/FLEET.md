@@ -451,7 +451,7 @@ Disclosed divergences from the local path (all deliberate):
   name can have that shape too, and is refused as well:
   - `sk-` and 20 or more letters, digits, `-` or `_`;
   - `glpat-` and 20 or more of these, with a digit
-    (`glpat-rotation-service-v2`);
+    (`glpat-rotation-service-2026`);
   - `xapp-<number>-` and 40 or more letters, digits or `-`, and `pypi-` and 50 or
     more letters, digits, `-` or `_`;
   - `xoxb-` and 10 or more, `github_pat_`, `ya29.` or `ATATT3x` and 20 or more;
@@ -461,11 +461,11 @@ Disclosed divergences from the local path (all deliberate):
 
   No setting makes an exception, because the two look the same. The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session
-  and sets `lastCaptureResult`. The way out is
-  another name (memories under the old one move with `rekey-namespace --from
-  <old> --to <new>` on the hub): `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
-  git remote or folder name for the hook, which does not read a
-  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
+  and sets `lastCaptureResult`. The way out is another name (memories under the
+  old one move with `rekey-namespace --from <old> --to <new>` on the hub):
+  `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the git remote
+  or folder name for the hook, which does not read a `ZMEM_NAMESPACE` that you
+  set. `capture-failure` and `convention-capture`
   keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps
