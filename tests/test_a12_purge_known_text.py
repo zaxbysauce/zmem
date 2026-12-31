@@ -104,17 +104,71 @@ def test_a_word_of_an_unrelated_old_row_is_a_warning():
 
 # -- what may be recorded ----------------------------------------------------
 
-def test_a_run_that_warns_leaves_no_record():
+def _shared_word(box):
+    """A memory to purge, and a kept one that has one of its words."""
+    target = box.add(TARGET)
+    kept = box.add("a kept note that also says quibbleflux")
+    return target, kept
+
+
+def _is_quoted(box, mid, path=None):
+    (stamp,) = _stamps(box, mid, path)
+    assert " quoted " in stamp and "verified" not in stamp, stamp
+
+
+def _warns_again(result):
+    assert result.returncode == 0, (result.returncode, result.stderr)
+    assert "WARNING" in result.stdout, result.stdout
+    assert "earlier search" in result.stdout, result.stdout
+
+
+def test_a_retry_repeats_the_warning_of_the_first_run():
     with purge_store() as box:
-        target = box.add(TARGET)
-        box.add("a kept note that also says quibbleflux")
+        target, _ = _shared_word(box)
         snapshot = box.backup("store-1.sqlite")
         result = box.purge(target, extra=_scrub(box))
         assert result.returncode == 0, result.stderr
         assert "still quotes" in result.stdout, result.stdout
         for path in (box.store, snapshot):
-            assert "verified" not in _stamps(box, target, path)[0]
-        _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+            _is_quoted(box, target, path)
+        for _ in range(2):
+            _warns_again(box.purge(target, extra=_scrub(box)))
+        _warns_again(box.purge(target))
+        report = json.loads(box.purge(target, extra=["--json"]).stdout)
+        assert report["retry_ids_quoted"] == [target], report
+        assert report["retry_ids_without_record"] == [], report
+
+
+def test_a_new_backup_copies_the_quoted_record():
+    with purge_store() as box:
+        target, _ = _shared_word(box)
+        assert box.purge(target).returncode == 0
+        box.backup("store-1.sqlite")
+        _warns_again(box.purge(target, extra=_scrub(box)))
+
+
+def test_a_quoted_record_does_not_clear_a_known_text():
+    with purge_store() as box:
+        target, kept = _shared_word(box)
+        box.backup("store-1.sqlite")  # keeps the row
+        assert box.purge(target).returncode == 0
+        _is_quoted(box, target)
+        box.share_evidence(EVIDENCE, TARGET, kept)  # the text comes again
+        box.backup("store-2.sqlite")
+        _holds_text(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
+        _unproven(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
+
+
+def test_a_later_warning_changes_a_clean_record():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.backup("store-1.sqlite")  # keeps the row
+        assert box.purge(target).returncode == 0
+        box.add("a kept note that also says quibbleflux")
+        newer = box.backup("store-2.sqlite")
+        assert box.purge(target, extra=_scrub(box)).returncode == 0
+        _is_quoted(box, target, newer)
+        _warns_again(box.purge(target, extra=_scrub(box)))
 
 
 def test_a_cut_excerpt_does_not_hide_the_words_of_its_memory():
