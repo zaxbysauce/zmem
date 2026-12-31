@@ -2835,7 +2835,8 @@ What one purge does:
 - deletes evidence rows and entity/alias rows the purge orphaned (evidence that
   a surviving memory still cites is kept; a link of an episode alone does not
   keep it, because the excerpt can quote the purged text). Evidence that only
-  a deleted episode summary cites goes too;
+  a deleted episode summary cites goes too. A summary that is also a member
+  of its episode is an ordinary memory and is never deleted for another one;
 - **rewrites, deletes, or refuses** derived copies that carry the text:
   consolidation keepers (the `\n\n--- merged from <id> ---\n` block
   is stripped and entities re-linked), belief heads (rebuilt from surviving
@@ -2855,7 +2856,11 @@ What one purge does:
   **byte-verifies** the result: a case-insensitive scan of `store.sqlite` and
   `-wal` must find no copy of the purged content. Exit **5** means the text
   still lives somewhere outside the memory rows (the message names the
-  needle): typically an evidence row no memory references — the rescan that
+  needle). An entity card that cites a purged memory quotes it: the message
+  then says to run `purge --id <card id>` (`entity-card refresh` keeps the old
+  card as history). Name the memory and its card in one command to avoid this.
+  Otherwise the place is typically an evidence row no memory
+  references — the rescan that
   owns those is issue #181;
 - scrubs the ids (and any needle-bearing entry) from the `<data>/ops/*.ledger`
   delivery ledgers **and the issue-#252 JSONL segments
@@ -2892,15 +2897,22 @@ What one purge does:
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
   code is that of the first one. A later `purge --id` for the deny-listed id
-  repeats the cleanup phases. A search that finds no residue is recorded in
-  `purged_at` as `verified`, in the store and in each snapshot. A retry calls a
-  snapshot without the row clean only with that record, or after a search for
-  the text that another snapshot still has. Without both it compacts the file,
-  says NOT verified and exits **6**. Running it again gives the same result:
-  check that file yourself or delete it. This is also so for a snapshot that
-  an older version scrubbed, and for one without a `purged_id` table. The live
-  store is different: its retry still exits 0 and says that it was not
-  searched. A retry removes a derived episode summary that the run removed,
+  repeats the cleanup phases. With `--scrub-backups`, a run that has a text
+  for a purged id searches every snapshot for it, also a snapshot without the
+  row. The text can come from the live store or from another snapshot, and the
+  output of a retry says so, because it can be an older one. `purged_at` gets
+  the word `verified` when the run had the row in that store or snapshot, found
+  no residue and printed no "still quotes" WARNING. A run with residue or such
+  a WARNING removes the word. A retry that has no text calls a snapshot without
+  the row clean only with that word. Without it, the retry compacts the file,
+  says NOT verified and exits **6**. No purge command can change that result.
+  A new backup copies the deny-list and can get it too, and deleting a backup
+  does not change that: check the files yourself. This is also so after a purge
+  by an older version, after a run with residue or a WARNING, and for a
+  snapshot without a `purged_id` table. The live store is different: its retry
+  does not search it, exits 0, and prints a WARNING (JSON field
+  `retry_ids_without_record`) when the live entry has no `verified`. A
+  retry removes a derived episode summary that the run removed,
   and not the older versions of that summary. In snapshots it also covers the older versions
   that the same run removed. An entry that holds only a time (an older client)
   or cannot be read belongs to no run: name each such id with `--id`. With
