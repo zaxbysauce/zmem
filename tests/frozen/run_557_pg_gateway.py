@@ -11,6 +11,7 @@ import runpy
 import secrets
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -302,6 +303,78 @@ async def sample_concurrent_writers(connection, instance, metadata, collect_samp
     print(json.dumps({"passive_samples_overlapping_writes": overlapping, "writers": len(results),
                       "committed_writes": len(receipts)}), flush=True)
     return receipts
+
+
+def check_cutover(owner, fixture, database):
+    """Issue #631: the real command reads this authority and a copy of it."""
+    scratch = Path(fixture["scratch"])
+    secret = secrets.token_urlsafe(32)
+    owner.execute(sql.SQL("CREATE ROLE zmem_cutover_reader LOGIN NOSUPERUSER PASSWORD {}").format(
+        sql.Literal(secret)))
+    owner.execute("GRANT pg_read_all_data TO zmem_cutover_reader")
+    owner.execute("UPDATE zmem_passive.reservation SET expires_at = now() WHERE expires_at > now()")
+    services = scratch / "cutover-services.conf"
+    services.write_text("".join(
+        f"[{name}]\nhost=127.0.0.1\nport={fixture['port']}\ndbname={dbname}\n"
+        f"user=zmem_cutover_reader\npassword={secret}\nsslrootcert={fixture['ca']}\n"
+        for name, dbname in (("source", database), ("copy", "zmem_cutover_copy"))
+    ), encoding="utf-8")
+    services.chmod(0o600)
+    manifest = scratch / "cutover-manifest.json"
+    environment = {**os.environ, "PGSERVICEFILE": str(services),
+                   "ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO": "service=source",
+                   "ZMEM_MCP_POSTGRES_WRITER_CONNINFO": "service=source"}
+
+    def cutover(*argv):
+        done = subprocess.run(
+            [sys.executable, str(ROOT / "skills/memory/scripts/store.py"), "cutover", *argv],
+            env=environment, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        assert done.returncode in (0, 1), (done.returncode, done.stderr)
+        assert secret not in done.stdout + done.stderr
+        report = json.loads(done.stdout)
+        return report, {item["condition"] for item in report["decision"]["blocking"]}
+
+    records = owner.execute("SELECT count(*) FROM zmem_passive.memory").fetchone()[0]
+    cut = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    plan, blocked = cutover("plan", "--source", "pg-service:source", "--manifest-out", str(manifest))
+    assert blocked == set() and plan["manifest_written"] is True, plan
+    assert plan["source"]["records"] == records > 1, plan
+    assert all(step["state"] in ("found", "manual") for step in plan["steps"]
+               if not step["optional"]), plan["steps"]
+
+    def compare(name):
+        return cutover("compare", "--manifest", str(manifest),
+                       "--candidate", f"pg-service:{name}", "--cut", cut)
+
+    assert compare("source")[1] == {"candidate_is_the_source"}
+    owner.execute(sql.SQL("CREATE DATABASE zmem_cutover_copy TEMPLATE {}").format(sql.Identifier(database)))
+    try:
+        report, blocked = compare("copy")
+        assert blocked == set() and report["candidate"]["records"] == records, report
+        with connect_postgres(
+            host="127.0.0.1", port=fixture["port"], dbname="zmem_cutover_copy", user=owner.info.user,
+            password=owner.info.password, sslmode="verify-full", sslrootcert=fixture["ca"],
+        ) as copy:
+            pair = [row[0] for row in copy.execute(
+                "SELECT min(id::text) FROM zmem_passive.memory GROUP BY content "
+                "ORDER BY min(projection->>'ingestion_ts'), 1 LIMIT 2")]
+            copy.execute("UPDATE zmem_passive.memory m SET content = o.content FROM zmem_passive.memory o "
+                         "WHERE m.id = ANY(%s::uuid[]) AND o.id = ANY(%s::uuid[]) AND m.id <> o.id", (pair, pair))
+            copy.execute("DELETE FROM zmem_passive.write_receipt WHERE principal_id = %s AND operation_id = %s",
+                         (PRINCIPAL, UUID(int=1)))
+            copy.execute("REVOKE EXECUTE ON FUNCTION zmem_passive.set_grant_v1(text, text[], boolean) "
+                         "FROM zmem_passive_grant_admin")
+        report, blocked = compare("copy")
+        assert blocked == {"unexpected_differences", "capabilities_differ"}, report
+        unexpected = report["unexpected"]
+        assert report["candidate"]["records"] == records
+        assert unexpected["identity"]["ids"] == sorted(pair), unexpected
+        assert unexpected["pending_work"]["total"] == 1, unexpected
+        assert unexpected["capabilities"]["names"] == ["routine:set_grant_v1"], unexpected
+        assert not any(unexpected[kind]["total"] for kind in ("missing", "extra", "lineage", "credits"))
+    finally:
+        owner.execute("DROP DATABASE IF EXISTS zmem_cutover_copy WITH (FORCE)")
+    print("PASS_POSTGRES_CUTOVER_PREVIEW_AND_COMPARE", flush=True)
 
 
 def run(owner, fixture):
@@ -938,4 +1011,5 @@ def run(owner, fixture):
             writer.close()
     finally:
         reader.close()
+    check_cutover(owner, fixture, database)
     print("PASS_POSTGRES_MCP_HTTP_GATEWAY", flush=True)

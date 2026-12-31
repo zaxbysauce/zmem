@@ -793,8 +793,8 @@ subcommand into four bands — no split-brain local store on a remote box:
   `init`) plus every other memory-table surface (`evidence`, `backup`,
   `operation-feedback` — its caller ignores the rc, a disclosed
   telemetry gap — `apply-ops`, `prefetch`, `hermes-convention`,
-  `hermes-context --action ack-failure`, exports, entity/episode tools,
-  …). The broker-fallback family (launcher cannot route to the broker →
+  `hermes-context --action ack-failure`, `cutover`, exports, entity/episode
+  tools, …). The broker-fallback family (launcher cannot route to the broker →
   local hook bodies run under remote mode) fails OPEN on the refusal:
   empty envelope, no store creation — strictly better than base, which
   created a local store on those paths.
@@ -1271,12 +1271,12 @@ returns request content or executes capture, embedding, or write replay.
 **Rollout, rollback, and re-enable**
 
 For a rolling deployment, upgrade all gateways that use the writer role
-before applying optional migration 7. After the grant is in place, restart each
+before applying the optional `postgres_passive_capture_outcome_v1.sql`. After the grant is in place, restart each
 compatible gateway and verify that `hello` advertises `capture_outcome_v1` before
 routing opted-in captures to it. An older schema remains supported without
 receipt lookup.
 
-To return to a gateway that predates migration 7:
+To return to a gateway that predates that migration:
 
 1. Stop routing new opted-in `add` requests to every compatible gateway.
    Let in-flight captures settle and resolve outstanding handles while the
@@ -1341,8 +1341,8 @@ SQLite hubs are selected when the two PostgreSQL connection settings are absent.
 
 ### Check stored embedding coverage on PostgreSQL
 
-Upgrade all gateways that use `zmem_passive_runtime` before applying migration
-8. Older gateways reject unexpected routine privileges. After applying the
+Upgrade all gateways that use `zmem_passive_runtime` before applying
+`postgres_embedding_census_v1.sql`. Older gateways reject unexpected routine privileges. After applying the
 migration, restart the gateways and check that `hello` advertises
 `embedding_census_v1`. To roll back to an older gateway, first take the
 compatible gateways out of service and revoke `EXECUTE` on
@@ -1379,6 +1379,68 @@ identity verification (`sslmode=verify-full`) for each endpoint. Restart any
 gateway whose census pool retains a standby connection. The tool checks primary
 status when reading and revalidating. The deployment owns fencing and recovery
 guarantees.
+
+### Preview a cutover and compare a restore
+
+`store.py cutover` gives read-only advice. It never switches, migrates,
+imports, deploys, or approves. SQLite stays the default backend. Run it on the
+host of the hub. In remote mode it is refused.
+
+```sh
+python skills/memory/scripts/store.py cutover plan --source <store.sqlite> --target pg-service:<name>
+python skills/memory/scripts/store.py cutover plan --source pg-service:<name> --manifest-out <new-file>
+python skills/memory/scripts/store.py cutover compare --manifest <file> --candidate pg-service:<name> --cut <YYYY-MM-DDTHH:MM:SSZ>
+```
+
+An input is a SQLite store file or `pg-service:NAME`, a libpq service in your
+service file. A connection string is refused, so no password reaches the
+command line. A PostgreSQL input needs the `psycopg` driver and a separate login
+that can read all of `zmem_passive`, for example a member of
+`pg_read_all_data`. Do not use the hub logins and do not give them more rights.
+The connection is read-only and requires `sslmode=verify-full` on TCP.
+
+`plan` lists the steps in order, the state of each step (`found`, `missing`,
+`unknown`, or `manual`), the conversions that do not exist, the queued work, and
+the way back. `active_backend` comes from the two PostgreSQL connection settings
+in the environment of this command. It does not prove what a running hub uses:
+check `hello` for that. There is no import from SQLite to PostgreSQL, so a
+SQLite source with records is always blocked. `found` for a migration means that
+its function exists. The hub makes the full check when it starts.
+
+To compare a restore:
+
+1. Stop the writers and let the queues drain.
+2. Choose the cut: a UTC time after the last write.
+3. Write the manifest of the source with `plan --manifest-out`. Read
+   `manifest_written` in the report. The exit code can be 1 for other reasons.
+4. Make the backup and restore it to a separate place.
+5. Run `compare` within 24 hours.
+
+The manifest holds record IDs, times, and digests, but no memory text. Keep it
+private: a digest can confirm a guess of a short text. It is not signed.
+
+`compare` works by ID, so two records that exchanged their IDs are found when
+all totals are equal. `unexpected` lists differences from before the cut.
+`uncertain` lists differences that a stored time puts at or after the cut, and
+the queued work of the source. `missing` under `unexpected` is confirmed loss.
+Edits that store no time of their own, such as a tag change, count as
+unexpected. `lineage` covers successors, links, entities, evidence, and
+episodes. `credits` covers use counts, feedback, trust, tags, and expiry.
+`pending_work` covers the receipts that settle retried operations. Each list
+shows at most 20 IDs, with the total. An ID that is not a UUID is shown as a
+digest, because an imported ID can be any text.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | `ready`: nothing that was checked blocks the operator. It is advice, not approval. |
+| 1 | `blocked`: `decision.blocking` names each condition. |
+| 2 | Invalid input, or refused in remote mode. There is no report. |
+
+A comparison is blocked when it is incomplete, when backend, schema, authority,
+or grants do not fit, when the manifest is older than the cut or than 24 hours,
+when the candidate is the source itself, and when differences or uncertain work
+remain. A dump or restore of a drained store does not prove active failover.
+`not_checked` in the report names what the command does not examine.
 
 ## Correcting a memory safely
 
