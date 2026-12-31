@@ -3191,10 +3191,14 @@ PURGED_MEMORY = " memory"
 PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
 PURGED_EVIDENCE = " evidence"
 PURGED_SUMMARY = " summary"
+# The record of a search, at most one. VERIFIED: no residue. QUOTED: no
+# residue, but kept rows shared words. It is its own word, so that a reader
+# that only knows VERIFIED does not read a clean record.
 PURGED_VERIFIED = " verified"
+PURGED_QUOTED = " quoted"
 _PURGED_STAMP_RE = re.compile(
     r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
-    r"(?:( evidence)|( memory| flagged)( summary)?( verified)? ([0-9a-f]{16}))?")
+    r"(?:( evidence)|( memory| flagged)( summary)?( verified| quoted)? ([0-9a-f]{16}))?")
 
 
 class PurgedStamp(NamedTuple):
@@ -3204,7 +3208,7 @@ class PurgedStamp(NamedTuple):
     kind: str = ""  # PURGED_MEMORY, PURGED_FLAGGED or PURGED_EVIDENCE
     key: str = ""  # the hash of the namespace
     summary: bool = False
-    verified: bool = False
+    record: str = ""  # PURGED_VERIFIED or PURGED_QUOTED
 
 
 def format_purged_at(stamp: PurgedStamp) -> str:
@@ -3212,7 +3216,7 @@ def format_purged_at(stamp: PurgedStamp) -> str:
     return "".join((
         stamp.time, stamp.kind,
         PURGED_SUMMARY if stamp.summary else "",
-        PURGED_VERIFIED if stamp.verified else "",
+        stamp.record,
         " " + stamp.key if stamp.key else ""))
 
 
@@ -3223,9 +3227,9 @@ def parse_purged_at(value: object) -> PurgedStamp:
     found = isinstance(value, str) and _PURGED_STAMP_RE.fullmatch(value)
     if not found:
         return PurgedStamp()
-    time_, evidence, memory, summary, verified, key = found.groups()
+    time_, evidence, memory, summary, record, key = found.groups()
     return PurgedStamp(time_, evidence or memory or "", key or "",
-                       bool(summary), bool(verified))
+                       bool(summary), record or "")
 
 
 def read_purged(conn: sqlite3.Connection, where: str = "",

@@ -2901,17 +2901,21 @@ What one purge does:
   for a purged id searches every snapshot for it, also a snapshot without the
   row. The text can come from the live store or from another snapshot, and the
   output of a retry says so, because it can be an older one. `purged_at` gets
-  the word `verified` when the run had the row in that store or snapshot, found
-  no residue and printed no "still quotes" WARNING. A run with residue or such
-  a WARNING removes the word. A retry that has no text calls a snapshot without
-  the row clean only with that word. Without it, the retry compacts the file,
-  says NOT verified and exits **6**. No purge command can change that result.
-  A new backup copies the deny-list and can get it too, and deleting a backup
+  a record when the run had the row in that store or snapshot and found no
+  residue: `verified`, or `quoted` when it printed a "still quotes" WARNING. A
+  run with residue removes the record. A retry that has no text calls a
+  snapshot without the row clean only with a record, and with `quoted` it
+  repeats the WARNING that kept rows share words with the deleted memory.
+  Without a record, the retry compacts the file, says NOT verified and exits
+  **6**. No purge command can change that result. A new backup copies the
+  deny-list entry, so it can get that result too, and deleting a backup
   does not change that: check the files yourself. This is also so after a purge
-  by an older version, after a run with residue or a WARNING, and for a
-  snapshot without a `purged_id` table. The live store is different: its retry
+  by an older version, after a run with residue, and for a snapshot without a
+  `purged_id` table. The live store is different: its retry
   does not search it, exits 0, and prints a WARNING (JSON field
-  `retry_ids_without_record`) when the live entry has no `verified`. A
+  `retry_ids_without_record`) when the live entry has no record. It repeats the
+  `quoted` WARNING too (JSON field `retry_ids_quoted`). A version before this
+  one has no records: it reads such an entry as any other and blocks the id. A
   retry removes a derived episode summary that the run removed,
   and not the older versions of that summary. In snapshots it also covers the older versions
   that the same run removed. An entry that holds only a time (an older client)
