@@ -351,13 +351,14 @@ def _hub_name_error(namespace: str) -> str | None:
     """Why a write tool must not send this namespace to the hub, or None.
 
     The hub refuses a name that holds a credential, but the name is then in
-    the request (issue #758). Without redaction.py nothing is sent.
+    the request (issue #758). Without that check nothing is sent.
     """
     try:
         refused = _hermes_redaction_module().namespace_has_credential(namespace)
     except Exception:
-        return ("namespace_check_unavailable: redaction.py did not load; "
-                "check ZMEM_HOME")
+        return ("namespace_check_unavailable: the zmem checkout has no "
+                "redaction.py that loads, or it is too old; set ZMEM_HOME or "
+                "update the checkout")
     return ("namespace_secret_like: the namespace holds a credential"
             if refused else None)
 
