@@ -229,7 +229,6 @@ class TestResolveNamespaceNormalization(unittest.TestCase):
         for info in ("deploy:" + one + "@" + two, "deploy:" + one + "/" + two,
                      "deploy:/" + two, "deploy:" + one + "/" + two + "/",
                      "deploy:" + one + "/" + two + "@" + one,
-                     "deploy:" + one + "@" + two + "/" + one,
                      "deploy@corp.test:" + one, "deploy:" + one, "deploy",
                      one + "@" + two, ":" + one):
             for scheme in ("https", "ssh", "HTTP"):

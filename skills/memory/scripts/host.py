@@ -450,6 +450,26 @@ def _get_git_remote_url(project_dir: Path) -> str | None:
     return _get_git_remote_status(project_dir)[0]
 
 
+def _without_user_info(rest: str) -> str:
+    """The part of a URL after "://", without "user:password@".
+
+    A password can hold a raw "@" or "/" (issue #758). The user info ends at
+    the last "@" before the first "/". Without an "@" there, "name:text" is not
+    a host and its port, so the password goes on after the "/". Any other "@"
+    is in the path (".../@scope/x") and stays.
+    """
+    authority = rest.partition("/")[0]
+    if authority.startswith("["):  # an IPv6 host
+        return rest
+    if "@" in authority:
+        return rest[authority.rindex("@") + 1:]
+    if ":" in authority and not re.fullmatch(r"[^:]*:\d+", authority):
+        ends = list(re.finditer(r"(?<!/)@", rest)) or list(re.finditer("@", rest))
+        if ends:
+            return rest[ends[-1].end():]
+    return rest
+
+
 def _normalize_remote(url: str) -> str:
     """Normalize a git remote URL to a bare `host/org/repo` form, lowercased,
     with any `.git` suffix and trailing slash stripped. Handles both the SSH
@@ -518,7 +538,10 @@ def _normalize_remote(url: str) -> str:
         host, path = m.group(1), m.group(2)
     else:
         # Any scheme://[user@]host/path form (https, ssh, git, http, ...).
-        m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
+        scheme = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", u)
+        if scheme:
+            u = scheme.group(0) + _without_user_info(u[scheme.end():])
+        m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://([^/]+)/(.+)$", u)
         if m2:
             host, path = m2.group(1), m2.group(2)
         else:
