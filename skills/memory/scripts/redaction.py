@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import re
 from urllib.parse import unquote
 
@@ -107,14 +108,19 @@ KEYVALUE_VALUE_SPAN_PATTERN = re.compile(
 # quote has a backslash (issue #758). The closing quote is not required, because
 # a captured text can be cut. A value that is only the marker does not match, so
 # a row that was masked in another way stays visible in recall.
-_JSON_KEY = (r"(?i)(?:api[_-]?key|secret|token|password|passwd|pwd"
-             r"|(?<=[\"_-])pass|private[_-]?key)")
+# The rules start at the quote after the key, because every row is checked at
+# recall: the search then goes from quote to quote.
+_JSON_KEYS = ("apikey", "api[_-]key", "secret", "token", "password", "passwd",
+              "pwd", '["_-]pass', "privatekey", "private[_-]key")
 _NOT_MASKED = r"(?!\[REDACTED_SECRET\](?:[\"\\]|$))"
 _JSON_VALUE_SPAN_PATTERNS = (
-    re.compile(_JSON_KEY + r'"\s*:\s*"' + _NOT_MASKED
+    re.compile('(?i)"(?:' + "|".join('(?<=%s")' % key for key in _JSON_KEYS)
+               + r')\s*:\s*"' + _NOT_MASKED
                + r'(?=(?:[^"\\\r\n]|\\.){8})'
                r'((?:[^"\\\r\n]*+\\.)*+[^"\\\r\n]*+)'),
-    re.compile(_JSON_KEY + r'\\"\s*:\s*\\"' + _NOT_MASKED
+    re.compile(r'(?i)\\"(?:'
+               + "|".join(r'(?<=%s\\")' % key for key in _JSON_KEYS)
+               + r')\s*:\s*\\"' + _NOT_MASKED
                + r'(?=(?:[^"\\\r\n]|\\\\\\?.){8})'
                r'((?:[^"\\\r\n]*+\\\\\\?+.)*+[^"\\\r\n]*+)'))
 
@@ -133,6 +139,8 @@ _TOKEN_SHAPES = (
     r"sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
     r"AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
     r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])",
+)
+_MORE_TOKEN_SHAPES = (
     # Issue #758. The length floors keep ordinary names such as npm_scripts,
     # hf_datasets and xapp-2-frontend, and a glpat- value of only small letters
     # is a name too.
@@ -228,7 +236,7 @@ _AFTER_CODE_VALUE_SPAN_PATTERN = re.compile(
     r"|(?:(?:\x1b|\\x1[bB]|\\u001[bB]|\\033|\\e)\[|\x9b)"
     r"[0-?]{0,32}[ -/]{0,4}[@-~]"
     r"|\\[nrt](?!sk-(?!ant-|proj-)[a-z]+-))"
-    r"((?:" + "|".join(_TOKEN_SHAPES + (
+    r"((?:" + "|".join(_TOKEN_SHAPES + _MORE_TOKEN_SHAPES + (
         r"eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{10,}",
         r"[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._+/~-]{16,}")) + r"))")
 
@@ -268,6 +276,8 @@ SECRET_CREDENTIAL_PATTERNS = [
     # verbatim.
     _BASIC_CREDENTIAL_SCANNER,
     *(re.compile(r"(?<![A-Za-z0-9_])" + shape) for shape in _TOKEN_SHAPES),
+    # One pattern, because every row is checked at recall.
+    re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(_MORE_TOKEN_SHAPES) + ")"),
     _JwtPattern(r"(?<![A-Za-z0-9_])"),
     _AFTER_CODE_VALUE_SPAN_PATTERN,
 ]
@@ -662,13 +672,18 @@ def has_credential_shape(text: str) -> bool:
 # "glpat-" and some words, is an ordinary name, so that body needs a digit
 # (issue #758).
 _NAMESPACE_BEFORE = r"(?<![A-Za-z0-9])"
-_NAMESPACE_PATTERNS = [
-    re.compile(_NAMESPACE_BEFORE + shape.replace(
-        "ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])").replace(
-        "[A-Z0-9])", "[0-9])"), re.IGNORECASE)
-    for shape in _TOKEN_SHAPES
-] + [_JwtPattern(_NAMESPACE_BEFORE, re.IGNORECASE),
-     re.compile(_PEM_BEGIN_RE.pattern, re.IGNORECASE)]
+
+
+@functools.lru_cache(maxsize=None)
+def _namespace_patterns() -> tuple:
+    """Compiled at the first use: most processes check text only."""
+    shapes = "|".join(_TOKEN_SHAPES + _MORE_TOKEN_SHAPES).replace(
+        "ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])").replace("[A-Z0-9])", "[0-9])")
+    return (re.compile(_NAMESPACE_BEFORE + "(?:" + shapes + ")", re.IGNORECASE),
+            _JwtPattern(_NAMESPACE_BEFORE, re.IGNORECASE),
+            re.compile(_PEM_BEGIN_RE.pattern, re.IGNORECASE))
+
+
 # A long token that one "/" splits. Only the shapes without "-" in their body.
 _NAMESPACE_SPLIT_RE = re.compile(
     _NAMESPACE_BEFORE + r"(?:gh[pousr]|npm)_([A-Za-z0-9]{0,64})/([A-Za-z0-9]+)"
@@ -725,8 +740,8 @@ def _mask_split_token(match: "re.Match[str]") -> str:
 
 def _mask_name(name: str) -> str:
     """One reading of a namespace, with each credential replaced."""
-    for pattern in (SECRET_CREDENTIAL_PATTERNS + SECRET_COMMAND_PATTERNS
-                    + SECRET_REFUSAL_PATTERNS + _NAMESPACE_PATTERNS):
+    for pattern in (*SECRET_CREDENTIAL_PATTERNS, *SECRET_COMMAND_PATTERNS,
+                    *SECRET_REFUSAL_PATTERNS, *_namespace_patterns()):
         name = _mask_matches(pattern, name)
     name = _NAMESPACE_SPLIT_RE.sub(_mask_split_token, name)
     chunks, cursor = [], 0
