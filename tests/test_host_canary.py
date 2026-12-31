@@ -1194,7 +1194,7 @@ class CanaryHelperUnitTest(unittest.TestCase):
             "sessions.jsonl": '{"session_id": "fixture"}\n',
             ring: '{"op": "append"}\n',
             "%s.delivery-ended" % ("a" * 32): "1\n",
-            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "staged"}\n',
+            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "m1"}\n',
             "%s.ledger" % ("a" * 32): '{"entries": []}\n',
             "%s.ledger.seg.%s" % ("a" * 32, "e" * 32): "\n",
         }

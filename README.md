@@ -791,7 +791,9 @@ Semantics every consumer should know:
   written after the probe began that reports its injection, or a delivery
   ledger file that is new or changed since the probe began and holds its
   entry. A ledger file that was rewritten counts as changed even when its
-  rows are old, so entries for other rows are ignored. Session registrations,
+  rows are old, so entries for other rows are ignored. Do not run two lanes at
+  the same time on one `--data-dir`: each could deliver the row of the other.
+  Session registrations,
   store-open timing and operation-ring entries are not delivery. A store that
   cannot be seeded is `reason=hermes-seed-failed`.
 - **Derived hook identifiers.** `manifest_hook_ids` (the full
