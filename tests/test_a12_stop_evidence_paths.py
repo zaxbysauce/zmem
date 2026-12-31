@@ -299,6 +299,21 @@ def test_no_secret_shape_gets_past_the_evidence_rules():
         ("sshpass -p ", word, ""), ("--password=", word, ""),
         ("mysql -p", word, ""),
         ("https://user:", word, "@db.example.test"),
+        # Issue #758.
+        ('"password": "', word, '"'), (r'{\"password\": \"', word, r'\"}'),
+        ("\\n", "ghp_" + "a1B2c3D4e5" * 4, ""),
+        ("", "glpat-" + "a1B2c3D4e5" * 2, ""),
+        ("", "npm_" + "a1B2c3D4e5" * 4, ""),
+        ("", "AS" + "IA" + "A1B2C3D4E5F6G7H8", ""),
+        ("", "hf_" + "a1B2c3D4e5" * 4, ""),
+        ("", "sk_" + "live_" + "a1B2c3D4e5" * 3, ""),
+        ("", "xapp-1-A1B2C3D4E5-1234567890123-" + "a1B2c3D4e5" * 4, ""),
+        ("", "SG." + "a1B2c3D4e5" * 2 + "." + "a1B2c3D4e5" * 4, ""),
+        ("", "pypi-" + "a1B2c3D4e5" * 6, ""),
+        ("", "dop_v1_" + "0f1e2d3c" * 8, ""),
+        ("", "shpat_" + "0f1e2d3c" * 4, ""),
+        ("", "ya29." + "a1B2c3D4e5" * 5, ""),
+        ("", "ATATT3x" + "a1B2c3D4e5" * 5, ""),
     )
     for pattern in redaction.SECRET_PATTERNS:
         if pattern not in redaction.SECRET_REFUSAL_PATTERNS:
