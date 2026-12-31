@@ -303,6 +303,38 @@ Each page reads at most one page of entities into the reply, but it scans all
 entity names and aliases to compute `revision`. Remote mode refuses
 `entity-list`.
 
+## Compact entity cards
+
+Cards keep the full legacy format unless you opt in. `store.py entity-card
+build|refresh ENTITY --compact` renders a compact card.
+
+- `--card-bytes` (512-65536, default 2048) bounds the whole card in UTF-8
+  bytes. `--excerpt-bytes` (32-4096, default 240) bounds each mention excerpt.
+- The first line records the format and budgets. A later `refresh` without
+  options, and the `organize` sweep, keep that format. `refresh --legacy`
+  restores the full format.
+- `Citations: N of M` counts the excerpts shown and the live sources. Each
+  mention has `cite=<id>@<rev>`. Source memories are never shortened.
+
+`entity-card expand ENTITY [--citation ID@REV ...]` reads only and prints JSON.
+Repeat `--citation` for each one. Each citation is `current`, `historical`, or `unavailable` with a reason:
+`retired`, `changed` (text or namespace), `moved` (no longer linked to the
+entity), or `missing`. `--include-historical` returns retired text at the cited
+revision. Expanded text is masked like card text, so a secret-shaped token
+shows as `[REDACTED_SECRET]`; `get --id` returns the stored text. With no `--citation`, it lists every alias and live source citation.
+That list has no byte cap.
+
+`entity-card rebuild --compact|--legacy` previews one page of entities and
+writes nothing. Add `--confirm` to replace the live cards on that page. Pages,
+`--limit`, `--kind`, `--cursor`, and `stale_cursor` work as for `entity-list`.
+A rebuild does not create or remove cards, and keeps the replaced rows as
+history. Rerun an interrupted page with the same cursor. A card that cannot be
+rendered or written is reported as `failed` and stays unchanged; a confirmed
+page then exits 1, and the walk continues.
+
+A compact card cites fewer sources than a legacy card can. Recall still hides
+every source linked to a selected card.
+
 ## Ingest and derived lanes
 
 `ingest-jsonl` accepts exported `state_rev` values. A newer authoritative

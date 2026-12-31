@@ -101,6 +101,7 @@ _consolidate_mod = importlib.import_module("storelib.consolidate")
 from storelib.entity import (
     _DisplayRedactionUnavailable,
     build_entity_card_text,
+    card_compact_budgets,
     card_config_from_env,
     card_matches_content,
     card_source_ref,
@@ -692,9 +693,12 @@ def _plan_entity_card_pass(
     eids = [r[0] for r in conn.execute(
         "SELECT id FROM entity ORDER BY id").fetchall()]
     for eid in eids:
+        live = live_card_row(conn, eid)
         try:
+            # Issue #636: a compact card stays compact across sweeps.
             built = build_entity_card_text(
-                conn, entity_id=eid, min_mentions=min_mentions, top_n=top_n)
+                conn, entity_id=eid, min_mentions=min_mentions, top_n=top_n,
+                compact=card_compact_budgets(live["content"]) if live else None)
         except _DisplayRedactionUnavailable as exc:
             # Issue #459 fail-closed wiring: the shared redaction registry
             # broke while composing THIS entity's card. The entity is planned
@@ -708,7 +712,11 @@ def _plan_entity_card_pass(
                   f"redaction registry unavailable ({exc})", file=sys.stderr)
             plan.append((eid, "skipped", None, None, None))
             continue
-        live = live_card_row(conn, eid)
+        except ValueError as exc:  # e.g. a compact header over its budget
+            print(f"[zmem] entity cards: skipped entity {eid}: {exc}",
+                  file=sys.stderr)
+            plan.append((eid, "skipped", None, None, None))
+            continue
         if built is None:
             if live is not None:
                 plan.append((eid, "removed", None, None, live["id"]))
