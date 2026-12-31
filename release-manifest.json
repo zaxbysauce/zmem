@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "aac728d45e197193e42dfd987bc685a835ac7c0d03be7f5577b1eefb4c1a58cf",
+  "digest": "7b4fd9ee6a3e5b96e151936a6ff3d6d1f30fe34a2b70b7221b8a72128a691c32",
   "files": {
     ".agents/plugins/marketplace.json": "cb71dd42aaa26292ae5fa0098524d8e133e4df9cb44716b8f57f5a3b9dc82029",
     ".claude-plugin/marketplace.json": "cb6d87ae2a273a4be4dc1e5beb62227ac4e439a81f6a2612956ec4ef59b72464",
@@ -123,13 +123,13 @@
     "skills/knowledge/SKILL.md": "71cdae1774acbba355cb36610cefdfd0638066f9255ca5c320cfd206b100dcf9",
     "skills/memory/SKILL.md": "232b125bc5bfd4cb4e7fce2cb9dfebc8d3303b091621e67d50b7eef2f2a87a91",
     "skills/memory/references/cli-reference.md": "7dbd4ee3bc79dec542fdeb9ebba8d1815dd685fe6cdd7cdb376a91232e13f7cf",
-    "skills/memory/references/historical-overlay.md": "5e0f5e34b60641390012c740b121f3c172263564f3958d6240fa1051ff629b79",
+    "skills/memory/references/historical-overlay.md": "9239fd7cf32e35480b495cbad75043746af15198ce79119e1c3cdb74ae0eb758",
     "skills/memory/scripts/capture_quality.py": "7da9b893566647979d82b6de129a3910a25e411857a7caade3d61ca4ea8360f1",
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
     "skills/memory/scripts/corrections.py": "d1ebe3640941e188148b4d43af4dbfc2936a191c574b566da628e89eca8d99d0",
     "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
-    "skills/memory/scripts/doctor.py": "22d940b908087c6c47a6055e6ea99f282c6f288eca9edc25d5a9adeb56997096",
+    "skills/memory/scripts/doctor.py": "e9cf4a0abf7b165d11d0b3e7bd6ec8ab9de1398ddd2aaeff27cc2e6879bffafb",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "502946b4b10640cb1631cd7f2b7a216004e5ccb75e347ff9ccd8afb6b04942ee",
     "skills/memory/scripts/embedding_client.py": "e248763259d36bebade0792c0d4909a3069f9dfb8d9b6248a77b316f8f62777c",
