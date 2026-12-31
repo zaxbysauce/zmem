@@ -5488,7 +5488,8 @@ def main():
                                 "explicit live install into ZMEM_SKILLS_DIRS (default: the "
                                 "four promotion dirs ~/.codex/skills, ~/.claude/skills, "
                                 "~/.zcode/skills, and ~/.config/opencode/skills, per issue "
-                                "#66). --id alone refuses "
+                                "#66, plus the skills dir of an existing "
+                                "CLAUDE_CONFIG_DIR). --id alone refuses "
                                 "with exit 2. --dry-run needs no confirmation (and lists ALL "
                                 "candidates — it ignores --id).")
     p_promote.add_argument("--install-approved", action="store_true",
@@ -6190,7 +6191,8 @@ def main():
         help="mine corrections/rejections/error-patterns from HISTORICAL Claude Code "
              "transcripts (read-only; CC-transcript host surface only)")
     p_mine.add_argument("--transcript-dir", default="",
-                        help="Claude Code transcript root (default ~/.claude/projects)")
+                        help="Claude Code transcript root (default: projects under "
+                             "CLAUDE_CONFIG_DIR, else ~/.claude/projects)")
     p_mine.add_argument("--all-projects", action="store_true",
                         help="walk every project folder (default: current project only)")
     p_mine.add_argument("--days", type=nonnegative_int, default=None,

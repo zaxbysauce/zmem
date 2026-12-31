@@ -81,6 +81,36 @@ function isEnvelope(value) {
 
 // --- Canonical env (issue #66 design step 3) --------------------------------
 
+// `skills` of a Claude Code moved with CLAUDE_CONFIG_DIR, or null when that
+// adds nothing: blank, unresolvable (`~user`), not a directory, the same
+// directory as ~/.claude, or already listed. Same rule as host.py
+// resolve_skills_dirs().
+function relocatedClaudeSkills(home, listed) {
+  let root = (process.env.CLAUDE_CONFIG_DIR || "").trim();
+  if (!root) return null;
+  if (root.startsWith("~")) {
+    if (root !== "~" && !root.startsWith("~/") && !root.startsWith(`~${path.sep}`)) return null;
+    root = path.join(home, root.slice(1));
+  }
+  root = path.resolve(root);
+  let info;
+  try {
+    info = fs.statSync(root, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (!info.isDirectory()) return null;
+  try {
+    const standard = fs.statSync(path.join(home, ".claude"), { bigint: true });
+    if (standard.dev === info.dev && standard.ino === info.ino) return null;
+  } catch {
+    // no default directory to be the same as
+  }
+  const skills = path.join(root, "skills");
+  const key = (dir) => path.resolve(dir).toLowerCase();
+  return listed.some((dir) => key(dir) === key(skills)) ? null : skills;
+}
+
 export function buildOpenCodeEnv(input) {
   const storeDirectory = (input && input.storeDirectory)
     || path.join(homeDir(), ".zmem");
@@ -89,6 +119,14 @@ export function buildOpenCodeEnv(input) {
   const dataDir = expandHome(storeDirectory);
   const delimiter = path.delimiter;
   const home = homeDir();
+  const skillsDirs = [
+    path.join(home, ".codex", "skills"),
+    path.join(home, ".claude", "skills"),
+    path.join(home, ".zcode", "skills"),
+    path.join(home, ".config", "opencode", "skills"),
+  ];
+  const relocatedSkills = relocatedClaudeSkills(home, skillsDirs);
+  if (relocatedSkills) skillsDirs.splice(2, 0, relocatedSkills);
   return {
     ZMEM_HOST: "opencode",
     ZMEM_TIER0: "native",
@@ -99,12 +137,7 @@ export function buildOpenCodeEnv(input) {
     ZMEM_OPENCODE_TRANSCRIPTS:
       process.env.ZMEM_OPENCODE_TRANSCRIPTS
       || path.join(dataDir, "transcripts", "opencode"),
-    ZMEM_SKILLS_DIRS: process.env.ZMEM_SKILLS_DIRS || [
-      path.join(home, ".codex", "skills"),
-      path.join(home, ".claude", "skills"),
-      path.join(home, ".zcode", "skills"),
-      path.join(home, ".config", "opencode", "skills"),
-    ].join(delimiter),
+    ZMEM_SKILLS_DIRS: process.env.ZMEM_SKILLS_DIRS || skillsDirs.join(delimiter),
   };
 }
 
