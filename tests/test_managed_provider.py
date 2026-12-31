@@ -919,7 +919,7 @@ def test_managed_blas_default_is_standalone_only(monkeypatch, run_name, existing
     host = SimpleNamespace(resolve_store_path=lambda: None, _SUPPRESS_LEGACY_WARNING=False)
     launched = []
     storelib = SimpleNamespace(
-        main=lambda: launched.append(os.environ.get("OPENBLAS_NUM_THREADS")),
+        main=lambda **_: launched.append(os.environ.get("OPENBLAS_NUM_THREADS")),
         _refresh_env_state=lambda: None,
     )
     monkeypatch.setitem(sys.modules, "host", host)

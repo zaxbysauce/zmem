@@ -4212,22 +4212,23 @@ def _exit_if_lease_denied(exc):
         sys.exit(77)
 
 
-def main():
-    # Production-stream encoding hardening (issue #62 editorial round, Claude
-    # Code F-005): every ``print`` in store.py, including consolidate's
-    # contested-cluster previews and organize's NLI diagnostics, can carry
-    # non-ANSI memory content. Under a legacy/redirected stdout codec that
-    # would raise UnicodeEncodeError mid-run — and because consolidate commits
-    # its cadence-clock write BEFORE those crash points, one poisoned cluster
-    # would silently suppress the whole maintenance job for the gate window.
-    # Reconfigure ONCE at the single process entry so every site is covered;
-    # errors="replace" guarantees a run can never die on a cosmetic print.
-    for _stream in (sys.stdout, sys.stderr):
-        try:
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError, OSError):
-            pass  # stream not reconfigurable (e.g. detached) — leave as-is
+class _SkippedParser:
+    """Takes the calls that build a subcommand which this process never uses."""
 
+    choices: dict = {}
+
+    def __getattr__(self, _name):
+        return lambda *args, **kwargs: self
+
+
+def _build_parser(only: str | None = None):
+    """Build the store.py parser and return it with the parsers main() needs.
+
+    ``only`` builds that one subcommand, which saves the time for the others
+    (issue #623). Its help, defaults and errors are those of the full parser:
+    an unknown name builds the full parser, and so does an error that prints
+    the root usage, because that usage lists every subcommand.
+    """
     ap = argparse.ArgumentParser(prog="store.py", description="ZMem semantic store")
     # Issue #71 C: the automatic near-miss rekey (see _auto_near_miss_rekey)
     # runs on every store-opening command, so its opt-out must exist on every
@@ -4243,6 +4244,8 @@ def main():
     _auto_rekey_parent = _rekey_parent()
 
     def _add_parser(name: str, **kwargs):
+        if only is not None and name != only:
+            return _SkippedParser()
         kwargs.setdefault("parents", [_auto_rekey_parent])
         return sub.add_parser(name, **kwargs)
 
@@ -6534,6 +6537,36 @@ def main():
                       default=False,
                       help="re-verify the enrolled managed backend on demand "
                            "(runs the enrollment canary; issue #558)")
+
+    if only is not None:
+        if only not in sub.choices:
+            return _build_parser()
+        ap.error = lambda message: _build_parser()[0].error(message)  # type: ignore[method-assign]
+    return (ap, p_source, p_source_scan, p_recall, p_upd, p_consolidate,
+            p_prefetch, p_obligation, p_ingest_jsonl)
+
+
+def main(*, lean: bool = False):
+    """Run one command. ``lean`` builds only the parser of that command."""
+    # Production-stream encoding hardening (issue #62 editorial round, Claude
+    # Code F-005): every ``print`` in store.py, including consolidate's
+    # contested-cluster previews and organize's NLI diagnostics, can carry
+    # non-ANSI memory content. Under a legacy/redirected stdout codec that
+    # would raise UnicodeEncodeError mid-run — and because consolidate commits
+    # its cadence-clock write BEFORE those crash points, one poisoned cluster
+    # would silently suppress the whole maintenance job for the gate window.
+    # Reconfigure ONCE at the single process entry so every site is covered;
+    # errors="replace" guarantees a run can never die on a cosmetic print.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass  # stream not reconfigurable (e.g. detached) — leave as-is
+
+    from storelib import procedure_cli
+    (ap, p_source, p_source_scan, p_recall, p_upd, p_consolidate, p_prefetch,
+     p_obligation, p_ingest_jsonl) = _build_parser(
+        sys.argv[1] if lean and len(sys.argv) > 1 else None)
 
     # Source's public error contract intentionally predates its argparse
     # metadata. Validate the source-only required values and context before

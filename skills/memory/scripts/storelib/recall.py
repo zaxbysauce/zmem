@@ -7672,6 +7672,16 @@ def get_memory(conn, mid, *, with_revision: bool = False) -> bool:
     `SELECT *` would otherwise raise `TypeError: Object of type bytes is not
     JSON serializable` on embedding-enabled hosts — a crash the model-absent
     CI matrix can never see (#38 I7 / #56)."""
+    record = memory_record(conn, mid, with_revision=with_revision)
+    if record is None:
+        print(f"[zmem] no memory with id {mid}", file=sys.stderr)
+        return False
+    print(json.dumps(record, indent=2))
+    return True
+
+
+def memory_record(conn, mid, *, with_revision: bool = False) -> dict | None:
+    """The masked, JSON-ready record that ``get`` shows, or None."""
     if with_revision:
         from storelib.correction import read_with_revision
 
@@ -7679,8 +7689,7 @@ def get_memory(conn, mid, *, with_revision: bool = False) -> bool:
     else:
         r = conn.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone()
     if not r:
-        print(f"[zmem] no memory with id {mid}", file=sys.stderr)
-        return False
+        return None
     d = {k: (f"<{len(v)}-byte blob>" if isinstance(v, bytes) else v)
          for k, v in dict(r).items()}
     # Issue #459: read-time identity guard — a legacy raw entity_card row
@@ -7706,8 +7715,7 @@ def get_memory(conn, mid, *, with_revision: bool = False) -> bool:
         ]
     except sqlite3.OperationalError:
         d["episodes"] = []
-    print(json.dumps(d, indent=2))
-    return True
+    return d
 
 def _has_any_embedding(conn: sqlite3.Connection) -> bool:
     """Check if any live memory has an embedding."""
