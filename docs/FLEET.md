@@ -420,6 +420,8 @@ Disclosed divergences from the local path (all deliberate):
   The rule does not cover:
   - local mode;
   - `mine-history --queue` and `queue-add` in a shell without `ZMEM_REMOTE_URL`;
+  - knowledge entries with such a name that an older client queued: the next
+    knowledge flush still sends them;
   - recall, which goes directly to the hub and sends the name as it is.
 
   In remote mode `queue-add` refuses such a name with exit 2 and
@@ -428,7 +430,10 @@ Disclosed divergences from the local path (all deliberate):
   the Hermes provider (`zmem_add`, `zmem_update`, `zmem_session_end`) and of
   OpenCode refuse it before the call to the hub. They still send an update
   without a namespace, a supersede and an invalidate, which name a row by its
-  ID.
+  ID. The Hermes check reads `redaction.py` from the zmem checkout. When that
+  file is missing or too old, these three tools refuse every write that names a
+  namespace, with `namespace_check_unavailable`: set `ZMEM_HOME` or update the
+  checkout.
 
   The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary

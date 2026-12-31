@@ -3210,7 +3210,9 @@ line, route secret-bearing content through the `capture-correction` hook
 (stdin transport) rather than pasting tokens into a note. A `queue-add` item
 is reviewed under the SAME closeout Step 0.5 rubric as any other queue item —
 there is no fast track; `--type` accepts exactly the `add` command's type
-enum, so an accepted note needs no type conversion when it is promoted.
+enum, so an accepted note needs no type conversion when it is promoted. With
+`ZMEM_REMOTE_URL` set, a namespace that holds a credential is refused: exit 2,
+`namespace_secret_like` on stderr, and no file.
 
 ### retain / retain-adapt — evidence-gated automatic retention (issue #177, default off)
 ```
