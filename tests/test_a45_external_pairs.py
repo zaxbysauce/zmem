@@ -15,7 +15,7 @@ sys.path[:0] = [str(TESTS), str(ROOT)]
 
 import _store_guard  # noqa: E402,F401
 from scripts import eval_scorecard  # noqa: E402
-from test_product_scorecard import OLD, ScorecardAcceptance  # noqa: E402
+import test_product_scorecard  # noqa: E402
 
 SWITCH = "--allow-model-calls"
 
@@ -46,7 +46,7 @@ class ExternalPairs(unittest.TestCase):
         return cls.seed
 
     def runner(self):
-        harness = ScorecardAcceptance("test_receipt")
+        harness = test_product_scorecard.ScorecardAcceptance("test_receipt")
         harness.setUp()
         self.addCleanup(harness.doCleanups)
         shutil.copyfile(self.seeded_store(), harness.store)
@@ -55,12 +55,12 @@ class ExternalPairs(unittest.TestCase):
     def score(self, harness, doc, *flags):
         paired = harness.directory / "paired.json"
         paired.write_text(json.dumps(doc), encoding="utf-8")
-        return harness.run_eval([harness.item("complete", [OLD])], "--scorecard",
+        return harness.run_eval([harness.item("complete", [test_product_scorecard.OLD])], "--scorecard",
                                 "--scorecard-paired", str(paired), *flags)
 
     def test_external_set(self):
         harness = self.runner()
-        code, plain = harness.run_eval([harness.item("complete", [OLD])], "--scorecard")
+        code, plain = harness.run_eval([harness.item("complete", [test_product_scorecard.OLD])], "--scorecard")
         self.assertEqual(code, 0, harness.diagnostic)
         baseline = harness.directory / "baseline.json"
         baseline.write_text(json.dumps(plain), encoding="utf-8")
