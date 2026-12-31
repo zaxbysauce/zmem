@@ -7032,7 +7032,7 @@ def _check_fleet_op_queue(resolved_store: Path,
     except (OSError, ValueError, RuntimeError):
         legacy_incomplete = True
 
-    depth = retired = refused = expired = 0
+    depth = retired = refused = expired = removed = 0
     malformed_lines = malformed_ts = unreadable_files = 0
     oldest: float | None = None
     now = time.time() if now_epoch is None else now_epoch
@@ -7108,6 +7108,8 @@ def _check_fleet_op_queue(resolved_store: Path,
             else:
                 refusal_incomplete = True
             continue
+        if is_expiry:
+            removed += opqueue.removed_records(rows)
         for row in rows:
             op_id = row.get("op_id")
             if not isinstance(op_id, str):
@@ -7127,6 +7129,7 @@ def _check_fleet_op_queue(resolved_store: Path,
                 if len(refused_rows) < _FLEET_QUEUE_SAMPLE_CAP:
                     refused_rows.append(opqueue.refusal_metadata(row))
 
+    expired += removed
     details: dict[str, object] = {
         "depth": depth,
         "retired": retired,
@@ -7137,6 +7140,8 @@ def _check_fleet_op_queue(resolved_store: Path,
         details["refused_sample"] = refused_rows
     if expired_rows:
         details["expired_sample"] = expired_rows
+    if removed:
+        details["expired_records_removed"] = removed
     if malformed_lines:
         details["malformed_lines"] = malformed_lines
     if malformed_ts:
@@ -7161,6 +7166,9 @@ def _check_fleet_op_queue(resolved_store: Path,
         messages.append(f"Refused operations: {refused}.")
     if expired and not expiry_incomplete:
         messages.append(f"Expired operations: {expired}.")
+        if removed:
+            messages.append(
+                f"The journal limits removed {removed} of these records.")
     if unreadable_files:
         messages.append(f"Queue measurements are incomplete. Unreadable files: {unreadable_files}.")
     if legacy_locations:

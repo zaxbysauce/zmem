@@ -25,6 +25,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Two causes no longer block the queue of offline writes. A write whose ID the
+  store cannot hold is refused alone, and the other writes of the batch go
+  through. A full journal of expired writes no longer refuses each new write:
+  records that expired more than 30 days ago are removed, then the oldest ones
+  until the journal fits. `doctor` keeps the count of removed records.
+  `ops-enqueue` refuses text that cannot be sent
+  ([#765](https://github.com/zaxbysauce/zmem/issues/765),
+  [#768](https://github.com/zaxbysauce/zmem/issues/768)).
+
 - A synced state update no longer removes the safety tags of a memory. The
   receiver keeps its own `prompt-injection-risk` and `auto-redacted` tags,
   finds a lost one again in its stored text at the next newer revision, and
