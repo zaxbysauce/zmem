@@ -10,6 +10,8 @@ Run: python -X utf8 tests/test_product_cards.py
 from __future__ import annotations
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -58,9 +60,12 @@ def _live_cards(cat):
 
 
 def _sources(cat):
-    return _rows(cat, "SELECT id, namespace, content, source_ref, superseded_at, "
-                      "valid_until FROM memory WHERE type != 'entity_card' "
-                      "ORDER BY id")
+    # Every column but content_norm: raw test inserts leave it NULL and the
+    # next writable open fills it (schema._heal_content_norms_incremental).
+    columns = ", ".join(r[1] for r in _rows(cat, "PRAGMA table_info(memory)")
+                        if r[1] != "content_norm")
+    return _rows(cat, "SELECT %s FROM memory WHERE type != 'entity_card' "
+                      "ORDER BY id" % columns)
 
 
 def _dump(cat):
@@ -245,6 +250,14 @@ def test_expand():
         merged = expand(cites[0])
         assert [(c["status"], c["reason"]) for c in merged] == [
             ("unavailable", "moved")], merged
+
+        # A broken store is a bounded reply, not a traceback.
+        cat.sql("ALTER TABLE entity_alias RENAME TO entity_alias_gone")
+        for args in (("expand", "e2"), ("rebuild", "--compact")):
+            broken = _refused(cat, *args)
+            assert b"Traceback" not in broken.stderr, broken.stderr
+            assert json.loads(broken.stdout) == {
+                "code": "unavailable", "action": "retry"}, broken.stdout
     finally:
         cat.close()
 
@@ -371,8 +384,82 @@ def test_revert():
         cat.close()
 
 
+@contextlib.contextmanager
+def _in_process(cat):
+    """The product library on ``cat``'s store, for calls that need injection."""
+    env = {k: v for k, v in cat.env.items() if k.startswith("ZMEM_")}
+    with mock.patch.dict(os.environ, env):
+        sys.path.insert(0, str(SCRIPTS))
+        with closing(sqlite3.connect(cat.path)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+
+
+def test_edited_header():
+    cat = Catalog()
+    try:
+        cat.add([("e1", "tool", "Acme")], [("e1", "acme")])
+        notes = ["alpha", "bravo two", "charlie three", "delta", "echo five"]
+        ids = _mentions(cat, "e1", notes)
+        _card(cat, "build", "e1")
+        legacy = _legacy_oracle("Acme", "acme", ids, notes)
+        assert _live_cards(cat)["e1"] == legacy
+
+        for card_bytes, excerpt_bytes in (
+                (1, 32), (0, 240), (2048, 2), (2048, 0),
+                (99999999999, 240), (2048, 99999999999)):
+            head = "Card: compact v1 card_bytes=%d excerpt_bytes=%d\n" % (
+                card_bytes, excerpt_bytes)
+            cat.sql("UPDATE memory SET content=? WHERE type='entity_card' "
+                    "AND superseded_at IS NULL", (head + legacy,))
+            with _in_process(cat) as conn:
+                from storelib import organize
+                counts = organize.refresh_entity_cards(conn)
+            assert counts["refreshed"] == 1, (head, counts)
+            assert _live_cards(cat)["e1"] == legacy, head
+    finally:
+        cat.close()
+
+
+def test_embedding_failure():
+    cat = Catalog()
+    try:
+        for eid, name in (("e1", "Alpha"), ("e2", "Mid"), ("e3", "Zeta")):
+            cat.add([(eid, "tool", name)])
+            _mentions(cat, eid, ["%s note %d" % (name, i) for i in range(5)])
+            _card(cat, "build", eid)
+        legacy = _live_cards(cat)
+
+        with _in_process(cat) as conn:
+            from storelib import entity, write
+            from storelib.prepared_embedding import VectorPreparationUnavailable
+            real = write.prepare_add_embedding
+
+            def failing(connection, **kwargs):
+                if "Entity: Mid" in kwargs["content"]:
+                    raise VectorPreparationUnavailable("provider is down")
+                return real(connection, **kwargs)
+
+            out = io.StringIO()
+            with mock.patch.object(write, "prepare_add_embedding", failing), \
+                    contextlib.redirect_stdout(out):
+                code, wrote = entity.cmd_entity_card_rebuild(
+                    conn, compact=(2048, 240), confirm=True)
+
+        assert (code, wrote) == (1, True)
+        results = json.loads(out.getvalue())["results"]
+        assert [(r["entity_id"], r["action"]) for r in results] == [
+            ("e1", "rebuilt"), ("e2", "failed"), ("e3", "rebuilt")], results
+        live = _live_cards(cat)
+        assert live["e2"] == legacy["e2"]
+        assert all(live[e].startswith("Card: compact") for e in ("e1", "e3"))
+    finally:
+        cat.close()
+
+
 if __name__ == "__main__":
     suite = unittest.TestSuite(
         unittest.FunctionTestCase(case)
-        for case in (test_render, test_expand, test_revert))
+        for case in (test_render, test_expand, test_revert,
+                     test_edited_header, test_embedding_failure))
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

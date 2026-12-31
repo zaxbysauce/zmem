@@ -199,6 +199,7 @@ def test_page():
         error = cat.refused("--limit", "5", "--fields", "aliases",
                             "--max-response-bytes", "1024")
         assert error["code"] == "minimum_budget", error
+        assert error["action"] == "increase_budget_or_reduce_fields", error
         assert error["minimum_required_bytes"] > 1024
 
         assert cat.refused("--limit", "0")["code"] == "invalid_budget"
