@@ -5,6 +5,7 @@ import calendar
 import contextlib
 import contextvars
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import threading
 import time
 import uuid
 import glob
-from functools import wraps
+from functools import partial, wraps
 from datetime import datetime, timezone
 from pathlib import Path
 from storelib.entity import (
@@ -2779,6 +2780,30 @@ def _suppress_card_source_rows(
     return removed, suppress_ids
 
 
+def _rank_with_global_bound(
+    conn: sqlite3.Connection, *, limit: int, bound: int,
+    global_ns: list[str], other_ns: list[str], **tier: object,
+) -> list[tuple[float, dict]]:
+    """Rank all namespaces with at most ``bound`` user:global rows (#769).
+
+    The usual ranked list is the answer when it keeps the bound. Otherwise its
+    first ``bound`` global rows stay, and a search of the other namespaces
+    fills the rest of ``limit``: the global rows can have crowded those rows
+    out of the first list.
+    """
+    kept: list[tuple[float, dict]] = []
+    if bound > 0:
+        ranked = _recall_one_tier(conn, ns_list=None, limit=limit, **tier)
+        kept = [pair for pair in ranked if pair[1]["namespace"] in global_ns]
+        if len(kept) <= bound:
+            return ranked
+    others = _recall_one_tier(
+        conn, ns_list=other_ns, limit=limit - bound, **tier)
+    # merge() keeps the order inside each list, which MMR can have changed.
+    return list(heapq.merge(
+        others, kept[:bound], key=lambda pair: pair[0], reverse=True))
+
+
 def _merge_tiers(
     project_scored: list[tuple[float, dict]],
     global_scored: list[tuple[float, dict]],
@@ -4356,6 +4381,7 @@ def _recall_memory_impl(
     _defer_ids: list[str] | None = None,
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
+    unscoped_global_limit: int | None = None,
 ) -> list[dict]:
     """FTS5 keyword recall with composite ranking + optional hybrid RRF fusion.
 
@@ -4582,6 +4608,15 @@ def _recall_memory_impl(
         global_ns_list = None
     elif do_global:
         global_ns_list = _expand_namespace_aliases(conn, GLOBAL_NAMESPACE)
+    elif unscoped_global_limit is not None:
+        # Issue #769: the rows that fill up a bounded search of all namespaces,
+        # and its linked rows and belief heads, come from the others. An empty
+        # list means "every namespace" below, so [""] stands for none.
+        global_ns_list = _expand_namespace_aliases(conn, GLOBAL_NAMESPACE)
+        ns_list = [row[0] for row in conn.execute(
+            "SELECT DISTINCT namespace FROM memory WHERE namespace NOT IN "
+            "(%s) ORDER BY namespace" % ",".join("?" * len(global_ns_list)),
+            global_ns_list)] or [""]
     else:
         global_ns_list = None
 
@@ -4604,8 +4639,14 @@ def _recall_memory_impl(
                 min_confidence=min_confidence, as_of=as_of,
             )
         else:
-            project_scored = _recall_one_tier(
-                conn, query=query, ns_list=ns_list, limit=limit,
+            if unscoped_global_limit is None:
+                rank_tier = partial(_recall_one_tier, ns_list=ns_list)
+            else:
+                rank_tier = partial(
+                    _rank_with_global_bound, bound=unscoped_global_limit,
+                    global_ns=global_ns_list, other_ns=ns_list)
+            project_scored = rank_tier(
+                conn, query=query, limit=limit,
                 min_confidence=min_confidence, hybrid=hybrid, now_epoch=now_epoch,
                 as_of=as_of, mmr=not no_mmr, weights=weights, arm_stats=arms,
                 moment=effective_moment, lane=lane,
@@ -4970,7 +5011,9 @@ def _recall_memory_impl(
         try:
             belief_rows = _beliefs.belief_head_rows(
                 conn, query=query, namespace=namespace,
-                limit=_beliefs.RECALL_HEAD_LIMIT, as_of=as_of)
+                limit=_beliefs.RECALL_HEAD_LIMIT, as_of=as_of,
+                exclude_namespaces=(global_ns_list if unscoped_global_limit
+                                    is not None else None))
         except sqlite3.Error:
             belief_rows = []
     if belief_rows:
@@ -5081,18 +5124,21 @@ def _recall_memory_impl(
         if surface_ids:
             _bump_telemetry(conn, surface_ids, no_bump=True,
                             disabled=no_telemetry)
-    elif bump_ids:
-        # v11 (issue #61, 6.3): bump ONLY the query-matched rows — expansion
-        # neighbors joined via `bump_ids` capture above, before expansion.
-        # v12 (issue #64): no_telemetry (the eval harness) records nothing.
-        _bump_telemetry(conn, bump_ids, no_bump=no_bump,
-                        disabled=no_telemetry)
-
-    if not for_injection:
+    else:
         # Issue #137 (plain lane): suppression runs on the final admitted set,
         # so a head that never reached the fence suppresses zero rows.
         # Contested heads are delivered but never trusted for suppression.
         results = _suppress_represented_by_head_ns(results, fence_id)
+        # v11 (issue #61, 6.3): bump ONLY the query-matched rows — expansion
+        # neighbors joined via `bump_ids` capture above, before expansion.
+        # Issue #769: and only those that the caller gets, so not a row that
+        # a belief head just replaced.
+        # v12 (issue #64): no_telemetry (the eval harness) records nothing.
+        returned_ids = {r["id"] for r in results}
+        bump_ids = [mid for mid in bump_ids if mid in returned_ids]
+        if bump_ids:
+            _bump_telemetry(conn, bump_ids, no_bump=no_bump,
+                            disabled=no_telemetry)
         # Issue #352 AC3: the explicit lane classifies credential-shaped rows
         # exactly as the passive lane does — a scrub-bypassing row (sync/
         # import/sqlite ingest) reduces to the shared withheld stub in the
@@ -6954,6 +7000,7 @@ def recall_memory(
     exact: bool = False,
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
+    unscoped_global_limit: int | None = None,
 ) -> list[dict]:
     """Public recall seam with the correctness-preserving reuse layer
     (issue #474). Signature and behavior are IDENTICAL to the uncached path
@@ -6968,7 +7015,14 @@ def recall_memory(
     expired TTL, explicit refresh) forces a recompute. Failures are never
     cached. See ``storelib.recall_reuse`` for the full contract and the
     observation sidecar.
+
+    ``unscoped_global_limit`` (issue #769) bounds the ``user:global`` rows of
+    a search of all namespaces, inside ``limit``. None sets no such bound.
     """
+    if unscoped_global_limit is not None and (
+            namespace or scopes is not None or exact or for_injection):
+        raise ValueError(
+            "unscoped_global_limit requires a ranked search of all namespaces")
     call_kwargs = dict(
         query=query,
         namespace=namespace,
@@ -7006,6 +7060,7 @@ def recall_memory(
         _defer_ids=_defer_ids,
         exact=exact,
         _ranking_now_epoch=_ranking_now_epoch,
+        unscoped_global_limit=unscoped_global_limit,
     )
 
     def _impl():
@@ -7067,6 +7122,7 @@ def _recall_memory_uncached(
     exact: bool = False,
     _ranking_now_epoch: float | None = None,
     diagnostics: bool = False,
+    unscoped_global_limit: int | None = None,
 ) -> list[dict]:
     """Explicit recall entry point (UserPromptSubmit, SubagentStart,
     and SessionStart hook surfaces share this path).
@@ -7131,6 +7187,7 @@ def _recall_memory_uncached(
             exact=exact,
             _ranking_now_epoch=_ranking_now_epoch,
             diagnostics=diagnostics,
+            unscoped_global_limit=unscoped_global_limit,
         )
 
     if scopes is not None:

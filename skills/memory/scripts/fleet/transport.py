@@ -1005,6 +1005,7 @@ class McpHttp:
 
     def recall(self, query: str, *, namespace: str | None = None,
                limit: int | None = None,
+               global_limit: int | None = None,
                deadline_ms: int | None = None,
                **page_options: Any) -> dict[str, Any]:
         args: dict[str, Any] = {"query": query, "deadline_ms": deadline_ms}
@@ -1012,6 +1013,8 @@ class McpHttp:
             args["namespace"] = namespace
         if limit is not None:
             args["limit"] = limit
+        if global_limit is not None:
+            args["global_limit"] = global_limit
         tool = "recall_preview" if page_options else "recall"
         return self._explicit_call(tool, {**args, **page_options}, "hub-response-invalid")
 
