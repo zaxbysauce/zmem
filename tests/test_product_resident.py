@@ -556,8 +556,8 @@ def _check_store_needs_ordinary_open(hub):
         assert result == startup._shown(mid), why
         return result
 
-    cold("a new row, not yet checked")
-    warm()
+    assert hub.get("operator", mid, children)[0] == startup._shown(mid)
+    assert children.counts == (1, 0), "a row that add wrote is read warm at once"
     _sql("UPDATE memory SET content_norm='stale' WHERE id=?", mid)
     assert cold("a stale content_norm")["content_norm"] != "stale"
     warm()
@@ -636,7 +636,7 @@ def _check_other_tools(hub):
                 continue
             children = _Children()
             with contextlib.suppress(Exception):  # the canned row fits few tools
-                asyncio.run(hub.call(None or "operator", None, children, tool=name, **{
+                asyncio.run(hub.call("operator", None, children, tool=name, **{
                     key: value for key, value in values.items()
                     if key in inspect.signature(function).parameters}))
             assert not children.workers, f"{name} used the resident reader"
