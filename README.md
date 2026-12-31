@@ -2470,6 +2470,41 @@ values are percent-encoded in that log. Apply loads the optional sqlite-vec
 extension when available to verify vector bytes; link endpoints are checked on
 every apply.
 
+### A git remote with a password in its URL
+
+The namespace of a checkout comes from the URL of `origin`. zmem removes the
+user name and the password. Before issue #758 a part of a password with a raw
+`@` or `/` stayed in the namespace. zmem now removes these too, so the namespace
+of such a checkout changes, and the memories under the old name are not found.
+Move them once, on the machine that holds the store:
+
+```bash
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --dry-run
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --confirm
+```
+
+`list` shows the old name. When the namespace holds knowledge pointers, do the
+drain in `docs/KNOWLEDGE-COMPANION.md` first. The command moves live rows only:
+a superseded row keeps the old name. Change the password in each case.
+
+A remote without a password keeps its name. In these forms zmem cannot tell a
+password from a host or a path, so a part of the password stays in the name:
+
+- a raw `/` with nothing or only digits between the `:` and it
+  (`user:12/rest@host`), because that reads as a host and a port;
+- a raw `/` when the user name has one letter or holds a dot, or when the next
+  host has no dot and no port (`user:pass/word@gitea/org/repo`);
+- a raw `@` and then a raw `/` (`user:one@two/three@host`);
+- a raw `/`, then an `@` and a name with a dot or a port, then a `/` again
+  (`user:one/two@three.four/five@host`);
+- an `@` in a user name without a password (`me@corp.example@host`), except when
+  that text looks like a token;
+- a URL without a path after the host (`https://user:password@host`).
+
+Write `@` as `%40` and `/` as `%2F` in a password: these forms are always
+removed when a path follows the host. Or keep the password out of the URL, in a
+git credential helper.
+
 ## Cross-platform hook execution
 
 Hook commands are launched via `node hooks/zmem-launch.js`, not `bash` directly.

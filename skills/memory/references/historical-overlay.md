@@ -2752,7 +2752,8 @@ actively writing.
 The hook-driven `recall --for-injection` path re-scans every selected row
 with the **credential** patterns from the write-time registry
 (`SECRET_CREDENTIAL_PATTERNS` — key=value shapes, PEM headers, `gh*_`
-tokens, AKIA keys; plus whatever shapes issue #180 adds). A matching row is
+tokens, AKIA keys; plus the shapes of issues #180 and #758, see below). A
+matching row is
 delivered as an id+type-only bullet marked `[WITHHELD: SECRET]`: its
 content, source_ref, tags, and entity names never reach the hook payload or
 the model context, it is not counted in `surfaced_count`, and the delivery
@@ -2781,6 +2782,22 @@ bullet's metadata (id, type, namespace, confidence, signal) plus the
 by design. To remove a
 confirmed secret from the store entirely, use `purge` (#255); rotation of
 any credential that was ever passively delivered remains mandatory.
+
+Issue #758 added these shapes, so an older row that holds one is now withheld:
+- a JSON member such as `"password": "<8 or more characters>"`, also with
+  escaped quotes. The key ends in `password`, `passwd`, `pwd`, `secret`,
+  `token`, `api_key` or `private_key`, or is `pass`;
+- the prefixes `glpat-`, `npm_`, `ASIA`, `hf_`, `sk_live_`, `rk_live_`,
+  `xapp-`, `SG.`, `pypi-`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`, `shpca_`,
+  `shppa_`, `shpss_`, `ya29.` and `ATATT3x`, with a long enough body;
+- a token directly after a terminal code, and a key block without its END line.
+
+The JSON rule does not know what a value means, so a row that describes a schema
+(`"token": "string, required"`) is withheld too. `get --id <uuid>` still shows
+the row. When the text is harmless, write it in another form with
+`update --id <uuid> --content "..."`, for example `token (string, required)`.
+When it is a real secret, run `rescan-secrets --apply` (below), which replaces
+only the value, and change the secret.
 
 ### rescan-secrets — live secret rescan/remediation (issue #181)
 ```

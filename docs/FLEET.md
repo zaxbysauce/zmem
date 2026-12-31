@@ -367,6 +367,16 @@ Known gaps, which stay in the text, include:
 - a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
   unless it starts with a usual root directory such as `\Windows\`.
 
+The hub has its own path patterns for this check (`_EVIDENCE_PATH_RES` in
+`hermes-plugin/server/mcp_server.py`), next to the path rules of `redaction.py`.
+This is deliberate. `redaction.py` replaces a path inside text that is kept, also
+training text, so its rules match few forms and keep the words around the path.
+The hub drops the whole text, so its patterns can match many more forms, also a
+path whose end is unknown. With one list, training text would lose ordinary words
+or the hub would keep some paths. The hub applies the `redaction.py` rules first
+and then searches the text before and after them, so a new rule there also works
+here.
+
 Disclosed divergences from the local path (all deliberate):
 
 - **Corrections go to the hub; other capture moments stay local.** In
@@ -431,18 +441,29 @@ Disclosed divergences from the local path (all deliberate):
   OpenCode refuse it before the call to the hub. They still send an update
   without a namespace, a supersede and an invalidate, which name a row by its
   ID. The Hermes check reads `redaction.py` from the zmem checkout. When that
-  file is missing or too old, these three tools refuse every write that names a
-  namespace, with `namespace_check_unavailable`: set `ZMEM_HOME` or update the
-  checkout.
+  file is missing or too old, the answer is `namespace_check_unavailable`.
+  `zmem_add` and `zmem_session_end` always send a namespace, so in that state
+  they are always refused, also for an ordinary name; `zmem_update` is refused
+  only when it names a namespace. Set `ZMEM_HOME` or update the checkout.
 
   The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
-  name can have that shape too: `sk-` and 20 or more characters, or a commit
-  folder directly below a label (`auth/<commit>`). It is refused as well, and no
-  setting makes an exception, because the two look the same. The hook shows
+  name can have that shape too, and is refused as well:
+  - `sk-` and 20 or more letters, digits, `-` or `_`;
+  - `glpat-` and 20 or more of these, with a digit
+    (`glpat-rotation-service-v2`);
+  - `xapp-<number>-` and 40 or more letters, digits or `-`, and `pypi-` and 50 or
+    more letters, digits, `-` or `_`;
+  - `xoxb-` and 10 or more, `github_pat_`, `ya29.` or `ATATT3x` and 20 or more;
+  - a prefix such as `npm_`, `hf_` or `ghp_` and one word of 30 or more letters
+    and digits, and `asia` and 16 letters and digits with a digit;
+  - a commit folder directly below a label (`auth/<commit>`).
+
+  No setting makes an exception, because the two look the same. The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session
   and sets `lastCaptureResult`. The way out is
-  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
+  another name (memories under the old one move with `rekey-namespace --from
+  <old> --to <new>` on the hub): `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
   git remote or folder name for the hook, which does not read a
   `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
   keep their local behavior in remote mode.
