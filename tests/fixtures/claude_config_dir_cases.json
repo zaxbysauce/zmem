@@ -14,6 +14,7 @@
     {"name": "same as default", "value": "{ROOT}/home/.claude", "dirs": ["home/.claude"], "config": "home/.claude", "skills": null},
     {"name": "same as default, trailing slash", "value": "{ROOT}/home/.claude/", "dirs": ["home/.claude"], "config": "home/.claude", "skills": null},
     {"name": "another default root", "value": "{ROOT}/home/.codex", "dirs": ["home/.codex"], "config": "home/.codex", "skills": null},
+    {"name": "last default root", "value": "{ROOT}/home/.config/opencode", "dirs": ["home/.config/opencode"], "config": "home/.config/opencode", "skills": null},
     {"name": "spaces", "value": "{ROOT}/claude config dir", "dirs": ["claude config dir"], "config": "claude config dir", "skills": "claude config dir"},
     {"name": "non-ASCII", "value": "{ROOT}/cl\u00e4ude-\u043a\u043e\u0444\u0435", "dirs": ["cl\u00e4ude-\u043a\u043e\u0444\u0435"], "config": "cl\u00e4ude-\u043a\u043e\u0444\u0435", "skills": "cl\u00e4ude-\u043a\u043e\u0444\u0435"},
     {"name": "unknown user", "value": "~zmem-no-such-user", "dirs": [], "config": null, "skills": null}
