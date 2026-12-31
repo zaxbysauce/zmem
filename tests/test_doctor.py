@@ -4229,7 +4229,7 @@ class DoctorCodexPathTest(unittest.TestCase):
         import ntpath
         import posixpath
         for windows, rules in ((False, posixpath), (True, ntpath)):
-            with self.subTest(windows=windows), self.mock.patch.object(
+            with self.mock.patch.object(
                     self.doctor.os.path, "normcase", rules.normcase):
                 yield windows
 
