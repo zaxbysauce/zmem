@@ -321,11 +321,9 @@ def test_batch():
             assert result.counts["read"] == 0, bad
 
         # Remote mode is refused before any store or hub access.
+        del world.env["ZMEM_STORE"]  # remote mode refuses a local store path
         world.env["ZMEM_REMOTE_URL"] = "http://127.0.0.1:9/mcp"
-        try:
-            result = world.read_many([specs[0]])
-        finally:
-            del world.env["ZMEM_REMOTE_URL"]
+        result = world.read_many([specs[0]])
         assert result.code == 2
         assert "local" in result.reply()["error"]
         assert result.counts["open"] == 0
@@ -482,15 +480,16 @@ def _interrupted_case(world: _World, specs) -> None:
 
 
 def _stage_case(world: _World, specs) -> None:
+    live = world.start(specs, actions={"2": "pause"})
+    _wait_for_pause(live, 2)
+    live_stages = world.stages()
+    assert len(live_stages) == 1, live_stages
+    # Left behind by a hard-killed reader after the live one started.
     abandoned = world.scratch / (STAGE_PREFIX + "abandoned")
     abandoned.mkdir()
     (abandoned / "store.sqlite").write_bytes(b"leftover")
     os.utime(abandoned, (time.time() - 7200, time.time() - 7200))
 
-    live = world.start(specs, actions={"2": "pause"})
-    _wait_for_pause(live, 2)
-    live_stages = [s for s in world.stages() if not s.endswith("abandoned")]
-    assert len(live_stages) == 1, world.stages()
     try:
         for _ in range(2):
             result = world.read_many(specs)
