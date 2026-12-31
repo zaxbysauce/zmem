@@ -25,6 +25,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A synced state update no longer removes the safety tags of a memory. The
+  receiver keeps its own `prompt-injection-risk` and `auto-redacted` tags,
+  finds a lost one again in its stored text at the next newer revision, and
+  keeps the `zmem:captured:` tags of the sender. `organize` keeps the safety
+  tags of a summary too, and a write to a PostgreSQL hub reports the tags that
+  did not fit on a neighbour row
+  ([#766](https://github.com/zaxbysauce/zmem/issues/766)).
+
 - CI now runs the tests that need the embedding model in a job that has the
   model, and that job fails when one of them is skipped. The cross-encoder test
   model is a real file again; it was a Git LFS pointer, and a skip hid that. The
