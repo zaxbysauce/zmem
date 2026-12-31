@@ -1,7 +1,10 @@
 """Paired results for an external task set, and the replay's documented limit (issue #737)."""
 
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,10 +31,25 @@ def external_doc(**changes):
 
 
 class ExternalPairs(unittest.TestCase):
+    seed = None
+
+    @classmethod
+    def seeded_store(cls):
+        # Seeding takes one child process per row, so build the fixture store once.
+        if cls.seed is None:
+            scratch = tempfile.TemporaryDirectory(prefix="zmem-external-pairs-")
+            unittest.addModuleCleanup(scratch.cleanup)
+            store = Path(scratch.name) / "store.sqlite"
+            subprocess.run([sys.executable, str(TESTS / "fixtures" / "eval_store.py"), str(store)],
+                           cwd=ROOT, stdout=subprocess.DEVNULL, timeout=600, check=True)
+            cls.seed = store
+        return cls.seed
+
     def runner(self):
         harness = ScorecardAcceptance("test_receipt")
         harness.setUp()
         self.addCleanup(harness.doCleanups)
+        shutil.copyfile(self.seeded_store(), harness.store)
         return harness
 
     def score(self, harness, doc, *flags):
@@ -67,8 +85,8 @@ class ExternalPairs(unittest.TestCase):
         self.assertEqual(card["paired"], {"pairs": 1, "wins": 0, "losses": 0, "ties": 1})
         self.assertNotIn("external_paired", card)
 
-    def refusal(self, harness, doc):
-        path = harness.directory / "paired.json"
+    def refusal(self, directory, doc):
+        path = directory / "paired.json"
         path.write_text(json.dumps(doc), encoding="utf-8")
         args = SimpleNamespace(scorecard_paired=str(path), scorecard_baseline=None)
         with self.assertRaises(eval_scorecard.ScorecardError) as caught:
@@ -76,7 +94,9 @@ class ExternalPairs(unittest.TestCase):
         return str(caught.exception)
 
     def test_bad_ids(self):
-        harness = self.runner()
+        scratch = tempfile.TemporaryDirectory(prefix="zmem-external-refusal-")
+        self.addCleanup(scratch.cleanup)
+        directory = Path(scratch.name)
         rows = external_doc()["pairs"]
         named = {
             "stray": external_doc(pairs=[*rows, external_row("stray", True, True)]),
@@ -87,18 +107,19 @@ class ExternalPairs(unittest.TestCase):
         }
         for identifier, doc in named.items():
             with self.subTest(identifier=identifier):
-                self.assertIn(repr(identifier), self.refusal(harness, doc))
+                self.assertIn(repr(identifier), self.refusal(directory, doc))
         malformed = [{"set_name": ""}, {"set_name": "  "}, {"set_name": "a\nb"}, {"set_name": "\ud800"},
                      {"set_name": 7}, {"task_ids": "t1"}, {"task_ids": []}, {"task_ids": ["t1", 2]},
                      {"task_ids": ["t1", ""]}, {"extra": 1}]
         for change in malformed:
             with self.subTest(change=change):
-                self.assertEqual(self.refusal(harness, external_doc(**change)), "invalid paired outcome schema")
+                self.assertEqual(self.refusal(directory, external_doc(**change)), "invalid paired outcome schema")
         for missing in ("set_name", "task_ids"):
             with self.subTest(missing=missing):
                 doc = external_doc()
                 del doc[missing]
-                self.assertEqual(self.refusal(harness, doc), "invalid paired outcome schema")
+                self.assertEqual(self.refusal(directory, doc), "invalid paired outcome schema")
+        harness = self.runner()
         code, report = self.score(harness, named["stray"])
         self.assertEqual(code, 2, harness.diagnostic)
         self.assertIsNone(report)
