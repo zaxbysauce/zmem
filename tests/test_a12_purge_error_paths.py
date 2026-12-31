@@ -268,7 +268,9 @@ def test_evidence_that_a_live_row_also_cites_is_kept():
         kept = box.add("an unrelated note", ns=A)
         member, _ = _summary_evidence(box, kept)
         result = box.purge(member)
-        assert result.returncode == 0, (result.returncode, result.stderr)
+        # The kept excerpt quotes the whole text of the member.
+        assert result.returncode == 5, (result.returncode, result.stderr)
+        assert EVIDENCE in result.stderr, result.stderr
         _clean(result)
         assert _evidence_ids(box) == [(EVIDENCE,)]
         assert box.ids() == {kept}

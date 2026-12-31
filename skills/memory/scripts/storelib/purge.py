@@ -2076,14 +2076,14 @@ def _texts_in_backups(backup_dir: Path, paths: list[Path], ids: list[str],
                       claims: dict[str, Any], derived: dict[str, bool],
                       ) -> dict[str, set[str]]:
     """The text of each row that the snapshots still have for ``ids``. A
-    retry has no other copy, so read them all before the first scrub."""
+    scrub removes these copies, so read them all before the first one."""
     from storelib.readonly import open_readonly
 
     texts: dict[str, set[str]] = {}
     for path in paths:
-        if _alias_target(path, backup_dir) is not None:
-            continue
         try:
+            if _alias_target(path, backup_dir) is not None:
+                continue
             conn = open_readonly(path)
             try:
                 res = _resolve(conn, ids, claims, derived)
@@ -2281,17 +2281,17 @@ def _scrub_snapshot(path: Path, chain: list[str],
                if warnings else "",
                _card_hint(path, sorted({*chain, *known}))))
     status = "compacted" if applied is None else "scrubbed"
-    note = ""
+    remarks = ""
     if outside:
-        note = ("; the text searched for came from another snapshot or the "
+        remarks = ("; the text searched for came from another snapshot or the "
                 "live store, and can be an older one")
     if warnings:
-        note += ("; WARNING - words of the purged text are also in: %s"
+        remarks += ("; WARNING - words of the purged text are also in: %s"
                  % _capped(warnings))
     if unproven:
         return {"snapshot": path.name, "status": "not verified",
                 "detail": "integrity ok; no row, no text and no record of a "
-                          "search for %s%s" % (_capped(unproven), note)}
+                          "search for %s%s" % (_capped(unproven), remarks)}
     if applied is None and not copies:
         detail = ("integrity ok; no purged row present; an earlier search "
                   "recorded no residue")
@@ -2299,7 +2299,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
         detail = "integrity ok"
     else:
         detail = "integrity ok, no residue"
-    return {"snapshot": path.name, "status": status, "detail": detail + note}
+    return {"snapshot": path.name, "status": status, "detail": detail + remarks}
 
 
 # --------------------------------------------------------------------------
