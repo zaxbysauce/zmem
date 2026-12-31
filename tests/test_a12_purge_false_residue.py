@@ -853,7 +853,9 @@ def test_retry_compacts_a_half_scrubbed_backup():
             conn.commit()
         assert holds(snapshot, "zebraquux"), "precondition"
         result = box.purge(target, extra=_backups(box))
-        assert result.returncode == 0, result.stderr
+        # Compacted, but nothing has the text to search the cells for.
+        assert result.returncode == 6, result.stderr
+        assert "NOT verified" in result.stderr, result.stderr
         assert not holds(snapshot, "zebraquux")
 
 

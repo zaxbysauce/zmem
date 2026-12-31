@@ -3177,7 +3177,9 @@ _BELIEF_SCHEMA_DDL = (
 # purged id cannot be re-inserted from a peer export.
 #
 # ``purged_at`` is the time of the run, then what the id was, and for a memory a
-# hash of its namespace (issue #710). They are not columns of their own, because
+# hash of its namespace (issue #710). Before the hash, a memory can have
+# "summary" (a derived episode summary) and "verified" (this file was searched
+# for the text of the run and held none). They are not columns of their own, because
 # purge never migrates a backup. An older client writes only the time, so its
 # evidence ids look like memory ids. It also leaves an entry that is there: if
 # it purges a memory whose id is listed as evidence, the entry stays evidence
@@ -3188,9 +3190,11 @@ _BELIEF_SCHEMA_DDL = (
 PURGED_MEMORY = " memory"
 PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
 PURGED_EVIDENCE = " evidence"
+PURGED_SUMMARY = " summary"
+PURGED_VERIFIED = " verified"
 _PURGED_STAMP_RE = re.compile(
     r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
-    r"(?:( evidence)|( memory| flagged) ([0-9a-f]{16}))?")
+    r"(?:( evidence)|( memory| flagged)( summary)?( verified)? ([0-9a-f]{16}))?")
 
 
 class PurgedStamp(NamedTuple):
@@ -3199,6 +3203,17 @@ class PurgedStamp(NamedTuple):
     time: str = ""  # "" also means that the value cannot be read
     kind: str = ""  # PURGED_MEMORY, PURGED_FLAGGED or PURGED_EVIDENCE
     key: str = ""  # the hash of the namespace
+    summary: bool = False
+    verified: bool = False
+
+
+def format_purged_at(stamp: PurgedStamp) -> str:
+    """The text that ``parse_purged_at`` reads back as ``stamp``."""
+    return "".join((
+        stamp.time, stamp.kind,
+        PURGED_SUMMARY if stamp.summary else "",
+        PURGED_VERIFIED if stamp.verified else "",
+        " " + stamp.key if stamp.key else ""))
 
 
 def parse_purged_at(value: object) -> PurgedStamp:
@@ -3208,8 +3223,9 @@ def parse_purged_at(value: object) -> PurgedStamp:
     found = isinstance(value, str) and _PURGED_STAMP_RE.fullmatch(value)
     if not found:
         return PurgedStamp()
-    time_, evidence, memory, key = found.groups()
-    return PurgedStamp(time_, evidence or memory or "", key or "")
+    time_, evidence, memory, summary, verified, key = found.groups()
+    return PurgedStamp(time_, evidence or memory or "", key or "",
+                       bool(summary), bool(verified))
 
 
 def read_purged(conn: sqlite3.Connection, where: str = "",

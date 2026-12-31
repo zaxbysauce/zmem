@@ -2891,7 +2891,16 @@ What one purge does:
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
   code is that of the first one. A later `purge --id` for the deny-listed id
-  repeats the cleanup phases. In snapshots it also covers the older versions
+  repeats the cleanup phases. A search that finds no residue is recorded in
+  `purged_at` as `verified`, in the store and in each snapshot. A retry calls a
+  snapshot without the row clean only with that record, or after a search for
+  the text that another snapshot still has. Without both it compacts the file,
+  says NOT verified and exits **6**. Running it again gives the same result:
+  check that file yourself or delete it. This is also so for a snapshot that
+  an older version scrubbed, and for one without a `purged_id` table. The live
+  store is different: its retry still exits 0 and says that it was not
+  searched. A retry removes a derived episode summary that the run removed,
+  and not the older versions of that summary. In snapshots it also covers the older versions
   that the same run removed. An entry that holds only a time (an older client)
   or cannot be read belongs to no run: name each such id with `--id`. With
   `--scrub-backups`, a WARNING names the old entries with the same time. The

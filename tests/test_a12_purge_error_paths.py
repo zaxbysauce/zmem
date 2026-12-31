@@ -102,10 +102,11 @@ def test_bad_stamp_in_a_backup_does_not_skip_the_compaction():
                     path=snapshot)
             _set_stamp(box, target, literal, path=snapshot)
             result = box.purge(target, extra=_backups(box))
-            assert result.returncode == 0, (literal, result.stderr)
+            # Compacted, not skipped. An unreadable entry records no search.
+            assert result.returncode == 6, (literal, result.stderr)
             _clean(result)
-            assert "compacted store-1.sqlite" in result.stdout, (
-                literal, result.stdout)
+            assert "not verified store-1.sqlite" in result.stderr, (
+                literal, result.stderr)
 
 
 # -- item 3: an entry of an old format is never part of a run ----------------
