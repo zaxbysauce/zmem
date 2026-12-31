@@ -76,6 +76,7 @@ const BENIGN = [
   ESC + "[31mred" + ESC + "[0m and " + ESC + "[1;32mgreen" + ESC + "[K text",
   "{\"password_hint\": \"none\", \"password\": \"short\", \"n\": null}",
   "npm_scripts, asia-pacific-site, hf_datasets, ghp_import, pypi-server",
+  "glpat-rotation-automation-service, xapp-2-frontend-application",
   "glpat-helper, xapp-control, ya29.archive, SG.region, sk_live_demo",
   "550e8400-e29b-41d4-a716-446655440000 at 2026-01-15T10:00:00Z",
   "a basic idea",
@@ -101,6 +102,7 @@ const NAMES = [
 const PLAIN_NAMES = [
   "", "user:global", "project:c:/work/alpha",
   ...["npm_scripts", "asia-pacific-site", "asiapacificdashboard", "hf_datasets",
+    "glpat-rotation-automation-service", "xapp-2-frontend-application",
     "ghp_import", "x_ghp_import", "pypi-server", "100%25-coverage", SHA,
     "org/repo-" + SHA, "tokenizer/" + SHA, "monkey/" + SHA, "author/" + SHA,
     "token/repo", "token/" + HEX.slice(0, 31), "session/" + HEX.slice(0, 32),

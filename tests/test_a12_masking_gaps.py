@@ -72,6 +72,7 @@ BASE = "project:github.com/acme/"
 ORDINARY = [BASE + name for name in (
     "npm_scripts", "asia-pacific-site", "asiapacificdashboard", "hf_datasets",
     "ghp_import", "x_ghp_import", "glpat-helper", "pypi-server",
+    "glpat-rotation-automation-service", "xapp-2-frontend-application",
     "dop_v1_migration", "shpat_docs", "ya29.archive", "sk_live_demo",
     "xapp-control-plane-service-one", "atatt3x-notes",
     "npm_scripts/" + HEX[:32], "ghp_import/" + HEX[:40],
@@ -163,7 +164,8 @@ def test_new_shapes_in_text():
             assert _mask(text % (start + body)) == text % MARK, (start, text)
     for text in ("npm_scripts", "asia-pacific-site", "hf_datasets", "SG.region",
                  "ghp_import", "pypi-server", "glpat-helper", "ASIA",
-                 "xapp-control", "ya29.archive", "ATATT3x"):
+                 "xapp-control", "glpat-rotation-automation-service",
+                 "xapp-2-frontend-application", "ya29.archive", "ATATT3x"):
         assert redaction.redact_secret_like_text(text) == (text, 0), text
 
 
