@@ -733,8 +733,17 @@ def test_pure_read():
         def contents():
             with contextlib.closing(sqlite3.connect(env["ZMEM_STORE"])) as conn:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                return hashlib.sha256(
-                    "\n".join(conn.iterdump()).encode("utf-8")).hexdigest()
+                # Not iterdump: it needs the module of each virtual table, and
+                # sqlite-vec is not loaded here. Their data is in plain tables.
+                digest = hashlib.sha256()
+                for name, sql in conn.execute(
+                        "SELECT name, sql FROM sqlite_master WHERE type='table' "
+                        "ORDER BY name").fetchall():
+                    digest.update(repr((name, sql)).encode("utf-8"))
+                    if not (sql or "").upper().startswith("CREATE VIRTUAL"):
+                        for row in conn.execute(f'SELECT * FROM "{name}"'):
+                            digest.update(repr(row).encode("utf-8"))
+                return digest.hexdigest()
 
         before = contents()
         done = _pure_read(mid, remote)
