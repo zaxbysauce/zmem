@@ -650,6 +650,22 @@ class DoctorCliTest(unittest.TestCase):
             "summary count must equal recorded + overflow",
         )
 
+    def test_report_names_the_codex_home_that_it_read(self):
+        codex_home = self.tmp / "codex-home"
+        _write_text(codex_home / "config.toml", "[features]\nmemories = true\n")
+        env = self._base_env()
+        env["CODEX_HOME"] = str(codex_home)
+        env["PYTHONUTF8"] = "1"
+        args = ("--repo-root", str(self.repo), "--project", str(self.project))
+        result = self._run("--format", "json", *args, env=env)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["codex_home"], str(codex_home), report)
+        memory = next(c for c in report["checks"]
+                      if c["id"] == "codex-native-memory")
+        self.assertEqual(memory["status"], "fail", memory)
+        human = self._run("--format", "human", *args, env=env)
+        self.assertIn(f"Codex home: {codex_home}", human.stdout, human.stderr)
+
     def test_human_report_returns_nonzero_on_native_memory_blockers(self):
         store_dir = self.home / ".zmem"
         _make_store(store_dir / "store.sqlite", schema_version=CURRENT_SCHEMA_VERSION)
@@ -4269,6 +4285,18 @@ class DoctorCodexPathTest(unittest.TestCase):
             check = self._trust_check(config, repo, repo)
             self.assertEqual(check["details"]["approved_hook_entries"],
                              3 if windows else 2, check)
+
+    def test_hook_state_counts_approved_entries_only(self):
+        repo = self.tmp / "repo"
+        config = "".join(
+            f"[hooks.state.'{repo}:pre_tool_use:0:{n}']\n{body}\n"
+            for n, body in enumerate((
+                "trusted_hash = 'x'",
+                "trusted_hash = 'x'\nenabled = false",
+                "enabled = true",
+            )))
+        check = self._trust_check(config, repo, repo)
+        self.assertEqual(check["details"]["approved_hook_entries"], 1, check)
 
 
 if __name__ == "__main__":

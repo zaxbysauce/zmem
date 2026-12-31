@@ -2325,6 +2325,19 @@ def _codex_path_key(path: str | Path) -> str:
     return _norm_key(os.path.abspath(str(path)))
 
 
+def _codex_entry_state(entry) -> str | None:
+    """"disabled", "approved" or None for one hooks.state entry."""
+    if not isinstance(entry, dict):
+        return None
+    enabled = entry.get("enabled", True)
+    if enabled is False:
+        return "disabled"
+    trusted_hash = entry.get("trusted_hash")
+    if enabled is True and isinstance(trusted_hash, str) and trusted_hash:
+        return "approved"
+    return None
+
+
 def _lookup_project_trust(codex_cfg: dict, project: Path) -> str | None:
     projects = codex_cfg.get("projects")
     if not isinstance(projects, dict):
@@ -2346,7 +2359,9 @@ def _hook_state_for_repo(codex_cfg: dict, repo_root: Path) -> list[str]:
         return []
     repo_key = _codex_path_key(repo_root)
     hits = []
-    for key in state.keys():
+    for key, entry in state.items():
+        if _codex_entry_state(entry) != "approved":
+            continue
         # {source}:{event}:{group}:{handler}. Only an absolute source is a
         # path; a plugin source is "{plugin_id}:{path in plugin}".
         parts = str(key).rsplit(":", 3)
@@ -4122,11 +4137,10 @@ def _codex_hook_state(cfg, hooks_files: list[Path],
         if not from_plugin and _norm_key(source) not in targets:
             continue
         handler = tuple(parts[1:])
-        enabled = entry.get("enabled", True)
-        if enabled is False:
+        verdict = _codex_entry_state(entry)
+        if verdict == "disabled":
             disabled.setdefault(source, set()).add(handler)
-        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
-                and entry["trusted_hash"]):
+        elif verdict == "approved":
             approved.setdefault(source, set()).add(handler)
     return approved, disabled
 
