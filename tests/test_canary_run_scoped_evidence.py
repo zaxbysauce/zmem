@@ -185,7 +185,9 @@ class ReusedDirRealDeliveryTest(unittest.TestCase):
             return seeded[-1]
 
         with unittest.mock.patch.object(mod, "seed_row", capture_seed):
-            for run in range(7):
+            # Enough runs that old canary rows outnumber the recall limit:
+            # without the run tag in the prompt, a later run misses its row.
+            for run in range(18):
                 result = mod.run_hermes_lane(
                     "hermes-provider-mode", root, data_dir, "cdf4c76", None,
                     command_runner=base.version_runner(

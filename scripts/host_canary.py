@@ -515,7 +515,17 @@ SEED_MAX_ATTEMPTS = 3
 SEED_TOTAL_BUDGET_S = 200.0
 
 
-def seed_row(env, plugin_root, namespace, data_dir):
+def seed_row(env, plugin_root, namespace, data_dir, run_tag=None):
+    """Add the canary row and return its id, or None on failure.
+
+    ``run_tag`` makes the row this run's own: the tag joins the content and
+    dedup-on-write is skipped, so a reused data dir never hands back an
+    earlier run's row id."""
+    content = "%s host canary marker" % MARKER
+    own_row = []
+    if run_tag:
+        content = "%s %s" % (content, run_tag)
+        own_row = ["--no-dedup"]
     store_py = Path(plugin_root) / "skills" / "memory" / "scripts" / "store.py"
     started = time.monotonic()
     for attempt in range(1, SEED_MAX_ATTEMPTS + 1):
@@ -531,13 +541,13 @@ def seed_row(env, plugin_root, namespace, data_dir):
                     "--type",
                     "fact",
                     "--content",
-                    "%s host canary marker" % MARKER,
+                    content,
                     "--signal",
                     "test",
                     "--source-ref",
                     "issue-108-canary",
                     "--json",
-                ],
+                ] + own_row,
                 capture_output=True,
                 text=True,
                 env=env,
@@ -1701,8 +1711,10 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
     # Without a seeded row there is nothing to deliver; that is a structured
     # fail, not an unverified probe.
     seeded_row = None
+    run_tag = "run%s" % uuid.uuid4().hex
     try:
-        seeded_row = seed_row(env, plugin_root, CANARY_NS, data_dir)
+        seeded_row = seed_row(env, plugin_root, CANARY_NS, data_dir,
+                              run_tag=run_tag)
     except Exception as exc:  # noqa: BLE001
         seeded_row = None
         seed_error = "%s: %s" % (type(exc).__name__, exc)
@@ -1771,7 +1783,7 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
                     result = _run_hermes_probe(
                         lane, mode, hermes_exe, env, workdir, data_dir,
                         plugin_root, runner, gateway_harness, deadline, version,
-                        head, hook_ids, seeded_row)
+                        head, hook_ids, seeded_row, run_tag)
     except Exception as exc:  # noqa: BLE001
         result = build_result(lane, "hermes", "fail", "lane-error", mode=mode,
                               manifest_hook_ids=hook_ids,
@@ -1784,14 +1796,16 @@ def run_hermes_lane(lane, hermes_root, data_dir, hermes_sha, result_path, *,
 
 def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                       plugin_root, runner, gateway_harness, deadline,
-                      version, head, hook_ids, seeded_row):
+                      version, head, hook_ids, seeded_row, run_tag):
     """The supported live probe for one hermes mode, with delivery evidence
-    read from the isolated store surfaces only (baselined before the probe,
-    so a reused data dir's stale files never count as fresh delivery).
+    read from the isolated store surfaces only. A ledger file that is new or
+    changed since the pre-probe baseline is read, and a rewritten file counts
+    as changed even when its rows are old. Delivery therefore also requires
+    the evidence to name ``seeded_row``, the row this run seeded.
 
-    The prompt names the seeded row's marker so recall can find the row; a
-    prompt with no relation to the seeded content can come back empty and
-    would honestly report delivery unverified."""
+    The prompt names the seeded row's marker and run tag so recall can find
+    the row; a prompt with no relation to the seeded content can come back
+    empty and would honestly report delivery unverified."""
     base = dict(mode=mode, sha=_exe_sha256(hermes_exe), version=version,
                 manifest_hook_ids=hook_ids,
                 callback_evidence=["pre_llm_call"], hermes_sha=None,
@@ -1823,7 +1837,7 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                 "namespace": CANARY_NS,
                 "timestamp": CANARY_TIMESTAMP,
                 "prompt": "canary gateway prompt: recall the row marked "
-                          "%s host canary marker" % MARKER,
+                          "%s host canary marker %s" % (MARKER, run_tag),
             })
             harness.inject_event(payload)
             injected = True
@@ -1837,7 +1851,7 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
         finally:
             harness.stop()
         delivered = injected and _delivery_evidence(
-            data_dir, decisions, pre_size, pre_ops)
+            data_dir, decisions, pre_size, pre_ops, seeded_row=seeded_row)
         return build_result(
             lane, "hermes", "pass" if delivered else "fail",
             "gateway-delivery-verified" if delivered
@@ -1847,7 +1861,8 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                   "the isolated store surfaces only", **base)
     lead = ("canary provider prompt" if mode == "provider"
             else "canary compatibility prompt")
-    prompt = "%s: recall the row marked %s host canary marker" % (lead, MARKER)
+    prompt = "%s: recall the row marked %s host canary marker %s" % (
+        lead, MARKER, run_tag)
     argv = [str(hermes_exe), "chat", "-q", prompt, "--oneshot",
             "--accept-hooks"]
     out = runner(argv, input_bytes=None, env=env, cwd=workdir,
@@ -1857,7 +1872,7 @@ def _run_hermes_probe(lane, mode, hermes_exe, env, workdir, data_dir,
                             command=argv, **base)
     stdout_text = _as_bytes(out.stdout).decode("utf-8", errors="replace")
     delivered = out.returncode == 0 and _delivery_evidence(
-        data_dir, decisions, pre_size, pre_ops)
+        data_dir, decisions, pre_size, pre_ops, seeded_row=seeded_row)
     wrapped = "<memory-context>" in stdout_text or _hermes_log_wrapped(
         Path(data_dir) / "hermes-home")
     if out.returncode != 0:
@@ -1896,9 +1911,9 @@ def _is_delivery_entry(value):
             and isinstance(value.get("id"), str) and bool(value["id"]))
 
 
-def _holds_delivery(path):
-    """True when an ops/ file is a delivery ledger holding at least one
-    delivered-memory entry. A segment is JSONL, one entry per line; the base
+def _holds_delivery(path, seeded_row):
+    """True when an ops/ file is a delivery ledger holding a delivered-memory
+    entry for ``seeded_row``. A segment is JSONL, one entry per line; the base
     ledger is the JSON object the compactor writes (``{"entries": [...]}``,
     see delivery_ledger._load_entries). A file that merely has content, or
     merely parses, is not a ledger: every non-blank line of a segment, and
@@ -1909,16 +1924,17 @@ def _holds_delivery(path):
             with path.open("rb") as handle:
                 lines = [line.strip() for line in handle
                          if line.strip()]
-            return bool(lines) and all(
-                _is_delivery_entry(json.loads(line)) for line in lines)
-        if _DELIVERY_LEDGER_NAME.match(name):
+            entries = [json.loads(line) for line in lines]
+        elif _DELIVERY_LEDGER_NAME.match(name):
             ledger = json.loads(path.read_text(encoding="utf-8"))
             entries = ledger.get("entries") if isinstance(ledger, dict) else None
-            return (isinstance(entries, list) and len(entries) > 0
-                    and all(_is_delivery_entry(entry) for entry in entries))
+        else:
+            return False
+        return (isinstance(entries, list)
+                and all(_is_delivery_entry(entry) for entry in entries)
+                and any(entry["id"] == seeded_row for entry in entries))
     except (OSError, UnicodeError, ValueError):
-        pass
-    return False
+        return False
 
 
 # Returned by _ops_baseline when the listing could not be completed: not the
@@ -1990,9 +2006,9 @@ def _decision_baseline(decisions):
         return None
 
 
-def _fresh_injected_decision(decisions, pre_size):
+def _fresh_injected_decision(decisions, pre_size, seeded_row):
     """True when the decision log grew past ``pre_size`` with a line that
-    says a memory was injected. An unknown baseline (``None``) proves nothing
+    says ``seeded_row`` was injected. An unknown baseline (``None``) proves nothing
     about which lines are new."""
     if pre_size is None:
         return False
@@ -2003,6 +2019,7 @@ def _fresh_injected_decision(decisions, pre_size):
     except OSError:
         return False
     return any(_INJECTED_DECISION.search(line)
+               and line_ids_ground_row(line, seeded_row)
                for line in fresh.decode("utf-8", errors="replace").splitlines())
 
 
@@ -2025,12 +2042,17 @@ def _is_fresh(entry, pre_ops):
     return pre_ops[entry.name] != identity
 
 
-def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
-    """Store-side proof the hermes probe delivered a memory: a fresh decision
-    line that reports an injection, or a delivery-ledger file holding rows
-    that is new or changed under the isolated data dir (``pre_ops`` is the
-    ops/ baseline captured before the probe ran, so stale files from a reused
-    data dir never count as fresh evidence).
+def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None,
+                       seeded_row=None):
+    """Store-side proof the hermes probe delivered ``seeded_row``, the row
+    this run seeded: a fresh decision line that reports its injection, or a
+    delivery ledger holding its entry in an ops/ file that is new or changed
+    since ``pre_ops``, the baseline captured before the probe ran.
+
+    "Changed" does not mean newly delivered: compaction rewrites a base ledger
+    that holds only old rows, and the rewritten file counts as changed. The
+    row id is what ties an entry to this run, so entries for any other row are
+    ignored. Without a known ``seeded_row`` nothing is evidence.
 
     Only those two shapes count. A probe that reaches no delivery path still
     writes under the same directories: store-open timing, the session identity
@@ -2043,10 +2065,12 @@ def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
     A baseline that could not be captured (``_BASELINE_UNKNOWN``) proves
     nothing about which files are new, so the ledger arm is withheld and only
     a fresh decision line can carry the verdict."""
-    if pre_ops is _BASELINE_UNKNOWN:
-        return _fresh_injected_decision(decisions, pre_size)
-    if _fresh_injected_decision(decisions, pre_size):
+    if not isinstance(seeded_row, str) or not seeded_row:
+        return False
+    if _fresh_injected_decision(decisions, pre_size, seeded_row):
         return True
+    if pre_ops is _BASELINE_UNKNOWN:
+        return False
     ops = Path(data_dir) / "ops"
     try:
         if not ops.is_dir():
@@ -2054,7 +2078,7 @@ def _delivery_evidence(data_dir, decisions, pre_size, pre_ops=None):
         entries = [entry for entry in ops.iterdir() if _is_fresh(entry, pre_ops)]
     except OSError:
         return False
-    return any(_holds_delivery(entry) for entry in entries)
+    return any(_holds_delivery(entry, seeded_row) for entry in entries)
 
 
 def _hermes_log_wrapped(hermes_home):
