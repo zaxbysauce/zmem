@@ -259,9 +259,13 @@ def _load_toml(path: Path) -> tuple[dict | None, str | None]:
     read or parsed is (None, error). Without tomllib, only read errors show."""
     try:
         text = path.read_bytes().decode("utf-8-sig")
-        if _tomllib is None:
-            return _load_toml_fallback(text), None
-        return _tomllib.loads(text), None
+        data = (_load_toml_fallback(text) if _tomllib is None
+                else _tomllib.loads(text))
+        # A check would read a non-table here as "nothing is set" and pass.
+        for name in ("features", "memories", "plugins"):
+            if not isinstance(data.get(name, {}), dict):
+                return None, f"{name} is not a table"
+        return data, None
     except FileNotFoundError:
         return None, None
     except (OSError, ValueError, RecursionError) as exc:

@@ -26,6 +26,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCTOR_PY = REPO_ROOT / "skills" / "memory" / "scripts" / "doctor.py"
 STORE_PY = REPO_ROOT / "skills" / "memory" / "scripts" / "store.py"
 PYTHON = sys.executable
+# Every test chooses its own Codex home, also for the in-process calls.
+os.environ.pop("CODEX_HOME", None)
 REAL_GIT = shutil.which("git")
 
 # The schema version doctor must agree with. Imported from the single source of

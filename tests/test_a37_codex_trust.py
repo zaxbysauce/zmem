@@ -418,6 +418,19 @@ def test_a_damaged_config_warns_and_is_named(tmp_path, damage):
         assert str(config) in check["summary"], check
 
 
+@pytest.mark.parametrize("name", ["features", "memories", "plugins"])
+def test_a_config_value_that_is_not_a_table_warns(tmp_path, name):
+    config = tmp_path / ".codex" / "config.toml"
+    config.parent.mkdir()
+    config.write_text(f"{name} = 1\n", encoding="utf-8")
+    checks = doctor._check_codex_memory_and_trust(tmp_path, tmp_path, REPO_ROOT)
+    checks.append(doctor._check_codex_manifest_trust(tmp_path, REPO_ROOT))
+    for check in checks:
+        assert check["status"] == "warn", check
+        assert str(config) in check["summary"], check
+        assert f"{name} is not a table" in check["summary"], check
+
+
 CACHED = "zmem@mk:hooks/hooks.codex.json"
 
 
