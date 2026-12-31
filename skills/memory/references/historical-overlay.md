@@ -2834,7 +2834,8 @@ What one purge does:
   `belief_head_source`, `belief_head_evidence`);
 - deletes evidence rows and entity/alias rows the purge orphaned (evidence that
   a surviving memory still cites is kept; a link of an episode alone does not
-  keep it, because the excerpt can quote the purged text);
+  keep it, because the excerpt can quote the purged text). Evidence that only
+  a deleted episode summary cites goes too;
 - **rewrites, deletes, or refuses** derived copies that carry the text:
   consolidation keepers (the `\n\n--- merged from <id> ---\n` block
   is stripped and entities re-linked), belief heads (rebuilt from surviving
@@ -2883,13 +2884,18 @@ What one purge does:
   version before this one writes only the time, and each of its ids blocks both.
   If such a version uses the same store and purges a memory whose id is in the
   list as `evidence`, the entry stays `evidence`, so this version lets an import bring that memory back:
-  purge with this version only;
+  purge with this version only. A `purged_at` value that cannot be read (only
+  a hand edit makes one) still blocks its id, and `purge` prints a WARNING with
+  the number of such rows;
 - if a post-commit compaction, ledger scrub, or snapshot scrub fails, or if
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
   code is that of the first one. A later `purge --id` for the deny-listed id
   repeats the cleanup phases. In snapshots it also covers the older versions
-  that the same run removed, and it compacts a snapshot that an earlier run
+  that the same run removed. An entry that holds only a time (an older client)
+  or cannot be read belongs to no run: name each such id with `--id`. With
+  `--scrub-backups`, a WARNING names the old entries with the same time. The
+  retry compacts a snapshot that an earlier run
   left without its rows. The retry
   derives its scrub needles from each surviving snapshot row, so it does not
   require the original plaintext as a command-line argument. A scrub retry
@@ -2928,10 +2934,13 @@ Locking: the full `restore` posture (maintenance → schema → backup →
 consolidate locks, plus a live-writer refusal), so nothing can write between
 the deletes and the byte verification.
 
+A locked or damaged store is exit **4** with one REFUSED line: nothing was
+deleted. The line gives the SQLite error name, never a value of a row.
+
 Exit codes: **0** purged, and no residue found (WARNING lines name what is
 still shared with kept text or the schema text, or not checked); **2** bad usage; **3** unknown
 id (named); **4** refused (maintenance/schema/backup/consolidate lock, live
-writer, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
+writer, a locked or damaged store, or a row of another namespace would be deleted or edited); **5** residue remains in the store or ledgers — OR transient
 delivery-ledger lock contention (re-run; the message names which); **6**
 compaction/scrub step failed, a snapshot disappeared, or an installed procedure
 was not retired. The code is that of the first failure, so 6 can hide a later

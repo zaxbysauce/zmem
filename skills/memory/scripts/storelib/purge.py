@@ -51,6 +51,7 @@ from storelib.schema import (
     PURGED_EVIDENCE,
     PURGED_FLAGGED,
     PURGED_MEMORY,
+    PurgedStamp,
     _acquire_schema_lock_with_liveness,
     STORE_PATH,
     SCHEMA_LOCK_POLL_SECONDS,
@@ -66,6 +67,7 @@ from storelib.schema import (
     _strict_acquire_lock,
     _wait_for_open_connections,
     now_iso,
+    read_purged,
 )
 from storelib.backup import (
     BACKUP_LOCK_STALE_SECONDS,
@@ -116,7 +118,6 @@ _EVIDENCE_DELETION = "evidence_deletion"
 _SAME_ROW = "same row"  # (namespace, content) of the row in the store
 _REMOVED = "removed"  # the key of the namespace that it had
 _REMOVED_WITH_FLAG = "removed with flag"  # the same
-_UNKNOWN = "unknown"  # an old deny-list: the named ids of that run
 
 
 class _CrossNamespace(RuntimeError):
@@ -177,14 +178,8 @@ def _denylisted_ids(conn: sqlite3.Connection) -> set[str]:
     kind, so its evidence ids are here too."""
     if not _table_exists(conn, "purged_id"):
         return set()
-    return {mid for mid, stamp in conn.execute(
-        "SELECT id, purged_at FROM purged_id")
-        if not stamp.endswith(PURGED_EVIDENCE)}
-
-
-def _run_of(stamp: str) -> str:
-    """The time in ``purged_at``, without the kind of the id."""
-    return stamp.split(" ", 1)[0]
+    return {mid for mid, stamp in read_purged(conn).items()
+            if stamp.kind != PURGED_EVIDENCE}
 
 
 def _namespace_key(namespace: Any) -> str:
@@ -195,8 +190,7 @@ def _namespace_key(namespace: Any) -> str:
 def _run_stamp(conn: sqlite3.Connection) -> str:
     """The first second that no earlier purge used, so that one time in
     ``purged_at`` means one run."""
-    used = {_run_of(stamp) for (stamp,) in conn.execute(
-        "SELECT DISTINCT purged_at FROM purged_id")}
+    used = {entry.time for entry in read_purged(conn).values()}
     stamp = now_iso()
     while stamp in used:
         stamp = (datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
@@ -209,34 +203,45 @@ def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
     """Every memory id that the runs which purged ``retry_ids`` removed, and
     the ``claims`` of these ids for ``_resolve``. One run writes one time, so
     a retry can find the older versions again after the rows, and with them
-    the update_of chain, are gone.
+    the update_of chain, are gone. An entry without a kind is of an old format
+    or cannot be read: it is in no run, so only a named id of it is retried.
 
     A row that is in the store was not removed. An older client listed the
     evidence ids of a run too, and such an id can be the id of an unrelated
     memory (issue #710)."""
-    stamps = {mid: stamp for mid, stamp in conn.execute(
-        "SELECT id, purged_at FROM purged_id "
-        "WHERE id NOT IN (SELECT id FROM memory) ORDER BY id")}
-    runs: dict[str, list[str]] = {}
-    for rid in retry_ids:
-        runs.setdefault(_run_of(stamps[rid]), []).append(rid)
+    stamps = _removed_stamps(conn)
+    runs = {stamps[rid].time for rid in retry_ids if stamps[rid].kind}
     found: list[str] = []
     claims: dict[str, Any] = {}
     for mid, stamp in stamps.items():
-        if (_run_of(stamp) not in runs or stamp.endswith(PURGED_EVIDENCE)
+        if (stamp.time not in runs
+                or stamp.kind not in (PURGED_MEMORY, PURGED_FLAGGED)
                 or (mid in named and mid not in retry_ids)):
             continue
-        key = stamp.rsplit(" ", 1)[-1]
-        if PURGED_MEMORY in stamp or (
-                PURGED_FLAGGED in stamp and mid in named):
-            claims[mid] = (_REMOVED, key)
-        elif PURGED_FLAGGED in stamp:
-            claims[mid] = (_REMOVED_WITH_FLAG, key)
-        elif mid not in named:
-            claims[mid] = (_UNKNOWN, runs[_run_of(stamp)])
+        if stamp.kind == PURGED_MEMORY or mid in named:
+            claims[mid] = (_REMOVED, stamp.key)
+        else:
+            claims[mid] = (_REMOVED_WITH_FLAG, stamp.key)
         if mid not in named:
             found.append(mid)
     return retry_ids + found, claims
+
+
+def _removed_stamps(conn: sqlite3.Connection) -> dict[str, PurgedStamp]:
+    """The entries whose id is not a memory row of this file."""
+    return read_purged(conn, "WHERE id NOT IN (SELECT id FROM memory) "
+                             "ORDER BY id")
+
+
+def _old_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
+                 named: list[str]) -> list[str]:
+    """The ids that a retry does not take although they have the time of an
+    old entry that it does take. An older client wrote only the time."""
+    stamps = _removed_stamps(conn)
+    times = {stamps[rid].time for rid in retry_ids
+             if not stamps[rid].kind} - {""}
+    return [mid for mid, stamp in stamps.items()
+            if not stamp.kind and stamp.time in times and mid not in named]
 
 
 def _placeholders(ids: list[str]) -> str:
@@ -252,19 +257,19 @@ def _base_id(entry: str) -> str:
 # Resolution (read-only)
 # --------------------------------------------------------------------------
 
-def _orphaned_evidence(conn: sqlite3.Connection, chain: list[str],
+def _orphaned_evidence(conn: sqlite3.Connection,
                        doomed: list[str]) -> dict[str, set[str]]:
     """The evidence that no memory cites after ``doomed`` is deleted, each
-    with the rows of ``chain`` that cite it. A link of an episode does not
+    with the rows of ``doomed`` that cite it. A link of an episode does not
     keep evidence: the excerpt can quote the purged text (issue #255)."""
     tables = [(table, column) for table, column in (
         ("memory_evidence", "memory_id"), ("belief_head_evidence", "source_id"))
-        if chain and _table_exists(conn, table)]
+        if doomed and _table_exists(conn, table)]
     cited: dict[str, set[str]] = {}
     for table, column in tables:
         for mid, ev in conn.execute(
                 "SELECT %s, evidence_id FROM %s WHERE %s IN (%s)" % (
-                    column, table, column, _placeholders(chain)), chain):
+                    column, table, column, _placeholders(doomed)), doomed):
             cited.setdefault(ev, set()).add(mid)
     return {ev: cited[ev] for ev in sorted(cited) if not any(
         conn.execute("SELECT 1 FROM %s WHERE evidence_id=? AND %s NOT IN (%s)"
@@ -291,8 +296,6 @@ def _speaks_for(conn: sqlite3.Connection, mid: str,
         return set()  # the text is gone, so a rename is not visible
     if kind == _REMOVED_WITH_FLAG:
         return set()  # that flag was for the row itself: see ``approved``
-    if kind == _UNKNOWN:
-        return set().union(*(_speaks_for(conn, m, None) for m in known))
     return {row["namespace"]}
 
 
@@ -452,10 +455,12 @@ def _resolve(conn: sqlite3.Connection, ids: list[str],
          "kind": _MERGED_TEXT_EDIT} for k in keepers
         if k["row"]["id"] not in doomed
         and k["row"]["namespace"] not in reach[k["row"]["id"]]]
-    evidence = _orphaned_evidence(conn, chain, doomed)
+    # Also what only a deleted summary cites: its excerpt can quote the text.
+    evidence = _orphaned_evidence(conn, doomed)
     if evidence and _table_exists(conn, "episode_evidence"):
+        homes = {**{sid: h for (sid, _), h in summary_reach.items()}, **reach}
         for ev, citing in evidence.items():
-            speaks_for = set().union(*(reach[mid] for mid in citing))
+            speaks_for = set().union(*(homes[mid] for mid in citing))
             foreign_rows += [
                 {"id": ev, "namespace": ns, "kind": _EVIDENCE_DELETION}
                 for (ns,) in conn.execute(
@@ -2170,8 +2175,12 @@ def _capped(places) -> str:
 
 
 def _why(exc: Exception) -> str:
-    """The text of an unexpected exception can quote what it failed on."""
-    if isinstance(exc, (sqlite3.Error, OSError, RuntimeError, ValueError)):
+    """The text of an unexpected exception can quote what it failed on. So can
+    that of sqlite3: a decode error holds the text of the cell."""
+    if isinstance(exc, sqlite3.Error):
+        return " ".join(filter(None, (
+            type(exc).__name__, getattr(exc, "sqlite_errorname", None))))
+    if isinstance(exc, (OSError, RuntimeError, ValueError)):
         return _esc(exc)
     return type(exc).__name__
 
@@ -2247,6 +2256,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     7 strict scrub found restore-forensic or restore-work directories in
     the backup directory or restore-stash directories beside the store.
     Strict recovery check failures report whether the live purge was applied.
+    A sqlite3 error before the deletion commits (a locked or damaged store) is
+    4: nothing was deleted.
 
     After the deletion commits, every clean-up step runs even when an earlier
     one failed; the exit code is that of the FIRST failure, so 6 can hide a
@@ -2292,6 +2303,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
               file=sys.stderr)
         return 4
     s_token = b_token = c_token = None
+    committed = False
     try:
         # Restore and purge share the maintenance lock for this store.
         # Refuse an incomplete strict scrub before touching live data.
@@ -2375,6 +2387,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             # (only migrate does), and a silent deny-list no-op here would
             # lose the recording behind a success exit.
             schema_mod._ensure_purged_table(conn)
+            unreadable = sum(not e.time for e in read_purged(conn).values())
+            if unreadable:
+                print("[zmem] purge: WARNING - %d deny-list row(s) in "
+                      "purged_id have a purged_at that cannot be read. Each "
+                      "still blocks its id and is in no run" % unreadable,
+                      file=sys.stderr)
             try:
                 res = _resolve(conn, ids)
             except RuntimeError as e:
@@ -2398,6 +2416,13 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             # A retry must reach the older versions too (backups can predate
             # the update that made the requested id).
             retry_run_ids, claims = _same_run_ids(conn, retry_ids, ids)
+            left = _old_run_ids(conn, retry_ids, ids) if scrub_backups else []
+            if left:
+                print("[zmem] purge: WARNING - an older client purged these "
+                      "ids at the same time as a named id: %s. Its entries do "
+                      "not say that it was one run, so backups keep their "
+                      "rows. If they must go too, name them with --id"
+                      % _capped(left), file=sys.stderr)
             for mid, row in res["rows"].items():
                 claims[mid] = (
                     (_REMOVED_WITH_FLAG, _namespace_key(row["namespace"]))
@@ -2445,9 +2470,10 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     return _refuse_foreign(
                         [{**row, "found_in": STORE_PATH.name}
                          for row in e.rows], as_json)
-                except (RuntimeError, sqlite3.Error) as e:
-                    # A transaction refusal or SQLite failure rolls back all
-                    # writes, including the target deletion and entity reaping.
+                except RuntimeError as e:
+                    # A transaction refusal rolls back all writes, including
+                    # the target deletion and entity reaping. A sqlite3.Error
+                    # does too: see the end of this function.
                     print("[zmem] %s" % e, file=sys.stderr)
                     return 4
             else:
@@ -2462,6 +2488,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                     "deleted_evidence": [], "gone_entities": [],
                     "meta_scrubs": [], "retry_ids": retry_ids,
                 }
+            committed = True
             from storelib import procedure_cli
 
             affected_procedures = set(applied["chain"]) | set(retry_run_ids)
@@ -2720,6 +2747,14 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             _print_warnings(warnings, sys.stdout)
             _print_edited(edited, sys.stdout)
         return artifact_status
+    except sqlite3.Error as exc:
+        if committed:
+            raise
+        print("[zmem] purge REFUSED: the store is locked or damaged (%s). "
+              "Nothing was deleted. Stop other users of the store, or check "
+              "it with doctor.py, then run the same command again"
+              % _why(exc), file=sys.stderr)
+        return 4
     finally:
         if c_token is not None:
             _release_lock("consolidate", c_token)

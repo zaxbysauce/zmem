@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from importlib.util import find_spec
 from pathlib import Path
+from typing import NamedTuple
 
 import schema_meta  # single authority for ENTITY_KINDS (issue #356)
 
@@ -3181,9 +3182,46 @@ _BELIEF_SCHEMA_DDL = (
 # evidence ids look like memory ids. It also leaves an entry that is there: if
 # it purges a memory whose id is listed as evidence, the entry stays evidence
 # and does not block an import of that memory.
+#
+# Every reader goes through ``read_purged``: a value that no version writes
+# still blocks its id, and only an entry with a kind belongs to a run.
 PURGED_MEMORY = " memory"
 PURGED_FLAGGED = " flagged"  # a memory that only --allow-cross-namespace let go
 PURGED_EVIDENCE = " evidence"
+_PURGED_STAMP_RE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
+    r"(?:( evidence)|( memory| flagged) ([0-9a-f]{16}))?")
+
+
+class PurgedStamp(NamedTuple):
+    """A ``purged_at`` value. Each field is "" when the value does not say."""
+
+    time: str = ""  # "" also means that the value cannot be read
+    kind: str = ""  # PURGED_MEMORY, PURGED_FLAGGED or PURGED_EVIDENCE
+    key: str = ""  # the hash of the namespace
+
+
+def parse_purged_at(value: object) -> PurgedStamp:
+    """Total: anything that purge did not write reads as an empty stamp."""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    found = isinstance(value, str) and _PURGED_STAMP_RE.fullmatch(value)
+    if not found:
+        return PurgedStamp()
+    time_, evidence, memory, key = found.groups()
+    return PurgedStamp(time_, evidence or memory or "", key or "")
+
+
+def read_purged(conn: sqlite3.Connection, where: str = "",
+                params: tuple = ()) -> dict[str, PurgedStamp]:
+    """The deny-list entries by id. TEXT is read as bytes, because sqlite3
+    raises on a TEXT value that is not UTF-8. A value of another type was not
+    written by purge and reads as NULL."""
+    return {mid: parse_purged_at(value) for mid, value in conn.execute(
+        "SELECT id, CASE typeof(purged_at) WHEN 'text' THEN "
+        "CAST(purged_at AS BLOB) END FROM purged_id " + where, params)}
+
+
 _PURGE_SCHEMA_DDL = (
     """
     CREATE TABLE IF NOT EXISTS purged_id (

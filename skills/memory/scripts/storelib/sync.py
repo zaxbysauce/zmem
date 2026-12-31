@@ -25,7 +25,7 @@ from pathlib import Path
 import embed_profiles as _profiles
 from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.mine import _sanitize_error_text, _sanitize_pack_content
-from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PURGED_EVIDENCE, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso
+from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOBAL_NAMESPACE, MAX_CONTENT_CHARS, PURGED_EVIDENCE, SIGNAL_CONFIDENCE, STATE_EXPIRY_CLASSES, STORE_PATH, _clear_content_norm_dirty, _commit, _normalize_content, _parse_iso_to_epoch, now_iso, read_purged
 from storelib.state_expiry import validate_inject_until
 from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
@@ -1654,16 +1654,13 @@ def _purged_ids(conn: sqlite3.Connection, *, evidence: bool = False) -> set:
 
     An evidence id does not deny a memory: an import can give a record the id
     of an unrelated memory (issue #710)."""
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_id'"
-        ).fetchone()
-        if row is None:
-            return set()
-        return {r[0] for r in conn.execute("SELECT id, purged_at FROM purged_id")
-                if evidence or not r[1].endswith(PURGED_EVIDENCE)}
-    except sqlite3.Error:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_id'"
+    ).fetchone()
+    if row is None:
         return set()
+    return {mid for mid, stamp in read_purged(conn).items()
+            if evidence or stamp.kind != PURGED_EVIDENCE}
 
 
 def _is_purged(conn: sqlite3.Connection, mid: str) -> bool:
@@ -1672,9 +1669,8 @@ def _is_purged(conn: sqlite3.Connection, mid: str) -> bool:
     ).fetchone()
     if row is None:
         return False
-    row = conn.execute(
-        "SELECT purged_at FROM purged_id WHERE id=?", (mid,)).fetchone()
-    return row is not None and not row[0].endswith(PURGED_EVIDENCE)
+    stamp = read_purged(conn, "WHERE id=?", (mid,)).get(mid)
+    return stamp is not None and stamp.kind != PURGED_EVIDENCE
 
 
 def _record_source_change(source_changes, memory_id):
