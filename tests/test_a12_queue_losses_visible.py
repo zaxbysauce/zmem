@@ -422,6 +422,15 @@ class FullExpiredJournalTest(LossesVisibleBase):
         self._enqueue("a12 quiet queue again")
         self._assert_total(4)
 
+    def test_a_record_of_an_op_that_the_queue_holds_is_not_counted(self):
+        held = self._enqueue("a12 held by the queue")
+        self.journal.write_text(json.dumps({
+            "op_id": held["op_id"], "status": "expired",
+            "expired_at": time.time() - 31 * 86400.0}) + "\n", encoding="utf-8")
+        self._enqueue("a12 removes the aged record")
+        self.assertEqual(self._journal_ids(), [])
+        self.assertEqual(self.opqueue.expired_total("local", self.env), 0)
+
     def test_a_journal_error_does_not_refuse_an_enqueue_without_expiries(self):
         self._write_aged_journal(31)
         before = self.journal.read_bytes()
