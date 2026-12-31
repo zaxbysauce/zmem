@@ -139,6 +139,26 @@ def test_a_retry_repeats_the_warning_of_the_first_run():
         assert report["retry_ids_without_record"] == [], report
 
 
+def test_a_retry_after_a_locked_backup_ends_like_the_first_run():
+    with purge_store() as box:
+        target, _ = _shared_word(box)
+        box.backup("store-1.sqlite")
+        box.backup("store-2.sqlite")
+        first = box.purge_with_fault(
+            "real = purge._scrub_snapshot\n"
+            "def fail(path, *a, **k):\n"
+            "    if path.name == 'store-2.sqlite':\n"
+            "        raise RuntimeError('locked')\n"
+            "    return real(path, *a, **k)\n"
+            "purge._scrub_snapshot = fail",
+            target, options=", scrub_backups=True")
+        assert first.returncode == 6, (first.returncode, first.stderr)
+        second = box.purge(target, extra=_scrub(box))
+        assert second.returncode == 0, (second.returncode, second.stderr)
+        assert "WARNING" in second.stdout, second.stdout
+        _warns_again(box.purge(target, extra=_scrub(box)))
+
+
 def test_a_new_backup_copies_the_quoted_record():
     with purge_store() as box:
         target, _ = _shared_word(box)

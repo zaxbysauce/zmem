@@ -3197,8 +3197,9 @@ _BELIEF_SCHEMA_DDL = (
 #
 # ``purged_at`` is the time of the run, then what the id was, and for a memory a
 # hash of its namespace (issue #710). Before the hash, a memory can have
-# "summary" (a derived episode summary) and "verified" (this file was searched
-# for the text of the run and held none). They are not columns of their own, because
+# "summary" (a derived episode summary) and "verified" or "quoted" (this file was
+# searched for the text of the run and held no residue; with "quoted", kept rows
+# shared words with it). They are not columns of their own, because
 # purge never migrates a backup. An older client writes only the time, so its
 # evidence ids look like memory ids. It also leaves an entry that is there: if
 # it purges a memory whose id is listed as evidence, the entry stays evidence

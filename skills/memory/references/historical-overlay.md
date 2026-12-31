@@ -2907,7 +2907,8 @@ What one purge does:
   are skipped or blanked, never fatal). `purged_at` is the time of the run and
   what the id was: `memory`, `flagged` (a memory of another namespace) or
   `evidence`. A memory also has a hash of its namespace, and before it the
-  words `summary` (a derived episode summary) and `verified` (see below). The hash is not
+  words `summary` (a derived episode summary) and `verified` or `quoted` (see
+  below). The hash is not
   salted. A person who has the store or a backup can confirm a guessed namespace
   name. The id of deleted evidence does not block a memory with the same id. A
   version before this one writes only the time, and each of its ids blocks both.
