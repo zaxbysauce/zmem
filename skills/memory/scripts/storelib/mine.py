@@ -970,13 +970,14 @@ def _key_without_text(key: str) -> str:
 
     ``key`` is the older form, "cor|<file>|<text>" or "err|<file>|<text>",
     which put clear text in the queue file. An entry of an older version keeps it,
-    so a reader must pass each key that it finds through this function.
+    so a reader must pass each key that it finds through this function. Secrets
+    are masked before the hash: a hash of a short password can be guessed.
     """
     kind, sep, rest = str(key).partition("|")
     if not sep or kind not in ("cor", "err") or rest.startswith("sha256:"):
         return key
     return kind + "|sha256:" + hashlib.sha256(
-        key.encode("utf-8", "replace")).hexdigest()
+        redact_text(key)[0].encode("utf-8", "replace")).hexdigest()
 
 
 def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None,

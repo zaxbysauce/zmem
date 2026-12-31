@@ -435,6 +435,11 @@ def test_mined_error_keeps_no_text_in_its_key():
         assert "refused" not in item["dedup_key"], item["dedup_key"]
     # The "auto" mode masks the message, so the key was the only clear copy.
     assert _files_with(data / "queue", WORD) == [], items
+    # The secret is masked before the hash, so a guess cannot be checked.
+    from storelib.mine import _key_without_text
+    text = "Connection refused: password=%s for host one"
+    assert (_key_without_text(_old_key(text % WORD))
+            == _key_without_text(_old_key(text % (WORD + "x9"))))
 
 
 def test_mined_error_is_queued_once_with_an_old_or_a_new_key():

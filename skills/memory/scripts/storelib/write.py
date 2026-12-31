@@ -849,8 +849,7 @@ def apply_capture_policy(
     ``type`` ("advisory" | "redacted"), ``message`` (the same human text the
     stderr lines have always printed), and for redactions a ``count``.
     Secret-material guarantee: 'redacted' messages carry ONLY counts;
-    'advisory' messages carry the pattern label plus AT MOST the first 20
-    characters of the matched text (C03/B-01: state the real contract).
+    'advisory' messages carry the rule only, never matched text (issue #758).
     Remote surfaces force capture-mode auto, so only count-only messages
     ever cross a network boundary.
 

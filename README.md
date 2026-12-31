@@ -2487,7 +2487,9 @@ Move them once, on the machine that holds the store:
 drain in `docs/KNOWLEDGE-COMPANION.md` first. The command moves live rows only:
 a superseded row keeps the old name. Change the password in each case.
 
-A remote without a password keeps its name. In these forms zmem cannot tell a
+A remote without a password keeps its name. The one exception is a URL with
+text that is not a port after a host without a dot, and an `@` in a later folder
+(`rclone://remote:dir/a@b.example/x`). In these forms zmem cannot tell a
 password from a host or a path, so a part of the password stays in the name:
 
 - a raw `/` with nothing or only digits between the `:` and it
