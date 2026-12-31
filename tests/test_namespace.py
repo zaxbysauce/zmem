@@ -222,6 +222,47 @@ class TestResolveNamespaceNormalization(unittest.TestCase):
             r2 = _make_git_repo(tmp_path / "b", "https://github.com/org/repo.git")
             self.assertEqual(host.resolve_namespace(r1), host.resolve_namespace(r2))
 
+    def test_remote_user_info_is_removed(self):
+        """Issue #758 AC15: also when the password holds a raw "@" or "/"."""
+        one, two = "Zq8L", "w2Rt9"  # invented parts of one password
+        want = "git.example.test/a/x"
+        for info in ("deploy:" + one + "@" + two, "deploy:" + one + "/" + two,
+                     "deploy:/" + two, "deploy:" + one + "/" + two + "/",
+                     "deploy:" + one + "/" + two + "@" + one,
+                     "deploy:" + one + "@" + two + "/" + one,
+                     "deploy@corp.test:" + one, "deploy:" + one, "deploy",
+                     one + "@" + two, ":" + one):
+            for scheme in ("https", "ssh", "HTTP"):
+                url = "%s://%s@git.example.test/a/x.git" % (scheme, info)
+                self.assertEqual(host._normalize_remote(url), want, info)
+        self.assertEqual(host._normalize_remote(
+            "https://deploy:" + one + "/" + two + "@git.example.test:8443/a/x"),
+            "git.example.test:8443/a/x")
+        self.assertEqual(host._normalize_remote(
+            "ssh://deploy:" + one + "/" + two + "@[2001:db8::1]:22/a/x"),
+            "[2001:db8::1]:22/a/x")
+
+    def test_remote_path_with_an_at_sign_is_kept(self):
+        for url, want in (
+                ("https://host/@scope/x", "host/@scope/x"),
+                ("https://host/a@b/x", "host/a@b/x"),
+                ("https://host:8443/a@b/x", "host:8443/a@b/x"),
+                ("https://host:8443/@scope/x", "host:8443/@scope/x"),
+                ("https://git@host:8443/@scope/x", "host:8443/@scope/x"),
+                ("https://git:Zq8L@host/@scope/x", "host/@scope/x"),
+                ("https://git:Zq8L@host/a@b/x", "host/a@b/x"),
+                ("https://git:Zq8L@git.example.test/a@b.c/x",
+                 "git.example.test/a@b.c/x"),
+                ("ssh://git@[2001:db8::1]:22/a@b/x", "[2001:db8::1]:22/a@b/x"),
+                ("https://[2001:db8::1]/a@b/x", "[2001:db8::1]/a@b/x"),
+                ("git@host:a@b/x.git", "host/a@b/x"),
+                ("git@host:org/repo.git", "host/org/repo"),
+                ("http://local_proxy@127.0.0.1:41234/git/Org/Repo",
+                 "github.com/org/repo")):
+            with mock.patch.dict(os.environ):
+                os.environ.pop("ZMEM_PROXY_FORGE_HOST", None)
+                self.assertEqual(host._normalize_remote(url), want, url)
+
     def test_known_temp_git_repo_remote(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_git_repo(Path(tmp), "git@github.com:zaxbysauce/zmem.git")
