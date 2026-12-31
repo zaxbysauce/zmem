@@ -134,13 +134,14 @@ _TOKEN_SHAPES = (
     r"AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
     r"AIza[0-9A-Za-z_\-]{35}(?![0-9A-Za-z_\-])",
     # Issue #758. The length floors keep ordinary names such as npm_scripts,
-    # hf_datasets and pypi-server.
-    r"glpat-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?",
+    # hf_datasets and xapp-2-frontend, and a glpat- value of only small letters
+    # is a name too.
+    r"glpat-(?=[a-z_-]{0,63}[A-Z0-9])[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?",
     r"npm_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])",
     r"ASIA[0-9A-Z]{16}(?![A-Za-z0-9_])",
     r"hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])",
     r"[rs]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])",
-    r"xapp-[0-9]+-[A-Za-z0-9-]{10,}",
+    r"xapp-[0-9]+-[A-Za-z0-9-]{40,}",
     r"SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{32,64}(?![A-Za-z0-9_-])",
     r"pypi-[A-Za-z0-9_-]{50,}",
     r"do[opr]_v1_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])",
@@ -657,12 +658,14 @@ def has_credential_shape(text: str) -> bool:
 # host.py writes a namespace from a git remote or a folder in lower case, so
 # the exact case of a token is gone (issue #698). These rules are for a
 # namespace only: in text, "akia" and "eyj" need their real case. A "_" can
-# stand before a token here ("x_ghp_"). In any case "asia" and 16 letters is an
-# ordinary name, so that body needs a digit (issue #758).
+# stand before a token here ("x_ghp_"). In any case "asia" and 16 letters, or
+# "glpat-" and some words, is an ordinary name, so that body needs a digit
+# (issue #758).
 _NAMESPACE_BEFORE = r"(?<![A-Za-z0-9])"
 _NAMESPACE_PATTERNS = [
     re.compile(_NAMESPACE_BEFORE + shape.replace(
-        "ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])"), re.IGNORECASE)
+        "ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])").replace(
+        "[A-Z0-9])", "[0-9])"), re.IGNORECASE)
     for shape in _TOKEN_SHAPES
 ] + [_JwtPattern(_NAMESPACE_BEFORE, re.IGNORECASE),
      re.compile(_PEM_BEGIN_RE.pattern, re.IGNORECASE)]

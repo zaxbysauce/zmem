@@ -16,12 +16,12 @@ const TOKEN_SHAPES = [
   String.raw`sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])`,
   String.raw`AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])`,
   String.raw`AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`,
-  String.raw`glpat-[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?`,
+  String.raw`glpat-(?=[a-z_-]{0,63}[A-Z0-9])[A-Za-z0-9_-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?`,
   String.raw`npm_[A-Za-z0-9]{36,}(?![A-Za-z0-9_])`,
   String.raw`ASIA[0-9A-Z]{16}(?![A-Za-z0-9_])`,
   String.raw`hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])`,
   String.raw`[rs]k_live_[A-Za-z0-9]{16,}(?![A-Za-z0-9_])`,
-  String.raw`xapp-[0-9]+-[A-Za-z0-9-]{10,}`,
+  String.raw`xapp-[0-9]+-[A-Za-z0-9-]{40,}`,
   String.raw`SG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{32,64}(?![A-Za-z0-9_-])`,
   String.raw`pypi-[A-Za-z0-9_-]{50,}`,
   String.raw`do[opr]_v1_[A-Za-z0-9]{32,}(?![A-Za-z0-9_])`,
@@ -90,7 +90,8 @@ const NAMESPACE_RULES = [
   ...RULES,
   [/(?<![A-Za-z0-9_])sudo(?![A-Za-z0-9_])\s+-S\b/g, () => MARK],
   ...TOKEN_SHAPES.map((shape) => [new RegExp("(?<![A-Za-z0-9])"
-    + shape.replace("ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])"), "gi"), () => MARK]),
+    + shape.replace("ASIA", "ASIA(?=[0-9A-Z]{0,15}[0-9])")
+      .replace("[A-Z0-9])", "[0-9])"), "gi"), () => MARK]),
   [new RegExp("(?<![A-Za-z0-9])" + JWT, "gi"), JWT_ONLY],
   [/-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/gi, () => MARK],
   // A long token that one "/" splits.
