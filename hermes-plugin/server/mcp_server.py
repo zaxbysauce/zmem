@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -1238,8 +1239,11 @@ def _sanitize_store_error(r: dict[str, Any], limit: int = 200) -> str:
     store.py failure for return to a REMOTE client. The stable ``[zmem] …``
     refusal lines ARE the contract and pass through verbatim; anything else
     (tracebacks, argparse blobs) is collapsed + truncated so raw stderr never
-    leaks wholesale to the network client."""
-    text = (r.get("stderr") or r.get("stdout") or "").strip()
+    leaks wholesale to the network client.
+
+    The text never comes from the child's stdout (issue #623): a read prints
+    its rows there, and a failure is reported before the namespace check."""
+    text = (r.get("stderr") or "").strip()
     if not text:
         return "store command failed (no diagnostic)"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1391,6 +1395,11 @@ def _namespace_guard_denial(
     return None
 
 
+# Commands whose ``[zmem]`` stdout lines report their own change. The stdout
+# of every other command can hold rows, so it never enters an error text.
+_REPORTING_WRITES = frozenset({"add", "update", "supersede", "invalidate"})
+
+
 def _run_store(
     args: list[str], input_text: str | None = None,
     timing: Optional[dict[str, int]] = None,
@@ -1457,16 +1466,20 @@ def _run_store(
         effective = _STORE_TIMEOUT_S if timeout is None else timeout
         # N-24/F-1: CPython populates exc.stdout on Windows via the post-kill
         # communicate(); a post-commit kill's stdout carries the
-        # "[zmem] added memory <id>" line. _sanitize_store_error prefers
-        # stderr, so the evidence is appended INTO the stderr text (bounded)
-        # — the caller's detail then names the commit that landed.
+        # "[zmem] added memory <id>" line. _sanitize_store_error reads
+        # stderr only, so the evidence is appended INTO the stderr text (bounded)
+        # — the caller's detail then names the commit that landed. Only the
+        # report lines of a write are evidence (issue #623).
         child_stdout = exc.stdout or ""
         if isinstance(child_stdout, bytes):
             child_stdout = child_stdout.decode("utf-8", errors="replace")
-        child_stdout = child_stdout.strip()
+        report = " ".join(
+            line.strip() for line in child_stdout.splitlines()
+            if line.startswith("[zmem]")
+        ) if args and args[0] in _REPORTING_WRITES else ""
         stderr_text = f"store.py timed out after {effective}s"
-        if "[zmem]" in child_stdout:
-            stderr_text += " | child stdout: " + child_stdout[:200]
+        if report:
+            stderr_text += " | child stdout: " + report[:200]
         result = {
             "ok": False,
             "stdout": exc.stdout or "",
@@ -4337,8 +4350,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         r = await _run_store_async(["get", "--id", mid],
                                    deadline=deadline, pool="read")
         if not r["ok"]:
-            sanitized = _sanitize_store_error(r)
-            return _error(sanitized or f"memory id {mid} not found")
+            return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
         parsed = None
         malformed = None
@@ -4398,6 +4410,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         args += _namespace_flag(namespace)
         r = await _run_store_async(args, deadline=deadline, pool="read")
         if not r["ok"]:
+            # ``knowledge --json`` reports a refusal as an object on stdout.
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                r = {**r, "stderr": str(json.loads(r["stdout"])["error"])}
             return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
         try:
