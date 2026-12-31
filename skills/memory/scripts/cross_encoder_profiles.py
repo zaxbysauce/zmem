@@ -27,12 +27,12 @@ from pathlib import Path
 DEFAULT_PROFILE = "mini-pair-scorer"
 
 # The mini-pair-scorer profile ships an artifact PAIR, and both halves are
-# pinned (#418). HONEST IDENTITY of the model half (PR-419 review F-023):
-# tests/fixtures/cross_encoder/mini_pair_scorer.onnx is 128 bytes of Git-LFS
-# POINTER TEXT preserved as a plain blob (filter unset) — the pin be30078b…
-# is the digest of those pointer bytes, not of any ONNX; the leg is
-# fixture-only by construction and never executes a real model (a real
-# onnxruntime parse of the pointer text fails closed). The tokenizer half
+# pinned (#418). HONEST IDENTITY of the model half (#735):
+# tests/fixtures/cross_encoder/mini_pair_scorer.onnx is a real 268-byte ONNX
+# graph, committed as a plain blob (filter unset). It only adds up the token
+# ids of a pair, so onnxruntime can load and run it, but it is a test fixture
+# and not a trained reranker. Until #735 the path held the Git LFS pointer of
+# this file, and the pin was the digest of the pointer. The tokenizer half
 # (899 bytes, sha256 caef352a…) is the fixture-pair tokenizer, canonical
 # record pinned by tests/test_cross_encoder.py::_expected_profile_record.
 # PATH NOTE (review PRR-004/F-007): the profile resolves tokenizer.json
@@ -49,7 +49,7 @@ PROFILES: dict[str, dict] = {
         "model_file": "mini_pair_scorer.onnx",
         "tokenizer_file": "tokenizer.json",
         "url": "",
-        "sha256": "be30078bc29868074ddb09c8eefc8170594368fc82908d63988dd9e226c26993",
+        "sha256": "0c0a343a4b37434ddc50972961b1292247884d5c69e20afd4d3c2ab949612a70",
         "tokenizer_sha256": _TOKENIZER_SHA256,
     },
 }

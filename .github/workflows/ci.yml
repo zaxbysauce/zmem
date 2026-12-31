@@ -9,7 +9,8 @@ name: CI
 # and store.py's `consolidate`. The ONE deliberate exception is the
 # test-real-model job (issue #413): it fetches the pinned bytes from the
 # model-minilm-bbd7b466 release asset, sha-verifies them against the in-repo
-# pin, and runs the #376 contract's real-model legs natively.
+# pin, and runs the #376 contract's real-model legs natively, together with
+# the suites that skip a test when the model or its runtime is absent (#735).
 
 on:
   push:
@@ -1124,6 +1125,20 @@ jobs:
           # fake-profile lanes cannot prove this; only the provisioned
           # real model can).
           python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q tests/test_real_model_byte_parity.py
+      - name: Suites that skip without the model (no skips)
+        # Issue #735: the model-absent loop skips a test in each of these files.
+        # paired_models.py gives a private copy of the file the pinned model
+        # from ZMEM_MODELS_CACHE, and fails when any of its tests is skipped.
+        # tests/test_a36_no_orphan_skips.py compares this list with the skips.
+        shell: bash
+        run: |
+          failed=0
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/final-critic.log" tests/test_final_critic_fixes.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/global-union.log" tests/test_global_union.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/subject-dedup.log" tests/test_subject_dedup_supp.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/model-fallback.log" tests/test_model_fallback.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/resource-caps.log" tests/test_embedding_resource_caps.py || failed=1
+          exit "$failed"
 
   # Issue #139: C6 is the native Hermes provenance lane. It is separate from
   # the generic Python 3.11 loop because this acceptance fixture must use the
