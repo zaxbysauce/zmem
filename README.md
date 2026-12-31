@@ -576,8 +576,9 @@ declared ID needs exactly one row. A file that breaks either rule is refused.
 The scorecard reports the set name, pair count, wins, losses and ties under
 `external_paired`, apart from `paired`. These are counts only; a small set
 does not show that either side is better. The scorecard carries
-counts and build/input fingerprints. The existing detailed report can
-contain query text, so use the summary row when sharing only counts.
+counts, build/input fingerprints and, for such a file, its `set_name`. The
+existing detailed report can contain query text, so use the summary row when
+sharing only counts, and choose a `set_name` that you can share.
 
 Scorecard mode stages all requested files before atomically replacing each
 destination. Use regular file destinations in writable directories. A report
