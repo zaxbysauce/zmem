@@ -4,7 +4,6 @@ Runs standalone: python tests/test_canary_run_scoped_evidence.py
 """
 import importlib.util
 import os
-import subprocess
 import sys
 import types
 import unittest
