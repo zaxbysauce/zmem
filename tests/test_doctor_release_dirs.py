@@ -47,13 +47,14 @@ class DoctorReleaseDirectoriesTest(unittest.TestCase):
         self._make_healthy_release(self.base)
         self.previous = {
             key: os.environ.get(key)
-            for key in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR",
+            for key in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
                         "ZMEM_STORE", "ZMEM_DATA", "ZMEM_MODELS_DIR",
                         "ZMEM_MODEL_AUTODOWNLOAD")
         }
         os.environ["HOME"] = str(self.home)
         os.environ["USERPROFILE"] = str(self.home)
         os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.environ.pop("CODEX_HOME", None)
         os.environ["ZMEM_STORE"] = str(self.tmp / "store.sqlite")
         os.environ["ZMEM_DATA"] = str(self.tmp)
         os.environ["ZMEM_MODELS_DIR"] = str(self.tmp / "missing-models")

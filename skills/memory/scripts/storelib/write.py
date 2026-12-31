@@ -471,21 +471,26 @@ class WriteResult(str):
     ``deduped`` marks the add-path fold into an existing row. ``fold_exact``
     is true for a normalized-equal fold, false for a non-exact fold, and
     ``None`` when no fold relation applies or its exactness is unknown.
-    ``replayed`` marks a response from a committed capture receipt."""
+    ``replayed`` marks a response from a committed capture receipt.
+    ``keeper_content`` is the text of the row that a fresh add folded into; it
+    stays in memory and is None for a stored row and for a replay."""
 
     warnings: list
     deduped: bool
     fold_exact: bool | None
     replayed: bool
+    keeper_content: str | None
 
     def __new__(cls, memory_id: str, *, warnings: list | None = None,
                 deduped: bool = False, fold_exact: bool | None = None,
-                replayed: bool = False) -> "WriteResult":
+                replayed: bool = False,
+                keeper_content: str | None = None) -> "WriteResult":
         obj = super().__new__(cls, memory_id)
         obj.warnings = list(warnings or [])
         obj.deduped = deduped
         obj.fold_exact = fold_exact
         obj.replayed = replayed
+        obj.keeper_content = keeper_content
         return obj
 
 
@@ -636,6 +641,20 @@ def _with_policy_marker(tags: str, marker: str) -> str:
     reports the loss. A cut here would hide that loss from it (issue #722).
     """
     return ",".join(sorted({t.strip() for t in (tags or "").split(",") if t.strip()} | {marker}))
+
+
+def keep_safety_tags(tags: str, stored_tags: str) -> str:
+    """Add to ``tags`` the safety markers that ``stored_tags`` has (issue #766).
+
+    For a writer that replaces the tags of an existing row. Like
+    ``_with_policy_marker`` it has no limit; the caller bounds the result.
+    """
+    present, stored = ({t.strip() for t in (value or "").split(",")}
+                       for value in (tags, stored_tags))
+    for marker in _SAFETY_TAGS:
+        if marker in stored - present:
+            tags = _with_policy_marker(tags, marker)
+    return tags
 
 
 def _has_injection_risk_tag(tags: str) -> bool:
@@ -837,6 +856,7 @@ def apply_capture_policy(
     tags: str,
     capture_mode: str,
     exempt_values: frozenset[str] = frozenset(),
+    derive_identity: bool = True,
 ) -> tuple[str, str, str, list[dict]]:
     """Apply capture-time redaction/labeling while preserving provenance.
 
@@ -877,6 +897,11 @@ def apply_capture_policy(
     + key=value), and an output that no longer matches any pattern emits
     no redaction warning at all. Counts are detections, never byte
     changes.
+
+    ``derive_identity=False`` keeps the ``zmem:captured:`` tags as given, but
+    drops one that holds a redaction placeholder. It is for a caller that has
+    only the tags of a row, because an identity is derived from the content
+    (issue #766).
     """
     mode = _normalize_capture_mode(capture_mode)
     allowlisted, allow_scheme = _source_ref_allowlisted(source_ref)
@@ -958,7 +983,10 @@ def apply_capture_policy(
     # identifier in the post-redaction content. This runs before write-side
     # semantic deduplication on add, update and sync imports.
     from storelib import subject as _subject
-    out_tags = _subject.derive_capture_identity(out_tags, out_content)
+    if derive_identity:
+        out_tags = _subject.derive_capture_identity(out_tags, out_content)
+    else:
+        out_tags = _subject.without_masked_capture_tags(out_tags)
     # Scan content, source_ref, AND tags for injection risk: tags are free-form
     # text that is FTS-indexed and surfaced verbatim into model context via
     # recall, so injection text confined to tags must also be tagged. (Symmetric
@@ -2440,6 +2468,7 @@ def add_memory(
                 if _dedup_marker_tags and _dedup_marker_ids
                 and existing["id"] in _dedup_marker_ids else ""
             )
+            keeper_content = transaction.content(existing["id"])
             left_out = transaction.merge_keeper(
                 existing["id"], confidence=confidence, signal=signal, tags=tags,
                 taint=taint, now=tx_now, marker_tags=marker_tags, evidence_ids=normalized_evidence_ids,
@@ -2517,7 +2546,7 @@ def add_memory(
             print(f"[zmem] dedup: existing memory {existing['id']} refreshed "
                   f"(similarity={dedup_sim:.3f}, threshold={DEDUP_SIMILARITY_THRESHOLD})")
             return WriteResult(existing["id"], warnings=warns, deduped=True,
-                               fold_exact=add_fold_exact)
+                               fold_exact=add_fold_exact, keeper_content=keeper_content)
 
         mid = str(uuid.uuid4())
         shash = _source_hash(source_ref)

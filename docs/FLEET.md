@@ -731,6 +731,30 @@ request the projection without changing the committed capture. PostgreSQL
 replays preserve the committed fold relation and content disposition from
 the receipt and set `write_outcome` to `replayed`.
 
+### Spelling inspection (issue #644)
+
+A normalized-equal fold keeps the stored spelling, so `/Data` can stand for
+`/data`. A caller that must know this opts in: `inspect_spelling: true` on the
+MCP and Hermes add tools, or `add --json --inspect-spelling` on the CLI. The
+option implies the outcome projection. Send `include_outcome` too, so that an
+endpoint that ignores the new option still returns version 1.
+
+The opt-in returns `add_outcome_version: 2`. Version 2 has the version 1 fields
+and one more rule: a fresh `normalized_equal` fold offers `inspect_keeper` when
+the text that the caller sent differs from the stored text of the keeper. That
+includes outer whitespace that an adapter trims and text that automatic capture
+redacts. The stored text, keeper and `result` do not change, and the response
+carries neither text.
+
+A version 2 receipt without the action is not proof that the texts are equal.
+A SQLite replay has no historical comparison and offers no action. A
+PostgreSQL replay keeps the committed comparison, and the text sent is part of
+that operation's payload: a retry with other text under the same key is a
+payload mismatch. An adapter whose installed helper predates version 2 keeps
+the confirmed ID and reports `add_outcome_status: unavailable`. Version 1
+receipts are unchanged. A local `store.py` that predates the option refuses it
+without a write.
+
 ## T-10 delivery: the CLI and explicit tools route through the backend (issue #289)
 
 When `ZMEM_REMOTE_URL` is set, `store.py` gains a remote-mode gate (one
@@ -832,6 +856,16 @@ never swallowed or reported at the wrong granularity.
   On Windows, this path syncs the file and preserves replacement order.
   Read or sync failures and projected overflow keep the queue
   unchanged. The enqueue reports its expiries in `expired_dropped`.
+- **The expired journal has two limits** (issue #765). An enqueue removes the
+  records that expired more than 30 days ago, and then the oldest ones until
+  the journal fits `ZMEM_OPQUEUE_MAX_BYTES`. A full journal therefore does not
+  refuse an enqueue. The records of one prune always stay. When they alone are
+  too large, they keep the operation ID, kind and time, and lose the arguments.
+  The enqueue is refused only when not even that fits. The journal counts the
+  removed records in its `removed_records` row, in the same atomic replace.
+  `expired_total` and `doctor --fleet` include this count, and a late receipt
+  does not reduce it. To clear the history after a review, stop the clients of
+  this store and delete `ops-<principal>.expired.jsonl`.
 - **Recovered operations stay out of expiry totals.** A staged journal
   ID still held by the queue is excluded. A delivered operation remains
   excluded after history is pruned. A late definitive success receipt
@@ -846,8 +880,16 @@ never swallowed or reported at the wrong granularity.
   arguments and arbitrary error text. `ZMEM_OPQUEUE_REFUSED_MAX_BYTES`
   falls back to `ZMEM_OPQUEUE_MAX_BYTES` when missing or invalid. No
   records are automatically evicted. Reaching the cap refuses the prune.
+- **An operation that cannot be sent or stored is refused alone** (issue
+  #768). A text with a lone surrogate, or a number that is not finite, has no
+  valid JSON form in UTF-8. `ops-enqueue` refuses it (exit 2, nothing queued).
+  A remote flush marks such a queued operation `rejected` with
+  `invalid_operation` and sends the others. The engine answers `bad_op` for an
+  operation ID or a target ID that SQLite cannot store, and applies the rest of
+  the batch.
 - **Doctor reports what it can measure.** `doctor --fleet` warns about
-  pending, refused, expired, or unreadable evidence. Live and archived
+  pending, refused, expired, or unreadable evidence. It also says how many
+  expired records the journal limits removed. Live and archived
   refusals count once per ID. Samples can include a short live refusal
   preview. Oldest age and flush guidance apply to pending operations.
   The `[PENDING]` overlay shows the newest five plus the number hidden.

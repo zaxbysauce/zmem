@@ -204,10 +204,11 @@ def test_fleet_queue_refuses_write_outcome_before_enqueuing(tmp_path):
     env.update(ZMEM_REMOTE_URL="http://127.0.0.1:9",
                ZMEM_DATA=str(tmp_path), HOME=str(tmp_path), USERPROFILE=str(tmp_path),
                ZMEM_MODEL_AUTODOWNLOAD="0", ZMEM_AUTO_REKEY="0")
-    error = _run_cli(store, tmp_path, env, "add", "--namespace", NS, "--type", "fact",
-                     "--content", "The refused fleet request must not queue", "--json",
-                     "--include-outcome", parse_json=False, expected=2)
-    assert "--include-outcome is not supported in remote mode" in error
+    for flag in ("--include-outcome", "--inspect-spelling"):
+        error = _run_cli(store, tmp_path, env, "add", "--namespace", NS, "--type", "fact",
+                         "--content", "The refused fleet request must not queue", "--json",
+                         flag, parse_json=False, expected=2)
+        assert flag + " is not supported in remote mode" in error
     assert not list(tmp_path.rglob("ops-*.jsonl"))
     assert not (tmp_path / "store.sqlite").exists()
 

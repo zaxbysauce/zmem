@@ -406,17 +406,15 @@ def test_stale_writer_cannot_move_progress_back():
             Path(tmp), transcript, "s")["offset"] == 16
 
 
+LOCK = "mine-history.lock"
+
+
 @contextmanager
 def _lock_create(tmp: str, denied: int):
-    """Deny the first ``denied`` creations of the lock, on a fake clock.
+    """Deny the first ``denied`` opens of the run lock, on a fake clock.
 
-    Yields ``(write, calls, checkpoints)``. Each look at the clock is 1 s.
+    Yields ``(acquire, calls)``. Each look at the clock is 1 s.
     """
-    transcript = Path(tmp) / "s.jsonl"
-    transcript.write_bytes(b'{"a":1}\n')
-    state = hm._empty_checkpoint(transcript, "s")
-    state.update(offset=8, prefix_sha256=hashlib.sha256(
-        transcript.read_bytes()).hexdigest())
     real_open, calls = os.open, []
 
     def create(path, *args, **kwargs):
@@ -430,50 +428,43 @@ def _lock_create(tmp: str, denied: int):
                       time=time.time)
     with mock.patch.object(hm, "time", clock), \
             mock.patch.object(hm.os, "open", create):
-        yield (lambda: hm.write_suffix_checkpoint(
-            Path(tmp), transcript, "s", state), calls,
-            Path(tmp) / "history-checkpoints")
+        yield lambda: hm.acquire_run_lock(Path(tmp), timeout=3), calls
 
 
 def test_lock_denied_once_is_retried():
-    """Windows denies the lock while its last owner is still deleting it."""
+    """Windows can deny the lock file while another program has it open."""
     with tempfile.TemporaryDirectory() as tmp:
-        with _lock_create(tmp, denied=1) as (write, calls, checkpoints):
-            write()
+        with _lock_create(tmp, denied=1) as (acquire, calls):
+            lock = acquire()
+        assert lock is not None
+        hm.release_run_lock(lock)
         assert len(calls) == 2, calls
-        (path,) = checkpoints.iterdir()
-        assert json.loads(path.read_text(encoding="utf-8"))["offset"] == 8
 
 
-def test_lock_denied_for_good_is_reported_after_the_deadline():
+def test_lock_denied_for_good_is_reported():
     with tempfile.TemporaryDirectory() as tmp:
-        with _lock_create(tmp, denied=99) as (write, calls, checkpoints):
+        with _lock_create(tmp, denied=99) as (acquire, calls):
             try:
-                write()
+                acquire()
             except PermissionError:
                 pass
             else:
                 raise AssertionError("the denied lock was not reported")
-        # The clock reads 0 at the start and 3, the deadline, at try 3.
-        assert len(calls) == 3, calls
-        assert list(checkpoints.iterdir()) == []
+        assert len(calls) == 7, calls
 
 
-def test_lock_held_by_another_writer_is_still_a_timeout():
+def test_lock_held_by_another_run_is_waited_for_until_the_deadline():
     with tempfile.TemporaryDirectory() as tmp:
-        with _lock_create(tmp, denied=0) as (write, calls, checkpoints):
-            write()
-            (path,) = checkpoints.iterdir()
-            before = path.read_bytes()
-            lock = path.with_name(path.name + ".lock")
-            lock.write_bytes(b"")
-            try:
-                write()
-            except TimeoutError:
-                pass
-            else:
-                raise AssertionError("the held lock was ignored")
-        assert lock.exists() and path.read_bytes() == before
+        with _lock_create(tmp, denied=0) as (acquire, calls):
+            first = acquire()
+            looks = hm.time.monotonic.call_count
+            assert acquire() is None
+            # One look at the start, and the third one after it is the deadline.
+            assert hm.time.monotonic.call_count - looks == 4
+            hm.release_run_lock(first)
+            second = acquire()
+            assert second is not None
+            hm.release_run_lock(second)
 
 
 def test_line_separator_inside_a_tool_error():
@@ -528,68 +519,55 @@ def _seen(b, seen: list) -> None:
     b.review()
 
 
-def _write_stale(b, *extra: str) -> None:
-    """Store what a run writes when it read the checkpoint before the last run.
-
-    The other run starts from no checkpoint, as the last run did, and its
-    state is written after the last run's.
-    """
-    (path,) = (b.data / "history-checkpoints").glob("*.json")
-    last = path.read_bytes()
-    path.unlink()
-    b.mine(*extra)
-    stale = b.checkpoint()
-    path.write_bytes(last)
-    hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
+def _drain(b, seen: list) -> None:
+    """Run and review until a run offers nothing."""
+    for _ in range(8):
+        b.mine()
+        if not b.queued():
+            return
+        _seen(b, seen)
+    raise AssertionError("the runs never end: %r" % seen)
 
 
-def test_stale_run_does_not_erase_offered_corrections():
+def test_overlapping_limits_offer_each_correction_once():
     with box() as b:
         b.append(b"".join(b.user(text) for text in CORRECTIONS))
         seen = []
-        b.mine("--limit", "1")
+        _overlap(b, ("--limit", "0"), ("--limit", "1"))
         _seen(b, seen)
-        _write_stale(b, "--limit", "0")
-        b.mine()
-        _seen(b, seen)
+        _drain(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS), seen
 
 
-def test_stale_run_with_nothing_new_does_not_erase_held_progress():
+def test_run_with_nothing_new_does_not_erase_held_progress():
     with box() as b:
         seen = []
-        b.append(b.user(CORRECTIONS[0]))
+        first = b.user(CORRECTIONS[0])
+        b.append(first)
         b.mine()
         _seen(b, seen)
-        # A run that finds nothing new writes this same state again.
-        stale = b.checkpoint()
-        b.append(b.user(CORRECTIONS[1]) + b.user(CORRECTIONS[2]))
-        b.mine("--limit", "1")
+        _overlap(b, (), first + b.user(CORRECTIONS[1]) + b.user(
+            CORRECTIONS[2]), ("--limit", "1"))
         _seen(b, seen)
-        hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
-        held = b.checkpoint().get("held")
-        b.mine()
-        _seen(b, seen)
+        _drain(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
-        assert held is True
 
 
-def test_stale_run_does_not_erase_offered_errors():
+def test_overlapping_runs_offer_errors_once():
     with box() as b:
         b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
                  + b.error("t1") + b.error("t2"))
-        assert len(b.mine("--limit", "1")["error_patterns"]) == 1
-        _write_stale(b, "--limit", "0", "--min-count", "3")
+        _overlap(b, ("--limit", "1"), ("--limit", "0", "--min-count", "3"))
+        assert len([m for m in b.queued() if m not in CORRECTIONS]) == 1
         assert b.mine()["error_patterns"] == []
 
 
-def test_stale_run_does_not_restore_offered_counts():
+def test_overlapping_run_does_not_restore_offered_counts():
     with box() as b:
         b.append(b.error("t1"))
         b.mine()
-        stale = b.checkpoint()
-        assert len(b.mine("--min-count", "1")["error_patterns"]) == 1
-        hm.write_suffix_checkpoint(b.data, b.transcript, "session", stale)
+        _overlap(b, ("--min-count", "1"), ())
+        assert len(b.queued()) == 1, b.queued()
         b.append(b.error("t2"))
         assert b.mine()["error_patterns"] == []
 
@@ -646,75 +624,235 @@ def test_absurd_stored_count_costs_no_memory():
         patterns = b.mine()["error_patterns"]
         assert [p["count"] for p in patterns] == [10 ** 12], patterns
 
+
 # Runs ``mine-history``; the steps happen after it read its transcripts and
 # queued its items, just before it writes its first checkpoint.
 OVERLAP = """
 import json, runpy, subprocess, sys
-scripts, transcript = sys.argv[1:3]
-steps, rewrite = json.loads(sys.argv[3])
+scripts, transcript, results = sys.argv[1:4]
+steps = json.loads(sys.argv[4])
 sys.path.insert(0, scripts)
 import history_mining as hm
-write = hm.write_suffix_checkpoint
-def replace(text):
-    with open(transcript, "wb") as handle:
-        handle.write(text.encode("utf-8"))
+write, runs = hm.write_suffix_checkpoint, []
 def late(*args, **kwargs):
     hm.write_suffix_checkpoint = write
     for step in steps:
         if isinstance(step, str):
-            replace(step)
+            with open(transcript, "wb") as handle:
+                handle.write(step.encode("utf-8"))
         else:
-            subprocess.run(step, check=True, stdout=subprocess.DEVNULL)
-    if rewrite:
-        name, number, text = rewrite
-        real, calls = getattr(hm, name), []
-        def rewriting(*a):
-            result = real(*a)
-            calls.append(name)
-            if len(calls) == number:
-                replace(text)
-            return result
-        setattr(hm, name, rewriting)
+            run = subprocess.run(step, capture_output=True, text=True,
+                                 encoding="utf-8")
+            runs.append([run.returncode, run.stdout, run.stderr])
+    with open(results, "w", encoding="utf-8") as handle:
+        json.dump(runs, handle)
     return write(*args, **kwargs)
 hm.write_suffix_checkpoint = late
-sys.argv = [scripts + "/store.py"] + sys.argv[4:]
+sys.argv = [scripts + "/store.py"] + sys.argv[5:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
 
-def _overlap(b, args: tuple, *steps, rewrite=None) -> None:
+def _overlap(b, args: tuple, *steps) -> list:
     """One run with ``args``; the steps happen before its late write.
 
-    A step is the new content of the transcript, or the arguments of a whole
-    other run. ``rewrite`` is ``(function, number, content)``: during the late
-    write, call ``number`` of that function also replaces the transcript.
+    A step is the new content of the transcript, the arguments of a whole
+    other run, or its full command (a list). Returns ``[exit code, stdout,
+    stderr]`` of each other run.
     """
-    if rewrite:
-        rewrite = (*rewrite[:2], rewrite[2].decode("utf-8"))
     command = b.command()
     steps = [step.decode("utf-8") if isinstance(step, bytes)
+             else step if isinstance(step, list)
              else command + list(step) for step in steps]
+    results = b.data.with_name("runs.json")
     result = subprocess.run(
         [sys.executable, "-c", OVERLAP, str(SCRIPTS), str(b.transcript),
-         json.dumps([steps, rewrite]), *command[2:], *args],
+         str(results), json.dumps(steps), *command[2:], *args],
         env=b.env, capture_output=True, text=True, encoding="utf-8",
         timeout=120)
     assert result.returncode == 0, (result.returncode, result.stderr)
+    runs = json.loads(results.read_text(encoding="utf-8"))
+    # Done (0) or refused because this run goes on (75), but no failure.
+    assert all(run[0] in (0, 75) for run in runs), runs
+    return runs
 
 
-def test_run_that_skipped_a_chunk_keeps_what_another_run_owes():
+def test_second_run_is_refused_and_offers_nothing():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        both = b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
+        text = [part for part in b.command() if part != "--json"]
+        as_json, as_text = _overlap(b, (), both, (), text)
+        assert as_json[0] == as_text[0] == 75, (as_json, as_text)
+        payload = json.loads(as_json[1])
+        assert payload["error"] == "another run is in progress", payload
+        for key in "corrections", "rejections", "error_patterns":
+            assert payload[key] == [], payload
+        for run in as_json, as_text:
+            assert "another run is in progress" in run[2], run
+            assert "no new candidates" not in run[1] + run[2], run
+        # Only the first run offered, and the next run offers the rest.
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
+        b.review()
+        assert "error" not in b.mine()
+        assert b.queued() == [CORRECTIONS[1]], b.queued()
+
+
+def test_report_only_run_needs_no_lock():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        report = [part for part in b.command() if part != "--queue"]
+        ((code, out, err),) = _overlap(b, (), report)
+        assert code == 0, err
+        assert [c["message"] for c in json.loads(out)["corrections"]] == [
+            CORRECTIONS[0]], out
+
+
+# Runs ``mine-history`` and stops for good before its first checkpoint write.
+PAUSED = """
+import runpy, sys, time
+sys.path.insert(0, sys.argv[1])
+import history_mining as hm
+def paused(*args, **kwargs):
+    open(marker, "w").close()
+    time.sleep(600)
+marker = sys.argv[2]
+hm.write_suffix_checkpoint = paused
+sys.argv = [sys.argv[1] + "/store.py"] + sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def test_lock_of_a_killed_run_is_recovered():
+    with box() as b:
+        b.append(b"".join(b.user(text) for text in CORRECTIONS))
+        marker = b.data.with_name("paused")
+        first = subprocess.Popen(
+            [sys.executable, "-c", PAUSED, str(SCRIPTS), str(marker),
+             *b.command()[2:]], env=b.env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 60
+            while not marker.exists():
+                assert first.poll() is None, first.returncode
+                assert time.monotonic() < deadline, "the run never paused"
+                time.sleep(0.05)
+            assert b.run().returncode == 75, "both runs proceed"
+        finally:
+            first.kill()
+            first.wait(timeout=30)
+        assert (b.data / LOCK).exists()
+        b.mine()
+        assert sorted(b.queued()) == sorted(CORRECTIONS), b.queued()
+        b.review()
+        b.mine()
+        assert b.queued() == [], b.queued()
+
+
+def test_run_waits_for_a_short_run():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        lock = hm.acquire_run_lock(b.data)
+        second = subprocess.Popen(
+            b.command(), env=b.env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE)
+        try:
+            time.sleep(1)
+        finally:
+            hm.release_run_lock(lock)
+            out, err = second.communicate(timeout=60)
+        assert second.returncode == 0, err
+        assert b.queued() == [CORRECTIONS[0]], out
+
+
+def test_left_over_lock_file_holds_nothing():
+    """Also not one with a process number that is in use again."""
+    for content in b"", b"\xff\x00 not a lock", b"%d:abc" % os.getpid():
+        with box() as b:
+            b.append(b.user(CORRECTIONS[0]))
+            (b.data / LOCK).write_bytes(content)
+            # An older client also left its lock of one checkpoint behind.
+            _, _, name = hm._checkpoint_identity(b.transcript, "session")
+            directory = b.data / "history-checkpoints"
+            directory.mkdir()
+            (directory / (str(name) + ".lock")).touch()
+            b.mine()
+            assert b.queued() == [CORRECTIONS[0]], (content, b.queued())
+
+
+def test_unusable_lock_is_an_error_and_not_a_busy_result():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0]))
+        (b.data / LOCK).mkdir()
+        result = b.run()
+        assert result.returncode == 2, (result.returncode, result.stderr)
+        payload = json.loads(result.stdout)
+        assert payload["error"] == "run lock unavailable", payload
+        assert "run lock unavailable" in result.stderr, result.stderr
+        assert b.queued() == [], b.queued()
+
+
+def test_repeated_chunk_id_offers_each_correction_once():
+    with box() as b:
+        old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+            CORRECTIONS[1], chunk_id="1")
+        seen = []
+        b.append(old)
+        _overlap(b, ("--limit", "1"),
+                 old + b.user(CORRECTIONS[2], chunk_id="2")
+                 + b.user(CORRECTIONS[3], chunk_id="1"), ())
+        _seen(b, seen)
+        _drain(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS), seen
+
+
+def test_two_runs_from_a_held_checkpoint_offer_each_correction_once():
+    with box() as b:
+        old = b"".join(b.user(text, chunk_id="1") for text in CORRECTIONS[:3])
+        seen = []
+        b.append(old)
+        b.mine("--limit", "1")
+        _seen(b, seen)
+        assert b.checkpoint()["held"] is True
+        _overlap(b, ("--limit", "1"),
+                 old + b.user(CORRECTIONS[3], chunk_id="2"), ())
+        _seen(b, seen)
+        _drain(b, seen)
+        assert sorted(seen) == sorted(CORRECTIONS), seen
+
+
+def test_removed_held_checkpoint_does_not_skip_an_older_chunk():
+    with box() as b:
+        b.append(b.user(CORRECTIONS[0], chunk_id="1")
+                 + b.user(CORRECTIONS[1], chunk_id="1"))
+        b.mine("--limit", "1")
+        assert b.queued() == [CORRECTIONS[0]], b.queued()
+        b.review()
+        b.append(b.user(CORRECTIONS[2], chunk_id="2"))
+        (path,) = (b.data / "history-checkpoints").glob("*.json")
+        os.utime(path, (time.time() - 8 * 86400,) * 2)
+        swept = subprocess.run(
+            [sys.executable, str(SCRIPTS / "store.py"), "sweep",
+             "--max-age-days", "7"], env=b.env, capture_output=True,
+            text=True, encoding="utf-8", timeout=60)
+        assert swept.returncode == 0, swept.stderr
+        assert not path.exists()
+        seen = []
+        _drain(b, seen)
+        # Only the checkpoint knew what was offered: that part comes again.
+        assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
+
+
+def test_overlap_with_two_chunks_offers_each_correction_once():
     with box() as b:
         old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
             CORRECTIONS[1], chunk_id="1")
         both = old + b.user(CORRECTIONS[2], chunk_id="2")
         seen = []
-        # The late run read chunk 2 before the other run held chunk 1.
         b.append(both)
         _overlap(b, (), old, ("--limit", "1"), both)
         _seen(b, seen)
-        assert sorted(seen) == sorted([CORRECTIONS[0], CORRECTIONS[2]]), seen
-        b.mine()
-        _seen(b, seen)
+        _drain(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
 
 
@@ -727,8 +865,7 @@ def test_late_held_run_still_offers_its_older_chunk():
         _overlap(b, ("--limit", "1"),
                  old + b.user(CORRECTIONS[2], chunk_id="2"), ())
         _seen(b, seen)
-        b.mine()
-        _seen(b, seen)
+        _drain(b, seen)
         # Also the correction of chunk 2 is not offered a second time.
         assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
 
@@ -744,46 +881,22 @@ def test_late_held_run_does_not_hide_a_skipped_part():
                  old + b.user(CORRECTIONS[3], chunk_id="1")
                  + b.user(CORRECTIONS[2], chunk_id="2"), ())
         _seen(b, seen)
-        b.mine()
-        _seen(b, seen)
+        _drain(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS), seen
 
 
-def test_transcript_rewritten_during_a_late_write_loses_nothing():
-    """Hashes of bytes that no run offered must not be stored as offered."""
-    # The second check is the last one before the hashes are read. The chunk
-    # search works on bytes that were already read for them.
-    for function, number in (("_state_matches_transcript", 2),
-                             ("_latest_chunk", 1)):
-        with box() as b:
-            old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
-                CORRECTIONS[1], chunk_id="1")
-            seen = []
-            b.append(old)
-            _overlap(b, ("--limit", "1"),
-                     old + b.user(CORRECTIONS[2], chunk_id="2"), (),
-                     rewrite=(function, number,
-                              old + b.user(CORRECTIONS[3], chunk_id="2")))
-            _seen(b, seen)
-            assert sorted(seen) == sorted(
-                [CORRECTIONS[0], CORRECTIONS[2]]), (function, seen)
-            b.mine()
-            _seen(b, seen)
-            assert sorted(seen) == sorted(CORRECTIONS), (function, seen)
-
-
-def test_errors_of_another_chunk_are_not_subtracted():
+def test_transcript_changed_before_the_late_write_loses_nothing():
     with box() as b:
-        old = b"".join(b.error("a%d" % i, chunk_id="1") for i in range(3))
-        both = old + b.error("b1", chunk_id="2") + b.error("b2", chunk_id="2")
-        b.append(both)
-        # The late run offers the two errors of chunk 2. The other run stored
-        # the three of chunk 1, which the late run never saw.
-        _overlap(b, (), old, ("--min-count", "5"), both)
-        assert b.checkpoint()["pending"] == {"connection_refused": 3}
-        b.review()
-        patterns = b.mine()["error_patterns"]
-        assert [p["count"] for p in patterns] == [3], patterns
+        old = b.user(CORRECTIONS[0], chunk_id="1") + b.user(
+            CORRECTIONS[1], chunk_id="1")
+        seen = []
+        b.append(old + b.user(CORRECTIONS[2], chunk_id="1"))
+        _overlap(b, ("--limit", "1"),
+                 old + b.user(CORRECTIONS[3], chunk_id="2"))
+        _seen(b, seen)
+        _drain(b, seen)
+        assert sorted(seen) == sorted(
+            CORRECTIONS[:2] + CORRECTIONS[3:]), seen
 
 
 def test_stored_counts_that_a_late_run_offered_do_not_return():
@@ -802,9 +915,8 @@ def test_late_run_of_replaced_bytes_is_ignored():
         b.append(b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1]))
         _overlap(b, (), b.user(CORRECTIONS[2]), ())
         _seen(b, seen)
+        _drain(b, seen)
         assert sorted(seen) == sorted(CORRECTIONS[:3]), seen
-        b.mine()
-        assert b.queued() == [], b.queued()
 
 
 def test_runs_of_different_length_offer_each_correction_once():
@@ -820,36 +932,26 @@ def test_runs_of_different_length_offer_each_correction_once():
                 b.append(long)
                 _overlap(b, ("--limit", "3"), short, (), long)
             _seen(b, seen)
-            assert sorted(seen) == sorted(CORRECTIONS[:3]), (late, seen)
-            b.mine()
-            _seen(b, seen)
+            _drain(b, seen)
             assert sorted(seen) == sorted(CORRECTIONS), (late, seen)
-            b.mine()
-            assert b.queued() == [], (late, b.queued())
             assert "held" not in b.checkpoint(), late
 
 
 def test_late_count_does_not_include_offered_errors():
-    for late in "counter", "offerer":
-        with box() as b:
-            two = b.error("t1") + b.error("t2")
-            three = two + b.error("t3")
-            if late == "counter":
-                b.append(three)
-                _overlap(b, ("--min-count", "5"), two, (), three)
-            else:
-                b.append(two)
-                _overlap(b, (), three, ("--min-count", "5"))
-            assert len(b.queued()) == 1, (late, b.queued())
-            b.review()
-            # One error is left, so one more gives a pattern of two.
-            assert b.mine()["error_patterns"] == [], late
-            b.append(b.error("t4"))
-            patterns = b.mine()["error_patterns"]
-            assert [p["count"] for p in patterns] == [2], (late, patterns)
+    with box() as b:
+        two = b.error("t1") + b.error("t2")
+        b.append(two)
+        _overlap(b, (), two + b.error("t3"), ("--min-count", "5"))
+        assert len(b.queued()) == 1, b.queued()
+        b.review()
+        # One error is left, so one more gives a pattern of two.
+        assert b.mine()["error_patterns"] == []
+        b.append(b.error("t4"))
+        patterns = b.mine()["error_patterns"]
+        assert [p["count"] for p in patterns] == [2], patterns
 
 
-def test_only_offered_errors_after_the_kept_position_are_skipped():
+def test_only_offered_errors_are_skipped():
     with box() as b:
         short = b.user(CORRECTIONS[0]) + b.error("t1") + b.error("t2")
         long = (short + b.user(CORRECTIONS[1]) + b.user(CORRECTIONS[2])
@@ -857,8 +959,7 @@ def test_only_offered_errors_after_the_kept_position_are_skipped():
         b.append(long)
         _overlap(b, ("--limit", "1"), short, (), long)
         b.review()
-        # The late run offered four errors, two of them after the kept
-        # position: skip those two, but not t5 and t6.
+        # The held run offered four errors: skip those, but not t5 and t6.
         b.append(b.error("t5") + b.error("t6"))
         patterns = b.mine()["error_patterns"]
         assert [p["count"] for p in patterns] == [2], patterns
@@ -871,21 +972,6 @@ def test_furthest_complete_run_wins():
         _overlap(b, (), first, (), first + second)
         assert b.checkpoint()["offset"] == len(first + second)
         assert "held" not in b.checkpoint()
-
-
-def test_combined_run_ignores_counts_of_replaced_bytes():
-    with box() as b:
-        b.append(b"".join(b.user("no, use old%dx not old%dy" % (i, i))
-                          for i in range(9))
-                 + b"".join(b.error("t%d" % i) for i in range(5)))
-        b.mine("--limit", "1")
-        b.review()
-        b.transcript.write_bytes(
-            b.user(CORRECTIONS[0]) + b.user(CORRECTIONS[1])
-            + b.error("n1") + b.error("n2"))
-        _write_stale(b, "--limit", "1")
-        assert b.checkpoint()["counted"] == {"connection_refused": 2}
-        assert b.mine()["error_patterns"] == []
 
 
 @contextmanager
@@ -921,8 +1007,7 @@ def _two_states(tmp: str) -> tuple:
 
 def test_file_denied_once_is_retried():
     for target, name, suffix in (
-            (os, "replace", ".json"), (Path, "read_text", ".json"),
-            (Path, "unlink", ".lock")):
+            (os, "replace", ".json"), (Path, "read_text", ".json")):
         with tempfile.TemporaryDirectory() as tmp:
             transcript, first, second = _two_states(tmp)
             hm.write_suffix_checkpoint(Path(tmp), transcript, "s", first)
@@ -950,7 +1035,7 @@ def test_file_denied_for_good_fails_the_write():
                 else:
                     raise AssertionError("%s was not reported" % name)
             assert len(calls) == 7, (name, calls)
-            # The old checkpoint stays; no lock and no temporary file does.
+            # The old checkpoint stays; the temporary file does not.
             assert list(path.parent.iterdir()) == [path], name
             assert path.read_bytes() == before, name
 
@@ -1056,15 +1141,38 @@ def test_damaged_checkpoint_is_a_first_run():
         assert b.queued() == [CORRECTIONS[0]], b.queued()
 
 
+# Runs ``mine-history`` while every checkpoint write is denied, without waits.
+UNWRITABLE = """
+import os, runpy, sys, time, types
+sys.path.insert(0, sys.argv[1])
+import history_mining as hm
+real = os.replace
+def replace(source, target, **kwargs):
+    if os.path.basename(os.path.dirname(target)) == "history-checkpoints":
+        raise PermissionError(13, "Permission denied")
+    return real(source, target, **kwargs)
+os.replace = replace
+hm.time = types.SimpleNamespace(
+    time=time.time, monotonic=time.monotonic, sleep=lambda seconds: None)
+sys.argv = [sys.argv[1] + "/store.py"] + sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def _run_unwritable(b):
+    return subprocess.run(
+        [sys.executable, "-c", UNWRITABLE, str(SCRIPTS), *b.command()[2:]],
+        env=b.env, capture_output=True, text=True, encoding="utf-8",
+        timeout=60)
+
+
 def test_failed_checkpoint_write_names_the_error():
     with box() as b:
         b.append(b.user(CORRECTIONS[0]))
-        b.mine()
-        (path,) = (b.data / "history-checkpoints").glob("*.json")
-        path.with_name(path.name + ".lock").write_bytes(b"")
-        result = b.run()
+        result = _run_unwritable(b)
         assert result.returncode == 2, result.stderr
-        assert "not advanced (TimeoutError)" in result.stderr, result.stderr
+        assert "not advanced (PermissionError)" in result.stderr, result.stderr
+        b.mine()  # the failed run does not keep the lock
 
 
 def test_refresh_of_waiting_transcripts_stops_after_one_failure():
@@ -1079,9 +1187,7 @@ def test_refresh_of_waiting_transcripts_stops_after_one_failure():
         gone.rmdir()
         paths = list((b.data / "history-checkpoints").glob("*.json"))
         assert len(paths) == 2, paths
-        for path in paths:
-            path.with_name(path.name + ".lock").write_bytes(b"")
-        result = b.run()
+        result = _run_unwritable(b)
         assert result.returncode == 0, result.stderr
         assert result.stderr.count("skipping held transcript") == 2, (
             result.stderr)

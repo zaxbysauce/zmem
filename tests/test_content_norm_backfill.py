@@ -179,6 +179,24 @@ def _dataset_roundtrip(tmp: Path, ns: str, content: str, tag: str = ""):
     return src, snap, keeper_id
 
 
+def _drop_content_norm_column(store: Path) -> None:
+    """Give a store the pre-v8 shape. SQLite refuses to drop a column that an
+    index or a trigger still names, and that refusal must be seen: it is a
+    defect of this fixture, not a limit of the SQLite build (issue #735)."""
+    conn = sqlite3.connect(str(store))
+    try:
+        triggers = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' "
+            "AND name LIKE 'memory\\_cnorm\\_%' ESCAPE '\\'").fetchall()
+        for (name,) in triggers:
+            conn.execute(f'DROP TRIGGER "{name}"')
+        conn.execute("DROP INDEX IF EXISTS idx_memory_content_norm")
+        conn.execute("ALTER TABLE memory DROP COLUMN content_norm")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 _FLEET_RESTORE_CODE = (
     "import sys, sqlite3\n"
     "sys.path.insert(0, r'%(scripts)s')\n"
@@ -407,21 +425,11 @@ class ImportStoreNullNormFoldTest(unittest.TestCase):
         ns = "project:cnb-ac3b"
         content = "ac3b column-absent lane keeper november oscar papa"
         src, snap, keeper_id = _dataset_roundtrip(tmp, ns, content)
-        conn = sqlite3.connect(str(snap))
-        conn.execute("DROP INDEX IF EXISTS idx_memory_content_norm")
-        # The post-v8 change tracker references OLD/NEW.content_norm, so it
-        # cannot exist in the legacy snapshot either.
-        conn.execute("DROP TRIGGER IF EXISTS memory_cnorm_au")
-        try:
-            conn.execute("ALTER TABLE memory DROP COLUMN content_norm")
-            conn.commit()
-        except sqlite3.OperationalError as exc:
-            conn.close()
-            self.skipTest(
-                f"this sqlite build cannot DROP COLUMN ({exc}); the legacy "
-                "shape cannot be built here")
-        cols = [row[1] for row in conn.execute("PRAGMA table_info(memory)")]
-        conn.close()
+        if sqlite3.sqlite_version_info < (3, 35):
+            self.skipTest("sqlite before 3.35 has no DROP COLUMN; the legacy "
+                          "shape cannot be built here")
+        _drop_content_norm_column(snap)
+        cols = [row[1] for row in _q(snap, "PRAGMA table_info(memory)")]
         self.assertNotIn("content_norm", cols,
                          "precondition: the source column is verifiably "
                          "absent")
