@@ -298,7 +298,7 @@ and every other status has a `reason`:
 | `retired` | `pointer-retired` | The pointer was withdrawn |
 | `missing` | `no-pointer`, `no-version` | No live pointer, or no file at the pointed version |
 | `unavailable` | `pointer-refused`, `target-error`, `not-utf8`, `read-error`, `store-unavailable`, `store-changed` | This note could not be read or confirmed |
-| `unprocessed` | `byte-ceiling`, `cancelled` | Not delivered; request it again |
+| `unprocessed` | `byte-ceiling`, `cancelled` | Not delivered; request it again. A `byte-ceiling` note can need a larger `--max-response-bytes` |
 
 `--max-response-bytes` (default 1048576) bounds the complete UTF-8 reply. A
 body is complete or absent: at the first entry that does not fit, it and all

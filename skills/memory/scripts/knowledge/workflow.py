@@ -1806,7 +1806,10 @@ def read_many(*, specs, open_store, fingerprint, config,
     except KeyboardInterrupt:
         cancel.requested = True
     finally:
-        store.close()
+        try:
+            store.close()
+        except KeyboardInterrupt:  # the first signal landed just before held()
+            store.close()
     return _batch_reply(done,
                         "cancelled" if cancel.requested else "byte-ceiling")
 

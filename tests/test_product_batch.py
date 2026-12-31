@@ -94,6 +94,17 @@ def hooked_read(self, locator):
 
 
 documents.MarkdownStore.read = hooked_read
+if "at_close" in actions:  # signal as the handle is about to close
+    from knowledge import workflow
+    original_close = workflow._BatchStore.close
+
+    def closing(store):
+        if counts["read"] >= actions["at_close"] and "raised" not in counts:
+            counts["raised"] = 1
+            signal.raise_signal(signal.SIGTERM)
+        original_close(store)
+
+    workflow._BatchStore.close = closing
 atexit.register(lambda: (control / "counts.json").write_text(
     json.dumps(counts), encoding="utf-8"))
 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -457,6 +468,14 @@ def _interrupted_case(world: _World, specs) -> None:
             _assert_no_body(entry, "unprocessed", "cancelled")
         assert result.counts["read"] == 3
         assert world.stages() == []
+
+    # A signal between the last note and the close still closes the handle.
+    result = world.read_many(specs, actions={"at_close": len(specs)})
+    assert result.code == 0, (result.code, result.err[-1500:])
+    assert result.counts["raised"] == 1
+    for spec, entry in zip(specs, result.entries()):
+        _assert_body(world, spec, entry)
+    assert world.stages() == []
 
     result = world.read_many(specs, actions={"3": "fail"})
     assert result.code == 1, result.err[-1500:]
