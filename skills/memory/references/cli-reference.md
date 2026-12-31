@@ -112,6 +112,16 @@ requests leave the quarantine record intact.
 A client without backlog support will leave these operations pending.
 Fleet writes use the configured hub and its receipt path.
 
+## Add outcome and spelling inspection
+
+`add --json --include-outcome` adds versioned write and fold details to the
+receipt. `add --json --inspect-spelling` returns version 2 of those details.
+It offers `inspect_keeper` when a normalized-equal fold kept other text than
+the caller sent. An adapter that changes the text before the CLI passes the
+SHA-256 of the text it received as the option value. Without a value, text from
+stdin (`--content -`) is compared after CRLF becomes LF. Neither option works in
+fleet mode. See `docs/FLEET.md` for the fields.
+
 ## Diagnostics
 
 Run general install diagnostics or the opt-in miss-rate join against an
@@ -277,6 +287,66 @@ be incomplete:
 An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
+
+## Entity pages
+
+`store.py entity-list --json` prints the full catalog. Any of `--limit N`,
+`--fields LIST`, `--cursor C`, or `--max-response-bytes N` returns one bounded
+page instead, from a read-only snapshot. These options require `--json`.
+
+- Order is kind, then canonical name, then ID. `--kind` narrows the catalog.
+- `--limit` is 1 to 1000 entities (default 50). `--max-response-bytes` is 512 to
+  1048576 (default 65536) and bounds the whole UTF-8 reply.
+- `--fields` takes `kind`, `name`, `aliases`, `links` (default
+  `kind,name,links`). Every row has `id` and `alias_count`.
+- The reply is `results`, `revision`, `omitted_count`, and `next_cursor`.
+  `next_cursor` is null on the last page.
+- A cursor is refused with `stale_cursor` after any entity insert, delete,
+  rename, merge, kind change, or alias change, and when `--kind` or `--fields`
+  differ. Links and memories do not change the revision. Restart without
+  `--cursor`.
+- A cursor expires 15 minutes after the request for its page started.
+- An entity larger than the byte cap returns `minimum_budget` with
+  `minimum_required_bytes`. Raise the cap or omit `aliases`.
+
+Each page reads at most one page of entities into the reply, but it scans all
+entity names and aliases to compute `revision`. Remote mode refuses
+`entity-list`.
+
+## Compact entity cards
+
+Cards keep the full legacy format unless you opt in. `store.py entity-card
+build|refresh ENTITY --compact` renders a compact card.
+
+- `--card-bytes` (512-65536, default 2048) bounds the whole card in UTF-8
+  bytes. `--excerpt-bytes` (32-4096, default 240) bounds each mention excerpt.
+- The first line records the format and budgets. A later `refresh` without
+  options, and the `organize` sweep, keep that format. `refresh --legacy`
+  restores the full format.
+- `Citations: N of M` counts the excerpts shown and the live sources. Each
+  mention has `cite=<id>@<rev>`. Source memories are never shortened.
+
+`entity-card expand ENTITY [--citation ID@REV ...]` reads only and prints JSON.
+Repeat `--citation` for each one. Each citation is `current`, `historical`, or `unavailable` with a reason:
+`retired`, `changed` (text or namespace), `moved` (no longer linked to the
+entity), or `missing`. `--include-historical` returns retired text at the cited
+revision. Expanded text is masked like card text, so a secret-shaped token
+shows as `[REDACTED_SECRET]`; `get --id` returns the stored text. With no `--citation`, it lists every alias and live source citation.
+That list has no byte cap.
+
+`entity-card rebuild --compact|--legacy` previews one page of entities and
+writes nothing. Add `--confirm` to replace the live cards on that page. Pages,
+`--limit`, `--kind`, `--cursor`, and `stale_cursor` work as for `entity-list`.
+A rebuild does not create or remove cards, and keeps the replaced rows as
+history. Rerun an interrupted page with the same cursor. A card that cannot be
+rendered or written is reported as `failed` and stays unchanged; a confirmed
+page then exits 1, and the walk continues.
+
+An older zmem client that shares the store renders the legacy format, so its
+own sweep turns compact cards back to legacy.
+
+A compact card cites fewer sources than a legacy card can. Recall still hides
+every source linked to a selected card.
 
 ## Ingest and derived lanes
 

@@ -9,6 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `add --json --inspect-spelling` tells you when a new memory was folded into a
+  stored one that has the same normalized text but a different spelling. The
+  receipt then offers `inspect_keeper`, so you can look at the stored text. The
+  MCP and Hermes add tools have the same option. Receipts of
+  `--include-outcome` do not change
+  ([#644](https://github.com/zaxbysauce/zmem/issues/644)).
+
+- `store.py entity-list --json` can return the entity catalog in small pages:
+  `--limit`, `--fields`, `--cursor` and `--max-response-bytes`. Without these
+  options the full list is the same as before
+  ([#630](https://github.com/zaxbysauce/zmem/issues/630)).
+- Entity cards have an opt-in compact format with a byte limit and a citation
+  for each source: `entity-card build|refresh --compact`. `entity-card expand`
+  shows the full source text, and `entity-card rebuild` converts the cards page
+  by page, in both directions, with a preview first
+  ([#636](https://github.com/zaxbysauce/zmem/issues/636)).
+
 - `reembed --check --json` answers a structured, machine-readable census from
   one read-only snapshot (#609): per-category counts with up to ten sorted
   example IDs (active rows, rows without blobs, embedded IDs missing index
@@ -24,6 +41,20 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   contract, and WAL refusal.
 
 ### Fixed
+
+- zmem now follows a Claude Code installation that you moved with
+  `CLAUDE_CONFIG_DIR`. The host refresh, skill promotion and `mine-history` use
+  the moved directory, and `doctor` reports an unreadable plugin registry as
+  unreadable. If you already set this variable, `mine-history` no longer reads
+  `~/.claude/projects`, and the host refresh needs a registry that lists zmem in
+  the moved directory
+  ([#649](https://github.com/zaxbysauce/zmem/issues/649)).
+
+- The Hermes lanes of the host canary no longer report a delivery that did not
+  happen. Each run seeds its own row with its own tag, and only evidence that
+  names this row counts. Before, a rewritten delivery ledger or the row of
+  another run was enough
+  ([#666](https://github.com/zaxbysauce/zmem/issues/666)).
 
 - Two causes no longer block the queue of offline writes. A write whose ID the
   store cannot hold is refused alone, and the other writes of the batch go

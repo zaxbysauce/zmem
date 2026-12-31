@@ -34,7 +34,11 @@ from storelib.entity import (
     ENTITY_KINDS,
     _DisplayRedactionUnavailable,
     cmd_entity_card,
+    cmd_entity_card_rebuild,
+    entity_card_expand,
+    requested_compact_budgets,
     cmd_entity_list,
+    cmd_entity_list_page,
     cmd_entity_merge,
     cmd_reclassify_entities,
     cmd_reconcile_entity_aliases,
@@ -4284,6 +4288,12 @@ def main():
                              "auto redacts likely secrets by default before writing")
     p_add.add_argument("--include-outcome", action="store_true",
                        help="include versioned write and fold details in --json output")
+    p_add.add_argument("--inspect-spelling", nargs="?", const="", default=None,
+                       metavar="SHA256",
+                       help="offer inspect_keeper when a normalized-equal fold kept "
+                            "other text than the caller sent (implies "
+                            "--include-outcome). An adapter that changes the text "
+                            "passes the SHA-256 of the text it received")
     p_add.add_argument("--capture-op-id", default=None,
                        help="stable UUID for an automatic local capture")
     p_add.add_argument("--capture-source-ts", default=None,
@@ -6255,6 +6265,21 @@ def main():
     p_entity_list.add_argument("--json", action="store_true",
                                help="emit [{id, kind, name, aliases, links}] "
                                     "(default: human list)")
+    # Issue #630: any of these four selects the bounded page reply.
+    p_entity_list.add_argument("--limit", type=nonnegative_int, default=None,
+                               help="return one summary page of at most N "
+                                    "entities (1-1000; default 50 when another "
+                                    "page option is given); requires --json")
+    p_entity_list.add_argument("--fields", default=None,
+                               help="page fields, comma separated: kind, name, "
+                                    "aliases, links (default kind,name,links; "
+                                    "id and alias_count are always returned)")
+    p_entity_list.add_argument("--cursor", default=None,
+                               help="resume from a page's next_cursor")
+    p_entity_list.add_argument("--max-response-bytes", type=nonnegative_int,
+                               default=None,
+                               help="bound the complete page reply in UTF-8 "
+                                    "bytes (512-1048576, default 65536)")
 
     # v10 (issue #60, 5.6): manual entity reconciliation. DRY RUN by default —
     # without --confirm nothing is written (the plan is printed instead).
@@ -6301,6 +6326,48 @@ def main():
         _card_sub.add_argument("--json", dest="json", action="store_true",
                                default=False,
                                help="emit a JSON result")
+    # Issue #636: opt-in compact rendering, expansion and paged rebuild.
+    p_card_expand = entity_card_sub.add_parser(
+        "expand", help="resolve compact-card citations (read-only, JSON)")
+    p_card_expand.add_argument("entity", metavar="ENTITY",
+                               help="entity ID or canonical name")
+    p_card_expand.add_argument("--citation", dest="citations",
+                               action="append", default=[],
+                               help="<id>@<rev> from a card (repeatable); "
+                                    "omit to list every live source and alias")
+    p_card_expand.add_argument("--include-historical", action="store_true",
+                               help="also return retired text at its cited "
+                                    "revision")
+    p_card_rebuild = entity_card_sub.add_parser(
+        "rebuild", help="preview (default) or --confirm re-rendering of one "
+                        "page of live cards (JSON)")
+    _rebuild_format = p_card_rebuild.add_mutually_exclusive_group(required=True)
+    _rebuild_format.add_argument("--compact", action="store_true")
+    _rebuild_format.add_argument("--legacy", action="store_true")
+    p_card_rebuild.add_argument("--confirm", action="store_true",
+                                help="REQUIRED to write")
+    p_card_rebuild.add_argument("--kind", default=None,
+                                choices=list(ENTITY_KINDS))
+    p_card_rebuild.add_argument("--limit", type=nonnegative_int, default=None,
+                                help="entities per page (1-1000, default 50)")
+    p_card_rebuild.add_argument("--cursor", default=None,
+                                help="resume from a page's next_cursor")
+    _refresh_format = p_card_refresh.add_mutually_exclusive_group()
+    _refresh_format.add_argument("--compact", action="store_true",
+                                 help="render the compact format")
+    _refresh_format.add_argument("--legacy", action="store_true",
+                                 help="restore the full legacy format")
+    p_card_build.add_argument("--compact", action="store_true",
+                              help="render the compact format")
+    for _card_sub in (p_card_build, p_card_refresh, p_card_rebuild):
+        _card_sub.add_argument("--card-bytes", type=nonnegative_int,
+                               default=None,
+                               help="compact card limit in UTF-8 bytes "
+                                    "(512-65536, default 2048)")
+        _card_sub.add_argument("--excerpt-bytes", type=nonnegative_int,
+                               default=None,
+                               help="compact excerpt limit in UTF-8 bytes "
+                                    "(32-4096, default 240)")
 
     # Issue #176 (Workstream K PR 5): deterministic reclassification of
     # stored `other` entities. Exactly one mode flag is required; the
@@ -6603,6 +6670,12 @@ def main():
             and not (args.occurred_start and args.occurred_end)):
         ap.error("--type event requires --occurred-start and --occurred-end")
 
+    if args.cmd == "add" and args.inspect_spelling is not None:
+        if args.inspect_spelling and not re.fullmatch(r"[0-9a-f]{64}", args.inspect_spelling):
+            ap.error("add --inspect-spelling takes no value or a lowercase SHA-256")
+        if not args.json:
+            ap.error("add --inspect-spelling requires --json")
+        args.include_outcome = True
     if args.cmd == "add" and args.include_outcome and not args.json:
         ap.error("add --include-outcome requires --json")
 
@@ -8053,6 +8126,15 @@ def main():
         args.max_response_bytes is not None or args.max_total_rows is not None
         or args.max_render_tokens is not None or args.ids_only or args.cursor is not None
     )
+    # Issue #630: an entity page is a bounded read too (read-only open below).
+    entity_page = args.cmd == "entity-list" and any(
+        value is not None for value in (
+            args.limit, args.fields, args.cursor, args.max_response_bytes))
+    # Issue #636: card expansion and rebuild previews never write.
+    card_read_only = args.cmd == "entity-card" and (
+        args.action == "expand"
+        or (args.action == "rebuild" and not args.confirm))
+    bounded_preview = bounded_preview or entity_page or card_read_only
     writer_lease = None
     open_lease = None
     conn = None
@@ -8146,7 +8228,7 @@ def main():
     # wrong-dim blobs with the vec-row insert silently swallowed.
     if args.cmd in {"add", "update", "renew", "recall", "search", "consolidate",
                     "organize", "ingest-jsonl", "apply-ops"} or args.cmd == "reembed" \
-            or args.cmd == "entity-card" \
+            or (args.cmd == "entity-card" and not card_read_only) \
             or (args.cmd == "episode-close" and args.summary):
         # PR-review F1 (PR #81 round 2): episode-close --summary embeds via
         # add_memory — include it so a profile/dimension mismatch refuses
@@ -8180,7 +8262,7 @@ def main():
         or args.cmd == "hermes-convention"
         # Issue #179: entity-card build/refresh writes card rows (a
         # below-threshold no_card write takes the lease harmlessly).
-        or args.cmd == "entity-card"
+        or (args.cmd == "entity-card" and not card_read_only)
         # v12 (issue #64, 9.4): feedback is a write surface — it takes the
         # lease so it serializes against restore/backup like every writer.
         or args.cmd == "feedback"
@@ -8646,10 +8728,16 @@ def main():
                         "warnings": res.warnings,
                     }
                     if args.include_outcome:
-                        from storelib.add_outcome import describe_add
+                        from storelib.add_outcome import content_digest, describe_add
 
+                        spelling = None
+                        if args.inspect_spelling is not None:
+                            sent = args.inspect_spelling or content_digest(args.content)
+                            spelling = (res.keeper_content is not None
+                                        and content_digest(res.keeper_content) != sent)
                         payload.update(describe_add(deduped=res.deduped, exact=res.fold_exact,
-                                                    replayed=res.replayed))
+                                                    replayed=res.replayed,
+                                                    spelling_differs=spelling))
                     print(json.dumps(payload))
             except capture_write.QueuedCapture as exc:
                 if args.json:
@@ -9723,10 +9811,33 @@ def main():
                 sys.exit(75)
             sys.exit(rc)
         elif args.cmd == "entity-list":
+            if entity_page:
+                sys.exit(cmd_entity_list_page(
+                    conn, as_json=args.json, kind=args.kind, fields=args.fields,
+                    limit=args.limit, cursor=args.cursor,
+                    max_response_bytes=args.max_response_bytes))
             sys.exit(cmd_entity_list(conn, kind=args.kind, as_json=args.json))
         elif args.cmd == "entity-merge":
             sys.exit(cmd_entity_merge(conn, from_id=args.from_id, to_id=args.to_id,
                                       confirm=args.confirm))
+        elif args.cmd == "entity-card" and card_read_only:
+            try:
+                if args.action == "expand":
+                    print(json.dumps(entity_card_expand(
+                        conn, entity=args.entity, citations=args.citations,
+                        include_historical=args.include_historical)))
+                    sys.exit(0)
+                sys.exit(cmd_entity_card_rebuild(
+                    conn, compact=requested_compact_budgets(
+                        args.compact, args.card_bytes, args.excerpt_bytes),
+                    kind=args.kind, limit=args.limit, cursor=args.cursor)[0])
+            except (ValueError, _DisplayRedactionUnavailable) as exc:
+                print(f"[zmem] entity-card: {exc}", file=sys.stderr)
+                sys.exit(2)
+            except (OSError, sqlite3.Error):
+                print(json.dumps({"code": "unavailable", "action": "retry"},
+                                 separators=(",", ":")))
+                sys.exit(2)
         elif args.cmd == "entity-card":
             # Issue #179 PR #385 review F-6/PRR-004: the two card-writing
             # surfaces mutually exclude on the SHARED "consolidate" advisory
@@ -9748,12 +9859,26 @@ def main():
             # write path ([zmem] added/superseded ...) go to STDERR so
             # stdout is one pure JSON object (the add --json discipline).
             _card_human_out = None
-            if args.json:
+            _card_json = bool(getattr(args, "json", False))
+            if _card_json:
                 sys.stdout, _card_human_out = sys.stderr, sys.stdout
             try:
                 try:
+                    _card_compact = requested_compact_budgets(
+                        getattr(args, "compact", False), args.card_bytes,
+                        args.excerpt_bytes)
+                    if args.action == "rebuild":
+                        _card_code, _card_wrote = cmd_entity_card_rebuild(
+                            conn, compact=_card_compact, confirm=True,
+                            kind=args.kind, limit=args.limit,
+                            cursor=args.cursor)
+                        if _card_wrote:
+                            _session_write_marker("")
+                        sys.exit(_card_code)
                     card_result = cmd_entity_card(
-                        conn, action=args.action, entity=args.entity)
+                        conn, action=args.action, entity=args.entity,
+                        compact=_card_compact,
+                        legacy=getattr(args, "legacy", False))
                 finally:
                     if _card_human_out is not None:
                         sys.stdout = _card_human_out
@@ -9781,7 +9906,7 @@ def main():
                 sys.exit(2)
             finally:
                 _release_lock("consolidate", _card_token)
-            if args.json:
+            if _card_json:
                 print(json.dumps(card_result))
             else:
                 print(f"[zmem] entity-card {args.action}: "
