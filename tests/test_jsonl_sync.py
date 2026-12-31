@@ -4017,6 +4017,10 @@ class StateUpdateTagTest(_TwoStoreCase):
              {"auto-redacted", "wire"}),
             ("Glaciers carve wide valleys", f"wire;{masked};task:relay",
              {"auto-redacted", "wire", "task:relay"}),
+            # Readers of the safety markers split at commas only.
+            ("Falcons nest on tall cliffs",
+             f"note {masked},prompt-injection-risk",
+             {"auto-redacted", "note", "prompt-injection-risk"}),
         ):
             with self.subTest(content=content):
                 mid = self._shared_row(content, "x")

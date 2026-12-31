@@ -97,7 +97,7 @@ class ManyNeighborAuthority:
         raise AssertionError(f"unexpected gateway SQL: {statement}")
 
 
-# 34 tags of one repeated word: they fill a row and add one word to its text.
+# 33 tags of one repeated word: they fill a row and add one word to its text.
 ROOMY_TAGS = ",".join("-".join(["copper"] * count) for count in range(1, 34))
 FULL_TAGS = f"{ROOMY_TAGS},{'copper-' * 24}x"
 
