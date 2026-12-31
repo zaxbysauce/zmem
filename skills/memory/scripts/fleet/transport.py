@@ -1069,7 +1069,8 @@ class McpHttp:
             expiry_class: str | None = None,
             inject_until: str | None = None,
             deadline_ms: int | None = None,
-            include_outcome: bool = False) -> dict[str, Any]:
+            include_outcome: bool = False,
+            inspect_spelling: bool = False) -> dict[str, Any]:
         args: dict[str, Any] = {
             "content": content, "type": type_, "signal": signal,
             "source_ref": source_ref or None, "tags": tags or None,
@@ -1084,6 +1085,8 @@ class McpHttp:
             args["inject_until"] = inject_until
         if include_outcome:
             args["include_outcome"] = True
+        if inspect_spelling:
+            args["inspect_spelling"] = True
         return self._explicit_call("add", args, "empty-pool")
 
     def supersede(self, memory_id: str, reason: str = "",

@@ -1830,6 +1830,13 @@ _ADD_SCHEMA: Dict[str, Any] = {
                 "type": "boolean",
                 "description": "Request versioned add and fold details; default false.",
             },
+            "inspect_spelling": {
+                "type": "boolean",
+                "description": (
+                    "Offer inspect_keeper when a normalized-equal add kept other "
+                    "spelling or whitespace than sent; implies include_outcome."
+                ),
+            },
             "type": {
                 "type": "string",
                 "enum": _ADD_TYPE_ENUM,
@@ -2099,6 +2106,18 @@ def _capture_identity_middleware(*, tool_name, args, next_call, session_id=None,
         _capture_call.reset(marker)
 
 
+# BEGIN GENERATED confirmed_add. Edit storelib/add_outcome.py, then run
+# python scripts/sync_add_receipt.py
+def _confirmed_add(payload):
+    return (isinstance(payload, dict)
+            and isinstance(payload.get("id"), str)
+            and bool(payload["id"].strip())
+            and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped"))
+# END GENERATED confirmed_add
+
+
 def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]:
     # Load the pure response contract without injecting the store stack into
     # the host application's module search path.
@@ -2112,15 +2131,12 @@ def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]
                 spec.loader.exec_module(module)
                 if callable(getattr(module, "with_add_outcome", None)):
                     return module.with_add_outcome(response, payload)
-    except (OSError, ImportError, SyntaxError):
+    except Exception:
         # An interrupted or mixed installation cannot erase a write receipt.
         pass
     # Mixed installations may lack the projection helper. Preserve a
     # confirmed legacy receipt without inventing new fold details.
-    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
-            and payload["id"].strip() and payload.get("ok") is not False
-            and not payload.get("error")
-            and payload.get("result") in ("stored", "deduped")):
+    if _confirmed_add(payload):
         return {**response, "add_outcome_status": "unavailable"}
     return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
 
@@ -4528,7 +4544,8 @@ class ZmemMemoryProvider(MemoryProvider):
 
     def _tool_add(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         consts = _store_constants()
-        include_outcome = args.get("include_outcome") is True
+        inspect_spelling = args.get("inspect_spelling") is True
+        include_outcome = inspect_spelling or args.get("include_outcome") is True
         mtype = (args.get("type") or "").strip()
         content = (args.get("content") or "").strip()
         if not mtype:
@@ -4594,12 +4611,15 @@ class ZmemMemoryProvider(MemoryProvider):
         # tool through the provider transport — never a local store.py
         # subprocess (the hub stamps attribution and clamps taint itself).
         if self._remote_active():
+            # The hub trims and compares, so it needs the text as sent.
+            sent = args.get("content") if inspect_spelling else content
             resp = self._transport.add(
-                content, type_=mtype, namespace=ns, signal=signal,
+                sent, type_=mtype, namespace=ns, signal=signal,
                 source_ref=source_ref, tags=tags, taint=taint,
                 expiry_class=expiry_class or None,
                 inject_until=inject_until or None,
-                **({"include_outcome": True} if include_outcome else {}))
+                **({"include_outcome": True} if include_outcome else {}),
+                **({"inspect_spelling": True} if inspect_spelling else {}))
             return _transport_write_response(resp, ok_result="stored", action="Add",
                                              include_outcome=include_outcome)
         # PR-review PRR-L (issue #59 review round): Hermes writes are agent
@@ -4620,6 +4640,9 @@ class ZmemMemoryProvider(MemoryProvider):
         ]
         if include_outcome:
             cli_args.append("--include-outcome")
+        if inspect_spelling:
+            cli_args += ["--inspect-spelling", hashlib.sha256(
+                args["content"].encode("utf-8", "surrogatepass")).hexdigest()]
         if tags:
             cli_args += ["--tags", tags]
         if source_ref:

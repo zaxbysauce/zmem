@@ -128,6 +128,7 @@ _WRITE_REFUSALS: dict[str, tuple[tuple[str, Any], ...]] = {
     "add": (
         ("confidence", None), ("taint", None), ("evidence", None),
         ("no_dedup", False), ("include_outcome", False),
+        ("inspect_spelling", None),
         ("occurred_start", ""), ("occurred_end", ""), ("mentioned_at", ""),
     ),
     "update": (

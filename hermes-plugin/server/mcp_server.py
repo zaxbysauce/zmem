@@ -1790,6 +1790,18 @@ def _unresolved_capture() -> dict[str, str]:
     return {"outcome": "unknown", "retry": "resolve_add"}
 
 
+# BEGIN GENERATED confirmed_add. Edit storelib/add_outcome.py, then run
+# python scripts/sync_add_receipt.py
+def _confirmed_add(payload):
+    return (isinstance(payload, dict)
+            and isinstance(payload.get("id"), str)
+            and bool(payload["id"].strip())
+            and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped"))
+# END GENERATED confirmed_add
+
+
 def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, Any]:
     # Direct SQLite server startup does not need the store on sys.path.
     # Load only the pure response contract, and keep a confirmed receipt
@@ -1807,12 +1819,10 @@ def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, A
                 spec.loader.exec_module(module)
                 if callable(getattr(module, "with_add_outcome", None)):
                     return module.with_add_outcome(response, payload)
-    except (OSError, ImportError, SyntaxError):
+    except Exception:
+        # A helper that cannot load or run cannot erase a write receipt.
         pass
-    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
-            and payload["id"].strip() and payload.get("ok") is not False
-            and not payload.get("error")
-            and payload.get("result") in ("stored", "deduped")):
+    if _confirmed_add(payload):
         return {**response, "add_outcome_status": "unavailable"}
     return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
 
@@ -3460,10 +3470,14 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         include_outcome: bool = False,
         operation_id: Optional[str] = None,
         authority_instance: Optional[str] = None,
+        inspect_spelling: bool = False,
     ) -> dict[str, Any]:
         """Capture a grounded memory to the shared store.
 
         Set include_outcome to request versioned write and fold details.
+        Set inspect_spelling (it implies include_outcome) to get version 2
+        details, which offer inspect_keeper when a normalized-equal fold kept
+        other text than you sent.
         With capture_outcome_v1, pass an explicit namespace, client-generated
         operation_id, and the capture_authority_instance from hello. Keep all
         three before submitting. Reconcile a lost reply using resolve_add.
@@ -3493,6 +3507,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             return _deadline_response(deadline)
         mtype = (type or "").strip()
         body = (content or "").strip()
+        # Compare what the caller sent, before this tool trims it.
+        sent_digest = None
+        if inspect_spelling:
+            include_outcome = True
+            sent_digest = hashlib.sha256(
+                (content or "").encode("utf-8", "surrogatepass")).hexdigest()
         # v15 (#173 PR-review F22): creation is validated against the
         # serviceable subset (#326: `state` is serviceable again — the tool
         # carries its expiry params below).
@@ -3600,6 +3620,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                        "expiry_class": expiry or None, "inject_until": until or None}
             if include_outcome:
                 request["include_outcome"] = True
+            if sent_digest:
+                request["inspect_spelling"] = sent_digest
             try:
                 result = await postgres_writer.add_memory(
                     caller.principal_id, operation if operation is not None else uuid4(), ns, request,
@@ -3644,6 +3666,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         ]
         if include_outcome:
             args.append("--include-outcome")
+        if sent_digest:
+            args += ["--inspect-spelling", sent_digest]
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:

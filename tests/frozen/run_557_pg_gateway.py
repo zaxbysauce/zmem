@@ -862,6 +862,25 @@ def run(owner, fixture):
             )
             assert opted_without_flag == {"status": "refused"}, opted_without_flag
 
+            # Issue #644: the comparison uses the text sent and the stored row.
+            spelled = "Fixture exports are collected under /Data."
+            spell_args = dict(detail_args, inspect_spelling=True)
+            kept = await postgres_call("add", content=spelled, **spell_args)
+            assert kept["result"] == "stored" and kept["next_actions"] == [], kept
+            same_text = await postgres_call("add", content=spelled, **spell_args)
+            assert same_text["id"] == kept["id"] and same_text["next_actions"] == [], same_text
+            unasked = await postgres_call("add", content=spelled.lower(), **detail_args)
+            assert unasked["add_outcome_version"] == 1 and unasked["next_actions"] == [], unasked
+            other_text = await postgres_call("add", content=spelled.lower(), **spell_args)
+            assert other_text["id"] == kept["id"], other_text
+            assert other_text["add_outcome_version"] == 2, other_text
+            assert other_text["fold_relation"] == "normalized_equal", other_text
+            assert other_text["next_actions"] == ["inspect_keeper"], other_text
+            assert owner.execute(
+                "SELECT content FROM zmem_passive.memory WHERE id=%s", (UUID(kept["id"]),),
+            ).fetchone() == (spelled,)
+            print("PASS_POSTGRES_SPELLING_INSPECTION", flush=True)
+
             async def reconnect_capture():
                 fresh = await connect(stack, url, PRINCIPAL, "reconnect")
 

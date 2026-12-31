@@ -471,21 +471,26 @@ class WriteResult(str):
     ``deduped`` marks the add-path fold into an existing row. ``fold_exact``
     is true for a normalized-equal fold, false for a non-exact fold, and
     ``None`` when no fold relation applies or its exactness is unknown.
-    ``replayed`` marks a response from a committed capture receipt."""
+    ``replayed`` marks a response from a committed capture receipt.
+    ``keeper_content`` is the text of the row that a fresh add folded into; it
+    stays in memory and is None for a stored row and for a replay."""
 
     warnings: list
     deduped: bool
     fold_exact: bool | None
     replayed: bool
+    keeper_content: str | None
 
     def __new__(cls, memory_id: str, *, warnings: list | None = None,
                 deduped: bool = False, fold_exact: bool | None = None,
-                replayed: bool = False) -> "WriteResult":
+                replayed: bool = False,
+                keeper_content: str | None = None) -> "WriteResult":
         obj = super().__new__(cls, memory_id)
         obj.warnings = list(warnings or [])
         obj.deduped = deduped
         obj.fold_exact = fold_exact
         obj.replayed = replayed
+        obj.keeper_content = keeper_content
         return obj
 
 
@@ -2439,6 +2444,7 @@ def add_memory(
                 if _dedup_marker_tags and _dedup_marker_ids
                 and existing["id"] in _dedup_marker_ids else ""
             )
+            keeper_content = transaction.content(existing["id"])
             left_out = transaction.merge_keeper(
                 existing["id"], confidence=confidence, signal=signal, tags=tags,
                 taint=taint, now=tx_now, marker_tags=marker_tags, evidence_ids=normalized_evidence_ids,
@@ -2516,7 +2522,7 @@ def add_memory(
             print(f"[zmem] dedup: existing memory {existing['id']} refreshed "
                   f"(similarity={dedup_sim:.3f}, threshold={DEDUP_SIMILARITY_THRESHOLD})")
             return WriteResult(existing["id"], warnings=warns, deduped=True,
-                               fold_exact=add_fold_exact)
+                               fold_exact=add_fold_exact, keeper_content=keeper_content)
 
         mid = str(uuid.uuid4())
         shash = _source_hash(source_ref)
