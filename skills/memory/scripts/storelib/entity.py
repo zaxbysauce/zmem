@@ -52,7 +52,9 @@ identically on every host.)
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -72,7 +74,10 @@ from schema_meta import (
     worse_taint,
 )
 from storelib.ops_tokens import RUNNER_HEADS
-from storelib.prepared_embedding import StalePreparedEmbedding
+from storelib.prepared_embedding import (
+    StalePreparedEmbedding,
+    VectorPreparationUnavailable,
+)
 from storelib.schema import (
     GLOBAL_NAMESPACE,
     _as_of_temporal_predicate,
@@ -81,6 +86,7 @@ from storelib.schema import (
     now_iso,
 )
 from storelib import generation as _store_generation
+from storelib import response_budget
 
 # The single link role shipped in v10. The column exists so phase 6 (links)
 # can enrich relationships without another migration; every v10 link row
@@ -1392,6 +1398,176 @@ def cmd_entity_list(
     return 0
 
 
+# Issue #630: opt-in bounded summary pages. ``cmd_entity_list`` above stays the
+# full legacy export.
+ENTITY_PAGE_BATCH = 400          # ids per IN (...) read, under SQLite's 999
+ENTITY_PAGE_DEFAULT_LIMIT = 50
+ENTITY_PAGE_MAX_LIMIT = 1000
+ENTITY_PAGE_FIELDS = ("kind", "name", "aliases", "links")
+_ENTITY_PAGE_DEFAULT_FIELDS = ("kind", "name", "links")
+_ENTITY_PAGE_ORDER = "kind,name,id;v1"
+
+
+def _entity_page_fields(fields: str | None) -> tuple[str, ...]:
+    """Parse ``--fields``; ``id`` and ``alias_count`` are always returned."""
+    if fields is None:
+        return _ENTITY_PAGE_DEFAULT_FIELDS
+    wanted = {token.strip() for token in fields.split(",") if token.strip()}
+    if wanted - set(ENTITY_PAGE_FIELDS) - {"id", "alias_count"}:
+        raise response_budget.BudgetError("invalid_fields")
+    return tuple(name for name in ENTITY_PAGE_FIELDS if name in wanted)
+
+
+def _entity_identity_stream(conn: sqlite3.Connection, kind: str | None):
+    """Every entity's identity (id, kind, name, aliases) in page order.
+
+    The bounded encoder hashes this stream into the catalog revision, so any
+    insert, delete, rename, merge or alias change invalidates a cursor, even
+    when the row count stays the same. One row is held at a time.
+    """
+    rows = conn.execute(
+        "SELECT e.id, e.kind, e.canonical_name, a.alias_norm FROM entity e "
+        "LEFT JOIN entity_alias a ON a.entity_id = e.id "
+        + ("WHERE e.kind=? " if kind else "")
+        + "ORDER BY e.kind, e.canonical_name, e.id, a.alias_norm",
+        (kind,) if kind else (),
+    )
+    for (eid, ekind, name), group in itertools.groupby(
+            rows, key=lambda r: (r[0], r[1], r[2])):
+        yield {"id": eid, "kind": ekind, "name": name,
+               "aliases": [r[3] for r in group if r[3] is not None]}
+
+
+def _entity_page_rows(conn: sqlite3.Connection, kind: str | None,
+                      fields: tuple[str, ...], limit: int, after: dict | None):
+    """Keyset page after ``after``; aliases and links read for these ids only."""
+    clauses, params = [], []
+    if kind:
+        clauses.append("kind=?")
+        params.append(kind)
+    if after is not None:
+        clauses.append("(kind, canonical_name, id) > (?,?,?)")
+        params.extend((after["kind"], after["name"], after["id"]))
+    where = "WHERE " + " AND ".join(clauses) + " " if clauses else ""
+    page = conn.execute(
+        "SELECT id, kind, canonical_name FROM entity " + where
+        + "ORDER BY kind, canonical_name, id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    for start in range(0, len(page), ENTITY_PAGE_BATCH):
+        chunk = page[start:start + ENTITY_PAGE_BATCH]
+        ids = [r[0] for r in chunk]
+        marks = ",".join("?" * len(ids))
+        aliases: dict[str, list[str]] = {}
+        if "aliases" in fields:
+            for eid, alias in conn.execute(
+                    "SELECT entity_id, alias_norm FROM entity_alias WHERE "
+                    f"entity_id IN ({marks}) ORDER BY entity_id, alias_norm", ids):
+                aliases.setdefault(eid, []).append(alias)
+            alias_counts = {eid: len(v) for eid, v in aliases.items()}
+        else:
+            alias_counts = dict(conn.execute(
+                "SELECT entity_id, COUNT(*) FROM entity_alias WHERE "
+                f"entity_id IN ({marks}) GROUP BY entity_id", ids).fetchall())
+        links: dict[str, int] = {}
+        if "links" in fields:
+            links = dict(conn.execute(
+                "SELECT entity_id, COUNT(*) FROM memory_entity WHERE "
+                f"entity_id IN ({marks}) GROUP BY entity_id", ids).fetchall())
+        for eid, ekind, name in chunk:
+            row = {"id": eid, "alias_count": alias_counts.get(eid, 0)}
+            if "kind" in fields:
+                row["kind"] = ekind
+            if "name" in fields:
+                row["name"] = _mask_entity_display(name)
+            if "aliases" in fields:
+                row["aliases"] = [_mask_entity_display(a)
+                                  for a in aliases.get(eid, [])]
+            if "links" in fields:
+                row["links"] = links.get(eid, 0)
+            yield row
+
+
+def entity_list_page(
+    conn: sqlite3.Connection, *, kind: str | None = None,
+    fields: str | None = None, limit: int | None = None,
+    cursor: str | None = None, max_response_bytes: int | None = None,
+) -> dict:
+    """One bounded page of entity summaries from a single read snapshot.
+
+    The reply and its cursor come from the #620 bounded encoder. Raises
+    response_budget.BudgetError for a refused or stale request.
+    """
+    wanted = _entity_page_fields(fields)
+    limit = ENTITY_PAGE_DEFAULT_LIMIT if limit is None else limit
+    max_bytes = 65536 if max_response_bytes is None else max_response_bytes
+    if not 1 <= limit <= ENTITY_PAGE_MAX_LIMIT:
+        raise response_budget.BudgetError("invalid_budget")
+    if not 512 <= max_bytes <= 1048576:
+        raise response_budget.BudgetError(
+            "invalid_budget", minimum_required_bytes=512)
+    options = response_budget.BudgetOptions(
+        limit=limit, max_total_rows=limit, max_response_bytes=max_bytes,
+        max_render_tokens=1048576, cursor=cursor)
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN")
+    try:
+        path = os.path.realpath(
+            conn.execute("PRAGMA database_list").fetchone()[2])
+        info = os.stat(path)
+        # No mutation generation here: every memory write bumps it, and the
+        # revision already covers the catalog itself.
+        identity = {
+            "path": os.path.normcase(path), "device": info.st_dev,
+            "inode": info.st_ino,
+            "incarnation": _store_generation.read_store_incarnation(conn),
+        }
+        return response_budget.render_page_stream(
+            lambda: _entity_identity_stream(conn, kind), options,
+            seek_factory=lambda after: _entity_page_rows(
+                conn, kind, wanted, limit, after),
+            operation="entity-list",
+            scope={"kind": kind, "fields": wanted, "order": _ENTITY_PAGE_ORDER},
+            identity=identity, now=response_budget.current_time(), sliding=True)
+    except response_budget.BudgetError as exc:
+        if exc.code != "minimum_budget":
+            raise
+        raise response_budget.BudgetError(
+            exc.code, action="increase_budget_or_reduce_fields",
+            minimum_required_bytes=exc.minimum_required_bytes,
+            minimum_required_tokens=exc.minimum_required_tokens) from None
+    finally:
+        if started:
+            conn.rollback()
+
+
+def cmd_entity_list_page(conn: sqlite3.Connection, *, as_json: bool,
+                         **request) -> int:
+    """Print one ``entity_list_page`` reply (JSON only)."""
+    try:
+        if not as_json:
+            raise response_budget.BudgetError("json_required")
+        payload = entity_list_page(conn, **request)
+    except response_budget.BudgetError as exc:
+        print(json.dumps(exc.as_dict(), separators=(",", ":")))
+        return 2
+    except _DisplayRedactionUnavailable as exc:
+        print(f"[zmem] entity-list: {exc}; refusing to print raw entity "
+              "names", file=sys.stderr)
+        return 2
+    except (OSError, sqlite3.Error, ValueError):
+        print(json.dumps({"code": "unavailable", "action": "retry"},
+                          separators=(",", ":")))
+        return 2
+    data = response_budget.cli_response_bytes(payload)
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(data)
+    else:
+        sys.stdout.write(data.decode("utf-8"))
+    return 0
+
+
 def cmd_entity_merge(
     conn: sqlite3.Connection,
     from_id: str,
@@ -2018,12 +2194,136 @@ def _card_mention_line(r) -> str:
             f"source_ref={r['ref'] or ''} text={text}")
 
 
+# Issue #636: opt-in compact rendering. The first line records the format and
+# its byte budgets, so later refreshes and the cadence sweep keep the card
+# compact without a schema change. Legacy cards start with ``Entity: ``.
+CARD_COMPACT_BYTES_DEFAULT = 2048
+CARD_EXCERPT_BYTES_DEFAULT = 240
+_CARD_COMPACT_BYTES_RANGE = (512, 65536)
+_CARD_EXCERPT_BYTES_RANGE = (32, 4096)
+_CARD_COMPACT_HEAD_RE = re.compile(
+    r"Card: compact v1 card_bytes=(\d{1,9}) excerpt_bytes=(\d{1,9})\n")
+_CARD_CITATION_REV_RE = re.compile(r"[0-9a-f]{16}")
+_CARD_SOURCE_ORDER = (
+    "ORDER BY COALESCE(m.confidence, 0.0) DESC, m.ingestion_ts DESC, m.id ASC")
+
+
+def card_compact_budgets(content: str | None) -> tuple[int, int] | None:
+    """(card_bytes, excerpt_bytes) of a compact card; None for legacy.
+
+    A header outside the allowed ranges was not written by zmem: None, so the
+    next refresh or sweep replaces the card.
+    """
+    match = _CARD_COMPACT_HEAD_RE.match(content or "")
+    if not match:
+        return None
+    budgets = int(match[1]), int(match[2])
+    for value, (low, high) in zip(
+            budgets, (_CARD_COMPACT_BYTES_RANGE, _CARD_EXCERPT_BYTES_RANGE)):
+        if not low <= value <= high:
+            return None
+    return budgets
+
+
+def requested_compact_budgets(
+    compact: bool, card_bytes: int | None, excerpt_bytes: int | None,
+) -> tuple[int, int] | None:
+    """Validate the ``--compact`` options; None when not asked for."""
+    if not compact:
+        if card_bytes is not None or excerpt_bytes is not None:
+            raise ValueError("--card-bytes and --excerpt-bytes need --compact")
+        return None
+    chosen = []
+    for flag, value, default, (low, high) in (
+            ("--card-bytes", card_bytes, CARD_COMPACT_BYTES_DEFAULT,
+             _CARD_COMPACT_BYTES_RANGE),
+            ("--excerpt-bytes", excerpt_bytes, CARD_EXCERPT_BYTES_DEFAULT,
+             _CARD_EXCERPT_BYTES_RANGE)):
+        value = default if value is None else value
+        if not low <= value <= high:
+            raise ValueError(f"{flag} must be between {low} and {high}")
+        chosen.append(value)
+    return chosen[0], chosen[1]
+
+
+def card_citation(memory_id: str, namespace: str, content: str) -> str:
+    """``<id>@<rev>``: rev changes when the text is edited or the row moves."""
+    digest = hashlib.sha256(f"{namespace}\0{content}".encode("utf-8"))
+    return f"{memory_id}@{digest.hexdigest()[:16]}"
+
+
+def _clip_utf8(text: str, limit: int) -> str:
+    """At most ``limit`` UTF-8 bytes, never cutting a code point."""
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    mark = "\u2026"
+    return data[:limit - len(mark.encode("utf-8"))].decode("utf-8", "ignore") + mark
+
+
+def _render_compact_card(
+    *, entity_id: str, name: str, kind: str, aliases: list, selected: list,
+    total: int, last_seen: str, mask_values: list, budgets: tuple[int, int],
+) -> tuple[str, list[str]]:
+    """Compact card text within ``card_bytes``, and the ids it cites.
+
+    Every value is masked BEFORE it is clipped, so a clip can never leave
+    the readable head of a credential behind.
+    """
+    card_bytes, excerpt_bytes = budgets
+
+    def masked(value):
+        return _mask_card_identity_text(value, mask_values)
+
+    shown_aliases, used = [], 0
+    for alias in aliases:
+        alias = _clip_utf8(masked(alias), excerpt_bytes)
+        used += len(alias.encode("utf-8")) + 2
+        if used > card_bytes // 4:
+            break
+        shown_aliases.append(alias)
+    alias_line = "Aliases: " + ", ".join(shown_aliases)
+    if len(shown_aliases) < len(aliases):
+        alias_line += f" (+{len(aliases) - len(shown_aliases)} more)"
+    title = _clip_utf8(masked(name), min(excerpt_bytes, 128))
+
+    mentions, used = [], 0
+    for r in selected:
+        text = _CARD_TEXT_WS_RE.sub(" ", r["content"] or "").strip()
+        line = (
+            f"- cite={card_citation(r['mid'], r['ns'], r['content'] or '')} "
+            f"score={r['conf']:.6f} last_seen={r['ts']} "
+            f"text={_clip_utf8(masked(text), excerpt_bytes)}")
+        used += len(line.encode("utf-8")) + 1
+        if used > card_bytes:
+            break
+        mentions.append(line)
+
+    while True:
+        out = masked("\n".join([
+            f"Card: compact v1 card_bytes={card_bytes} "
+            f"excerpt_bytes={excerpt_bytes}",
+            f"Entity: {title}", f"Kind: {kind}", alias_line,
+            f"Citations: {len(mentions)} of {total}", "Mentions:", *mentions,
+            f"Last seen: {last_seen}",
+            f"Expand: entity-card expand {entity_id}",
+        ]) + "\n")
+        if len(out.encode("utf-8")) <= card_bytes:
+            return out, [r["mid"] for r in selected[:len(mentions)]]
+        if not mentions:
+            raise ValueError(
+                f"card header for entity {entity_id} does not fit in "
+                f"{card_bytes} bytes; raise --card-bytes")
+        mentions.pop()
+
+
 def build_entity_card_text(
     conn: sqlite3.Connection,
     *,
     entity_id: str,
     min_mentions: int,
     top_n: int,
+    compact: tuple[int, int] | None = None,
 ) -> tuple[str, list[str], str] | None:
     """Deterministically render entity_id's card.
 
@@ -2079,12 +2379,12 @@ def build_entity_card_text(
     rows = conn.execute(
         "SELECT m.id AS mid, m.content AS content, m.source_ref AS ref, "
         "COALESCE(m.confidence, 0.0) AS conf, m.ingestion_ts AS ts, "
-        "m.taint AS taint "
+        "m.taint AS taint, m.namespace AS ns "
         "FROM memory m JOIN memory_entity me ON me.memory_id = m.id "
         "WHERE me.entity_id = ? AND m.type != 'entity_card' "
         "AND m.superseded_at IS NULL "
         "AND (m.valid_until IS NULL OR m.valid_until = '') "
-        "ORDER BY conf DESC, m.ingestion_ts DESC, m.id ASC",
+        + _CARD_SOURCE_ORDER,
         (entity_id,),
     ).fetchall()
     if len(rows) < min_mentions:
@@ -2095,12 +2395,6 @@ def build_entity_card_text(
         (entity_id,),
     ).fetchall()]
     selected = rows[:top_n]
-    lines = [
-        f"Entity: {ent['canonical_name']}",
-        f"Kind: {ent['kind']}",
-        "Aliases: " + ", ".join(aliases),
-        "Mentions:",
-    ]
     # F-8: worst-of over the SELECTED rows only — the rendered Mentions/
     # Sources lines are exactly the selected set, so the taint floor covers
     # precisely the content the card aggregates (an unselected row's text is
@@ -2114,7 +2408,22 @@ def build_entity_card_text(
     taint = "untrusted_tool"
     for r in selected:
         taint = worse_taint(taint, r["taint"] or "trusted_internal")
-        lines.append(_card_mention_line(r))
+    identities = [ent["canonical_name"]] + aliases
+    mask_values = [v for v in identities if v and _is_credential_shaped(v)]
+    if compact is not None:
+        text, cited = _render_compact_card(
+            entity_id=entity_id, name=ent["canonical_name"], kind=ent["kind"],
+            aliases=aliases, selected=selected, total=len(rows),
+            last_seen=max(r["ts"] for r in rows), mask_values=mask_values,
+            budgets=compact)
+        return text, cited, taint
+    lines = [
+        f"Entity: {ent['canonical_name']}",
+        f"Kind: {ent['kind']}",
+        "Aliases: " + ", ".join(aliases),
+        "Mentions:",
+    ]
+    lines.extend(_card_mention_line(r) for r in selected)
     # [R9] Last seen spans EVERY live non-card source row linked to the
     # entity — all of them, not only the selected top_n.
     lines.append("Last seen: " + max(r["ts"] for r in rows))
@@ -2131,8 +2440,6 @@ def build_entity_card_text(
     # masks, so both layers no-op). Raises _DisplayRedactionUnavailable
     # out (fail closed) — the card CLI and the organize planner refuse
     # rather than compose raw identity bytes.
-    identities = [ent["canonical_name"]] + aliases
-    mask_values = [v for v in identities if v and _is_credential_shaped(v)]
     text = _mask_card_identity_text("\n".join(lines) + "\n", mask_values)
     return text, [r["mid"] for r in selected], taint
 
@@ -2237,6 +2544,7 @@ def refresh_entity_card(
             current = build_entity_card_text(
                 conn, entity_id=entity_id,
                 min_mentions=_source_config[0], top_n=_source_config[1],
+                compact=card_compact_budgets(content),
             )
             if current is None or current[0] != content or current[2] != taint:
                 raise EntityCardSnapshotStale(
@@ -2379,7 +2687,8 @@ def resolve_entity(conn: sqlite3.Connection, spec: str) -> str:
 
 
 def cmd_entity_card(
-    conn: sqlite3.Connection, *, action: str, entity: str
+    conn: sqlite3.Connection, *, action: str, entity: str,
+    compact: tuple[int, int] | None = None, legacy: bool = False,
 ) -> dict[str, object]:
     """`store.py entity-card build|refresh ENTITY` (issue #179).
 
@@ -2398,8 +2707,12 @@ def cmd_entity_card(
     entity_id = resolve_entity(conn, entity)
     ts = now_iso()
     live = live_card_row(conn, entity_id)
+    # A card keeps its format unless --compact or --legacy says otherwise.
+    if compact is None and not legacy and live is not None:
+        compact = card_compact_budgets(live["content"])
     built = build_entity_card_text(
-        conn, entity_id=entity_id, min_mentions=min_mentions, top_n=top_n)
+        conn, entity_id=entity_id, min_mentions=min_mentions, top_n=top_n,
+        compact=compact)
     warnings: list = []
     ref = card_source_ref(entity_id)
     if action == "build":
@@ -2463,3 +2776,173 @@ def cmd_entity_card(
                 "source_ref": ref, "warnings": warnings}
     raise ValueError(
         f"unknown entity-card action {action!r} (expected build or refresh)")
+
+
+def _expand_citation(conn: sqlite3.Connection, entity_id: str, citation: str,
+                     include_historical: bool, mask_values: list) -> dict:
+    memory_id, _, rev = citation.rpartition("@")
+    if not memory_id or not _CARD_CITATION_REV_RE.fullmatch(rev):
+        raise ValueError(f"not a card citation (<id>@<rev>): {citation!r}")
+    result = {"citation": citation, "id": memory_id}
+
+    def unavailable(reason):
+        return {**result, "status": "unavailable", "reason": reason}
+
+    row = conn.execute(
+        "SELECT namespace, content, source_ref, taint, superseded_at, "
+        "valid_until FROM memory WHERE id=? AND type != 'entity_card'",
+        (memory_id,)).fetchone()
+    if row is None:
+        return unavailable("missing")
+    if card_citation(memory_id, row["namespace"], row["content"] or "") != citation:
+        return unavailable("changed")
+    if conn.execute(
+            "SELECT 1 FROM memory_entity WHERE memory_id=? AND entity_id=?",
+            (memory_id, entity_id)).fetchone() is None:
+        return unavailable("moved")
+    retired = bool(row["superseded_at"] or row["valid_until"])
+    if retired and not include_historical:
+        return unavailable("retired")
+    result.update(
+        status="historical" if retired else "current",
+        namespace=row["namespace"], taint=row["taint"],
+        source_ref=_mask_card_identity_text(row["source_ref"] or "", mask_values),
+        content=_mask_card_identity_text(row["content"] or "", mask_values))
+    if retired:
+        result.update(superseded_at=row["superseded_at"],
+                      valid_until=row["valid_until"])
+    return result
+
+
+def entity_card_expand(
+    conn: sqlite3.Connection, *, entity: str, citations: list[str],
+    include_historical: bool = False,
+) -> dict:
+    """Resolve card citations; with none, list every live source and alias.
+
+    Read-only. A source that was retired, edited, moved or deleted is marked
+    unavailable and its text is not returned. Retired text is returned only
+    with ``include_historical`` and only at the cited revision.
+    """
+    conn.execute("BEGIN")
+    try:
+        # A merged-away entity keeps its card: resolve its citations as moved.
+        known = conn.execute(
+            "SELECT 1 FROM entity WHERE id=? OR canonical_name=?",
+            (entity, entity)).fetchone()
+        entity_id = resolve_entity(conn, entity) if known else entity
+        names = [r[0] for r in conn.execute(
+            "SELECT canonical_name FROM entity WHERE id=?", (entity_id,))]
+        aliases = [r[0] for r in conn.execute(
+            "SELECT alias_norm FROM entity_alias WHERE entity_id=? "
+            "ORDER BY alias_norm", (entity_id,))]
+        live = live_card_row(conn, entity_id)
+        if not known and live is None:
+            raise ValueError(f"no entity with id or canonical name {entity!r}")
+        header = _card_header_identities(live["content"]) if live else []
+        mask_values = [v for v in names + aliases + header
+                       if v and _is_credential_shaped(v)]
+        reply: dict = {"entity_id": entity_id, "alias_count": len(aliases)}
+        if citations:
+            reply["citations"] = [
+                _expand_citation(conn, entity_id, citation,
+                                 include_historical, mask_values)
+                for citation in citations]
+        else:
+            reply["aliases"] = [_mask_entity_display(a) for a in aliases]
+            reply["citations"] = [
+                {"citation": card_citation(r["id"], r["namespace"],
+                                           r["content"] or ""),
+                 "id": r["id"], "status": "current"}
+                for r in conn.execute(
+                    "SELECT m.id, m.namespace, m.content FROM memory m "
+                    "JOIN memory_entity me ON me.memory_id = m.id "
+                    "WHERE me.entity_id = ? AND m.type != 'entity_card' "
+                    "AND m.superseded_at IS NULL "
+                    "AND (m.valid_until IS NULL OR m.valid_until = '') "
+                    + _CARD_SOURCE_ORDER, (entity_id,))]
+        return reply
+    finally:
+        conn.rollback()
+
+
+def entity_card_rebuild(
+    conn: sqlite3.Connection, *, compact: tuple[int, int] | None,
+    confirm: bool = False, kind: str | None = None, limit: int | None = None,
+    cursor: str | None = None,
+) -> dict:
+    """Preview or apply one catalog page of live-card re-rendering.
+
+    ``compact`` None renders the legacy format. Pages and cursors are those
+    of ``entity_list_page``. Card writes normally leave the catalog revision
+    alone, but the orphan cleanup in ``refresh_entity_card`` can delete an
+    entity that had no links; the next cursor use then reports stale_cursor.
+    Each card is replaced in its own transaction (the old row stays as
+    history), so rerunning an interrupted page finishes it. Entities with no
+    live card are skipped: a rebuild never creates or removes one.
+    """
+    min_mentions, top_n = card_config_from_env()
+
+    def rebuild_one(entity_id: str) -> dict:
+        item: dict = {"entity_id": entity_id, "action": "skipped"}
+        live = live_card_row(conn, entity_id)
+        if live is None:
+            return {**item, "reason": "no_card"}
+        try:  # e.g. a header that no longer fits the card's byte budget
+            built = build_entity_card_text(
+                conn, entity_id=entity_id, min_mentions=min_mentions,
+                top_n=top_n, compact=compact)
+        except ValueError as exc:
+            return {**item, "action": "failed", "reason": str(exc)}
+        if built is None:
+            return {**item, "reason": "below_threshold"}
+        content, cited, taint = built
+        item.update(action="rebuild", card_id=live["id"],
+                    bytes=len(content.encode("utf-8")), citations=len(cited))
+        if card_matches_content(live, content):
+            item["action"] = "unchanged"
+        elif confirm:
+            try:
+                item["card_id"], _changed = refresh_entity_card(
+                    conn, entity_id=entity_id, content=content, taint=taint,
+                    _source_config=(min_mentions, top_n))
+                item["action"] = "rebuilt"
+            # e.g. legacy text over the size limit, or no embedding
+            except (ValueError, VectorPreparationUnavailable) as exc:
+                item.update(action="failed", reason=str(exc))
+        return item
+
+    def rebuild_page() -> dict:
+        page = entity_list_page(
+            conn, kind=kind, fields="id", limit=limit, cursor=cursor,
+            max_response_bytes=1048576)
+        return {
+            "target": "compact" if compact else "legacy",
+            "confirmed": confirm,
+            "results": [rebuild_one(row["id"]) for row in page["results"]],
+            "revision": page["revision"],
+            "omitted_count": page["omitted_count"],
+            "next_cursor": page["next_cursor"],
+        }
+
+    if confirm:
+        return rebuild_page()
+    conn.execute("BEGIN")
+    try:
+        return rebuild_page()
+    finally:
+        conn.rollback()
+
+
+def cmd_entity_card_rebuild(conn: sqlite3.Connection, **request) -> tuple[int, bool]:
+    """Print one rebuild page. Returns (exit code, whether a card was written)."""
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            reply = entity_card_rebuild(conn, **request)
+    except response_budget.BudgetError as exc:
+        print(json.dumps(exc.as_dict(), separators=(",", ":")))
+        return 2, False
+    print(json.dumps(reply))
+    actions = {item["action"] for item in reply["results"]}
+    failed = request.get("confirm") and "failed" in actions
+    return (1 if failed else 0), "rebuilt" in actions
