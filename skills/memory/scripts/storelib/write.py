@@ -505,6 +505,8 @@ def _check_secrets(content: str, source_ref: str, tags: str = "",
     field can never exempt a value in the next. Non-generic patterns keep the
     historical first-match-on-the-combined-string behavior and the registry
     order, so the warning list shape is unchanged.
+
+    A warning names the rule and shows no part of the match (issue #758).
     """
     warnings = []
     combined = " ".join((content, source_ref, tags))
@@ -524,12 +526,12 @@ def _check_secrets(content: str, source_ref: str, tags: str = "",
                     boundary = tags_start
                 if is_identifier_context_match(combined, pos, boundary=boundary):
                     continue
-                warnings.append(f"possible secret-like text matched pattern {pat.pattern[:40]!r}: {m.group(0)[:20]!r}...")
+                warnings.append(f"possible secret-like text matched pattern {pat.pattern[:40]!r}...")
                 break
             continue
         m = pat.search(combined)
         if m:
-            warnings.append(f"possible secret-like text matched pattern {pat.pattern[:40]!r}: {m.group(0)[:20]!r}...")
+            warnings.append(f"possible secret-like text matched pattern {pat.pattern[:40]!r}...")
     return warnings
 
 # The most characters of tags that one row may hold. Import accepts no more

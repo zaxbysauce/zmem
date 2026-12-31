@@ -965,6 +965,20 @@ def _redact_error_pattern_samples(error_patterns) -> None:
             e["secret_warning"] = True
         e["sample_errors"] = out
 
+def _key_without_text(key: str) -> str:
+    """The queue key of a mined text, as a hash (issue #758).
+
+    ``key`` is the older form, "cor|<file>|<text>" or "err|<file>|<text>",
+    which put clear text in the queue file. An entry of an older version keeps it,
+    so a reader must pass each key that it finds through this function.
+    """
+    kind, sep, rest = str(key).partition("|")
+    if not sep or kind not in ("cor", "err") or rest.startswith("sha256:"):
+        return key
+    return kind + "|sha256:" + hashlib.sha256(
+        key.encode("utf-8", "replace")).hexdigest()
+
+
 def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None,
                  refused: list | None = None) -> int:
     """Append mined candidates to the #47 sidecar review queue (source
@@ -1298,8 +1312,8 @@ def _mine_deepseek_candidates(root, stats: dict | None = None):
                 candidates.append({
                     "type": "correction", "source": source_name,
                     "message": text[:2000],
-                    "dedup_key": "cor|%s|%s" % (
-                        path.stem, " ".join(text.split())[:120]),
+                    "dedup_key": _key_without_text("cor|%s|%s" % (
+                        path.stem, " ".join(text.split())[:120])),
                 })
             elif rtype == "tool/result":
                 err = data.get("error")
@@ -1318,8 +1332,8 @@ def _mine_deepseek_candidates(root, stats: dict | None = None):
                 candidates.append({
                     "type": "error_pattern", "source": source_name,
                     "message": text[:2000],
-                    "dedup_key": "err|%s|%s" % (
-                        path.stem, " ".join(text.split())[:120]),
+                    "dedup_key": _key_without_text("err|%s|%s" % (
+                        path.stem, " ".join(text.split())[:120])),
                 })
     return candidates
 
@@ -1531,8 +1545,8 @@ def _mine_opencode_candidates(transcript_dir: str,
                         "project_workdir": turn.get("workdir"),
                         "message": (redacted if (n and mode == "auto")
                                     else sample),
-                        "dedup_key": "err|%s|%s" % (
-                            path.stem, " ".join(err_text.split())[:120]),
+                        "dedup_key": _key_without_text("err|%s|%s" % (
+                            path.stem, " ".join(err_text.split())[:120])),
                     }
                     if n:
                         candidate["secret_warning"] = True
@@ -1638,7 +1652,8 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
               % _sanitize_exc_text(str(exc)), file=sys.stderr)
         return 2
     try:
-        existing = {ns: {it.get("dedup_key") for it in _cq.load_queue(ns)
+        existing = {ns: {_key_without_text(it["dedup_key"])
+                         for it in _cq.load_queue(ns)
                          if isinstance(it, dict) and it.get("dedup_key")}
                     for ns in set(namespaces)}
     except Exception:
