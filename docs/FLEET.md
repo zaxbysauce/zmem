@@ -787,6 +787,16 @@ subcommand into four bands — no split-brain local store on a remote box:
   rows, and it does not check access: its caller must check the `namespace` of
   the record. It refuses a store file that is a symbolic link. The contract is
   in `storelib/pure_read.py`.
+  With `ZMEM_MCP_RESIDENT_READER=1`, the hub's `get_memory` keeps one Python
+  child warm for this read (issue #634). The child opens the store for each
+  read and closes it, so it answers from the current state and an idle child
+  blocks no restore or purge. The access check does not change. When the child
+  is absent, busy or incompatible, or when `store.py get` would first repair
+  the store or the row, the hub runs `store.py get`. A read that the child
+  started and did not finish is an error, and the hub does not repeat it.
+  `recall`, `search` and `recent` stay on `store.py`, because they count each
+  row that they return. The protocol is in
+  `skills/memory/scripts/resident_reader.py`.
 - **ALLOW-LOCAL** (verified store-independent or read-only-no-create):
   `failures`, `signals`, `corrections`, `queue-list`, `queue-clear`,
   `queue-add`, `source-exists`, `source-ref-exists`, `ops-append`,

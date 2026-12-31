@@ -1358,6 +1358,7 @@ MCP server:
 | `ZMEM_MCP_MAX_CONCURRENT_READ` | Cap for the passive/interactive READ pool (recall, search, recent, evidence, prefetch, session_start) — a burst of writes cannot starve injection (issue #286). Specific value wins over `ZMEM_MCP_MAX_CONCURRENT`. | `8` |
 | `ZMEM_MCP_MAX_CONCURRENT_WRITE` | Cap for the WRITE pool (add, update, supersede, invalidate, session_end, prefetch_ack) (issue #286). Specific value wins over `ZMEM_MCP_MAX_CONCURRENT`. | `8` |
 | `ZMEM_MCP_QUEUE_TIMEOUT_S` | How long a queued tool call waits for a concurrency slot before returning an overload error (a call carrying `deadline_ms` instead gives up at its own remaining budget and returns the stable `deadline_exceeded` error). | `60` |
+| `ZMEM_MCP_RESIDENT_READER` | Set to `1` so that the hub's `get_memory` reads through one resident child process, not one `store.py` process for each read (issue #634). No other tool uses it. The child ends after 60 s without a read, after 15 minutes or 1000 reads, above 256 MiB of memory, after a cancelled read, and when the program files change. A read that it did not start goes to `store.py` as before. | unset |
 
 > **Performance characteristics (inherent, not bugs):** `store.py backup` is
 > O(store size) by nature — SQLite's Online Backup API copies the live database
