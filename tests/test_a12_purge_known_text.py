@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from pathlib import Path
 
 import _store_guard  # noqa: F401  (issue #244 isolation guard)
@@ -147,6 +148,9 @@ def test_a_member_that_is_the_summary_is_not_deleted():
 
 # -- entity cards ------------------------------------------------------------
 
+# A short first word: "text=" is glued to it, so it is not a word of the card.
+CARDED = "note " + LONG
+
 def _card(box, mid, text):
     """A compact card that cites ``mid``, as a row of its own."""
     card = box.add("placeholder for a card")
@@ -166,8 +170,8 @@ def _card(box, mid, text):
 
 def test_a_card_does_not_hide_the_words_of_the_memory_it_cites():
     with purge_store() as box:
-        target = box.add(LONG)
-        card = _card(box, target, LONG)
+        target = box.add(CARDED)
+        card = _card(box, target, CARDED)
         result = box.purge(target)
         assert result.returncode == 5, (result.returncode, result.stdout)
         assert "purge --id %s" % card in result.stderr, result.stderr
@@ -180,8 +184,8 @@ def test_a_card_does_not_hide_the_words_of_the_memory_it_cites():
 
 def test_the_memory_and_its_card_in_one_command():
     with purge_store() as box:
-        target = box.add(LONG)
-        card = _card(box, target, LONG)
+        target = box.add(CARDED)
+        card = _card(box, target, CARDED)
         snapshot = box.backup("store-1.sqlite")
         result = box.purge(target, card, extra=_scrub(box))
         assert result.returncode == 0, result.stderr
@@ -232,4 +236,4 @@ def test_not_verified_does_not_promise_that_a_new_run_helps():
 
 
 if __name__ == "__main__":
-    run_checks(globals())
+    sys.exit(run_checks(dict(globals())))
