@@ -39,6 +39,7 @@ try:
     from correction_queue import _append_queue_locked
     from correction_queue import make_item as _make_item
     from capture_quality import strip_zmem_fence as _strip_zmem_fence
+    from redaction import redact_secret_like_text as _redact_secret_like_text
 except ImportError:  # pragma: no cover - direct-module loads in tests
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from corrections import (  # type: ignore
@@ -53,6 +54,7 @@ except ImportError:  # pragma: no cover - direct-module loads in tests
     from correction_queue import _append_queue_locked  # type: ignore
     from correction_queue import make_item as _make_item  # type: ignore
     from capture_quality import strip_zmem_fence as _strip_zmem_fence  # type: ignore
+    from redaction import redact_secret_like_text as _redact_secret_like_text  # type: ignore
 
 QueueItem = dict[str, Any]
 
@@ -222,7 +224,9 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         kind = row.get("kind")
         timestamp = _normalize_ts(timestamp)
 
-        source = _strip_zmem_fence(text_raw)
+        # Mask before the lines are joined and the text is cut: some rules need
+        # the start of a line or a whole key block (issue #758).
+        source, masked = _redact_secret_like_text(_strip_zmem_fence(text_raw))
         assessment = _assess_capture_message(source, trim_paste=True)
         text = _normalize_text(assessment.text)
         if assessment.refusal or not text:
@@ -290,11 +294,16 @@ def extract_candidates(evidence_rows: Iterable[dict[str, Any]]) -> list[QueueIte
         if cls is None or legacy is None:
             continue
 
-        staged.append(_build_item(
+        item = _build_item(
             cls=cls, legacy=legacy, text=text, evidence_ids=evidence_ids,
             timestamp=timestamp, session=session, namespace=namespace,
             host=host,
-        ))
+        )
+        if masked:
+            # make_item sees only the masked text, so it cannot always tell.
+            item["secret_warning"] = True
+            item["_message_secret_checked"] = True
+        staged.append(item)
 
     for group in _aggregate_errors(runners, min_occurrences=2):
         error_type = group["error_type"]
