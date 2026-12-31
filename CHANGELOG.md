@@ -25,6 +25,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- The Hermes lanes of the host canary no longer report a delivery that did not
+  happen. Each run seeds its own row with its own tag, and only evidence that
+  names this row counts. Before, a rewritten delivery ledger or the row of
+  another run was enough
+  ([#666](https://github.com/zaxbysauce/zmem/issues/666)).
+
 - Two causes no longer block the queue of offline writes. A write whose ID the
   store cannot hold is refused alone, and the other writes of the batch go
   through. A full journal of expired writes no longer refuses each new write:
