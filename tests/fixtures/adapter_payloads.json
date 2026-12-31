@@ -1,0 +1,27 @@
+{
+  "about": "Issue #709. One row for each call of the DeepSeek tools and the correction hook. A row holds the input of the adapter, never the payload: tests/test_a12_adapter_contract.py takes the payload from the adapter code. A tool that cannot run here needs a row with an 'excluded' reason. $SEED_ID is the id of the memory that the runner stores first.",
+  "seed": {"namespace": "user:global", "type": "fact", "content": "cobalt windlass contract memory"},
+  "rows": [
+    {"id": "recall", "adapter": "deepseek", "tool": "zmem_recall", "args": {"query": "cobalt windlass"}, "expect": {}, "note": "Proves acceptance only: the local read is scoped to the zmem install folder; tracked in issue #772."},
+    {"id": "recall-dash", "adapter": "deepseek", "tool": "zmem_recall", "args": {"query": "-cobalt windlass"}, "expect": {}, "note": "Proves acceptance only: the local read is scoped to the zmem install folder; tracked in issue #772."},
+    {"id": "search", "adapter": "deepseek", "tool": "zmem_search", "args": {"query": "cobalt"}, "expect": {"contains": "cobalt windlass contract memory"}},
+    {"id": "search-dash", "adapter": "deepseek", "tool": "zmem_search", "args": {"query": "-cobalt"}, "expect": {}},
+    {"id": "get", "adapter": "deepseek", "tool": "zmem_get", "args": {"id": "$SEED_ID"}, "expect": {"contains": "cobalt windlass contract memory"}},
+    {"id": "list", "adapter": "deepseek", "tool": "zmem_list", "args": {}, "expect": {"contains": "cobalt windlass contract memory"}},
+    {"id": "list-namespace", "adapter": "deepseek", "tool": "zmem_list", "args": {"namespace": "user:global"}, "expect": {"contains": "cobalt windlass contract memory"}},
+    {"id": "recent", "adapter": "deepseek", "tool": "zmem_recent", "args": {}, "expect": {}, "note": "Proves acceptance only: the local read is scoped to the zmem install folder; tracked in issue #772."},
+
+    {"id": "add", "adapter": "deepseek", "tool": "zmem_add", "args": {"namespace": "project:contract", "content": "amber capstan added"}, "expect": {"row": {"content": "amber capstan added", "namespace": "project:contract", "type": "fact", "signal": "user"}}},
+    {"id": "add-all-fields", "adapter": "deepseek", "tool": "zmem_add", "args": {"namespace": "project:contract", "type": "lesson", "content": "amber capstan lesson", "source_ref": "session:contract", "tags": "contract-tag"}, "expect": {"row": {"type": "lesson", "tags": "contract-tag", "source_ref": "session:contract"}}},
+    {"id": "update", "adapter": "deepseek", "tool": "zmem_update", "args": {"id": "$SEED_ID", "content": "amber capstan updated"}, "expect": {"retired": true, "row": {"content": "amber capstan updated", "namespace": "user:global"}}},
+    {"id": "update-namespace", "adapter": "deepseek", "tool": "zmem_update", "args": {"id": "$SEED_ID", "content": "amber capstan moved", "namespace": "project:contract"}, "expect": {"retired": true, "row": {"content": "amber capstan moved", "namespace": "project:contract"}}},
+    {"id": "supersede-retire", "adapter": "deepseek", "tool": "zmem_supersede", "args": {"id": "$SEED_ID"}, "expect": {"retired": true}},
+    {"id": "supersede-replace", "adapter": "deepseek", "tool": "zmem_supersede", "args": {"id": "$SEED_ID", "content": "amber capstan replaced", "namespace": "project:contract"}, "expect": {"retired": true, "row": {"content": "amber capstan replaced", "namespace": "project:contract"}}},
+    {"id": "invalidate", "adapter": "deepseek", "tool": "zmem_invalidate", "args": {"id": "$SEED_ID", "reason": "contract check"}, "expect": {"retired": true}},
+
+    {"id": "correction-auto", "adapter": "correction-hook", "prompt": "no, use bun not npm for installs in this project from now on", "expect": {"row": {"type": "lesson", "tags": "correction-auto", "namespace": "project:contract", "signal": "user"}}},
+    {"id": "correction-explicit", "adapter": "correction-hook", "prompt": "remember: always run the linter before you push a branch", "expect": {"row": {"type": "lesson", "tags": "correction-explicit", "namespace": "project:contract", "signal": "user"}}},
+    {"id": "correction-positive", "adapter": "correction-hook", "prompt": "perfect! that's exactly what I wanted, keep doing this", "expect": {"row": {"type": "lesson", "tags": "correction-positive", "namespace": "project:contract", "signal": "user"}}},
+    {"id": "correction-guardrail", "adapter": "correction-hook", "prompt": "stop refactoring unrelated code when you fix a bug", "expect": {"row": {"type": "lesson", "tags": "correction-guardrail", "namespace": "project:contract", "signal": "user"}}}
+  ]
+}
