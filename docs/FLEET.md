@@ -1469,17 +1469,30 @@ To compare a restore:
 The manifest holds record IDs, times, and digests, but no memory text. An ID
 that is not a UUID is replaced by a digest, because an imported ID can be any
 text. Keep the manifest private: a digest can confirm a guess of a short text.
-It is not signed.
+The command gives the file mode 0600. On Windows that mode does not make the
+file private, so write it to a folder that only you can read. The manifest is
+not signed.
 
 `compare` works by ID, so two records that exchanged their IDs are found when
 all totals are equal. `unexpected` lists differences from before the cut.
 `uncertain` lists differences that a stored time puts at or after the cut, and
 the queued work of both sides. `missing` under `unexpected` is confirmed loss.
 Edits that store no time of their own, such as a tag change, count as
-unexpected. `lineage` covers successors, links, entities, evidence, and
-episodes. `credits` covers use counts, feedback, trust, tags, and expiry.
-`pending_work` covers the receipts that settle retried operations. Each list
-shows at most 20 IDs, with the total.
+unexpected.
+
+The command reads the tables and columns from the store itself. It compares each
+one, unless `not_checked` in the report names it:
+
+| Part | What it covers |
+|---|---|
+| `identity` | text, namespace, type, source, and creation time of a record |
+| `lineage` | successors, links, entities, evidence, and episodes of a record |
+| `credits` | use counts, feedback, trust, tags, revisions, and expiry of a record |
+| `pending_work` | the receipts that settle retried operations, counted by table |
+| `other_records` | the rows of all other tables, and the position of a PostgreSQL sequence, counted by table |
+| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also roles, owners, and rights |
+
+Each list shows at most 20 IDs or names, with the total.
 
 | Exit code | Meaning |
 |---|---|
@@ -1487,12 +1500,13 @@ shows at most 20 IDs, with the total.
 | 1 | `blocked`: `decision.blocking` names each condition. |
 | 2 | Invalid input, or refused in remote mode. There is no report. |
 
-A comparison is blocked when it is incomplete, when backend, schema, authority,
-or grants do not fit, when the manifest is older than the cut or than 24 hours,
-when the candidate is the source itself, and when differences or uncertain work
-remain. A PostgreSQL source is recognized as the candidate only while its server
-has not restarted since the manifest. A dump or restore of a drained store does
-not prove active failover.
+A comparison is blocked when it is incomplete, when a queue cannot be read, when
+two records cannot be told apart, when a PostgreSQL side is a standby, when
+backend, schema, authority, or grants do not fit, when the manifest is older
+than the cut or than 24 hours, when the candidate is the source itself, and when
+differences or uncertain work remain. A PostgreSQL source is recognized as the
+candidate only while its server has not restarted since the manifest. A dump or
+restore of a drained store does not prove active failover.
 `not_checked` in the report names what the command does not examine.
 
 ## Correcting a memory safely
