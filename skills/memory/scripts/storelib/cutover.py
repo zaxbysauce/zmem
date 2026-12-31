@@ -15,10 +15,10 @@ because an import can bring any text.
 """
 from __future__ import annotations
 
-import collections
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +34,7 @@ MAX_RECORDS = 100_000
 MAX_MANIFEST_AGE_S = 24 * 3600
 
 _DIGEST_LABEL_RE = re.compile(r"sha256:[0-9a-f]{32}")
+_NAME_RE = re.compile(r"[a-z0-9_:.]{1,120}")
 _SERVICE_RE = re.compile(r"pg-service:([A-Za-z0-9_.-]{1,64})")
 # The rule of mcp_server.main(): both settings select PostgreSQL, none SQLite.
 _HUB_SETTINGS = ("ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
@@ -67,9 +68,14 @@ _CONDITIONS = {
         "the candidate is the store or database that the manifest was read from",
     "candidate_incomplete": "the candidate could not be read completely",
     "capabilities_differ":
-        "source and candidate differ in schema objects, grants or roles",
+        "source and candidate differ in schema objects, rights or roles",
     "confirmed_loss":
         "records from before the cut are missing in the candidate",
+    "database_is_a_standby":
+        "a PostgreSQL side is in recovery, so it cannot take writes",
+    "duplicate_ids":
+        "two records of one store have the same or no ID, so they cannot be told "
+        "apart",
     "grants_missing": "no principal has a grant in the target database",
     "import_unavailable":
         "the source holds records, and no import from SQLite to PostgreSQL exists",
@@ -95,8 +101,6 @@ _CONDITIONS = {
     "source_not_active":
         "the settings of this process select another backend than the source",
     "target_incomplete": "the target database could not be read completely",
-    "target_is_a_standby":
-        "the target database is in recovery, so it cannot take writes",
     "target_not_named": "no target database was named, so nothing was checked",
     "too_many_records":
         f"more than {MAX_RECORDS} records of one kind; the comparison is not "
@@ -110,11 +114,12 @@ _LIMITS = (
     "This report is advice. It approves nothing and changes no routing.",
     "A dump or restore of a drained store does not prove active failover.",
     "Queued work is counted only beside a named SQLite store file.",
+    "A PostgreSQL source is recognized as its own candidate only while its "
+    "server has not restarted since the manifest.",
 )
 _NOT_CHECKED = (
-    "whether writers are stopped", "free disk space", "stored vectors",
-    "entity names", "belief heads", "episode, training and page records",
-    "delivery reservations of a SQLite hub", "a running hub",
+    "whether writers are stopped", "free disk space", "a running hub",
+    "files outside the database, such as sidecars and installed procedures",
 )
 
 
@@ -188,22 +193,79 @@ def _endpoint(value: str, name: str):
 
 
 # -- state of one store -----------------------------------------------------
+#
+# The tables and columns come from the store itself, not from a list here. Each
+# one is digested, also one that a later schema adds, unless _NOT_COMPARED names
+# it. The report prints those names in ``not_checked``.
+
+_CLASSES = ("identity", "lineage", "credits", "pending_work", "other_records")
+_NOT_COMPARED = {
+    "sqlite": {
+        "columns": ("memory.content_norm", "memory.embedded_at",
+                    "memory.embedding", "memory.embedding_model"),
+        "tables": ("memory_content_norm_dirty", "memory_fts", "memory_vec",
+                   "sqlite_*"),
+        "meta keys": (
+            "content_norm_*", "last_backup", "last_consolidation",
+            "last_consolidation_count", "last_successful_index",
+            "mutation_generation", "schema_shape_cookie", "schema_version",
+            "store_incarnation"),
+    },
+    "postgresql": {
+        "columns": ("memory.add_embedding", "memory.add_embedding_space",
+                    "memory.projection.embedded_at", "memory.projection.embedding",
+                    "memory.projection.embedding_model"),
+    },
+}
+# A column of ``memory`` (or a projection key) that is in neither set counts as
+# a credit.
+_IDENTITY = {"id", "namespace", "type", "content", "source_ref", "source_hash",
+             "valid_from", "ingestion_ts"}
+_LINEAGE = {"superseded", "superseded_at", "valid_until", "update_of",
+            "merged_from", "consolidated_at", "supersede_reason"}
+# Tables that describe one memory: the class, and the column with its ID.
+_LINKED = {
+    "memory_link": ("lineage", "src_id"),
+    "memory_entity": ("lineage", "memory_id"),
+    "memory_evidence": ("lineage", "memory_id"),
+    "memory_occurrence": ("lineage", "memory_id"),
+    "episode_memory": ("lineage", "memory_id"),
+    "contradiction_authority": ("lineage", "a"),
+    "memory_expiry": ("credits", "memory_id"),
+}
+_PENDING = {"applied_ops", "reservation_receipt_v1", "reservation_scope_fence_v1",
+            "write_receipt"}
+# Rows without a time of their own: the table that has it, its column, the ID.
+_TIME_OF = {
+    "entity_alias": ("entity", "updated_at", "entity_id"),
+    "episode_evidence": ("evidence", "ts", "evidence_id"),
+    "reservation_row": ("reservation", "expires_at", "reservation_id"),
+}
+_TIME_COLUMN_RE = re.compile(r"(.+_)?(at|ts)")
+_META_RECEIPTS = ("capture_backlog_receipt:", "correction_receipt:")
+
+
+def _not_checked() -> list:
+    return [*_NOT_CHECKED, *(
+        f"{backend} {kind}: {', '.join(names)}"
+        for backend, kinds in _NOT_COMPARED.items() for kind, names in kinds.items())]
+
 
 def _digest(value) -> str:
     text = json.dumps(value, separators=(",", ":"), default=repr)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
-def _label(value: str) -> str:
-    """A UUID as it is, any other text as a digest. A label stays the same."""
+def _is_uuid(value: str) -> bool:
     try:
-        if str(uuid.UUID(value)) == value:
-            return value
+        return str(uuid.UUID(value)) == value
     except ValueError:
-        pass
-    if _DIGEST_LABEL_RE.fullmatch(value):
-        return value
-    return "sha256:" + hashlib.sha256(
+        return False
+
+
+def _label(value: str) -> str:
+    """A UUID as it is, any other text as a digest."""
+    return value if _is_uuid(value) else "sha256:" + hashlib.sha256(
         value.encode("utf-8", "replace")).hexdigest()[:32]
 
 
@@ -215,13 +277,20 @@ def _epoch(*values) -> float | None:
     for value in values:
         if isinstance(value, (int, float)):
             known.append(float(value))
-        elif value and (parsed := _created(value)) is not None:
-            known.append(parsed.timestamp())
-    return max(known, default=None)
+        elif value:
+            # purged_id has more text after the time.
+            parsed = _created(value) or _created(str(value)[:20])
+            if parsed is not None:
+                known.append(parsed.timestamp())
+    return max(filter(math.isfinite, known), default=None)
 
 
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
 def _bounded(rows):
@@ -231,19 +300,67 @@ def _bounded(rows):
         yield row
 
 
+class _Rows:
+    """Digests by class and key. Rows that share a key are digested together."""
+
+    def __init__(self):
+        self.found = {name: {} for name in _CLASSES}
+        self.other = 0
+
+    def memory(self, key: str, times, digests) -> None:
+        if key in self.found["identity"]:
+            raise _Blocked("duplicate_ids")
+        for kind, at, digest in zip(_CLASSES, times, digests):
+            self.add(kind, key, at, digest)
+
+    def row(self, table: str, key: str, at, digest: str) -> None:
+        """One row of another table; ``key`` is a memory ID if it is linked."""
+        self.other += 1
+        if table in _LINKED:
+            self.add(_LINKED[table][0], _label(key), at, digest)
+        else:
+            self.add("pending_work" if table in _PENDING else "other_records",
+                      f"{table}:{key}", at, digest)
+
+    def add(self, kind, key, at, digest) -> None:
+        entry = self.found[kind].setdefault(key, [None, []])
+        entry[0] = _epoch(entry[0], at)
+        entry[1].append(digest)
+
+    def classes(self) -> dict:
+        return {kind: {key: [at, _digest(sorted(digests))]
+                       for key, (at, digests) in found.items()}
+                for kind, found in self.found.items()}
+
+
+def _present(path: Path) -> bool:
+    """Only a missing file is absent. Any other error means: not known."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _queued_operations(store: Path) -> int | None:
     from fleet import opqueue
 
+    folder = opqueue._store_queue_dir(store)  # noqa: SLF001
     count = 0
     try:
-        for path in opqueue._store_queue_dir(store).glob("ops-*.jsonl"):  # noqa: SLF001
-            if path.name.endswith((".expired.jsonl", ".refused.jsonl")):
+        if not _present(folder):
+            return 0
+        for name in os.listdir(folder):
+            if (not name.startswith("ops-") or not name.endswith(".jsonl")
+                    or name.endswith((".expired.jsonl", ".refused.jsonl"))):
                 continue
-            entries, torn = opqueue._read_file(path, strict=True)  # noqa: SLF001
-            if torn:
-                return None
-            count += sum(entry.get("status") == "pending" for entry in entries)
-    except OSError:
+            for line in (folder / name).read_text(encoding="utf-8").split("\n"):
+                if line.strip():
+                    status = json.loads(line)["status"]
+                    if not isinstance(status, str):
+                        return None
+                    count += status == "pending"
+    except (KeyError, OSError, RecursionError, TypeError, ValueError):
         return None
     return count
 
@@ -257,11 +374,14 @@ def _queued_captures(store: Path) -> int | None:
         {"path": os.path.normcase(os.path.realpath(store))})
     handle = None
     try:
-        if not (folder / "queue.sqlite3").exists():
+        if not _present(folder):
             return 0
+        ready = _present(folder / "queue.ready")
+        if not _present(folder / "queue.sqlite3"):
+            return None if ready else 0
         handle = readonly.open_readonly(
             folder / "queue.sqlite3", pin_snapshot=True, copy_quiet_wal=True)
-        if not (folder / "queue.ready").exists() and not handle.conn.execute(
+        if not ready and not handle.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='captures'").fetchone():
             return 0  # the first open was interrupted before it took work
         return handle.conn.execute(
@@ -274,14 +394,79 @@ def _queued_captures(store: Path) -> int | None:
             handle.close()
 
 
-# Per memory: the table, its memory column, the other columns, a time column.
-_SQLITE_LINEAGE = (
-    ("memory_link", "src_id", "dst_id, relation", "created_at"),
-    ("memory_entity", "memory_id", "entity_id, role", "NULL"),
-    ("memory_evidence", "memory_id", "evidence_id", "NULL"),
-    ("episode_memory", "memory_id", "episode_id", "added_at"),
-    ("contradiction_authority", "a", "b, state", "NULL"),
-)
+def _queued(store: Path) -> dict:
+    return {"fleet_operations": _queued_operations(store),
+            "captures": _queued_captures(store)}
+
+
+def _meta_compared(key: str) -> bool:
+    return not any(key == name or (name.endswith("*") and key.startswith(name[:-1]))
+                   for name in _NOT_COMPARED["sqlite"]["meta keys"])
+
+
+def _meta_time(key: str, value: str, created: dict) -> float | None:
+    """A receipt has the time of its operation and of the memory it made."""
+    for prefix in _META_RECEIPTS:
+        if key.startswith(prefix):
+            try:
+                operation = uuid.UUID(key[len(prefix):])
+                asked = (operation.int >> 80) / 1000 if operation.version == 7 else None
+            except ValueError:
+                asked = None
+            try:
+                stored = created.get(_label(str(json.loads(value)[1])), [None])[0]
+            except (IndexError, KeyError, RecursionError, TypeError, ValueError):
+                stored = None
+            return _epoch(asked, stored)
+    return None
+
+
+def _read_sqlite_table(conn, table: str, tables: set, rows: _Rows) -> None:
+    from storelib.purge import _FIXED_META_KEYS
+
+    left_out = _NOT_COMPARED["sqlite"]["columns"]
+    info = [(item[1], item[5]) for item in
+            conn.execute(f"PRAGMA table_xinfo({_quoted(table)})")
+            if f"{table}.{item[1]}" not in left_out]
+    names = [name for name, _ in info]
+    selected = ", ".join(f"t.{_quoted(name)}" for name in names)
+    parent = _TIME_OF.get(table)
+    selected += (", NULL" if parent is None or parent[0] not in tables else
+                 f", (SELECT max(p.{parent[1]}) FROM {parent[0]} p "
+                 f"WHERE p.id = t.{parent[2]})")
+    keys = [index for index, (_, primary) in enumerate(info) if primary]
+    times = [index for index, name in enumerate(names) if _TIME_COLUMN_RE.fullmatch(name)]
+    for item in _bounded(conn.execute(f"SELECT {selected} FROM {_quoted(table)} t")):
+        values = tuple(item)[:-1]
+        named = dict(zip(names, values))
+        if table == "memory":
+            rows.memory(_label(str(named["id"])), (
+                named["ingestion_ts"],
+                _epoch(named["superseded_at"], named.get("consolidated_at")),
+                _epoch(named["last_retrieved"], named["last_surfaced"]),
+            ), (
+                _digest([value for value in named.items() if value[0] in _IDENTITY]),
+                _digest([value for value in named.items() if value[0] in _LINEAGE]),
+                _digest([value for value in named.items()
+                         if value[0] not in _IDENTITY | _LINEAGE]),
+            ))
+            continue
+        at = _epoch(item[len(names)], *(values[index] for index in times))
+        if table == "meta":
+            key, value = str(named["key"]), str(named["value"])
+            if not _meta_compared(key):
+                continue
+            receipt = key.startswith(_META_RECEIPTS)
+            rows.add("pending_work" if receipt else "other_records",
+                     f"meta:{_digest(key)}",
+                     _meta_time(key, value, rows.found["identity"]), _digest(value))
+            rows.other += key not in _FIXED_META_KEYS
+        elif table in _LINKED:
+            rows.row(table, str(named[_LINKED[table][1]]), at,
+                     _digest([table, list(named.items())]))
+        else:
+            rows.row(table, _digest([values[index] for index in keys] or list(values)),
+                     at, _digest(list(named.items())))
 
 
 def _sqlite_state(path: Path) -> dict:
@@ -290,6 +475,8 @@ def _sqlite_state(path: Path) -> dict:
     from storelib.generation import INCARNATION_KEY
 
     captured_at = time.time()
+    # An operation can move from a queue to the store while this runs.
+    queued = _queued(path)
     handle = readonly.open_readonly(path, pin_snapshot=True, copy_quiet_wal=True)
     try:
         conn = handle.conn
@@ -300,52 +487,22 @@ def _sqlite_state(path: Path) -> dict:
             raise _Blocked("schema_unsupported"
                            if version > schema.SUPPORTED_SCHEMA_VERSION
                            else "schema_not_current")
-        objects = conn.execute("SELECT type, name FROM sqlite_master "
-                               "WHERE type IN ('table','trigger')").fetchall()
-        tables = {name for kind, name in objects if kind == "table"}
-        lineage = collections.defaultdict(hashlib.sha256)
-        changed: dict = {}
-        for table, key, columns, changed_at in _SQLITE_LINEAGE:
-            if table not in tables:
-                continue
-            for item in conn.execute(
-                    f"SELECT {key}, {changed_at}, {columns} FROM {table} "
-                    f"ORDER BY {key}, {columns}"):
-                lineage[item[0]].update(
-                    _digest([table, *item[2:]]).encode("ascii"))
-                changed[item[0]] = _epoch(changed.get(item[0]), item[1])
-        records = {}
-        for row in _bounded(conn.execute(
-                "SELECT m.*, o.occurred_start, o.occurred_end, o.mentioned_at, "
-                "e.inject_until, e.expiry_class FROM memory m "
-                "LEFT JOIN memory_occurrence o ON o.memory_id = m.id "
-                "LEFT JOIN memory_expiry e ON e.memory_id = m.id")):
-            lineage[row["id"]].update(_digest([row[name] for name in (
-                "superseded_at", "valid_until", "update_of", "merged_from",
-            )]).encode("ascii"))
-            records[_label(str(row["id"]))] = [
-                _epoch(row["ingestion_ts"]),
-                _epoch(changed.get(row["id"]), row["superseded_at"]),
-                _epoch(row["last_retrieved"], row["last_surfaced"]),
-                _digest([row[name] for name in (
-                    "namespace", "type", "content", "source_ref", "source_hash",
-                    "valid_from", "ingestion_ts", "occurred_start",
-                    "occurred_end", "mentioned_at")]),
-                lineage[row["id"]].hexdigest()[:32],
-                _digest([row[name] for name in (
-                    "retrieval_count", "surfaced_count", "applied_count",
-                    "violated_count", "confidence", "signal", "tags",
-                    "trust_score", "taint", "inject_until", "expiry_class")]),
-            ]
-        receipts = {
-            _digest([row["op_id"], row["principal"]]):
-                [_epoch(row["applied_at"]),
-                 _digest([row["status"], row["canonical_id"]])]
-            for row in _bounded(conn.execute("SELECT * FROM applied_ops"))}
+        objects = conn.execute("SELECT type, name, sql FROM sqlite_master "
+                               "WHERE name NOT LIKE 'sqlite^_%' ESCAPE '^'").fetchall()
+        # The search indexes keep their data in tables with the same prefix.
+        tables = {name for kind, name, _ in objects
+                  if kind == "table" and not any(
+                      name == skipped or name.startswith(skipped + "_")
+                      for skipped in _NOT_COMPARED["sqlite"]["tables"])}
+        rows = _Rows()
+        # memory first: the receipts in meta take a time from it.
+        for table in ("memory", *sorted(tables - {"memory"})):
+            _read_sqlite_table(conn, table, tables, rows)
         embedded = conn.execute("SELECT EXISTS(SELECT 1 FROM memory "
                                 "WHERE embedding IS NOT NULL)").fetchone()[0]
     finally:
         handle.close()
+    after = _queued(path)
     return {
         "backend": "sqlite",
         "captured_at": captured_at,
@@ -355,11 +512,12 @@ def _sqlite_state(path: Path) -> dict:
         "bytes": path.stat().st_size,
         "capabilities": {
             "schema_version": version, "embeddings": bool(embedded),
-            **{f"{kind}:{name}": True for kind, name in objects}},
-        "in_flight": {"fleet_operations": _queued_operations(path),
-                      "captures": _queued_captures(path)},
-        "records": records,
-        "receipts": receipts,
+            **{f"{kind}:{name}": _digest(" ".join((sql or "").split()))
+               for kind, name, sql in objects}},
+        "in_flight": {name: None if None in (count, after[name])
+                      else max(count, after[name]) for name, count in queued.items()},
+        "classes": rows.classes(),
+        "other_rows": rows.other,
     }
 
 
@@ -368,54 +526,84 @@ def _pg_digest(expression: str) -> str:
     return f"left(encode(sha256(convert_to(({expression})::text, 'UTF8')), 'hex'), 32)"
 
 
-def _pg_fields(names) -> str:
-    return ", ".join(f"m.projection->'{name}'" for name in names)
+def _pg_acl(column: str) -> str:
+    """Rights of the hub roles and of PUBLIC. Other logins may differ."""
+    return f"""(SELECT jsonb_agg(
+        jsonb_build_array(coalesce(r.rolname, 'PUBLIC'), x.privilege_type)
+        ORDER BY r.rolname, x.privilege_type)
+      FROM aclexplode({column}) x LEFT JOIN pg_roles r ON r.oid = x.grantee
+      WHERE x.grantee = 0 OR r.rolname = ANY('{{{",".join(_ROLES)}}}'::text[]))"""
 
 
-_PG_IDENTITY = ("type", "source_ref", "source_hash", "valid_from", "ingestion_ts")
-_PG_LINEAGE = ("superseded_at", "valid_until", "update_of", "merged_from")
 _PG_SHAPE = """
+WITH ns AS (SELECT * FROM pg_namespace WHERE nspname = 'zmem_passive'),
+rel AS (SELECT c.* FROM pg_class c JOIN ns ON ns.oid = c.relnamespace),
+objects(name, digest) AS (
+  SELECT 'schema:' || nspname, """ + _pg_digest(
+    "jsonb_build_array(pg_get_userbyid(nspowner), " + _pg_acl("nspacl") + ")") + """
+    FROM ns
+  UNION ALL
+  SELECT CASE relkind WHEN 'r' THEN 'table:' WHEN 'S' THEN 'sequence:'
+      ELSE 'relation:' END || relname, """ + _pg_digest(
+    "jsonb_build_array(relkind, relpersistence, relrowsecurity, relforcerowsecurity, "
+    "pg_get_userbyid(relowner), " + _pg_acl("relacl") + ")") + """
+    FROM rel WHERE relkind NOT IN ('i', 'I')
+  UNION ALL
+  SELECT 'column:' || rel.relname || '.' || a.attname, """ + _pg_digest(
+    "jsonb_build_array(format_type(a.atttypid, a.atttypmod), a.attnotnull, "
+    "a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid), "
+    "(SELECT l.collname FROM pg_collation l WHERE l.oid = a.attcollation))") + """
+    FROM rel JOIN pg_attribute a ON a.attrelid = rel.oid
+    LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    WHERE rel.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+  UNION ALL
+  SELECT 'constraint:' || rel.relname || '.' || k.conname, """ + _pg_digest(
+    "jsonb_build_array(pg_get_constraintdef(k.oid), k.convalidated)") + """
+    FROM rel JOIN pg_constraint k ON k.conrelid = rel.oid
+  UNION ALL
+  SELECT 'index:' || rel.relname, """ + _pg_digest(
+    "jsonb_build_array(pg_get_indexdef(i.indexrelid), i.indisvalid, i.indisready)") + """
+    FROM rel JOIN pg_index i ON i.indexrelid = rel.oid
+  UNION ALL
+  SELECT 'trigger:' || rel.relname || '.' || g.tgname, """ + _pg_digest(
+    "jsonb_build_array(pg_get_triggerdef(g.oid), g.tgenabled)") + """
+    FROM rel JOIN pg_trigger g ON g.tgrelid = rel.oid WHERE NOT g.tgisinternal
+  UNION ALL
+  SELECT 'routine:' || p.proname, """ + _pg_digest(
+    """jsonb_agg(jsonb_build_array(pg_get_functiondef(p.oid),
+      pg_get_userbyid(p.proowner), """ + _pg_acl("p.proacl") + """)
+      ORDER BY pg_get_function_identity_arguments(p.oid) COLLATE "C")""") + """
+    FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace GROUP BY p.proname
+)
 SELECT jsonb_build_object(
   'primary', NOT pg_is_in_recovery(),
   'endpoint', """ + _pg_digest("""jsonb_build_array(pg_postmaster_start_time(),
       (SELECT oid::text FROM pg_database WHERE datname = current_database()))""") + """,
   'bytes', pg_database_size(current_database()),
   'roles', (SELECT coalesce(jsonb_agg(rolname), '[]') FROM pg_roles
-            WHERE rolname = ANY(%s::text[])),
-  'tables', (SELECT coalesce(jsonb_agg(c.relname), '[]') FROM pg_class c
-             JOIN pg_namespace n ON n.oid = c.relnamespace
-             WHERE n.nspname = 'zmem_passive' AND c.relkind = 'r'),
-  'triggers', (SELECT coalesce(jsonb_agg(t.tgname), '[]') FROM pg_trigger t
-               JOIN pg_class c ON c.oid = t.tgrelid
-               JOIN pg_namespace n ON n.oid = c.relnamespace
-               WHERE n.nspname = 'zmem_passive' AND NOT t.tgisinternal
-                 AND t.tgenabled <> 'D'),
-  'add_expiry', EXISTS (SELECT FROM pg_proc p
-                        JOIN pg_namespace n ON n.oid = p.pronamespace
-                        WHERE n.nspname = 'zmem_passive'
-                          AND p.proname = 'add_candidates_v1'
+            WHERE rolname = ANY('{""" + ",".join(_ROLES) + """}'::text[])),
+  'add_expiry', EXISTS (SELECT FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace
+                        WHERE p.proname = 'add_candidates_v1'
                           AND position('AS expiring' IN p.prosrc) > 0),
-  'routines', (SELECT coalesce(jsonb_object_agg(f.proname, f.digest), '{}') FROM (
-      SELECT p.proname, """ + _pg_digest("""jsonb_agg(jsonb_build_array(
-        pg_get_function_identity_arguments(p.oid), p.prosrc, p.prosecdef, (
-          SELECT jsonb_agg(r.rolname ORDER BY r.rolname)
-          FROM aclexplode(p.proacl) a JOIN pg_roles r ON r.oid = a.grantee
-          WHERE a.privilege_type = 'EXECUTE'
-            AND r.rolname = ANY(%s::text[])))
-        ORDER BY pg_get_function_identity_arguments(p.oid) COLLATE "C")""") + """ AS digest
-      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'zmem_passive' GROUP BY p.proname) f)
+  'objects', (SELECT coalesce(jsonb_object_agg(name, digest), '{}') FROM objects),
+  'sequences', (SELECT coalesce(jsonb_agg(relname ORDER BY relname), '[]')
+                FROM rel WHERE relkind = 'S'),
+  'columns', (SELECT coalesce(jsonb_object_agg(t.relname, t.listed), '{}') FROM (
+      SELECT rel.relname, jsonb_agg(jsonb_build_array(
+          a.attname,
+          a.atttypid IN ('timestamptz'::regtype, 'timestamp'::regtype),
+          EXISTS (SELECT FROM pg_index i WHERE i.indrelid = rel.oid
+                  AND i.indisprimary AND a.attnum = ANY(i.indkey)))
+        ORDER BY a.attname) AS listed
+      FROM rel JOIN pg_attribute a ON a.attrelid = rel.oid
+      WHERE rel.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+      GROUP BY rel.relname) t)
 )"""
 _PG_AUTHORITY = """
 SELECT jsonb_build_object(
   'instance', (SELECT instance_id FROM zmem_passive.authority),
-  'generation', (SELECT generation FROM zmem_passive.authority),
   'grant_count', (SELECT count(*) FROM zmem_passive.principal_grant
                   WHERE NOT revoked),
-  'grants', (SELECT """ + _pg_digest("""coalesce(jsonb_agg(jsonb_build_array(
-      principal_id, namespaces, revoked, epoch)
-      ORDER BY principal_id COLLATE "C"), '[]')""") + """
-             FROM zmem_passive.principal_grant),
   'embeddings', EXISTS (SELECT FROM zmem_passive.memory
                         WHERE add_embedding IS NOT NULL),
   'reservations', (SELECT count(*) FROM zmem_passive.reservation r
@@ -423,35 +611,55 @@ SELECT jsonb_build_object(
                      SELECT FROM zmem_passive.ack_receipt a
                      WHERE a.reservation_id = r.id))
 )"""
-_PG_RECORDS = """
-SELECT m.id::text,
-  m.projection->>'ingestion_ts',
-  (SELECT extract(epoch FROM max(l.created_at))::float8
-     FROM zmem_passive.memory_link l WHERE l.src_id = m.id),
-  m.projection->>'superseded_at',
-  extract(epoch FROM m.last_surfaced)::float8,
-  m.projection->>'last_retrieved',
-  """ + _pg_digest("jsonb_build_array(m.namespace, m.content, "
-                   + _pg_fields(_PG_IDENTITY) + ")") + """,
-  """ + _pg_digest("jsonb_build_array(m.superseded, " + _pg_fields(_PG_LINEAGE) + """,
-      (SELECT jsonb_agg(jsonb_build_array(l.dst_id, l.relation)
-                        ORDER BY l.dst_id, l.relation COLLATE "C")
-         FROM zmem_passive.memory_link l WHERE l.src_id = m.id),
-      (SELECT jsonb_agg(jsonb_build_array(e.entity_id, e.role) ORDER BY e.entity_id)
-         FROM zmem_passive.memory_entity e WHERE e.memory_id = m.id),
-      (SELECT jsonb_agg(v.evidence_id ORDER BY v.evidence_id)
-         FROM zmem_passive.memory_evidence v WHERE v.memory_id = m.id),
-      (SELECT jsonb_agg(jsonb_build_array(c.b, c.state) ORDER BY c.b)
-         FROM zmem_passive.contradiction_authority c WHERE c.a = m.id))""") + """,
-  """ + _pg_digest("""jsonb_build_array(m.surfaced_count,
-      extract(epoch FROM m.expires_at), m.projection - %s::text[])""") + """
-FROM zmem_passive.memory m LIMIT %s"""
-_PG_RECEIPTS = ("SELECT " + _pg_digest("jsonb_build_array(principal_id, operation_id, "
-                                       "authority_instance)")
-                + ", extract(epoch FROM created_at)::float8, "
-                + _pg_digest("jsonb_build_array(outcome, memory_id, "
-                             "encode(payload_hash, 'hex'))")
-                + " FROM zmem_passive.write_receipt LIMIT %s")
+
+
+def _pg_table(table: str, columns: list) -> str:
+    """Select key, time and digest of each row, or the three digests of a
+    memory. ``columns`` holds [name, is a time, is in the primary key]."""
+    left_out = _NOT_COMPARED["postgresql"]["columns"]
+    kept = [item for item in columns if f"{table}.{item[0]}" not in left_out]
+
+    def _row(names) -> str:
+        return _pg_digest("jsonb_build_array(" + ", ".join(names) + ")")
+
+    def _names(items) -> list:
+        return [f"t.{_quoted(item[0])}" for item in items]
+
+    if table == "memory":
+        inside = {name.rpartition(".")[2] for name in left_out
+                  if name.startswith("memory.projection.")}
+        plain = {item[0] for item in kept} - {"projection"}
+
+        def _part(known) -> list:
+            return [*(f"t.{_quoted(name)}" for name in sorted(plain & known)),
+                    *(f"t.projection->'{name}'" for name in sorted(known - plain))]
+
+        rest = ",".join(sorted((_IDENTITY | _LINEAGE) - plain | inside))
+        chosen = ", ".join([
+            "t.id::text", "t.projection->>'ingestion_ts'",
+            "t.projection->>'superseded_at'",
+            "extract(epoch FROM t.last_surfaced)::float8",
+            "t.projection->>'last_retrieved'",
+            _row(_part(_IDENTITY)), _row(_part(_LINEAGE)),
+            _row([*(f"t.{_quoted(name)}"
+                    for name in sorted(plain - _IDENTITY - _LINEAGE)),
+                  f"t.projection - '{{{rest}}}'::text[]"])])
+    else:
+        times = _names(item for item in kept if item[1])
+        if times:
+            at = f"extract(epoch FROM greatest({', '.join(times)}))::float8"
+        elif table in _TIME_OF:
+            parent, column, key = _TIME_OF[table]
+            at = (f"(SELECT extract(epoch FROM p.{column})::float8 "
+                  f"FROM zmem_passive.{parent} p WHERE p.id = t.{key})")
+        else:
+            at = "NULL::float8"
+        key = (f"t.{_LINKED[table][1]}::text" if table in _LINKED else
+               _row(_names([item for item in kept if item[2]] or kept)))
+        chosen = ", ".join([key, at, _row([f"'{table}'::text", *_names(kept)])
+                            if table in _LINKED else _row(_names(kept))])
+    return (f"SELECT {chosen} FROM zmem_passive.{_quoted(table)} t "
+            f"LIMIT {MAX_RECORDS + 1}")
 
 
 def _postgres_state(service: str) -> dict:
@@ -462,16 +670,18 @@ def _postgres_state(service: str) -> dict:
         raise _Blocked("postgres_driver_missing") from None
 
     captured_at = time.time()
+    # row_security=off: a policy that would hide rows makes the read fail.
     conn = psycopg.connect(
         service=service, sslmode="verify-full", gssencmode="disable",
         connect_timeout=5, application_name="zmem-cutover",
         options="-c default_transaction_read_only=on -c statement_timeout=60000 "
-                "-c lock_timeout=2000 -c TimeZone=UTC -c search_path=pg_catalog")
+                "-c lock_timeout=2000 -c row_security=off -c TimeZone=UTC "
+                "-c search_path=pg_catalog")
     try:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        shape = conn.execute(_PG_SHAPE, (list(_ROLES), list(_ROLES))).fetchone()[0]
+        shape = conn.execute(_PG_SHAPE).fetchone()[0]
         found = {name for name, marker, _ in _MIGRATIONS
-                 if marker in shape["routines"] or shape.get(marker) is True}
+                 if f"routine:{marker}" in shape["objects"] or shape.get(marker) is True}
         state = {
             "backend": "postgresql",
             "captured_at": captured_at,
@@ -481,35 +691,38 @@ def _postgres_state(service: str) -> dict:
             "capabilities": {
                 "primary": shape["primary"],
                 **{f"role:{name}": True for name in shape["roles"]},
-                **{f"table:{name}": True for name in shape["tables"]},
-                **{f"trigger:{name}": True for name in shape["triggers"]},
-                **{f"routine:{name}": value
-                   for name, value in shape["routines"].items()}},
+                **shape["objects"]},
             "in_flight": {},
-            "records": {},
-            "receipts": {},
+            "classes": _Rows().classes(),
+            "other_rows": 0,
             "migrations": sorted(found),
             "grant_count": 0,
         }
         if not {name for name, _, optional in _MIGRATIONS if not optional} <= found:
             return state
         authority = conn.execute(_PG_AUTHORITY).fetchone()[0]
-        left_out = [*_PG_IDENTITY, *_PG_LINEAGE, "last_retrieved",
-                    "embedding", "embedding_model", "embedded_at"]
         state["authority"] = authority["instance"]
         state["grant_count"] = authority["grant_count"]
         state["in_flight"] = {"reservations": authority["reservations"]}
-        state["capabilities"].update(
-            generation=authority["generation"], grants=authority["grants"],
-            embeddings=authority["embeddings"])
-        state["records"] = {
-            row[0]: [_epoch(row[1]), _epoch(row[2], row[3]), _epoch(row[4], row[5]),
-                     *row[6:9]]
-            for row in _bounded(conn.execute(
-                _PG_RECORDS, (left_out, MAX_RECORDS + 1)).fetchall())}
-        state["receipts"] = {
-            row[0]: [row[1], row[2]] for row in _bounded(conn.execute(
-                _PG_RECEIPTS, (MAX_RECORDS + 1,)).fetchall())}
+        state["capabilities"]["embeddings"] = authority["embeddings"]
+        rows = _Rows()
+        for table, columns in sorted(shape["columns"].items()):
+            for item in _bounded(conn.execute(_pg_table(table, columns)).fetchall()):
+                if table == "memory":
+                    # A tombstone also moves the revisions, which are credits.
+                    rows.memory(_label(item[0]),
+                                (item[1], item[2], _epoch(*item[2:5])), item[5:8])
+                else:
+                    rows.row(table, *item)
+        # Each write takes a number and leaves a receipt, so the position has
+        # the time of the last receipt.
+        last = _epoch(*(at for at, _ in rows.found["pending_work"].values()))
+        for name in shape["sequences"]:
+            rows.row(name, "position", last, _digest(list(conn.execute(
+                "SELECT last_value, is_called FROM zmem_passive."
+                + _quoted(name)).fetchone())))
+        state["classes"] = rows.classes()
+        state["other_rows"] = rows.other
         return state
     finally:
         conn.close()
@@ -539,6 +752,30 @@ def _write_manifest(file, state: dict) -> None:
                   sort_keys=True, separators=(",", ":"))
 
 
+def _well_formed(state: dict) -> bool:
+    """A seal only shows that nothing changed after it was made."""
+    def _number(value) -> bool:
+        return type(value) in (int, float) and math.isfinite(value)
+
+    postgres = state["backend"] == "postgresql"
+    waiting = {"reservations"} if postgres else {"fleet_operations", "captures"}
+    _iso(state["captured_at"])
+    return (state["backend"] in ("sqlite", "postgresql")
+            and _number(state["captured_at"]) and type(state["bytes"]) is int
+            and type(state["other_rows"]) is int
+            and isinstance(state["endpoint"], str)
+            and isinstance(state["authority"], str if postgres else type(None))
+            and isinstance(state["capabilities"], dict)
+            and (not postgres or "primary" in state["capabilities"])
+            and state["in_flight"].keys() == waiting
+            and all(count is None or type(count) is int
+                    for count in state["in_flight"].values())
+            and set(state["classes"]) == set(_CLASSES)
+            and all((at is None or _number(at)) and isinstance(digest, str)
+                    for found in state["classes"].values()
+                    for at, digest in found.values()))
+
+
 def _read_manifest(value: str) -> dict:
     try:
         text = Path(value).read_bytes()
@@ -552,22 +789,49 @@ def _read_manifest(value: str) -> dict:
             raise _Blocked("source_manifest_unsupported")
         if manifest["sha256"] != _seal(manifest["state"]):
             raise ValueError
-        return manifest["state"]
     except (KeyError, RecursionError, TypeError, ValueError):
         raise _Blocked("source_manifest_damaged") from None
+    try:
+        usable = _well_formed(manifest["state"])
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
+        usable = False
+    if not usable:
+        _invalid("--manifest does not have the fields that plan --manifest-out writes")
+    return manifest["state"]
 
 
 # -- reports ----------------------------------------------------------------
 
 def _listing(ids: list) -> dict:
-    return {"total": len(ids), "ids": [_label(value) for value in sorted(ids)[:MAX_IDS]],
+    return {"total": len(ids),
+            "ids": [value if _DIGEST_LABEL_RE.fullmatch(value) else _label(value)
+                    for value in sorted(ids)[:MAX_IDS]],
             "truncated": len(ids) > MAX_IDS}
+
+
+def _name(value: str) -> str:
+    return value if _NAME_RE.fullmatch(value) else _label(value)
+
+
+def _by_table(keys: list) -> dict:
+    counts: dict = {}
+    for key in keys:
+        table = key.partition(":")[0]
+        counts[table] = counts.get(table, 0) + 1
+    return {"total": len(keys),
+            "tables": {_name(table): counts[table] for table in sorted(counts)[:MAX_IDS]},
+            "truncated": len(counts) > MAX_IDS}
+
+
+def _listings(found: dict) -> dict:
+    return {kind: (_by_table if kind in ("pending_work", "other_records")
+                   else _listing)(keys) for kind, keys in found.items()}
 
 
 def _summary(state: dict) -> dict:
     return {"backend": state["backend"], "captured_at": _iso(state["captured_at"]),
-            "bytes": state["bytes"], "records": len(state["records"]),
-            "in_flight": state["in_flight"]}
+            "bytes": state["bytes"], "records": len(state["classes"]["identity"]),
+            "other_rows": state["other_rows"], "in_flight": state["in_flight"]}
 
 
 def _in_flight(state: dict) -> str | None:
@@ -586,7 +850,7 @@ def _report(name: str, blocking: list, **parts) -> int:
             "result": "blocked" if blocking else "ready",
             "blocking": [{"condition": item, "detail": _CONDITIONS[item]}
                          for item in blocking]},
-        "limits": _LIMITS, "not_checked": _NOT_CHECKED,
+        "limits": _LIMITS, "not_checked": _not_checked(),
     }, indent=2))
     return 1 if blocking else 0
 
@@ -656,14 +920,15 @@ def _plan(args) -> int:
             blocking.append(str(exc))
 
     if source is not None:
-        if source["backend"] == "sqlite" and source["records"]:
+        if source["backend"] == "sqlite" and (
+                source["classes"]["identity"] or source["other_rows"]):
             blocking.append("import_unavailable")
         if (waiting := _in_flight(source)):
             blocking.append(waiting)
     steps = _steps(target, active)
     if target is not None:
         if not target["capabilities"]["primary"]:
-            blocking.append("target_is_a_standby")
+            blocking.append("database_is_a_standby")
         missing = {item["step"] for item in steps
                    if item["state"] == "missing" and not item["optional"]}
         if "create_database_roles" in missing:
@@ -701,8 +966,12 @@ def _plan(args) -> int:
 
 def _check_new_file(value: str) -> None:
     """Refuse a bad name before the store is read, which can take long."""
-    if value.endswith(("-wal", "-shm", "-journal")):
-        _invalid("--manifest-out must not have the name of a SQLite side file")
+    # Windows ignores the case and a dot or space at the end, and a colon opens
+    # a stream of another file.
+    name = os.path.basename(value).rstrip(". ").lower()
+    if name.endswith(("-wal", "-shm", "-journal")) or ":" in name:
+        _invalid("--manifest-out must not have the name of a SQLite side file "
+                 "or a colon")
     try:
         usable = Path(value).parent.is_dir() and not os.path.lexists(value)
     except (OSError, ValueError):
@@ -729,29 +998,24 @@ def _save(value: str, state: dict) -> bool:
 def _differences(source: dict, candidate: dict, cut: float) -> tuple[dict, dict]:
     """Compare by ID. A difference is uncertain when a time on either side puts
     it at or after the cut (stored times have whole seconds)."""
-    kinds = ("missing", "extra", "identity", "lineage", "credits", "pending_work")
+    kinds = ("missing", "extra", *_CLASSES)
     unexpected = {kind: [] for kind in kinds}
     uncertain = {kind: [] for kind in kinds}
-
-    def _file(kind, key, *times):
-        late = any(at is not None and at >= cut for at in times)
-        (uncertain if late else unexpected)[kind].append(key)
-
-    ours, theirs = source["records"], candidate["records"]
-    for key in ours.keys() | theirs.keys():
-        if key not in theirs:
-            _file("missing", key, ours[key][0])
-        elif key not in ours:
-            _file("extra", key, theirs[key][0])
-        else:
-            for index, kind in enumerate(("identity", "lineage", "credits")):
-                if ours[key][3 + index] != theirs[key][3 + index]:
-                    _file(kind, key, ours[key][index], theirs[key][index])
-    ours, theirs = source["receipts"], candidate["receipts"]
-    for key in ours.keys() | theirs.keys():
-        mine, other = ours.get(key), theirs.get(key)
-        if (mine and mine[1]) != (other and other[1]):
-            _file("pending_work", key, mine and mine[0], other and other[0])
+    known = [side["classes"]["identity"].keys() for side in (source, candidate)]
+    for kind in _CLASSES:
+        ours, theirs = source["classes"][kind], candidate["classes"][kind]
+        for key in ours.keys() | theirs.keys():
+            mine, other = ours.get(key), theirs.get(key)
+            if mine and other and mine[1] == other[1]:
+                continue
+            reported = kind
+            if (key in known[0]) != (key in known[1]):
+                if kind != "identity":
+                    continue  # its links and credits are missing with it
+                reported = "extra" if mine is None else "missing"
+            late = any(side is not None and side[0] is not None and side[0] >= cut
+                       for side in (mine, other))
+            (uncertain if late else unexpected)[reported].append(key)
     return unexpected, uncertain
 
 
@@ -781,6 +1045,9 @@ def _compare(args) -> int:
     else:
         if candidate["endpoint"] == source["endpoint"]:
             blocking.append("candidate_is_the_source")
+        if any(side["capabilities"].get("primary") is False
+               for side in (source, candidate)):
+            blocking.append("database_is_a_standby")
         if candidate["authority"] != source["authority"]:
             blocking.append("authority_changed")
         ours, theirs = source["capabilities"], candidate["capabilities"]
@@ -798,13 +1065,12 @@ def _compare(args) -> int:
             blocking.append("in_flight_unknown")
         if "in_flight_work" in waiting or any(doubtful.values()):
             blocking.append("uncertain_work")
-        unexpected = {kind: _listing(ids) for kind, ids in records.items()}
+        unexpected = _listings(records)
         unexpected["capabilities"] = {
             "total": len(capabilities),
-            "names": [name if re.fullmatch(r"[a-z0-9_:]{1,80}", name) else _label(name)
-                      for name in sorted(capabilities)[:MAX_IDS]],
+            "names": [_name(name) for name in sorted(capabilities)[:MAX_IDS]],
             "truncated": len(capabilities) > MAX_IDS}
-        uncertain = {kind: _listing(ids) for kind, ids in doubtful.items()}
+        uncertain = _listings(doubtful)
         uncertain["in_flight"] = {"source": source["in_flight"],
                                   "candidate": candidate["in_flight"]}
     return _report(
