@@ -375,6 +375,10 @@ def _check_cancel(hub):
 
         task = asyncio.ensure_future(hub.call("reader", "first", children))
         await until((folder / "asked").exists)
+        # The worker is busy, so another read is a cold one.
+        beside = _Children()
+        assert (await hub.call("operator", "other", beside))["namespace"] is None
+        assert beside.counts == (0, 1), beside.counts
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             raise AssertionError(f"a cancelled read returned {await task}")
@@ -384,7 +388,7 @@ def _check_cancel(hub):
         assert _ended(children.workers[0])
         result = await hub.call("operator", "second", children)
         assert result["content"] == "second", result
-        assert children.counts == (2, 0), children.counts
+        assert len(children.workers) == 2 and not _ended(children.workers[1])
 
     hub.module._read_semaphore = None
     with _worker(hub, "asked = json.loads(line)['id']\n"
@@ -609,6 +613,14 @@ def _check_same_errors(hub):
 
 def _check_other_tools(hub):
     """No other tool asks the worker, also not for its own checks of a row."""
+    # Why recall is not eligible: it counts each row that it returns.
+    mid = startup._add("Relay five feeds the credit pump", OWN)
+    uses = "SELECT retrieval_count + surfaced_count FROM memory WHERE id=?"
+    before = _sql(uses, mid)[0][0]
+    found = asyncio.run(hub.call(
+        "operator", None, _Children(), tool="recall", query="credit pump", namespace=OWN))
+    assert mid in json.dumps(found), found
+    assert _sql(uses, mid)[0][0] == before + 1
     values = {
         "id": "x", "query": "relay", "namespace": OWN, "content": "new text",
         "type": "fact", "reason": "old", "session_id": "s", "note": "a note",
