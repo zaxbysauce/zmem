@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "3ec0f73a32315b4a68bd53aba404194320009653712fd434793b361f5e12f168",
+  "digest": "ccdf4608a33200da58afc1007f8c32a2c9336b7789b921c087ad8223de3fc056",
   "files": {
     ".agents/plugins/marketplace.json": "cb71dd42aaa26292ae5fa0098524d8e133e4df9cb44716b8f57f5a3b9dc82029",
     ".claude-plugin/marketplace.json": "cb6d87ae2a273a4be4dc1e5beb62227ac4e439a81f6a2612956ec4ef59b72464",
@@ -93,7 +93,7 @@
     "scripts/eval_locomo_store.py": "a379b004e26564c4c89e7a11bf69e563363ec8e2fe0819f3ebbf7b99fdb88832",
     "scripts/eval_replay.py": "aada83088435c434eff7d7828a505785135959af877a03320b766407de80aa86",
     "scripts/eval_runner.py": "6e9b355425644f38795068259a69bb9c1ca02cdd57509511824ac10ac721ce3a",
-    "scripts/eval_scorecard.py": "9e0be218cd5b481e34a0f34d244c1001ef638f7e6ec40666f558775cb1ee9d07",
+    "scripts/eval_scorecard.py": "4b4a3923608870986ced24757481a5f5e64e7393cc3053100be027f9ea4bac0d",
     "scripts/eval_self_corpus.py": "ead3aece0562da0fe588ea4d4994aa7ec8fece3ae4d0a7554766e9933e4e76e6",
     "scripts/fleet/install-broker.ps1": "36f927878fe8ae4186b8890586cdc3fff050b3560a42dc1e967509b4369b96d2",
     "scripts/fleet/install-broker.sh": "2004815c587ad784b56ac4d0479b9eac11e34a3214e08102fdcf2dcdeb76efb4",
