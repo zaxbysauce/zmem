@@ -215,16 +215,25 @@ def postgres(server_module, monkeypatch):
                        namespaces=frozenset([NS]))
     principals = types.SimpleNamespace(by_principal_id=lambda _: caller,
                                        force_reload=lambda: None)
-    monkeypatch.setattr(server_module, "resolve_token_auth",
-                        lambda: (object(), principals, None))
-    context = types.ModuleType("mcp.server.auth.middleware.auth_context")
-    context.get_access_token = lambda: types.SimpleNamespace(client_id="fixture")
-    monkeypatch.setitem(sys.modules, context.__name__, context)
-    server = server_module.build_server(
-        host="127.0.0.1", port=0, use_tls=False, postgres=types.SimpleNamespace(),
-        postgres_writer=types.SimpleNamespace(add_memory=add_memory,
-                                              capture_outcome_available=False),
-    )
+    # The request identity, as the SDK auth middleware would supply it. Patch
+    # the real module when there is one: FastMCP imports other names from it.
+    name = "mcp.server.auth.middleware.auth_context"
+    if getattr(sys.modules["mcp"], "__spec__", None) is None:
+        context = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, context)
+    else:
+        context = importlib.import_module(name)
+    monkeypatch.setattr(context, "get_access_token",
+                        lambda: types.SimpleNamespace(client_id="fixture"), raising=False)
+    # Map mode only for this server; a later SQLite server stays in legacy mode.
+    with monkeypatch.context() as at_build:
+        at_build.setattr(server_module, "resolve_token_auth",
+                         lambda: (object(), principals, None))
+        server = server_module.build_server(
+            host="127.0.0.1", port=0, use_tls=False, postgres=types.SimpleNamespace(),
+            postgres_writer=types.SimpleNamespace(add_memory=add_memory,
+                                                  capture_outcome_available=False),
+        )
     return types.SimpleNamespace(put=_caller(server), authority=authority,
                                  writer=add_memory)
 
@@ -388,7 +397,7 @@ def test_adapter_classifier_single_source_and_fallback_parity(tmp_path, monkeypa
     assert sync.drifted() == []
     for target in sync.TARGETS:
         text = target.read_text(encoding="utf-8")
-        assert text.count('in ("stored", "deduped")') == 1, target
+        assert text.count('payload.get("result") in ("stored", "deduped")') == 1, target
         edited = text.replace('payload.get("ok") is not False', "True", 1)
         assert edited != text and sync.render(edited) == text, target
 

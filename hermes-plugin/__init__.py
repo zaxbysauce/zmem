@@ -2118,6 +2118,23 @@ def _confirmed_add(payload):
 # END GENERATED confirmed_add
 
 
+def _add_receipt_options(args: Dict[str, Any], content: str):
+    """Read the receipt opt-ins of one add.
+
+    Returns (projection wanted, text for the hub, hub arguments, CLI flags).
+    """
+    if args.get("inspect_spelling") is not True:
+        wanted = args.get("include_outcome") is True
+        return (wanted, content, {"include_outcome": True} if wanted else {},
+                ["--include-outcome"] if wanted else [])
+    # Compare what the caller sent: the hub trims for itself, and the local
+    # store gets the digest because the text it receives is already trimmed.
+    sent = args["content"]
+    digest = hashlib.sha256(sent.encode("utf-8", "surrogatepass")).hexdigest()
+    return (True, sent, {"include_outcome": True, "inspect_spelling": True},
+            ["--include-outcome", "--inspect-spelling", digest])
+
+
 def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]:
     # Load the pure response contract without injecting the store stack into
     # the host application's module search path.
@@ -4544,8 +4561,6 @@ class ZmemMemoryProvider(MemoryProvider):
 
     def _tool_add(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         consts = _store_constants()
-        inspect_spelling = args.get("inspect_spelling") is True
-        include_outcome = inspect_spelling or args.get("include_outcome") is True
         mtype = (args.get("type") or "").strip()
         content = (args.get("content") or "").strip()
         if not mtype:
@@ -4607,19 +4622,18 @@ class ZmemMemoryProvider(MemoryProvider):
             )
         if mtype == "state" and not expiry_class:
             return _tool_error("type=state requires expiry_class")
+        include_outcome, hub_text, hub_options, cli_options = _add_receipt_options(
+            args, content)
         # Issue #289 (T-10): in MCP mode the write routes to the hub's add
         # tool through the provider transport — never a local store.py
         # subprocess (the hub stamps attribution and clamps taint itself).
         if self._remote_active():
-            # The hub trims and compares, so it needs the text as sent.
-            sent = args.get("content") if inspect_spelling else content
             resp = self._transport.add(
-                sent, type_=mtype, namespace=ns, signal=signal,
+                hub_text, type_=mtype, namespace=ns, signal=signal,
                 source_ref=source_ref, tags=tags, taint=taint,
                 expiry_class=expiry_class or None,
                 inject_until=inject_until or None,
-                **({"include_outcome": True} if include_outcome else {}),
-                **({"inspect_spelling": True} if inspect_spelling else {}))
+                **hub_options)
             return _transport_write_response(resp, ok_result="stored", action="Add",
                                              include_outcome=include_outcome)
         # PR-review PRR-L (issue #59 review round): Hermes writes are agent
@@ -4638,11 +4652,7 @@ class ZmemMemoryProvider(MemoryProvider):
             # structured data (parity with the MCP add tool).
             "--json",
         ]
-        if include_outcome:
-            cli_args.append("--include-outcome")
-        if inspect_spelling:
-            cli_args += ["--inspect-spelling", hashlib.sha256(
-                args["content"].encode("utf-8", "surrogatepass")).hexdigest()]
+        cli_args += cli_options
         if tags:
             cli_args += ["--tags", tags]
         if source_ref:
