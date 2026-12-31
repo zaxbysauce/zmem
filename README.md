@@ -1880,9 +1880,15 @@ Notes:
 - For the Claude Code source only: with `--queue --limit`, the corrections over
   the limit are offered by later runs. A full review queue does the same and
   gives exit 2. An error pattern below `--min-count` is counted across runs.
-  When runs overlap, an item can be offered more than once, also by a later
-  run, and an error count can be too high or too low. The other `--source`
-  values keep no checkpoint.
+  The other `--source` values keep no checkpoint.
+- For the Claude Code source, only one `--queue` run goes on at a time. A
+  second one waits for 3 seconds. If the first one is still not done, the second
+  one reads and offers nothing, prints `another run is in progress` on stderr
+  and gives exit 75. With `--json`, `error` has that text. Start it again later.
+  The lock ends with its run, also when the run is killed: do not delete
+  `<store-data-dir>/mine-history.lock`. If the lock cannot be used at all, the
+  message is `run lock unavailable` and the exit code is 2. A run without
+  `--queue` needs no lock. Older zmem versions do not know the lock.
 - A checkpoint file that cannot be read skips its transcript. The message names
   the file, the other transcripts are read, and the exit code is 2. Correct the
   file permissions, or delete the named file. If you delete it, its corrections
@@ -1981,9 +1987,7 @@ Notes:
   compact atomic session state. `store.py sweep` prunes stale final files after
   `ZMEM_SENTINEL_SWEEP_DAYS` while retaining fresh state and active lock files.
   After a history checkpoint is deleted, the next `mine-history` run offers that
-  transcript again. In a transcript with `chunk_id` records it reads only the
-  newest chunk, so corrections that `--limit` held back in an older chunk are
-  then never offered.
+  whole transcript again.
 
 ## Cloud sessions
 
