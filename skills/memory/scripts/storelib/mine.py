@@ -1713,6 +1713,10 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     resolved store; candidates remain REVIEWED by an agent before any row enters
     the store (signal honesty per skills/closeout/SKILL.md).
 
+    A ``--queue`` run holds one lock from its first checkpoint read to its last
+    checkpoint write. While another run holds it, this one offers nothing and
+    returns 75 (try again later).
+
     Host input surface is Claude Code transcripts only (host matrix; ZCode /
     Codex / Hermes out of scope by design — see README Bootstrap section).
     A missing transcript dir is a CLEAN non-zero exit with a clear message (the
@@ -1721,7 +1725,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     """
     try:
         import history_mining as _hm
-        import capture_quality as _capture_quality
+        import capture_quality as _capture_quality  # noqa: F401
     except Exception:
         _fail = {
             "corrections": [], "rejections": [], "error_patterns": [],
@@ -1758,6 +1762,44 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         else:
             print(msg, file=sys.stderr)
         return 1
+
+    def mine_found():
+        return _mine_transcripts(
+            files, root=root, checkpoint_root=checkpoint_root,
+            all_projects=all_projects, min_count=min_count, limit=limit,
+            queue=queue, as_json=as_json)
+
+    if not queue:
+        return mine_found()
+    try:
+        lock = _hm.acquire_run_lock(checkpoint_root)
+    except OSError as exc:
+        error, detail, rc = "run lock unavailable", type(exc).__name__, 2
+    else:
+        if lock is not None:
+            try:
+                return mine_found()
+            finally:
+                _hm.release_run_lock(lock)
+        error, detail, rc = "another run is in progress", "try again later", 75
+    if as_json:
+        print(json.dumps({
+            "corrections": [], "rejections": [], "error_patterns": [],
+            "scanned": {"files": 0, "skipped": 0}, **_new_yield(),
+            "error": error,
+        }))
+    print("[zmem] mine-history: %s (%s); nothing was offered"
+          % (error, detail), file=sys.stderr)
+    return rc
+
+
+def _mine_transcripts(files, *, root, checkpoint_root, all_projects: bool,
+                      min_count: int, limit, queue: bool, as_json: bool) -> int:
+    """The run of ``cmd_mine_history`` over the transcripts it found.
+
+    With ``queue`` the caller holds the run lock."""
+    import history_mining as _hm
+    import capture_quality as _capture_quality
 
     corrections = []
     rejections = []
@@ -1832,15 +1874,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     def hashes(found):
         return {_hm.correction_key(c.get("message")) for c in found} - {""}
 
-    def part_reader(path, folder):
-        """Gives the hashes and error counts in whole records of ``path``."""
-        def read_part(data):
-            text = data.decode("utf-8")
-            found, _, classified = extract(
-                path, folder, text.replace("\r\n", "\n").replace("\r", "\n"))
-            return hashes(found), Counter(e["error_type"] for e in classified)
-        return read_part
-
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
     stats = _new_yield(len(files))
@@ -1910,10 +1943,9 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     continue
                 try:
                     _hm.write_suffix_checkpoint(
-                        checkpoint_root, path, session, checkpoint,
-                        base=checkpoint)
-                except (OSError, TimeoutError, ValueError) as exc:
-                    # Each try can wait 3 s. A later run refreshes the others.
+                        checkpoint_root, path, session, checkpoint)
+                except (OSError, ValueError) as exc:
+                    # Each try can wait 1 s. A later run refreshes the others.
                     can_refresh = False
                     print("[zmem] mine-history: could not refresh a held "
                           "checkpoint (%s)" % type(exc).__name__,
@@ -1926,7 +1958,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         carried = next_checkpoint.get("pending", {})
         pending_checkpoints.append({
             "path": path, "session": session, "folder": folder,
-            "base": checkpoint, "state": next_checkpoint, "offered": offered,
+            "state": next_checkpoint, "offered": offered,
             "keys": hashes(file_corrections),
             "carried": carried,
             "new": Counter(e["error_type"] for e in file_errors),
@@ -1984,7 +2016,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         report["error"] = "checkpoint unreadable"
         report["unreadable_checkpoints"] = unreadable
 
-    if not missing and not all_projects and not files:
+    if not all_projects and not files:
         # Scoped discovery found nothing for the current project: make the
         # likely cause obvious instead of a bare "scanned 0" rc 0 (PRR-009).
         print("[zmem] mine-history: no Claude Code transcript folder matched the "
@@ -2065,36 +2097,27 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     etype for etype in counts + p["new"]
                     if (folder, etype) in emitted}
                 cut_here = {k for k in p["keys"] if (folder, k) in cut_keys}
-                # Not persisted: for a run that wrote while this one read.
-                run = {
-                    "start": read["resume_offset"], "end": read["offset"],
-                    "end_sha256": read["prefix_sha256"],
-                    "carried": {e: n for e, n in counts.items() if e in used},
-                    "fresh": {e: n for e, n in p["new"].items() if e in used},
-                    "read_part": part_reader(p["path"], folder),
-                    "offered": sorted(p["offered"] | (p["keys"] - cut_here)),
-                    "counted": dict(p["counted"], **{
-                        etype: n for etype, n in p["window"].items()
-                        if (folder, etype) in emitted})}
-                state = dict(read, run=run)
+                state = dict(read)
                 if cut_here:
                     # --limit cut some: read these bytes again next time and
                     # remember what was offered. Their errors recount then.
                     state.update(
                         held=True, offset=read["resume_offset"],
                         prefix_sha256=read["resume_sha256"],
-                        offered=run["offered"], counted=run["counted"],
-                        counted_offset=run["end"],
-                        counted_sha256=run["end_sha256"])
+                        offered=sorted(p["offered"] | (p["keys"] - cut_here)),
+                        counted=dict(p["counted"], **{
+                            etype: n for etype, n in p["window"].items()
+                            if (folder, etype) in emitted}),
+                        counted_offset=read["offset"],
+                        counted_sha256=read["prefix_sha256"])
                 else:
                     counts.update(p["new"])
                 state["pending"] = {
                     etype: n for etype, n in counts.items()
                     if etype not in used}
                 _hm.write_suffix_checkpoint(
-                    checkpoint_root, p["path"], p["session"], state,
-                    base=p["base"])
-        except (OSError, TimeoutError, ValueError) as exc:
+                    checkpoint_root, p["path"], p["session"], state)
+        except (OSError, ValueError) as exc:
             print("[zmem] mine-history: checkpoint update failed; progress "
                   "not advanced (%s)" % type(exc).__name__, file=sys.stderr)
             return 2
