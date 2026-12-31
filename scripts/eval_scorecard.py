@@ -30,7 +30,8 @@ def add_arguments(parser):
     parser.add_argument("--scorecard", action="store_true", help="include the v1 evidence scorecard")
     parser.add_argument("--require-evidence", action="store_true", help="fail if there is insufficient evidence")
     parser.add_argument("--scorecard-baseline", help="compare with a compatible v1 report")
-    parser.add_argument("--scorecard-paired", help="import paired boolean outcomes for eligible case IDs")
+    parser.add_argument("--scorecard-paired",
+                        help="import paired boolean outcomes for eligible case IDs or a self-declared set")
     parser.add_argument("--scorecard-row-out", help="write the dated scorecard object to a local JSON file")
 
 
@@ -235,13 +236,31 @@ def receipt(*, kind, provenance, cohort, eligible, denominators, metrics, reason
     }
 
 
+def _declared_ids(name, task_ids):
+    """Check an external set's own name and task list; return the IDs it allows."""
+    if (not isinstance(name, str) or not name.strip() or not name.isprintable()
+            or not isinstance(task_ids, list) or not task_ids
+            or not all(isinstance(item, str) and item for item in task_ids)):
+        raise ScorecardError("invalid paired outcome schema")
+    declared = set()
+    for identifier in task_ids:
+        if identifier in declared:
+            raise ScorecardError(f"duplicate declared task ID: {identifier!r}")
+        declared.add(identifier)
+    return declared
+
+
 def _paired(path, eligible):
     expected = {"id", "baseline_passed", "candidate_passed"}
     data = _read_json(path)
-    if (not isinstance(data, dict) or set(data) != {"schema_version", "pairs"}
+    fields = {"schema_version", "pairs"}
+    external = isinstance(data, dict) and set(data) == fields | {"set_name", "task_ids"}
+    if (not isinstance(data, dict) or (not external and set(data) != fields)
             or type(data["schema_version"]) is not int or data["schema_version"] != SCHEMA_VERSION
             or not isinstance(data["pairs"], list)):
         raise ScorecardError("invalid paired outcome schema")
+    if external:
+        eligible = _declared_ids(data["set_name"], data["task_ids"])
     seen = set()
     wins = losses = ties = 0
     for item in data["pairs"]:
@@ -250,16 +269,24 @@ def _paired(path, eligible):
                 or type(item["baseline_passed"]) is not bool or type(item["candidate_passed"]) is not bool):
             raise ScorecardError("invalid paired outcome row")
         identifier = item["id"]
+        named = f": {identifier!r}" if external else ""
         if identifier in seen:
-            raise ScorecardError("duplicate paired case ID")
+            raise ScorecardError("duplicate paired case ID" + named)
         if identifier not in eligible:
-            raise ScorecardError("paired case ID is outside the eligible cohort")
+            reason = "is not in the declared task IDs" if external else "is outside the eligible cohort"
+            raise ScorecardError(f"paired case ID {reason}{named}")
         seen.add(identifier)
         difference = int(item["candidate_passed"]) - int(item["baseline_passed"])
         wins += difference == 1
         losses += difference == -1
         ties += difference == 0
-    return {"pairs": len(seen), "wins": wins, "losses": losses, "ties": ties}
+    counts = {"pairs": len(seen), "wins": wins, "losses": losses, "ties": ties}
+    if not external:
+        return counts
+    # A declared task without a result would silently shrink the set.
+    if unrun := eligible - seen:
+        raise ScorecardError(f"declared task ID has no paired result: {min(unrun)!r}")
+    return {"set_name": data["set_name"], **counts}
 
 
 def _compare(card, path):
@@ -298,7 +325,9 @@ def _compare(card, path):
 
 def bind_optional_inputs(card, eligible, args):
     if args.scorecard_paired:
-        card["paired"] = _paired(args.scorecard_paired, eligible)
+        result = _paired(args.scorecard_paired, eligible)
+        # An external set gets its own key so it is never read as the replay set.
+        card["external_paired" if "set_name" in result else "paired"] = result
     if args.scorecard_baseline:
         card["comparison"] = _compare(card, args.scorecard_baseline)
 

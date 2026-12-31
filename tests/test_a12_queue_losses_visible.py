@@ -25,6 +25,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "skills" / "memory" / "scripts"
@@ -163,17 +164,15 @@ class ExpiredPendingIsReportedTest(LossesVisibleBase):
                          "the aged committed row is dropped from the raw "
                          "queue file")
         self.assertIn(new2["op_id"], raw_queue)
-        # PC-3 near-cap (consult): the JOURNAL overflow is the only failing
-        # bound on the prune path — the cap sits ABOVE the post-prune queue
-        # size but BELOW the projected journal size (26 records ≈ 7 KiB),
-        # so ONLY the journal check can refuse; a mutant removing the
-        # journal-overflow check lets the enqueue succeed and dies here.
-        # Queue bytes stay identical on refusal.
+        # A limit that not even one expiry record fits still refuses, and
+        # the refusal changes neither file. A journal that is only full does
+        # not refuse any more (issue #765, FullExpiredJournalTest).
         fresh = self._enqueue("a12 losses near-cap probe " + "x" * 200)
         self._expire_entry(fresh["op_id"])
         queue_bytes_before_refusal = self._queue_path().read_bytes()
+        journal_bytes_before_refusal = journal.read_bytes()
         cap_env = dict(self.env)
-        cap_env["ZMEM_OPQUEUE_MAX_BYTES"] = "5000"
+        cap_env["ZMEM_OPQUEUE_MAX_BYTES"] = "60"
         with self.assertRaises(self.opqueue.QueueOverflowError):
             self.opqueue.enqueue(
                 "local", "capture",
@@ -184,6 +183,7 @@ class ExpiredPendingIsReportedTest(LossesVisibleBase):
                          queue_bytes_before_refusal,
                          "the refused prune-enqueue must leave the queue "
                          "bytes unchanged")
+        self.assertEqual(journal.read_bytes(), journal_bytes_before_refusal)
         # PC-3 retry after partial failure: the journal fsync happens
         # BEFORE the queue rewrite; injecting the rewrite failure after the
         # journal write leaves the queue unchanged while the journal holds
@@ -309,6 +309,180 @@ class ExpiredPendingIsReportedTest(LossesVisibleBase):
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+class FullExpiredJournalTest(LossesVisibleBase):
+    """Issue #765: the expired journal has a size and an age limit. Neither
+    refuses an enqueue, and a removed record stays counted."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["ZMEM_OPQUEUE_MAX_BYTES"] = "3000"
+        os.environ["ZMEM_OPQUEUE_MAX_BYTES"] = "3000"
+        self.journal = self.opqueue.expired_journal_path("local", self.env)
+
+    def _journal_ids(self):
+        return [row["op_id"] for row in self.opqueue.read_journal(
+            self.journal, self.env) if "op_id" in row]
+
+    def _assert_total(self, total):
+        """The flush total, the doctor details and the doctor text agree."""
+        import doctor
+        removed = total - len(self._journal_ids())
+        self.assertEqual(self.opqueue.expired_total("local", self.env), total)
+        report = doctor._check_fleet_op_queue(Path(self._tmp) / "store.sqlite")
+        self.assertEqual(report["status"], "warn")
+        self.assertEqual(report["details"]["expired"], total, report)
+        self.assertEqual(report["details"].get("expired_records_removed", 0),
+                         removed, report)
+        self.assertIn(f"Expired operations: {total}.", report["summary"])
+        if removed:
+            self.assertIn(f"removed {removed} of these records",
+                          report["summary"])
+
+    def _expire_one_by_one(self, count):
+        ids = []
+        for i in range(count):
+            entry = self._enqueue(f"a12 full journal probe {i}")
+            self._expire_entry(entry["op_id"])
+            ids.append(entry["op_id"])
+        return ids
+
+    def test_a_full_journal_does_not_refuse_an_enqueue(self):
+        ids = self._expire_one_by_one(30)
+        last = self._enqueue("a12 full journal last")
+        self.assertEqual(last["expired_dropped"], 1)
+        self.assertLessEqual(self.journal.stat().st_size, 3000)
+        kept = self._journal_ids()
+        self.assertTrue(0 < len(kept) < 30, kept)
+        self.assertEqual(kept, ids[-len(kept):], "the newest records stay")
+        self._assert_total(30)
+
+    def test_a_retry_does_not_count_a_removed_record_twice(self):
+        self._expire_one_by_one(30)
+        queue_file, real_replace = self._queue_path(), os.replace
+
+        def fail_queue_replace(source, target):
+            if Path(target) == queue_file:
+                raise OSError("queue rewrite failed")
+            return real_replace(source, target)
+
+        before = queue_file.read_bytes()
+        with mock.patch.object(self.opqueue.os, "replace", fail_queue_replace):
+            for _ in range(3):
+                with self.assertRaisesRegex(OSError, "queue rewrite failed"):
+                    self._enqueue("a12 full journal retry")
+        self.assertEqual(queue_file.read_bytes(), before)
+        self._enqueue("a12 full journal retry")
+        self._assert_total(30)
+
+    def test_a_full_queue_can_expire_at_once(self):
+        self._expire_one_by_one(3)
+        self._enqueue("x")
+        with self.assertRaises(self.opqueue.QueueOverflowError):
+            while True:
+                self._enqueue("x")
+        ids = [row["op_id"] for row in self.opqueue.pending("local", self.env)]
+        self.assertGreater(len(ids), 5)
+        for op_id in ids:
+            self._expire_entry(op_id)
+        new = self._enqueue("a12 after the outage")
+        self.assertEqual(new["expired_dropped"], len(ids))
+        self.assertLessEqual(self.journal.stat().st_size, 3000)
+        self.assertEqual([i for i in self._journal_ids() if i in ids], ids,
+                         "every operation of this prune keeps its record")
+        self._assert_total(3 + len(ids))
+
+    def test_an_unreadable_line_does_not_refuse_an_enqueue(self):
+        self._expire_one_by_one(2)
+        with self.journal.open("ab") as handle:
+            handle.write(b'{"op_id": "' + b"t" * 4000)
+        self._enqueue("a12 after a torn line")
+        self.assertLessEqual(self.journal.stat().st_size, 3000)
+        # A torn line is an append that broke off, and no lost operation.
+        self._assert_total(2)
+
+    def _write_aged_journal(self, *ages):
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        self.journal.write_text("".join(json.dumps({
+            "op_id": f"aged-{days}", "op": "capture", "status": "expired",
+            "args": {"content": f"private text {days}",
+                     "namespace": "project:private"},
+            "expired_at": time.time() - days * 86400.0}) + "\n"
+            for days in ages), encoding="utf-8")
+
+    def test_an_aged_record_is_removed_and_stays_counted(self):
+        self._write_aged_journal(40, 31, 29)
+        self.assertEqual(self._enqueue("a12 quiet queue")["expired_dropped"], 0)
+        text = self.journal.read_text(encoding="utf-8")
+        self.assertNotIn("private text 40", text)
+        self.assertNotIn("private text 31", text)
+        self.assertIn("private text 29", text)
+        self._assert_total(3)
+        # The count survives the next change of the journal.
+        self._expire_one_by_one(1)
+        self._enqueue("a12 quiet queue again")
+        self._assert_total(4)
+
+    def test_a_record_of_an_op_that_the_queue_holds_is_not_counted(self):
+        held = self._enqueue("a12 held by the queue")
+        self.journal.write_text(json.dumps({
+            "op_id": held["op_id"], "status": "expired",
+            "expired_at": time.time() - 31 * 86400.0}) + "\n", encoding="utf-8")
+        self._enqueue("a12 removes the aged record")
+        self.assertEqual(self._journal_ids(), [])
+        self.assertEqual(self.opqueue.expired_total("local", self.env), 0)
+
+    def test_a_journal_error_does_not_refuse_an_enqueue_without_expiries(self):
+        self._write_aged_journal(31)
+        before = self.journal.read_bytes()
+        real_replace = os.replace
+
+        def fail_journal_replace(source, target):
+            if Path(target) == self.journal:
+                raise OSError("journal is locked")
+            return real_replace(source, target)
+
+        with mock.patch.object(self.opqueue.os, "replace", fail_journal_replace):
+            entry = self._enqueue("a12 journal locked")
+        self.assertEqual(entry["status"], "pending")
+        self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual([e["op_id"] for e in self.opqueue.pending(
+            "local", self.env)], [entry["op_id"]])
+
+
+class UndeliverableOpTest(LossesVisibleBase):
+    """Issue #768: a request body is strict JSON in UTF-8. It cannot hold a
+    lone surrogate or a NaN, so an op with one never reaches the hub."""
+
+    def test_an_undeliverable_op_does_not_stop_the_flush(self):
+        bad = [self.opqueue.enqueue("local", "supersede", args, env=self.env)
+               for args in ({"id_or_dep": "\ud800", "reason": "probe"},
+                            {"id_or_dep": "x", "reason": "a \ud83d cut"},
+                            {"id_or_dep": "x", "confidence": float("nan")})]
+        good = self._enqueue("a12 deliverable")
+        sent = []
+
+        class Hub:
+            def apply_ops(self, ops, principal="", deadline_ms=None):
+                try:
+                    json.dumps(ops, ensure_ascii=False,
+                               allow_nan=False).encode("utf-8")
+                except ValueError:
+                    return {"ok": False, "reason": "hub-unreachable"}
+                sent.extend(op["op_id"] for op in ops)
+                return {"ok": True, "receipts": [
+                    {"op_id": op["op_id"], "status": "committed"} for op in ops]}
+
+        result = self.opqueue.flush("local", Hub(), env=self.env)
+        self.assertEqual((result["ok"], sent), (True, [good["op_id"]]))
+        self.assertEqual(self.opqueue.pending("local", self.env), [])
+        import doctor
+        details = doctor._check_fleet_op_queue(
+            Path(self._tmp) / "store.sqlite")["details"]
+        self.assertEqual(details["refused"], len(bad))
+        self.assertEqual({row["error"] for row in details["refused_sample"]},
+                         {"invalid_operation"})
+
+
 class DoctorReportsRefusedOpsTest(LossesVisibleBase):
     """AC5 (issue #703): doctor warns with refusal reasons and counts.
     RED at base, GREEN after the fix."""
@@ -423,6 +597,16 @@ def _run_one(case, name):
     result = runner.run(suite)
     for _test, text in (result.failures + result.errors):
         raise AssertionError(text)
+
+def test_a_full_journal_does_not_refuse_an_enqueue():
+    _run_one(FullExpiredJournalTest,
+             "test_a_full_journal_does_not_refuse_an_enqueue")
+
+
+def test_an_aged_record_is_removed_and_stays_counted():
+    _run_one(FullExpiredJournalTest,
+             "test_an_aged_record_is_removed_and_stays_counted")
+
 
 def test_overlay_shows_newest():
     _run_one(OverlayShowsNewestTest, "test_overlay_shows_newest")

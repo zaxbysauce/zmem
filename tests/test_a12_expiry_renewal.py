@@ -38,7 +38,8 @@ class _Store:
         self.env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("ZMEM_")
-            and key not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA", "CLAUDE_CONFIG_DIR")
+            and key not in ("CLAUDE_PLUGIN_DATA", "ZCODE_PLUGIN_DATA", "CLAUDE_CONFIG_DIR",
+                            "CODEX_HOME")
         }
         self.env.update({
             "HOME": str(home),

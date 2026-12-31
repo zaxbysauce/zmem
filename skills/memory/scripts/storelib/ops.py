@@ -491,6 +491,15 @@ def _target_namespace(conn: sqlite3.Connection, target: str) -> Optional[str]:
     return row["namespace"]
 
 
+def _bindable(text: str) -> bool:
+    """False for a text with a lone surrogate: SQLite cannot bind it."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _strip_attribution(tags: Any) -> str:
     """Drop caller-forged attribution tags (the hub strips host:/agent:
     client tags on every write path and stamps its own — #281).
@@ -683,6 +692,13 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
             kind = raw["op"]
             args = raw.get("args") or {}
             depends_on = raw.get("depends_on") or None
+
+            # The ledger cannot hold this id, so this op was never applied.
+            # Its lookup would end the whole batch (issue #768).
+            if not _bindable(op_id):
+                receipts.append(_receipt(
+                    op_id, kind, "rejected", error="bad_op"))
+                continue
 
             # Knowledge receipts are scoped evidence: authorize before even
             # consulting the replay ledger. A caller must not reuse a prior
@@ -989,6 +1005,11 @@ def apply_ops(conn: sqlite3.Connection, ops: list[dict[str, Any]],
                 pass
             else:
                 target_probe = _resolve_target(args, canonical)
+                if target_probe and not _bindable(target_probe):
+                    # No row has this id (issue #768).
+                    receipts.append(_receipt(
+                        op_id, kind, "rejected", error="bad_op"))
+                    continue
                 target_ns = (_target_namespace(conn, target_probe)
                              if target_probe else None)
                 if target_ns is not None and not _namespace_allowed(

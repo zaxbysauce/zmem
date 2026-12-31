@@ -9,7 +9,8 @@ name: CI
 # and store.py's `consolidate`. The ONE deliberate exception is the
 # test-real-model job (issue #413): it fetches the pinned bytes from the
 # model-minilm-bbd7b466 release asset, sha-verifies them against the in-repo
-# pin, and runs the #376 contract's real-model legs natively.
+# pin, and runs the #376 contract's real-model legs natively, together with
+# the suites that skip a test when the model or its runtime is absent (#735).
 
 on:
   push:
@@ -96,7 +97,7 @@ jobs:
         run: test "$NATIVE:$CONTAINER:$PROOF" = success:success:success
 
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}${{ matrix.parts > 1 && format(', part {0} of {1}', matrix.part, matrix.parts) || '' }})
     runs-on: ${{ matrix.os }}
     # Issue #552 recorded a successful Ubuntu run of 55m28s. Allow 120 minutes
     # to keep more than twice that measured runtime available. Windows and
@@ -112,8 +113,28 @@ jobs:
       actions: read
     strategy:
       fail-fast: false
+      # The file loop is slow on Windows, so Windows runs it in parts. "Run
+      # Python test suites" gives each file to one part. The steps with
+      # `matrix.once` must run on one part of each system only.
+      # tests/test_ci_test_parts.py checks both rules.
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: ubuntu-latest
+            part: 1
+            parts: 1
+            once: true
+          - os: windows-latest
+            part: 1
+            parts: 3
+            once: false
+          - os: windows-latest
+            part: 2
+            parts: 3
+            once: false
+          - os: windows-latest
+            part: 3
+            parts: 3
+            once: true
     env:
       # Never attempt to download the 90MB model in CI — the whole point of
       # this job is proving the suites pass in degraded (no-embeddings) mode.
@@ -168,11 +189,24 @@ jobs:
         shell: bash
         run: python -m pip install --disable-pip-version-check "jsonschema>=4,<5" "pytest>=8"
 
+      # Every part needs this: some Python suites read the history, and skip or
+      # do less in a shallow checkout.
+      - name: Fetch the history of the pull request
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+            git fetch --no-tags --unshallow origin
+          fi
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
+
       # Release ownership (owner decision 2026-11-15): ordinary work PRs never
       # reserve release versions. The configured release App's pending PR
       # owns managed version changes, with evidence checked before merge.
       - name: Work-PR version and release automation guards
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.once
         shell: bash
         env:
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
@@ -181,10 +215,6 @@ jobs:
         run: |
           set -euo pipefail
           BASE="${{ github.event.pull_request.base.sha }}"
-          if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
-            git fetch --no-tags --unshallow origin
-          fi
-          git cat-file -e "$BASE^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
           labels="$PR_LABELS_JSON"
           app_pending="false"
           if [[ -n "$RELEASE_APP_BOT_ID" && "$PR_AUTHOR_ID" == "$RELEASE_APP_BOT_ID" ]] && \
@@ -264,7 +294,7 @@ jobs:
             echo "deepseek-plugin lockfile absent; runtime legs will skip"
           fi
       - name: MCP tool suites (skipped=0 gate)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -284,7 +314,7 @@ jobs:
       # envelope on both native CI platforms. Keep this opt-in contract
       # skip-free; pytest's junit summary gives a machine-readable skip count.
       - name: Product recall and response-budget MCP contracts (no skips)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -euo pipefail
@@ -308,7 +338,7 @@ jobs:
       # ungated. Run them here (post requirements install) and fail loudly
       # on the visible SKIP, closing the #159 blind spot for this file.
       - name: MCP hello-handshake checks (skip-guarded)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -335,7 +365,7 @@ jobs:
       # Issue #286 (Workstream T PR 7): same guard for the deadline checks —
       # the frozen acceptance file + the supp file both SKIP without mcp.
       - name: MCP deadline checks (skip-guarded)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -359,7 +389,7 @@ jobs:
       # lane (frozen C2-C4 + the supp file, both SKIP without mcp) and the
       # node lane (frozen C1 drives the real launcher against a real hub).
       - name: Fleet broker checks (skip-guarded)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -386,7 +416,7 @@ jobs:
       # Issue #288 (Workstream T PR 9): the op-queue checks are python-only
       # (frozen C1-C6 + supp) and SKIP without mcp — guarded like t06-t08.
       - name: Fleet op-queue checks (skip-guarded)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -421,7 +451,7 @@ jobs:
       # (3) the PASS pins prove the transport-exercising tests ran green
       # rather than silently doing nothing (issues #159/#291).
       - name: Fleet operator checks (skip-guarded)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -499,7 +529,7 @@ jobs:
           git fetch --no-tags origin 5bee7e6909cf4e2af98eb6903141f0fc5fbf436d
 
       - name: Verify vector preparation precedes SQLite writes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         env:
           ZMEM_EMBEDDING_WORKER: '0'
           ZMEM_WRITE_EMBEDDING_WORKER: '0'
@@ -507,7 +537,7 @@ jobs:
         run: python -X utf8 tests/frozen/run_v_p3a_embed_outside_tx.py
 
       - name: Product capability, delivery, and Hermes ACK contracts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         timeout-minutes: 5
         shell: bash
         run: >-
@@ -525,6 +555,9 @@ jobs:
 
       - name: Run Python test suites
         if: ${{ !cancelled() }}
+        env:
+          TEST_PART: ${{ matrix.part }}
+          TEST_PARTS: ${{ matrix.parts }}
         shell: bash
         run: |
           set -uo pipefail
@@ -541,7 +574,25 @@ jobs:
               failed=1; failed_list="$failed_list paired-ml-setup"
             fi
           fi
-          for f in tests/test_*.py; do
+          # Part N of M runs the files N, N+M, N+2M, ... of the sorted list, so a
+          # new file gets a part without an edit here. The C locale makes the
+          # order the same on every runner.
+          if ! [[ $TEST_PART =~ ^[1-9]$ && $TEST_PARTS =~ ^[1-9]$ ]] || (( TEST_PART > TEST_PARTS )); then
+            echo "::error::invalid test part: $TEST_PART of $TEST_PARTS"
+            exit 1
+          fi
+          list_test_files() { local LC_ALL=C; all_files=(tests/test_*.py); }
+          list_test_files
+          part_files=()
+          for i in "${!all_files[@]}"; do
+            if (( i % TEST_PARTS == TEST_PART - 1 )); then part_files+=("${all_files[i]}"); fi
+          done
+          echo "[coverage] part $TEST_PART of $TEST_PARTS has ${#part_files[@]} of ${#all_files[@]} Python test files"
+          if (( ${#part_files[@]} == 0 )); then
+            echo "::error::this part has no test files"
+            exit 1
+          fi
+          for f in "${part_files[@]}"; do
             if [ "$f" = "tests/test_a12_dash_queries.py" ]; then
               echo "=== $f (runs in the skip-free MCP tool suites step) ==="
               continue
@@ -668,6 +719,7 @@ jobs:
       # lanes (claude -p / codex exec) are operator-run; absent host binaries
       # take the exit-0 skip path by design.
       - name: Host injection canary (self-test)
+        if: matrix.once
         shell: bash
         run: |
           set -e
@@ -686,14 +738,14 @@ jobs:
       # universe the collision/ordering check reads — without it that check
       # is structurally vacuous in CI.
       - name: Manifest freshness (release gate)
-        if: github.event_name == 'pull_request' && !cancelled()
+        if: github.event_name == 'pull_request' && !cancelled() && matrix.once
         shell: bash
         run: |
           git fetch --tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
           python scripts/release_gate.py --check-manifest-freshness --base origin/main
 
       - name: Release evidence provenance guards (strict lane)
-        if: github.event_name == 'pull_request' && !cancelled()
+        if: github.event_name == 'pull_request' && !cancelled() && matrix.once
         shell: bash
         run: |
           set -e
@@ -733,7 +785,7 @@ jobs:
       # !cancelled(): the gate must run even when an earlier step failed —
       # a red build must not also mute the drift check on a main push.
       - name: Release drift gate (main pushes only)
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.once }}
         shell: bash
         run: python scripts/release_gate.py --check-unreleased-drift
 
@@ -743,7 +795,7 @@ jobs:
       # collected as an artifact; the score never gates the build (no
       # --fail-under) and nothing is downloaded.
       - name: Run offline eval (model-absent, fake profile)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         env:
           ZMEM_EMBED_PROFILE: fake
@@ -752,7 +804,7 @@ jobs:
           python scripts/eval_runner.py --store .eval-tmp/store.sqlite --gold eval/gold.jsonl --json-out .eval-tmp/eval-results.json
 
       - name: Upload eval report artifact
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         uses: actions/upload-artifact@v4
         with:
           name: eval-results-${{ matrix.os }}
@@ -764,7 +816,7 @@ jobs:
       # efficacy claim; empty observation denominators remain explicit zero
       # compatibility values in the report.
       - name: Run deterministic replay audit
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -777,7 +829,7 @@ jobs:
             --json-out .eval-tmp/replay-results.json
 
       - name: Upload replay report artifact
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         uses: actions/upload-artifact@v4
         with:
           name: replay-results-${{ matrix.os }}
@@ -792,7 +844,7 @@ jobs:
       # baseline (eval/baseline-injection.json) is what later phases diff
       # against; flipping this to a gate is ONE flag.
       - name: Run injection eval (model-absent, fake profile)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         env:
           ZMEM_EMBED_PROFILE: fake
@@ -807,7 +859,7 @@ jobs:
       # a real-model id must take the exact skip path without any model call.
       # The generator is a developer-side tool; CI never regenerates.
       - name: Run counterfactual stub replay and verify oracle bytes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -823,7 +875,7 @@ jobs:
           cmp tests/fixtures/counterfactual/expected.json "$scratch/counterfactual.json"
 
       - name: Validate counterfactual schema (Draft 2020-12)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -838,7 +890,7 @@ jobs:
           PY
 
       - name: Assert counterfactual real-model skip path
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -852,7 +904,7 @@ jobs:
           printf '%s\n' "$output" | grep -Fx "SKIPPED: model calls disabled"
 
       - name: Upload injection eval report artifact
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         uses: actions/upload-artifact@v4
         with:
           name: eval-inject-results-${{ matrix.os }}
@@ -862,7 +914,7 @@ jobs:
       - name: Install OpenCode plugin SDK (fail-closed npm ci)
         # Review R29/FB-014: run even on prior-step failure so an already-
         # red job keeps this step's diagnostics (still skipped on cancel).
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         # Issue #66: tests/test_opencode_plugin.js loads
         # opencode-plugin/index.mjs, which imports @opencode-ai/plugin
         # resolved through opencode-plugin/node_modules. UNCONDITIONAL by
@@ -877,7 +929,7 @@ jobs:
       - name: Run Node test suites
         # !cancelled(): the eval step above can fail operationally (exit 2) — a
         # JS-coverage blackout on one matrix leg must not be its side effect.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.once }}
         shell: bash
         run: |
           set -e
@@ -1124,6 +1176,21 @@ jobs:
           # fake-profile lanes cannot prove this; only the provisioned
           # real model can).
           python -X utf8 -m pytest --disable-plugin-autoload --noconftest -p no:cacheprovider -q tests/test_real_model_byte_parity.py
+      - name: Suites that skip without the model (no skips)
+        # Issue #735: the model-absent loop skips a test in each of these files.
+        # paired_models.py gives a private copy of the file the pinned model
+        # from ZMEM_MODELS_CACHE, and fails when any of its tests is skipped.
+        # tests/test_a36_no_orphan_skips.py holds a hand-written list of these
+        # files; add a new model-dependent file there and here.
+        shell: bash
+        run: |
+          failed=0
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/final-critic.log" tests/test_final_critic_fixes.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/global-union.log" tests/test_global_union.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/subject-dedup.log" tests/test_subject_dedup_supp.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/model-fallback.log" tests/test_model_fallback.py || failed=1
+          python scripts/ci/paired_models.py "$RUNNER_TEMP/resource-caps.log" tests/test_embedding_resource_caps.py || failed=1
+          exit "$failed"
 
   # Issue #139: C6 is the native Hermes provenance lane. It is separate from
   # the generic Python 3.11 loop because this acceptance fixture must use the

@@ -322,7 +322,7 @@ class EpisodeIsolationTest(unittest.TestCase):
         r = _run(["episode-open", "--namespace", "project:eps", "--json"])
         # second open episode stays open
         child_env = {k: v for k, v in os.environ.items()
-                     if k != "CLAUDE_CONFIG_DIR"}
+                     if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME")}
         rep = subprocess.run(
             [sys.executable, DOCTOR_PY, "--format", "json",
              "--repo-root", str(REPO_ROOT), "--project", str(REPO_ROOT)],

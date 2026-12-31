@@ -30,9 +30,10 @@ import os
 import re
 import time
 import uuid
-from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+import sidecar_lock
 
 # Claude Code's transcript root (only host with a CC-shape substrate we read).
 DEFAULT_TRANSCRIPT_DIR = "~/.claude/projects"
@@ -183,7 +184,9 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
 
     UTF-8 is intentionally strict. Shrink, prefix mutation, and a new top-level
     chunk reset the read boundary; a chunk reset starts at the first record of
-    the newest chunk rather than replaying older compacted chunks.
+    the newest chunk rather than replaying older compacted chunks. Without a
+    stored position every chunk is read: the clean-up may have removed a
+    checkpoint that still owed the older ones.
     """
     path = Path(transcript)
     raw = path.read_bytes()
@@ -216,7 +219,8 @@ def mine_transcript_suffix(transcript: Path, checkpoint: dict) -> tuple[str, dic
     resumed = start
     held = _progress_fields(checkpoint)
     # A held transcript still owes its older chunks: skip nothing.
-    if str(stored_chunk or "0") != latest_chunk and not held.get("held"):
+    if (offset and str(stored_chunk or "0") != latest_chunk
+            and not held.get("held")):
         start = chunk_start
 
     suffix = data[start:].decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -320,32 +324,48 @@ def count_turns(transcript) -> Tuple[int, int]:
     return turns, skipped
 
 
-def _acquire_checkpoint_lock(lock: Path, timeout: float = 3.0) -> int:
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except (FileExistsError, PermissionError) as exc:
-            # Windows denies access while the last owner's delete completes.
-            try:
-                if time.time() - lock.stat().st_mtime > 60:
-                    lock.unlink()
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() >= deadline:
-                if isinstance(exc, PermissionError):
-                    raise
-                raise TimeoutError("history checkpoint lock unavailable")
-            time.sleep(0.01)
+RUN_LOCK_NAME = "mine-history.lock"
+
+
+def acquire_run_lock(root: Path, timeout: float = 3.0) -> Optional[int]:
+    """Take the lock of a whole ``--queue`` run, for ``release_run_lock``.
+
+    None when another run still holds it after ``timeout`` seconds. Raises
+    ``OSError`` when no lock can be taken here at all.
+
+    The kernel holds the lock and frees it when its owner ends, however that
+    happens. The file only names it: its content means nothing and it is never
+    deleted.
+    """
+    Path(root).mkdir(parents=True, exist_ok=True)
+    path = str(Path(root) / RUN_LOCK_NAME)
+    fd = _retry_denied(lambda: os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    held = False
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            held = sidecar_lock.try_lock_nb(fd)
+            if held or time.monotonic() >= deadline:
+                return fd if held else None
+            time.sleep(0.05)
+    except sidecar_lock.LockError as exc:
+        raise OSError("no byte locks on this volume") from exc
+    finally:
+        if not held:
+            os.close(fd)
+
+
+def release_run_lock(fd: int) -> None:
+    sidecar_lock.unlock(fd)
+    os.close(fd)
 
 
 def _state_matches_transcript(transcript: Path, state: dict) -> bool:
     """Return whether *state* describes a prefix of the transcript's bytes.
 
-    A confirmed shrink may move a persisted checkpoint backward. Ordinary
-    stale concurrent writers may not: the persisted state still matches the
-    current transcript, so progress stays monotonic.
+    A confirmed shrink may move a persisted checkpoint backward. An ordinary
+    stale state may not: the persisted state still matches the current
+    transcript, so progress stays monotonic.
     """
 
     try:
@@ -363,171 +383,44 @@ def _state_matches_transcript(transcript: Path, state: dict) -> bool:
         return False
 
 
-def _run_result(state: dict) -> dict:
-    """What the run that built ``state`` read and offered.
-
-    ``mine-history`` passes it as ``state["run"]``: the bytes it read, its
-    offered hashes, the errors it used in patterns (``carried`` from its
-    checkpoint, ``fresh`` from those bytes) and ``read_part``, which gives the
-    hashes and the error counts in the bytes it is given. For a bare state only
-    the stored fields are known; ``end`` is None when it is not known.
-    """
-    if "run" in state:
-        return state["run"]
-    end, digest = state["offset"], state["prefix_sha256"]
-    if state.get("held"):
-        end, digest = state.get("counted_offset"), state.get("counted_sha256")
-    return {"start": state["offset"], "end": end, "end_sha256": digest,
-            "offered": state.get("offered", []),
-            "counted": state.get("counted", {}), "carried": {}, "fresh": {}}
-
-
-def _verified_prefix(transcript: Path, offset: int, digest: str) -> bytes:
-    """The first ``offset`` bytes, or none when they are not those of ``digest``.
-
-    One read: the caller must take what it needs from the returned bytes. The
-    transcript can be rewritten at any time.
-    """
-    try:
-        data = Path(transcript).read_bytes()[:offset]
-    except OSError:
-        return b""
-    return data if hashlib.sha256(data).hexdigest() == digest else b""
-
-
-def _combine_runs(transcript: Path, current: dict, state: dict) -> dict:
-    """The checkpoint after ``state``, built without knowledge of ``current``.
-
-    Two runs overlapped. One position is kept, and what the other run offered
-    after that position is added, so that the next run reads those bytes again
-    and offers only the rest. In doubt a correction is offered again, never
-    lost.
-    """
-    run = _run_result(state)
-    read_part = run.get("read_part")
-    if read_part and not _state_matches_transcript(transcript, {
-            "offset": run["end"], "prefix_sha256": run["end_sha256"]}):
-        return current  # that run read other bytes
-    left = Counter(current.get("pending"))
-    left.subtract(run["carried"])
-    if run["start"] < current["offset"]:  # else ``current`` never saw them
-        left.subtract(run["fresh"])
-    left = +left
-    if (state["offset"] >= current["offset"] and not left
-            and not state.get("pending")
-            and not state.get("held") and not current.get("held")):
-        return state  # both runs are complete, the furthest one wins
-    kept = current
-    if (state.get("held") and state["offset"] < current["offset"]
-            and state["chunk_id"] != current["chunk_id"]):
-        # ``current`` skipped older chunks, and this run still owes them.
-        kept, run = state, _run_result(current)
-        left = Counter(state.get("pending"))
-        if read_part and not current.get("held"):
-            # A complete checkpoint stores no hashes. All that its newest
-            # chunk holds was offered.
-            data = _verified_prefix(
-                transcript, current["offset"], current["prefix_sha256"])
-            newest = _latest_chunk(data.decode("utf-8"))[1]
-            run["offered"] = read_part(data[newest:])[0]
-    merged = {key: value for key, value in kept.items()
-              if key in _empty_checkpoint(transcript, "")}
-    if left:
-        merged["pending"] = dict(left)
-    counted = [_progress_fields(kept)]
-    offered = set(kept.get("offered", []))
-    held = bool(kept.get("held"))
-    if run["end"] is None or run["end"] > kept["offset"]:
-        held = True
-        offered |= set(run["offered"])
-        used = run["counted"]
-        if run["start"] < kept["offset"]:
-            # Its counts start too early. A pattern uses every error of its
-            # type, so count those after the kept position.
-            after = read_part(_verified_prefix(
-                transcript, run["end"], run["end_sha256"])[kept["offset"]:]
-            )[1] if read_part else {}
-            used = {etype: after[etype] for etype in after
-                    if etype in run["carried"] or etype in run["fresh"]}
-        counted.append(_progress_fields({
-            "counted": used, "counted_offset": run["end"],
-            "counted_sha256": run["end_sha256"]}))
-    # Offset 0 has the same digest in every file: check the counted bytes too.
-    counted = [part for part in counted if "counted" in part
-               and _state_matches_transcript(transcript, {
-                   "offset": part["counted_offset"],
-                   "prefix_sha256": part["counted_sha256"]})]
-    if counted:
-        last = max(counted, key=lambda part: part["counted_offset"])
-        total: Counter = Counter()
-        for part in counted:
-            total |= Counter(part["counted"])
-        merged.update(counted=dict(total),
-                      counted_offset=last["counted_offset"],
-                      counted_sha256=last["counted_sha256"])
-    if offered:
-        merged["offered"] = sorted(offered)
-    if held:
-        merged["held"] = True
-    return merged
-
-
 def write_suffix_checkpoint(
     root: Path, transcript: Path, session: str, state: dict,
-    base: Optional[dict] = None,
 ) -> None:
     """Atomically persist one checkpoint without moving progress backward.
 
-    ``base`` is the checkpoint that the run started from. When another run
-    wrote since then (or ``base`` is not given) the two results are combined.
+    The caller holds the run lock since before it read the checkpoint.
     """
     normalized, session_value, filename = _checkpoint_identity(transcript, session)
     directory = Path(root) / "history-checkpoints"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / filename
-    lock = target.with_suffix(target.suffix + ".lock")
-    fd = _acquire_checkpoint_lock(lock)
+    current = read_suffix_checkpoint(root, transcript, session)
+    if (current["offset"] > int(state.get("offset", 0))
+            and (_state_matches_transcript(transcript, current)
+                 or not _state_matches_transcript(transcript, state))):
+        return
+    payload = {
+        "session": session_value,
+        "transcript": normalized,
+        "offset": int(state.get("offset", 0)),
+        "prefix_sha256": str(state.get("prefix_sha256", "")),
+        "chunk_id": str(state.get("chunk_id", "0") or "0"),
+    }
+    payload.update(_progress_fields(state))
+    encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+               + "\n").encode("utf-8")
+    tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
     try:
-        os.close(fd)
-        current = read_suffix_checkpoint(root, transcript, session)
-        if (current != base and current != _empty_checkpoint(transcript, session)
-                and _state_matches_transcript(transcript, current)):
-            if state == base:
-                return  # only a refresh, and the other run made it fresh
-            state = _combine_runs(transcript, current, state)
-            if state == current:
-                return
-        elif (current["offset"] > int(state.get("offset", 0))
-                and (_state_matches_transcript(transcript, current)
-                     or not _state_matches_transcript(transcript, state))):
-            return
-        payload = {
-            "session": session_value,
-            "transcript": normalized,
-            "offset": int(state.get("offset", 0)),
-            "prefix_sha256": str(state.get("prefix_sha256", "")),
-            "chunk_id": str(state.get("chunk_id", "0") or "0"),
-        }
-        payload.update(_progress_fields(state))
-        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                   + "\n").encode("utf-8")
-        tmp = target.with_name(target.name + f".{os.getpid()}.tmp")
-        try:
-            with open(tmp, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            _retry_denied(lambda: os.replace(tmp, target))
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        with open(tmp, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _retry_denied(lambda: os.replace(tmp, target))
     finally:
         try:
-            _retry_denied(lock.unlink)
+            tmp.unlink()
         except OSError:
-            pass  # the checkpoint is safe; the lock goes stale after 60 s
+            pass
 
 
 def resolve_transcript_root(transcript_dir: Optional[str] = None) -> Path:
