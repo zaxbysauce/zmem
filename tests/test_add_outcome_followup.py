@@ -98,6 +98,9 @@ def server_module(tmp_path, monkeypatch):
         "USERPROFILE": str(tmp_path), "ZMEM_MCP_TOKEN": "disposable-followup-test",
         "ZMEM_EMBED_PROFILE": "fake", "ZMEM_MODEL_AUTODOWNLOAD": "0",
         "ZMEM_WRITE_EMBEDDING_WORKER": "0", "ZMEM_AUTO_REKEY": "0",
+        # The 16-d fake vectors rate the per-surface sentences up to 0.90 alike.
+        # Only a respelling may fold here, with or without sqlite-vec.
+        "ZMEM_DEDUP_THRESHOLD": "0.99",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.syspath_prepend(str(SCRIPTS))
