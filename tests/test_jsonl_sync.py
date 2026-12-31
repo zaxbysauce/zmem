@@ -4007,6 +4007,24 @@ class StateUpdateTagTest(_TwoStoreCase):
         # A masked identity would be equal for two different subjects.
         self.assertEqual(kept, "auto-redacted,wire")
 
+    def test_state_update_drops_only_the_masked_capture_tag(self):
+        run = "0123456789abcdef" * 3
+        masked = f"zmem:captured:captured-file-{run}"
+        for content, sent, expected in (
+            ("The harbour relay uses copper wire", f"{masked};task:relay",
+             {"auto-redacted", "task:relay"}),
+            ("Bakers rest the dough overnight", f"wire;{masked}",
+             {"auto-redacted", "wire"}),
+            ("Glaciers carve wide valleys", f"wire;{masked};task:relay",
+             {"auto-redacted", "wire", "task:relay"}),
+        ):
+            with self.subTest(content=content):
+                mid = self._shared_row(content, "x")
+                self._set_tags(self.a, mid, sent)
+                self._sync(self.a, self.b, "--capture-mode", "auto", merged=True)
+                kept = self._tags(self.b, mid)
+                self.assertEqual(set(kept.replace(";", ",").split(",")), expected)
+
 
 def mod_rows(conn):
     return conn.execute("select id from memory").fetchall()

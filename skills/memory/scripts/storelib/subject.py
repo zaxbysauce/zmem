@@ -51,6 +51,12 @@ _TASK_PREFIX = "task:"
 # Reserved metadata used only by capture inference.  Unlike a task: tag, it
 # cannot be mistaken for an operator-owned subject identity on a later update.
 _CAPTURE_TAG_PREFIX = "zmem:captured:"
+# One whole masked capture token with the separators after it.
+_MASKED_CAPTURE_TAG_RE = re.compile(
+    r"(?<![^,;\s])" + re.escape(_CAPTURE_TAG_PREFIX)
+    + r"[^,;\s]*\[REDACTED_[^,;\s]*[,;\s]*",
+    re.IGNORECASE,
+)
 
 # Capture surfaces frequently receive a fact without the task tag a caller
 # should have supplied. We infer an identity only from an explicit labelled
@@ -135,6 +141,17 @@ def without_derived_capture_tags(tags: str) -> str:
         _CAPTURE_TAG_PREFIX
     )]
     return ",".join(retained)
+
+
+def without_masked_capture_tags(tags: str) -> str:
+    """Drop capture identities that hold a redaction placeholder.
+
+    The placeholder is the same text for each secret, so two rows about
+    different subjects would look like one (issue #766). All other tokens and
+    their separators stay as given.
+    """
+    kept, dropped = _MASKED_CAPTURE_TAG_RE.subn("", tags)
+    return kept.rstrip(",; \t\r\n") if dropped else tags
 
 
 def derive_capture_identity(tags: str | None, content: str) -> str:

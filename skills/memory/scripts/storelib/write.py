@@ -976,16 +976,11 @@ def apply_capture_policy(
     # explicit task tag, otherwise derive one only from one clearly labelled
     # identifier in the post-redaction content. This runs before write-side
     # semantic deduplication on add, update and sync imports.
+    from storelib import subject as _subject
     if derive_identity:
-        from storelib import subject as _subject
         out_tags = _subject.derive_capture_identity(out_tags, out_content)
     else:
-        # A masked identity is the same text for each secret, so two rows
-        # about different subjects would look like one. Drop it.
-        out_tags = ",".join(
-            token for token in out_tags.split(",")
-            if not (token.strip().casefold().startswith("zmem:captured:")
-                    and "[REDACTED_" in token))
+        out_tags = _subject.without_masked_capture_tags(out_tags)
     # Scan content, source_ref, AND tags for injection risk: tags are free-form
     # text that is FTS-indexed and surfaced verbatim into model context via
     # recall, so injection text confined to tags must also be tagged. (Symmetric
