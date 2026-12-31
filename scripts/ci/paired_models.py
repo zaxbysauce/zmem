@@ -1,11 +1,13 @@
 """Run a model-dependent paired file in a private copy, never the absent checkout."""
 import hashlib
+from http.client import HTTPException
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.request import urlopen
 
 from paired import parse
@@ -20,21 +22,33 @@ MODEL = "https://github.com/zaxbysauce/zmem/releases/download/model-minilm-bbd7b
 SCORER = "tests/fixtures/cross_encoder/mini_pair_scorer.onnx"
 
 
-def fetch(path, url, pin):
+def fetch(path, url, pin, attempts=4):
     # The test-real-model job has these files already. Other jobs download them.
     cache = os.environ.get("ZMEM_MODELS_CACHE")
     if cache:
         shutil.copyfile(Path(cache) / path.name, path)
-    else:
-        with urlopen(url, timeout=120) as response, path.open("wb") as out:
-            shutil.copyfileobj(response, out)
-    verify(path, pin)
+        return verify(path, pin)
+    for attempt in range(1, attempts + 1):
+        head = "no response"
+        try:
+            with urlopen(url, timeout=120) as response, path.open("wb") as out:
+                head = f"status {response.status}\n{response.headers}"
+                shutil.copyfileobj(response, out)
+            return verify(path, pin)
+        except (OSError, HTTPException, ValueError) as exc:
+            print(f"{path.name}: attempt {attempt} of {attempts} failed: {exc}\n{head}",
+                  file=sys.stderr, flush=True)
+            if attempt == attempts:
+                raise
+        time.sleep(5 * attempt)
 
 
 def verify(path, pin):
     with path.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != pin:
-            raise ValueError(f"invalid bytes for {path.name}")
+        got = hashlib.file_digest(stream, "sha256").hexdigest()
+    if got != pin:
+        raise ValueError(f"invalid bytes for {path.name}: {path.stat().st_size} bytes, "
+                         f"sha256 {got}, expected {pin}")
 
 
 def main(receipt, script):
