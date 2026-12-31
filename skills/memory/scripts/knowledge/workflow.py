@@ -1571,8 +1571,8 @@ class CancelSignals:
     """SIGINT, SIGTERM and SIGBREAK as one KeyboardInterrupt.
 
     Installed as a context manager.  Only the first signal raises, so the
-    cleanup it starts cannot be interrupted; inside :meth:`held` (a store
-    handle being opened or closed) it is recorded instead of raised.
+    cleanup it starts cannot be interrupted.  While held (:meth:`hold`, or
+    :meth:`held` around a store open or close) it is recorded instead.
     """
 
     def __init__(self) -> None:
@@ -1596,6 +1596,15 @@ class CancelSignals:
     def __exit__(self, *_exc) -> None:
         for number, handler in self._previous.items():
             signal.signal(number, handler)
+
+    def hold(self) -> None:
+        self._held = True
+
+    def release(self) -> None:
+        """Stop holding; a signal recorded meanwhile raises now."""
+        self._held = False
+        if self.requested:
+            raise KeyboardInterrupt
 
     @contextlib.contextmanager
     def held(self):
@@ -1632,6 +1641,8 @@ class _BatchStore:
         with self._cancel.held():
             self.handle = self._open(sweep=not self._swept)
             self._swept = True
+        if self._cancel.requested:  # recorded during the close or the open
+            raise KeyboardInterrupt
 
     def close(self) -> None:
         with self._cancel.held():
@@ -1698,9 +1709,7 @@ def _batch_body(target_id: str, key: str, locator: str, context) -> dict:
                       **context)
     except WorkflowError as exc:
         cause = exc.__cause__
-        if (isinstance(cause, MissingVersionError)
-                or isinstance(getattr(cause, "__cause__", None),
-                              FileNotFoundError)):
+        if isinstance(cause, MissingVersionError):
             return {"status": "missing", "reason": "no-version"}
         if isinstance(cause, UnicodeDecodeError):
             return {"status": "unavailable", "reason": "not-utf8"}
@@ -1754,7 +1763,8 @@ def read_many(*, specs, open_store, fingerprint, config,
     complete verified body or none.  ``max_response_bytes`` bounds the whole
     reply as ``cli_response_bytes`` encodes it: at the first entry that does
     not fit, it and every later one are ``unprocessed``.  A bad request
-    raises before any read; a cancellation does not raise.
+    raises before any read; a cancellation does not raise.  ``cancel`` is
+    left held, so the caller can write the reply uninterrupted.
     """
     from knowledge.delivery import (  # noqa: PLC0415
         KnowledgeDelivery, default_delivery_path)
@@ -1762,8 +1772,10 @@ def read_many(*, specs, open_store, fingerprint, config,
     from storelib.response_budget import (  # noqa: PLC0415
         BudgetError, cli_response_bytes)
 
-    items = _parse_batch(specs, config)
     cancel = cancel or CancelSignals()
+    cancel.hold()  # a signal during setup still gets one entry per item
+    _admit_namespace(namespace)
+    items = _parse_batch(specs, config)
 
     def _batch_reply(done: list, reason: str) -> dict[str, Any]:
         entries = done + [
@@ -1787,29 +1799,31 @@ def read_many(*, specs, open_store, fingerprint, config,
     store = _BatchStore(open_store, fingerprint, cancel)
     done: list[dict[str, Any]] = []
     try:
-        store.refresh()  # a store that cannot be opened refuses the request
-        for item in items:
-            if cancel.requested:
-                break
-            try:
-                outcome = _batch_note(store, item, namespace, context)
-            except (ReadOnlyStoreError, OSError):
-                outcome = {"status": "unavailable",
-                           "reason": "store-unavailable"}
-            except Exception:  # noqa: BLE001 - one note, never its content
-                outcome = {"status": "unavailable", "reason": "read-error"}
-            entry = {"target": item[0], "key": item[1], **outcome}
-            reply = _batch_reply(done + [entry], "byte-ceiling")
-            if len(cli_response_bytes(reply)) > max_response_bytes:
-                break
-            done.append(entry)
+        try:
+            cancel.release()
+            store.refresh()  # an unopenable store refuses the request
+            for item in items:
+                if cancel.requested:
+                    break
+                try:
+                    outcome = _batch_note(store, item, namespace, context)
+                except (ReadOnlyStoreError, OSError):
+                    outcome = {"status": "unavailable",
+                               "reason": "store-unavailable"}
+                except Exception:  # noqa: BLE001 - one note, never content
+                    outcome = {"status": "unavailable",
+                               "reason": "read-error"}
+                entry = {"target": item[0], "key": item[1], **outcome}
+                reply = _batch_reply(done + [entry], "byte-ceiling")
+                if len(cli_response_bytes(reply)) > max_response_bytes:
+                    break
+                done.append(entry)
+        finally:
+            cancel.hold()
     except KeyboardInterrupt:
         cancel.requested = True
     finally:
-        try:
-            store.close()
-        except KeyboardInterrupt:  # the first signal landed just before held()
-            store.close()
+        store.close()
     return _batch_reply(done,
                         "cancelled" if cancel.requested else "byte-ceiling")
 

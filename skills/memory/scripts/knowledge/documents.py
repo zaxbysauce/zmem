@@ -617,6 +617,10 @@ class MarkdownStore:
                 (self._target.id, locator))
         try:
             return _read_bounded(final, MAX_CONTENT_BYTES, "note file")
+        except FileNotFoundError as exc:  # removed since the check above
+            raise MissingVersionError(
+                "markdown target %r: read failed at %r (%s)" %
+                (self._target.id, locator, exc.__class__.__name__)) from exc
         except OSError as exc:
             # FB-021: an unreadable note (permissions, sharing violation,
             # ...) is a TYPED, content-free TargetError — the raw OSError

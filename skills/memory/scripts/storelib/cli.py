@@ -794,8 +794,8 @@ def _knowledge_read_many(args, config, workflow) -> int:
 
     cancel = workflow.CancelSignals()
     code = 2
-    try:
-        with cancel:
+    with cancel:
+        try:
             payload = workflow.read_many(
                 specs=args.note, namespace=args.namespace, config=config,
                 max_response_bytes=args.max_response_bytes, cancel=cancel,
@@ -803,16 +803,18 @@ def _knowledge_read_many(args, config, workflow) -> int:
                     STORE_PATH, sweep=sweep),
                 fingerprint=lambda: _readonly_store.store_fingerprint(
                     STORE_PATH))
-        code = 0 if payload["ok"] else 1
-    except BudgetError as exc:
-        payload = {"ok": False, "error": exc.code, **exc.as_dict()}
-    except workflow.WorkflowError as exc:
-        payload = {"ok": False, "error": str(exc)}
-    except (FileNotFoundError, RuntimeError, sqlite3.Error, OSError) as exc:
-        payload = {"ok": False, "error": f"store unavailable: {exc}"}
-    sys.stdout.flush()
-    sys.stdout.buffer.write(cli_response_bytes(payload))
-    sys.stdout.buffer.flush()
+            code = 0 if payload["ok"] else 1
+        except BudgetError as exc:
+            payload = {"ok": False, "error": exc.code, **exc.as_dict()}
+        except workflow.WorkflowError as exc:
+            payload = {"ok": False, "error": str(exc)}
+        except (FileNotFoundError, RuntimeError, sqlite3.Error,
+                OSError) as exc:
+            payload = {"ok": False, "error": f"store unavailable: {exc}"}
+        # Inside the handlers: read_many left the signals held.
+        sys.stdout.flush()
+        sys.stdout.buffer.write(cli_response_bytes(payload))
+        sys.stdout.buffer.flush()
     return code
 
 
@@ -897,6 +899,8 @@ def _cmd_knowledge(args) -> int:
             "network access — read/check/status remain available; pending "
             "queue state is preserved" % sub)
 
+    if sub == "read-many":
+        args.json = True  # every reply of a batch read is one JSON line
     try:
         config = load_knowledge_config(env=dict(os.environ))
     except KnowledgeConfigError as exc:
@@ -905,7 +909,6 @@ def _cmd_knowledge(args) -> int:
     # Dispatched before the sidecar setup below: a batch read writes nothing.
     if sub == "read-many":
         if mode == "remote":
-            args.json = True
             return _fail(
                 "knowledge read-many reads the local store only; in remote "
                 "profile use 'knowledge read' for each note")

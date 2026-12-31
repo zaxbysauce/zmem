@@ -287,13 +287,13 @@ that opens the store for writing upgrades it, `backup` included.
 
 The reply is always one JSON line, `{"ok", "operation", "namespace",
 "entries"}`, with one entry per `--note` in input order. Each entry has
-`target`, `key` and `status`; only `ok` has `locator`, `digest` and `content`,
-and every other status has a `reason`:
+`target`, `key` and `status`; only `ok` has `digest` and `content`, and every
+other status has a `reason`. `locator` is on `ok` and `digest-mismatch` entries:
 
 | `status` | `reason` | Meaning |
 |---|---|---|
 | `ok` | - | Verified body of the current pointer |
-| `stale` | `digest-mismatch` | The file differs from the pointer (both digests are given) |
+| `stale` | `digest-mismatch` | The file differs from the pointer (`locator` and both digests are given) |
 | `stale` | `pointer-advanced` | The given locator is no longer the current version |
 | `retired` | `pointer-retired` | The pointer was withdrawn |
 | `missing` | `no-pointer`, `no-version` | No live pointer, or no file at the pointed version |
@@ -305,6 +305,9 @@ body is complete or absent: at the first entry that does not fit, it and all
 later ones are `unprocessed`. SIGINT, SIGTERM or SIGBREAK marks the remaining
 entries `cancelled` and removes the staged store copy. A hard kill can leave a
 copy, which a later read removes after one hour.
+
+The command has no total time limit. A target time limit (`timeout_s`) applies
+to each HTTP operation.
 
 Exit 0 means every entry is `ok`; exit 1 means at least one is not; exit 2
 refuses the whole request before any note is read (no `--note` or more than 32,
