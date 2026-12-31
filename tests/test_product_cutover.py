@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest import mock
 
 import _store_guard  # noqa: F401
@@ -634,10 +635,16 @@ def test_lost_rows_outside_memory_block():
 def test_every_sqlite_column_is_compared_or_named():
     """The tables and columns come from the store, so a new one that is
     neither compared nor named in the report fails here."""
-    from storelib import cutover, links, procedures, reservation_receipt
+    from storelib import cutover, links, procedures, readonly, reservation_receipt
+
+    def _open(path, **_options):
+        # The filler rows break CHECK rules, and the usual open refuses that.
+        opened = sqlite3.connect(path)
+        opened.row_factory = sqlite3.Row
+        return SimpleNamespace(conn=opened, close=opened.close)
 
     values = {"INTEGER": (1, 2), "REAL": (1.0, 2.0), "BLOB": (b"1", b"2")}
-    with _case() as case:
+    with _case() as case, mock.patch.object(readonly, "open_readonly", _open):
         store = case.store("source")
         report, _ = case.report("plan", "--source", store)
         named = {kind: set(names.split(", ")) for kind, _, names in (
