@@ -9,11 +9,12 @@ of that:
 - It changes no store file and leaves no ``-wal`` or ``-shm`` file. While it
   reads, it holds the usual lease file in ``.zmem-open-connections`` beside the
   store, so a restore waits for it.
-- Each call has a cost that grows with the store. It checks the whole store
-  (``PRAGMA quick_check``). For a WAL store, which is the usual mode, and for
-  a store with a journal, it first copies the store to a private temporary
-  folder. It removes the copy before it returns. A caller that reads often
-  must plan for this.
+- Each call has a cost that grows with the store, because it checks the whole
+  store (``PRAGMA quick_check``). When a ``-wal`` or ``-journal`` file exists,
+  usually because another process has the store open, or when the store changes
+  during the read, it also copies the store to a private temporary folder and
+  reads the copy. That is several times slower. It removes the copy before it
+  returns. A caller that reads often must plan for this.
 - It never uses the fleet path. ``ZMEM_REMOTE_URL`` has no effect on it.
 - It raises ValueError only for another contract version, before it opens the
   store. It raises OSError, RuntimeError or sqlite3.Error when the store is
@@ -49,17 +50,34 @@ def pure_read_memory(memory_id: str, *, version: int) -> dict | None:
     except ValueError as exc:  # the store is not on a local disk
         raise RuntimeError(str(exc)) from exc
     try:
-        handle = open_readonly(path, pin_snapshot=True, copy_quiet_wal=True)
-        try:
-            conn = handle.conn
-            conn.execute("BEGIN")
-            assert_store_schema_compatible(conn, path)
-            _require_migrated(conn)
-            return memory_record(conn, memory_id)
-        finally:
-            handle.close()
+        before = _file_state(path)
+        record = _read(path, memory_id)
+        if _file_state(path) != before:
+            # The direct read holds no lock, so it can mix two states of a
+            # store that changed. A private copy cannot.
+            record = _read(path, memory_id, pin_snapshot=True, copy_quiet_wal=True)
+        return record
     finally:
         schema._release_writer_lease(lease)
+
+
+def _file_state(path) -> tuple:
+    """What a commit or a checkpoint of another process changes."""
+    info = path.stat()
+    return (info.st_mtime_ns, info.st_size, *(
+        path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-journal")))
+
+
+def _read(path, memory_id: str, **mode) -> dict | None:
+    handle = open_readonly(path, **mode)
+    try:
+        conn = handle.conn
+        conn.execute("BEGIN")
+        assert_store_schema_compatible(conn, path)
+        _require_migrated(conn)
+        return memory_record(conn, memory_id)
+    finally:
+        handle.close()
 
 
 def _require_migrated(conn) -> None:
