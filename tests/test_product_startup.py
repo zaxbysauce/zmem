@@ -621,6 +621,44 @@ def test_pure_read_leaves_no_file():
         assert not list(scratch.iterdir()), "a copy of the store is left"
 
 
+_CHANGED_READ = """
+import json, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+import storelib
+from storelib import pure_read, schema
+real, reads = pure_read.memory_record, []
+
+def then_changed(conn, mid):
+    record = real(conn, mid)
+    reads.append(record["content"])
+    if len(reads) == 1:
+        writer = sqlite3.connect(schema.STORE_PATH)
+        writer.execute("UPDATE memory SET content='after' WHERE id=?", (mid,))
+        writer.commit()
+        writer.close()
+    return record
+
+pure_read.memory_record = then_changed
+found = storelib.pure_read_memory(sys.argv[2], version=1)
+print(json.dumps([found["content"], reads]))
+"""
+
+
+def test_pure_read_of_a_changed_store():
+    """A store that changes during the read is read again, from one state."""
+    folder = Path(tempfile.mkdtemp(prefix="changed-", dir=_SCRATCH))
+    env = _pure_env(folder)
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("before", OWN)
+        done = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", _CHANGED_READ, str(SCRIPTS), mid],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
+        assert done.returncode == 0, done.stderr[-800:]
+        assert json.loads(done.stdout) == ["after", ["before", "after"]]
+        assert b"private snapshot" in done.stderr
+    assert not list(Path(env["TMPDIR"]).iterdir()), "a copy of the store is left"
+
+
 def test_pure_read_refuses():
     """A store that is not migrated or not local gives RuntimeError."""
     folder = Path(tempfile.mkdtemp(prefix="stamp-", dir=_SCRATCH))
