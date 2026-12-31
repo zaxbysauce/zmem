@@ -4288,6 +4288,12 @@ def main():
                              "auto redacts likely secrets by default before writing")
     p_add.add_argument("--include-outcome", action="store_true",
                        help="include versioned write and fold details in --json output")
+    p_add.add_argument("--inspect-spelling", nargs="?", const="", default=None,
+                       metavar="SHA256",
+                       help="offer inspect_keeper when a normalized-equal fold kept "
+                            "other text than the caller sent (implies "
+                            "--include-outcome). An adapter that changes the text "
+                            "passes the SHA-256 of the text it received")
     p_add.add_argument("--capture-op-id", default=None,
                        help="stable UUID for an automatic local capture")
     p_add.add_argument("--capture-source-ts", default=None,
@@ -6662,6 +6668,12 @@ def main():
             and not (args.occurred_start and args.occurred_end)):
         ap.error("--type event requires --occurred-start and --occurred-end")
 
+    if args.cmd == "add" and args.inspect_spelling is not None:
+        if args.inspect_spelling and not re.fullmatch(r"[0-9a-f]{64}", args.inspect_spelling):
+            ap.error("add --inspect-spelling takes no value or a lowercase SHA-256")
+        if not args.json:
+            ap.error("add --inspect-spelling requires --json")
+        args.include_outcome = True
     if args.cmd == "add" and args.include_outcome and not args.json:
         ap.error("add --include-outcome requires --json")
 
@@ -8714,10 +8726,16 @@ def main():
                         "warnings": res.warnings,
                     }
                     if args.include_outcome:
-                        from storelib.add_outcome import describe_add
+                        from storelib.add_outcome import content_digest, describe_add
 
+                        spelling = None
+                        if args.inspect_spelling is not None:
+                            sent = args.inspect_spelling or content_digest(args.content)
+                            spelling = (res.keeper_content is not None
+                                        and content_digest(res.keeper_content) != sent)
                         payload.update(describe_add(deduped=res.deduped, exact=res.fold_exact,
-                                                    replayed=res.replayed))
+                                                    replayed=res.replayed,
+                                                    spelling_differs=spelling))
                     print(json.dumps(payload))
             except capture_write.QueuedCapture as exc:
                 if args.json:
