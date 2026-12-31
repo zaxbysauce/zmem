@@ -25,6 +25,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- `mine-history --queue` for the Claude Code source now takes one lock for the
+  whole run, so overlapping runs no longer offer a correction
+  twice. A second run waits 3 seconds, then offers nothing, says `another run is
+  in progress` and gives exit 75. If the lock cannot be used, the exit code is
+  2. A repeated `chunk_id` no longer hides corrections, and after a checkpoint
+  is removed the whole transcript is offered again
+  ([#770](https://github.com/zaxbysauce/zmem/issues/770)).
+
 - Preserve SQLite memory expiry boundaries during consolidation and durable adds.
   When a merge grows the keeper text, mark its embedding for rebuild even if
   the connection cannot load sqlite-vec. Keep eligible merges available after
