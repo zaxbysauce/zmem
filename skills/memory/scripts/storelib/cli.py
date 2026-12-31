@@ -9807,6 +9807,10 @@ def main():
             except (ValueError, _DisplayRedactionUnavailable) as exc:
                 print(f"[zmem] entity-card: {exc}", file=sys.stderr)
                 sys.exit(2)
+            except (OSError, sqlite3.Error):
+                print(json.dumps({"code": "unavailable", "action": "retry"},
+                                 separators=(",", ":")))
+                sys.exit(2)
         elif args.cmd == "entity-card":
             # Issue #179 PR #385 review F-6/PRR-004: the two card-writing
             # surfaces mutually exclude on the SHARED "consolidate" advisory

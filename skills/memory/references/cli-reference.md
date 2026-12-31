@@ -295,7 +295,7 @@ page instead, from a read-only snapshot. These options require `--json`.
   rename, merge, kind change, or alias change, and when `--kind` or `--fields`
   differ. Links and memories do not change the revision. Restart without
   `--cursor`.
-- A cursor expires 15 minutes after its page was returned.
+- A cursor expires 15 minutes after the request for its page started.
 - An entity larger than the byte cap returns `minimum_budget` with
   `minimum_required_bytes`. Raise the cap or omit `aliases`.
 
@@ -331,6 +331,9 @@ A rebuild does not create or remove cards, and keeps the replaced rows as
 history. Rerun an interrupted page with the same cursor. A card that cannot be
 rendered or written is reported as `failed` and stays unchanged; a confirmed
 page then exits 1, and the walk continues.
+
+An older zmem client that shares the store renders the legacy format, so its
+own sweep turns compact cards back to legacy.
 
 A compact card cites fewer sources than a legacy card can. Recall still hides
 every source linked to a selected card.

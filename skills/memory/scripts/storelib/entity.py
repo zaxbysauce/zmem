@@ -74,7 +74,10 @@ from schema_meta import (
     worse_taint,
 )
 from storelib.ops_tokens import RUNNER_HEADS
-from storelib.prepared_embedding import StalePreparedEmbedding
+from storelib.prepared_embedding import (
+    StalePreparedEmbedding,
+    VectorPreparationUnavailable,
+)
 from storelib.schema import (
     GLOBAL_NAMESPACE,
     _as_of_temporal_predicate,
@@ -1527,6 +1530,13 @@ def entity_list_page(
             operation="entity-list",
             scope={"kind": kind, "fields": wanted, "order": _ENTITY_PAGE_ORDER},
             identity=identity, now=response_budget.current_time(), sliding=True)
+    except response_budget.BudgetError as exc:
+        if exc.code != "minimum_budget":
+            raise
+        raise response_budget.BudgetError(
+            exc.code, action="increase_budget_or_reduce_fields",
+            minimum_required_bytes=exc.minimum_required_bytes,
+            minimum_required_tokens=exc.minimum_required_tokens) from None
     finally:
         if started:
             conn.rollback()
@@ -2192,16 +2202,27 @@ CARD_EXCERPT_BYTES_DEFAULT = 240
 _CARD_COMPACT_BYTES_RANGE = (512, 65536)
 _CARD_EXCERPT_BYTES_RANGE = (32, 4096)
 _CARD_COMPACT_HEAD_RE = re.compile(
-    r"Card: compact v1 card_bytes=(\d+) excerpt_bytes=(\d+)\n")
+    r"Card: compact v1 card_bytes=(\d{1,9}) excerpt_bytes=(\d{1,9})\n")
 _CARD_CITATION_REV_RE = re.compile(r"[0-9a-f]{16}")
 _CARD_SOURCE_ORDER = (
     "ORDER BY COALESCE(m.confidence, 0.0) DESC, m.ingestion_ts DESC, m.id ASC")
 
 
 def card_compact_budgets(content: str | None) -> tuple[int, int] | None:
-    """(card_bytes, excerpt_bytes) of a compact card; None for legacy."""
+    """(card_bytes, excerpt_bytes) of a compact card; None for legacy.
+
+    A header outside the allowed ranges was not written by zmem: None, so the
+    next refresh or sweep replaces the card.
+    """
     match = _CARD_COMPACT_HEAD_RE.match(content or "")
-    return (int(match[1]), int(match[2])) if match else None
+    if not match:
+        return None
+    budgets = int(match[1]), int(match[2])
+    for value, (low, high) in zip(
+            budgets, (_CARD_COMPACT_BYTES_RANGE, _CARD_EXCERPT_BYTES_RANGE)):
+        if not low <= value <= high:
+            return None
+    return budgets
 
 
 def requested_compact_budgets(
@@ -2853,7 +2874,9 @@ def entity_card_rebuild(
     """Preview or apply one catalog page of live-card re-rendering.
 
     ``compact`` None renders the legacy format. Pages and cursors are those
-    of ``entity_list_page``; card writes do not change the catalog revision.
+    of ``entity_list_page``. Card writes normally leave the catalog revision
+    alone, but the orphan cleanup in ``refresh_entity_card`` can delete an
+    entity that had no links; the next cursor use then reports stale_cursor.
     Each card is replaced in its own transaction (the old row stays as
     history), so rerunning an interrupted page finishes it. Entities with no
     live card are skipped: a rebuild never creates or removes one.
@@ -2884,7 +2907,8 @@ def entity_card_rebuild(
                     conn, entity_id=entity_id, content=content, taint=taint,
                     _source_config=(min_mentions, top_n))
                 item["action"] = "rebuilt"
-            except ValueError as exc:  # e.g. legacy text over the size limit
+            # e.g. legacy text over the size limit, or no embedding
+            except (ValueError, VectorPreparationUnavailable) as exc:
                 item.update(action="failed", reason=str(exc))
         return item
 
