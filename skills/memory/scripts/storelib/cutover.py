@@ -93,6 +93,8 @@ _CONDITIONS = {
     "source_not_active":
         "the settings of this process select another backend than the source",
     "target_incomplete": "the target database could not be read completely",
+    "target_is_a_standby":
+        "the target database is in recovery, so it cannot take writes",
     "target_not_named": "no target database was named, so nothing was checked",
     "too_many_records":
         f"more than {MAX_RECORDS} records of one kind; the comparison is not "
@@ -649,6 +651,8 @@ def _plan(args) -> int:
             blocking.append(waiting)
     steps = _steps(target, active)
     if target is not None:
+        if not target["capabilities"]["primary"]:
+            blocking.append("target_is_a_standby")
         missing = {item["step"] for item in steps
                    if item["state"] == "missing" and not item["optional"]}
         if "create_database_roles" in missing:

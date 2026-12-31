@@ -247,7 +247,9 @@ def test_plan():
             "ready": _pg(), "blank": _pg(routines={}),
             "gap": _pg(routines={key: value for key, value in ROUTINES.items()
                                  if key != "finish_add_v1"}),
-            "nogrant": _pg(grant_count=0)}), encoding="utf-8")
+            "nogrant": _pg(grant_count=0),
+            "standby": {**_pg(), "shape": {**_pg()["shape"], "primary": False}},
+        }), encoding="utf-8")
 
         # A default installation: SQLite is active and nothing else is set up.
         report, blocked = case.report("plan", "--source", full)
@@ -295,6 +297,8 @@ def test_plan():
                 if step["step"].startswith("apply ") and step["state"] == "missing"] == applied
         _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:nogrant")
         assert blocked == {"grants_missing"}
+        _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:standby")
+        assert blocked == {"target_is_a_standby"}
         _, blocked = case.report("plan", "--source", empty, "--target", "pg-service:away")
         assert blocked == {"target_incomplete"}
 
