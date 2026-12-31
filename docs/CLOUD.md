@@ -641,7 +641,8 @@ tombstone authority. The default lane can continue past a corrupt row.
 `--strict` makes violations fatal. The default `--trust authoritative`
 path imports new rows from a trusted export. For an existing row, a greater
 `state_rev` advances the counters, confidence, tags and trust score in one
-write when content, namespace and type match. Equal or lower revisions
+write when content, namespace and type match. The local row keeps its safety
+tags (`prompt-injection-risk`, `auto-redacted`). Equal or lower revisions
 preserve local state. Pre-v20 exports read as revision zero. A peer file can
 submit an authority-bearing link (`contradicts`, `supports`, `updates`)
 only when it authored both endpoints. The default lane refuses other such

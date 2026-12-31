@@ -2432,7 +2432,9 @@ Pipeline (in order):
    consolidate would use; leftover singletons are grouped by SHARED entity
    (A-MEM lite). Every live NON-summary working row lands in exactly one
    topic. Topics of ≥3 members get a **hierarchical extractive summary**: a
-   REAL row (`type=fact`, tags exactly `summary,topic`, `signal=none`,
+   REAL row (`type=fact`, tags exactly `summary,topic`, plus
+   `prompt-injection-risk` or `auto-redacted` when the capture policy marks
+   the text, `signal=none`,
    confidence 0.5, `source_ref=organize:<members>`,
    `merged_from=<members>`), built from the first sentence of each member
    (de-duplicated, capped, never truncated mid-sentence). Members stay live;
@@ -3598,8 +3600,11 @@ forward instead of skipping it when the exported row's `state_rev` is
 GREATER than the local row's: the exported `applied_count`, `violated_count`,
 `confidence`, `trust_score`, `tags` and `state_rev` then replace the local
 values in one write (tags are replaced, not unioned) and the row is
-relinked. An equal or lower revision merges nothing. Peer-supplied revisions
-are ignored. A row whose content, namespace or type differs
+relinked. The safety markers are the exception: the local row keeps its
+`prompt-injection-risk` and `auto-redacted` tags, and gets
+`prompt-injection-risk` when its own text matches the local detector, whatever
+the exported tags are. An equal or lower revision merges nothing.
+Peer-supplied revisions are ignored. A row whose content, namespace or type differs
 from the local row merges nothing. Content, namespace, type, `source_ref`
 and lineage are never overwritten. `state_rev` is carried in `export-jsonl`
 output; on import a missing field reads as 0 and a value that is not a

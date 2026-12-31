@@ -259,9 +259,10 @@ class BannerSurfacesRound2(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    __import__("importlib.util", fromlist=["util"]).find_spec("onnxruntime"),
-    "real-ONNX integration requires onnxruntime (CI runs model-absent; "
-    "dev boxes and any env with the runtime execute it)",
+    all(__import__("importlib.util", fromlist=["util"]).find_spec(name)
+        for name in ("onnxruntime", "tokenizers")),
+    "real-ONNX integration requires onnxruntime and tokenizers (the "
+    "test-real-model job runs this test and does not permit a skip)",
 )
 class RealFixtureOnnxIntegration(unittest.TestCase):
     """zax-review B1 closure proof: deserialize the COMMITTED fixture bytes
@@ -289,22 +290,20 @@ class RealFixtureOnnxIntegration(unittest.TestCase):
             _ce._scorer_fn = None  # production path only
             fn = _local_scorer()
             if fn is None:
-                # #93 A2 (PR-review PRR-026 hardening): a silent None trains
-                # operators to ignore red. The local builder CAN legitimately
-                # fail (onnxruntime/protobuf version divergence on one host)
-                # — skip LOUDLY with the dependency versions so the
-                # environmental cause is diagnosable. Every diagnostic import
-                # is guarded: a present-but-broken package must degrade into
-                # the skip message, never raise out of it.
+                # The committed file is a real model (#735), so None means a
+                # defect here or in the installed packages. A skip hid the
+                # pointer file for months: fail, and give the versions (#93
+                # A2). Every diagnostic import is guarded: a broken package
+                # must appear in the message, never raise out of it.
                 def _safe_version(module_name: str) -> str:
                     try:
                         mod = __import__(module_name)
                         return getattr(mod, "__version__", "unknown")
                     except Exception as exc:  # noqa: BLE001 — diagnostic only
                         return f"NOT importable ({type(exc).__name__})"
-                self.skipTest(
-                    f"_local_scorer() built None on this host — environment "
-                    f"divergence, not a code regression (onnxruntime "
+                self.fail(
+                    f"_local_scorer() built None from the committed fixture "
+                    f"(state {_ce._last_load_failure!r}, onnxruntime "
                     f"{_safe_version('onnxruntime')}, tokenizers "
                     f"{_safe_version('tokenizers')}, protobuf "
                     f"{_safe_version('google.protobuf')}).")
