@@ -1573,11 +1573,12 @@ class CancelSignals:
     Installed as a context manager.  Only the first signal raises, so the
     cleanup it starts cannot be interrupted.  While held (:meth:`hold`, or
     :meth:`held` around a store open or close) it is recorded instead.
+    Held from the start, so no signal raises before a caller can answer it.
     """
 
     def __init__(self) -> None:
         self.requested = False
-        self._held = False
+        self._held = True
         self._previous: dict[int, Any] = {}
 
     def _on_signal(self, signum, frame) -> None:
@@ -1772,9 +1773,10 @@ def read_many(*, specs, open_store, fingerprint, config,
     from storelib.response_budget import (  # noqa: PLC0415
         BudgetError, cli_response_bytes)
 
+    # Held during setup: a signal there still gets one entry per item.
     cancel = cancel or CancelSignals()
-    cancel.hold()  # a signal during setup still gets one entry per item
     _admit_namespace(namespace)
+    namespace = namespace.strip()
     items = _parse_batch(specs, config)
 
     def _batch_reply(done: list, reason: str) -> dict[str, Any]:

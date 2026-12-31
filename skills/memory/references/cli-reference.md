@@ -321,8 +321,9 @@ to each HTTP operation.
 
 Exit 0 means every entry is `ok`; exit 1 means at least one is not; exit 2
 refuses the whole request before any note is read (no `--note` or more than 32,
-a repeated note, a malformed item, an unknown target, a ceiling too small for
-the bodyless reply, an unopenable store, or remote profile). Read-many has no
+a repeated note, a malformed item, an unknown target, an invalid namespace, an
+invalid or disabled knowledge configuration, a ceiling too small for the
+bodyless reply, an unopenable store, or remote profile). Read-many has no
 intent or journal fallback: a publication whose pointer is not yet in the local
 store is `missing`; use `knowledge read` for it.
 

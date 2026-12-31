@@ -141,6 +141,15 @@ if "sigterm_at_setup" in actions:  # signal before the first store open
         return original_parse(*args, **kwargs)
 
     workflow._parse_batch = signalled_parse
+if "sigterm_at_entry" in actions:  # signal as the batch is called
+    from knowledge import workflow
+    original_batch = workflow.read_many
+
+    def signalled_batch(*args, **kwargs):
+        signal.raise_signal(signal.SIGTERM)
+        return original_batch(*args, **kwargs)
+
+    workflow.read_many = signalled_batch
 if "sigterm_at_write" in actions:  # signal as the reply is encoded to write
     from storelib import response_budget
     original_encode = response_budget.cli_response_bytes
@@ -585,11 +594,12 @@ def test_signal_at_setup():
     world = _World()
     try:
         specs = world.notes(2)
-        result = world.read_many(specs, actions={"sigterm_at_setup": 1})
-        assert result.code == 1, (result.code, result.err[-1500:])
-        assert _statuses(result) == [("unprocessed", "cancelled")] * 2
-        assert result.counts["read"] == 0
-        assert world.stages() == []
+        for action in ("sigterm_at_entry", "sigterm_at_setup"):
+            result = world.read_many(specs, actions={action: 1})
+            assert result.code == 1, (action, result.code, result.err[-1500:])
+            assert _statuses(result) == [("unprocessed", "cancelled")] * 2
+            assert result.counts["read"] == 0
+            assert world.stages() == []
     finally:
         world.close()
 
@@ -629,14 +639,19 @@ def test_bad_config_reply():
 
 
 def test_bad_namespace_reply():
-    if os.name == "nt":
-        return  # Windows argv cannot carry a non-UTF-8 byte
     world = _World()
     try:
-        result = world.read_many(["vault-a:note-0"],
-                                 "--namespace", "user:\udcff")
-        _assert_json_refusal(result)
-        assert result.counts["open"] == 0
+        bad = ["user:bad name"]
+        if os.name != "nt":  # Windows argv cannot carry a non-UTF-8 byte
+            bad.append("user:\udcff")
+        for namespace in bad:
+            result = world.read_many(["vault-a:note-0"],
+                                     "--namespace", namespace)
+            _assert_json_refusal(result)
+            assert result.counts["open"] == 0
+        spec = world.notes(1)[0]
+        result = world.read_many([spec], "--namespace", " user:global ")
+        _assert_body(world, spec, result.entries()[0])
     finally:
         world.close()
 
