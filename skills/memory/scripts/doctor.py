@@ -27,6 +27,7 @@ import stat as _stat
 import subprocess
 import sys
 import time
+from functools import cmp_to_key
 from pathlib import Path
 
 try:
@@ -216,15 +217,11 @@ def _parse_scalar(raw: str):
     return value
 
 
-def _load_toml_fallback(path: Path) -> dict:
+def _load_toml_fallback(text: str) -> dict:
     data: dict = {}
     current: dict = data
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except Exception:
-        return data
 
-    for raw in lines:
+    for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
@@ -257,17 +254,29 @@ def _load_toml_fallback(path: Path) -> dict:
     return data
 
 
-def _load_toml(path: Path) -> dict | None:
+def _load_toml(path: Path) -> tuple[dict | None, str | None]:
+    """(config, error). A missing file is (None, None). A file that cannot be
+    read or parsed is (None, error). Without tomllib, only read errors show."""
     try:
-        if _tomllib is not None:
-            with path.open("rb") as fh:
-                data = _tomllib.load(fh)
-            return data if isinstance(data, dict) else None
-        return _load_toml_fallback(path)
+        text = path.read_bytes().decode("utf-8-sig")
+        data = (_load_toml_fallback(text) if _tomllib is None
+                else _tomllib.loads(text))
+        # A check would read a non-table here as "nothing is set" and pass.
+        for name in ("features", "memories", "plugins"):
+            if not isinstance(data.get(name, {}), dict):
+                return None, f"{name} is not a table"
+        return data, None
     except FileNotFoundError:
-        return None
-    except Exception:
-        return _load_toml_fallback(path)
+        return None, None
+    except (OSError, ValueError, RecursionError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _codex_home(home: Path) -> Path:
+    """The home that Codex uses: ``CODEX_HOME`` when set and non-empty, else
+    ``~/.codex``. Like Codex, this does not expand ``~`` in the variable."""
+    value = os.environ.get("CODEX_HOME")
+    return Path(value).absolute() if value else home / ".codex"
 
 
 def _candidate_store_sources(repo_root: Path) -> tuple[list[dict], str | None]:
@@ -2311,13 +2320,31 @@ def _check_claude_native_memory(home: Path) -> dict:
     )
 
 
+def _codex_path_key(path: str | Path) -> str:
+    """Comparison key for Codex project and hook paths (_norm_key's case rule)."""
+    return _norm_key(os.path.abspath(str(path)))
+
+
+def _codex_entry_state(entry) -> str | None:
+    """"disabled", "approved" or None for one hooks.state entry."""
+    if not isinstance(entry, dict):
+        return None
+    enabled = entry.get("enabled", True)
+    if enabled is False:
+        return "disabled"
+    trusted_hash = entry.get("trusted_hash")
+    if enabled is True and isinstance(trusted_hash, str) and trusted_hash:
+        return "approved"
+    return None
+
+
 def _lookup_project_trust(codex_cfg: dict, project: Path) -> str | None:
     projects = codex_cfg.get("projects")
     if not isinstance(projects, dict):
         return None
-    target = _norm_path(project)
+    target = _codex_path_key(project)
     for raw_key, value in projects.items():
-        if _norm_path(raw_key) == target and isinstance(value, dict):
+        if _codex_path_key(raw_key) == target and isinstance(value, dict):
             trust = value.get("trust_level")
             return trust if isinstance(trust, str) else None
     return None
@@ -2330,10 +2357,19 @@ def _hook_state_for_repo(codex_cfg: dict, repo_root: Path) -> list[str]:
     state = hooks.get("state")
     if not isinstance(state, dict):
         return []
-    repo_norm = _norm_path(repo_root)
+    repo_key = _codex_path_key(repo_root)
     hits = []
-    for key in state.keys():
-        if repo_norm in _norm_path(key):
+    for key, entry in state.items():
+        if _codex_entry_state(entry) != "approved":
+            continue
+        # {source}:{event}:{group}:{handler}. Only an absolute source is a
+        # path; a plugin source is "{plugin_id}:{path in plugin}".
+        parts = str(key).rsplit(":", 3)
+        source = parts[0] if len(parts) == 4 else str(key)
+        if not os.path.isabs(source):
+            continue
+        path = Path(os.path.abspath(source))
+        if repo_key in (_codex_path_key(p) for p in (path, *path.parents)):
             hits.append(str(key))
     return hits
 
@@ -2342,8 +2378,22 @@ def _check_codex_memory_and_trust(
     home: Path, project: Path, repo_root: Path
 ) -> list[dict]:
     checks: list[dict] = []
-    config_path = home / ".codex" / "config.toml"
-    cfg = _load_toml(config_path)
+    codex_home = _codex_home(home)
+    config_path = codex_home / "config.toml"
+    cfg, config_error = _load_toml(config_path)
+    if config_error is not None:
+        return [
+            _check(
+                check_id,
+                "warn",
+                f"Codex config.toml is unreadable or malformed: {config_path}: "
+                f"{config_error}",
+                config_path=_display_path(config_path),
+                codex_home=_display_path(codex_home),
+                error=config_error,
+            )
+            for check_id in ("codex-native-memory", "codex-hook-trust")
+        ]
     if cfg is None:
         checks.append(
             _check(
@@ -2351,6 +2401,7 @@ def _check_codex_memory_and_trust(
                 "warn",
                 "No Codex config.toml was found for read-only inspection.",
                 config_path=_display_path(config_path),
+                codex_home=_display_path(codex_home),
             )
         )
         checks.append(
@@ -2359,6 +2410,7 @@ def _check_codex_memory_and_trust(
                 "skip",
                 "No Codex config.toml was found; project trust/hook approval could not be inspected.",
                 config_path=_display_path(config_path),
+                codex_home=_display_path(codex_home),
             )
         )
         return checks
@@ -2383,6 +2435,7 @@ def _check_codex_memory_and_trust(
                 "fail",
                 "Codex native memories still look enabled in config.toml; disable them before using ZMem as the sole durable memory system.",
                 config_path=_display_path(config_path),
+                codex_home=_display_path(codex_home),
                 feature_memories=feature_memories,
                 use_memories=use_memories,
                 generate_memories=generate_memories,
@@ -2395,6 +2448,7 @@ def _check_codex_memory_and_trust(
                 "pass",
                 "Codex native memories look disabled in config.toml.",
                 config_path=_display_path(config_path),
+                codex_home=_display_path(codex_home),
                 feature_memories=feature_memories,
                 use_memories=use_memories,
                 generate_memories=generate_memories,
@@ -2422,6 +2476,7 @@ def _check_codex_memory_and_trust(
             status,
             summary,
             config_path=_display_path(config_path),
+            codex_home=_display_path(codex_home),
             project=_display_path(project),
             trust_level=trust_level,
             approved_hook_entries=len(hook_state_hits),
@@ -3370,8 +3425,10 @@ def _check_release_directories(home: Path) -> dict:
         findings.append({"host": "claude", "path": None, "version": None,
                          "kind": "unreadable",
                          "reason": f"configuration root unresolvable: {resolve_error}"})
+    codex_home = _codex_home(Path(home))
+    named = _display_path(codex_home)
     roots = [
-        ("codex", Path(home) / ".codex" / "plugins" / "cache" / "personal" / "zmem"),
+        ("codex", codex_home / "plugins" / "cache" / "personal" / "zmem"),
     ]
     if resolve_error is None:
         roots.append(
@@ -3396,6 +3453,7 @@ def _check_release_directories(home: Path) -> dict:
         return _check(
             "release-directories", "skip",
             "No host plugin cache roots were found for release-directory inspection.",
+            codex_home=named,
         )
     if not existing_roots:
         return _check(
@@ -3403,6 +3461,7 @@ def _check_release_directories(home: Path) -> dict:
             "Host plugin cache roots could not be inspected.",
             offending_count=len(findings), offending=findings,
             complete_count=0, complete=[],
+            codex_home=named,
         )
 
     for host_name, cache_root in existing_roots:
@@ -3514,6 +3573,7 @@ def _check_release_directories(home: Path) -> dict:
             "Host plugin cache release directories are empty, unreadable, or incomplete.",
             offending_count=len(findings), offending=findings,
             complete_count=len(complete), complete=complete,
+            codex_home=named,
         )
     # A release older than the first shipped manifest has no inventory: it was
     # judged only for emptiness, and the default output says so.
@@ -3525,7 +3585,7 @@ def _check_release_directories(home: Path) -> dict:
         + (" Releases that predate the manifest are judged only for emptiness."
            if pre_manifest else ""),
         offending_count=0, offending=[], complete_count=len(complete),
-        complete=complete,
+        complete=complete, codex_home=named,
     )
 
 
@@ -3880,8 +3940,11 @@ def _codex_manifest_hook_ids(path: Path) -> set[str]:
             data = json.load(fh)
     except (OSError, UnicodeError, ValueError):
         return set()
-    if not isinstance(data, dict):
-        return set()
+    return _codex_event_ids(data) if isinstance(data, dict) else set()
+
+
+def _codex_event_ids(data: dict) -> set[str]:
+    """Snake-cased event names of a parsed Codex hooks manifest."""
     # The repo manifest wraps its events in a top-level "hooks" object; a
     # missing "hooks" key tolerates an unwrapped document, but a PRESENT
     # non-dict "hooks" value is malformed content (review PRR-005) — the
@@ -3909,12 +3972,12 @@ def _codex_hook_handlers(manifest: dict, event: str) -> set[tuple[str, str, str]
     return found
 
 
-def _codex_cached_plugins(home: Path) -> set[str]:
+def _codex_cached_plugins(codex_home: Path) -> set[str]:
     """``zmem@*`` ids with a bundle in Codex's plugin cache.
 
     Raises OSError when a folder cannot be read: unknown is not absent.
     """
-    cache = home / ".codex" / "plugins" / "cache"
+    cache = codex_home / "plugins" / "cache"
     found: set[str] = set()
     try:
         marketplaces = os.listdir(cache)
@@ -3927,6 +3990,82 @@ def _codex_cached_plugins(home: Path) -> set[str]:
         except (FileNotFoundError, NotADirectoryError):
             continue
     return found
+
+
+# The hooks manifest inside a zmem plugin, as Codex names it in hooks.state.
+_CODEX_HOOKS_RELATIVE = "hooks/hooks.codex.json"
+
+
+def _codex_semver_identifiers(text: str | None) -> list[tuple[int, int, str]]:
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in (text or "").split(".") if part]
+
+
+def _codex_semver_key(version: str) -> tuple | None:
+    number = r"(0|[1-9][0-9]*)"
+    match = re.fullmatch(
+        rf"{number}\.{number}\.{number}(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?",
+        version)
+    if match is None:
+        return None
+    major, minor, patch, pre, build = match.groups()
+    return (int(major), int(minor), int(patch), pre is None,
+            _codex_semver_identifiers(pre), _codex_semver_identifiers(build))
+
+
+def _codex_version_order(left: str, right: str) -> int:
+    """Codex compare_plugin_versions: semver when both parse, else text."""
+    keys = (_codex_semver_key(left), _codex_semver_key(right))
+    first, second = (left, right) if None in keys else keys
+    return (first > second) - (first < second)
+
+
+def _codex_active_version(base: Path) -> str | None:
+    """The version folder that Codex loads (active_plugin_version)."""
+    try:
+        with os.scandir(base) as entries:
+            versions = [e.name for e in entries
+                        if e.is_dir(follow_symlinks=False)
+                        and re.fullmatch(r"[A-Za-z0-9._+-]+", e.name)]
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if "local" in versions:
+        return "local"
+    return max(versions, key=cmp_to_key(_codex_version_order), default=None)
+
+
+def _codex_manifest_shape_ok(data) -> bool:
+    events = data.get("hooks", data) if isinstance(data, dict) else None
+    return isinstance(events, dict) and all(
+        isinstance(groups, list) and all(
+            isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            and all(isinstance(handler, dict) for handler in group["hooks"])
+            for group in groups)
+        for groups in events.values())
+
+
+def _codex_cached_manifest(
+        codex_home: Path, plugin_id: str
+) -> tuple[Path | None, dict | None, str | None]:
+    """(path, manifest, error) of the hooks manifest Codex loads for a plugin.
+
+    A None manifest with a None error means that there is no cached manifest.
+    """
+    base = codex_home / "plugins" / "cache" / plugin_id.partition("@")[2] / "zmem"
+    path = None
+    try:
+        version = _codex_active_version(base)
+        if version is None:
+            return None, None, None
+        path = base / version / _CODEX_HOOKS_RELATIVE
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, NotADirectoryError):
+        return path, None, None
+    except (OSError, ValueError, RecursionError) as exc:
+        return path or base, None, f"{type(exc).__name__}: {exc}"
+    if not _codex_manifest_shape_ok(data):
+        return path, None, "invalid manifest shape"
+    return path, data, None
 
 
 # Why a zmem plugin needs approval, with the advice for the user.
@@ -3995,15 +4134,14 @@ def _codex_hook_state(cfg, hooks_files: list[Path],
         plugin_id, _, relative = source.partition(":")
         from_plugin = (plugin_id.startswith("zmem@")
                        and (plugins is None or plugin_id in plugins)
-                       and relative == "hooks/hooks.codex.json")
+                       and relative == _CODEX_HOOKS_RELATIVE)
         if not from_plugin and _norm_key(source) not in targets:
             continue
         handler = tuple(parts[1:])
-        enabled = entry.get("enabled", True)
-        if enabled is False:
+        verdict = _codex_entry_state(entry)
+        if verdict == "disabled":
             disabled.setdefault(source, set()).add(handler)
-        elif (enabled is True and isinstance(entry.get("trusted_hash"), str)
-                and entry["trusted_hash"]):
+        elif verdict == "approved":
             approved.setdefault(source, set()).add(handler)
     return approved, disabled
 
@@ -4022,26 +4160,40 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         manifest_path = (
             Path(__file__).resolve().parents[3] / "hooks" / "hooks.codex.json"
         )
-    config_path = home / ".codex" / "config.toml"
+    codex_home = _codex_home(home)
+    config_path = codex_home / "config.toml"
+    where = {
+        "manifest_path": _display_path(manifest_path),
+        "config_path": _display_path(config_path),
+        "codex_home": _display_path(codex_home),
+    }
     if not manifest_path.exists():
         return _check(
             "untrusted-hook",
             "skip",
             "No Codex hooks manifest was found; registered-event trust "
             "could not be inspected.",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
             reason="missing_manifest",
+            **where,
         )
-    if not config_path.exists():
+    cfg, config_error = _load_toml(config_path)
+    if config_error is not None:
+        return _check(
+            "untrusted-hook",
+            "warn",
+            "Codex config.toml is unreadable or malformed; registered-event "
+            f"trust could not be compared: {config_path}: {config_error}",
+            error=config_error,
+            **where,
+        )
+    if cfg is None:
         return _check(
             "untrusted-hook",
             "skip",
             "No Codex config.toml was found; registered-event trust could "
             "not be inspected.",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
             reason="missing_config",
+            **where,
         )
     try:
         with manifest_path.open("r", encoding="utf-8") as fh:
@@ -4050,10 +4202,9 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
         return _check(
             "untrusted-hook",
             "warn",
-            f"Codex hooks manifest is unreadable: {exc}",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
+            f"Codex hooks manifest is unreadable: {manifest_path}: {exc}",
             error=str(exc),
+            **where,
         )
     # Review PRR-005: valid JSON with the wrong shape must not read as
     # "nothing registered" — that would PASS the trust check on a manifest
@@ -4065,92 +4216,114 @@ def _check_codex_manifest_trust(home: Path, repo_root: Path) -> dict:
             "untrusted-hook",
             "warn",
             "Codex hooks manifest is malformed: expected a top-level hooks "
-            "object of registered events.",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
+            f"object of registered events: {manifest_path}",
             error="invalid manifest shape",
-        )
-    cfg = _load_toml(config_path)
-    if cfg is None:
-        return _check(
-            "untrusted-hook",
-            "warn",
-            "Codex config.toml is unreadable; registered-event trust could "
-            "not be compared.",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
-            error="invalid TOML",
+            **where,
         )
     try:
-        cached = _codex_cached_plugins(home)
+        cached = _codex_cached_plugins(codex_home)
     except OSError as exc:
         return _check(
             "untrusted-hook",
             "warn",
             "The Codex plugin cache is unreadable; doctor cannot tell which "
             f"zmem plugins need approval: {type(exc).__name__}: {exc}",
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
             error=str(exc),
+            **where,
         )
-    registered_all = _codex_manifest_hook_ids(manifest_path)
-    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & registered_all)
     plugins = _codex_zmem_plugins(cfg, cached)
     approved, disabled = _codex_hook_state(
         cfg, [repo_root / "hooks" / "hooks.codex.json", manifest_path], plugins)
-    # Codex loads every enabled plugin, so each of them needs its own approval.
-    required = [f"{name}:hooks/hooks.codex.json" for name in sorted(plugins or ())]
+    # Codex loads every enabled plugin, so each of them needs its own approval,
+    # for the handlers of its own cached manifest.
+    required = {f"{name}:{_CODEX_HOOKS_RELATIVE}": name
+                for name in sorted(plugins or ())}
+    manifests: dict[str, dict] = {}
+    from_checkout: list[str] = []
+    absent: list[str] = []
+    broken: list[str] = []
+    for source, name in required.items():
+        path, data, error = _codex_cached_manifest(codex_home, name)
+        if data is None:
+            from_checkout.append(name)
+            if error is None:
+                absent.append(name)
+            else:
+                broken.append(f"{path}: {error}")
+        manifests[source] = manifest_data if data is None else data
+    registered = {source: _codex_event_ids(m) for source, m in manifests.items()}
+    compared = sorted(CODEX_PRE_APPROVAL_EVENTS & set().union(
+        *(registered.values() or [_codex_event_ids(manifest_data)])))
     trusted: list[str] = []
     missing: list[str] = []
     off: list[str] = []
+    missing_by_plugin: dict[str, list[str]] = {}
     unapproved: set[str] = set()
     for event in compared:
-        handlers = _codex_hook_handlers(manifest_data, event)
         # A source must approve every handler; an event with none never passes.
         if required:
-            trust = all(handlers <= approved.get(name, set()) for name in required)
+            wanted = {source: _codex_hook_handlers(m, event)
+                      for source, m in manifests.items()
+                      if event in registered[source]}
+            short = [source for source, handlers in wanted.items()
+                     if not handlers or not handlers <= approved.get(source, set())]
+            trust = not short
         else:
-            trust = any(handlers <= seen for seen in approved.values())
-        if handlers and trust:
+            handlers = _codex_hook_handlers(manifest_data, event)
+            wanted = dict.fromkeys(disabled, handlers)
+            short = []
+            trust = bool(handlers) and any(
+                handlers <= seen for seen in approved.values())
+        if trust:
             trusted.append(event)
             continue
         missing.append(event)
-        unapproved.update(name for name in plugins or ()
-                          if not handlers <= approved.get(
-                              f"{name}:hooks/hooks.codex.json", set()))
-        if any(handlers & disabled.get(name, set()) for name in required or disabled):
+        for source in short:
+            missing_by_plugin.setdefault(required[source], []).append(event)
+            if wanted[source] - approved.get(source, set()):
+                unapproved.add(required[source])
+        if any(handlers & disabled.get(source, set())
+               for source, handlers in wanted.items()):
             off.append(event)
-    if missing:
-        summary = f"untrusted-hook {','.join(missing)}"
-        if off:
-            summary += f" (disabled in Codex: {','.join(off)})"
-        for why, advice in _CODEX_PLUGIN_ADVICE.items():
-            names = sorted(name for name in unapproved if plugins[name] == why)
-            if names:
-                summary += f" ({advice % ','.join(names)})"
-        return _check(
-            "untrusted-hook",
-            "warn",
-            summary,
-            manifest_path=_display_path(manifest_path),
-            config_path=_display_path(config_path),
-            registered=compared,
-            trusted=trusted,
-            missing=missing,
-            disabled=off,
-        )
+    note = ""
+    if absent:
+        note = (" (handler list from this checkout: no cached hooks manifest "
+                f"for {','.join(absent)})")
+    damaged = ""
+    if broken:
+        damaged = ("Codex cached hooks manifest is unreadable or malformed: "
+                   + "; ".join(broken))
+    if missing or broken:
+        summary = damaged
+        if missing:
+            summary = f"untrusted-hook {','.join(missing)}"
+            if off:
+                summary += f" (disabled in Codex: {','.join(off)})"
+            for why, advice in _CODEX_PLUGIN_ADVICE.items():
+                names = sorted(name for name in unapproved if plugins[name] == why)
+                if names:
+                    summary += f" ({advice % ','.join(names)})"
+            if damaged:
+                summary += f". {damaged}"
+        status = "warn"
+    else:
+        summary = (
+            "All registered Codex pre-approval hooks have a recorded approval. "
+            "doctor does not compute Codex's hash, so an approval can be for "
+            "older plugin contents. Reapprove the hooks after every upgrade.")
+        status = "pass"
     return _check(
         "untrusted-hook",
-        "pass",
-        "All registered Codex pre-approval hooks have a recorded approval. "
-        "doctor does not compute Codex's hash, so an approval can be for "
-        "older plugin contents. Reapprove the hooks after every upgrade.",
-        manifest_path=_display_path(manifest_path),
-        config_path=_display_path(config_path),
+        status,
+        summary + note,
         registered=compared,
         trusted=trusted,
-        missing=[],
-        disabled=[],
+        missing=missing,
+        disabled=off,
+        missing_by_plugin=missing_by_plugin,
+        checkout_handlers_for=from_checkout,
+        unreadable_manifests=broken,
+        **where,
     )
 
 
@@ -5280,7 +5453,9 @@ def _recommendations(checks: list[dict]) -> list[str]:
         )
     if by_id.get("codex-native-memory", {}).get("status") == "fail":
         notes.append(
-            "Disable Codex native memories in ~/.codex/config.toml before cutover; keep ZMem as the only durable memory layer."
+            "Disable Codex native memories in "
+            f"{by_id['codex-native-memory']['details']['config_path']} "
+            "before cutover; keep ZMem as the only durable memory layer."
         )
     if by_id.get("codex-hook-trust", {}).get("status") in ("warn", "fail"):
         notes.append(
@@ -5510,6 +5685,8 @@ def _render_human(report: dict) -> str:
     )
     lines.append(f"Resolved store: {report['resolved_store']}")
     lines.append(f"Project namespace: {report.get('namespace') or '(not resolved)'}")
+    if report.get("codex_home"):
+        lines.append(f"Codex home: {report['codex_home']}")
     cleanup = report.get("training_staging_cleanup")
     if cleanup is not None:
         lines.append(
@@ -7579,6 +7756,7 @@ def _finish_report(
         "project": _display_path(project),
         "repo_root": _display_path(repo_root),
         "resolved_store": _display_path(resolved_store),
+        "codex_home": _display_path(_codex_home(Path.home())),
         "namespace": namespace,
         "lanes": _report_lane_status(resolved_store),
         "checks": checks,

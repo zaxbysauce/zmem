@@ -34,6 +34,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   ([#765](https://github.com/zaxbysauce/zmem/issues/765),
   [#768](https://github.com/zaxbysauce/zmem/issues/768)).
 
+- `doctor` judges the Codex configuration that Codex uses. It reads the Codex
+  home from `CODEX_HOME`, else `~/.codex`, and names it in the report. A project
+  path that differs only in case is no longer trusted on Linux and macOS, and
+  approvals of a repository with a similar path no longer count. Each `zmem`
+  plugin needs approval for the handlers of its own cached manifest
+  ([#764](https://github.com/zaxbysauce/zmem/issues/764)).
+
+- `--scorecard-paired` also takes results for tasks outside the replay set.
+  Such a file names its set and lists its task IDs. Its counts are reported
+  under `external_paired`, apart from `paired`, and do not change a metric. A
+  file with an unlisted, repeated or missing ID is refused and the ID is named.
+  The README and the claims audit now say that the counterfactual replay has no
+  adapter for a real model
+  ([#737](https://github.com/zaxbysauce/zmem/issues/737)).
+
 - `mine-history --queue` for the Claude Code source now takes one lock for the
   whole run, so overlapping runs no longer offer a correction
   twice. A second run waits 3 seconds, then offers nothing, says `another run is
