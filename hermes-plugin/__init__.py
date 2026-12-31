@@ -315,7 +315,7 @@ def _hermes_prompt_digest(value: object) -> str | None:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
-def _hermes_capture_redactor():
+def _hermes_redaction_module():
     """Load the approved dependency-free redactor without importing storelib.
 
     ``storelib.training_capture`` imports the full SQLite schema and historically
@@ -337,12 +337,29 @@ def _hermes_capture_redactor():
             return None
         redaction = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(redaction)
-        redact_training_text = redaction.redact_training_text
-        if not callable(redact_training_text):
-            return None
-        return redact_training_text
+        return redaction
     except Exception:
         return None
+
+
+def _hermes_capture_redactor():
+    redact = getattr(_hermes_redaction_module(), "redact_training_text", None)
+    return redact if callable(redact) else None
+
+
+def _hub_name_error(namespace: str) -> str | None:
+    """Why a write tool must not send this namespace to the hub, or None.
+
+    The hub refuses a name that holds a credential, but the name is then in
+    the request (issue #758). Without redaction.py nothing is sent.
+    """
+    try:
+        refused = _hermes_redaction_module().namespace_has_credential(namespace)
+    except Exception:
+        return ("namespace_check_unavailable: redaction.py did not load; "
+                "check ZMEM_HOME")
+    return ("namespace_secret_like: the namespace holds a credential"
+            if refused else None)
 
 
 def _hermes_redacted_ticket_text(value: object, *, max_bytes: int) -> str | None:
@@ -4594,6 +4611,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # tool through the provider transport — never a local store.py
         # subprocess (the hub stamps attribution and clamps taint itself).
         if self._remote_active():
+            if error := _hub_name_error(ns):
+                return _tool_error(error)
             resp = self._transport.add(
                 content, type_=mtype, namespace=ns, signal=signal,
                 source_ref=source_ref, tags=tags, taint=taint,
@@ -4734,6 +4753,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # Issue #289 (T-10): MCP mode routes the update to the hub's update
         # tool (namespace-guarded, attribution-stamped server-side).
         if self._remote_active():
+            if ns_override and (error := _hub_name_error(ns_override)):
+                return _tool_error(error)
             resp = self._transport.update(
                 mid, content, namespace=ns_override or None,
                 type_=mtype or None, tags=tags or None,
@@ -5084,6 +5105,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # hub's add tool; the local maintenance legs never run remotely
         # (this tool has none — "No note ⇒ no-write ack").
         if self._remote_active():
+            if error := _hub_name_error(ns):
+                return _tool_error(error)
             r2 = self._transport.add(
                 note, type_="fact", namespace=ns, signal="none",
                 source_ref="session_end", taint="untrusted_tool")

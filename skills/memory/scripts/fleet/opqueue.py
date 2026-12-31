@@ -398,7 +398,8 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
 
     ``namespace`` stays as it is. It is an identity and often a path, and a
     marker in it would put several projects under one name on the hub (issue
-    #698). ``enqueue`` refuses a namespace that holds a credential."""
+    #698). ``enqueue`` refuses a namespace that holds a credential, and
+    ``_mask_refused_name`` masks it in an entry that is already here."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from redaction import is_hex_session_ref, redact_training_text
@@ -414,6 +415,22 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
         else:
             out[key] = value
     return out
+
+
+def _mask_refused_name(entry: dict[str, Any]) -> None:
+    """Mask the namespace of a finished entry that was refused because of it.
+
+    The entry stays in the file until its retention ends, and it is not sent
+    again, so the name is not needed any more (issue #758)."""
+    args, receipt = entry.get("args"), entry.get("receipt")
+    if (entry.get("status") == "pending" or not isinstance(args, dict)
+            or not isinstance(receipt, Mapping)
+            or receipt.get("error") != NAMESPACE_SECRET_LIKE):
+        return
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    from redaction import mask_namespace
+    args["namespace"] = mask_namespace(str(args.get("namespace") or ""))
 
 
 def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
@@ -621,6 +638,7 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
                 if entry.get("status") != status or entry.get("receipt") != evidence:
                     entry["status"] = status
                     entry["receipt"] = evidence
+                    _mask_refused_name(entry)
                     changed = True
         if not changed:
             return

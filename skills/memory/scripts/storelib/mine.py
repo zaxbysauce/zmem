@@ -2274,6 +2274,18 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
               "store limit; a note this large could never be promoted"
               % (len(message), MAX_CONTENT_CHARS), file=sys.stderr)
         return 2
+    # A hub client refuses a namespace that holds a credential, before the name
+    # is in a file name on this disk (issue #758). The hooks do the same.
+    try:
+        from capture_quality import remote_namespace_refused
+        refused = ("namespace_secret_like"
+                   if remote_namespace_refused(namespace) else "")
+    except Exception:
+        refused = "namespace_check_unavailable"
+    if refused:
+        print("[zmem] queue-add: %s: the note was not queued" % refused,
+              file=sys.stderr)
+        return 2
     try:
         import correction_queue as _cq
         # Reviewer PRR-002 (PR #295 feedback, critic-confirmed): make_item

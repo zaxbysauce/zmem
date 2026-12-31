@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import unicodedata
 
+from redaction import mask_namespace
 from storelib import readonly
 from storelib.entity import split_tag_tokens
 from storelib.schema import _parse_iso_to_epoch
@@ -91,7 +92,7 @@ def writes_by_tag(conn: sqlite3.Connection, tag: str, since: datetime) -> list[d
             state = "expired"
         rows.append({
             "id": row["id"],
-            "namespace": row["namespace"],
+            "namespace": mask_namespace(row["namespace"]),
             "taint": row["taint"],
             "tainted": row["taint"] != "trusted_internal",
             "state": state,
