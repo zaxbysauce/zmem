@@ -111,9 +111,12 @@ def test_text_of_another_backup_searches_the_one_without_the_row():
         assert "store-1.sqlite holds" in result.stderr, result.stderr
     with purge_store() as box:
         target = _half_scrubbed(box, dirty=False)
-        for _ in range(2):  # the second run has no text left
-            result = box.purge(target, extra=_backups(box))
-            assert result.returncode == 0, result.stderr
+        result = box.purge(target, extra=_backups(box))
+        assert result.returncode == 0, result.stderr
+        assert "another snapshot" in result.stdout, result.stdout
+        # A borrowed text can be an older one: it is not recorded.
+        _not_verified(box.purge(target, extra=_backups(box)),
+                      "store-1.sqlite")
 
 
 # -- finding 6: a retry has the scope of the first run ----------------------

@@ -1,0 +1,235 @@
+"""Issue #771 review: a run that knows a text searches for it everywhere.
+
+    python tests/test_a12_purge_known_text.py
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import _store_guard  # noqa: F401  (issue #244 isolation guard)
+from _purge_cli_support import holds, purge_store, run_checks
+
+A = "project:a"
+TARGET = "quibbleflux marzipane wording of the target row"
+WORD = "quibbleflux"
+EVIDENCE = "eeeeeeee-0000-4000-8000-000000000002"
+# Longer than a card excerpt (240 bytes) and an evidence excerpt (400 chars).
+LONG = " ".join("zorblat%03dword" % n for n in range(40))
+
+
+def _scrub(box):
+    return ["--scrub-backups", "--out-dir", str(box.backups)]
+
+
+def _forget_evidence(box):
+    for table in ("memory_evidence", "evidence"):
+        box.sql("DELETE FROM %s" % table)
+
+
+def _stamps(box, mid, path=None):
+    return [row[0] for row in box.sql(
+        "SELECT purged_at FROM purged_id WHERE id=?", (mid,), path=path)]
+
+
+def _holds_text(result, name):
+    assert result.returncode == 6, (result.returncode, result.stderr)
+    assert "%s holds" % name in result.stderr, result.stderr
+    assert WORD not in result.stdout + result.stderr, result.stderr
+
+
+def _unproven(result, name):
+    assert result.returncode == 6, (result.returncode, result.stderr)
+    (line,) = [part for part in result.stderr.splitlines()
+               if "FAILED" in part and "NOT verified" in part]
+    assert name in line, line
+    return line
+
+
+# -- a known text is searched in each snapshot ------------------------------
+
+def test_a_recorded_snapshot_is_searched_when_the_text_is_known():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        kept = box.add("an unrelated note")
+        box.backup("store-1.sqlite")  # keeps the row
+        assert box.purge(target).returncode == 0
+        box.share_evidence(EVIDENCE, TARGET, kept)  # the text comes again
+        box.backup("store-2.sqlite")  # copies the record of the clean purge
+        _holds_text(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
+        # The record that the search disproved must not clear the next run.
+        _unproven(box.purge(target, extra=_scrub(box)), "store-2.sqlite")
+
+
+def test_a_backup_from_before_the_row_is_searched():
+    with purge_store() as box:
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, TARGET, kept)
+        box.backup("store-1.sqlite")
+        _forget_evidence(box)
+        target = box.add(TARGET)
+        _holds_text(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+
+
+def test_a_listed_snapshot_is_searched_after_a_restore():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, TARGET, target, kept)
+        box.backup("store-1.sqlite")
+        _forget_evidence(box)
+        saved = box.root / "before.sqlite"
+        shutil.copyfile(box.backup("store-0.sqlite"), saved)
+        (box.backups / "store-0.sqlite").unlink()
+        _holds_text(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+        for suffix in ("-wal", "-shm"):
+            Path(str(box.store) + suffix).unlink(missing_ok=True)
+        shutil.copyfile(saved, box.store)
+        assert target in box.ids()
+        _holds_text(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+
+
+def test_a_word_of_an_unrelated_old_row_is_a_warning():
+    with purge_store() as box:
+        other = box.add("marzipane belongs to another note")
+        box.backup("store-1.sqlite")
+        box.sql("DELETE FROM memory WHERE id=?", (other,))
+        target = box.add(TARGET)
+        result = box.purge(target, extra=_scrub(box))
+        assert result.returncode == 0, result.stderr
+        assert "WARNING" in result.stdout, result.stdout
+
+
+# -- what may be recorded ----------------------------------------------------
+
+def test_a_run_that_warns_leaves_no_record():
+    with purge_store() as box:
+        target = box.add(TARGET)
+        box.add("a kept note that also says quibbleflux")
+        snapshot = box.backup("store-1.sqlite")
+        result = box.purge(target, extra=_scrub(box))
+        assert result.returncode == 0, result.stderr
+        assert "still quotes" in result.stdout, result.stdout
+        for path in (box.store, snapshot):
+            assert "verified" not in _stamps(box, target, path)[0]
+        _unproven(box.purge(target, extra=_scrub(box)), "store-1.sqlite")
+
+
+def test_a_cut_excerpt_does_not_hide_the_words_of_its_memory():
+    with purge_store() as box:
+        target = box.add(LONG)
+        kept = box.add("an unrelated note")
+        box.share_evidence(EVIDENCE, LONG[:400], target, kept)
+        result = box.purge(target)
+        assert result.returncode == 5, (result.returncode, result.stdout)
+        assert "zorblat" not in result.stderr, result.stderr
+
+
+# -- only a real derived summary is deleted ----------------------------------
+
+def test_a_member_that_is_the_summary_is_not_deleted():
+    with purge_store() as box:
+        member = box.add(TARGET, ns=A)
+        other = box.add("gribblenock digest that says quibbleflux", ns=A)
+        box.sql("INSERT INTO episode (id, namespace, started_at, "
+                "summary_memory_id) VALUES ('ep', ?, 'x', ?)", (A, other))
+        for mid in (member, other):
+            box.sql("INSERT INTO episode_memory (episode_id, memory_id) "
+                    "VALUES ('ep', ?)", (mid,))
+        box.share_evidence(EVIDENCE, "the source of the digest", other)
+        result = box.purge(member)
+        assert result.returncode == 0, result.stderr
+        assert box.ids() == {other}
+        assert box.sql("SELECT id FROM evidence") == [(EVIDENCE,)]
+        assert box.sql("SELECT summary_memory_id FROM episode") == [(other,)]
+
+
+# -- entity cards ------------------------------------------------------------
+
+def _card(box, mid, text):
+    """A compact card that cites ``mid``, as a row of its own."""
+    card = box.add("placeholder for a card")
+    content = "\n".join([
+        "Card: compact v1 card_bytes=2048 excerpt_bytes=240",
+        "Entity: Widget", "Kind: tool", "Aliases: ", "Citations: 1 of 1",
+        "Mentions:",
+        "- cite=%s@0123456789abcdef score=0.900000 "
+        "last_seen=2026-09-10T00:00:00Z text=%s\u2026" % (mid, text[:236]),
+        "Last seen: 2026-09-10T00:00:00Z",
+        "Expand: entity-card expand 12345678-1234-4234-8234-123456789012",
+    ]) + "\n"
+    box.sql("UPDATE memory SET type='entity_card', content=?, content_norm=? "
+            "WHERE id=?", (content, content.lower(), card))
+    return card
+
+
+def test_a_card_does_not_hide_the_words_of_the_memory_it_cites():
+    with purge_store() as box:
+        target = box.add(LONG)
+        card = _card(box, target, LONG)
+        result = box.purge(target)
+        assert result.returncode == 5, (result.returncode, result.stdout)
+        assert "purge --id %s" % card in result.stderr, result.stderr
+        assert "zorblat" not in result.stderr, result.stderr
+        # The remedy of the message must work.
+        remedy = box.purge(card)
+        assert remedy.returncode == 0, remedy.stderr
+        assert not holds(box.store, "zorblat")
+
+
+def test_the_memory_and_its_card_in_one_command():
+    with purge_store() as box:
+        target = box.add(LONG)
+        card = _card(box, target, LONG)
+        snapshot = box.backup("store-1.sqlite")
+        result = box.purge(target, card, extra=_scrub(box))
+        assert result.returncode == 0, result.stderr
+        assert not holds(box.store, "zorblat")
+        assert not holds(snapshot, "zorblat")
+
+
+# -- what a retry says -------------------------------------------------------
+
+def _dirty_live(box):
+    target = box.add(TARGET)
+    kept = box.add("an unrelated note")
+    box.share_evidence(EVIDENCE, TARGET, target, kept)
+    first = box.purge(target)
+    assert first.returncode == 5, (first.returncode, first.stderr)
+    return target
+
+
+def test_a_live_retry_without_a_record_warns():
+    with purge_store() as box:
+        target = _dirty_live(box)
+        result = box.purge(target)
+        assert result.returncode == 0, result.stderr
+        assert "WARNING" in result.stdout and target in result.stdout
+        report = json.loads(box.purge(target, extra=["--json"]).stdout)
+        assert report["retry_ids_without_record"] == [target], report
+        fresh = box.add("gribblenock snorkelwump other row")
+        report = json.loads(
+            box.purge(fresh, target, extra=["--json"]).stdout)
+        assert report["retry_ids_without_record"] == [target], report
+    with purge_store() as box:
+        target = box.add(TARGET)
+        assert box.purge(target).returncode == 0
+        report = json.loads(box.purge(target, extra=["--json"]).stdout)
+        assert report["retry_ids_without_record"] == [], report
+
+
+def test_not_verified_does_not_promise_that_a_new_run_helps():
+    with purge_store() as box:
+        target = _dirty_live(box)
+        for name in ("store-1.sqlite", "store-2.sqlite"):
+            old = box.backup(name)
+            result = box.purge(target, extra=_scrub(box))
+            line = _unproven(result, name)
+            assert "new backup" in line, line
+            assert "run the same command again" not in result.stderr
+            old.unlink()
+
+
+if __name__ == "__main__":
+    run_checks(globals())
