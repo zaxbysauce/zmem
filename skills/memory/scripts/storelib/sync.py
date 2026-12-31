@@ -29,7 +29,7 @@ from storelib.schema import ALLOWED_SIGNALS, ALLOWED_TYPES, ALLOWED_TAINTS, GLOB
 from storelib.state_expiry import validate_inject_until
 from storelib.write import _DURABLE_KEEPER_FILTER, _SQLiteAddTransaction
 from storelib.prepared_embedding import StalePreparedEmbedding, VectorPreparationUnavailable, prepare_embedding
-from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _merge_on_dedup, _merge_tag_strings, fit_tags, report_left_out_tags, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
+from storelib.write import CapturePolicyRefusal, QUARANTINE_REASONS, REASON_UNREDACTABLE_SECRET, _GLOBAL_NEAR_MISS_STEMS, _normalize_capture_mode, apply_capture_policy, quarantine_import_row, _default_taint_for_signal, _detect_duplicate, _global_near_miss_key, _has_prompt_injection_risk, _merge_on_dedup, _merge_tag_strings, fit_tags, keep_safety_tags, report_left_out_tags, _warn_degraded_embeddings_once, supersede_memory, redact_text, warn_reserved_source_ref, KNOWLEDGE_SOURCE_REF_PREFIX, _has_knowledge_prefix
 # PR1 (knowledge companion): the ingest-side demotion of imported pointer
 # payloads. storelib.knowledge imports storelib.write only, so this import
 # introduces no cycle.
@@ -1826,10 +1826,13 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                     local_rev = local["state_rev"] or 0
                     if incoming_rev > local_rev:
                         local_tags = local["tags"] or ""
+                        # Only the tags come from the file. The stored content
+                        # and source_ref are not written, so they cannot refuse
+                        # the merge, and the sender's capture identity stands.
                         try:
                             _, _, incoming_tags, merge_warnings = apply_capture_policy(
                                 content="", source_ref="", tags=tags or "",
-                                capture_mode=capture_mode)
+                                capture_mode=capture_mode, derive_identity=False)
                         except CapturePolicyRefusal as exc:
                             if started_tx and conn.in_transaction:
                                 conn.rollback()
@@ -1839,6 +1842,14 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                         for warning in merge_warnings:
                             print(f"[zmem] ingest-jsonl: capture policy: {warning['message']}",
                                   file=sys.stderr)
+                        # Issue #766: the sender can lack a safety marker that
+                        # applies here (an older detector, a removed tag). The
+                        # skill gate reads only the tag, so it must stay.
+                        incoming_tags = keep_safety_tags(incoming_tags, local_tags)
+                        if _has_prompt_injection_risk(
+                                local["content"], local["source_ref"], incoming_tags):
+                            incoming_tags = keep_safety_tags(
+                                incoming_tags, "prompt-injection-risk")
                         incoming_tags, left_out = fit_tags(incoming_tags)
                         report_left_out_tags(left_out, mid)
                         values = (

@@ -662,6 +662,50 @@ def test_reconcile_all_continues_past_a_bad_row():
         assert not store.conn.in_transaction
 
 
+def test_a_target_id_that_cannot_be_stored_rejects_only_its_own_op():
+    for kind in MUTATIONS:
+        for key in ("id_or_dep", "id"):
+            with _store() as store:
+                _memory(store.conn, store.root, "other", "an unrelated note", False)
+                store.conn.commit()
+                bad = _op(kind)
+                del bad["args"]["id_or_dep"]
+                bad["args"][key] = "\ud800"
+                refused, sibling = _apply(store, bad, _op("supersede", "other"))
+                assert (refused["op_id"], refused["status"], refused["error"]) == (
+                    bad["op_id"], "rejected", "bad_op"), (kind, key, refused)
+                assert sibling["status"] == "committed", (kind, key, sibling)
+                assert _is_superseded(store, "other")
+
+
+def test_an_op_id_that_cannot_be_stored_rejects_only_its_own_op():
+    for bad in (_fold_op(), *(_op(kind) for kind in MUTATIONS)):
+        with _store() as store:
+            _memory(store.conn, store.root, "other", "an unrelated note", False)
+            store.conn.commit()
+            bad["op_id"] = "\ud800"
+            refused, sibling = _apply(store, bad, _op("supersede", "other"))
+            assert (refused["op_id"], refused["status"], refused["error"]) == (
+                "\ud800", "rejected", "bad_op"), refused
+            assert sibling["status"] == "committed", sibling
+            assert not _is_superseded(store)
+
+
+def test_no_other_text_of_an_op_stops_the_batch():
+    fields = ("namespace", "type", "content", "tags", "signal", "source_ref",
+              "capture_mode", "expiry_class", "inject_until", "reason")
+    for kind in ("add", "capture", *MUTATIONS):
+        for field in (*fields, "depends_on"):
+            with _store() as store:
+                _memory(store.conn, store.root, "other", "an unrelated note", False)
+                store.conn.commit()
+                op = {**_fold_op(), "op": kind} if kind in ("add", "capture") else _op(kind)
+                (op if field == "depends_on" else op["args"])[field] = "\ud800"
+                receipt, sibling = _apply(store, op, _op("supersede", "other"))
+                assert receipt["op_id"] == op["op_id"], (kind, field, receipt)
+                assert sibling["status"] == "committed", (kind, field, sibling)
+
+
 if __name__ == "__main__":
     for _name, _test in list(globals().items()):
         if _name.startswith("test_") and callable(_test):

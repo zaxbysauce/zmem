@@ -41,7 +41,8 @@ Invariants (these are load-bearing; do not "simplify" them away):
   store. Every organize output fits existing columns, including ``merged_from``
   (summary member ids) and ``source_ref`` ("organize:<topic>").
 - Summaries are REAL rows so they are FTS/entity/recall-searchable: type=fact,
-  tags exactly "summary,topic", signal=none, confidence=SUMMARY_CONFIDENCE
+  tags exactly "summary,topic" (plus a safety marker of the capture policy,
+  when the text has one), signal=none, confidence=SUMMARY_CONFIDENCE
   (0.5 — the concrete floor fallback reads are recallable and the default
   recency floor 0.5). ``merged_from`` carries the member id list (the same
   string doubles as the topic's stable identity for the idempotent lookup).
@@ -132,6 +133,7 @@ from storelib.write import (
     _clear_occurrence,
     _update_fold_threshold,
     add_memory,
+    keep_safety_tags,
     prepare_add_embedding,
     prepare_update_embedding,
     supersede_memory,
@@ -332,6 +334,17 @@ def _build_bullets(members: list[str], rows_by_id: dict) -> str:
         out.append(b)
         total += len(b)
     return "".join(out)
+
+
+def _pin_summary(conn, mid, topic_key):
+    """Give a summary its exact tags and its provenance.
+
+    The capture policy can add tags to the row. Only its safety markers stay:
+    the skill gate reads the tag, not the text (issue #766).
+    """
+    stored = conn.execute("SELECT tags FROM memory WHERE id=?", (mid,)).fetchone()["tags"]
+    conn.execute("UPDATE memory SET tags=?, merged_from=? WHERE id=?",
+                 (keep_safety_tags(SUMMARY_TAGS, stored), topic_key, mid))
 
 
 def _find_topic_summary(conn, source_ref, topic_key):
@@ -1229,13 +1242,10 @@ def organize(
                         link_attr_propagate=False, _prepared_embedding=prepared,
                     )
                     if created_new:
-                        # Pin the 7.3 EXACT-tags contract back (capture policy may
-                        # have appended a marker), restore provenance, and retire
-                        # any stale overlapping lineage (F-002 residual guard).
-                        conn.execute(
-                            "UPDATE memory SET tags=?, merged_from=? WHERE id=?",
-                            (SUMMARY_TAGS, topic_key, result_id),
-                        )
+                        # Pin the 7.3 EXACT-tags contract back, restore
+                        # provenance, and retire any stale overlapping lineage
+                        # (F-002 residual guard).
+                        _pin_summary(conn, result_id, topic_key)
                         _supersede_stale_summaries(conn, topic_key, result_id)
                         sm["updated"] += 1
                         print(f"[zmem] organize: summary {result_id[:8]} updated for "
@@ -1273,10 +1283,7 @@ def organize(
                         "SELECT content FROM memory WHERE id=?", (new_id,)
                     ).fetchone()
                     if row and row["content"] == bullets:
-                        conn.execute(
-                            "UPDATE memory SET tags=?, merged_from=? WHERE id=?",
-                            (SUMMARY_TAGS, topic_key, new_id),
-                        )
+                        _pin_summary(conn, new_id, topic_key)
                         _supersede_stale_summaries(conn, topic_key, new_id)
                         sm["created"] += 1
                         print(f"[zmem] organize: summary {new_id[:8]} created for "

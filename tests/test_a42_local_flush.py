@@ -283,6 +283,97 @@ class PartialFailureTest(LocalFlushBase):
                          "be marked before the failure")
 
 
+class UnstorableTextTest(LocalFlushBase):
+    """Issue #768: an op that SQLite cannot store becomes terminal, and the
+    chunks after it are flushed."""
+
+    def _flush_in_chunks_of_two(self):
+        from storelib import cli as cli_mod
+        out = io.StringIO()
+        with (redirect_stdout(out), redirect_stderr(io.StringIO()),
+              mock.patch.object(self.opqueue, "FLUSH_CHUNK", 2)):
+            rc = cli_mod._cmd_ops_flush(None, mock.Mock(local=True))
+        return rc, json.loads(out.getvalue())
+
+    def _check(self, bad_op_id, tag):
+        rc, out = self._flush_in_chunks_of_two()
+        self.assertEqual(self._pending_ids(), [], out)
+        self.assertEqual((rc, out["ok"], out["count"]), (0, True, 4), out)
+        entries = {e["op_id"]: e for e in self.opqueue._read_entries(
+            self.opqueue.queue_path("local", self.env))}
+        refused = entries.pop(bad_op_id)
+        self.assertEqual(refused["status"], "rejected")
+        self.assertEqual(refused["receipt"]["error"], "bad_op")
+        self.assertEqual({e["status"] for e in entries.values()}, {"committed"})
+        self.assertEqual(self._store_rows(tag), 3)
+
+    def test_unstorable_target_does_not_block_later_chunks(self):
+        bad = self.opqueue.enqueue(
+            "local", "supersede", {"id_or_dep": "\ud800", "reason": "probe"},
+            env=self.env)
+        self._enqueue(3, tag="a42 target")
+        self._check(bad["op_id"], "a42 target")
+
+    def test_unstorable_op_id_does_not_block_later_chunks(self):
+        first = self._enqueue(4, tag="a42 op-id")[0]
+        path = self.opqueue.queue_path("local", self.env)
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            json.dumps(first), json.dumps("\ud800")), encoding="utf-8")
+        self._check("\ud800", "a42 op-id")
+
+    def test_ops_enqueue_refuses_unstorable_text(self):
+        for args_json in ('{"id_or_dep": "\\ud800", "reason": "probe"}',
+                          '{"id_or_dep": "x", "reason": "a \\ud83d cut"}',
+                          '{"id_or_dep": "x", "confidence": NaN}'):
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", str(STORE_PY), "ops-enqueue",
+                 "--op", "supersede", "--args", args_json, "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+                cwd=str(SCRIPTS_DIR), timeout=120, env=self.env)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), args_json)
+            self.assertIn("nothing was queued", r.stderr)
+            self.assertEqual(self._pending_ids(), [])
+
+
+class TwoStoresOneDataFolderTest(LocalFlushBase):
+    """Issue #765: a queued write reaches only the store it was queued for."""
+
+    def _use(self, name):
+        os.environ["ZMEM_STORE"] = os.path.join(self._tmp, name, name + ".sqlite")
+        os.makedirs(os.path.dirname(os.environ["ZMEM_STORE"]), exist_ok=True)
+        self.env = dict(os.environ)
+
+    def test_a_flush_leaves_the_write_of_the_other_store(self):
+        self._use("a")
+        ids = self._enqueue(1)
+        self._use("b")
+        r = self._flush_cli()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1])["count"], 0)
+        if os.path.exists(os.environ["ZMEM_STORE"]):
+            self.assertEqual(self._store_rows("a42"), 0)
+        self._use("a")
+        self.assertEqual(self._pending_ids(), ids)
+        r = self._flush_cli()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertEqual(self._store_rows("a42"), 1)
+
+    def test_doctor_reports_the_earlier_queue_folders(self):
+        import doctor
+        self._use("a")
+        for folder in (os.path.join(self._tmp, "a", "queue"),
+                       os.path.join(self._tmp, "queue")):
+            os.makedirs(folder)
+            row = Path(folder) / "ops-local.jsonl"
+            row.write_text('{"op_id": "old", "status": "pending"}\n',
+                           encoding="utf-8")
+            report = doctor._check_fleet_op_queue(Path(os.environ["ZMEM_STORE"]))
+            self.assertEqual(report["status"], "warn", report)
+            self.assertEqual(report["details"]["legacy_queue_paths"],
+                             [str(Path(folder).resolve())])
+            row.unlink()
+
+
 class OneBatchTest(LocalFlushBase):
     """AC11 (issue #705, PRESERVING): 256 writes or fewer behave exactly as
     before (GREEN at base and at head)."""
@@ -316,6 +407,14 @@ def _run_one(case, name):
     result = runner.run(suite)
     for _test, text in (result.failures + result.errors):
         raise AssertionError(text)
+
+def test_unstorable_target_does_not_block_later_chunks():
+    _run_one(UnstorableTextTest,
+             "test_unstorable_target_does_not_block_later_chunks")
+
+def test_a_flush_leaves_the_write_of_the_other_store():
+    _run_one(TwoStoresOneDataFolderTest,
+             "test_a_flush_leaves_the_write_of_the_other_store")
 
 def test_one_batch():
     _run_one(OneBatchTest, "test_one_batch")

@@ -92,6 +92,10 @@ class DoctorPathProbesTest(unittest.TestCase):
             else:
                 os.environ["CLAUDE_CONFIG_DIR"] = _prior_config_dir
         self.addCleanup(_restore_config_dir)
+        _prior_codex_home = os.environ.pop("CODEX_HOME", None)
+        if _prior_codex_home is not None:
+            self.addCleanup(os.environ.__setitem__, "CODEX_HOME",
+                            _prior_codex_home)
         self.base = self.tmp / "healthy-release"
         for rel in drift.load_manifest(REPO_ROOT)["files"]:
             src = REPO_ROOT.joinpath(*Path(rel).parts)

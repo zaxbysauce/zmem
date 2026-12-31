@@ -665,7 +665,8 @@ def test_cleanup_training_staging_through_build_report():
         # In-process build_report follows CLAUDE_CONFIG_DIR (#392); an
         # empty value means the default root, and the patch restores it.
         from unittest import mock
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}):
+        with mock.patch.dict(os.environ,
+                             {"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""}):
             report = doctor.build_report(
                 project, repo_root,
                 training_output=str(out_parent / "export-out"),

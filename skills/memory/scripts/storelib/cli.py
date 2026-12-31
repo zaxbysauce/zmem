@@ -777,7 +777,9 @@ def _cmd_apply_ops(conn, args) -> int:
                                   default_principal=default_principal)
 
     if args.json:
-        _sys.stdout.write(_json.dumps(result, ensure_ascii=False) + "\n")
+        # ASCII only: main() replaces what UTF-8 cannot hold, and a receipt
+        # with a changed op_id settles no queued op (issue #768).
+        _sys.stdout.write(_json.dumps(result) + "\n")
     else:
         for receipt in result["receipts"]:
             _sys.stderr.write(
@@ -1233,6 +1235,9 @@ def _cmd_ops_enqueue(args) -> int:
         op_args = _json.loads(args.args_json)
         if not isinstance(op_args, dict):
             raise ValueError("--args must be a JSON object")
+        if not _opqueue.deliverable(op_args):
+            raise ValueError("--args holds a lone surrogate or a number that "
+                             "is not finite; nothing was queued")
     except ValueError as exc:
         print("[zmem] ops-enqueue: %s" % exc, file=sys.stderr)
         return 2
@@ -6204,7 +6209,9 @@ def main():
                         help="append candidates to the PR-2 review queue "
                              "(source=history-mine; resolves the store namespace "
                              "from the current project's git origin, so it may "
-                             "spawn one short `git` subprocess)")
+                             "spawn one short `git` subprocess). With the default "
+                             "--source, one run at a time: exit 75 means that "
+                             "another run is in progress and nothing was offered")
     p_mine.add_argument("--source",
                         choices=["claude", "codex", "hermes", "deepseek",
                                  "opencode"],
