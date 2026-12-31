@@ -10,6 +10,9 @@ from storelib import subject, write
 from storelib.scoped_add import neighbor_tags, plan_add
 
 _GRAPH_PAYLOAD_BYTES = 8 * 1024 * 1024
+# An add can link to 5,000 rows, and finish_add_v1 refuses a response of more
+# than 65,536 bytes. So only the first rows that lose tags get their own warning.
+_NAMED_TAG_LOSSES = 8
 
 
 class CaptureValidationError(ValueError):
@@ -33,7 +36,7 @@ def _add_replay(receipt, include_outcome):
     # Keep the default receipt identical to what the database stored.
     if include_outcome and receipt.get("status") == "committed":
         response = receipt.get("response")
-        if isinstance(response, dict) and response.get("add_outcome_version") == 1:
+        if isinstance(response, dict) and response.get("add_outcome_version") in (1, 2):
             return {**receipt, "response": {**response, "write_outcome": "replayed"}}
     return receipt
 
@@ -154,6 +157,7 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
         sets = [_entity_set(mid, content, tags, namespace)]
         graph_bytes = len(json.dumps(sets[0]).encode())
         propagated = subject.without_derived_capture_tags(tags).strip()
+        tag_losses = []
         for neighbor in plan["neighbors"]:
             other = neighbor["id"]
             pairs.append({"other_id": other, "relation": neighbor["relation"], "score": neighbor["score"]})
@@ -164,7 +168,9 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                 candidate = page[0]
                 fields = candidate["projection"]
                 base = {"tags": fields.get("tags") or "", "type": fields.get("type", "fact")}
-                merged = neighbor_tags(tags, type_, base)
+                merged, left_out = neighbor_tags(tags, type_, base)
+                if left_out:
+                    tag_losses.append((left_out, other))
                 if merged != base["tags"]:
                     changed = {"id": other, "tags": merged}
                     entities = _entity_set(other, candidate["content"], merged, namespace)
@@ -173,6 +179,14 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
                         raise ValueError("PostgreSQL add graph payload is too large")
                     changes.append(changed)
                     sets.append(entities)
+        warnings.extend(write.tags_truncated_warning(*loss)
+                        for loss in tag_losses[:_NAMED_TAG_LOSSES])
+        unnamed = tag_losses[_NAMED_TAG_LOSSES:]
+        if unnamed:
+            total = sum(left_out for left_out, _ in unnamed)
+            warnings.append({
+                **write.tags_truncated_warning(total),
+                "message": f"{total} tag(s) of {len(unnamed)} more linked memories were left out"})
         write._conditional_opposition_notice(content, warnings, lambda: reversed(notices))
         write._phrasing_advisory(type_, content, warnings)
         if embedding is None:
@@ -183,7 +197,16 @@ def write_add(authority, conn, deadline, principal, namespace, instance, operati
     if include_outcome:
         from storelib.add_outcome import describe_add
 
-        response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"]))
+        spelling = {}
+        sent = request.get("inspect_spelling")
+        if sent is not None:  # an older storelib still serves plain outcomes
+            from storelib.add_outcome import content_digest
+
+            spelling["spelling_differs"] = (
+                plan["keeper"] is not None
+                and content_digest(plan["keeper"]["content"]) != sent)
+        response.update(describe_add(deduped=outcome == "deduped", exact=plan["exact"],
+                                     **spelling))
     if warnings:
         response["warnings"] = warnings
     return authority._fetch_json(conn, deadline,

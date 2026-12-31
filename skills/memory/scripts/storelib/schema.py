@@ -135,7 +135,8 @@ def _resolve_skills_dirs() -> list[Path]:
     """Resolve the skills dirs promotion writes into. Delegates to host.py's
     box-wide default (issue #66: ~/.codex/skills, ~/.claude/skills,
     ~/.zcode/skills, and ~/.config/opencode/skills, overridable via
-    ZMEM_SKILLS_DIRS). Falls back to the same four-dir list inline if
+    ZMEM_SKILLS_DIRS, plus a relocated CLAUDE_CONFIG_DIR's `skills`).
+    Falls back to the same list inline if
     host.py could not be imported at all."""
     if _host is not None:
         return _host.resolve_skills_dirs()
@@ -144,12 +145,30 @@ def _resolve_skills_dirs() -> list[Path]:
     if explicit:
         return [Path(p).expanduser() for p in explicit.split(os.pathsep) if p.strip()]
     home = Path(os.path.expanduser("~"))
-    return [
+    dirs = [
         home / ".codex" / "skills",
         home / ".claude" / "skills",
         home / ".zcode" / "skills",
         home / ".config" / "opencode" / "skills",
     ]
+    # host.py's union rule for a relocated Claude Code.
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if configured:
+        try:
+            root = Path(os.path.abspath(str(Path(configured).expanduser())))
+        except RuntimeError:
+            return dirs
+        skills = root / "skills"
+        default = home / ".claude"
+        try:
+            same = os.path.samefile(root, default)
+        except OSError:
+            same = False  # no default directory to be the same as
+        listed = {os.path.abspath(str(d)).lower() for d in dirs}
+        # os.path.isdir answers False for a path it cannot inspect.
+        if os.path.isdir(root) and not same and str(skills).lower() not in listed:
+            dirs.insert(2, skills)
+    return dirs
 
 STORE_PATH = _resolve_store_path()
 

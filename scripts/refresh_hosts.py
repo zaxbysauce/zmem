@@ -5,7 +5,8 @@ The updater deliberately has no host-specific installer side effects.  It
 validates one release checkout, builds all destination bytes in temporary
 files, and then replaces every requested destination as one rollback-capable
 transaction.  The only public command-line switches are the four documented
-below; ``Path.home()`` is the sole source of the operator home.
+below; ``Path.home()`` is the sole source of the operator home.  The Claude
+Code cache and registry follow ``CLAUDE_CONFIG_DIR`` when it is set.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ if str(DRIFT_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(DRIFT_SCRIPTS))
 
 import drift  # noqa: E402
+import host as zmem_host  # noqa: E402
 import release_gate  # noqa: E402
 import host_registry  # noqa: E402
 
@@ -569,17 +571,47 @@ def _validate_checkout(checkout: Path) -> tuple[str, str, dict[str, str], list[t
     return version, commit_sha, expected_hashes, mirror
 
 
-def _adapter_paths(home: Path, host: str, version: str) -> tuple[Path, Path | None, list[Path]]:
+def _claude_override_root(home: Path) -> Path | None:
+    """The relocated Claude Code root named by CLAUDE_CONFIG_DIR, or None for
+    the default layout under ``home``.
+
+    It gets the checks ``home`` gets: no parent traversal and no symlink on the
+    spelled path, checked before it is resolved.  A missing directory is not an
+    error here: it has no registry, so the refresh fails closed.
+    """
+    root, error = zmem_host.claude_config_dir(home)
+    if error is not None:
+        raise RefreshError(f"CLAUDE_CONFIG_DIR cannot be resolved: {error}")
+    if root == home / ".claude":
+        return None
+    _reject_parent_components(root, "CLAUDE_CONFIG_DIR")
+    _reject_symlink_components(root, "CLAUDE_CONFIG_DIR")
+    return _absolute_path(root, "CLAUDE_CONFIG_DIR").resolve()
+
+
+def _host_path(home: Path, claude_root: Path | None, relative: tuple[str, ...]) -> Path:
+    """Place one HOST_ADAPTERS path: ``.claude`` entries follow the override."""
+    if claude_root is not None and relative[0] == ".claude":
+        return claude_root.joinpath(*relative[1:])
+    return home.joinpath(*relative)
+
+
+def _adapter_paths(
+    home: Path, host: str, version: str, claude_root: Path | None = None
+) -> tuple[Path, Path | None, list[Path]]:
     adapter = HOST_ADAPTERS[host]
-    cache = home.joinpath(*adapter.cache_relative, version)
-    registry = home.joinpath(*adapter.registry_relative) if adapter.registry_relative else None
+    cache = _host_path(home, claude_root, adapter.cache_relative) / version
+    registry = (
+        _host_path(home, claude_root, adapter.registry_relative)
+        if adapter.registry_relative else None
+    )
     marketplace_root = home / ".zcode" / "cli" / "plugins" / "marketplaces" / "zmem"
     marketplaces = [marketplace_root.joinpath(*relative) for relative in adapter.marketplace_sources]
     return cache, registry, marketplaces
 
 
-def _adapter_cache_root(home: Path, host: str) -> Path:
-    return home.joinpath(*HOST_ADAPTERS[host].cache_relative)
+def _adapter_cache_root(home: Path, host: str, claude_root: Path | None = None) -> Path:
+    return _host_path(home, claude_root, HOST_ADAPTERS[host].cache_relative)
 
 
 def _validate_destinations(plans: list[_HostPlan], checkout: Path | None = None) -> None:
@@ -608,6 +640,13 @@ def _validate_destinations(plans: list[_HostPlan], checkout: Path | None = None)
         for marketplace in plan.marketplaces:
             if _lexists(marketplace) and not marketplace.is_file():
                 raise RefreshError(f"marketplace destination is not a regular file: {marketplace}")
+    # The Claude root is operator-chosen, so layouts can nest: a destination
+    # inside a cache directory would be moved away when that cache is swapped.
+    for owner in plans:
+        for plan in plans:
+            for path in (plan.cache, plan.registry, *plan.marketplaces):
+                if path is not None and path != owner.cache and _path_is_within(path, owner.cache):
+                    raise RefreshError(f"destination {path} overlaps cache {owner.cache}")
     if checkout is not None:
         _reject_parent_components(checkout, "checkout")
         for plan in plans:
@@ -702,14 +741,16 @@ def _report_destination_skeleton(
     home: Path,
     hosts: tuple[str, ...],
     version: str | None,
+    claude_root: Path | None = None,
 ) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]]]:
     """Build report collision targets without reading or staging destinations."""
     destinations: list[tuple[str, Path]] = []
     cache_roots: list[tuple[str, Path]] = []
     destinations.append(("refresh lock", home / _REFRESH_LOCK_NAME))
     for host in hosts:
-        cache, registry, marketplaces = _adapter_paths(home, host, version or "unknown")
-        cache_root = _adapter_cache_root(home, host)
+        cache, registry, marketplaces = _adapter_paths(
+            home, host, version or "unknown", claude_root)
+        cache_root = _adapter_cache_root(home, host, claude_root)
         cache_roots.append((f"{host} cache", cache_root))
         if version is not None:
             destinations.append((f"{host} cache", cache))
@@ -730,6 +771,7 @@ def _stage_plan(
     created_dirs: list[Path],
     sweep_stale: bool = False,
     report_path: Path | None = None,
+    claude_root: Path | None = None,
 ) -> tuple[list[_HostPlan], list[_Operation]]:
     plans: list[_HostPlan] = []
     operations: list[_Operation] = []
@@ -739,14 +781,14 @@ def _stage_plan(
     # cache or registry.  In particular, a destination with a symlinked
     # ancestor must fail before any read through that ancestor can occur.
     for host in hosts:
-        cache, registry, marketplaces = _adapter_paths(home, host, version)
+        cache, registry, marketplaces = _adapter_paths(home, host, version, claude_root)
         plans.append(_HostPlan(host, cache, registry, marketplaces, None, expected_digest))
     _validate_destinations(plans, checkout=checkout)
     if sweep_stale:
         # Destinations are validated (no symlinked ancestors) and nothing of
         # this run has been staged yet, so every match is from an earlier run.
         for warning in _sweep_stale_staged_temps(
-            home, hosts, version, report_path
+            home, hosts, version, report_path, claude_root
         ):
             print(f"refresh_hosts: warning: {warning}", file=sys.stderr)
     _ensure_parent_paths(
@@ -1045,6 +1087,7 @@ def _sweep_stale_staged_temps(
     hosts: tuple[str, ...],
     version: str,
     report_path: Path | None = None,
+    claude_root: Path | None = None,
 ) -> list[str]:
     """Remove leftover staged and report temporaries from earlier runs.
 
@@ -1060,7 +1103,8 @@ def _sweep_stale_staged_temps(
     report_temp_pattern: re.Pattern[str] | None = None
     try:
         for host in hosts:
-            cache, registry, marketplaces = _adapter_paths(home, host, version)
+            cache, registry, marketplaces = _adapter_paths(
+                home, host, version, claude_root)
             for destination in (cache, registry, *marketplaces):
                 if destination is not None:
                     parents[os.path.normcase(str(destination.parent))] = destination.parent
@@ -1444,10 +1488,17 @@ def _build_report(
     }
 
 
-def _failed_plans(home: Path, hosts: tuple[str, ...], version: str | None, message: str) -> list[_HostPlan]:
+def _failed_plans(
+    home: Path,
+    hosts: tuple[str, ...],
+    version: str | None,
+    message: str,
+    claude_root: Path | None = None,
+) -> list[_HostPlan]:
     plans: list[_HostPlan] = []
     for host in hosts:
-        cache, registry, marketplaces = _adapter_paths(home, host, version or "unknown")
+        cache, registry, marketplaces = _adapter_paths(
+            home, host, version or "unknown", claude_root)
         plans.append(
             _HostPlan(
                 host,
@@ -1545,9 +1596,13 @@ def _refresh_transaction(
     _reject_parent_components(home, "home")
     _reject_symlink_components(home, "home")
     home = _absolute_path(home)
+    # Resolved once, and only for a Claude refresh: a bad CLAUDE_CONFIG_DIR
+    # must not stop the other hosts.
+    claude_root = _claude_override_root(home) if "claude" in hosts else None
     with _refresh_lock(home):
         return _refresh_transaction_locked(
-            home, checkout, hosts, report_path, dry_run=dry_run
+            home, checkout, hosts, report_path, dry_run=dry_run,
+            claude_root=claude_root,
         )
 
 
@@ -1558,6 +1613,7 @@ def _refresh_transaction_locked(
     report_path: Path | None = None,
     *,
     dry_run: bool,
+    claude_root: Path | None = None,
 ) -> dict[str, Any]:
     home = Path(home)
     home = home.resolve()
@@ -1585,7 +1641,8 @@ def _refresh_transaction_locked(
     cleanup_failures: list[str] = []
     try:
         if report_path is not None:
-            skeleton, skeleton_caches = _report_destination_skeleton(home.resolve(), hosts, None)
+            skeleton, skeleton_caches = _report_destination_skeleton(
+                home.resolve(), hosts, None, claude_root)
             _validate_report_target(report_path, checkout, skeleton, skeleton_caches)
             # Registry/marketplace collisions are now proven absent.  This
             # permits an actionable failure report if checkout validation
@@ -1594,7 +1651,8 @@ def _refresh_transaction_locked(
         version, commit_sha, expected_hashes, mirror = _validate_checkout(checkout)
         if report_path is not None:
             report_preflight_ok = False
-            skeleton, skeleton_caches = _report_destination_skeleton(home.resolve(), hosts, version)
+            skeleton, skeleton_caches = _report_destination_skeleton(
+                home.resolve(), hosts, version, claude_root)
             _validate_report_target(report_path, checkout, skeleton, skeleton_caches)
             report_preflight_ok = True
         plans = []
@@ -1609,6 +1667,7 @@ def _refresh_transaction_locked(
             created_dirs,
             sweep_stale=not dry_run,
             report_path=report_path,
+            claude_root=claude_root,
         )
         if dry_run:
             for plan in plans:
@@ -1716,7 +1775,7 @@ def _refresh_transaction_locked(
                 plan.status = "failed"
                 plan.mismatches.append(failure)
         else:
-            plans = _failed_plans(home.resolve(), hosts, version, failure)
+            plans = _failed_plans(home.resolve(), hosts, version, failure, claude_root)
         rollback_failures: list[str] = []
         if not dry_run and operations:
             rollback_failures = _rollback(operations, created_dirs, retained_backups)

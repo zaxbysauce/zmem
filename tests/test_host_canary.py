@@ -1060,17 +1060,22 @@ class CanaryHelperUnitTest(unittest.TestCase):
                      ".store-open.lock.release.test"):
             (ops / name).touch()
 
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, set(),
+                                                seeded_row="m1"))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0,
+                                                seeded_row="m1"))
         segment = ops / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
         segment.write_text('{"id": "m1", "moment": "session_start"}\n',
                            encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set(),
+                                               seeded_row="m1"))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {segment.name},
+                                                seeded_row="m1"))
         decisions.write_text(
             "[1] zmem-hook status=injected reason=ok ids=['m1'] all=['m1']\n",
             encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {segment.name}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, {segment.name},
+                                               seeded_row="m1"))
 
     def test_content_that_is_not_a_delivery_row_is_not_delivery(self):
         # Implementation review IR-3: a fresh ledger-shaped file with content
@@ -1106,9 +1111,10 @@ class CanaryHelperUnitTest(unittest.TestCase):
             with self.subTest(name=name[-6:]):
                 # An empty baseline: the file is new, so freshness alone
                 # must not carry it.
-                self.assertEqual(mod._holds_delivery(path), expected)
+                self.assertEqual(mod._holds_delivery(path, "m1"), expected)
                 self.assertEqual(
-                    mod._delivery_evidence(data_dir, decisions, 0, {}), expected)
+                    mod._delivery_evidence(data_dir, decisions, 0, {},
+                                           seeded_row="m1"), expected)
                 path.unlink()
 
     def test_hermes_gateway_probe_stops_its_harness_on_every_early_return(self):
@@ -1194,7 +1200,7 @@ class CanaryHelperUnitTest(unittest.TestCase):
             "sessions.jsonl": '{"session_id": "fixture"}\n',
             ring: '{"op": "append"}\n',
             "%s.delivery-ended" % ("a" * 32): "1\n",
-            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "staged"}\n',
+            "%s.ledger.tmp.%s" % ("a" * 32, "d" * 32): '{"id": "m1"}\n',
             "%s.ledger" % ("a" * 32): '{"entries": []}\n',
             "%s.ledger.seg.%s" % ("a" * 32, "e" * 32): "\n",
         }
@@ -1205,7 +1211,8 @@ class CanaryHelperUnitTest(unittest.TestCase):
             encoding="utf-8")
 
         for baseline in (set(), None, {ring}, mod._ops_baseline(ops)):
-            self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, baseline),
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, baseline,
+                                                    seeded_row="m1"),
                              baseline)
 
         # The compacted base ledger is delivery: the JSON object the
@@ -1214,9 +1221,11 @@ class CanaryHelperUnitTest(unittest.TestCase):
         (ops / ledger).write_text(
             '{"entries": [{"id": "m1", "moment": "session_start", "ts": 1, '
             '"text": "x"}]}\n', encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set()))
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, set(),
+                                               seeded_row="m1"))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, seeded_row="m1"))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger},
+                                                seeded_row="m1"))
 
         # Only a decision line written after the baseline counts, and only an
         # injected one: a silent line already in the log is not re-read.
@@ -1227,12 +1236,13 @@ class CanaryHelperUnitTest(unittest.TestCase):
         with decisions.open("a", encoding="utf-8") as handle:
             handle.write("[3] zmem-hook status=injected reason=ok "
                          "ids=['m1', 'm2'] all=['m1', 'm2']\n")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, pre_size, {ledger}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, pre_size, {ledger},
+                                               seeded_row="m1"))
         with decisions.open("a", encoding="utf-8") as handle:
             handle.write("[4] zmem-hook status=silent reason=disabled "
                          "ids=[] all=[]\n")
         self.assertFalse(mod._delivery_evidence(
-            data_dir, decisions, decisions.stat().st_size, {ledger}))
+            data_dir, decisions, decisions.stat().st_size, {ledger}, seeded_row="m1"))
 
     def test_real_ledger_record_is_hermes_delivery_without_a_decision_line(self):
         # Plan-critic PC-27: an automatic Hermes injection writes no decision
@@ -1257,21 +1267,25 @@ class CanaryHelperUnitTest(unittest.TestCase):
         self.assertEqual(baseline, {})
         delivery_ledger.record(str(data_dir), session, [row], "session_start")
         self.assertFalse(decisions.exists())
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, baseline))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, baseline,
+                                               seeded_row=row["id"]))
         ledger = Path(delivery_ledger.ledger_path(str(data_dir), session))
         self.assertTrue(ledger.is_file(), sorted(p.name for p in ops.iterdir()))
-        self.assertTrue(mod._holds_delivery(ledger))
+        self.assertTrue(mod._holds_delivery(ledger, row["id"]))
 
         # Nothing new since a baseline taken now.
         settled = mod._ops_baseline(ops)
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                                seeded_row=row["id"]))
 
         # A reused data dir: the second delivery lands in the same base
         # ledger file, so a name-only baseline would miss it.
         row2 = dict(row, id="22222222-2222-4222-8222-222222222222")
         delivery_ledger.record(str(data_dir), session, [row2], "user_prompt")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger.name}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                               seeded_row=row2["id"]))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, {ledger.name},
+                                                seeded_row=row2["id"]))
 
     def test_same_size_same_time_ledger_rewrite_is_fresh(self):
         # Plan-critic PC-27: compaction rewrites the base ledger in place. A
@@ -1298,14 +1312,16 @@ class CanaryHelperUnitTest(unittest.TestCase):
         os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertEqual((ledger.stat().st_size, ledger.stat().st_mtime_ns),
                          (stat.st_size, stat.st_mtime_ns))
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                               seeded_row="m"))
 
         # Byte-identical content with the same size and time is not a change.
         settled = mod._ops_baseline(ops)
         ledger.write_text(delivered, encoding="utf-8")
         os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertEqual(ledger.stat().st_mtime_ns, stat.st_mtime_ns)
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                                seeded_row="m"))
 
         # Plan-critic PC-27, round 15: a ledger larger than a digest prefix
         # whose change lands only in the tail. Padding of one mebibyte and a
@@ -1322,7 +1338,8 @@ class CanaryHelperUnitTest(unittest.TestCase):
         os.utime(ledger, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertEqual(ledger.stat().st_size, big_stat.st_size)
         self.assertEqual(ledger.stat().st_mtime_ns, big_stat.st_mtime_ns)
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                               seeded_row="22222222"))
 
     def test_unreadable_current_identity_is_never_fresh(self):
         # Plan-critic PC-29, round 15: a valid baseline, no delivery, and a
@@ -1336,15 +1353,17 @@ class CanaryHelperUnitTest(unittest.TestCase):
         decisions = data_dir / "zmem-decisions.log"
         ledger.write_text('{"entries": [{"id": "m1"}]}\n', encoding="utf-8")
         settled = mod._ops_baseline(ops)
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                                seeded_row="m1"))
 
         real_identity = mod._ops_identity
         with unittest.mock.patch.object(
                 mod, "_ops_identity", return_value=None):
             self.assertIsNone(mod._ops_identity(ledger, ledger.stat()))
-            self.assertTrue(mod._holds_delivery(ledger))
+            self.assertTrue(mod._holds_delivery(ledger, "m1"))
             self.assertFalse(
-                mod._delivery_evidence(data_dir, decisions, 0, settled))
+                mod._delivery_evidence(data_dir, decisions, 0, settled,
+                                       seeded_row="m1"))
         self.assertEqual(mod._ops_identity, real_identity)
 
     def test_unknown_decision_baseline_hides_old_injection_lines(self):
@@ -1366,20 +1385,24 @@ class CanaryHelperUnitTest(unittest.TestCase):
 
         with unittest.mock.patch.object(mod.Path, "stat", refused):
             self.assertIsNone(mod._decision_baseline(decisions))
-            self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+            self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {},
+                                                    seeded_row="old"))
         self.assertEqual(mod._decision_baseline(decisions), size)
-        self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {}))
+        self.assertFalse(mod._delivery_evidence(data_dir, decisions, None, {},
+                                                seeded_row="old"))
 
         # A known baseline reads only what was appended, and the ledger arm
         # gives independent evidence when the decision baseline is unknown.
         with decisions.open("a", encoding="utf-8") as handle:
             handle.write("[2] zmem-hook status=injected reason=ok "
                          "ids=['new'] all=['new']\n")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, size, {}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, size, {},
+                                               seeded_row="new"))
         segment = data_dir / "ops" / ("%s.ledger.seg.%s" % ("a" * 32, "b" * 32))
         segment.parent.mkdir(parents=True)
         segment.write_text('{"id": "m1"}\n', encoding="utf-8")
-        self.assertTrue(mod._delivery_evidence(data_dir, decisions, None, {}))
+        self.assertTrue(mod._delivery_evidence(data_dir, decisions, None, {},
+                                               seeded_row="m1"))
 
     def test_incomplete_baseline_never_proves_delivery(self):
         # Plan-critic PC-29: a baseline that could not be captured must not
@@ -1396,12 +1419,12 @@ class CanaryHelperUnitTest(unittest.TestCase):
         # A failed listing: the ledger arm is withheld even though a ledger
         # holds rows; a fresh injected decision line still carries it.
         self.assertFalse(mod._delivery_evidence(
-            data_dir, decisions, 0, mod._BASELINE_UNKNOWN))
+            data_dir, decisions, 0, mod._BASELINE_UNKNOWN, seeded_row="m1"))
         decisions.write_text(
             "[1] zmem-hook status=injected reason=ok ids=['m1'] all=['m1']\n",
             encoding="utf-8")
         self.assertTrue(mod._delivery_evidence(
-            data_dir, decisions, 0, mod._BASELINE_UNKNOWN))
+            data_dir, decisions, 0, mod._BASELINE_UNKNOWN, seeded_row="m1"))
 
         # The listing itself failing is reported as unknown, not as empty.
         unreadable_ops = data_dir / "unreadable"
@@ -1425,7 +1448,7 @@ class CanaryHelperUnitTest(unittest.TestCase):
         self.assertEqual(sorted(partial), sorted(["x", segment.name]))
         self.assertTrue(all(value is None for value in partial.values()))
         self.assertFalse(mod._delivery_evidence(
-            data_dir, decisions, decisions.stat().st_size, partial))
+            data_dir, decisions, decisions.stat().st_size, partial, seeded_row="m1"))
 
     def test_hermes_lane_passes_on_a_real_provider_delivery(self):
         # Plan-critic PC-28: the lane must be able to deliver. A stand-in
@@ -1493,9 +1516,17 @@ class CanaryHelperUnitTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, b"", b"")
 
         data_dir = self._data_dir("hermes-real-delivery")
-        provider_lane = mod.run_hermes_lane(
-            "hermes-provider-mode", root, data_dir / "prov", "cdf4c76", None,
-            command_runner=stand_in)
+        seeded = []
+        real_seed = mod.seed_row
+
+        def capture_seed(*args, **kwargs):
+            seeded.append(real_seed(*args, **kwargs))
+            return seeded[-1]
+
+        with unittest.mock.patch.object(mod, "seed_row", capture_seed):
+            provider_lane = mod.run_hermes_lane(
+                "hermes-provider-mode", root, data_dir / "prov", "cdf4c76",
+                None, command_runner=stand_in)
         self.assertEqual(provider_lane["verdict"], "pass", provider_lane)
         self.assertEqual(provider_lane["reason"], "hermes-delivery-verified")
         # The seed's own store writes are baseline, not probe writes.
@@ -1507,7 +1538,7 @@ class CanaryHelperUnitTest(unittest.TestCase):
         # An automatic provider injection writes no decision line: the
         # evidence is a delivery ledger holding the seeded row.
         ops = data_dir / "prov" / "ops"
-        self.assertTrue(any(mod._holds_delivery(path) for path in ops.iterdir()),
+        self.assertTrue(any(mod._holds_delivery(path, seeded[0]) for path in ops.iterdir()),
                         sorted(path.name for path in ops.iterdir()))
 
         # Control: the same delivery path with the exec-form kill switch the
@@ -1795,6 +1826,10 @@ class CanaryHelperUnitTest(unittest.TestCase):
         env = mod.build_child_env("claude", REPO_ROOT, d)
         # The regression pin itself: absent at base.
         self.assertEqual(env.get("ZMEM_NAMESPACE_RESOLVE_MS"), "30000")
+        # Issue #649: the real `claude` child needs a relocated login.
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(d)}):
+            moved = mod.build_child_env("claude", REPO_ROOT, d)
+        self.assertEqual(moved.get("CLAUDE_CONFIG_DIR"), str(d))
         # The discriminating delay window: beyond the old 2000ms default,
         # within the pinned budget.
         delay_ms = 2100

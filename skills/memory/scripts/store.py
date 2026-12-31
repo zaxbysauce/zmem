@@ -73,4 +73,4 @@ def __getattr__(name):
 
 
 if __name__ == "__main__":
-    main()
+    main(lean=True)

@@ -9,6 +9,8 @@ reach disk and JSONL writes have projected byte limits. Readers can resume
 after a torn record. Staged expiry and refusal records are written before the
 queue is replaced. A retry rewrites previously staged evidence durably before
 it can prune, and a terminal receipt resolves any staged expiry for that op.
+The expired journal has a size and an age limit. A record that a limit removes
+stays counted in the journal.
 """
 
 from __future__ import annotations
@@ -28,12 +30,14 @@ from typing import Any, Mapping, Optional
 QUEUE_DIR_NAME = "queue"
 _DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 _DEFAULT_MAX_AGE_DAYS = 7.0
+_EXPIRED_RECORD_MAX_AGE_DAYS = 30.0
 _PENDING_LIMIT = 5
 _LINE_CAP = 200
 # The hub refuses any batch over 256 ops (mcp_server apply_ops) — the
 # flush chunks to that limit so a large backlog drains instead of wedging.
 FLUSH_CHUNK = 256
 REFUSAL_STATUSES = ("rejected", "blocked")
+_OP_FIELDS = ("op_id", "op", "args", "depends_on", "client_seq")
 NAMESPACE_SECRET_LIKE = "namespace_secret_like"
 NAMESPACE_REFUSAL = ("the namespace looks like a credential; nothing was "
                      "queued. Give another namespace, for example with "
@@ -287,7 +291,13 @@ def expired_total(principal: str, env=None,
         rows = read_journal(expired_journal_path(principal, env), env)
     except (OSError, QueueOverflowError):
         return None
-    return len(_entry_ids(rows) - queue_ids)
+    return len(_entry_ids(rows) - queue_ids) + removed_records(rows)
+
+
+def removed_records(rows: list[dict[str, Any]]) -> int:
+    """Count the expired records that a journal limit has removed."""
+    return sum(row["removed_records"] for row in rows
+               if type(row.get("removed_records")) is int)
 
 
 def _entry_ids(rows: list[dict[str, Any]]) -> set[str]:
@@ -351,6 +361,83 @@ def _append_loss_journal(journal: Path, records: list[dict[str, Any]],
     _sync_parent_directory(journal)
 
 
+def _rows_size(rows: list[dict[str, Any]]) -> int:
+    return sum(len(json.dumps(row, ensure_ascii=True)) + len(os.linesep)
+               for row in rows)
+
+
+def _record_aged(row: Mapping[str, Any], now: float) -> bool:
+    expired_at = row.get("expired_at")
+    return (isinstance(expired_at, (int, float)) and expired_at
+            < now - _EXPIRED_RECORD_MAX_AGE_DAYS * 86400.0)
+
+
+def _expired_journal_due(journal: Path, max_bytes: int, now: float) -> bool:
+    """Is the journal over a limit? Reads no more than its oldest record."""
+    try:
+        with journal.open(encoding="utf-8", errors="replace") as handle:
+            if os.fstat(handle.fileno()).st_size > max_bytes:
+                return True
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and "expired_at" in row:
+                    return _record_aged(row, now)
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def _trim_expired_journal(journal: Path, records: list[dict[str, Any]],
+                          queue_ids: set[str], max_bytes: int,
+                          now: float) -> list[dict[str, Any]]:
+    """Apply the limits, and return ``records`` in a form that then fits.
+
+    The removal and its count are one atomic replace. The records of this
+    prune are never removed: a retry after a failed queue rewrite would count
+    them again. When they alone are too large, they lose their arguments."""
+    rows, torn = _read_file(journal, strict=True)
+    record_ids = _entry_ids(records)
+    settled = [row for row in rows if "removed_records" not in row
+               and not _entry_ids([row]) & record_ids]
+    staged = [row for row in rows if _entry_ids([row]) & record_ids]
+    staged_ids = _entry_ids(staged)
+    fresh = [row for row in records if row["op_id"] not in staged_ids]
+    kept = [row for row in settled if not _record_aged(row, now)]
+    # Room for the largest count row that this call can write.
+    room = max_bytes - _rows_size([{
+        "removed_records": removed_records(rows) + len(settled)}])
+    needed = _rows_size([*kept, *staged, *fresh])
+    if torn:
+        needed += len(("\n" + torn).replace("\n", os.linesep).encode("utf-8"))
+    if needed <= room and len(kept) == len(settled):
+        return records
+    if needed > room and torn:
+        # No loss to count: an append that broke off left its op in the queue.
+        torn, needed = "", _rows_size([*kept, *staged, *fresh])
+    evicted = 0
+    while needed > room and evicted < len(kept):
+        needed -= _rows_size([kept[evicted]])
+        evicted += 1
+    kept = kept[evicted:]
+    if needed > room:
+        fields = ("op_id", "op", "status", "expired_at")
+        staged, records = ([{k: row[k] for k in fields if k in row}
+                            for row in part] for part in (staged, records))
+        fresh = [row for row in records if row["op_id"] not in staged_ids]
+        _check_queue_size(
+            journal, max_bytes - room + _rows_size([*staged, *fresh]), max_bytes)
+    # A record that the queue still holds is not a loss yet.
+    removed = removed_records(rows) + len(
+        _entry_ids(settled) - _entry_ids(kept) - queue_ids)
+    _write_entries(journal, [*([{"removed_records": removed}] if removed else []),
+                             *kept, *staged],
+                   torn, max_bytes=max_bytes, strict_sync=True)
+    return records
+
+
 def _discard_stale_expiries(journal: Path, ids: set[str], max_bytes: int) -> None:
     """Remove expiry records superseded by terminal outcomes under the queue lock."""
     if not ids:
@@ -398,7 +485,8 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
 
     ``namespace`` stays as it is. It is an identity and often a path, and a
     marker in it would put several projects under one name on the hub (issue
-    #698). ``enqueue`` refuses a namespace that holds a credential."""
+    #698). ``enqueue`` refuses a namespace that holds a credential, and
+    ``_mask_refused_name`` masks it in an entry that is already here."""
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
     from redaction import is_hex_session_ref, redact_training_text
@@ -416,6 +504,22 @@ def _redact_args(args: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _mask_refused_name(entry: dict[str, Any]) -> None:
+    """Mask the namespace of a finished entry that was refused because of it.
+
+    The entry stays in the file until its retention ends, and it is not sent
+    again, so the name is not needed any more (issue #758)."""
+    args, receipt = entry.get("args"), entry.get("receipt")
+    if (entry.get("status") == "pending" or not isinstance(args, dict)
+            or not isinstance(receipt, Mapping)
+            or receipt.get("error") != NAMESPACE_SECRET_LIKE):
+        return
+    if str(_SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS_DIR))
+    from redaction import mask_namespace
+    args["namespace"] = mask_namespace(str(args.get("namespace") or ""))
+
+
 def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
     if str(_SCRIPTS_DIR) not in sys.path:
         sys.path.insert(0, str(_SCRIPTS_DIR))
@@ -423,12 +527,25 @@ def _namespace_has_credential(args: Mapping[str, Any]) -> bool:
     return namespace_has_credential(str(args.get("namespace") or ""))
 
 
-def _refuse_credential_names(principal: str, entries: list[dict[str, Any]],
-                             env=None) -> bool:
-    """Refuse the pending entries that ``enqueue`` refuses now.
+def deliverable(value: Any) -> bool:
+    """False for a value that no request to the hub can hold.
 
-    An older client queued them, because it knew a token only in its real case
-    (issue #698). An entry that depends on a refused one is blocked: ``flush``
+    The HTTP client writes strict JSON in UTF-8, so one lone surrogate or one
+    NaN would fail each flush of the whole chunk (issue #768)."""
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except ValueError:
+        return False
+    return True
+
+
+def _refuse_undeliverable(principal: str, entries: list[dict[str, Any]],
+                          env=None) -> bool:
+    """Refuse the pending entries that can never reach the hub.
+
+    An older client queued a name that ``enqueue`` refuses now, because it knew
+    a token only in its real case (issue #698), or an entry is not
+    ``deliverable``. An entry that depends on a refused one is blocked: ``flush``
     would otherwise look for the refused entry each time and stop there.
     Returns whether an entry changed."""
     receipts: dict[str, dict[str, Any]] = {}
@@ -440,6 +557,9 @@ def _refuse_credential_names(principal: str, entries: list[dict[str, Any]],
         if isinstance(args, Mapping) and _namespace_has_credential(args):
             receipts[op_id] = {"op_id": op_id, "status": "rejected",
                                "error": NAMESPACE_SECRET_LIKE}
+        elif not deliverable({k: entry.get(k) for k in _OP_FIELDS}):
+            receipts[op_id] = {"op_id": op_id, "status": "rejected",
+                               "error": "invalid_operation"}
         elif isinstance(dependency, str) and dependency in receipts:
             receipts[op_id] = {"op_id": op_id, "status": "blocked",
                                "error": "dependency_not_committed"}
@@ -531,10 +651,11 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
                  "refused_at": now, **refusal_metadata(row)}
                 for row in retired_rows if row.get("status") in REFUSAL_STATUSES
             ], _refused_max_bytes(env))
-            _append_loss_journal(expiry_journal, [
-                {**row, "status": "expired", "expired_at": now}
-                for row in expired_rows
-            ], max_bytes)
+            _append_loss_journal(expiry_journal, _trim_expired_journal(
+                expiry_journal, [
+                    {**row, "status": "expired", "expired_at": now}
+                    for row in expired_rows
+                ], _entry_ids(prior_entries), max_bytes, now), max_bytes)
             _discard_stale_expiries(expiry_journal, _entry_ids(retired_rows), max_bytes)
             _write_entries(path, [*entries, entry], torn_tail, max_bytes=max_bytes)
             return {**entry, "expired_dropped": len(expired_rows)}
@@ -558,6 +679,17 @@ def enqueue(principal: str, op: str, args: Mapping[str, Any],
             handle.flush()
             os.fsync(handle.fileno())
         _harden(path)
+        # The age limit must also reach a queue that expires nothing. The
+        # entry is durable, so a journal error must not refuse it.
+        now = time.time()
+        expiry_journal = expired_journal_path(principal, env)
+        try:
+            if _expired_journal_due(expiry_journal, max_bytes, now):
+                _trim_expired_journal(
+                    expiry_journal, [], _entry_ids(prior_entries), max_bytes, now)
+        except (OSError, QueueOverflowError) as exc:
+            logging.getLogger(__name__).warning(
+                "expired journal not trimmed: %s", exc)
     return {**entry, "expired_dropped": 0}
 
 
@@ -621,6 +753,7 @@ def mark_receipts(principal: str, receipts: list[Mapping[str, Any]],
                 if entry.get("status") != status or entry.get("receipt") != evidence:
                     entry["status"] = status
                     entry["receipt"] = evidence
+                    _mask_refused_name(entry)
                     changed = True
         if not changed:
             return
@@ -681,7 +814,7 @@ def flush(principal: str, http, env=None,
     cutoff limits the entire batch; otherwise the budget is applied per
     chunk."""
     all_entries = _read_entries(queue_path(principal, env))
-    if _refuse_credential_names(principal, all_entries, env):
+    if _refuse_undeliverable(principal, all_entries, env):
         all_entries = _read_entries(queue_path(principal, env))
     rows = [entry for entry in all_entries if entry.get("status") == "pending"]
     if not rows:
@@ -749,9 +882,7 @@ def flush(principal: str, http, env=None,
                 chunk.append(entry)
                 included.add(entry.get("op_id"))
             start += 1
-        ops = [{k: row.get(k) for k in
-                ("op_id", "op", "args", "depends_on", "client_seq")}
-               for row in chunk]
+        ops = [{k: row.get(k) for k in _OP_FIELDS} for row in chunk]
         from capture_quality import remote_capture_enabled
         for op in ops if remote_capture_enabled(_source(env)) else ():
             # An older hook queued the detector class as the type (#698). A

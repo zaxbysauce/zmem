@@ -187,6 +187,41 @@ def resolve_core_md_path() -> Path:
     return resolve_store_path().parent / "core.md"
 
 
+def claude_config_dir(home: Path) -> tuple[Path, str | None]:
+    """The effective Claude Code configuration root, and an error when the
+    configured value cannot be resolved to a path.
+
+    CLAUDE_CONFIG_DIR, else <home>/.claude. A blank value counts as unset,
+    `~` is expanded and a relative value stays relative to the current
+    directory. doctor._effective_claude_config_dir applies the same rule."""
+    configured = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not configured:
+        return Path(home) / ".claude", None
+    try:
+        return Path(configured).expanduser(), None
+    except RuntimeError as exc:
+        # An override naming a home that cannot be resolved (~unknown-user).
+        return Path(configured), f"{type(exc).__name__}: {exc}"
+
+
+def _relocated_claude_skills(home: Path) -> str | None:
+    """The `skills` directory of a relocated Claude Code, or None when the
+    effective root is unresolvable, is not a directory, or is the default."""
+    root, error = claude_config_dir(home)
+    default = Path(home) / ".claude"
+    if error is not None or root == default:
+        return None
+    root = Path(os.path.abspath(str(root)))
+    if not os.path.isdir(root):
+        return None
+    try:
+        if os.path.samefile(root, default):
+            return None
+    except OSError:
+        pass  # no default directory to be the same as
+    return str(root / "skills")
+
+
 def resolve_skills_dirs() -> list[Path]:
     """Resolve the skills dirs promotion writes SKILL.md into.
 
@@ -196,6 +231,9 @@ def resolve_skills_dirs() -> list[Path]:
     deliberately not host-conditional (unlike resolve_store_path) — a
     promoted skill is meant to be usable by whichever tool is in front of
     the user next, not just the one that promoted it.
+
+    A Claude Code moved with CLAUDE_CONFIG_DIR to an existing directory adds
+    that directory's `skills`, directly after `~/.claude/skills`.
 
     Override: ZMEM_SKILLS_DIRS, an os.pathsep-delimited list of directories
     (matches zmem-launch.js's ZMEM_SKILLS_DIRS export so hook-context and
@@ -213,6 +251,12 @@ def resolve_skills_dirs() -> list[Path]:
             str(home / ".zcode" / "skills"),
             str(home / ".config" / "opencode" / "skills"),
         ]
+        relocated = _relocated_claude_skills(home)
+        # A relocated root that is another default root adds nothing and
+        # leaves the order alone.
+        if relocated is not None and _norm(Path(relocated)) not in {
+                _norm(Path(p)) for p in raw}:
+            raw.insert(2, relocated)
 
     seen: set[str] = set()
     dirs: list[Path] = []
@@ -450,6 +494,33 @@ def _get_git_remote_url(project_dir: Path) -> str | None:
     return _get_git_remote_status(project_dir)[0]
 
 
+def _password_end(rest: str) -> int:
+    """Where "user:password@" ends in the part of a URL after "://", or 0.
+
+    A password can hold a raw "@" or "/" (issue #758). A stored memory is found
+    by its namespace, so the answer is 0 unless a password or a token is really
+    there: a plain user name, "host:port" and an "@" in the path stay as before.
+    """
+    info = rest.partition("/")[0].rpartition("@")[0]
+    if info:
+        secret = ":" in info
+        if "@" in info and not secret:  # the older rule removes one "name@"
+            try:
+                from redaction import namespace_has_credential
+                secret = namespace_has_credential(info)
+            except Exception:
+                pass
+        end = len(info) + 1
+        return end if secret and re.match(r"[^/]+/.", rest[end:]) else 0
+    # "name:text/" where text is no port. A name with a dot is a host, and one
+    # letter is a drive. The next host has a dot, a port or an IPv6 address.
+    if re.match(r"(?:[^/:.\[]{2,})?:(?!\d*/)", rest):
+        for part in re.finditer(r"/([^/]*@)([^/@]+)(?=/.)", rest):
+            if re.search(r"\.|:\d+$|^\[", part[2]):
+                return part.end(1)
+    return 0
+
+
 def _normalize_remote(url: str) -> str:
     """Normalize a git remote URL to a bare `host/org/repo` form, lowercased,
     with any `.git` suffix and trailing slash stripped. Handles both the SSH
@@ -518,6 +589,10 @@ def _normalize_remote(url: str) -> str:
         host, path = m.group(1), m.group(2)
     else:
         # Any scheme://[user@]host/path form (https, ssh, git, http, ...).
+        scheme = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", u)
+        if scheme and scheme[1].lower() != "file":
+            rest = u[scheme.end():]
+            u = scheme[0] + rest[_password_end(rest):]
         m2 = re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://(?:[^@/]+@)?([^/]+)/(.+)$", u)
         if m2:
             host, path = m2.group(1), m2.group(2)

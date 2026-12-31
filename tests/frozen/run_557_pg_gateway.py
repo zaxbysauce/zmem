@@ -811,6 +811,38 @@ def run(owner, fixture):
             recent_with_expired = await postgres_call("recent", namespace=ADD_NAMESPACE, limit=10)
             assert state["id"] in {row["id"] for row in recent_with_expired["results"]}
 
+            # Issue #766: a linked row that is full reports the tags it left out.
+            # The writer is called directly: the MCP tool adds host and agent tags.
+            full = ",".join("-".join(["copper"] * count) for count in range(1, 34))
+            full += f",{'copper-' * 24}x"
+            assert len(full) == 4096, len(full)
+            relay = []
+            with patch("storelib.prepared_embedding.prepare_embedding", return_value=SimpleNamespace(
+                content="", availability=None, profile="default", model_identity=None,
+                vector_for=lambda _content: None,
+            )):
+                for number, (name, relay_tags) in enumerate((("one", full), ("two", "gallery,wire"))):
+                    receipt = await writer.add_memory(PRINCIPAL, UUID(int=100020 + number), ADD_NAMESPACE, {
+                        "type": "fact", "tags": relay_tags, "signal": "test", "source_ref": "",
+                        "content": f"Harbour relay {name} uses copper wire beside the northern lantern gallery",
+                        "taint": "trusted_internal", "expiry_class": None, "inject_until": None,
+                    }, budget_s=10)
+                    assert receipt["status"] == "committed", receipt
+                    assert receipt["response"]["result"] == "stored", receipt
+                    relay.append(receipt["response"])
+            assert owner.execute(
+                "SELECT count(*) FROM zmem_passive.memory_link WHERE src_id=%s AND dst_id=%s",
+                (UUID(relay[1]["id"]), UUID(relay[0]["id"])),
+            ).fetchone() == (1,), relay
+            left_out = [warning for warning in relay[1].get("warnings", [])
+                        if warning["type"] == "tags_truncated"]
+            assert [warning["count"] for warning in left_out] == [2], relay
+            assert relay[0]["id"] in left_out[0]["message"], relay
+            assert owner.execute(
+                "SELECT projection->>'tags' FROM zmem_passive.memory WHERE id=%s", (UUID(relay[0]["id"]),),
+            ).fetchone() == (full,)
+            print("PASS_POSTGRES_NEIGHBOR_TAG_LOSS_IS_REPORTED", flush=True)
+
             operation = UUID(int=100010)
             request = {"type": "fact", "content": "Authoritative ordinary-add receipt fixture.",
                        "tags": "", "signal": "test", "source_ref": "", "taint": "trusted_internal",
@@ -861,6 +893,25 @@ def run(owner, fixture):
                 PRINCIPAL, detail_key, ADD_NAMESPACE, request, budget_s=10,
             )
             assert opted_without_flag == {"status": "refused"}, opted_without_flag
+
+            # Issue #644: the comparison uses the text sent and the stored row.
+            spelled = "Fixture exports are collected under /Data."
+            spell_args = dict(detail_args, inspect_spelling=True)
+            kept = await postgres_call("add", content=spelled, **spell_args)
+            assert kept["result"] == "stored" and kept["next_actions"] == [], kept
+            same_text = await postgres_call("add", content=spelled, **spell_args)
+            assert same_text["id"] == kept["id"] and same_text["next_actions"] == [], same_text
+            unasked = await postgres_call("add", content=spelled.lower(), **detail_args)
+            assert unasked["add_outcome_version"] == 1 and unasked["next_actions"] == [], unasked
+            other_text = await postgres_call("add", content=spelled.lower(), **spell_args)
+            assert other_text["id"] == kept["id"], other_text
+            assert other_text["add_outcome_version"] == 2, other_text
+            assert other_text["fold_relation"] == "normalized_equal", other_text
+            assert other_text["next_actions"] == ["inspect_keeper"], other_text
+            assert owner.execute(
+                "SELECT content FROM zmem_passive.memory WHERE id=%s", (UUID(kept["id"]),),
+            ).fetchone() == (spelled,)
+            print("PASS_POSTGRES_SPELLING_INSPECTION", flush=True)
 
             async def reconnect_capture():
                 fresh = await connect(stack, url, PRINCIPAL, "reconnect")

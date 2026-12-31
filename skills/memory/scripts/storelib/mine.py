@@ -965,6 +965,21 @@ def _redact_error_pattern_samples(error_patterns) -> None:
             e["secret_warning"] = True
         e["sample_errors"] = out
 
+def _key_without_text(key: str) -> str:
+    """The queue key of a mined text, as a hash (issue #758).
+
+    ``key`` is the older form, "cor|<file>|<text>" or "err|<file>|<text>",
+    which put clear text in the queue file. An entry of an older version keeps it,
+    so a reader must pass each key that it finds through this function. Secrets
+    are masked before the hash: a hash of a short password can be guessed.
+    """
+    kind, sep, rest = str(key).partition("|")
+    if not sep or kind not in ("cor", "err") or rest.startswith("sha256:"):
+        return key
+    return kind + "|sha256:" + hashlib.sha256(
+        redact_text(key)[0].encode("utf-8", "replace")).hexdigest()
+
+
 def _queue_mined(report, host: str, as_json: bool = False, namespace: str | None = None,
                  refused: list | None = None) -> int:
     """Append mined candidates to the #47 sidecar review queue (source
@@ -1298,8 +1313,8 @@ def _mine_deepseek_candidates(root, stats: dict | None = None):
                 candidates.append({
                     "type": "correction", "source": source_name,
                     "message": text[:2000],
-                    "dedup_key": "cor|%s|%s" % (
-                        path.stem, " ".join(text.split())[:120]),
+                    "dedup_key": _key_without_text("cor|%s|%s" % (
+                        path.stem, " ".join(text.split())[:120])),
                 })
             elif rtype == "tool/result":
                 err = data.get("error")
@@ -1318,8 +1333,8 @@ def _mine_deepseek_candidates(root, stats: dict | None = None):
                 candidates.append({
                     "type": "error_pattern", "source": source_name,
                     "message": text[:2000],
-                    "dedup_key": "err|%s|%s" % (
-                        path.stem, " ".join(text.split())[:120]),
+                    "dedup_key": _key_without_text("err|%s|%s" % (
+                        path.stem, " ".join(text.split())[:120])),
                 })
     return candidates
 
@@ -1531,8 +1546,8 @@ def _mine_opencode_candidates(transcript_dir: str,
                         "project_workdir": turn.get("workdir"),
                         "message": (redacted if (n and mode == "auto")
                                     else sample),
-                        "dedup_key": "err|%s|%s" % (
-                            path.stem, " ".join(err_text.split())[:120]),
+                        "dedup_key": _key_without_text("err|%s|%s" % (
+                            path.stem, " ".join(err_text.split())[:120])),
                     }
                     if n:
                         candidate["secret_warning"] = True
@@ -1638,7 +1653,8 @@ def cmd_mine_history_adapters(*, source: str, transcript_dir: str,
               % _sanitize_exc_text(str(exc)), file=sys.stderr)
         return 2
     try:
-        existing = {ns: {it.get("dedup_key") for it in _cq.load_queue(ns)
+        existing = {ns: {_key_without_text(it["dedup_key"])
+                         for it in _cq.load_queue(ns)
                          if isinstance(it, dict) and it.get("dedup_key")}
                     for ns in set(namespaces)}
     except Exception:
@@ -1713,6 +1729,10 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     resolved store; candidates remain REVIEWED by an agent before any row enters
     the store (signal honesty per skills/closeout/SKILL.md).
 
+    A ``--queue`` run holds one lock from its first checkpoint read to its last
+    checkpoint write. While another run holds it, this one offers nothing and
+    returns 75 (try again later).
+
     Host input surface is Claude Code transcripts only (host matrix; ZCode /
     Codex / Hermes out of scope by design — see README Bootstrap section).
     A missing transcript dir is a CLEAN non-zero exit with a clear message (the
@@ -1721,7 +1741,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     """
     try:
         import history_mining as _hm
-        import capture_quality as _capture_quality
+        import capture_quality as _capture_quality  # noqa: F401
     except Exception:
         _fail = {
             "corrections": [], "rejections": [], "error_patterns": [],
@@ -1758,6 +1778,44 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         else:
             print(msg, file=sys.stderr)
         return 1
+
+    def mine_found():
+        return _mine_transcripts(
+            files, root=root, checkpoint_root=checkpoint_root,
+            all_projects=all_projects, min_count=min_count, limit=limit,
+            queue=queue, as_json=as_json)
+
+    if not queue:
+        return mine_found()
+    try:
+        lock = _hm.acquire_run_lock(checkpoint_root)
+    except OSError as exc:
+        error, detail, rc = "run lock unavailable", type(exc).__name__, 2
+    else:
+        if lock is not None:
+            try:
+                return mine_found()
+            finally:
+                _hm.release_run_lock(lock)
+        error, detail, rc = "another run is in progress", "try again later", 75
+    if as_json:
+        print(json.dumps({
+            "corrections": [], "rejections": [], "error_patterns": [],
+            "scanned": {"files": 0, "skipped": 0}, **_new_yield(),
+            "error": error,
+        }))
+    print("[zmem] mine-history: %s (%s); nothing was offered"
+          % (error, detail), file=sys.stderr)
+    return rc
+
+
+def _mine_transcripts(files, *, root, checkpoint_root, all_projects: bool,
+                      min_count: int, limit, queue: bool, as_json: bool) -> int:
+    """The run of ``cmd_mine_history`` over the transcripts it found.
+
+    With ``queue`` the caller holds the run lock."""
+    import history_mining as _hm
+    import capture_quality as _capture_quality
 
     corrections = []
     rejections = []
@@ -1832,15 +1890,6 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
     def hashes(found):
         return {_hm.correction_key(c.get("message")) for c in found} - {""}
 
-    def part_reader(path, folder):
-        """Gives the hashes and error counts in whole records of ``path``."""
-        def read_part(data):
-            text = data.decode("utf-8")
-            found, _, classified = extract(
-                path, folder, text.replace("\r\n", "\n").replace("\r", "\n"))
-            return hashes(found), Counter(e["error_type"] for e in classified)
-        return read_part
-
     from corrections import PROJECT_SPECIFIC_ERROR_PATTERNS
     guidelines = {etype: text for etype, _, text in PROJECT_SPECIFIC_ERROR_PATTERNS}
     stats = _new_yield(len(files))
@@ -1910,10 +1959,9 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     continue
                 try:
                     _hm.write_suffix_checkpoint(
-                        checkpoint_root, path, session, checkpoint,
-                        base=checkpoint)
-                except (OSError, TimeoutError, ValueError) as exc:
-                    # Each try can wait 3 s. A later run refreshes the others.
+                        checkpoint_root, path, session, checkpoint)
+                except (OSError, ValueError) as exc:
+                    # Each try can wait 1 s. A later run refreshes the others.
                     can_refresh = False
                     print("[zmem] mine-history: could not refresh a held "
                           "checkpoint (%s)" % type(exc).__name__,
@@ -1926,7 +1974,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         carried = next_checkpoint.get("pending", {})
         pending_checkpoints.append({
             "path": path, "session": session, "folder": folder,
-            "base": checkpoint, "state": next_checkpoint, "offered": offered,
+            "state": next_checkpoint, "offered": offered,
             "keys": hashes(file_corrections),
             "carried": carried,
             "new": Counter(e["error_type"] for e in file_errors),
@@ -1984,7 +2032,7 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
         report["error"] = "checkpoint unreadable"
         report["unreadable_checkpoints"] = unreadable
 
-    if not missing and not all_projects and not files:
+    if not all_projects and not files:
         # Scoped discovery found nothing for the current project: make the
         # likely cause obvious instead of a bare "scanned 0" rc 0 (PRR-009).
         print("[zmem] mine-history: no Claude Code transcript folder matched the "
@@ -2065,36 +2113,27 @@ def cmd_mine_history(*, transcript_dir, all_projects: bool, days, min_count: int
                     etype for etype in counts + p["new"]
                     if (folder, etype) in emitted}
                 cut_here = {k for k in p["keys"] if (folder, k) in cut_keys}
-                # Not persisted: for a run that wrote while this one read.
-                run = {
-                    "start": read["resume_offset"], "end": read["offset"],
-                    "end_sha256": read["prefix_sha256"],
-                    "carried": {e: n for e, n in counts.items() if e in used},
-                    "fresh": {e: n for e, n in p["new"].items() if e in used},
-                    "read_part": part_reader(p["path"], folder),
-                    "offered": sorted(p["offered"] | (p["keys"] - cut_here)),
-                    "counted": dict(p["counted"], **{
-                        etype: n for etype, n in p["window"].items()
-                        if (folder, etype) in emitted})}
-                state = dict(read, run=run)
+                state = dict(read)
                 if cut_here:
                     # --limit cut some: read these bytes again next time and
                     # remember what was offered. Their errors recount then.
                     state.update(
                         held=True, offset=read["resume_offset"],
                         prefix_sha256=read["resume_sha256"],
-                        offered=run["offered"], counted=run["counted"],
-                        counted_offset=run["end"],
-                        counted_sha256=run["end_sha256"])
+                        offered=sorted(p["offered"] | (p["keys"] - cut_here)),
+                        counted=dict(p["counted"], **{
+                            etype: n for etype, n in p["window"].items()
+                            if (folder, etype) in emitted}),
+                        counted_offset=read["offset"],
+                        counted_sha256=read["prefix_sha256"])
                 else:
                     counts.update(p["new"])
                 state["pending"] = {
                     etype: n for etype, n in counts.items()
                     if etype not in used}
                 _hm.write_suffix_checkpoint(
-                    checkpoint_root, p["path"], p["session"], state,
-                    base=p["base"])
-        except (OSError, TimeoutError, ValueError) as exc:
+                    checkpoint_root, p["path"], p["session"], state)
+        except (OSError, ValueError) as exc:
             print("[zmem] mine-history: checkpoint update failed; progress "
                   "not advanced (%s)" % type(exc).__name__, file=sys.stderr)
             return 2
@@ -2273,6 +2312,18 @@ def cmd_queue_add(*, namespace: str, message: str, type_: str,
         print("[zmem] queue-add: --message is %d chars, over the %d "
               "store limit; a note this large could never be promoted"
               % (len(message), MAX_CONTENT_CHARS), file=sys.stderr)
+        return 2
+    # A hub client refuses a namespace that holds a credential, before the name
+    # is in a file name on this disk (issue #758). The hooks do the same.
+    try:
+        from capture_quality import remote_namespace_refused
+        refused = ("namespace_secret_like"
+                   if remote_namespace_refused(namespace) else "")
+    except Exception:
+        refused = "namespace_check_unavailable"
+    if refused:
+        print("[zmem] queue-add: %s: the note was not queued" % refused,
+              file=sys.stderr)
         return 2
     try:
         import correction_queue as _cq

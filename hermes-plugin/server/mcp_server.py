@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -1238,8 +1239,11 @@ def _sanitize_store_error(r: dict[str, Any], limit: int = 200) -> str:
     store.py failure for return to a REMOTE client. The stable ``[zmem] …``
     refusal lines ARE the contract and pass through verbatim; anything else
     (tracebacks, argparse blobs) is collapsed + truncated so raw stderr never
-    leaks wholesale to the network client."""
-    text = (r.get("stderr") or r.get("stdout") or "").strip()
+    leaks wholesale to the network client.
+
+    The text never comes from the child's stdout (issue #623): a read prints
+    its rows there, and a failure is reported before the namespace check."""
+    text = (r.get("stderr") or "").strip()
     if not text:
         return "store command failed (no diagnostic)"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1391,6 +1395,11 @@ def _namespace_guard_denial(
     return None
 
 
+# Commands whose ``[zmem]`` stdout lines report their own change. The stdout
+# of every other command can hold rows, so it never enters an error text.
+_REPORTING_WRITES = frozenset({"add", "update", "supersede", "invalidate"})
+
+
 def _run_store(
     args: list[str], input_text: str | None = None,
     timing: Optional[dict[str, int]] = None,
@@ -1457,16 +1466,20 @@ def _run_store(
         effective = _STORE_TIMEOUT_S if timeout is None else timeout
         # N-24/F-1: CPython populates exc.stdout on Windows via the post-kill
         # communicate(); a post-commit kill's stdout carries the
-        # "[zmem] added memory <id>" line. _sanitize_store_error prefers
-        # stderr, so the evidence is appended INTO the stderr text (bounded)
-        # — the caller's detail then names the commit that landed.
+        # "[zmem] added memory <id>" line. _sanitize_store_error reads
+        # stderr only, so the evidence is appended INTO the stderr text (bounded)
+        # — the caller's detail then names the commit that landed. Only the
+        # report lines of a write are evidence (issue #623).
         child_stdout = exc.stdout or ""
         if isinstance(child_stdout, bytes):
             child_stdout = child_stdout.decode("utf-8", errors="replace")
-        child_stdout = child_stdout.strip()
+        report = " ".join(
+            line.strip() for line in child_stdout.splitlines()
+            if line.startswith("[zmem]")
+        ) if args and args[0] in _REPORTING_WRITES else ""
         stderr_text = f"store.py timed out after {effective}s"
-        if "[zmem]" in child_stdout:
-            stderr_text += " | child stdout: " + child_stdout[:200]
+        if report:
+            stderr_text += " | child stdout: " + report[:200]
         result = {
             "ok": False,
             "stdout": exc.stdout or "",
@@ -1790,6 +1803,18 @@ def _unresolved_capture() -> dict[str, str]:
     return {"outcome": "unknown", "retry": "resolve_add"}
 
 
+# BEGIN GENERATED confirmed_add. Edit storelib/add_outcome.py, then run
+# python scripts/sync_add_receipt.py
+def _confirmed_add(payload):
+    return (isinstance(payload, dict)
+            and isinstance(payload.get("id"), str)
+            and bool(payload["id"].strip())
+            and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped"))
+# END GENERATED confirmed_add
+
+
 def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, Any]:
     # Direct SQLite server startup does not need the store on sys.path.
     # Load only the pure response contract, and keep a confirmed receipt
@@ -1807,12 +1832,10 @@ def _project_add_response(response: dict[str, Any], payload: Any) -> dict[str, A
                 spec.loader.exec_module(module)
                 if callable(getattr(module, "with_add_outcome", None)):
                     return module.with_add_outcome(response, payload)
-    except (OSError, ImportError, SyntaxError):
+    except Exception:
+        # A helper that cannot load or run cannot erase a write receipt.
         pass
-    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
-            and payload["id"].strip() and payload.get("ok") is not False
-            and not payload.get("error")
-            and payload.get("result") in ("stored", "deduped")):
+    if _confirmed_add(payload):
         return {**response, "add_outcome_status": "unavailable"}
     return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
 
@@ -3460,10 +3483,14 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         include_outcome: bool = False,
         operation_id: Optional[str] = None,
         authority_instance: Optional[str] = None,
+        inspect_spelling: bool = False,
     ) -> dict[str, Any]:
         """Capture a grounded memory to the shared store.
 
         Set include_outcome to request versioned write and fold details.
+        Set inspect_spelling (it implies include_outcome) to get version 2
+        details, which offer inspect_keeper when a normalized-equal fold kept
+        other text than you sent.
         With capture_outcome_v1, pass an explicit namespace, client-generated
         operation_id, and the capture_authority_instance from hello. Keep all
         three before submitting. Reconcile a lost reply using resolve_add.
@@ -3493,6 +3520,12 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             return _deadline_response(deadline)
         mtype = (type or "").strip()
         body = (content or "").strip()
+        # Compare what the caller sent, before this tool trims it.
+        sent_digest = None
+        if inspect_spelling:
+            include_outcome = True
+            sent_digest = hashlib.sha256(
+                (content or "").encode("utf-8", "surrogatepass")).hexdigest()
         # v15 (#173 PR-review F22): creation is validated against the
         # serviceable subset (#326: `state` is serviceable again — the tool
         # carries its expiry params below).
@@ -3600,6 +3633,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                        "expiry_class": expiry or None, "inject_until": until or None}
             if include_outcome:
                 request["include_outcome"] = True
+            if sent_digest:
+                request["inspect_spelling"] = sent_digest
             try:
                 result = await postgres_writer.add_memory(
                     caller.principal_id, operation if operation is not None else uuid4(), ns, request,
@@ -3644,6 +3679,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         ]
         if include_outcome:
             args.append("--include-outcome")
+        if sent_digest:
+            args += ["--inspect-spelling", sent_digest]
         if effective_tags:
             args += ["--tags", effective_tags]
         if source_ref:
@@ -4320,9 +4357,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     ) -> dict[str, Any]:
         """Show one memory row by id (issue #289, T-10 remote read route).
 
-        Serves the remote ``store.py get`` subcommand.  For a SCOPED token
-        the target row's namespace is read first and must be in the token's
-        allow-list (the supersede tool's get-first guard, read-only variant).
+        Serves the remote ``store.py get`` subcommand with one store read.
+        For a SCOPED token the namespace in that same payload must be in the
+        token's allow-list, so the row that was checked is the row returned.
         """
         if not _protocol_allowed(client_protocol):
             return _protocol_refusal(client_protocol)
@@ -4334,31 +4371,27 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         mid = (id or "").strip()
         if not mid:
             return _error("id is required")
-        caller = current_principal()
-        if caller.scoped:
-            gr = await _run_store_async(["get", "--id", mid],
-                                        deadline=deadline, pool="read")
-            if not gr["ok"]:
-                return _error(
-                    _sanitize_store_error(gr) or f"memory id {mid} not found")
-            try:
-                target_ns = (json.loads((gr["stdout"] or "").strip())
-                             .get("namespace") or "")
-            except (json.JSONDecodeError, AttributeError):
-                target_ns = ""
-            denied = _guard_namespace(target_ns)
-            if denied:
-                return denied
         r = await _run_store_async(["get", "--id", mid],
                                    deadline=deadline, pool="read")
         if not r["ok"]:
-            sanitized = _sanitize_store_error(r)
-            return _error(sanitized or f"memory id {mid} not found")
+            return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
+        parsed = None
+        malformed = None
         try:
             parsed = json.loads(stdout) if stdout else None
         except json.JSONDecodeError as exc:
-            return _error(f"non-JSON from store.py get: {exc}")
+            malformed = _error(f"non-JSON from store.py get: {exc}")
+        # Issue #623: guard the payload that this call returns. The guard
+        # resolves the principal after the read, so a scope change or a
+        # revocation during the read also applies. It runs before the shape
+        # errors: a scoped caller gets the same denial for unusable output.
+        row = parsed if isinstance(parsed, dict) else {}
+        denied = _guard_namespace(row.get("namespace") or "")
+        if denied:
+            return denied
+        if malformed is not None:
+            return malformed
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected get payload shape")
 
@@ -4401,6 +4434,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         args += _namespace_flag(namespace)
         r = await _run_store_async(args, deadline=deadline, pool="read")
         if not r["ok"]:
+            # ``knowledge --json`` reports a refusal as an object on stdout.
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                r = {**r, "stderr": str(json.loads(r["stdout"])["error"])}
             return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
         try:
@@ -5148,9 +5184,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     and isinstance(add_result.get("stdout"), str)):
                 return failed_write
             write = _write_response(add_result, ok_result="")
-            memory_id = write.get("id")
-            if (write.get("result") not in ("stored", "deduped")
-                    or not isinstance(memory_id, str) or not memory_id.strip()):
+            if not _confirmed_add(write):
                 return failed_write
         return {"ok": True, "recorded": True, "dedup": dedup}
 

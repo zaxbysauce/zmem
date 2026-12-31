@@ -474,11 +474,13 @@ the Draft 2020-12 contract
 [`eval/counterfactual-schema.json`](eval/counterfactual-schema.json) (on the
 committed fixture: 0.0/1.0 with memory, 1.0/0.0 without). The evaluator is
 read-only (read-only store URI, store SHA-256 verified before and after) and
-refuses the operator home store before opening anything. A real model id is
-only ever resolved with `--allow-model-calls`; without it the evaluator
+refuses the operator home store before opening anything. The replay measures
+delivery, not benefit: the stub succeeds exactly when the right memory's ID is
+in the delivered text. The `--allow-model-calls` switch is reserved. The
+repository has no adapter for a real model, so a non-stub model id with the
+switch exits 2 (`no adapter registered`). Without the switch, a non-stub id
 prints exactly `SKIPPED: model calls disabled` and exits 0 (writing the
-skipped report when `--json-out` is given) without importing
-or downloading any adapter. The oracle pair
+skipped report when `--json-out` is given). The oracle pair
 `tests/fixtures/counterfactual/tasks.json`/`expected.json` (+ `store.sqlite`)
 is written only by `tests/fixtures/counterfactual/generate.py`, a
 developer-side generator CI never runs.
@@ -566,9 +568,17 @@ versions, and profile. Injection also matches its effective admission floors.
 The build can change. `--scorecard-paired PATH` takes an object
 with `schema_version` set to 1 and a `pairs` list. Each row has an eligible
 `id` and two booleans, `baseline_passed` and `candidate_passed`. Injection
-uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
-counts and build/input fingerprints. The existing detailed report can
-contain query text, so use the summary row when sharing only counts.
+uses gold IDs and replay uses `lane:moment` IDs.
+
+To import results for other tasks, add a `set_name` string and a `task_ids`
+list to the same object. Each row `id` must then be in `task_ids`, and each
+declared ID needs exactly one row. A file that breaks either rule is refused.
+The scorecard reports the set name, pair count, wins, losses and ties under
+`external_paired`, apart from `paired`. These are counts only; a small set
+does not show that either side is better. The scorecard carries
+counts, build/input fingerprints and, for such a file, its `set_name`. The
+existing detailed report can contain query text, so use the summary row when
+sharing only counts, and choose a `set_name` that you can share.
 
 Scorecard mode stages all requested files before atomically replacing each
 destination. Use regular file destinations in writable directories. A report
@@ -785,12 +795,17 @@ Semantics every consumer should know:
   callback, e.g. `pre_llm_call`).
 - **Hermes delivery.** Each Hermes lane seeds its isolated store with one
   row and runs with passive injection enabled (`ZMEM_CAPTURE=0`,
-  `ZMEM_AUTO_RETAIN=0`). The prompt names the seeded row's marker. A lane
-  passes only on delivery evidence written after the probe began: a decision
-  line that reports an injection, or a delivery ledger holding rows that is
-  new or changed. Session registrations, store-open timing and operation-ring
-  entries are not delivery. A store that cannot be seeded is
-  `reason=hermes-seed-failed`.
+  `ZMEM_AUTO_RETAIN=0`). Every run seeds its own row, also on a reused
+  `--data-dir`, and the prompt names that row's marker and run tag. A lane
+  passes only on delivery evidence that names this run's row: a decision line
+  written after the probe began that reports its injection, or a delivery
+  ledger file that is new or changed since the probe began and holds its
+  entry. A ledger file that was rewritten counts as changed even when its
+  rows are old, so entries for other rows are ignored. Do not run two lanes at
+  the same time on one `--data-dir`: each could deliver the row of the other.
+  Session registrations,
+  store-open timing and operation-ring entries are not delivery. A store that
+  cannot be seeded is `reason=hermes-seed-failed`.
 - **Derived hook identifiers.** `manifest_hook_ids` (the full
   `<event>:<command-basename>` set derived from the host's real manifest,
   e.g. `PreCompact:zmem-launch.js`) and `fired_hook_ids` (the runtime-fired
@@ -880,7 +895,9 @@ Codex does not need a second physical store. Point it at the same canonical
 store directory the plugin hosts use.
 
 1. Disable Codex native memories in your own `~/.codex/config.toml` before
-   cutover. The current doctor inspects these keys read-only:
+   cutover. The current doctor inspects these keys read-only, in the config of
+   the Codex home (`$CODEX_HOME` when it is set and non-empty, else
+   `~/.codex`). The report names that home, and a damaged `config.toml` warns:
    ```toml
    [features]
    memories = false
@@ -926,13 +943,17 @@ store directory the plugin hosts use.
   SubagentStop, PreCompact, SessionEnd); doctor compares the PRE-APPROVAL
   subset of those (SessionStart, PreToolUse — the events that can execute
   code before you approve) with the `hooks.state` entry Codex keeps for each
-  handler (`<source>:<event>:<group>:<handler>`). The source is the `zmem`
+  handler (`<source>:<event>:<group>:<handler>`). It compares those two
+  events only. Each plugin needs the handlers of its own cached manifest (the
+  version Codex loads); without one, doctor uses the repo manifest and says so;
+  a damaged config or manifest warns. The source is the `zmem`
   plugin or this repository's `hooks/hooks.codex.json`; other files and
   plugins do not count. When `config.toml` lists `zmem` plugins under
   `[plugins."<id>"]`, each enabled one needs its own approval and the others do
-  not count. Doctor reads only the user-level `~/.codex/config.toml`, but Codex
-  also uses other configuration layers and remote installs. So a `zmem` plugin
-  in `~/.codex/plugins/cache` needs approval too when `config.toml` does not
+  not count. Doctor reads only the user `config.toml` of the Codex home
+  (`$CODEX_HOME` when set, else `~/.codex`), but Codex also uses other
+  configuration layers and remote installs. So a `zmem` plugin in that home's
+  `plugins/cache` needs approval too when `config.toml` does not
   list it, or turns it off only through `[plugins._default]`; remove a leftover
   folder. Only `enabled = false` for the plugin itself exempts it. Doctor does
   not see another layer that enables such a plugin again. A handler
@@ -1253,7 +1274,7 @@ Paths / store resolution:
 | `ZMEM_STORE` | Override the store SQLite path directly (wins over `ZMEM_DATA`). A **bare filename** (`ZMEM_STORE=store.sqlite`) is kept verbatim by `host.resolve_store_path` — a relative path resolved against the process working directory, with no directory qualification of its own (the store lands wherever the process runs) — so operators must provide a directory-qualified path (e.g. `<dir>/store.sqlite`). | — |
 | `ZMEM_BACKUP_DIR` | Override the directory snapshots are written to (`store.py backup`). Off-volume recommended for drive-loss protection. | `<store dir>/backups` |
 | `ZMEM_CORE_MD` | Override the Tier-0 `core.md` path directly (wins over the store-dir default). | `<data dir>/core.md` |
-| `ZMEM_SKILLS_DIRS` | Extra directories searched for skill-promotion scanning (`;`-delimited on Windows, `:` elsewhere). | derived |
+| `ZMEM_SKILLS_DIRS` | Replaces the default skills directories used by skill promotion (`;`-delimited on Windows, `:` elsewhere). The default is the `skills` directory of Codex, Claude Code, ZCode and OpenCode, plus that of a `CLAUDE_CONFIG_DIR` that names an existing directory. | derived |
 | `ZMEM_PROMOTION_REVIEW_DIR` | Directory holding promotion-review artifacts (the `promote` flow). | derived |
 
 Namespace / host:
@@ -1509,7 +1530,12 @@ The refresh command mirrors one checkout into version-pinned host directories:
 
 - **Codex**: `~/.codex/plugins/cache/personal/zmem/<version>/`.
 - **Claude Code**: `~/.claude/plugins/cache/zmem/zmem/<version>/`, with the
-  registry at `~/.claude/plugins/installed_plugins.json`.
+  registry at `~/.claude/plugins/installed_plugins.json`. When
+  `CLAUDE_CONFIG_DIR` is set, both are under that directory in place of
+  `~/.claude`. The directory must already hold the registry, and it must not
+  be reached through a symlink. Its registry must list zmem, or the refresh
+  of every selected host fails. Use a full path: Claude Code does not
+  expand `~`. A scheduled refresh needs the variable in its own environment.
 - **ZCode**: `~/.zcode/cli/plugins/cache/zmem/zmem/<version>/`, with the
   registry at `~/.zcode/cli/plugins/installed_plugins.json` and the checkout's
   `marketplace.json` plus `.claude-plugin/marketplace.json` copied into the
@@ -1855,6 +1881,11 @@ have existing Claude Code transcripts on this machine, `mine-history` (issue
 <interpreter> <store.py> mine-history --all-projects --days 90 --queue
 ```
 
+With `CLAUDE_CONFIG_DIR` set, the transcripts come from `projects` under that
+directory, and `~/.claude/projects` is not read. Transcripts that you copied
+there are scanned again, so the queue can offer an item that you already
+reviewed.
+
 Then run the **closeout** skill (`/closeout`) to review the queued candidates:
 the Step 2 closeout bar applies to mined candidates exactly as to live ones —
 recall-before-write, supersede what's wrong, 0–5 rows per review sitting (a
@@ -1875,9 +1906,15 @@ Notes:
 - For the Claude Code source only: with `--queue --limit`, the corrections over
   the limit are offered by later runs. A full review queue does the same and
   gives exit 2. An error pattern below `--min-count` is counted across runs.
-  When runs overlap, an item can be offered more than once, also by a later
-  run, and an error count can be too high or too low. The other `--source`
-  values keep no checkpoint.
+  The other `--source` values keep no checkpoint.
+- For the Claude Code source, only one `--queue` run goes on at a time. A
+  second one waits for 3 seconds. If the first one is still not done, the second
+  one reads and offers nothing, prints `another run is in progress` on stderr
+  and gives exit 75. With `--json`, `error` has that text. Start it again later.
+  The lock ends with its run, also when the run is killed: do not delete
+  `<store-data-dir>/mine-history.lock`. If the lock cannot be used at all, the
+  message is `run lock unavailable` and the exit code is 2. A run without
+  `--queue` needs no lock. Older zmem versions do not know the lock.
 - A checkpoint file that cannot be read skips its transcript. The message names
   the file, the other transcripts are read, and the exit code is 2. Correct the
   file permissions, or delete the named file. If you delete it, its corrections
@@ -1976,9 +2013,7 @@ Notes:
   compact atomic session state. `store.py sweep` prunes stale final files after
   `ZMEM_SENTINEL_SWEEP_DAYS` while retaining fresh state and active lock files.
   After a history checkpoint is deleted, the next `mine-history` run offers that
-  transcript again. In a transcript with `chunk_id` records it reads only the
-  newest chunk, so corrections that `--limit` held back in an older chunk are
-  then never offered.
+  whole transcript again.
 
 ## Cloud sessions
 
@@ -2097,8 +2132,10 @@ The global switch covers those five named capture surfaces. In remote mode
 (`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture and
 the DeepSeek capture entry, because that text goes to the shared hub without
 closeout review;
-`ZMEM_CAPTURE_MODE=off` stops it too. In local mode the correction queue and the
-Hermes convention-compatibility cadence are separate legacy paths; use their own
+`ZMEM_CAPTURE_MODE=off` stops it too. `ZMEM_CAPTURE_MODE=off` does not stop
+auto-retain (`ZMEM_AUTO_RETAIN`, off by default), which writes candidates to the
+local correction queue: `ZMEM_CAPTURE=0` does. In local mode the correction queue
+and the Hermes convention-compatibility cadence are separate legacy paths; use their own
 capture-mode/interval controls when auditing them.
 
 Capture adapters use two public, machine-readable bridge commands rather than
@@ -2130,7 +2167,8 @@ rollback is a re-pin, not a download:
 - **Claude Code**: point the installed plugin back at the previous cache dir
   (`~/.claude/plugins/cache/zmem/zmem/<old-version>/`, recorded with its
   `gitCommitSha` in `~/.claude/plugins/installed_plugins.json`) or reinstall
-  from the release git tag, then restart the session.
+  from the release git tag, then restart the session. With
+  `CLAUDE_CONFIG_DIR` set, use that directory in place of `~/.claude`.
 - **ZCode**: point the installed plugin back to
   `~/.zcode/cli/plugins/cache/zmem/zmem/<old-version>/` (+ the
   `installed_plugins.json` next to it); or reinstall
@@ -2467,6 +2505,43 @@ they are written as key/value fields in the decision log. Valid target namespace
 values are percent-encoded in that log. Apply loads the optional sqlite-vec
 extension when available to verify vector bytes; link endpoints are checked on
 every apply.
+
+### A git remote with a password in its URL
+
+The namespace of a checkout comes from the URL of `origin`. zmem removes the
+user name and the password. Before issue #758 a part of a password with a raw
+`@` or `/` stayed in the namespace. zmem now removes these too, so the namespace
+of such a checkout changes, and the memories under the old name are not found.
+Move them once, on the machine that holds the store:
+
+```bash
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --dry-run
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --confirm
+```
+
+`list` shows the old name. When the namespace holds knowledge pointers, do the
+drain in `docs/KNOWLEDGE-COMPANION.md` first. The command moves live rows only:
+a superseded row keeps the old name. Change the password in each case.
+
+A remote without a password keeps its name. The one exception is a URL with
+text that is not a port after a host without a dot, and an `@` in a later folder
+(`rclone://remote:dir/a@b.example/x`). In these forms zmem cannot tell a
+password from a host or a path, so a part of the password stays in the name:
+
+- a raw `/` with nothing or only digits between the `:` and it
+  (`user:12/rest@host`), because that reads as a host and a port;
+- a raw `/` when the user name has one letter or holds a dot, or when the next
+  host has no dot and no port (`user:pass/word@gitea/org/repo`);
+- a raw `@` and then a raw `/` (`user:one@two/three@host`);
+- a raw `/`, then an `@` and a name with a dot or a port, then a `/` again
+  (`user:one/two@three.four/five@host`);
+- an `@` in a user name without a password (`me@corp.example@host`), except when
+  that text looks like a token;
+- a URL without a path after the host (`https://user:password@host`).
+
+Write `@` as `%40` and `/` as `%2F` in a password: these forms are always
+removed when a path follows the host. Or keep the password out of the URL, in a
+git credential helper.
 
 ## Cross-platform hook execution
 

@@ -128,7 +128,9 @@ store or host config. Checks:
   MCP token scope advisory (`mcp-token` check: warns `unscoped_token: true`
   on full-access operator tokens; in principal-map mode (`ZMEM_MCP_TOKENS_FILE`)
   reports scoped/unscoped/revoked counts instead — never a token value)
-- Claude/Codex native-memory conflicts via read-only config inspection
+- Claude/Codex native-memory conflicts via read-only config inspection (every
+  Codex check reads `CODEX_HOME` when it is set and non-empty, else `~/.codex`,
+  and the report names that home; a damaged `config.toml` warns)
 - ZCode native memory (`zcode-native-memory` check, issue #185):
   `~/.zcode/v2/setting.json` `memoryEnabled: true` fails cutover, explicit
   `false` passes; unreadable/missing setting warns — never auto-edited
@@ -140,12 +142,14 @@ store or host config. Checks:
   Registries are read through the #184 strict codecs; missing registries
   skip and malformed ones warn — doctor never edits host state
 - Codex manifest hook trust (`untrusted-hook` check, issue #185): compares
-  the pre-approval events the repo manifest registers (SessionStart,
-  PreToolUse) with the per-handler `hooks.state` entries the Codex config
-  keeps for the `zmem` plugin or this repo's hook file (the approval hash is
-  not verified, so a pass can cover older plugin contents; doctor reads only the
-  user-level `config.toml`, not Codex's other layers). Unapproved or disabled
-  events warn `untrusted-hook <ids>`; reapproval is always manual
+  the pre-approval events (SessionStart and PreToolUse only) with the per-handler
+  `hooks.state` entries the Codex config keeps for the `zmem` plugin or this
+  repo's hook file. Each plugin needs the handlers of its own cached manifest
+  (the version Codex loads); without one, doctor uses the repo manifest and
+  says so; a damaged one warns. The approval hash is not verified, so a pass
+  can cover older plugin contents; doctor reads only the user `config.toml` of
+  that Codex home, not Codex's other layers. Unapproved or disabled events warn
+  `untrusted-hook <ids>`; reapproval is always manual
 - orphan-store inventory (issue #185): warns with `schema=`/`rows=` for
   every non-canonical SQLite store on the known host paths (plugin-data env
   dirs, `~/.zcode/memory/store.sqlite`); inspect then merge with
@@ -2428,7 +2432,9 @@ Pipeline (in order):
    consolidate would use; leftover singletons are grouped by SHARED entity
    (A-MEM lite). Every live NON-summary working row lands in exactly one
    topic. Topics of ≥3 members get a **hierarchical extractive summary**: a
-   REAL row (`type=fact`, tags exactly `summary,topic`, `signal=none`,
+   REAL row (`type=fact`, tags exactly `summary,topic`, plus
+   `prompt-injection-risk` or `auto-redacted` when the capture policy marks
+   the text, `signal=none`,
    confidence 0.5, `source_ref=organize:<members>`,
    `merged_from=<members>`), built from the first sentence of each member
    (de-duplicated, capped, never truncated mid-sentence). Members stay live;
@@ -2752,7 +2758,8 @@ actively writing.
 The hook-driven `recall --for-injection` path re-scans every selected row
 with the **credential** patterns from the write-time registry
 (`SECRET_CREDENTIAL_PATTERNS` — key=value shapes, PEM headers, `gh*_`
-tokens, AKIA keys; plus whatever shapes issue #180 adds). A matching row is
+tokens, AKIA keys; plus the shapes of issues #180 and #758, see below). A
+matching row is
 delivered as an id+type-only bullet marked `[WITHHELD: SECRET]`: its
 content, source_ref, tags, and entity names never reach the hook payload or
 the model context, it is not counted in `surfaced_count`, and the delivery
@@ -2781,6 +2788,22 @@ bullet's metadata (id, type, namespace, confidence, signal) plus the
 by design. To remove a
 confirmed secret from the store entirely, use `purge` (#255); rotation of
 any credential that was ever passively delivered remains mandatory.
+
+Issue #758 added these shapes, so an older row that holds one is now withheld:
+- a JSON member such as `"password": "<8 or more characters>"`, also with
+  escaped quotes. The key ends in `password`, `passwd`, `pwd`, `secret`,
+  `token`, `api_key` or `private_key`, or is `pass`;
+- the prefixes `glpat-`, `npm_`, `ASIA`, `hf_`, `sk_live_`, `rk_live_`,
+  `xapp-`, `SG.`, `pypi-`, `dop_v1_`, `doo_v1_`, `dor_v1_`, `shpat_`, `shpca_`,
+  `shppa_`, `shpss_`, `ya29.` and `ATATT3x`, with a long enough body;
+- a token directly after a terminal code, and a key block without its END line.
+
+The JSON rule does not know what a value means, so a row that describes a schema
+(`"token": "string, required"`) is withheld too. `get --id <uuid>` still shows
+the row. When the text is harmless, write it in another form with
+`update --id <uuid> --content "..."`, for example `token (string, required)`.
+When it is a real secret, run `rescan-secrets --apply` (below), which replaces
+only the value, and change the secret.
 
 ### rescan-secrets — live secret rescan/remediation (issue #181)
 ```
@@ -3247,7 +3270,9 @@ line, route secret-bearing content through the `capture-correction` hook
 (stdin transport) rather than pasting tokens into a note. A `queue-add` item
 is reviewed under the SAME closeout Step 0.5 rubric as any other queue item —
 there is no fast track; `--type` accepts exactly the `add` command's type
-enum, so an accepted note needs no type conversion when it is promoted.
+enum, so an accepted note needs no type conversion when it is promoted. With
+`ZMEM_REMOTE_URL` set, a namespace that holds a credential is refused: exit 2,
+`namespace_secret_like` on stderr, and no file.
 
 ### retain / retain-adapt — evidence-gated automatic retention (issue #177, default off)
 ```
@@ -3631,8 +3656,11 @@ forward instead of skipping it when the exported row's `state_rev` is
 GREATER than the local row's: the exported `applied_count`, `violated_count`,
 `confidence`, `trust_score`, `tags` and `state_rev` then replace the local
 values in one write (tags are replaced, not unioned) and the row is
-relinked. An equal or lower revision merges nothing. Peer-supplied revisions
-are ignored. A row whose content, namespace or type differs
+relinked. The safety markers are the exception: the local row keeps its
+`prompt-injection-risk` and `auto-redacted` tags, and gets
+`prompt-injection-risk` when its own text matches the local detector, whatever
+the exported tags are. An equal or lower revision merges nothing.
+Peer-supplied revisions are ignored. A row whose content, namespace or type differs
 from the local row merges nothing. Content, namespace, type, `source_ref`
 and lineage are never overwritten. `state_rev` is carried in `export-jsonl`
 output; on import a missing field reads as 0 and a value that is not a
@@ -3723,8 +3751,9 @@ value and keep the surrounding syntax; everything else whole-match-replaces:
 | `ssh`/`mysql`/`psql` `-p<value>` (attached) | value replaced | `-P<token>`; other commands' `-p`; spaced `-p <value>` |
 | `scheme://user:password@host` | password replaced | URLs without userinfo |
 | key=value (`password=`, `api_key=`, … compound names like `DB_PASSWORD=` included) | value replaced (8+ chars) | bare keywords with no `[:=]` |
-| PEM block (BEGIN…END) | whole block replaced | — |
-| token prefixes (`gh*_`, `sk-`, `AKIA`, JWT, …) | whole token replaced | — |
+| JSON member (`"password": "…"`, also inside a JSON string with `\"`) | value replaced (8+ chars) | single-quoted Python dictionaries |
+| PEM block (BEGIN…END; without END up to the last line of the key) | whole block replaced | prose after the key |
+| token prefixes (`gh*_`, `sk-`, `AKIA`/`ASIA`, JWT, `glpat-`, `npm_`, `hf_`, `sk_live_`/`rk_live_`, `xapp-`, `SG.`, `pypi-`, `dop_v1_`, `shpat_`, `ya29.`, `ATATT3x`, …), also directly after a terminal color code | whole token replaced | short names such as `npm_scripts`, `hf_datasets` |
 
 Known accepted over-redaction (issue-mandated matrix, fail-safe direction):
 for `ssh` and `psql` the lowercase `-p` is actually the PORT flag, so
@@ -4723,8 +4752,8 @@ memory. In that mode:
 
 ## Codex shared-store mode
 For Codex, the safe cutover shape is:
-- **Disable Codex native memories yourself** in `~/.codex/config.toml`; do not
-  let zmem auto-edit Codex config.
+- **Disable Codex native memories yourself** in `~/.codex/config.toml` (or
+  `$CODEX_HOME/config.toml`); do not let zmem auto-edit Codex config.
 - **Use one canonical physical store path** shared with the plugin hosts.
 - **Treat `ZMEM_TIER0=native` as the target shape**: keep Codex's own project
   instruction surface native, and use zmem for shared Tier 2 durable memory.

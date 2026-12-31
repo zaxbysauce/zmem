@@ -315,7 +315,7 @@ def _hermes_prompt_digest(value: object) -> str | None:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
-def _hermes_capture_redactor():
+def _hermes_redaction_module():
     """Load the approved dependency-free redactor without importing storelib.
 
     ``storelib.training_capture`` imports the full SQLite schema and historically
@@ -337,12 +337,30 @@ def _hermes_capture_redactor():
             return None
         redaction = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(redaction)
-        redact_training_text = redaction.redact_training_text
-        if not callable(redact_training_text):
-            return None
-        return redact_training_text
+        return redaction
     except Exception:
         return None
+
+
+def _hermes_capture_redactor():
+    redact = getattr(_hermes_redaction_module(), "redact_training_text", None)
+    return redact if callable(redact) else None
+
+
+def _hub_name_error(namespace: str) -> str | None:
+    """Why a write tool must not send this namespace to the hub, or None.
+
+    The hub refuses a name that holds a credential, but the name is then in
+    the request (issue #758). Without that check nothing is sent.
+    """
+    try:
+        refused = _hermes_redaction_module().namespace_has_credential(namespace)
+    except Exception:
+        return ("namespace_check_unavailable: the zmem checkout has no "
+                "redaction.py that loads, or it is too old; set ZMEM_HOME or "
+                "update the checkout")
+    return ("namespace_secret_like: the namespace holds a credential"
+            if refused else None)
 
 
 def _hermes_redacted_ticket_text(value: object, *, max_bytes: int) -> str | None:
@@ -1830,6 +1848,13 @@ _ADD_SCHEMA: Dict[str, Any] = {
                 "type": "boolean",
                 "description": "Request versioned add and fold details; default false.",
             },
+            "inspect_spelling": {
+                "type": "boolean",
+                "description": (
+                    "Offer inspect_keeper when a normalized-equal add kept other "
+                    "spelling or whitespace than sent; implies include_outcome."
+                ),
+            },
             "type": {
                 "type": "string",
                 "enum": _ADD_TYPE_ENUM,
@@ -2099,6 +2124,35 @@ def _capture_identity_middleware(*, tool_name, args, next_call, session_id=None,
         _capture_call.reset(marker)
 
 
+# BEGIN GENERATED confirmed_add. Edit storelib/add_outcome.py, then run
+# python scripts/sync_add_receipt.py
+def _confirmed_add(payload):
+    return (isinstance(payload, dict)
+            and isinstance(payload.get("id"), str)
+            and bool(payload["id"].strip())
+            and payload.get("ok") is not False
+            and not payload.get("error")
+            and payload.get("result") in ("stored", "deduped"))
+# END GENERATED confirmed_add
+
+
+def _add_receipt_options(args: Dict[str, Any], content: str):
+    """Read the receipt opt-ins of one add.
+
+    Returns (projection wanted, text for the hub, hub arguments, CLI flags).
+    """
+    if args.get("inspect_spelling") is not True:
+        wanted = args.get("include_outcome") is True
+        return (wanted, content, {"include_outcome": True} if wanted else {},
+                ["--include-outcome"] if wanted else [])
+    # Compare what the caller sent: the hub trims for itself, and the local
+    # store gets the digest because the text it receives is already trimmed.
+    sent = args["content"]
+    digest = hashlib.sha256(sent.encode("utf-8", "surrogatepass")).hexdigest()
+    return (True, sent, {"include_outcome": True, "inspect_spelling": True},
+            ["--include-outcome", "--inspect-spelling", digest])
+
+
 def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]:
     # Load the pure response contract without injecting the store stack into
     # the host application's module search path.
@@ -2112,15 +2166,12 @@ def _relay_add_outcome(response: Dict[str, Any], payload: Any) -> Dict[str, Any]
                 spec.loader.exec_module(module)
                 if callable(getattr(module, "with_add_outcome", None)):
                     return module.with_add_outcome(response, payload)
-    except (OSError, ImportError, SyntaxError):
+    except Exception:
         # An interrupted or mixed installation cannot erase a write receipt.
         pass
     # Mixed installations may lack the projection helper. Preserve a
     # confirmed legacy receipt without inventing new fold details.
-    if (isinstance(payload, dict) and isinstance(payload.get("id"), str)
-            and payload["id"].strip() and payload.get("ok") is not False
-            and not payload.get("error")
-            and payload.get("result") in ("stored", "deduped")):
+    if _confirmed_add(payload):
         return {**response, "add_outcome_status": "unavailable"}
     return {"error": "add_outcome_unconfirmed", "outcome": "unknown"}
 
@@ -4528,7 +4579,6 @@ class ZmemMemoryProvider(MemoryProvider):
 
     def _tool_add(self, args: Dict[str, Any], *, capture_op_id: str | None = None) -> str:
         consts = _store_constants()
-        include_outcome = args.get("include_outcome") is True
         mtype = (args.get("type") or "").strip()
         content = (args.get("content") or "").strip()
         if not mtype:
@@ -4590,16 +4640,20 @@ class ZmemMemoryProvider(MemoryProvider):
             )
         if mtype == "state" and not expiry_class:
             return _tool_error("type=state requires expiry_class")
+        include_outcome, hub_text, hub_options, cli_options = _add_receipt_options(
+            args, content)
         # Issue #289 (T-10): in MCP mode the write routes to the hub's add
         # tool through the provider transport — never a local store.py
         # subprocess (the hub stamps attribution and clamps taint itself).
         if self._remote_active():
+            if error := _hub_name_error(ns):
+                return _tool_error(error)
             resp = self._transport.add(
-                content, type_=mtype, namespace=ns, signal=signal,
+                hub_text, type_=mtype, namespace=ns, signal=signal,
                 source_ref=source_ref, tags=tags, taint=taint,
                 expiry_class=expiry_class or None,
                 inject_until=inject_until or None,
-                **({"include_outcome": True} if include_outcome else {}))
+                **hub_options)
             return _transport_write_response(resp, ok_result="stored", action="Add",
                                              include_outcome=include_outcome)
         # PR-review PRR-L (issue #59 review round): Hermes writes are agent
@@ -4618,8 +4672,7 @@ class ZmemMemoryProvider(MemoryProvider):
             # structured data (parity with the MCP add tool).
             "--json",
         ]
-        if include_outcome:
-            cli_args.append("--include-outcome")
+        cli_args += cli_options
         if tags:
             cli_args += ["--tags", tags]
         if source_ref:
@@ -4734,6 +4787,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # Issue #289 (T-10): MCP mode routes the update to the hub's update
         # tool (namespace-guarded, attribution-stamped server-side).
         if self._remote_active():
+            if ns_override and (error := _hub_name_error(ns_override)):
+                return _tool_error(error)
             resp = self._transport.update(
                 mid, content, namespace=ns_override or None,
                 type_=mtype or None, tags=tags or None,
@@ -5084,6 +5139,8 @@ class ZmemMemoryProvider(MemoryProvider):
         # hub's add tool; the local maintenance legs never run remotely
         # (this tool has none — "No note ⇒ no-write ack").
         if self._remote_active():
+            if error := _hub_name_error(ns):
+                return _tool_error(error)
             r2 = self._transport.add(
                 note, type_="fact", namespace=ns, signal="none",
                 source_ref="session_end", taint="untrusted_tool")
