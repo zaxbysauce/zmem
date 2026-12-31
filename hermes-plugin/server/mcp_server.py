@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -1238,8 +1239,11 @@ def _sanitize_store_error(r: dict[str, Any], limit: int = 200) -> str:
     store.py failure for return to a REMOTE client. The stable ``[zmem] …``
     refusal lines ARE the contract and pass through verbatim; anything else
     (tracebacks, argparse blobs) is collapsed + truncated so raw stderr never
-    leaks wholesale to the network client."""
-    text = (r.get("stderr") or r.get("stdout") or "").strip()
+    leaks wholesale to the network client.
+
+    The text never comes from the child's stdout (issue #623): a read prints
+    its rows there, and a failure is reported before the namespace check."""
+    text = (r.get("stderr") or "").strip()
     if not text:
         return "store command failed (no diagnostic)"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -1391,6 +1395,11 @@ def _namespace_guard_denial(
     return None
 
 
+# Commands whose ``[zmem]`` stdout lines report their own change. The stdout
+# of every other command can hold rows, so it never enters an error text.
+_REPORTING_WRITES = frozenset({"add", "update", "supersede", "invalidate"})
+
+
 def _run_store(
     args: list[str], input_text: str | None = None,
     timing: Optional[dict[str, int]] = None,
@@ -1457,16 +1466,20 @@ def _run_store(
         effective = _STORE_TIMEOUT_S if timeout is None else timeout
         # N-24/F-1: CPython populates exc.stdout on Windows via the post-kill
         # communicate(); a post-commit kill's stdout carries the
-        # "[zmem] added memory <id>" line. _sanitize_store_error prefers
-        # stderr, so the evidence is appended INTO the stderr text (bounded)
-        # — the caller's detail then names the commit that landed.
+        # "[zmem] added memory <id>" line. _sanitize_store_error reads
+        # stderr only, so the evidence is appended INTO the stderr text (bounded)
+        # — the caller's detail then names the commit that landed. Only the
+        # report lines of a write are evidence (issue #623).
         child_stdout = exc.stdout or ""
         if isinstance(child_stdout, bytes):
             child_stdout = child_stdout.decode("utf-8", errors="replace")
-        child_stdout = child_stdout.strip()
+        report = " ".join(
+            line.strip() for line in child_stdout.splitlines()
+            if line.startswith("[zmem]")
+        ) if args and args[0] in _REPORTING_WRITES else ""
         stderr_text = f"store.py timed out after {effective}s"
-        if "[zmem]" in child_stdout:
-            stderr_text += " | child stdout: " + child_stdout[:200]
+        if report:
+            stderr_text += " | child stdout: " + report[:200]
         result = {
             "ok": False,
             "stdout": exc.stdout or "",
@@ -4344,9 +4357,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
     ) -> dict[str, Any]:
         """Show one memory row by id (issue #289, T-10 remote read route).
 
-        Serves the remote ``store.py get`` subcommand.  For a SCOPED token
-        the target row's namespace is read first and must be in the token's
-        allow-list (the supersede tool's get-first guard, read-only variant).
+        Serves the remote ``store.py get`` subcommand with one store read.
+        For a SCOPED token the namespace in that same payload must be in the
+        token's allow-list, so the row that was checked is the row returned.
         """
         if not _protocol_allowed(client_protocol):
             return _protocol_refusal(client_protocol)
@@ -4358,31 +4371,27 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         mid = (id or "").strip()
         if not mid:
             return _error("id is required")
-        caller = current_principal()
-        if caller.scoped:
-            gr = await _run_store_async(["get", "--id", mid],
-                                        deadline=deadline, pool="read")
-            if not gr["ok"]:
-                return _error(
-                    _sanitize_store_error(gr) or f"memory id {mid} not found")
-            try:
-                target_ns = (json.loads((gr["stdout"] or "").strip())
-                             .get("namespace") or "")
-            except (json.JSONDecodeError, AttributeError):
-                target_ns = ""
-            denied = _guard_namespace(target_ns)
-            if denied:
-                return denied
         r = await _run_store_async(["get", "--id", mid],
                                    deadline=deadline, pool="read")
         if not r["ok"]:
-            sanitized = _sanitize_store_error(r)
-            return _error(sanitized or f"memory id {mid} not found")
+            return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
+        parsed = None
+        malformed = None
         try:
             parsed = json.loads(stdout) if stdout else None
         except json.JSONDecodeError as exc:
-            return _error(f"non-JSON from store.py get: {exc}")
+            malformed = _error(f"non-JSON from store.py get: {exc}")
+        # Issue #623: guard the payload that this call returns. The guard
+        # resolves the principal after the read, so a scope change or a
+        # revocation during the read also applies. It runs before the shape
+        # errors: a scoped caller gets the same denial for unusable output.
+        row = parsed if isinstance(parsed, dict) else {}
+        denied = _guard_namespace(row.get("namespace") or "")
+        if denied:
+            return denied
+        if malformed is not None:
+            return malformed
         return parsed if isinstance(parsed, dict) else _error(
             "unexpected get payload shape")
 
@@ -4425,6 +4434,9 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         args += _namespace_flag(namespace)
         r = await _run_store_async(args, deadline=deadline, pool="read")
         if not r["ok"]:
+            # ``knowledge --json`` reports a refusal as an object on stdout.
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                r = {**r, "stderr": str(json.loads(r["stdout"])["error"])}
             return _store_failure(r)
         stdout = (r["stdout"] or "").strip()
         try:

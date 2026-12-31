@@ -57,6 +57,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   tools of Hermes need a zmem checkout of this version or newer
   ([#758](https://github.com/zaxbysauce/zmem/issues/758)).
 
+- The hub `get_memory` tool reads the store once and checks the namespace in
+  that same record, and store commands build only the options that they need.
+  Hub error messages no longer repeat what a failed or stopped store command
+  printed: on a shared hub, such a message of `get_memory`, `supersede`,
+  `update` or `invalidate` could show a memory of another project
+  ([#623](https://github.com/zaxbysauce/zmem/issues/623)).
+
 - zmem now follows a Claude Code installation that you moved with
   `CLAUDE_CONFIG_DIR`. The host refresh, skill promotion and `mine-history` use
   the moved directory, and `doctor` reports an unreadable plugin registry as
