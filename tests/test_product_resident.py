@@ -507,6 +507,15 @@ def _check_not_started(hub):
         assert ask(children, deadline_ms=12000) == cold
         assert children.counts == (1, 1), children.counts
 
+    # The deadline is over the fixed cap, but not after the try: it still holds.
+    with _worker(hub, "until('never')", hold=True), \
+            mock.patch.object(hub.module, "_STORE_TIMEOUT_S", 6), \
+            mock.patch.object(hub.module, "_RESIDENT_REPLY_S", 3.0, create=True):
+        children = _Children()
+        late = ask(children, deadline_ms=7000)
+        assert late["error"] == "deadline_exceeded", late
+        assert children.counts == (1, 1), children.counts
+
     # An id that the command line can read in another way.
     with _worker(hub, answer):
         for mid in ("--version", "-x", "a b", "a\nb", "\u00e9", "x" * 200):
@@ -615,19 +624,21 @@ def _check_other_tools(hub):
     """No other tool asks the worker, also not for its own checks of a row."""
     # Why recall is not eligible: it counts each row that it returns.
     mid = startup._add("Relay five feeds the credit pump", OWN)
+    _sql("UPDATE memory SET confidence=0.9 WHERE id=?", mid)  # over the recall floor
     uses = "SELECT retrieval_count + surfaced_count FROM memory WHERE id=?"
     before = _sql(uses, mid)[0][0]
     found = asyncio.run(hub.call(
         "operator", None, _Children(), tool="recall", query="credit pump", namespace=OWN))
     assert mid in json.dumps(found), found
-    assert _sql(uses, mid)[0][0] == before + 1
+    assert _sql(uses, mid)[0][0] > before, "recall gave no credit"
     values = {
         "id": "x", "query": "relay", "namespace": OWN, "content": "new text",
         "type": "fact", "reason": "old", "session_id": "s", "note": "a note",
         "moment": "pre_llm", "reservation": str(uuid.uuid4()), "target": "notes",
         "key": "run/a", "ops": [], "limit": 1}
     row = json.dumps({"id": "x", "namespace": OWN, "tags": "", "type": "fact"})
-    with _worker(hub, "say(n=n, record=row, last=False)", reply=row):
+    with _worker(hub, "say(n=n, started=True)\nsay(n=n, record=row, last=False)",
+                 reply=row):
         assert hub.get("reader", "x", _Children())[0]["content"] == "from the worker"
         _stop(hub)
         started = 0

@@ -1672,22 +1672,24 @@ def _get_resident_reader() -> _ResidentReader:
         return _resident_reader
 
 
-def _run_resident_get(args: list[str], timeout: Optional[float] = None,
+def _run_resident_get(args: list[str], deadline: "Optional[_Deadline]" = None,
                       **kwargs: Any) -> dict[str, Any]:
     """``_run_store(["get", "--id", <id>])`` through the resident reader.
 
     A read that did not start goes to ``_run_store`` once, within the rest of
-    ``timeout``. A read that started is not repeated.
+    ``deadline``. A read that started is not repeated.
     """
-    began = time.perf_counter()
-    half = (_STORE_TIMEOUT_S if timeout is None else timeout) / 2
+    half = min(_STORE_TIMEOUT_S,
+               _STORE_TIMEOUT_S if deadline is None else deadline.remaining_s()) / 2
     try:
         record = _get_resident_reader().read(
             _resolve_store_py().with_name("resident_reader.py"),
             _hub_child_env(), args[2], min(_RESIDENT_REPLY_S, half))
     except _ReadNotStarted:
-        if timeout is not None:
-            kwargs["timeout"] = max(0.0, timeout - (time.perf_counter() - began))
+        # The try used time, so apply the rule of _run_store_async again.
+        remaining = _STORE_TIMEOUT_S if deadline is None else deadline.remaining_s()
+        if remaining < _STORE_TIMEOUT_S:
+            kwargs["timeout"] = remaining
         return _run_store(args, **kwargs)
     except _ReadLost:
         error = ("the resident reader stopped during the read; "
@@ -1876,7 +1878,8 @@ async def _run_store_async(
             submit_kwargs["timeout"] = remaining
     try:
         if resident:
-            cfut = executor.submit(_run_resident_get, args, **submit_kwargs)
+            cfut = executor.submit(
+                _run_resident_get, args, deadline, **submit_kwargs)
         elif timing is None:
             # Preserve the historical call shape for partial deployments and
             # tests that provide a compatible _run_store shim without
