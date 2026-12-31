@@ -486,6 +486,7 @@ def test_an_event_that_only_the_cached_plugin_registers(tmp_path):
 @pytest.mark.parametrize("content", [
     "{not json", [], {"hooks": []}, {"hooks": {"PreToolUse": "x"}},
     {"hooks": {"PreToolUse": [{}]}},
+    {"hooks": {"SessionStart": [{"hooks": [None]}]}},
 ])
 def test_a_malformed_cached_manifest_warns_and_is_named(tmp_path, content):
     path = _plugin(tmp_path, content)

@@ -4039,6 +4039,7 @@ def _codex_manifest_shape_ok(data) -> bool:
     return isinstance(events, dict) and all(
         isinstance(groups, list) and all(
             isinstance(group, dict) and isinstance(group.get("hooks"), list)
+            and all(isinstance(handler, dict) for handler in group["hooks"])
             for group in groups)
         for groups in events.values())
 
