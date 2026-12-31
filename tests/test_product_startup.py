@@ -631,11 +631,13 @@ real, reads = pure_read.memory_record, []
 def then_changed(conn, mid):
     record = real(conn, mid)
     reads.append(record["content"])
-    if len(reads) == 1:
+    if len(reads) == 1 and "change" in sys.argv:
         writer = sqlite3.connect(schema.STORE_PATH)
         writer.execute("UPDATE memory SET content='after' WHERE id=?", (mid,))
         writer.commit()
         writer.close()
+    if len(reads) == 1 and "fail" in sys.argv:
+        raise sqlite3.DatabaseError("mixed pages")
     return record
 
 pure_read.memory_record = then_changed
@@ -649,36 +651,51 @@ def test_pure_read_of_a_changed_store():
     folder = Path(tempfile.mkdtemp(prefix="changed-", dir=_SCRATCH))
     env = _pure_env(folder)
     with mock.patch.dict(os.environ, env, clear=True):
-        mid = _add("before", OWN)
-        done = subprocess.run(
-            [sys.executable, "-X", "utf8", "-c", _CHANGED_READ, str(SCRIPTS), mid],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
-        assert done.returncode == 0, done.stderr[-800:]
-        assert json.loads(done.stdout) == ["after", ["before", "after"]]
-        assert b"private snapshot" in done.stderr
+        for steps in (["change"], ["change", "fail"], ["fail"]):
+            mid = _add("before", OWN)
+            done = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", _CHANGED_READ, str(SCRIPTS),
+                 mid, *steps],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=WAIT_S)
+            if steps == ["fail"]:  # the store did not change: a real failure
+                assert done.returncode and b"mixed pages" in done.stderr, done
+                continue
+            assert done.returncode == 0, (steps, done.stderr[-800:])
+            assert json.loads(done.stdout) == ["after", ["before", "after"]], steps
+            assert b"private snapshot" in done.stderr
     assert not list(Path(env["TMPDIR"]).iterdir()), "a copy of the store is left"
 
 
-def test_pure_read_refuses():
-    """A store that is not migrated or not local gives RuntimeError."""
+def test_pure_read_not_local():
+    """A store that is not on a local disk gives RuntimeError."""
+    folder = Path(tempfile.mkdtemp(prefix="synced-", dir=_SCRATCH))
+    env = _pure_env(folder)
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("Relay sixteen feeds the far pump", OWN)
+    synced = {key: value for key, value in env.items() if key.upper() != "ONEDRIVE"}
+    done = _pure_read(mid, {**synced, "OneDrive": str(folder)})
+    assert done.returncode and b"RuntimeError: zmem: refusing" in done.stderr, (
+        done.stderr[-800:])
+
+
+def test_pure_read_not_migrated():
+    """A store with an older or no version stamp gives RuntimeError."""
     folder = Path(tempfile.mkdtemp(prefix="stamp-", dir=_SCRATCH))
     env = _pure_env(folder)
     with mock.patch.dict(os.environ, env, clear=True):
         mid = _add("Relay fifteen feeds the old pump", OWN)
         assert _pure_read(mid, env).returncode == 0
-        synced = {key: value for key, value in env.items()
-                  if key.upper() != "ONEDRIVE"}
-        away = _pure_read(mid, {**synced, "OneDrive": str(folder)})
-        assert away.returncode and b"RuntimeError: zmem: refusing" in away.stderr, (
-            away.stderr[-800:])
+        served = []
         for change in ("UPDATE meta SET value=CAST(value AS INTEGER) - 1 "
                        "WHERE key='schema_version'",
                        "DELETE FROM meta WHERE key='schema_version'"):
             with contextlib.closing(sqlite3.connect(env["ZMEM_STORE"])) as conn, conn:
                 assert conn.execute(change).rowcount == 1
             done = _pure_read(mid, env)
-            assert done.returncode and b"RuntimeError: store schema" in done.stderr, (
-                change, done.stdout, done.stderr[-800:])
+            if not (done.returncode
+                    and b"RuntimeError: store schema" in done.stderr):
+                served.append((change, done.returncode, done.stderr[-200:]))
+        assert not served, "\n".join(map(str, served))
 
 
 def test_pure_read():
