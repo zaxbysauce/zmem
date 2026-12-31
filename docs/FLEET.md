@@ -759,9 +759,10 @@ subcommand into four bands — no split-brain local store on a remote box:
   use this gate calls `storelib.pure_read_memory(id, version=1)`. It changes
   no store file and leaves no `-wal` or `-shm` file. Its cost grows with the
   store, and it reads a private temporary copy when another process has the
-  store open or changes it. It returns superseded, invalidated and expired rows, and it does
-  not check access: its caller must check the `namespace` of the record. The
-  contract is in `storelib/pure_read.py`.
+  store open or changes it. It returns superseded, invalidated and expired
+  rows, and it does not check access: its caller must check the `namespace` of
+  the record. It refuses a store file that is a symbolic link. The contract is
+  in `storelib/pure_read.py`.
 - **ALLOW-LOCAL** (verified store-independent or read-only-no-create):
   `failures`, `signals`, `corrections`, `queue-list`, `queue-clear`,
   `queue-add`, `source-exists`, `source-ref-exists`, `ops-append`,

@@ -18,7 +18,8 @@ of that:
 - It never uses the fleet path. ``ZMEM_REMOTE_URL`` has no effect on it.
 - It raises ValueError only for another contract version, before it opens the
   store. It raises OSError, RuntimeError or sqlite3.Error when the store is
-  missing, busy, damaged, not on a local disk, too new or not yet migrated.
+  missing, busy, damaged, a symbolic link, not on a local disk, too new or
+  not yet migrated.
   None of these means "not found".
 """
 from __future__ import annotations
@@ -47,6 +48,8 @@ def pure_read_memory(memory_id: str, *, version: int) -> dict | None:
     path = schema.STORE_PATH
     if not path.is_file():
         raise FileNotFoundError(path)
+    if path.is_symlink():  # SQLite keeps the -wal file beside the target
+        raise RuntimeError(f"the store file {path} is a symbolic link")
     try:
         lease = schema._acquire_open_lease("pure-read")
     except ValueError as exc:  # the store is not on a local disk

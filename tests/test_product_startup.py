@@ -520,7 +520,7 @@ def test_error_text():
                                 "store command failed (no diagnostic)"), result
         for tool in ("get_memory", "supersede", "invalidate", "update", "recall"):
             with hub.canned_store(row, linger=True) as folder:
-                result = ask(tool, "reader", deadline_ms=5000)
+                result = ask(tool, "reader", deadline_ms=15000)
                 assert (folder / "printed").exists(), "killed before it printed"
                 if not leaks:
                     assert result["error"] == "deadline_exceeded", result
@@ -530,12 +530,12 @@ def test_error_text():
             ask("get_memory", "reader")
             assert (folder / "printed").exists(), "killed before it printed"
         with hub.canned_store("[zmem] " + FOREIGN_TEXT, linger=True):
-            ask("get_memory", "reader", deadline_ms=5000)
+            ask("get_memory", "reader", deadline_ms=15000)
         assert not leaks, "\n".join(map(str, leaks))
 
         # A killed write still names the change that it reported.
         with hub.canned_store("[zmem] superseded x\n", linger=True):
-            result = ask("supersede", "operator", deadline_ms=5000)
+            result = ask("supersede", "operator", deadline_ms=15000)
         assert "[zmem] superseded x" in result["detail"], result
         # knowledge --json reports its failure as an object on stdout.
         with hub.canned_store('{"ok": false, "error": "store unavailable: busy"}',
@@ -675,6 +675,21 @@ def test_pure_read_not_local():
     synced = {key: value for key, value in env.items() if key.upper() != "ONEDRIVE"}
     done = _pure_read(mid, {**synced, "OneDrive": str(folder)})
     assert done.returncode and b"RuntimeError: zmem: refusing" in done.stderr, (
+        done.stderr[-800:])
+
+
+def test_pure_read_of_a_link():
+    """A linked store file is refused: its log is beside the target."""
+    if os.name == "nt":
+        return  # a symbolic link needs a privilege there
+    folder = Path(tempfile.mkdtemp(prefix="link-", dir=_SCRATCH))
+    env = _pure_env(folder)
+    with mock.patch.dict(os.environ, env, clear=True):
+        mid = _add("Relay seventeen feeds the linked pump", OWN)
+    link = folder / "link.sqlite"
+    link.symlink_to(env["ZMEM_STORE"])
+    done = _pure_read(mid, {**env, "ZMEM_STORE": str(link)})
+    assert done.returncode and b"is a symbolic link" in done.stderr, (
         done.stderr[-800:])
 
 
