@@ -1416,8 +1416,10 @@ To compare a restore:
 4. Make the backup and restore it to a separate place.
 5. Run `compare` within 24 hours.
 
-The manifest holds record IDs, times, and digests, but no memory text. Keep it
-private: a digest can confirm a guess of a short text. It is not signed.
+The manifest holds record IDs, times, and digests, but no memory text. An ID
+that is not a UUID is replaced by a digest, because an imported ID can be any
+text. Keep the manifest private: a digest can confirm a guess of a short text.
+It is not signed.
 
 `compare` works by ID, so two records that exchanged their IDs are found when
 all totals are equal. `unexpected` lists differences from before the cut.
@@ -1427,8 +1429,7 @@ Edits that store no time of their own, such as a tag change, count as
 unexpected. `lineage` covers successors, links, entities, evidence, and
 episodes. `credits` covers use counts, feedback, trust, tags, and expiry.
 `pending_work` covers the receipts that settle retried operations. Each list
-shows at most 20 IDs, with the total. An ID that is not a UUID is shown as a
-digest, because an imported ID can be any text.
+shows at most 20 IDs, with the total.
 
 | Exit code | Meaning |
 |---|---|

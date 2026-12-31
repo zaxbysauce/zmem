@@ -10,7 +10,8 @@ service, so no connection string reaches the command line. Reasons are fixed
 texts: the text of a driver, SQLite or argparse error can hold a path, a host
 or a secret, so it is never printed. The manifest holds IDs, times and digests,
 but no memory text. The report shows at most ``MAX_IDS`` IDs of each kind. An ID
-that is not a UUID is shown as a digest, because an import can bring any text.
+that is not a UUID is replaced by a digest in the manifest and in the report,
+because an import can bring any text.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ MAX_IDS = 20
 MAX_RECORDS = 100_000
 MAX_MANIFEST_AGE_S = 24 * 3600
 
+_DIGEST_LABEL_RE = re.compile(r"sha256:[0-9a-f]{32}")
 _SERVICE_RE = re.compile(r"pg-service:([A-Za-z0-9_.-]{1,64})")
 # The rule of mcp_server.main(): both settings select PostgreSQL, none SQLite.
 _HUB_SETTINGS = ("ZMEM_MCP_POSTGRES_PASSIVE_CONNINFO",
@@ -192,6 +194,19 @@ def _digest(value) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
+def _label(value: str) -> str:
+    """A UUID as it is, any other text as a digest. A label stays the same."""
+    try:
+        if str(uuid.UUID(value)) == value:
+            return value
+    except ValueError:
+        pass
+    if _DIGEST_LABEL_RE.fullmatch(value):
+        return value
+    return "sha256:" + hashlib.sha256(
+        value.encode("utf-8", "replace")).hexdigest()[:32]
+
+
 def _epoch(*values) -> float | None:
     """The latest readable time of the arguments, or None."""
     from storelib.tag_review import _created
@@ -308,7 +323,7 @@ def _sqlite_state(path: Path) -> dict:
             lineage[row["id"]].update(_digest([row[name] for name in (
                 "superseded_at", "valid_until", "update_of", "merged_from",
             )]).encode("ascii"))
-            records[str(row["id"])] = [
+            records[_label(str(row["id"]))] = [
                 _epoch(row["ingestion_ts"]),
                 _epoch(changed.get(row["id"]), row["superseded_at"]),
                 _epoch(row["last_retrieved"], row["last_surfaced"]),
@@ -541,15 +556,6 @@ def _read_manifest(value: str) -> dict:
 
 # -- reports ----------------------------------------------------------------
 
-def _label(value: str) -> str:
-    try:
-        if str(uuid.UUID(value)) == value:
-            return value
-    except ValueError:
-        pass
-    return "sha256:" + hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:12]
-
-
 def _listing(ids: list) -> dict:
     return {"total": len(ids), "ids": [_label(value) for value in sorted(ids)[:MAX_IDS]],
             "truncated": len(ids) > MAX_IDS}
@@ -622,6 +628,8 @@ def _plan(args) -> int:
         target_at = _endpoint(args.target, "--target")
         if target_at[0] != "postgresql":
             _invalid("--target must be pg-service:NAME")
+    if args.manifest_out is not None:
+        _check_new_file(args.manifest_out)
 
     active = _active_backend()
     blocking = []
@@ -688,10 +696,20 @@ def _plan(args) -> int:
         manifest_written=written)
 
 
-def _save(value: str, state: dict) -> bool:
-    """Write a new private file. An existing file is never replaced."""
+def _check_new_file(value: str) -> None:
+    """Refuse a bad name before the store is read, which can take long."""
     if value.endswith(("-wal", "-shm", "-journal")):
         _invalid("--manifest-out must not have the name of a SQLite side file")
+    try:
+        usable = Path(value).parent.is_dir() and not os.path.lexists(value)
+    except (OSError, ValueError):
+        usable = False
+    if not usable:
+        _invalid("--manifest-out must be a new file in an existing folder")
+
+
+def _save(value: str, state: dict) -> bool:
+    """Write a new private file. An existing file is never replaced."""
     try:
         file = os.fdopen(os.open(
             value, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8")

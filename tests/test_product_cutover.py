@@ -389,7 +389,7 @@ def test_diff():
         assert blocked == {"confirmed_loss", "unexpected_differences",
                            "capabilities_differ", "uncertain_work"}
         unexpected, uncertain = report["unexpected"], report["uncertain"]
-        hidden = "sha256:" + hashlib.sha256(PRIVATE.encode()).hexdigest()[:12]
+        hidden = "sha256:" + hashlib.sha256(PRIVATE.encode()).hexdigest()[:32]
         assert sorted(unexpected["missing"]["ids"]) == [_id(3), hidden]
         assert unexpected["extra"]["ids"] == [_id(60)]
         assert unexpected["lineage"]["ids"] == [_id(4), _id(6)]
@@ -526,6 +526,7 @@ def test_decision():
         case.invalid("plan", "--source", source, "--target", good)
         case.invalid("plan", "--source", "pg-service:a", "--target", "pg-service:a")
         case.invalid("plan", "--source", source, "--manifest-out", good)
+        case.invalid("plan", "--source", source, "--manifest-out", f"{source}-wal")
 
         # On a client of a hub the command is refused, and it opens nothing.
         before = case.files()
