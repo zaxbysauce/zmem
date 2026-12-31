@@ -129,8 +129,9 @@ def test_reuse():
         before, beside = _contents(), _beside_store()
         for _ in range(5):
             assert hub.get("reader", mid, children)[0] == expected
-        assert _contents() == before, "a warm read changed the store"
+        # First the files: the connections of _contents would tidy them.
         assert _beside_store() == beside, "a warm read left a file"
+        assert _contents() == before, "a warm read changed the store"
 
         _check_each_change_is_seen(hub, mid, children)
         assert children.counts == (1, 0), children.counts
