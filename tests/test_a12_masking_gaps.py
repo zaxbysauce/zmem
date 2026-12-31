@@ -11,6 +11,7 @@ Run: python tests/test_a12_masking_gaps.py
 from __future__ import annotations
 
 import atexit
+import base64
 import contextlib
 import importlib.util
 import json
@@ -185,6 +186,38 @@ def test_positions_follow_the_new_rules():
 
 # --- names ----------------------------------------------------------------
 
+def test_run_after_a_token_and_a_slash():
+    """The plain rule for a long run hid all of this text before the new shapes."""
+    for token in ("ASIA" + "A1B2C3D4" * 2, "ATATT3x" + RUN * 2,
+                  ESC + "[31mAKIA" + "A1B2C3D4" * 2):
+        shown = _mask("use " + token + "/" + RUN * 3 + " now")
+        assert RUN not in shown and shown.endswith(MARK + " now"), shown
+
+
+def test_warning_shows_no_part_of_the_match():
+    from storelib import write
+    source = Path(redaction.__file__).read_text(encoding="utf-8")
+    basic = base64.b64encode(("bob:" + WORD).encode()).decode()
+    texts = [(head + value + tail, value) for head, value, tail in (
+        ('{"password": "', WORD, '"}'), ('{\\"token\\": \\"', WORD, '\\"}'),
+        ("password=", WORD, ""), ("\npass=", WORD, ""), ("Bearer ", WORD * 2, ""),
+        ("Basic ", basic, ""), (BEGIN + "\n", RUN * 4, "\n" + END),
+        ("sshpass -p ", WORD, ""), ("--password=", WORD, ""),
+        ("mysql -p", WORD, ""), ("https://bob:", WORD, "@db.example.test"),
+        ("", HEX, ""), ("", RUN * 5, ""), ("", GHP, ""), ("", JWT, ""),
+        (ESC + "[31m", GHP, ""))]
+    texts += [(head + body, head + body) for head, body in NEW_SHAPES.items()]
+    for text, value in texts:
+        for fields in ((text, ""), ("a note", text), ("a note", "", text)):
+            shown = "\n".join(write._check_secrets(*fields))
+            assert "possible secret-like text" in shown, text[:14]
+            # The warning may name the rule, so its own text does not count.
+            leaked = [part for part in (value[i:i + 5]
+                                        for i in range(len(value) - 4))
+                      if part in shown and part not in source]
+            assert not leaked, (text[:14], shown)
+
+
 def test_new_shapes_as_a_name():
     has = redaction.namespace_has_credential
     for start, body in NEW_SHAPES.items():
@@ -345,6 +378,80 @@ def test_retained_prose_is_unchanged():
     items = _items(data)
     assert [item["message"] for item in items] == [prose], items
     assert "secret_warning" not in items[0], items
+
+
+def test_retained_commit_on_its_own_line():
+    """The label is on the line before; the text is joined before that check."""
+    data = _data("commit")
+    _retain(_env(data), "remember: deploy commit\n" + HEX[:40])
+    items = _items(data)
+    assert [item["message"] for item in items] == [
+        "remember: deploy commit " + HEX[:40]], items
+    assert "secret_warning" not in items[0], items
+    # The same run without a label is still masked.
+    data = _data("run")
+    _retain(_env(data), "remember: use this value\n" + HEX[:40])
+    items = _items(data)
+    assert [item["message"] for item in items] == [
+        "remember: use this value " + MARK], items
+    assert items[0]["secret_warning"] is True, items
+
+
+# --- mined errors ---------------------------------------------------------
+
+def _mine(data, texts):
+    """Queue the tool errors of one OpenCode session; the queue afterwards."""
+    import host
+    project = data / "project"
+    archive = data / "archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    project.mkdir(exist_ok=True)
+    (archive / "session.jsonl").write_text("".join(json.dumps(
+        {"harness": "opencode", "session_id": "s-758", "workdir": str(project),
+         "role": "assistant", "blocks": [{"type": "tool", "text": text}]}) + "\n"
+        for text in texts), encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "store.py"), "mine-history",
+         "--source", "opencode", "--transcript-dir", str(archive), "--queue"],
+        env=_env(data), cwd=data, capture_output=True, text=True,
+        encoding="utf-8", timeout=120)
+    assert done.returncode == 0, done.stderr
+    path = correction_queue.queue_path_for(
+        host.resolve_namespace(project), data / "queue")
+    return path, json.loads(path.read_text(encoding="utf-8"))
+
+
+def _old_key(text):
+    return "err|session|" + " ".join(text.split())[:120]
+
+
+def test_mined_error_keeps_no_text_in_its_key():
+    data = _data("mined")
+    _path, items = _mine(data, [
+        "Connection refused: password=" + WORD + "  for host one",
+        "Connection refused: host two"])
+    assert len({item["dedup_key"] for item in items}) == 2, items
+    for item in items:
+        assert "refused" not in item["dedup_key"], item["dedup_key"]
+    assert _files_with(data / "queue", WORD) == []
+
+
+def test_mined_error_is_queued_once_with_an_old_or_a_new_key():
+    texts = ["Connection refused: password=" + WORD + "  for host one",
+             "Connection refused: host | two"]
+    data = _data("mined-keys")
+    path, items = _mine(data, texts)
+    assert len(_mine(data, texts)[1]) == 2, "new keys"
+    # A queue of an older version: the key holds the text.
+    old = [dict(item, dedup_key=_old_key(text))
+           for item, text in zip(items, texts)]
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert len(_mine(data, texts)[1]) == 2, "old keys"
+    # One entry of each kind, and one new error.
+    path.write_text(json.dumps([old[0], items[1]]), encoding="utf-8")
+    after = _mine(data, texts + ["Connection refused: host three"])[1]
+    assert len(after) == 3 and "three" in after[2]["message"], after
+    assert after[0]["dedup_key"] == _old_key(texts[0]), after[0]
 
 
 def test_damaged_queue_message_hides_the_name():
@@ -509,6 +616,19 @@ def test_hermes_writes_nothing_when_the_check_cannot_run():
                     tool, {**args, "namespace": "project:plain758"})
                 assert calls == [], (tool, calls)
                 assert "namespace_check_unavailable" in shown, (tool, shown)
+        # An older checkout has the file, but not the check.
+        old = _data("old-home") / "skills" / "memory" / "scripts"
+        old.mkdir(parents=True)
+        (old / "redaction.py").write_text("SECRET_PATTERNS = []\n",
+                                          encoding="utf-8")
+        (old / "store.py").write_text("", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"ZMEM_HOME": str(old.parents[2])}):
+            shown = provider.handle_tool_call(
+                "zmem_add", {"type": "fact", "content": "use bun here",
+                             "namespace": "project:plain758"})
+            assert calls == [], calls
+            assert "namespace_check_unavailable" in shown, shown
+            assert "too old" in shown and "ZMEM_HOME" in shown, shown
 
 
 def test_opencode_write_refuses_the_name():

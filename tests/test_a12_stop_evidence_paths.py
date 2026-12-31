@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import base64
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -319,6 +320,9 @@ def test_no_secret_shape_gets_past_the_evidence_rules():
         if pattern not in redaction.SECRET_REFUSAL_PATTERNS:
             assert any(pattern.search("".join(sample)) for sample in samples), (
                 pattern.pattern)
+    # Some shapes share one pattern, and each needs its own sample.
+    for shape in redaction._TOKEN_SHAPES + redaction._MORE_TOKEN_SHAPES:
+        assert any(re.match(shape, secret) for _head, secret, _tail in samples), shape
 
     codes = ("\x1b[0m", "\x1b[38;5;12m", "\x1b[K", "\x1b[", "\x1b[4", "\x1b",
              "\x1b7", "\x1b(B", "\x9b0m", "\x1b]8;;https://x.test/a\x07",

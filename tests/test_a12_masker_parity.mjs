@@ -6,6 +6,7 @@
 // Run: node tests/test_a12_masker_parity.mjs
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -120,14 +121,34 @@ const run = spawnSync(process.env.ZMEM_PYTHON
   + "sys.path.insert(0, sys.argv[1])\n"
   + "import redaction as r\n"
   + "texts, names = json.loads(sys.stdin.buffer.read().decode('utf-8'))\n"
-  + "print(json.dumps([[r.redact_secret_like_text(t)[0] for t in texts],\n"
+  + "print(json.dumps([list(r._TOKEN_SHAPES + r._MORE_TOKEN_SHAPES),\n"
+  + "    [r.redact_secret_like_text(t)[0] for t in texts],\n"
   + "    [[r.namespace_has_credential(n), r.mask_namespace(n)] for n in names]]))",
 path.join(REPO, "skills", "memory", "scripts")],
 { input: JSON.stringify([[...texts, ...BENIGN], [...names, ...PLAIN_NAMES]]),
   encoding: "utf-8", timeout: 60000 });
 await check("redaction.py answers", () => assert.equal(run.status, 0, run.stderr));
-const [pyTexts, pyNames] = run.status === 0 ? JSON.parse(run.stdout)
-  : [texts.concat(BENIGN), [...names, ...PLAIN_NAMES].map((n) => [null, n])];
+const [pyShapes, pyTexts, pyNames] = run.status === 0 ? JSON.parse(run.stdout)
+  : [[], texts.concat(BENIGN), [...names, ...PLAIN_NAMES].map((n) => [null, n])];
+
+// Both ports fold sk-ant- and sk-proj- into sk-, which has the same body.
+const shapes = pyShapes.filter((shape) => !/^sk-(?:ant|proj)-/.test(shape))
+  .map((shape) => shape.replaceAll("_\\-]", "_-]"));
+for (const file of ["opencode-plugin/index.mjs", "deepseek-plugin/mask-secrets.cjs"]) {
+  await check(file + " has every token shape of redaction.py", () => {
+    const list = /TOKEN_SHAPES = \[\r?\n([\s\S]*?)\r?\n\];/.exec(
+      readFileSync(path.join(REPO, file), "utf-8"))[1];
+    const ported = [...list.matchAll(/String\.raw`([^`]*)`/g)].map((m) => m[1]);
+    assert.ok(shapes.length > 0);
+    assert.deepEqual(ported, shapes);
+  });
+}
+await check("the table has a value for every token shape", () => {
+  for (const shape of shapes) {
+    assert.ok(Object.values(TOKENS).some((token) =>
+      new RegExp("^(?:" + shape + ")$").test(token)), shape);
+  }
+});
 
 const maskers = {
   "redaction.py": (_text, i) => pyTexts[i],
