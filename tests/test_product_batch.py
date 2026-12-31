@@ -615,8 +615,15 @@ def _assert_json_refusal(result: _Result) -> None:
 def test_bad_config_reply():
     world = _World()
     try:
-        (world.root / "config.json").write_text("{", encoding="utf-8")
-        _assert_json_refusal(world.read_many(["vault-a:note-0"]))
+        # Unparsable JSON reads as "disabled"; a wrong key makes the config
+        # load itself raise.
+        (world.root / "config.json").write_text(
+            json.dumps({"knowledge": {"enabled": True, "bogus": 1}}),
+            encoding="utf-8")
+        result = world.read_many(["vault-a:note-0"])
+        assert result.raw, (result.code, result.err[-800:])
+        _assert_json_refusal(result)
+        assert "bogus" in result.reply()["error"]
     finally:
         world.close()
 
