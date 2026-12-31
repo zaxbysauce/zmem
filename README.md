@@ -474,11 +474,13 @@ the Draft 2020-12 contract
 [`eval/counterfactual-schema.json`](eval/counterfactual-schema.json) (on the
 committed fixture: 0.0/1.0 with memory, 1.0/0.0 without). The evaluator is
 read-only (read-only store URI, store SHA-256 verified before and after) and
-refuses the operator home store before opening anything. A real model id is
-only ever resolved with `--allow-model-calls`; without it the evaluator
+refuses the operator home store before opening anything. The replay measures
+delivery, not benefit: the stub succeeds exactly when the right memory's ID is
+in the delivered text. The `--allow-model-calls` switch is reserved. The
+repository has no adapter for a real model, so a non-stub model id with the
+switch exits 2 (`no adapter registered`). Without the switch, a non-stub id
 prints exactly `SKIPPED: model calls disabled` and exits 0 (writing the
-skipped report when `--json-out` is given) without importing
-or downloading any adapter. The oracle pair
+skipped report when `--json-out` is given). The oracle pair
 `tests/fixtures/counterfactual/tasks.json`/`expected.json` (+ `store.sqlite`)
 is written only by `tests/fixtures/counterfactual/generate.py`, a
 developer-side generator CI never runs.
@@ -566,7 +568,14 @@ versions, and profile. Injection also matches its effective admission floors.
 The build can change. `--scorecard-paired PATH` takes an object
 with `schema_version` set to 1 and a `pairs` list. Each row has an eligible
 `id` and two booleans, `baseline_passed` and `candidate_passed`. Injection
-uses gold IDs and replay uses `lane:moment` IDs. The scorecard carries
+uses gold IDs and replay uses `lane:moment` IDs.
+
+To import results for other tasks, add a `set_name` string and a `task_ids`
+list to the same object. Each row `id` must then be in `task_ids`, and each
+declared ID needs exactly one row. A file that breaks either rule is refused.
+The scorecard reports the set name, pair count, wins, losses and ties under
+`external_paired`, apart from `paired`. These are counts only; a small set
+does not show that either side is better. The scorecard carries
 counts and build/input fingerprints. The existing detailed report can
 contain query text, so use the summary row when sharing only counts.
 
