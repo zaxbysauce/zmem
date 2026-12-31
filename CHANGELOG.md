@@ -48,6 +48,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- zmem masks passwords and tokens in more places: in JSON text, directly after
+  terminal color codes, and in private keys without an END line. It also knows
+  the tokens of GitLab, npm, AWS sessions, Hugging Face, Stripe, Slack apps,
+  SendGrid, PyPI, DigitalOcean, Shopify, Google OAuth and Atlassian. Secret
+  warnings and the queue keys of mined errors no longer show any of the text.
+  In remote mode, a project name that looks like a credential is refused before
+  zmem writes a file or calls the hub.
+  **What you can notice:** an older memory with one of these shapes is now
+  withheld at recall, also a harmless one such as
+  `"token": "string, required"`. `get --id` still shows it, and `update` can
+  reword it. If your git remote URL holds a password with a raw `@` or `/`, the
+  project name can change; README tells you how to move its memories. The write
+  tools of Hermes need a zmem checkout of this version or newer
+  ([#758](https://github.com/zaxbysauce/zmem/issues/758)).
+
 - The hub `get_memory` tool reads the store once and checks the namespace in
   that same record, and store commands build only the options that they need.
   Hub error messages no longer repeat what a failed or stopped store command

@@ -222,6 +222,127 @@ class TestResolveNamespaceNormalization(unittest.TestCase):
             r2 = _make_git_repo(tmp_path / "b", "https://github.com/org/repo.git")
             self.assertEqual(host.resolve_namespace(r1), host.resolve_namespace(r2))
 
+    def test_remote_password_is_removed(self):
+        """Issue #758 AC15: also when the password holds a raw "@" or "/"."""
+        one, two = "Zq8L", "w2Rt9"  # invented parts of one password
+        want = "git.example.test/a/x"
+        for info in ("deploy:" + one + "@" + two, "deploy:" + one + "/" + two,
+                     "deploy:" + one + "/" + two + "/",
+                     "deploy:" + one + "/" + two + "@" + one,
+                     "deploy@corp.test:" + one, "deploy:" + one, "deploy",
+                     ":" + one, ":" + one + "/" + two,
+                     "deploy@ghp_" + "a1B2c3D4e5" * 4):
+            for scheme in ("https", "ssh", "HTTP", "git+https"):
+                url = "%s://%s@git.example.test/a/x.git" % (scheme, info)
+                self.assertEqual(host._normalize_remote(url), want, info)
+        for url, want in (
+                ("https://deploy:%s/%s@git.example.test:8443/a/x",
+                 "git.example.test:8443/a/x"),
+                ("https://deploy:%s/%s@gitea:3000/a/x", "gitea:3000/a/x"),
+                ("ssh://deploy:%s/%s@[2001:db8::1]:22/a/x",
+                 "[2001:db8::1]:22/a/x"),
+                ("https://deploy:%s@%s@[2001:db8::1]/a/x", "[2001:db8::1]/a/x"),
+                # An "@" in the path stays, or two repositories get one name.
+                ("https://deploy:%s/%s@git.example.test/a@b.test/x",
+                 "git.example.test/a@b.test/x"),
+                ("https://deploy:%s@%s@git.example.test/@scope/x",
+                 "git.example.test/@scope/x")):
+            self.assertEqual(host._normalize_remote(url % (one, two)), want)
+
+    def test_remote_without_a_password_keeps_its_name(self):
+        """Each value is what zmem gave before issue #758. A stored memory is
+        found by this name, so a remote without a password must not change."""
+        table = (
+            ("https://github.com/Acme/App.git", "github.com/acme/app"),
+            ("https://github.com/acme/app/", "github.com/acme/app"),
+            ("https://acme-user@github.com/acme/app.git", "github.com/acme/app"),
+            ("git@github.com:Acme/App.git", "github.com/acme/app"),
+            ("org-1234@github.com:acme/app.git", "github.com/acme/app"),
+            ("ssh://git@github.com/acme/app.git", "github.com/acme/app"),
+            ("ssh://git@ssh.github.com:443/acme/app.git",
+             "ssh.github.com:443/acme/app"),
+            ("git://github.com/acme/app.git", "github.com/acme/app"),
+            ("git+ssh://git@github.com/acme/app.git", "github.com/acme/app"),
+            ("http://local_proxy@127.0.0.1:41234/git/Acme/App",
+             "github.com/acme/app"),
+            ("http://127.0.0.1:3000/acme/app", "127.0.0.1:3000/acme/app"),
+            ("https://gitlab.com/group/sub/app.git", "gitlab.com/group/sub/app"),
+            ("git@gitlab.com:group/sub/app.git", "gitlab.com/group/sub/app"),
+            ("https://oauth2@gitlab.example.test:8443/group/app.git",
+             "gitlab.example.test:8443/group/app"),
+            ("ssh://git@gitlab.example.test:2222/group/app.git",
+             "gitlab.example.test:2222/group/app"),
+            ("https://acme@dev.azure.com/acme/Project/_git/App",
+             "dev.azure.com/acme/project/_git/app"),
+            ("git@ssh.dev.azure.com:v3/acme/Project/App",
+             "ssh.dev.azure.com/v3/acme/project/app"),
+            ("https://acme.visualstudio.com/DefaultCollection/Project/_git/App",
+             "acme.visualstudio.com/defaultcollection/project/_git/app"),
+            ("https://me@bitbucket.org/team/app.git", "bitbucket.org/team/app"),
+            ("git@bitbucket.org:team/app.git", "bitbucket.org/team/app"),
+            ("ssh://git@bitbucket.example.test:7999/proj/app.git",
+             "bitbucket.example.test:7999/proj/app"),
+            ("https://bitbucket.example.test/scm/~me/app.git",
+             "bitbucket.example.test/scm/~me/app"),
+            ("codecommit://DevProfile@my-repo", "codecommit://devprofile@my-repo"),
+            ("codecommit://ProdProfile@my-repo",
+             "codecommit://prodprofile@my-repo"),
+            ("codecommit::us-east-1://DevProfile@my-repo",
+             "codecommit::us-east-1://devprofile@my-repo"),
+            ("https://git-codecommit.us-east-1.amazonaws.com/v1/repos/my-repo",
+             "git-codecommit.us-east-1.amazonaws.com/v1/repos/my-repo"),
+            ("ssh://me@gerrit.example.test:29418/tools/app",
+             "gerrit.example.test:29418/tools/app"),
+            ("https://gerrit.example.test/a/tools/app",
+             "gerrit.example.test/a/tools/app"),
+            ("file:///srv/git/app.git", "file:///srv/git/app"),
+            ("file:///C:/work/@scope/x", "file:///c:/work/@scope/x"),
+            ("file://C:/work/app", "c:/work/app"),
+            ("file://C:/work/@scope/x", "c:/work/@scope/x"),
+            ("file://D:/other/@scope/x", "d:/other/@scope/x"),
+            ("file://C:/work/a@b/x", "c:/work/a@b/x"),
+            ("file://C:/work/a@b.test/x", "c:/work/a@b.test/x"),
+            ("ssh://C:/work/a@b.test/x", "c:/work/a@b.test/x"),
+            ("file://server/share/a@b.test/x", "server/share/a@b.test/x"),
+            ("file://srv:share/a@b.test/x", "srv:share/a@b.test/x"),
+            ("\\\\server\\share\\app.git", "\\\\server\\share\\app"),
+            ("//server/share/app.git", "server/share/app"),
+            ("/srv/git/a@b.test/x", "srv/git/a@b.test/x"),
+            ("../app.git", "../app"),
+            ("C:/work/a@b.test/x", "c:/work/a@b.test/x"),
+            ("C:\\work\\a@b\\x", "c:\\work\\a@b\\x"),
+            ("ssh://git@[2001:db8::1]:22/acme/app", "[2001:db8::1]:22/acme/app"),
+            ("https://[2001:db8::1]/a@b.test/x", "[2001:db8::1]/a@b.test/x"),
+            ("ssh://[2001:db8::1]:22/a@b.test/x", "[2001:db8::1]:22/a@b.test/x"),
+            ("https://npm.example.test/@scope/app.git",
+             "npm.example.test/@scope/app"),
+            ("https://host.example.test:8443/@scope/app",
+             "host.example.test:8443/@scope/app"),
+            ("https://me@host.example.test/a@b.test/x",
+             "host.example.test/a@b.test/x"),
+            ("https://host:8443/a@b.test/x", "host:8443/a@b.test/x"),
+            ("https://gitea:/a@b.test/x", "gitea:/a@b.test/x"),
+            ("git@host:a@b/x.git", "host/a@b/x"),
+            # An e-mail address as the user name.
+            ("https://me%40corp.test@host.example.test/acme/app",
+             "host.example.test/acme/app"),
+            ("https://me@corp.test@host.example.test/acme/app",
+             "corp.test@host.example.test/acme/app"),
+            # An SSH form and a URL form in one: a host, not a user.
+            ("ssh://git@github.com:acme/app.git", "github.com:acme/app"),
+            ("ssh://github.com:acme/a@b.test/x", "github.com:acme/a@b.test/x"),
+            ("ssh://myserver:acme/a@b/x", "myserver:acme/a@b/x"),
+            ("s3://bucket/path/a@b.test/x", "bucket/path/a@b.test/x"),
+            ("keybase://private/me/app", "private/me/app"),
+        )
+        self.assertGreaterEqual(len(table), 40)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("ZMEM_PROXY_FORGE_HOST", None)
+            changed = [(url, host._normalize_remote(url), want)
+                       for url, want in table
+                       if host._normalize_remote(url) != want]
+        self.assertEqual(changed, [])
+
     def test_known_temp_git_repo_remote(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_git_repo(Path(tmp), "git@github.com:zaxbysauce/zmem.git")

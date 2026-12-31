@@ -86,7 +86,7 @@ from knowledge.journal import (
     KnowledgeJournal,
     default_journal_path,
 )
-from redaction import redact_secret_like_text
+from redaction import namespace_has_credential, redact_secret_like_text
 
 __all__ = [
     "WorkflowError",
@@ -412,6 +412,15 @@ _GLOBAL_NEAR_MISS = frozenset(
     {"global", "userglobal", "users:global", "user_global", "users_global"})
 
 
+def _refuse_credential_name(namespace: str, mode: str) -> None:
+    """Remote mode: refuse a namespace that holds a credential before the
+    journal and the delivery queue write it to disk (issue #758). The hub
+    refuses it too. Raises :class:`WorkflowError` without the name."""
+    if mode == "remote" and namespace_has_credential(str(namespace or "")):
+        raise WorkflowError(
+            "namespace_secret_like: the namespace holds a credential")
+
+
 def _admit_namespace(namespace: str) -> None:
     """Pure-string namespace grammar check at admission (F-001).
 
@@ -481,6 +490,7 @@ def capture(*, target_id: str, logical_key: str, text: str,
     # pointer_queued mark — because a stranded ACTIVE entry blocks both
     # the identity and the FB-031 rekey fence. Uses the same pure-string
     # rules as the write-time admission guard.
+    _refuse_credential_name(namespace, mode)
     _admit_namespace(namespace)
 
     note_summary = (summary or "").strip() or _default_summary(document)
@@ -984,6 +994,7 @@ def retry(*, target_id: str, logical_key: str,
     """
     if mode not in ("local", "remote"):
         raise WorkflowError("mode must be 'local' or 'remote'")
+    _refuse_credential_name(namespace, mode)
     if config is None:
         from knowledge.config import load_knowledge_config  # noqa: PLC0415
 
