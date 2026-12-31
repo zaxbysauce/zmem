@@ -9,6 +9,23 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `add --json --inspect-spelling` tells you when a new memory was folded into a
+  stored one that has the same normalized text but a different spelling. The
+  receipt then offers `inspect_keeper`, so you can look at the stored text. The
+  MCP and Hermes add tools have the same option. Receipts of
+  `--include-outcome` do not change
+  ([#644](https://github.com/zaxbysauce/zmem/issues/644)).
+
+- `store.py entity-list --json` can return the entity catalog in small pages:
+  `--limit`, `--fields`, `--cursor` and `--max-response-bytes`. Without these
+  options the full list is the same as before
+  ([#630](https://github.com/zaxbysauce/zmem/issues/630)).
+- Entity cards have an opt-in compact format with a byte limit and a citation
+  for each source: `entity-card build|refresh --compact`. `entity-card expand`
+  shows the full source text, and `entity-card rebuild` converts the cards page
+  by page, in both directions, with a preview first
+  ([#636](https://github.com/zaxbysauce/zmem/issues/636)).
+
 - `reembed --check --json` answers a structured, machine-readable census from
   one read-only snapshot (#609): per-category counts with up to ten sorted
   example IDs (active rows, rows without blobs, embedded IDs missing index
