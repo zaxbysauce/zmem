@@ -75,7 +75,7 @@ _CONDITIONS = {
         "the source holds records, and no import from SQLite to PostgreSQL exists",
     "in_flight_work":
         "the source has queued or reserved work that is not settled",
-    "in_flight_unknown": "the queued work of the source could not be counted",
+    "in_flight_unknown": "the queued work of a store could not be counted",
     "migrations_missing": "required migrations are not found in the target",
     "postgres_driver_missing":
         "the psycopg driver is not installed for this Python",
@@ -793,10 +793,10 @@ def _compare(args) -> int:
             blocking.append("unexpected_differences")
         if capabilities:
             blocking.append("capabilities_differ")
-        waiting = _in_flight(source)
-        if waiting == "in_flight_unknown":
-            blocking.append(waiting)
-        if waiting == "in_flight_work" or any(doubtful.values()):
+        waiting = {_in_flight(source), _in_flight(candidate)}
+        if "in_flight_unknown" in waiting:
+            blocking.append("in_flight_unknown")
+        if "in_flight_work" in waiting or any(doubtful.values()):
             blocking.append("uncertain_work")
         unexpected = {kind: _listing(ids) for kind, ids in records.items()}
         unexpected["capabilities"] = {
@@ -805,7 +805,8 @@ def _compare(args) -> int:
                       for name in sorted(capabilities)[:MAX_IDS]],
             "truncated": len(capabilities) > MAX_IDS}
         uncertain = {kind: _listing(ids) for kind, ids in doubtful.items()}
-        uncertain["in_flight"] = source["in_flight"]
+        uncertain["in_flight"] = {"source": source["in_flight"],
+                                  "candidate": candidate["in_flight"]}
     return _report(
         "cutover-compare", blocking, cut=args.cut,
         source=source and _summary(source), candidate=candidate and _summary(candidate),

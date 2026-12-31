@@ -1424,7 +1424,7 @@ It is not signed.
 `compare` works by ID, so two records that exchanged their IDs are found when
 all totals are equal. `unexpected` lists differences from before the cut.
 `uncertain` lists differences that a stored time puts at or after the cut, and
-the queued work of the source. `missing` under `unexpected` is confirmed loss.
+the queued work of both sides. `missing` under `unexpected` is confirmed loss.
 Edits that store no time of their own, such as a tag change, count as
 unexpected. `lineage` covers successors, links, entities, evidence, and
 episodes. `credits` covers use counts, feedback, trust, tags, and expiry.
@@ -1440,7 +1440,9 @@ shows at most 20 IDs, with the total.
 A comparison is blocked when it is incomplete, when backend, schema, authority,
 or grants do not fit, when the manifest is older than the cut or than 24 hours,
 when the candidate is the source itself, and when differences or uncertain work
-remain. A dump or restore of a drained store does not prove active failover.
+remain. A PostgreSQL source is recognized as the candidate only while its server
+has not restarted since the manifest. A dump or restore of a drained store does
+not prove active failover.
 `not_checked` in the report names what the command does not examine.
 
 ## Correcting a memory safely

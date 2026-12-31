@@ -340,11 +340,11 @@ def test_diff():
             case.add(conn, PRIVATE)  # an imported ID can be any text
             conn.commit()
 
-        # Control: the shipped backup and restore bring back every record.
+        # Control, in the documented order: manifest, backup, restore, compare.
+        manifest = case.manifest(source)
         done = case.run("backup", "--out-dir", case.root / "backups", data=source.parent)
         assert done.returncode == 0, done.stderr
         (snapshot,) = (case.root / "backups").glob("store-*.sqlite")
-        manifest = case.manifest(source)
         restored = case.root / "restored"
         restored.mkdir()
         done = case.run("restore", "--from", snapshot, data=restored)
@@ -413,12 +413,17 @@ def test_diff():
         _, blocked = case.compare(manifest, late, cut=_at(-60))
         assert blocked == {"confirmed_loss"}
 
-        # Queued work of the source is in doubt too.
+        # Queued work is in doubt too, on each side.
         queued = case.copy(source, "queued")
         case.queue(queued)
         report, blocked = case.compare(case.manifest(queued), restored / "store.sqlite")
         assert blocked == {"uncertain_work"}
-        assert report["uncertain"]["in_flight"] == {"fleet_operations": 1, "captures": 0}
+        one = {"fleet_operations": 1, "captures": 0}
+        idle = {"fleet_operations": 0, "captures": 0}
+        assert report["uncertain"]["in_flight"] == {"source": one, "candidate": idle}
+        report, blocked = case.compare(manifest, queued)
+        assert blocked == {"uncertain_work"}
+        assert report["uncertain"]["in_flight"] == {"source": idle, "candidate": one}
 
         # The list of IDs is bounded, the total is not.
         many, none = case.store("many", 25), case.store("none")
@@ -481,6 +486,7 @@ def test_decision():
         torn = case.copy(source, "torn")
         case.queue(torn, "{")
         _blocked("in_flight_unknown", using=case.manifest(torn), compared=True)
+        _blocked("in_flight_unknown", candidate=torn, compared=True)
         # Incompatible: format, schema, backend, authority.
         other = json.loads(manifest.read_text(encoding="utf-8"))
         other["version"] = 2
