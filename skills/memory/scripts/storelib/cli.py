@@ -35,6 +35,7 @@ from storelib.entity import (
     _DisplayRedactionUnavailable,
     cmd_entity_card,
     cmd_entity_list,
+    cmd_entity_list_page,
     cmd_entity_merge,
     cmd_reclassify_entities,
     cmd_reconcile_entity_aliases,
@@ -6246,6 +6247,21 @@ def main():
     p_entity_list.add_argument("--json", action="store_true",
                                help="emit [{id, kind, name, aliases, links}] "
                                     "(default: human list)")
+    # Issue #630: any of these four selects the bounded page reply.
+    p_entity_list.add_argument("--limit", type=nonnegative_int, default=None,
+                               help="return one summary page of at most N "
+                                    "entities (1-1000; default 50 when another "
+                                    "page option is given); requires --json")
+    p_entity_list.add_argument("--fields", default=None,
+                               help="page fields, comma separated: kind, name, "
+                                    "aliases, links (default kind,name,links; "
+                                    "id and alias_count are always returned)")
+    p_entity_list.add_argument("--cursor", default=None,
+                               help="resume from a page's next_cursor")
+    p_entity_list.add_argument("--max-response-bytes", type=nonnegative_int,
+                               default=None,
+                               help="bound the complete page reply in UTF-8 "
+                                    "bytes (512-1048576, default 65536)")
 
     # v10 (issue #60, 5.6): manual entity reconciliation. DRY RUN by default —
     # without --confirm nothing is written (the plan is printed instead).
@@ -8044,6 +8060,11 @@ def main():
         args.max_response_bytes is not None or args.max_total_rows is not None
         or args.max_render_tokens is not None or args.ids_only or args.cursor is not None
     )
+    # Issue #630: an entity page is a bounded read too (read-only open below).
+    entity_page = args.cmd == "entity-list" and any(
+        value is not None for value in (
+            args.limit, args.fields, args.cursor, args.max_response_bytes))
+    bounded_preview = bounded_preview or entity_page
     writer_lease = None
     open_lease = None
     conn = None
@@ -9714,6 +9735,11 @@ def main():
                 sys.exit(75)
             sys.exit(rc)
         elif args.cmd == "entity-list":
+            if entity_page:
+                sys.exit(cmd_entity_list_page(
+                    conn, as_json=args.json, kind=args.kind, fields=args.fields,
+                    limit=args.limit, cursor=args.cursor,
+                    max_response_bytes=args.max_response_bytes))
             sys.exit(cmd_entity_list(conn, kind=args.kind, as_json=args.json))
         elif args.cmd == "entity-merge":
             sys.exit(cmd_entity_merge(conn, from_id=args.from_id, to_id=args.to_id,

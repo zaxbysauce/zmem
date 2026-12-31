@@ -278,6 +278,31 @@ An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
 
+## Entity pages
+
+`store.py entity-list --json` prints the full catalog. Any of `--limit N`,
+`--fields LIST`, `--cursor C`, or `--max-response-bytes N` returns one bounded
+page instead, from a read-only snapshot. These options require `--json`.
+
+- Order is kind, then canonical name, then ID. `--kind` narrows the catalog.
+- `--limit` is 1 to 1000 entities (default 50). `--max-response-bytes` is 512 to
+  1048576 (default 65536) and bounds the whole UTF-8 reply.
+- `--fields` takes `kind`, `name`, `aliases`, `links` (default
+  `kind,name,links`). Every row has `id` and `alias_count`.
+- The reply is `results`, `revision`, `omitted_count`, and `next_cursor`.
+  `next_cursor` is null on the last page.
+- A cursor is refused with `stale_cursor` after any entity insert, delete,
+  rename, merge, kind change, or alias change, and when `--kind` or `--fields`
+  differ. Links and memories do not change the revision. Restart without
+  `--cursor`.
+- A cursor expires 15 minutes after its page was returned.
+- An entity larger than the byte cap returns `minimum_budget` with
+  `minimum_required_bytes`. Raise the cap or omit `aliases`.
+
+Each page reads at most one page of entities into the reply, but it scans all
+entity names and aliases to compute `revision`. Remote mode refuses
+`entity-list`.
+
 ## Ingest and derived lanes
 
 `ingest-jsonl` accepts exported `state_rev` values. A newer authoritative

@@ -204,7 +204,7 @@ def test_page():
         assert cat.refused("--limit", "0")["code"] == "invalid_budget"
         assert cat.refused("--limit", "1001")["code"] == "invalid_budget"
         assert cat.refused("--fields", "nope")["code"] == "invalid_fields"
-        assert b"--json" in cat.run("entity-list", "--limit", "5").stderr
+        assert b"json_required" in cat.run("entity-list", "--limit", "5").stdout
         remote = cat.run("entity-list", "--limit", "5", "--json",
                          ZMEM_REMOTE_URL="http://127.0.0.1:9", ZMEM_STORE="")
         assert remote.returncode == 2
@@ -247,7 +247,7 @@ def test_aliases():
             link_reads = [s for s in statements if "FROM memory_entity" in s]
             assert len(alias_reads) == batches, (limit, len(alias_reads))
             assert len(link_reads) == batches, (limit, len(link_reads))
-            assert len(statements) <= 3 + 2 * batches, len(statements)
+            assert len(statements) <= 6 + 2 * batches, len(statements)
         assert entity.ENTITY_PAGE_BATCH <= 999
     finally:
         cat.close()

@@ -227,6 +227,7 @@ def render_page_stream(
     measure: Callable[[Mapping[str, Any]], int | bytes] | None = None,
     seek_factory: Callable[[Mapping[str, Any] | None], Iterable[Mapping[str, Any]]] | None = None,
     diagnostics: Mapping[str, Any] | None = None,
+    sliding: bool = False,
 ) -> dict[str, Any]:
     """Hash and page an authorized window under one consistent read snapshot.
 
@@ -234,6 +235,8 @@ def render_page_stream(
     Only the bounded page is retained. The caller owns authorization, stable
     ordering, durable identity, and the snapshot across both passes. Optional
     seek_factory resumes strictly after the supplied boundary row via an index.
+    ``sliding`` renews the cursor lifetime on each page, for streams whose
+    ordering does not depend on the ranking clock.
     """
     if not isinstance(options, BudgetOptions):
         raise TypeError("options must be BudgetOptions")
@@ -253,7 +256,7 @@ def render_page_stream(
 
     cursor = decode_cursor(options.cursor, operation=operation, scope=scope,
                            identity=identity, now=now)
-    if cursor is not None:
+    if cursor is not None and not sliding:
         pinned_time = float(cursor["ranking_time"])
         if ranking_time is not None and float(ranking_time) != pinned_time:
             raise _stale_cursor()
@@ -407,6 +410,7 @@ def render_page_stream(
             rows_factory, options, operation=operation, scope=scope,
             identity=identity, now=now, ranking_time=ranking_time,
             measure=size, seek_factory=seek_factory, diagnostics=diagnostics,
+            sliding=sliding,
         )
     if final_size > options.max_response_bytes:
         raise BudgetError("minimum_budget", action="increase_budget_or_use_ids_only",

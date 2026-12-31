@@ -53,6 +53,7 @@ identically on every host.)
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -81,6 +82,7 @@ from storelib.schema import (
     now_iso,
 )
 from storelib import generation as _store_generation
+from storelib import response_budget
 
 # The single link role shipped in v10. The column exists so phase 6 (links)
 # can enrich relationships without another migration; every v10 link row
@@ -1389,6 +1391,169 @@ def cmd_entity_list(
         alias_note = f" aliases[{','.join(it['aliases'])}]" if it["aliases"] else ""
         print(f"[{it['id']}] kind={it['kind']} links={it['links']} :: "
               f"{it['name']}{alias_note}")
+    return 0
+
+
+# Issue #630: opt-in bounded summary pages. ``cmd_entity_list`` above stays the
+# full legacy export.
+ENTITY_PAGE_BATCH = 400          # ids per IN (...) read, under SQLite's 999
+ENTITY_PAGE_DEFAULT_LIMIT = 50
+ENTITY_PAGE_MAX_LIMIT = 1000
+ENTITY_PAGE_FIELDS = ("kind", "name", "aliases", "links")
+_ENTITY_PAGE_DEFAULT_FIELDS = ("kind", "name", "links")
+_ENTITY_PAGE_ORDER = "kind,name,id;v1"
+
+
+def _entity_page_fields(fields: str | None) -> tuple[str, ...]:
+    """Parse ``--fields``; ``id`` and ``alias_count`` are always returned."""
+    if fields is None:
+        return _ENTITY_PAGE_DEFAULT_FIELDS
+    wanted = {token.strip() for token in fields.split(",") if token.strip()}
+    if wanted - set(ENTITY_PAGE_FIELDS) - {"id", "alias_count"}:
+        raise response_budget.BudgetError("invalid_fields")
+    return tuple(name for name in ENTITY_PAGE_FIELDS if name in wanted)
+
+
+def _entity_identity_stream(conn: sqlite3.Connection, kind: str | None):
+    """Every entity's identity (id, kind, name, aliases) in page order.
+
+    The bounded encoder hashes this stream into the catalog revision, so any
+    insert, delete, rename, merge or alias change invalidates a cursor, even
+    when the row count stays the same. One row is held at a time.
+    """
+    rows = conn.execute(
+        "SELECT e.id, e.kind, e.canonical_name, a.alias_norm FROM entity e "
+        "LEFT JOIN entity_alias a ON a.entity_id = e.id "
+        + ("WHERE e.kind=? " if kind else "")
+        + "ORDER BY e.kind, e.canonical_name, e.id, a.alias_norm",
+        (kind,) if kind else (),
+    )
+    for (eid, ekind, name), group in itertools.groupby(
+            rows, key=lambda r: (r[0], r[1], r[2])):
+        yield {"id": eid, "kind": ekind, "name": name,
+               "aliases": [r[3] for r in group if r[3] is not None]}
+
+
+def _entity_page_rows(conn: sqlite3.Connection, kind: str | None,
+                      fields: tuple[str, ...], limit: int, after: dict | None):
+    """Keyset page after ``after``; aliases and links read for these ids only."""
+    clauses, params = [], []
+    if kind:
+        clauses.append("kind=?")
+        params.append(kind)
+    if after is not None:
+        clauses.append("(kind, canonical_name, id) > (?,?,?)")
+        params.extend((after["kind"], after["name"], after["id"]))
+    where = "WHERE " + " AND ".join(clauses) + " " if clauses else ""
+    page = conn.execute(
+        "SELECT id, kind, canonical_name FROM entity " + where
+        + "ORDER BY kind, canonical_name, id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
+    for start in range(0, len(page), ENTITY_PAGE_BATCH):
+        chunk = page[start:start + ENTITY_PAGE_BATCH]
+        ids = [r[0] for r in chunk]
+        marks = ",".join("?" * len(ids))
+        aliases: dict[str, list[str]] = {}
+        if "aliases" in fields:
+            for eid, alias in conn.execute(
+                    "SELECT entity_id, alias_norm FROM entity_alias WHERE "
+                    f"entity_id IN ({marks}) ORDER BY entity_id, alias_norm", ids):
+                aliases.setdefault(eid, []).append(alias)
+            alias_counts = {eid: len(v) for eid, v in aliases.items()}
+        else:
+            alias_counts = dict(conn.execute(
+                "SELECT entity_id, COUNT(*) FROM entity_alias WHERE "
+                f"entity_id IN ({marks}) GROUP BY entity_id", ids).fetchall())
+        links: dict[str, int] = {}
+        if "links" in fields:
+            links = dict(conn.execute(
+                "SELECT entity_id, COUNT(*) FROM memory_entity WHERE "
+                f"entity_id IN ({marks}) GROUP BY entity_id", ids).fetchall())
+        for eid, ekind, name in chunk:
+            row = {"id": eid, "alias_count": alias_counts.get(eid, 0)}
+            if "kind" in fields:
+                row["kind"] = ekind
+            if "name" in fields:
+                row["name"] = _mask_entity_display(name)
+            if "aliases" in fields:
+                row["aliases"] = [_mask_entity_display(a)
+                                  for a in aliases.get(eid, [])]
+            if "links" in fields:
+                row["links"] = links.get(eid, 0)
+            yield row
+
+
+def entity_list_page(
+    conn: sqlite3.Connection, *, kind: str | None = None,
+    fields: str | None = None, limit: int | None = None,
+    cursor: str | None = None, max_response_bytes: int | None = None,
+) -> dict:
+    """One bounded page of entity summaries from a single read snapshot.
+
+    The reply and its cursor come from the #620 bounded encoder. Raises
+    response_budget.BudgetError for a refused or stale request.
+    """
+    wanted = _entity_page_fields(fields)
+    limit = ENTITY_PAGE_DEFAULT_LIMIT if limit is None else limit
+    max_bytes = 65536 if max_response_bytes is None else max_response_bytes
+    if not 1 <= limit <= ENTITY_PAGE_MAX_LIMIT:
+        raise response_budget.BudgetError("invalid_budget")
+    if not 512 <= max_bytes <= 1048576:
+        raise response_budget.BudgetError(
+            "invalid_budget", minimum_required_bytes=512)
+    options = response_budget.BudgetOptions(
+        limit=limit, max_total_rows=limit, max_response_bytes=max_bytes,
+        max_render_tokens=1048576, cursor=cursor)
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN")
+    try:
+        path = os.path.realpath(
+            conn.execute("PRAGMA database_list").fetchone()[2])
+        info = os.stat(path)
+        # No mutation generation here: every memory write bumps it, and the
+        # revision already covers the catalog itself.
+        identity = {
+            "path": os.path.normcase(path), "device": info.st_dev,
+            "inode": info.st_ino,
+            "incarnation": _store_generation.read_store_incarnation(conn),
+        }
+        return response_budget.render_page_stream(
+            lambda: _entity_identity_stream(conn, kind), options,
+            seek_factory=lambda after: _entity_page_rows(
+                conn, kind, wanted, limit, after),
+            operation="entity-list",
+            scope={"kind": kind, "fields": wanted, "order": _ENTITY_PAGE_ORDER},
+            identity=identity, now=response_budget.current_time(), sliding=True)
+    finally:
+        if started:
+            conn.rollback()
+
+
+def cmd_entity_list_page(conn: sqlite3.Connection, *, as_json: bool,
+                         **request) -> int:
+    """Print one ``entity_list_page`` reply (JSON only)."""
+    try:
+        if not as_json:
+            raise response_budget.BudgetError("json_required")
+        payload = entity_list_page(conn, **request)
+    except response_budget.BudgetError as exc:
+        print(json.dumps(exc.as_dict(), separators=(",", ":")))
+        return 2
+    except _DisplayRedactionUnavailable as exc:
+        print(f"[zmem] entity-list: {exc}; refusing to print raw entity "
+              "names", file=sys.stderr)
+        return 2
+    except (OSError, sqlite3.Error, ValueError):
+        print(json.dumps({"code": "unavailable", "action": "retry"},
+                          separators=(",", ":")))
+        return 2
+    data = response_budget.cli_response_bytes(payload)
+    if hasattr(sys.stdout, "buffer"):
+        sys.stdout.buffer.write(data)
+    else:
+        sys.stdout.write(data.decode("utf-8"))
     return 0
 
 
