@@ -281,6 +281,18 @@ class QueueReadError(OSError):
     """A queue or record file exists but its bytes cannot be read."""
 
 
+def _shown_name(path: Path) -> str:
+    """The file name for a message. It holds the namespace, so a name with a
+    credential is masked (issue #758)."""
+    encoded, extension, rest = path.name.rpartition(QUEUE_EXTENSION)
+    try:
+        from redaction import namespace_has_credential
+        hide = namespace_has_credential(decode_namespace(encoded or path.name))
+    except Exception:
+        hide = True  # the check did not run
+    return "[REDACTED_SECRET]" + extension + rest if hide else path.name
+
+
 def _load_for_write(path: Path) -> list:
     """Read ahead of a write (caller holds queue_lock). A corrupt file is kept
     under another name; raises OSError when the bytes cannot be read or moved."""
@@ -294,7 +306,8 @@ def _load_for_write(path: Path) -> list:
     os.replace(str(path), str(kept))
     _harden(kept)
     import sys
-    print("zmem: corrupt queue file kept as %s" % kept.name, file=sys.stderr)
+    print("zmem: corrupt queue file kept as %s" % _shown_name(kept),
+          file=sys.stderr)
     return []
 
 
@@ -701,7 +714,7 @@ def queue_lock(namespace: str, queue_dir: Optional[Path] = None):
             holder = host.read_lock_holder_pid(lock)
             if not holder or not holder[0]:
                 import sys
-                print(f"zmem: queue lock {lock} has no verifiable owner; stop all writers before removing it, then retry", file=sys.stderr)
+                print(f"zmem: queue lock {lock.with_name(_shown_name(lock))} has no verifiable owner; stop all writers before removing it, then retry", file=sys.stderr)
             if holder and holder[0] and host.process_alive(holder[1]) is False:
                 if host.break_phantom_lock(lock, holder[0], 30):
                     token = host.acquire_lock(lock, float("inf"))

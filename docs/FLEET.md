@@ -367,6 +367,16 @@ Known gaps, which stay in the text, include:
 - a rooted Windows path or a server path directly after `*`, `+`, `?` or `}`,
   unless it starts with a usual root directory such as `\Windows\`.
 
+The hub has its own path patterns for this check (`_EVIDENCE_PATH_RES` in
+`hermes-plugin/server/mcp_server.py`), next to the path rules of `redaction.py`.
+This is deliberate. `redaction.py` replaces a path inside text that is kept, also
+training text, so its rules match few forms and keep the words around the path.
+The hub drops the whole text, so its patterns can match many more forms, also a
+path whose end is unknown. With one list, training text would lose ordinary words
+or the hub would keep some paths. The hub applies the `redaction.py` rules first
+and then searches the text before and after them, so a new rule there also works
+here.
+
 Disclosed divergences from the local path (all deliberate):
 
 - **Corrections go to the hub; other capture moments stay local.** In
@@ -388,9 +398,14 @@ Disclosed divergences from the local path (all deliberate):
   as the client named it. When a namespace looks like a credential, the op
   queue refuses the write: it is not queued or sent. Upper and lower case count
   the same, because a name from a git remote or a folder is in lower case. A
+  percent code such as `%5F` counts as its character, also when it is coded more
+  than once. A `/` in a `gh*_` or `npm_` token does not hide it. A
   plain hex run (32 or more characters) or base64 run (40 or more) counts only
-  directly after a label such as `token/`, `secret:` or `key=`, so a commit or
-  checksum folder stays allowed. In
+  in the part after a label such as `token/`, `secret:` or `key=`, also after a
+  longer or plural label (`deploy-token/`, `tokens/`) and after other text
+  (`token/v1-<run>`). There a base64 run that `-`, `_` or `/` splits counts too,
+  when its letters and digits alternate as in a random value. So a commit or
+  checksum folder without a label stays allowed. In
   remote mode these automatic producers follow the same rule, and none of them
   keeps the name on this machine: auto-retain, the Hermes live correction
   capture, the fallback of the correction hook, the failure reports at Stop and
@@ -408,24 +423,49 @@ Disclosed divergences from the local path (all deliberate):
   local mode; after a git failure the name is then `user:global`. An entry with
   such a name that an older client queued is refused at the next flush, before
   it is sent, and the entries that depend on it are blocked. The refused entry
-  stays in the local queue file until its retention ends. A name that a hub
+  stays in the local queue file until its retention ends, with the credential in
+  its name masked. An entry that an older version refused keeps the name until
+  then. A name that a hub
   already holds is not removed.
   The rule does not cover:
   - local mode;
-  - the manual commands: `queue-add` in remote mode, also
-    `mine-history --queue` in a shell without `ZMEM_REMOTE_URL`;
-  - the knowledge delivery queue;
-  - calls that go directly to the hub: recall, and the Hermes provider and
-    OpenCode tools. They send the name as it is.
+  - `mine-history --queue` and `queue-add` in a shell without `ZMEM_REMOTE_URL`;
+  - knowledge entries with such a name that an older client queued: the next
+    knowledge flush still sends them;
+  - recall, which goes directly to the hub and sends the name as it is.
+
+  In remote mode `queue-add` refuses such a name with exit 2 and
+  `namespace_secret_like` on stderr, and writes no file. Knowledge `capture` and
+  `retry` refuse it before the journal and the delivery queue. The write tools of
+  the Hermes provider (`zmem_add`, `zmem_update`, `zmem_session_end`) and of
+  OpenCode refuse it before the call to the hub. They still send an update
+  without a namespace, a supersede and an invalidate, which name a row by its
+  ID. The Hermes check reads `redaction.py` from the zmem checkout. When that
+  file is missing or too old, the answer is `namespace_check_unavailable`.
+  `zmem_add` and `zmem_session_end` always send a namespace, so in that state
+  they are always refused, also for an ordinary name; `zmem_update` is refused
+  only when it names a namespace. Set `ZMEM_HOME` or update the checkout.
 
   The DeepSeek state file and the
   hook timeout line in `zmem-decisions.log` show such a name masked. An ordinary
-  name can have that shape too (`sk-` and 20 or more characters). The hook shows
+  name can have that shape too, and is refused as well:
+  - `sk-` and 20 or more letters, digits, `-` or `_`;
+  - `glpat-` and 20 or more of these, with a digit
+    (`glpat-rotation-service-2026`);
+  - `xapp-<number>-` and 40 or more letters, digits or `-`, and `pypi-` and 50 or
+    more letters, digits, `-` or `_`;
+  - `xoxb-` and 10 or more, `github_pat_`, `ya29.` or `ATATT3x` and 20 or more;
+  - a prefix such as `npm_`, `hf_` or `ghp_` and one word of 30 or more letters
+    and digits, and `asia` and 16 letters and digits with a digit;
+  - a commit folder directly below a label (`auth/<commit>`).
+
+  No setting makes an exception, because the two look the same. The hook shows
   a message, the CLI exits 2, and DeepSeek writes one stderr line per session
-  and sets `lastCaptureResult`. The way out is
-  another name: `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the
-  git remote or folder name for the hook, which does not read a
-  `ZMEM_NAMESPACE` that you set. `capture-failure` and `convention-capture`
+  and sets `lastCaptureResult`. The way out is another name (memories under the
+  old one move with `rekey-namespace --from <old> --to <new>` on the hub):
+  `--namespace` in the CLI, `ZMEM_NAMESPACE` for DeepSeek, and the git remote
+  or folder name for the hook, which does not read a `ZMEM_NAMESPACE` that you
+  set. `capture-failure` and `convention-capture`
   keep their local behavior in remote mode.
 - **`session-end` stays local.** The local session-end never recalls
   (delivery-clear + empty envelope) and the Codex fast path keeps

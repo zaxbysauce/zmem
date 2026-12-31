@@ -37,6 +37,9 @@ const MASKED = [
   ["x-eyJ" + PW.repeat(3) + "." + PW + ".sig"],
   ["-----BEGIN " + "PRIVATE KEY-----\n" + PW + "\n-----END "
     + "PRIVATE KEY-----\ntail"],
+  // Issue #758: known gaps in both until then.
+  [JSON.stringify({ password: PW })],
+  ["-----BEGIN " + "PRIVATE KEY-----\nMIIE" + PW],
 ];
 // Text with no secret that both redactors mask. Accepted: the archive follows
 // the policy of redaction.py.
@@ -65,10 +68,7 @@ const PYTHON_ONLY = [
 ];
 // Known gaps in BOTH redactors, tracked separately.
 const BOTH_MISS = [
-  ["JSON password member", JSON.stringify({ password: PW })],
   ["AWS_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY=" + PW],
-  ["body of a truncated PEM block",
-    "-----BEGIN " + "PRIVATE KEY-----\nMIIE" + PW],
 ];
 
 const inputs = [...MASKED.map((r) => r[0]), ...BENIGN,
