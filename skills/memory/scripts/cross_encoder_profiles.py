@@ -31,8 +31,7 @@ DEFAULT_PROFILE = "mini-pair-scorer"
 # tests/fixtures/cross_encoder/mini_pair_scorer.onnx is a real 268-byte ONNX
 # graph, committed as a plain blob (filter unset). It only adds up the token
 # ids of a pair, so onnxruntime can load and run it, but it is a test fixture
-# and not a trained reranker. Until #735 the path held the Git LFS pointer of
-# this file, and the pin was the digest of the pointer. The tokenizer half
+# and not a trained reranker. The tokenizer half
 # (899 bytes, sha256 caef352a…) is the fixture-pair tokenizer, canonical
 # record pinned by tests/test_cross_encoder.py::_expected_profile_record.
 # PATH NOTE (review PRR-004/F-007): the profile resolves tokenizer.json

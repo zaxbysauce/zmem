@@ -259,9 +259,10 @@ class BannerSurfacesRound2(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    __import__("importlib.util", fromlist=["util"]).find_spec("onnxruntime"),
-    "real-ONNX integration requires onnxruntime (the test-real-model job "
-    "runs this test and does not permit a skip)",
+    all(__import__("importlib.util", fromlist=["util"]).find_spec(name)
+        for name in ("onnxruntime", "tokenizers")),
+    "real-ONNX integration requires onnxruntime and tokenizers (the "
+    "test-real-model job runs this test and does not permit a skip)",
 )
 class RealFixtureOnnxIntegration(unittest.TestCase):
     """zax-review B1 closure proof: deserialize the COMMITTED fixture bytes

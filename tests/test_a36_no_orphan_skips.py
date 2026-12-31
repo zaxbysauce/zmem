@@ -151,6 +151,8 @@ def test_the_model_lane_refuses_a_skip():
 
 
 def test_column_absent_fixture_builds():
+    if sqlite3.sqlite_version_info < (3, 35):
+        raise unittest.SkipTest("sqlite before 3.35 has no DROP COLUMN")
     import test_content_norm_backfill as backfill
 
     tmp = Path(tempfile.mkdtemp(prefix="zmem-a36-"))

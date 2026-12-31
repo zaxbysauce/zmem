@@ -113,9 +113,9 @@ jobs:
       actions: read
     strategy:
       fail-fast: false
-      # The Windows file loop took 193 of the job's 204 minutes, so Windows runs
-      # it in parts. "Run Python test suites" gives each file to one part. The
-      # steps with `matrix.once` must run on one part of each system only.
+      # The file loop is slow on Windows, so Windows runs it in parts. "Run
+      # Python test suites" gives each file to one part. The steps with
+      # `matrix.once` must run on one part of each system only.
       # tests/test_ci_test_parts.py checks both rules.
       matrix:
         include:
