@@ -628,7 +628,7 @@ class EndToEndHookCanary(unittest.TestCase):
                     os.environ[k] = v
 
 
-PROFILE_SHA256 = "be30078bc29868074ddb09c8eefc8170594368fc82908d63988dd9e226c26993"
+PROFILE_SHA256 = "0c0a343a4b37434ddc50972961b1292247884d5c69e20afd4d3c2ab949612a70"
 TOKENIZER_SHA256 = "caef352a8affbe14f5235b5487dd766f2133ddfb70c2d59bfca5734496051cd7"
 
 
@@ -749,7 +749,7 @@ class CrossEncoderProfileAndBudgetTests(unittest.TestCase):
             REPO_ROOT / "tests" / "fixtures" / "cross_encoder" / "mini_pair_scorer.onnx"
         )
         tok = REPO_ROOT / "tests" / "fixtures" / "cross_encoder" / "tokenizer.json"
-        self.assertEqual(model.stat().st_size, 128)
+        self.assertEqual(model.stat().st_size, 268)
         self.assertEqual(hashlib.sha256(model.read_bytes()).hexdigest(), PROFILE_SHA256)
         self.assertEqual(tok.stat().st_size, 899)
         self.assertEqual(hashlib.sha256(tok.read_bytes()).hexdigest(), TOKENIZER_SHA256)
@@ -1226,7 +1226,7 @@ def _expected_profile_record() -> bytes:
     record = {
         "model_file": entry["model_file"],
         "model_sha256": entry["sha256"],
-        "model_size": 128,
+        "model_size": 268,
         "tokenizer_file": entry["tokenizer_file"],
         "tokenizer_sha256": TOKENIZER_SHA256,
         "tokenizer_size": 899,

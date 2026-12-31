@@ -1711,7 +1711,7 @@ class ResolveModelsDirTests(unittest.TestCase):
 
 
 PROFILE_SHA256_FB = (
-    "be30078bc29868074ddb09c8eefc8170594368fc82908d63988dd9e226c26993")
+    "0c0a343a4b37434ddc50972961b1292247884d5c69e20afd4d3c2ab949612a70")
 
 
 class CrossEncoderFallbackTests(unittest.TestCase):

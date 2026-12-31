@@ -25,6 +25,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- CI now runs the tests that need the embedding model in a job that has the
+  model, and that job fails when one of them is skipped. The cross-encoder test
+  model is a real file again; it was a Git LFS pointer, and a skip hid that. The
+  Windows test job runs in three parts at the same time
+  ([#735](https://github.com/zaxbysauce/zmem/issues/735)).
+
 - `doctor` judges the Codex configuration that Codex uses. It reads the Codex
   home from `CODEX_HOME`, else `~/.codex`, and names it in the report. A project
   path that differs only in case is no longer trusted on Linux and macOS, and

@@ -1,6 +1,6 @@
 {
   "algorithm": "sha256-crlf-norm",
-  "digest": "1e48d6966e0f728449b4821af9cf6ccc2ef742dbfa51af1d451be94f55957b70",
+  "digest": "ccc5f76df29cb1b0756c68ac892091b4591187e9491106214e58ce2910bf24ed",
   "files": {
     ".agents/plugins/marketplace.json": "cb71dd42aaa26292ae5fa0098524d8e133e4df9cb44716b8f57f5a3b9dc82029",
     ".claude-plugin/marketplace.json": "cb6d87ae2a273a4be4dc1e5beb62227ac4e439a81f6a2612956ec4ef59b72464",
@@ -78,7 +78,7 @@
     "scripts/ci/paired-files.txt": "567395100213e82ffc434ca96e2c74ca9cee9b233014b950f415ee27ac3bf8fb",
     "scripts/ci/paired.py": "27e518abbdc869011472af5a496f24eeb25baad6e46740622fcb2adfc85872de",
     "scripts/ci/paired.sh": "fd48818a65c6f235f681e71b0263af7094a63d66787f6df79d3d439bc51120ec",
-    "scripts/ci/paired_models.py": "987f79c352262b46e2ef58d910d9132477da22ffb6f9e4f3bd1f9cab18333377",
+    "scripts/ci/paired_models.py": "617b7d35cd063892fe3a21540bbb64215098173bea2fa9cd6cea90536d71ce62",
     "scripts/ci/paired_owner.sh": "2277cb1e508b0f0cf65fb3bb618fe1555d1f90bcfdba2cdc4aaba961ff3a7a6e",
     "scripts/ci/paired_run.py": "8d6c1cb2a77774a2b72c5583559261f09d1e339d2fd0100ddf405abd82e803ea",
     "scripts/ci/test_paired.py": "e3ad79658d75c6498414b78d637bbaaf0478963f24141f28438afec97362f37f",
@@ -128,7 +128,7 @@
     "skills/memory/scripts/closeout_request.py": "3870b6740214ea96ed3977a7fb98bd4b3fb50bd07188ec6551e0554dfd06c3cd",
     "skills/memory/scripts/correction_queue.py": "bc762a94735df36d695c1c8463ddb596a188c9fe5245a483211afcce02de803c",
     "skills/memory/scripts/corrections.py": "d1ebe3640941e188148b4d43af4dbfc2936a191c574b566da628e89eca8d99d0",
-    "skills/memory/scripts/cross_encoder_profiles.py": "8fbada332da7c8710ca402cf7a082d903c55a0d6178084bc44a7bee6fd5f1c9a",
+    "skills/memory/scripts/cross_encoder_profiles.py": "40ad3fd4b3325e379a7a08e52e13be0d4ad8509df1b5d01d7ca96b7fbff8971b",
     "skills/memory/scripts/doctor.py": "07cf0ff4aaf8823271e00dbb24c39f140b07393fcae51fe685d219bea099aafe",
     "skills/memory/scripts/drift.py": "e1b6c60423e866b7ac6505aa8c2317f4a00bdbf779abba389ab6c0ada051d943",
     "skills/memory/scripts/embed_profiles.py": "502946b4b10640cb1631cd7f2b7a216004e5ccb75e347ff9ccd8afb6b04942ee",
