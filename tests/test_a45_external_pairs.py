@@ -31,6 +31,7 @@ def external_doc(**changes):
 
 
 class ExternalPairs(unittest.TestCase):
+    __test__ = False  # pytest runs the functions below, not each case twice
     seed = None
 
     @classmethod
