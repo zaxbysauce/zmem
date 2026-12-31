@@ -278,6 +278,41 @@ An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
 
+## Knowledge batch read
+
+`knowledge read-many` reads 1 to 32 notes over one read-only store handle:
+
+`knowledge read-many --note <target>:<key> [--note <target>:<key|locator> ...]
+[--max-response-bytes <n>] [--namespace <ns>] [--json]`
+
+The reply is always one JSON line, `{"ok", "operation", "namespace",
+"entries"}`, with one entry per `--note` in input order. Each entry has
+`target`, `key` and `status`; only `ok` has `locator`, `digest` and `content`,
+and every other status has a `reason`:
+
+| `status` | `reason` | Meaning |
+|---|---|---|
+| `ok` | - | Verified body of the current pointer |
+| `stale` | `digest-mismatch` | The file differs from the pointer (both digests are given) |
+| `stale` | `pointer-advanced` | The given locator is no longer the current version |
+| `retired` | `pointer-retired` | The pointer was withdrawn |
+| `missing` | `no-pointer`, `no-version` | No live pointer, or no file at the pointed version |
+| `unavailable` | `pointer-refused`, `target-error`, `not-utf8`, `read-error`, `store-unavailable`, `store-changed` | This note could not be read or confirmed |
+| `unprocessed` | `byte-ceiling`, `cancelled` | Not delivered; request it again |
+
+`--max-response-bytes` (default 1048576) bounds the complete UTF-8 reply. A
+body is complete or absent: at the first entry that does not fit, it and all
+later ones are `unprocessed`. SIGINT, SIGTERM or SIGBREAK marks the remaining
+entries `cancelled` and removes the staged store copy. A hard kill can leave a
+copy, which a later read removes after one hour.
+
+Exit 0 means every entry is `ok`; exit 1 means at least one is not; exit 2
+refuses the whole request before any note is read (no `--note` or more than 32,
+a repeated note, a malformed item, an unknown target, a ceiling too small for
+the bodyless reply, an unopenable store, or remote profile). Read-many has no
+intent or journal fallback: a publication whose pointer is not yet in the local
+store is `missing`; use `knowledge read` for it.
+
 ## Ingest and derived lanes
 
 `ingest-jsonl` accepts exported `state_rev` values. A newer authoritative

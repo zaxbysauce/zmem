@@ -65,7 +65,10 @@ actually holds.
 
 from __future__ import annotations
 
+import contextlib
 import os
+import signal
+import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -93,6 +96,7 @@ __all__ = [
     "default_journal",
     "flush",
     "read",
+    "read_many",
     "status",
 ]
 
@@ -1554,6 +1558,257 @@ def check(*, target_id: str, logical_key: str, locator: str | None = None,
         "matches": matches,
         "provenance": result["provenance"],
     }
+
+
+# ---------------------------------------------------------------------------
+# read-many: one ordered, byte-bounded batch over one store handle
+
+MAX_BATCH_NOTES = 32
+_BATCH_ATTEMPTS = 3
+
+
+class CancelSignals:
+    """SIGINT, SIGTERM and SIGBREAK as one KeyboardInterrupt.
+
+    Installed as a context manager.  Only the first signal raises, so the
+    cleanup it starts cannot be interrupted; inside :meth:`held` (a store
+    handle being opened or closed) it is recorded instead of raised.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+        self._held = False
+        self._previous: dict[int, Any] = {}
+
+    def _on_signal(self, signum, frame) -> None:
+        first = not self.requested
+        self.requested = True
+        if first and not self._held:
+            raise KeyboardInterrupt
+
+    def __enter__(self) -> "CancelSignals":
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            if number is not None:
+                self._previous[number] = signal.signal(number, self._on_signal)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        for number, handler in self._previous.items():
+            signal.signal(number, handler)
+
+    @contextlib.contextmanager
+    def held(self):
+        outer, self._held = self._held, True
+        try:
+            yield
+        finally:
+            self._held = outer
+
+
+class _BatchStore:
+    """The one read-only handle of a batch.
+
+    The fingerprint is taken before the open, so a commit that lands during
+    or after it makes the handle not current and the next read replaces it.
+    """
+
+    def __init__(self, open_store, fingerprint, cancel: CancelSignals) -> None:
+        self.handle = None
+        self._open = open_store
+        self._fingerprint = fingerprint
+        self._cancel = cancel
+        self._seen: Any = None
+        self._swept = False
+
+    def current(self) -> bool:
+        return self.handle is not None and self._fingerprint() == self._seen
+
+    def refresh(self) -> None:
+        if self.current():
+            return
+        self.close()
+        self._seen = self._fingerprint()
+        with self._cancel.held():
+            self.handle = self._open(sweep=not self._swept)
+            self._swept = True
+
+    def close(self) -> None:
+        with self._cancel.held():
+            handle, self.handle = self.handle, None
+            if handle is not None:
+                handle.close()
+
+
+def _parse_batch(specs, config) -> list[tuple[str, str, str | None]]:
+    """``TARGET:KEY`` or ``TARGET:LOCATOR`` items, refused as a whole."""
+    from knowledge.documents import logical_ref, parse_locator  # noqa: PLC0415
+
+    if not 1 <= len(specs) <= MAX_BATCH_NOTES:
+        raise WorkflowError(
+            "read-many takes 1 to %d --note items, got %d"
+            % (MAX_BATCH_NOTES, len(specs)))
+    items: list[tuple[str, str, str | None]] = []
+    seen: set[tuple[str, str]] = set()
+    for spec in specs:
+        target_id, _, rest = spec.partition(":")
+        _require_target(config, target_id)
+        locator = rest if rest.endswith(".md") else None
+        try:
+            key = parse_locator(rest)[0] if locator else rest
+            logical_ref(target_id, key)
+        except ValueError as exc:
+            raise WorkflowError(
+                "--note %r is not TARGET:KEY or TARGET:LOCATOR" % spec) from exc
+        if (target_id, key) in seen:
+            raise WorkflowError(
+                "--note names knowledge:%s:%s twice" % (target_id, key))
+        seen.add((target_id, key))
+        items.append((target_id, key, locator))
+    return items
+
+
+def _batch_pointer(conn, namespace: str, target_id: str, key: str,
+                   pinned: str | None) -> tuple:
+    """What the store says now: ``("ok", locator, row_id)`` or a bodyless
+    ``(status, reason)``.  Unlike ``read`` there is no intent or journal
+    fallback: those still name a retired note's last version."""
+    store_knowledge = _storelib_knowledge()
+    try:
+        pointer = store_knowledge.get_pointer(conn, namespace, target_id, key)
+        if pointer is None:
+            if store_knowledge.is_pointer_retired(
+                    conn, namespace, target_id, key):
+                return ("retired", "pointer-retired")
+            return ("missing", "no-pointer")
+    except store_knowledge.KnowledgeError:
+        return ("unavailable", "pointer-refused")
+    if pinned not in (None, pointer.locator):
+        return ("stale", "pointer-advanced")
+    return ("ok", pointer.locator, pointer.row_id)
+
+
+def _batch_body(target_id: str, key: str, locator: str, context) -> dict:
+    """One verified read of ``locator`` through :func:`read`."""
+    from knowledge.documents import (  # noqa: PLC0415
+        MissingVersionError, TargetError)
+
+    try:
+        result = read(target_id=target_id, logical_key=key, locator=locator,
+                      **context)
+    except WorkflowError as exc:
+        cause = exc.__cause__
+        if (isinstance(cause, MissingVersionError)
+                or isinstance(getattr(cause, "__cause__", None),
+                              FileNotFoundError)):
+            return {"status": "missing", "reason": "no-version"}
+        if isinstance(cause, UnicodeDecodeError):
+            return {"status": "unavailable", "reason": "not-utf8"}
+        return {"status": "unavailable",
+                "reason": ("target-error" if isinstance(cause, TargetError)
+                           else "read-error")}
+    if not result["ok"]:
+        return {"status": "stale", "reason": result["reason"],
+                "locator": locator,
+                "expected_digest": result["expected_digest"],
+                "actual_digest": result["actual_digest"]}
+    return {"status": "ok", "locator": locator,
+            "digest": result["actual_digest"], "content": result["content"]}
+
+
+def _batch_note(store: _BatchStore, item, namespace: str, context) -> dict:
+    """The outcome for one item, confirmed against the live pointer."""
+    target_id, key, pinned = item
+    for _ in range(_BATCH_ATTEMPTS):
+        try:
+            store.refresh()
+            seen = _batch_pointer(
+                store.handle.conn, namespace, target_id, key, pinned)
+            if seen[0] == "ok":
+                outcome = _batch_body(target_id, key, seen[1], context)
+            else:
+                outcome = {"status": seen[0], "reason": seen[1]}
+            if store.current():
+                return outcome
+            # The store changed while the note was read: the outcome stands
+            # only if a new read of the pointer says the same.
+            store.refresh()
+            if _batch_pointer(store.handle.conn, namespace, target_id, key,
+                              pinned) == seen:
+                return outcome
+        except sqlite3.Error:
+            if store.current():
+                return {"status": "unavailable",
+                        "reason": "store-unavailable"}
+    return {"status": "unavailable", "reason": "store-changed"}
+
+
+def read_many(*, specs, open_store, fingerprint, config,
+              max_response_bytes: int,
+              namespace: str = _DEFAULT_NAMESPACE,
+              cancel: CancelSignals | None = None) -> dict[str, Any]:
+    """Read an ordered list of notes, one entry per item, in input order.
+
+    Local profile only.  ``open_store(sweep=...)`` returns a read-only
+    handle and ``fingerprint()`` the live store state.  An entry carries the
+    complete verified body or none.  ``max_response_bytes`` bounds the whole
+    reply as ``cli_response_bytes`` encodes it: at the first entry that does
+    not fit, it and every later one are ``unprocessed``.  A bad request
+    raises before any read; a cancellation does not raise.
+    """
+    from knowledge.delivery import (  # noqa: PLC0415
+        KnowledgeDelivery, default_delivery_path)
+    from storelib.readonly import ReadOnlyStoreError  # noqa: PLC0415
+    from storelib.response_budget import (  # noqa: PLC0415
+        BudgetError, cli_response_bytes)
+
+    items = _parse_batch(specs, config)
+    cancel = cancel or CancelSignals()
+
+    def _batch_reply(done: list, reason: str) -> dict[str, Any]:
+        entries = done + [
+            {"target": t, "key": k, "status": "unprocessed", "reason": reason}
+            for t, k, _ in items[len(done):]]
+        return {"ok": all(e["status"] == "ok" for e in entries),
+                "operation": "knowledge-read-many",
+                "namespace": namespace, "entries": entries}
+
+    smallest = len(cli_response_bytes(_batch_reply([], "byte-ceiling")))
+    if smallest > max_response_bytes:
+        raise BudgetError("minimum_budget",
+                          action="increase_budget_or_request_fewer_notes",
+                          minimum_required_bytes=smallest)
+    # read() does not consult these for a locator; building them writes
+    # nothing (default_journal() would create the sidecar directory).
+    context = {
+        "namespace": namespace, "config": config,
+        "journal": KnowledgeJournal(default_journal_path()),
+        "delivery": KnowledgeDelivery(default_delivery_path())}
+    store = _BatchStore(open_store, fingerprint, cancel)
+    done: list[dict[str, Any]] = []
+    try:
+        store.refresh()  # a store that cannot be opened refuses the request
+        for item in items:
+            if cancel.requested:
+                break
+            try:
+                outcome = _batch_note(store, item, namespace, context)
+            except (ReadOnlyStoreError, OSError):
+                outcome = {"status": "unavailable",
+                           "reason": "store-unavailable"}
+            except Exception:  # noqa: BLE001 - one note, never its content
+                outcome = {"status": "unavailable", "reason": "read-error"}
+            entry = {"target": item[0], "key": item[1], **outcome}
+            reply = _batch_reply(done + [entry], "byte-ceiling")
+            if len(cli_response_bytes(reply)) > max_response_bytes:
+                break
+            done.append(entry)
+    except KeyboardInterrupt:
+        cancel.requested = True
+    finally:
+        store.close()
+    return _batch_reply(done,
+                        "cancelled" if cancel.requested else "byte-ceiling")
 
 
 # ---------------------------------------------------------------------------
