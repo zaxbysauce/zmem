@@ -9,6 +9,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge read-many` reads up to 32 current knowledge notes in one command.
+  Each note has its own status, `--max-response-bytes` limits the size of the
+  reply, and a note that changes during the read is never returned as current.
+  Remote mode refuses the command: use `knowledge read` there
+  ([#624](https://github.com/zaxbysauce/zmem/issues/624)).
+
 - `add --json --inspect-spelling` tells you when a new memory was folded into a
   stored one that has the same normalized text but a different spelling. The
   receipt then offers `inspect_keeper`, so you can look at the stored text. The

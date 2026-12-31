@@ -211,6 +211,10 @@ decides the mode.
   --key recipes/sourdough [--locator <locator>] \
   [--namespace user:global] [--json]
 
+<interpreter> <store.py> knowledge read-many --note notes:recipes/sourdough \
+  [--note notes:<key|locator> ...] [--max-response-bytes <n>] \
+  [--namespace user:global] [--json]
+
 <interpreter> <store.py> knowledge status [--target notes] \
   [--key recipes/sourdough] [--namespace user:global] [--json]
 
@@ -516,6 +520,26 @@ the hub actually applied (`pointer_queued` → `applied`).
   decision; an UNAVAILABLE hub (old hub, unreachable, or a transport
   without the read route) is what falls back, labeled stale.
   `provenance` in the JSON output names which one was used.
+
+## Reading several notes
+
+`knowledge read-many` reads an ordered list of notes in one call, local
+profile only. It applies the same target, path and digest checks as
+`knowledge read`, with these differences:
+
+- It serves only the version that the live verified pointer names. There is no
+  intent or journal fallback, so a retired or unlinked note has no body.
+- It holds one read-only store handle. Before and after each note it compares
+  the state of the store file, `-wal` and `-journal`. After a change it opens a
+  new handle and checks the pointer again. This also covers a private snapshot
+  of the store, which cannot show a later commit.
+- The check relies on file size and modification time for the main file. A
+  filesystem that does not update them can hide a change.
+- The pointer and the digest are checked at the time of each note's read. A
+  change after that check does not change the reply.
+
+Statuses, reason codes, the byte ceiling and exit codes are in
+[the CLI reference](../skills/memory/references/cli-reference.md#knowledge-batch-read).
 
 ## Content rules and limits
 
