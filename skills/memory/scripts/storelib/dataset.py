@@ -1203,8 +1203,9 @@ def import_dataset(source: str, *, revision: str, dest_dir: str,
                 "state_rev that is not a non-negative integer no greater than "
                 f"{STATE_REV_MAX}; import refused")
         try:
-            row["path_pattern"] = (normalize_pattern(row["path_pattern"])
-                                   if row.get("path_pattern") else "")
+            pattern = row.get("path_pattern")
+            row["path_pattern"] = ("" if pattern is None or pattern == ""
+                                   else normalize_pattern(pattern))
         except ValueError as exc:
             raise DatasetError(f"dataset refused: memory id {row.get('id')!r}: "
                                f"{exc}; import refused") from None

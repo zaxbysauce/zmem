@@ -29,7 +29,7 @@ except ImportError:
 
 from storelib.entity import link_memory_entities, relink_memory, split_tag_tokens
 from storelib.links import TRUST_DELTA_SUPPORTS, adjust_trust, generate_links_on_write
-from storelib.path_pattern import normalize_pattern, usable_pattern
+from storelib.path_pattern import has_column, normalize_pattern, usable_pattern
 from storelib.prepared_embedding import (
     PreparedEmbedding, VectorPreparationUnavailable, prepare_embedding,
     prepare_nested_embedding,
@@ -1167,7 +1167,9 @@ def quarantine_import_row(data_dir: str | Path, row: dict, *, reason: str,
                 return [sanitize(item) for item in value]
             return value
         try:
-            row = sanitize(row)
+            # A peer may not set a path pattern, so the record has none.
+            row = sanitize({key: value for key, value in row.items()
+                            if key != "path_pattern"})
         except (CapturePolicyRefusal, AutoCaptureRuntimeError, RecursionError):
             return None
     stamp = now if now is not None else now_iso()
@@ -3738,11 +3740,12 @@ def update_memory(
                         "the update lands as its own live row"
                     )
                     existing = None
-        if existing and pattern_eff and conn.execute(
+        # Two rows with different patterns never merge; "" is a pattern here.
+        if existing and conn.execute(
                 "SELECT path_pattern FROM memory WHERE id=?",
                 (existing["id"],)).fetchone()[0] != pattern_eff:
-            print(f"[zmem] update fold skipped: {existing['id']} does not have "
-                  "the path pattern of this update; rows stay separate")
+            print(f"[zmem] update fold skipped: {existing['id']} has another "
+                  "path pattern than this update; rows stay separate")
             existing = None
         if existing:
             dup_id = existing["id"]
@@ -4062,9 +4065,7 @@ def rescan_secrets(conn: sqlite3.Connection, *, apply: bool) -> dict:
     import json as _json
 
     # The dry run can read a store from before v21, which has no such column.
-    pattern_column = "path_pattern" if any(
-        column[1] == "path_pattern"
-        for column in conn.execute("PRAGMA table_info(memory)")) else "''"
+    pattern_column = "path_pattern" if has_column(conn) else "''"
     rows = conn.execute(
         f"SELECT id, content, tags, source_ref, {pattern_column} AS path_pattern "
         "FROM memory WHERE superseded_at IS NULL ORDER BY id ASC"

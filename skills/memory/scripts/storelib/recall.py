@@ -1084,8 +1084,10 @@ def _embeddings_profile_identity() -> str:
 
 def _attach_path_patterns(conn: sqlite3.Connection, rows: list) -> None:
     """Add ``path_pattern`` to each shown row that has one (issue #738)."""
+    from storelib.path_pattern import has_column
+
     shown = {row["id"]: row for row in rows if not row.get("withheld_for_secret")}
-    if not shown:
+    if not shown or not has_column(conn):
         return
     for start in range(0, len(shown), 500):
         ids = list(shown)[start:start + 500]

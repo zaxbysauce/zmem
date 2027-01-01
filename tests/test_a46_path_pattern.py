@@ -636,15 +636,25 @@ def test_folds():
     box.ok("update", "--id", third, "--content", RULE)
     assert len(_live(box)) == 2, "the setup cannot fold at all"
 
-    # The same text as a row with a pattern: an update that clears the pattern
-    # stays apart, and an update that says nothing about patterns folds.
-    for flags, left in ((("--clear-path-pattern",), ["", FOLDER]), ((), [FOLDER])):
+    # Two rows with different patterns never merge, also when one has none.
+    for start, flags, left in (
+            (None, (), ["", FOLDER]), (FOLDER, (), [FOLDER]),
+            (FOLDER, ("--clear-path-pattern",), ["", FOLDER]),
+            (None, ("--path-pattern", FOLDER), [FOLDER]),
+            (None, ("--path-pattern", "db/**"), ["db/**", FOLDER])):
         box = Box()
         box.add(RULE, FOLDER)
-        moved = box.add(FIVE[0])
+        moved = box.add(FIVE[0], start)
         said = box.ok("update", "--id", moved, "--content", RULE, *flags)
-        assert sorted(p for _, p in _live(box)) == left, (flags, _live(box))
-        assert ("update fold skipped" in said) == bool(flags), said
+        assert sorted(p for _, p in _live(box)) == left, (start, flags, _live(box))
+        assert ("update fold skipped" in said) == (len(left) == 2), said
+    # An add does not replace a row, so a repeated one stores no copy.
+    box = Box()
+    keeper = box.add(RULE, FOLDER)
+    for _ in range(2):
+        box.ok("add", "--namespace", NS, "--type", "lesson", "--content", RULE,
+               "--capture-mode", "manual")
+    assert _live(box) == [(keeper, FOLDER)], _live(box)
 
 
 def test_consolidate():
@@ -696,7 +706,8 @@ def test_import():
     for bad in (lost, dict(mark[0], path_pattern="**"),
                 dict(mark[0], path_pattern="/zq/**"),
                 dict(mark[0], path_pattern="zq/" + token),
-                dict(mark[0], path_pattern=["zq"]), dict(mark[0], memory_id="zq")):
+                dict(mark[0], path_pattern=["zq"]), dict(mark[0], path_pattern=0),
+                dict(mark[0], path_pattern=None), dict(mark[0], memory_id="zq")):
         box = Box()
         strict = _import(box, rows + [bad], "--strict")
         assert strict.returncode != 0, bad
@@ -711,6 +722,16 @@ def test_import():
     local = box.add(RULE)
     assert _import(box, records).returncode == 0
     assert sorted(_live(box)) == sorted([(local, ""), (rule, FOLDER)])
+    box = Box()
+    local = box.add(RULE, FOLDER)
+    assert _import(box, rows).returncode == 0
+    assert sorted(_live(box)) == sorted([(local, FOLDER), (rule, "")])
+    assert _import(box, rows).returncode == 0 and len(_live(box)) == 2
+    # Without a pattern on either side the import folds as before.
+    box = Box()
+    local = box.add(RULE)
+    assert _import(box, rows).returncode == 0
+    assert _live(box) == [(local, "")], _live(box)
     # A row that is already here keeps its own pattern.
     box = Box()
     assert _import(box, rows + [dict(mark[0], path_pattern="db/**")]).returncode == 0
@@ -782,7 +803,8 @@ def test_quarantined_add():
 def test_promote_dry_run():
     """The dry run counts what the real run does."""
     for here, there, added in (([None], [FOLDER], 1), ([FOLDER], [FOLDER], 0),
-                               ([FOLDER], [None], 0), ([], [FOLDER, "db/**"], 2)):
+                               ([None], [None], 0), ([FOLDER], [None], 1),
+                               ([], [FOLDER, "db/**"], 2), ([], [None, FOLDER], 2)):
         source, target = Box(), Box()
         for pattern in there:
             source.add(RULE, pattern)
@@ -854,6 +876,30 @@ def test_copies_of_a_store():
         finally:
             copy.close()
         assert kept == [(rule, FOLDER if version == 2 else "")], kept
+
+    # A dataset can hold any JSON value; only a missing one or null is "none".
+    read, missing = dataset._read_export_families, object()
+    revision = manifest["source_snapshot_hash"]
+    for value in (False, 0, [], {}, 7, missing, None, ""):
+        def changed(*args):
+            families = read(*args)
+            for row in families["memories"]:
+                row["path_pattern"] = value
+                if value is missing:
+                    del row["path_pattern"]
+                row["row_checksum"] = dataset.row_checksum(row)
+            return families
+        refused = value is not missing and value is not None and value != ""
+        dest = box.root / ("value-%s" % uuid.uuid4())
+        with mock.patch.object(dataset, "_read_export_families", changed), \
+                mock.patch.object(dataset, "_compute_snapshot_hash",
+                                  lambda *args, **kwargs: revision):
+            try:
+                dataset.import_dataset(str(out), revision=revision, dest_dir=str(dest))
+            except dataset.DatasetError as error:
+                assert refused and "must be text" in str(error), (value, error)
+            else:
+                assert not refused, value
 
 
 def test_rescan():

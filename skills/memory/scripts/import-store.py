@@ -461,7 +461,8 @@ def _sanitize_staged_store(staged: sqlite3.Connection,
                 staged.execute(
                     "UPDATE memory SET content_norm=? WHERE id=?",
                     (_expected_norm, mid))
-        if "path_pattern" in cols and "path_pattern" in row.keys() and row["path_pattern"]:
+        if ("path_pattern" in cols and "path_pattern" in row.keys()
+                and row["path_pattern"] != ""):
             # The writer's rules, also for the pattern (issue #738).
             pattern = usable_pattern(row["path_pattern"])
             if pattern != row["path_pattern"]:

@@ -2578,7 +2578,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     # Lazy import avoids a module-level cycle (sync imports write; mine is
     # imported by cli alongside both).
     from storelib import generation as _store_generation
-    from storelib.path_pattern import usable_pattern
+    from storelib.path_pattern import has_column, usable_pattern
     from storelib.schema import _commit, _normalize_content
     from storelib.sync import _ingest_row, _validate_sync_row, _is_purged
     from storelib.write import _DURABLE_KEEPER_FILTER
@@ -2651,17 +2651,20 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
     dry_live_model: dict[str, dict] = {}
     dry_tombstoned: set[str] = set()
     if dry_run:
+        pattern_column = "path_pattern" if has_column(conn) else "''"
         try:
             dry_skip_ids = {
                 r[0] for r in conn.execute("SELECT id FROM memory")}
             for _r in conn.execute(
                     "SELECT id, namespace, content_norm, tags, type, "
-                    "source_ref FROM memory WHERE superseded_at IS NULL"):
+                    f"source_ref, {pattern_column} AS path_pattern FROM memory "
+                    "WHERE superseded_at IS NULL"):
                 dry_live_model[_r["id"]] = {
                     "namespace": _r["namespace"],
                     "content_norm": _r["content_norm"],
                     "tags": _r["tags"], "type": _r["type"],
-                    "source_ref": _r["source_ref"], "simulated": False}
+                    "source_ref": _r["source_ref"],
+                    "path_pattern": _r["path_pattern"], "simulated": False}
         except sqlite3.Error:
             dry_skip_ids = set(dry_live_model)
 
@@ -2782,6 +2785,11 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 _fold = _dry_exact_keeper(
                     validated, _norm, durable_only=has_expiry_table and pair is None,
                 )
+            # Like _ingest_row: rows with different patterns never merge.
+            _pattern = validated.get("path_pattern", "")
+            if _fold is not None and _pattern != (
+                    dry_live_model.get(_fold, {}).get("path_pattern", "")):
+                _fold = None
             if _fold is not None:
                 tallies["would_dedup"] = \
                     tallies.get("would_dedup", 0) + 1
@@ -2794,6 +2802,7 @@ def cmd_promote_store(conn: sqlite3.Connection, *, from_path: str,
                 "tags": validated.get("tags"),
                 "type": validated.get("type"),
                 "source_ref": validated.get("source_ref"),
+                "path_pattern": _pattern,
                 "expiring": has_expiry_table and pair is not None,
                 "simulated": True}
             continue

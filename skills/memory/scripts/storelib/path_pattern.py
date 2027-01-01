@@ -76,6 +76,12 @@ def normalize_pattern(value: object) -> str:
     return text
 
 
+def has_column(conn) -> bool:
+    """False for a store from before v21 that this read does not upgrade."""
+    return any(row[1] == "path_pattern"
+               for row in conn.execute("PRAGMA table_info(memory)"))
+
+
 def usable_pattern(value: object) -> str:
     """The stored form, or "" for a pattern that is not allowed."""
     try:

@@ -2431,13 +2431,14 @@ def _migrate_v20(conn: sqlite3.Connection) -> None:
 def _migrate_v21(conn: sqlite3.Connection) -> None:
     """Add memory.path_pattern (#738) and applied_ops.changed (#768).
 
-    ``changed`` says if the first application of an add or capture changed a
-    row that was there before; NULL is an op that an older version recorded.
+    ``changed`` says if the first application of an add or capture changed the
+    row that it answers with, which was there before. It does not count a
+    neighbour that got tags. NULL is an op that an older version recorded.
     """
     savepoint = "zmem_v21_path_pattern"
     own_transaction = not conn.in_transaction
     if own_transaction:
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
     else:
         conn.execute(f"SAVEPOINT {savepoint}")
     try:

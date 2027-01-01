@@ -961,8 +961,8 @@ class IngestTrustPolicy:
 
     ``untrusted_peer`` mode clamps every trust-bearing field a row could
     self-declare (taint, signal grounding, confidence, trust_score, usage
-    counters), stamps caller-derived attribution and provenance, and carries
-    the namespace allow-list every record kind is gated against. Authoritative
+    counters, path pattern), stamps caller-derived attribution and provenance,
+    and carries the namespace allow-list every record kind is gated against. Authoritative
     mode (the default, None) is byte-identical to the pre-T behavior: every
     check is behind ``if policy is not None``.
     """
@@ -1018,6 +1018,10 @@ def apply_trust_policy(row: dict, policy, *, caller_source_ref=None,
     ts = row.get("trust_score")
     if ts is not None and ts > PEER_CONFIDENCE_CEILING:
         row["trust_score"] = PEER_CONFIDENCE_CEILING
+        changed = True
+    # path pattern: a match skips the relevance floor, so a peer could push
+    # its rows in front of the agent (#738).
+    if row.pop("path_pattern", ""):
         changed = True
     # usage counters: they feed promote security decisions; a peer has no
     # local execution evidence to claim.
@@ -2245,11 +2249,11 @@ def _ingest_row(conn: sqlite3.Connection, obj: dict, *, allow_tombstones: bool,
                       "as its own row (contradictions never merge)",
                       file=sys.stderr)
                 existing = None
-        if existing and path_pattern and conn.execute(
+        if existing and conn.execute(
                 "SELECT path_pattern FROM memory WHERE id=?",
                 (existing["id"],)).fetchone()[0] != path_pattern:
             print(f"[zmem] ingest-jsonl: dedup skipped for row {mid}: "
-                  f"{existing['id']} does not have its path pattern; stored as "
+                  f"{existing['id']} has another path pattern; stored as "
                   "its own row", file=sys.stderr)
             existing = None
         if existing:

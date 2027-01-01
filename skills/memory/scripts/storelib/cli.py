@@ -9091,6 +9091,8 @@ def main(*, lean: bool = False):
                         "confidence": args.confidence,
                         "taint": args.taint,
                     }
+                    if args.path_pattern is not None:
+                        quarantine_row["path_pattern"] = capture_options["path_pattern"]
                     # Same sink resolution as every other importer writer
                     # (sync/_ingest_row): the quarantine dir belongs to the
                     # STORE, never to a divergent ZMEM_DATA — one store, one
@@ -9103,9 +9105,6 @@ def main(*, lean: bool = False):
                         print("[zmem] capture quarantine failed: quarantine_write_failed",
                               file=sys.stderr)
                         sys.exit(1)
-                    if args.path_pattern is not None:
-                        print("[zmem] the quarantine record does not hold the path "
-                              "pattern", file=sys.stderr)
                     if args.json:
                         print(json.dumps({
                             "id": None,
