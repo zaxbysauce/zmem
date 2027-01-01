@@ -420,6 +420,106 @@ class ReadonlyNoSidecarsTest(unittest.TestCase):
         self.assertTrue(wal.exists(),
                         "the test must not mutate the source sidecar")
 
+    def _open_with_denied_residue(self, name, suffix, denials, then):
+        """Open a store whose residue file cannot be opened ``denials`` times.
+
+        Windows gives PermissionError for a file that SQLite is deleting.
+        ``then`` runs with the last denial. Returns (rows or the error, the
+        number of copies of the residue that were tried, the waits).
+        """
+        import sqlite3
+        import time
+
+        from storelib import readonly
+
+        store = _build_store(
+            self.scratch / name, "delete" if suffix == "-journal" else "wal")
+        residue = Path(str(store) + suffix)
+        writer = sqlite3.connect(str(store), timeout=5.0)
+        self.addCleanup(writer.close)
+        if suffix == "-wal":
+            writer.execute(
+                "INSERT INTO memory (id, type, content, tags, confidence, "
+                "signal, source_ref, namespace, valid_from, ingestion_ts) "
+                "VALUES ('00000000-0000-4000-8000-000000000005', 'lesson', "
+                "'only in the wal', '', 0.9, 'grounded', 'test', "
+                "'test:readonly', '2026-01-01T00:00:00Z', "
+                "'2026-01-01T00:00:00Z')")
+            writer.commit()
+        else:
+            residue.write_bytes(b"")
+        self.assertTrue(residue.exists(), "precondition")
+        real_copyfile, real_mkdtemp = shutil.copyfile, tempfile.mkdtemp
+        tried, stages = [], []
+
+        def deny_residue(src, dst, **kwargs):
+            if Path(src) != residue:
+                return real_copyfile(src, dst, **kwargs)
+            tried.append(src)
+            if len(tried) > denials:
+                return real_copyfile(src, dst, **kwargs)
+            if len(tried) == denials:
+                then(writer, residue)
+            raise PermissionError(13, "Permission denied", os.fspath(src))
+
+        def record_stage(*args, **kwargs):
+            stages.append(Path(real_mkdtemp(*args, **kwargs)))
+            return str(stages[-1])
+
+        with mock.patch.object(readonly.shutil, "copyfile", deny_residue), \
+                mock.patch.object(readonly.tempfile, "mkdtemp", record_stage), \
+                mock.patch.object(time, "sleep") as sleep:
+            try:
+                handle = readonly.open_readonly(store)
+            except OSError as exc:
+                result = exc
+            else:
+                try:
+                    result = handle.conn.execute(
+                        "SELECT count(*) FROM memory").fetchone()[0]
+                finally:
+                    handle.close()
+        self.assertEqual([s for s in stages if s.exists()], [],
+                         "no private copy may stay")
+        return result, len(tried), [call.args[0]
+                                    for call in sleep.call_args_list]
+
+    def test_arm_b_retries_a_residue_file_that_is_denied_then_gone(self):
+        def close_and_delete(writer, residue):
+            writer.close()  # checkpoints and removes the -wal
+            residue.unlink(missing_ok=True)
+
+        for suffix, rows in (("-wal", 2), ("-journal", 1)):
+            for denials in (1, 2):
+                with self.subTest(suffix=suffix, denials=denials):
+                    result, tried, waits = self._open_with_denied_residue(
+                        "gone%s%d" % (suffix, denials), suffix, denials,
+                        close_and_delete)
+                    self.assertEqual(result, rows)
+                    self.assertEqual(tried, denials)
+                    self.assertEqual(len(waits), denials)
+                    self.assertTrue(all(0 < w <= 0.5 for w in waits), waits)
+
+    def test_arm_b_retries_a_wal_that_is_denied_then_readable(self):
+        for denials in (1, 2):
+            with self.subTest(denials=denials):
+                result, tried, _ = self._open_with_denied_residue(
+                    "readable%d" % denials, "-wal", denials,
+                    lambda writer, residue: None)
+                self.assertEqual(result, 2, "the row in the -wal is missing")
+                self.assertEqual(tried, denials + 1)
+
+    def test_arm_b_reports_a_residue_file_that_stays_denied(self):
+        for suffix in ("-wal", "-journal"):
+            with self.subTest(suffix=suffix):
+                result, tried, waits = self._open_with_denied_residue(
+                    "denied%s" % suffix, suffix, 99, None)
+                self.assertIsInstance(result, PermissionError)
+                self.assertTrue(str(result.filename).endswith(
+                    "store.sqlite" + suffix), result)
+                self.assertEqual((tried, len(waits)), (3, 2),
+                                 "three tries, with a wait between them")
+
     def test_classify_state_command_end_to_end_no_sidecars(self):
         store = _build_store(self.scratch / "cli-cmd")
         env = _pin_env(store.parent)
