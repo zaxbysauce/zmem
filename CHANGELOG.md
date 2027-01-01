@@ -9,6 +9,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `store.py reembed --relink` restores missing vector index keys from the
+  vectors that are already in the store, without a model. It first shows a
+  read-only plan. `--token` then applies exactly that plan, one time, after a
+  verified snapshot ([#633](https://github.com/zaxbysauce/zmem/issues/633)).
+
 - `store.py cutover plan` and `store.py cutover compare` give read-only advice
   before a move to a PostgreSQL hub or after a restore. They list the missing
   steps, the lost or changed records and the reasons that block. They never

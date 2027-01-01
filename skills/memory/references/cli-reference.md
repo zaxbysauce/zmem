@@ -193,6 +193,36 @@ slices. A typed store-lock conflict returns `busy: true`,
 `work_remaining: "unknown"`, and exit status 0; other runtime errors return a
 JSON error envelope and exit status 2.
 
+`store.py reembed --relink` repairs an index that lost the key of a memory
+while the memory still has its vector. It does not load a model. This form
+prints a plan, writes nothing, and leaves out what only `reembed` can repair.
+`store.py reembed --relink --token TOKEN` applies the plan.
+
+- The plan is one JSON object with the store `generation`, the `space`, the
+  `eligible` memories (`id`, `revision` and the SHA-256 of the vector) and the
+  counts in `excluded`: `text_only`, `dimension_mismatch`, `model_mismatch` and
+  `invalid_blob`. Expired memories are eligible, because the index keeps them.
+  Superseded memories are not. `token` is `null` when there is nothing to
+  restore.
+- The token applies exactly that plan. The command first makes and verifies a
+  snapshot in the backup directory (`prerestore-relink-*.sqlite`) and prints its
+  path. Then it adds the missing keys in one transaction. Other writers wait
+  for up to five seconds and then fail as busy, so use a quiet time for a
+  large store. Backup retention does not delete this snapshot, so delete it
+  yourself when you no longer need it. `purge --scrub-backups` includes it.
+- A token works once and only for the same store file. After a later change
+  to a memory, or after a restore, make a new plan. A recall that only updates
+  usage counters does not end the token. If the answer was lost, make a
+  new plan: it shows which keys are still missing. If you copy the old file
+  over the same file without `restore`, the old token is valid again, because
+  the store is then the planned one.
+- To go back, use `restore --from SNAPSHOT --force`. This also removes every
+  write after the snapshot, so save those first.
+- Exit status: 0 for a plan or an applied repair, 1 for a refused token, 2 when
+  the repair cannot run. The store does not change on 1 or 2. In remote mode
+  the command is refused; run it on the hub, with the embedding profile of
+  the hub.
+
 `store.py update` accepts exactly one of `--content TEXT`, `--content -`
 for stdin, and `--content-file FILE`. Use `--source-ref-file FILE` instead
 of `--source-ref TEXT` when passing a reference that contains shell syntax.
