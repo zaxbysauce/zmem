@@ -2435,6 +2435,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                     "text for them" % _capped(unsearched))
     if unproven:
         return {"snapshot": path.name, "status": "not verified",
+                "unproven_ids": unproven,
                 "detail": "integrity ok; no row, no text and no record of a "
                           "search for %s%s" % (_capped(unproven), remarks)}
     if res["kept_history"]:
@@ -3037,17 +3038,20 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 if live_stamps.get(mid, PurgedStamp()).partial)
             # A retry that found a text: a run that dies leaves the fact.
             _set_stamp(STORE_PATH, set(entries), partial=True)
+            unanswered: set[str] = set()
             for snap in found_snapshots:
                 # Issue #711: one bad snapshot must not leave the text in
                 # the ones that sort after it.
                 try:
-                    snapshots.append(_scrub_snapshot(
+                    result = _scrub_snapshot(
                         snap, snapshot_targets, needles, root=bdir,
                         contents=contents, retry=bool(retry_run_ids),
                         allow_cross_namespace=allow_cross_namespace,
                         claims=claims, derived=derived, texts=texts,
                         cards=frozenset(cards), entries=entries,
-                        partial=unfinished))
+                        partial=unfinished)
+                    unanswered.update(result.pop("unproven_ids", ()))
+                    snapshots.append(result)
                 except Exception as e:  # noqa: BLE001 - reported below
                     unsearched = unsearched or not isinstance(e, _Residue)
                     why = _why(e)
@@ -3073,8 +3077,9 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             unsearched = unsearched or bool(refused) or any(
                 s["status"] == "gone" for s in snapshots)
             if not unsearched:
-                _set_stamp(STORE_PATH, set(entries) | set(
-                    applied.get("stamped", ())), partial=False)
+                # An id that a backup could not answer for stays partial.
+                _set_stamp(STORE_PATH, (set(entries) | set(
+                    applied.get("stamped", ()))) - unanswered, partial=False)
             if refused:
                 failures.append((6, "backup scrub refused %d aliased "
                                  "snapshot(s) - an alias in the backup tree "

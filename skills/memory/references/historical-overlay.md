@@ -2943,7 +2943,7 @@ What one purge does:
     changed.
   - `partial` (live store only): a run could not search a backup (locked,
     unreadable, too old, an alias, gone), or it stopped before it finished
-    them. A later run that has the text and
+    them, or a backup was NOT verified for that id. A later run that has the text and
     searches every backup removes the word.
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
