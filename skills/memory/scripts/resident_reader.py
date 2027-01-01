@@ -105,6 +105,7 @@ def _receive(requests: queue.Queue) -> None:
             *lines, rest = (rest + chunk).split(b"\n")
             for line in lines:
                 requests.put(json.loads(line))
+            chunk = line = lines = None  # no id stays during the wait
     finally:
         requests.put(None)
 
@@ -156,15 +157,16 @@ def _require_settled(conn, memory_id: str, schema, write) -> None:
 def main() -> int:
     limits = json.loads(sys.argv[1])
     # Nothing else may print between the replies.
-    replies, sys.stdout = sys.stdout.buffer, sys.stderr
+    sys.stdout = sys.stderr
     program = _program_files()
     memory_mib = _memory_meter()
     sys.path.insert(0, str(SCRIPTS))
     from storelib import recall, schema, write
 
     def reply(**fields) -> None:
-        replies.write(json.dumps(fields).encode("ascii") + b"\n")
-        replies.flush()
+        # A buffer for this line only: a shared one would keep the record.
+        with open(1, "wb", closefd=False) as pipe:
+            pipe.write(json.dumps(fields).encode("ascii") + b"\n")
 
     requests: queue.Queue = queue.Queue()
     threading.Thread(target=_receive, args=(requests,), daemon=True).start()
@@ -201,6 +203,7 @@ def main() -> int:
         reply(n=n, last=last, **answer)
         if last:
             return 0
+        del request, memory_id, answer  # a purged text must not wait here
     return 0
 
 
