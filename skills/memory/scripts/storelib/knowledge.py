@@ -73,6 +73,7 @@ __all__ = [
     "KnowledgePayloadError",
     "KnowledgePointerConflict",
     "KnowledgePointerCasError",
+    "KnowledgePointerWithdrawnError",
     "KnowledgePointerPreparationRequired",
     "KnowledgePointerRefusal",
     "POINTER_TYPE",
