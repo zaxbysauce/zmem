@@ -309,6 +309,10 @@ def _conflict_during(world: _World) -> None:
             assert "knowledge retry" in again.body["next_actions"][-1]
         assert world.records() == before
 
+        if boundary == "before-create":  # the other safe action
+            assert world.publish(key, EDIT, "advanced")["version"] == 2
+            assert path.read_bytes() == EDIT.encode("utf-8")
+            continue
         os.replace(path, path.with_name("my-edit.md"))
         landed = world.knowledge("retry", key)
         assert landed.code == 0, (landed.out, landed.err[-1500:])
@@ -383,10 +387,10 @@ def test_unchanged():
 
         before = world.records()
         body = world.publish("note", V1, "noop")
+        assert world.records() == before, "an unchanged repeat wrote a record"
         assert body.get("unchanged") is True, body
         assert body["existed_match"] is True and body["version"] == 1
         assert body["pointer"]["row_id"] == row
-        assert world.records() == before, "an unchanged note was rewritten"
 
         # Same length, other bytes, same modification time.
         stat = path.stat()
@@ -554,11 +558,10 @@ def _confirmation(world: _World) -> None:
     assert world.state("token")["confirm"] not in (None, token)
 
 
-def _rescanned_summary(world: _World) -> None:
+def _rescanned_summary(world: _World, key: str, leaked: str) -> None:
     """A retirement for a secret-like summary never brings the summary back."""
-    leaked = "api_key=abcdEFGH1234 leaked"
-    world.publish("rescan", V1)
-    row = world.retire("rescan")
+    world.publish(key, V1)
+    row = world.retire(key)
     conn = world._open()
     try:
         content = json.loads(conn.execute(
@@ -569,11 +572,11 @@ def _rescanned_summary(world: _World) -> None:
         conn.commit()
     finally:
         conn.close()
-    token = world.state("rescan")["confirm"]
-    reply = world.knowledge("reconcile", "rescan", "--confirm", token)
+    token = world.state(key)["confirm"]
+    reply = world.knowledge("reconcile", key, "--confirm", token)
     assert reply.code == 0, (reply.out, reply.err[-1500:])
     reply.hides(leaked)
-    assert world.pointer("rescan").summary == "knowledge note rescan"
+    assert world.pointer(key).summary == "knowledge note " + key
 
 
 def _remote_refusal(world: _World) -> None:
@@ -613,7 +616,10 @@ def test_retired():
 
         _lifecycle_events(world)
         _confirmation(world)
-        _rescanned_summary(world)
+        _rescanned_summary(world, "rescan", "api_key=abcdEFGH1234 leaked")
+        # A shape that cannot be redacted, only refused.
+        _rescanned_summary(world, "rescan-sudo",
+                           "runs sudo -S dnf install x for the update")
         _remote_refusal(world)
     finally:
         world.close()
