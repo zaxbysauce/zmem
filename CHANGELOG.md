@@ -66,18 +66,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Queued and local writes have fewer ways to get stuck or to leave old state
-  ([#768](https://github.com/zaxbysauce/zmem/issues/768)). `ops-flush --local`
-  splits the queue by size and by count, so a large queue no longer stops at
-  the 4 MiB input limit. One write that is above the limit alone is refused
-  with `operation_too_large`, and the other writes are applied. When the archive
-  of refused writes is full, the error names the command that frees it and keeps
-  every record. An enqueue is no longer refused when the journal of expired
-  writes is a few bytes below its limit. The hub answers `bad_op` when the ID,
-  the dependency or the target ID of an operation is not valid UTF-8; before,
-  such an ID could become the ID of a different operation. When a write adds its
-  tags to a similar memory, zmem now also retires an installed procedure that
-  was built on that memory.
+- Queued and local writes get stuck less often
+  ([#768](https://github.com/zaxbysauce/zmem/issues/768)):
+  - `ops-flush --local` handles a queue above 4 MiB. Only a write that is
+    too large alone is refused (`operation_too_large`).
+  - When the archive of refused writes is full, the error says how to free it.
+  - The hub refuses an operation with a damaged ID or namespace (`bad_op`).
+  - A write that adds its tags to a similar memory also retires a procedure
+    that was built on that memory.
 
 - **`purge` is safer and claims only what it checked.** A locked or damaged
   store, or an unusable schema version, is a one-line refusal (exit 4) instead

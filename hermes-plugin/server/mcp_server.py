@@ -5267,7 +5267,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
             # replaced one could settle another op, so the index names the op.
             op_id = op.get("op_id")
             if not all(_is_utf8_text(value) for value in (
-                    op_id, op.get("depends_on"), ns,
+                    op_id, kind, op.get("depends_on"), ns,
                     *(args_dict.get(name) for name in (
                         "id_or_dep", "id", "target", "key", "locator",
                         "expected_row_id")))):
@@ -5278,7 +5278,8 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     "canonical_id": None,
                     "deduped": False,
                     "error": "bad_op",
-                    "detail": f"ops[{index}] has an ID or a namespace that is not valid UTF-8",
+                    "detail": f"ops[{index}] has an ID, a namespace or "
+                              "an operation kind that is not valid UTF-8",
                 })
                 continue
             # Issue #414 AC1 (review F1): the guard sees the EFFECTIVE

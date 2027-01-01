@@ -630,9 +630,13 @@ class UnstorableIdTest(_HubGuardBase):
 
     def test_the_answer_does_not_repeat_an_op_kind_that_is_not_utf8(self):
         def check(apply_ops):
-            [receipt] = self._call(
-                apply_ops, {**self._add("x\ud800", "a12 bad kind"), "op": "add\ud800"})
-            self.assertEqual((receipt["op"], receipt["error"]), (None, "bad_op"))
+            # Also when each ID is valid: a later refusal repeats the kind too.
+            for op_id in ("x\ud800", "valid"):
+                with self.subTest(op_id=ascii(op_id)):
+                    [receipt] = self._call(apply_ops, {
+                        **self._add(op_id, "a12 bad kind"), "op": "add\ud800"})
+                    self.assertEqual(
+                        (receipt["op"], receipt["error"]), (None, "bad_op"))
         self._in_each_mode(check)
 
 

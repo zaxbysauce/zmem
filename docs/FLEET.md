@@ -959,7 +959,7 @@ never swallowed or reported at the wrong granularity.
   A remote flush marks such a queued operation `rejected` with
   `invalid_operation` and sends the others. The engine answers `bad_op` for an
   operation ID or a target ID that SQLite cannot store, and applies the rest of
-  the batch. The hub answers `bad_op` itself when the operation ID, `depends_on`,
+  the batch. The hub answers `bad_op` itself when the operation ID, its kind, `depends_on`,
   the target ID, the namespace or an identity field of a `knowledge_link`
   (`target`, `key`, `locator`, `expected_row_id`) is not valid UTF-8.
   The receipt of a bad operation ID has `op_id: null`, and its `detail` gives
