@@ -526,6 +526,83 @@ class DeniedOpIsNotAnOracleTest(_HubGuardBase):
 
 
 
+class UnstorableIdTest(_HubGuardBase):
+    """Issue #768 criterion 7: an ID that is not valid UTF-8 is refused. The
+    hub replaced each such character by ``?``, so two IDs became one."""
+
+    def _call(self, apply_ops, *batch):
+        payload = asyncio.run(apply_ops(
+            ops=list(batch), principal="", deadline_ms=30000))
+        self.assertTrue(payload.get("ok"), payload)
+        # The MCP SDK writes the answer as UTF-8. A lone surrogate in it would
+        # lose every receipt of a batch that is already committed.
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return payload["receipts"]
+
+    def _add(self, op_id, content, namespace=_ALLOWED_NS):
+        return {"op_id": op_id, "op": "add", "args": {
+            "content": content, "namespace": namespace, "type": "fact"}}
+
+    def _contents(self):
+        conn = sqlite3.connect(f"file:{os.environ['ZMEM_STORE']}?mode=ro", uri=True)
+        try:
+            return {row[0] for row in conn.execute(
+                "SELECT content FROM memory WHERE superseded_at IS NULL")}
+        finally:
+            conn.close()
+
+    def _in_each_mode(self, check):
+        for mode, prepare in (("map", self._write_map),
+                              ("scoped", self._write_scoped_token_file)):
+            with self.subTest(mode=mode):
+                self._pin()
+                try:
+                    prepare()
+                    _AUTH_CONTEXT["token"] = self._auth_token()
+                    check(self._build("ids_" + mode))
+                finally:
+                    self._restore()
+
+    def test_an_op_id_that_is_not_utf8_is_refused(self):
+        def check(apply_ops):
+            receipts = self._call(
+                apply_ops, self._add("x\ud800", "a12 first bad id"),
+                self._add("good", "a12 good id"),
+                self._add("x\ud801", "a12 second bad id"),
+                self._add("x\ud802", "a12 foreign bad id", _FOREIGN_NS))
+            self.assertEqual(
+                [(r["status"], r.get("error")) for r in receipts
+                 if r["op_id"] != "good"], [("rejected", "bad_op")] * 3, receipts)
+            self.assertEqual(
+                self._committed_for({"receipts": receipts}, "good")["status"],
+                "committed")
+            self.assertEqual(self._contents(), {"a12 good id"})
+            # Nothing took the ID that the replacement would have made.
+            [receipt] = self._call(apply_ops, self._add("x?", "a12 question mark"))
+            self.assertEqual((receipt["op_id"], receipt["status"]),
+                             ("x?", "committed"))
+            self.assertEqual(self._contents(), {"a12 good id", "a12 question mark"})
+        self._in_each_mode(check)
+
+    def test_a_reference_that_is_not_utf8_reaches_no_other_op(self):
+        def check(apply_ops):
+            dependent = {**self._add("dependent", "a12 dependent"),
+                         "depends_on": "x\ud800"}
+            targets = [{"op_id": f"target {key}", "op": "supersede",
+                        "args": {key: "x\ud800", "reason": "probe"}}
+                       for key in ("id_or_dep", "id")]
+            receipts = self._call(
+                apply_ops, self._add("x?", "a12 the other op"), dependent, *targets)
+            self.assertEqual(
+                {r["op_id"]: (r["status"], r.get("error")) for r in receipts}, {
+                    "x?": ("committed", None),
+                    "dependent": ("rejected", "bad_op"),
+                    "target id_or_dep": ("rejected", "bad_op"),
+                    "target id": ("rejected", "bad_op")})
+            self.assertEqual(self._contents(), {"a12 the other op"})
+        self._in_each_mode(check)
+
+
 def _run_one(case, name):
     """Run one unittest check under the published module-level pytest name
     (published-argv parity) while the class form serves the CI direct
@@ -536,6 +613,13 @@ def _run_one(case, name):
     result = runner.run(suite)
     for _test, text in (result.failures + result.errors):
         raise AssertionError(text)
+
+def test_an_op_id_that_is_not_utf8_is_refused():
+    _run_one(UnstorableIdTest, "test_an_op_id_that_is_not_utf8_is_refused")
+
+def test_a_reference_that_is_not_utf8_reaches_no_other_op():
+    _run_one(UnstorableIdTest,
+             "test_a_reference_that_is_not_utf8_reaches_no_other_op")
 
 def test_map_mode_denies_per_op():
     _run_one(MapModeDeniesPerOpTest, "test_map_mode_denies_per_op")
