@@ -73,8 +73,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   does not call it clean. Without a text or a record, a backup is "NOT
   verified" (exit 6); the message says if a new backup helps. If a backup could
   not be searched, a retry without a text gives exit 6 for the other backups
-  too: delete the backups that are named, run the command again, and then make
-  a new backup. A failed search removes an earlier clean record. Purging an
+  too. If the live store has a record of that purge, delete the backups that are
+  named, run the command again, and then make a new backup; without a record,
+  this does not change the result. A failed search removes an earlier clean
+  record. Purging an
   entity card also removes copies of parts of it. An entity card or a cut
   evidence excerpt no longer hides the words of the purged memory (exit 5). A backup
   that fails its integrity check keeps no record of a clean search. A live
