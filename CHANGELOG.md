@@ -15,6 +15,12 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   changes, retirements and access rules apply at once. The default is unchanged
   ([#634](https://github.com/zaxbysauce/zmem/issues/634)).
 
+- `store.py cutover plan` and `store.py cutover compare` give read-only advice
+  before a move to a PostgreSQL hub or after a restore. They list the missing
+  steps, the lost or changed records and the reasons that block. They never
+  switch or change a store
+  ([#631](https://github.com/zaxbysauce/zmem/issues/631)).
+
 - `knowledge read-many` reads up to 32 current knowledge notes in one command.
   Each note has its own status, `--max-response-bytes` limits the size of the
   reply, and a note that changes during the read is never returned as current.
