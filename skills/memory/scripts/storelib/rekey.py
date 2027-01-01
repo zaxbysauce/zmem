@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
+import struct
 import sys
 import time
 from datetime import datetime, timezone
@@ -15,8 +17,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from schema_meta import is_valid_namespace
-from storelib.backup import (_ensure_backup_dir, _new_snapshot_path,
-                             create_snapshot)
+from storelib.backup import (PRERESTORE_PREFIX, _ensure_backup_dir,
+                             _new_snapshot_path, create_snapshot)
 from storelib.entity import relink_memory
 from storelib.schema import SCHEMA_VERSION_KEY, _commit, _load_vec, _schema_compat
 from storelib import generation as _store_generation
@@ -394,6 +396,138 @@ def structured_embedding_census(conn: sqlite3.Connection,
         if isinstance(exc, sqlite3.Error):
             raise
         raise RuntimeError(f"census metadata unreadable: {exc}") from exc
+
+
+class VectorRelinkRefused(RuntimeError):
+    """The confirmed plan is not the plan of this store; nothing changed."""
+
+
+def _relink_space(conn: sqlite3.Connection) -> tuple[str, int]:
+    """The marker and width that a writer would give a vector in this store."""
+    import embed_profiles
+    from storelib.managed_index import persisted_space_dim
+    from storelib.recall import _declared_vec0_dim
+    from storelib.schema import require_embedding_space
+
+    declared = _declared_vec0_dim(conn, strict_probe=True)
+    if declared is None:
+        raise RuntimeError("the store has no native vector index; build it with reembed")
+    require_embedding_space(conn)
+    try:
+        profile = embed_profiles.resolve_active_profile()
+        marker = embed_profiles.embedding_model_name(profile)
+        dim = embed_profiles.get_profile(profile)["dim"]
+    except embed_profiles.ProfileError as exc:
+        raise RuntimeError(str(exc)) from None
+    if declared != dim or persisted_space_dim(conn) not in (None, dim):
+        raise RuntimeError(f"profile '{profile}' has {dim} dimensions but the "
+                           f"vector index has {declared}")
+    return marker, dim
+
+
+def plan_vector_relink(conn: sqlite3.Connection, store_path: Path) -> dict:
+    """Name the missing index keys that a stored vector can restore (issue #633).
+
+    Only reads. The caller holds one transaction, so all of the plan is from
+    one state. Every writer gives a live row with a vector its key, and only a
+    tombstone or a cleared vector takes the key away. So an expired row is
+    eligible like any live row, and a row without a vector never is.
+    """
+    marker, dim = _relink_space(conn)
+    census = _structured_census_with_index(conn, dim, 0)["categories"]
+    excluded = {"text_only": census["without_blob"]["count"],
+                "dimension_mismatch": 0, "model_mismatch": 0, "invalid_blob": 0}
+    eligible, bound = [], []
+    missing = 0
+    for row in conn.execute(
+        "SELECT id, state_rev, content, embedding_model, embedded_at, embedding "
+        "FROM memory WHERE superseded_at IS NULL AND embedding IS NOT NULL "
+        "AND id NOT IN (SELECT memory_id FROM memory_vec) ORDER BY id"
+    ):
+        missing += 1
+        blob = row["embedding"]
+        if not isinstance(blob, bytes):
+            excluded["invalid_blob"] += 1
+        elif len(blob) != 4 * dim:
+            excluded["dimension_mismatch"] += 1
+        elif row["embedding_model"] != marker:
+            excluded["model_mismatch"] += 1
+        elif not all(map(math.isfinite, struct.unpack(f"<{dim}f", blob))):
+            excluded["invalid_blob"] += 1
+        else:
+            eligible.append({"id": row["id"], "revision": row["state_rev"],
+                             "blob_sha256": hashlib.sha256(blob).hexdigest()})
+            # The revision does not count a change of the text, so the token
+            # binds the text too. The plan does not show that digest.
+            bound.append([row["embedded_at"], hashlib.sha256(
+                str(row["content"]).encode("utf-8")).hexdigest()])
+    if missing != census["embedded_missing_key"]["count"]:
+        raise RuntimeError("the census and the list of missing keys disagree")
+    plan = {"status": "ok", "generation": _census_generation(conn),
+            "space": {"marker": marker, "dimension": dim},
+            "eligible": eligible, "excluded": excluded}
+    # A new store can reach the same generation, and a store that was never
+    # restored has no incarnation. The file and its creation time tell them
+    # apart. ``conn`` can read a private copy, so the path comes separately.
+    info = os.stat(store_path)
+    identity = [info.st_dev, info.st_ino, *conn.execute(
+        "SELECT (SELECT value FROM meta WHERE key=?), "
+        "(SELECT value FROM meta WHERE key='created_at')",
+        (_store_generation.INCARNATION_KEY,)).fetchone()]
+    plan["token"] = hashlib.sha256(json.dumps(
+        ["zmem-vector-relink-v1", identity, plan, bound], sort_keys=True,
+    ).encode("ascii")).hexdigest() if eligible else None
+    return plan
+
+
+def apply_vector_relink(conn: sqlite3.Connection, store_path: Path,
+                        token: str) -> dict:
+    """Restore exactly the keys of the plan that ``token`` confirms.
+
+    One write transaction holds the check, the snapshot and the change. So the
+    snapshot is the state just before the change, and other writers wait while
+    it is made. The new generation commits with the keys: no later plan can
+    have this token again, also when the caller never got the answer.
+    """
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        plan = plan_vector_relink(conn, store_path)
+        if plan["token"] is None or plan["token"] != token:
+            raise VectorRelinkRefused(
+                "the token was used already, or the store changed after the "
+                "plan; make a new plan")
+        # Like a restore's safety copy: no backup retention counts or deletes it.
+        snapshot = _new_snapshot_path(_ensure_backup_dir(),
+                                      PRERESTORE_PREFIX + "relink-")
+        create_snapshot(store_path, snapshot)
+        recovery = {"path": str(snapshot), "sha256": _stream_sha256(snapshot)}
+        # Now, for a caller that does not get the answer.
+        print(f"[zmem] reembed --relink: verified snapshot {snapshot}",
+              file=sys.stderr, flush=True)
+        wanted = {row["id"]: row["blob_sha256"] for row in plan["eligible"]}
+        for mid in wanted:
+            blob = conn.execute(
+                "SELECT embedding FROM memory WHERE id=?", (mid,)).fetchone()[0]
+            conn.execute("INSERT INTO memory_vec(embedding, memory_id) VALUES (?, ?)",
+                         (blob, mid))
+        stored = sorted((mid, hashlib.sha256(blob).hexdigest()) for mid, blob in
+                        conn.execute("SELECT memory_id, embedding FROM memory_vec")
+                        if mid in wanted)
+        if stored != sorted(wanted.items()):
+            raise RuntimeError("the vector index did not keep the exact vectors")
+        _store_generation.bump_mutation_generation(conn)
+        generation = _census_generation(conn)
+        # No commit without a way back.
+        if not snapshot.is_file() or _stream_sha256(snapshot) != recovery["sha256"]:
+            raise RuntimeError("the recovery snapshot is gone or changed; "
+                               "nothing was repaired")
+        _commit(conn)
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    return {"status": "ok", "restored": list(wanted), "generation": generation,
+            "snapshot": recovery}
 
 
 def _namespace_census(conn: sqlite3.Connection, *, entries: list[tuple[str, str]],
