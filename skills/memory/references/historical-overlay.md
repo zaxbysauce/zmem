@@ -2828,8 +2828,8 @@ predecessor keeps its plaintext (FTS-indexed, `--as-of` reachable) — run
 After the commit, `--apply` checks every installed procedure (issue #772), also
 when no row needs a redaction. A procedure is a skill that was built on memories.
 It is moved out of use when it is revoked, or when one of its memories was
-changed in any way: redacted, withdrawn, purged, marked as violated, given new
-tags, or its evidence changed. So a procedure can move although `ids` does not
+changed: redacted, withdrawn, purged, given new tags, or its evidence changed. A
+success memory that is marked as violated also counts. So a procedure can move although `ids` does not
 name its memory. Its text is NOT deleted: it stays in `<skills dir>-retired/`, and
 in the `procedure` table of the store. stderr gives the new path. Delete the
 moved folder yourself if it has the secret.

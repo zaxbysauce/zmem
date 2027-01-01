@@ -352,6 +352,20 @@ class ProcedureLifecycleTests(unittest.TestCase):
             self.assertNotIn("zmem-healthy", stderr)
         self.assertEqual(sorted(skills.rglob("*")), before)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_rescan_does_not_wait_for_a_named_pipe(self) -> None:
+        command, env, _db, _procedure_id, _installed = self._seed_cli_installed_procedure()
+        paths = []
+        for folder, name in (("zmem-pipe", "SKILL.md"), ("zmem-pipe-2", procedures.MANIFEST_NAME)):
+            path = self.root / "promoted" / folder
+            path.mkdir(parents=True)
+            os.mkfifo(path / name)
+            paths.append(str(path))
+        (self.root / "promoted" / "zmem-pipe-2" / "SKILL.md").write_text(
+            "A skill of the user.\n", encoding="utf-8")
+        reply, _stderr = self._rescan(command, env)
+        self.assertEqual(reply["promoted_skills_not_checked"], paths)
+
     def test_rescan_retires_the_procedure_of_a_neighbour_that_got_tags(self) -> None:
         command, env, db, procedure_id, installed = self._seed_cli_installed_procedure()
         with closing(sqlite3.connect(db)) as conn:

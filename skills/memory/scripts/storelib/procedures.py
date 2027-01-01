@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import unicodedata
 import uuid
@@ -74,6 +75,9 @@ def _sha256_bytes(value: bytes) -> str:
 
 
 def _read_bounded(path: Path, limit: int) -> bytes:
+    # To open a named pipe would wait for a writer without end.
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise OSError(f"not a regular file: {path}")
     with path.open("rb") as stream:
         result = stream.read(limit + 1)
     if len(result) > limit:

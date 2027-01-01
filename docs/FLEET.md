@@ -703,8 +703,9 @@ actually assigned. An op of an earlier batch is found in `applied_ops` (issue
 - `ops-enqueue` has no option for `depends_on`. So it can name only an op that is
   still in the queue file, and the new op does not wait for that op. Only a
   caller of `opqueue.enqueue` can give `depends_on`.
-- A `depends_on` that is not an op ID (damaged queue file) is refused with
-  `invalid_operation`. The ops that depend on that op are `blocked`.
+- A `depends_on` that is not text, is empty or is not valid UTF-8 (damaged queue
+  file) is refused with `invalid_operation`. The ops that depend on that op are
+  `blocked`. An ID that nobody knows gives `blocked`.
 - A hub without this change finds only the ops of the same batch.
 
 Capabilities (#281's deferred enforcement): `update`/`supersede`/
