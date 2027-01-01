@@ -77,6 +77,7 @@ __all__ = [
     "parse_segmented_digest",
     "prepare_document",
     "segment_digest",
+    "text_digest",
     "validate_logical_key",
     "version_locator",
 ]
@@ -145,6 +146,21 @@ class IntegrityError(TargetError):
 # content admission
 
 
+def _canonical_form(text: str) -> bytes:
+    """LF line endings and exactly ONE terminal newline, as UTF-8."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return (text.rstrip("\n") + "\n").encode("utf-8")
+
+
+def text_digest(content: bytes) -> str | None:
+    """The digest these file bytes would get if their text were captured (an
+    editor may change line ends or the last newline), or None if not UTF-8."""
+    try:
+        return content_digest(_canonical_form(content.decode("utf-8")))
+    except UnicodeDecodeError:
+        return None
+
+
 def canonical_content(text: str) -> bytes:
     """Screen, normalize, and encode authored content.
 
@@ -163,12 +179,9 @@ def canonical_content(text: str) -> bytes:
             "content rejected: secret-like pattern detected (%d hit(s)); "
             "publication is refused rather than silently altered"
             % detections)
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.strip():
+    if not text.strip():
         raise DocumentRejected("content rejected: empty note")
-    # Canonical form: LF line endings and exactly ONE terminal newline.
-    normalized = normalized.rstrip("\n") + "\n"
-    content = normalized.encode("utf-8")
+    content = _canonical_form(text)
     if len(content) > MAX_CONTENT_BYTES:
         raise DocumentRejected(
             "content rejected: %d bytes exceeds the %d byte limit"
