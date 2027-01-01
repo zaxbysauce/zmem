@@ -659,7 +659,8 @@ def test_folds():
             moved = box.add(FIVE[0], start)
             said = box.ok("update", "--id", moved, "--content", RULE)
             assert sorted(_live(box)) == sorted(both), (here, start, _live(box))
-            assert "update fold skipped" not in said, said
+            for mid, pattern in both:
+                assert (mid in said) == (pattern == (start or "")), said
     # An add does not replace a row, so a repeated one stores no copy.
     box = Box()
     keeper = box.add(RULE, FOLDER)
