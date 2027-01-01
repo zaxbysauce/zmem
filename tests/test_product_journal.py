@@ -89,6 +89,17 @@ def reach(boundary):
         if not action[1:]:
             return
         action.insert(1, "edit")
+    if action[1] == "retire":
+        conn = sqlite3.connect(os.environ["ZMEM_STORE"], timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        pointer = store_knowledge.get_pointer(
+            conn, "user:global", "vault", action[2])
+        conn.execute("BEGIN IMMEDIATE")
+        assert store_knowledge.quarantine_pointer_row(
+            conn, pointer.row_id, reason="test retire")
+        conn.commit()
+        conn.close()
+        return
     if action[1] == "intent":
         from knowledge import workflow
         note = documents.prepare_document("vault", action[2], action[3])
@@ -119,6 +130,8 @@ around(os, "link", "before-file-link", "after-file-link")
 around(store_knowledge, "link_pointer", "before-pointer", "after-pointer")
 around(store_knowledge, "prepare_link_pointer_embedding",
        "before-embedding", "after-embedding")
+around(journal.KnowledgeJournal, "record_intent", "before-record",
+       "after-record")
 around(journal.KnowledgeJournal, "record_retry", "before-entry",
        "after-entry")
 around(journal.KnowledgeJournal, "mark", "before-mark", "after-mark")
@@ -864,6 +877,28 @@ def _put_back(world: _World) -> None:
                            world.state("put-back")["confirm"]).code == 0
 
 
+def _retired_meanwhile(world: _World) -> None:
+    """The pointer is withdrawn while a capture runs."""
+    key = "meanwhile"
+    world.publish(key, V1)
+    reply = world.capture(key, V1, action=["before-record", "retire", key])
+    assert world.pointer(key) is None, "the withdrawn text is live"
+    assert reply.code == 1, (reply.code, reply.out)
+    assert reply.body["pointer"]["status"] == "retired", reply.out
+    token = world.state(key)["confirm"]
+    assert world.knowledge("reconcile", key, "--confirm", token).code == 0
+    assert world.publish(key, V1, "noop")["version"] == 1
+
+    reply = world.capture(key, V2, action=["before-record", "retire", key])
+    assert world.pointer(key) is None, "the version number restarted"
+    assert reply.code == 1, (reply.code, reply.out)
+    assert reply.body["next_actions"] == ["run knowledge retry"]
+    landed = world.knowledge("retry", key)
+    assert landed.code == 0, (landed.out, landed.err[-1500:])
+    assert world.pointer(key).version == 2
+    assert world.pointer(key).full_sha256 == _sha(V2)
+
+
 def _all_cases(*cases) -> None:
     """Run every ``(label, call)`` and report all failures together."""
     failures = []
@@ -882,7 +917,7 @@ def test_withdrawn():
                      for case in (_orphan_row, _moved_rows, _unverified_copy,
                                   _refused_text, _stopped_capture,
                                   _stopped_refused, _stopped_restore,
-                                  _put_back)))
+                                  _put_back, _retired_meanwhile)))
     finally:
         world.close()
 
