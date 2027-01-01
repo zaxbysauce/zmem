@@ -47,10 +47,11 @@ NAMESPACE = "user:global"
 DRIVER_STOP = 9
 
 # action: [boundary, "edit", path, text], [boundary, "stop"],
-# [boundary, "fail"] or [boundary, "intent", key, text].  "name#2" is the
-# second time that the command reaches the boundary.
+# [boundary, "fail"], [boundary, "intent", key, text] or [boundary, "rival",
+# arguments]: another command that stops just before its own link.  "name#2"
+# is the second time that the command reaches the boundary.
 _DRIVER = r'''
-import json, os, runpy, sqlite3, sys
+import json, os, runpy, sqlite3, subprocess, sys
 from pathlib import Path
 
 scripts, action = sys.argv[1], json.loads(sys.argv[2])
@@ -77,6 +78,13 @@ def reach(boundary):
         if "pointer" in boundary:
             raise sqlite3.OperationalError("injected")
         raise LockError("injected")
+    if action[1] == "rival":
+        proc = subprocess.run(
+            [sys.executable, __file__, scripts,
+             json.dumps(["before-pointer", "stop"]), *action[2]],
+            capture_output=True, timeout=120)
+        assert proc.returncode == 9, proc.stderr
+        return
     if action[1] == "intent":
         from knowledge import workflow
         note = documents.prepare_document("vault", action[2], action[3])
@@ -177,6 +185,13 @@ class _World:
     def capture(self, key: str, text: str, *, action=None) -> _Reply:
         return self.knowledge("capture", key, "--content", text,
                               action=action)
+
+    def batch_status(self, key: str, namespace: str = NAMESPACE) -> str:
+        """What ``read-many`` says about one note."""
+        reply = self._run([str(STORE_PY), "knowledge", "read-many", "--note",
+                           "%s:%s" % (TARGET, key), "--namespace", namespace,
+                           "--json"])
+        return reply.body["entries"][0]["status"]
 
     def publish(self, key: str, text: str, status: str = "created") -> dict:
         reply = self.capture(key, text)
@@ -676,6 +691,7 @@ def _moved_rows(world: _World) -> None:
     assert reply.code == 0, (reply.out, reply.err[-1500:])
     report = world.knowledge("reconcile", "moved", "--namespace", old)
     assert report.body["state"] == "unlinked", report.body
+    assert world.batch_status("moved", old) == "missing"
     reply = world.knowledge("capture", "moved", "--content", V1,
                             "--namespace", old)
     assert reply.code == 0, (reply.out, reply.err[-1500:])
@@ -705,19 +721,23 @@ def _unverified_copy(world: _World) -> None:
     assert reply.body["pointer"]["status"] == "retired", reply.body
     report = world.state("copied")
     assert report["state"] == "retired"
+    assert world.batch_status("copied") == "retired"
     reply = world.knowledge("reconcile", "copied", "--confirm",
                             report["confirm"])
     assert reply.code == 0, (reply.out, reply.err[-1500:])
     assert world.pointer("copied").version == 1
 
 
-def _refused_text(world: _World) -> None:
-    """A note whose TEXT fails the screen today is not brought back."""
-    text = "api_key=abcdEFGH1234 in the text\n"
-    world.publish("refused", V1)
-    row, sha = world.retire("refused"), _sha(text)
-    locator = "refused/%s.md" % "-".join(
-        sha[i:i + 16] for i in range(0, 64, 16))
+REFUSED = "api_key=abcdEFGH1234 in the text\n"
+
+
+def _retire_refused(world: _World, key: str) -> None:
+    """Retire ``key`` as a note whose TEXT fails the screen today: the row,
+    the file and the journal get the digest of such a text."""
+    text = REFUSED
+    row, sha = world.retire(key), _sha(text)
+    locator = "%s/%s.md" % (key, "-".join(
+        sha[i:i + 16] for i in range(0, 64, 16)))
     world.vault.joinpath(*locator.split("/")).write_bytes(
         text.encode("utf-8"))
     conn = world._open()
@@ -731,12 +751,24 @@ def _refused_text(world: _World) -> None:
         conn.commit()
     finally:
         conn.close()
+    sidecar = world.root / "knowledge" / "journal.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    for entry in data["entries"]:
+        if entry["logical_key"] == key:
+            entry.update(locator=locator, digest=sha)
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _refused_text(world: _World) -> None:
+    """A note whose TEXT fails the screen today is not brought back."""
+    world.publish("refused", V1)
+    _retire_refused(world, "refused")
     reply = world.knowledge("reconcile", "refused")
     body = reply.body
     assert (body["state"], body["note"]) == ("retired", "current"), body
     assert body["confirm"] is None and body["action"] is None, body
     assert "cannot be brought back" in body["next_actions"][0]
-    reply.hides(text)
+    reply.hides(REFUSED)
 
 
 def _withdrawn_note(world: _World, key: str) -> Path:
@@ -749,6 +781,43 @@ def _withdrawn_note(world: _World, key: str) -> Path:
     world.retire(key)
     assert world.journal(key)[-1][1] == "quarantined"
     return path
+
+
+def _unblocked(world: _World, key: str, old: str) -> None:
+    """New text is published over an unfinished entry of a retired text."""
+    assert world.journal(key)[-1][1:] == ("pointer_queued", _sha(old))
+    assert world.publish(key, V2)["version"] == 2
+    assert [e[1:] for e in world.journal(key)[-2:]] == [
+        ("quarantined", _sha(old)), ("applied", _sha(V2))]
+    assert world.publish(key, V2, "noop").get("unchanged") is True
+
+
+def _stopped_capture(world: _World) -> None:
+    key = "stopped-capture"
+    assert world.capture(
+        key, V1, action=["after-pointer", "stop"]).code == DRIVER_STOP
+    world.retire(key)
+    _unblocked(world, key, V1)
+
+
+def _stopped_refused(world: _World) -> None:
+    """The same when no command can complete the retired text any more."""
+    key = "stopped-refused"
+    assert world.capture(
+        key, V1, action=["after-pointer", "stop"]).code == DRIVER_STOP
+    _retire_refused(world, key)
+    assert world.capture(key, REFUSED).code == 2
+    assert world.state(key)["confirm"] is None
+    _unblocked(world, key, REFUSED)
+
+
+def _stopped_restore(world: _World) -> None:
+    key = "stopped-restore"
+    _withdrawn_note(world, key)
+    assert world.knowledge(
+        "reconcile", key, "--confirm", world.state(key)["confirm"],
+        action=["after-intent#1", "stop"]).code == DRIVER_STOP
+    _unblocked(world, key, V1)
 
 
 def _put_back(world: _World) -> None:
@@ -784,7 +853,9 @@ def test_withdrawn():
     try:
         _all_cases(*((case.__name__, lambda case=case: case(world))
                      for case in (_orphan_row, _moved_rows, _unverified_copy,
-                                  _refused_text, _put_back)))
+                                  _refused_text, _stopped_capture,
+                                  _stopped_refused, _stopped_restore,
+                                  _put_back)))
     finally:
         world.close()
 
@@ -873,6 +944,22 @@ def _rival_intent(world: _World) -> None:
     world.publish("rival", other)
 
 
+def _rival_capture(world: _World) -> None:
+    """Another capture ends the entry of a restore that is still running:
+    the restore must not mark the entry of the other text."""
+    key, other = "rival-capture", "text of another capture\n"
+    _withdrawn_note(world, key)
+    reply = world.knowledge(
+        "reconcile", key, "--confirm", world.state(key)["confirm"],
+        action=["before-pointer", "rival", [
+            "knowledge", "capture", "--target", TARGET, "--key", key,
+            "--content", other, "--json"]])
+    assert world.journal(key)[-1][1:] == ("pointer_queued", _sha(other)), \
+        "the other entry was marked"
+    assert reply.code == 0 and "warning" in reply.body, reply.out
+    assert world.pointer(key).full_sha256 == _sha(V1)
+
+
 def test_restore():
     world = _World()
     try:
@@ -883,7 +970,8 @@ def test_restore():
               for number, (boundary, kind, live)
               in enumerate(_RESTORE_FAULTS)),
             ("late edit", lambda: _late_edit(world)),
-            ("rival intent", lambda: _rival_intent(world)))
+            ("rival intent", lambda: _rival_intent(world)),
+            ("rival capture", lambda: _rival_capture(world)))
     finally:
         world.close()
 
