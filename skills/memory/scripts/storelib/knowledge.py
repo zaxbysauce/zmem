@@ -587,24 +587,32 @@ def is_pointer_retired(
 def last_withdrawn_pointer(
     conn: sqlite3.Connection, namespace: str, target: str, key: str,
 ) -> KnowledgePointer | None:
-    """The newest tombstoned pointer this handler had verified, or None.
+    """The newest tombstoned pointer this handler had verified, if a secret
+    rescan withdrew it; otherwise None.  The caller checks that no verified
+    row is live.
+
+    A tombstone of an advance or a relink is not a withdrawal: a namespace
+    move leaves them behind, and a capture may link the same text again.
 
     Its summary is always the fixed default: a secret rescan withdraws a
     pointer because of its payload, so the old summary is not trusted."""
     source_ref = make_source_ref(target, key)
     for row in conn.execute(
-            "SELECT id, content FROM memory WHERE namespace=? AND "
-            "source_ref=? AND superseded_at IS NOT NULL "
+            "SELECT id, content, supersede_reason FROM memory "
+            "WHERE namespace=? AND source_ref=? AND superseded_at IS NOT NULL "
             "ORDER BY superseded_at DESC, rowid DESC",
             (namespace, source_ref)):
         try:
             payload = json.loads(row["content"])
             payload["summary"] = f"knowledge note {key}"
+            fields = parse_payload(json.dumps(payload))
         except (TypeError, ValueError):
             continue
-        fields = parse_payload(json.dumps(payload))
         if (fields is not None and fields["verified"]
                 and fields["logical_id"] == source_ref):
+            if not (row["supersede_reason"] or "").startswith(
+                    _SUPERSEDE_REASON_QUARANTINE):
+                return None
             return KnowledgePointer(
                 row_id=row["id"], namespace=namespace, target=target,
                 key=key, fields=fields)

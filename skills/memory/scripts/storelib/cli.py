@@ -863,8 +863,9 @@ def _knowledge_reconcile(args, config, workflow) -> int:
         print(f"[zmem] knowledge reconcile: {args.target}:{args.key} "
               f"state={result['state']} note={result['note'] or '-'} "
               f"applied={'yes' if result['applied'] else 'no'}")
-        if result.get("error"):
-            print(f"[zmem] knowledge: {result['error']}", file=sys.stderr)
+        problem = result.get("error") or result.get("warning")
+        if problem:
+            print(f"[zmem] knowledge: {problem}", file=sys.stderr)
         for action in result["next_actions"]:
             print(f"  next: {action}")
         if result["confirm"]:
@@ -975,6 +976,9 @@ def _cmd_knowledge(args) -> int:
                 return _fail(
                     "knowledge reconcile checks the local store only; in "
                     "remote profile use 'knowledge check' for each note")
+            refused = _require_known_target()
+            if refused is not None:
+                return refused
             return _knowledge_reconcile(args, config, _workflow)
         except (_workflow.WorkflowError, JournalError, DeliveryError) as exc:
             return _fail(str(exc))

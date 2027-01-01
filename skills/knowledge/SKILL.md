@@ -223,7 +223,8 @@ explicit-operator law — no automatic retries). Quarantines from other
 causes (operator pulls, hub rejections) are not retryable: clear them
 deliberately.
 
-`knowledge reconcile --target <id> --key <key> [--namespace <ns>] --json` shows
-whether a note is current, edited, absent, retired, restored or interrupted
-(local profile, read-only without `--confirm`). An absent file is not a
+`knowledge reconcile --target <id> --key <key> [--namespace <ns>]
+[--confirm <token>] --json` shows whether a note is current, edited, absent,
+retired, restored, interrupted or unlinked (local profile, read-only without
+`--confirm`). An absent file is not a
 retirement: do not report it as one.

@@ -410,9 +410,9 @@ stays in the file, but that capture does not report it. `knowledge check
 | `edited` | Live pointer, other bytes in the file |
 | `absent` | Live pointer, no file. This is not a retirement |
 | `interrupted` | A publication started and did not finish |
-| `retired` | The pointer was withdrawn, for example by `rescan-secrets` |
+| `retired` | `rescan-secrets` withdrew the pointer, and no verified pointer is live |
 | `restored` | Live pointer that was retired before |
-| `unlinked` | No pointer was recorded |
+| `unlinked` | No live pointer, and no withdrawal. A capture links the text |
 
 A repeated capture of a retired text does not bring the pointer back. It
 reports `retired` with exit 1, and puts a missing file back. To reverse a
@@ -423,7 +423,13 @@ the retired row, the version, the digest and the journal entry. A missing token
 gives a preview; a wrong, stale or used token gives `stale_confirmation` and
 changes nothing. The restored pointer has the version it had before and the
 default summary, because a rescan retires a pointer for its summary. The note
-file is not touched. New text for a retired key is published as usual.
+file is not touched. New text for a retired key is published with the next
+version number.
+
+A restore writes its journal entry and its stake before the pointer. If a later
+record fails, the reply is still `applied` and has a `warning`. After a crash,
+run the preview again. When the pointer is already live, capture the same text
+once: that completes the records.
 
 `reconcile` refuses the remote profile. `ZMEM_CAPTURE=0` refuses `--confirm`
 and permits the preview.
@@ -840,8 +846,9 @@ explicit operator action only:
 No automatic remediation, remap, or tombstone of stranded pointers
 ships: a completed namespace move never silently rewrites them.
 
-Later change (#632, not part of the ruling): in the local profile, a repeated
-capture does not re-link a pointer that was retired. Use `knowledge reconcile`
+The ruling stays in force for orphaned pointers: a capture of the same content
+links them again. Only a pointer that a secret rescan withdrew (#632, local
+profile) needs the token of `knowledge reconcile`
 ([Notes that change outside zmem](#notes-that-change-outside-zmem)).
 
 ## The server-side publication contract (kb-http targets)

@@ -304,7 +304,9 @@ or `unlinked`. The reply also has `note` (the file: `current`, `edited`,
 The only action is `restore-pointer`: it brings a retired pointer back. Repeat
 the command with `--confirm` and the token from the preview. A wrong, stale or
 used token gives `"error": "stale_confirmation"`, exit 1, and no change. The
-note file is never changed. Exit codes: 0 for a preview or a restored pointer,
+note file is never changed. If a record fails after the pointer is live, the
+reply has `applied: true` and a `warning`; capture the same text once to complete
+the records. Exit codes: 0 for a preview or a restored pointer,
 1 for a refused token, 2 for a refusal (unknown target, remote profile,
 `ZMEM_CAPTURE=0` with `--confirm`, unavailable store or target).
 

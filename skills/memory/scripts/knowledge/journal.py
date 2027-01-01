@@ -441,7 +441,8 @@ class KnowledgeJournal:
                      summary: str | None = None,
                      staked_at: str | None = None,
                      retry_ref: int | None = None,
-                     state: str = "applied") -> JournalEntry:
+                     state: str = "applied",
+                     latest: object = ...) -> JournalEntry:
         """Append the COMPLETING retry entry for a recovered attempt
         (#480 FB-008).  ``state`` is the retry's own state after the
         durable step (``pointer_queued`` in remote mode — the flush lane
@@ -456,14 +457,22 @@ class KnowledgeJournal:
         for the same digest stays in history (bounded retention) — the
         completing entry supersedes it as the identity's latest.
 
-        Only the retry command calls this (explicit-operator law): the
-        ordinary capture path never lands here.
+        ``latest``: the entry that the caller saw last (None: no entry).  It
+        is compared under the lock, and a difference refuses the write.
+
+        Only the retry and reconcile commands call this (explicit-operator
+        law): the ordinary capture path never lands here.
         """
         ref, locator = self._validate_identity(target_id, logical_key,
                                                locator, digest)
         self._validate_namespace(namespace)
         with self._locked():
             entries = self._read_entries()
+            if latest is not ... and latest != self._latest(
+                    entries, target_id, logical_key, namespace):
+                raise JournalError(
+                    "another command changed the journal for %r; nothing "
+                    "was written" % ref)
             identity = [e for e in entries
                         if e.target_id == target_id
                         and e.logical_key == logical_key
