@@ -54,6 +54,37 @@ def _capped(query, arguments):
             "injection_risk": 0}
 
 
+def _from_store(arguments):
+    """Mode "store": run ``store.py prefetch`` on the hub's own store, with the
+    arguments that mcp_server.py gives it. The selector, the delivery ledger and
+    the reservations are the real ones."""
+    import subprocess
+
+    hub_store = os.environ["A12_HUB_STORE"]
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("A12_", "ZMEM_MCP_")) and key != "PYTHONPATH"}
+    env.update(ZMEM_STORE=hub_store, ZMEM_DATA=os.path.dirname(hub_store))
+    args = [sys.executable, os.path.join(os.environ["A12_SCRIPTS"], "store.py"),
+            "prefetch", "--query", arguments["query"],
+            "--namespace", arguments["namespace"],
+            "--session-id", arguments["session_id"],
+            "--moment", arguments["moment"]]
+    if arguments["lane"]:
+        args += ["--lane", arguments["lane"]]
+    if arguments["reserve"]:
+        args += ["--reserve"]
+    done = subprocess.run(args, env=env, capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        # The transport turns an error into an empty answer, so record it.
+        with open(os.environ["A12_CALLS"], "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"tool": "harness-error", "arguments": {},
+                                     "stderr": done.stderr[-1500:]}) + "\n")
+        raise
+
+
 class _Refusal(RuntimeError):
     safe_code = "namespace_not_allowed"
 
@@ -71,6 +102,11 @@ async def _call(url, token, tool, arguments, **_kwargs):
     with open(os.environ["A12_CALLS"], "a", encoding="utf-8") as handle:
         handle.write(json.dumps(
             {"tool": tool, "token": token, "arguments": arguments}) + "\n")
+    if _MODE == "store":
+        import asyncio
+
+        await asyncio.sleep(float(os.environ.get("A12_HUB_DELAY") or 0))
+        return _from_store(arguments)
     if _MODE == "unreachable":
         raise ConnectionError("fake hub down")
     allowed = arguments.get("namespace") == "project:allowed"
@@ -79,7 +115,13 @@ async def _call(url, token, tool, arguments, **_kwargs):
                                  if _MODE == "postgres" else [])}
     if tool == "prefetch":
         if _MODE == "postgres":
-            return _envelope("postgres-reservation-required")
+            # The order of mcp_server.py _postgres_prefetch.
+            if not allowed:
+                return _envelope("scope-filtered")
+            if arguments.get("reserve") is not True:
+                return _envelope("postgres-reservation-required")
+            return dict(_envelope("injected", "<<<FAKE passive memory>>>",
+                                  [_ROW]), reservation="0" * 32)
         if _MODE == "empty":
             return _envelope("empty-pool")
         if not allowed:

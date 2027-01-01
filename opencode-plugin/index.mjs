@@ -35,6 +35,7 @@ import { z } from "zod";
 
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.dirname(PLUGIN_DIR);
+const PLUGIN_VERSION = readPluginVersion();
 const BRIDGE = path.join(REPO_ROOT, "skills", "memory", "scripts",
                          "opencode_bridge.py");
 // The session-register verb is a storeless sidecar (one registry line, no
@@ -46,6 +47,15 @@ const STORE = path.join(REPO_ROOT, "skills", "memory", "scripts", "store.py");
 // standalone installs that do not configure one.
 const PYTHON = process.env.ZMEM_PYTHON
   || (process.platform === "win32" ? "python" : "python3");
+
+function readPluginVersion() {
+  try {
+    return String(JSON.parse(fs.readFileSync(
+      path.join(PLUGIN_DIR, "package.json"), "utf-8")).version || "unknown");
+  } catch {
+    return "unknown";
+  }
+}
 
 // Pending-event buffer: the event observer stores at most this many events
 // per session (oldest dropped) and the next system transform drains them
@@ -156,9 +166,10 @@ function expandHome(p) {
   return p;
 }
 
-const POSTGRES_UNSUPPORTED_NOTICE = "ZMem added no memory: the hub uses "
-  + "PostgreSQL and requires a delivery reservation that the OpenCode adapter "
-  + "does not support (postgres-reservation-required).";
+const POSTGRES_UNSUPPORTED_NOTICE = "ZMem adds no memory to conversation "
+  + "requests: the hub uses PostgreSQL and requires a delivery acknowledgment "
+  + "that the OpenCode adapter does not support "
+  + "(postgres-reservation-required).";
 const NOTICE_LINE_MAX = 3; // user turns with no reply to judge them by
 const NOTICE_TOTAL_MAX = 10; // user turns per session, whatever happens
 const CONTINUING_FINISH = new Set(["tool-calls", "unknown"]);
@@ -166,6 +177,13 @@ const CONTINUING_FINISH = new Set(["tool-calls", "unknown"]);
 // session file past the miner's 8 MB limit, which skips the whole file.
 const ARCHIVE_TOOL_TEXT_MAX = 4000;
 const AUXILIARY_AGENTS = new Set(["title", "summary", "compaction"]);
+// Held memory (issue #618): at most this many sessions and bytes of text.
+const TURN_SESSIONS_MAX = 256;
+const TURN_BYTES_MAX = 4 * 1024 * 1024;
+// An empty answer can hide a failure (the transport reports some failures as
+// "empty-pool"), so a turn asks once more. After that the empty answer stands:
+// a dead hub must not delay every model call of a long turn.
+const TURN_ATTEMPTS = 2;
 
 // --- Injection bridge (ONE python subprocess per request) --------------------
 //
@@ -196,7 +214,7 @@ function isCaptureResult(value) {
     && typeof value.ok === "boolean";
 }
 
-async function callBridge(request, spawnEnv) {
+async function callBridge(request, spawnEnv, signal) {
   return await new Promise((resolve) => {
     const child = spawn(PYTHON, [BRIDGE], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -213,12 +231,21 @@ async function callBridge(request, spawnEnv) {
     let errTail = "";
     let settled = false;
     const finish = (value) => {
-      if (!settled) { settled = true; clearTimeout(timer); resolve(value); }
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(value);
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch { /* already gone */ }
       finish(bridgeFallback(request, "bridge-timeout"));
     }, BRIDGE_TIMEOUT_MS);
+    const onAbort = () => {
+      try { child.kill(); } catch { /* already gone */ }
+      finish(bridgeFallback(request, "turn-ended"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort);
     child.stdout.on("data", (chunk) => {
       stdoutBytes += chunk.length;
       if (stdoutBytes > BRIDGE_MAX_STDOUT_BYTES) {
@@ -272,14 +299,14 @@ async function callBridge(request, spawnEnv) {
   });
 }
 
-export async function runInjection(request, spawnEnv) {
+export async function runInjection(request, spawnEnv, signal) {
   const req = request || {};
   if (!req.session_id) {
     // Unknown session: fail open WITHOUT a ledger entry (plan F2) — no
     // bridge call, no shared injection identity.
     return emptyEnvelope(req.budget_tokens || 1500, "no-session");
   }
-  return await callBridge(req, spawnEnv || process.env);
+  return await callBridge(req, spawnEnv || process.env, signal);
 }
 
 // Session identity registration (FC-1): the closeout gate verifies an id
@@ -414,6 +441,23 @@ function fleetConfigured(env) {
   if (explicit) return false; // local or invalid mode takes precedence over URLs
   return !!(String((env && env.ZMEM_MCP_URL) || "").trim()
     || String((env && env.ZMEM_REMOTE_URL) || "").trim());
+}
+
+// For the OpenCode log: what this process runs, which the files on disk do not
+// prove. It checks only the configuration: that a local store exists is for the
+// doctor to say. Not awaited: the server can wait for this plugin.
+function reportLoaded(client, env) {
+  const app = client && client.app;
+  if (!app || typeof app.log !== "function") return;
+  const explicit = String(env.ZMEM_HERMES_MODE || "").trim();
+  const transport = fleetConfigured(env) ? "mcp"
+    : !explicit || explicit === "local" ? "local" : "unavailable";
+  try {
+    Promise.resolve(app.log({ body: { service: "zmem", level: "info",
+      message: "ZMem " + PLUGIN_VERSION + " loaded, configured transport: "
+        + transport + " (store.py doctor checks it)",
+    } })).catch(() => {});
+  } catch { /* fail-open */ }
 }
 
 function boundedIdentityFetch(client) {
@@ -1203,6 +1247,213 @@ export default async function zmemPlugin(input, options = {}) {
       || (inputArg && inputArg.sessionId) || "";
   }
 
+  // Issue #618: OpenCode builds the system prompt again for every model call,
+  // and a hub gives a row to a session once. So a user turn asks for memory
+  // once, and each of its model calls gets the held answer.
+  //
+  // The system transform sees only the session and the model. Two other hooks
+  // tell what a request is (OpenCode 1.18.3, session/prompt.ts, compaction.ts
+  // and llm/request.ts). The host awaits both before it:
+  // - chat.message runs for each new user prompt. Messages that OpenCode adds
+  //   itself (continue after compaction, subtask summary) do not run it, so
+  //   they stay in the turn.
+  // - experimental.chat.messages.transform runs before a conversation step and
+  //   before a compaction, never for a title.
+  // prompt: the newest user prompt. stored: its message was on the event bus.
+  // turn: the running turn, or null when no conversation request runs.
+  const sessions = new Map(); // sessionID -> { prompt, stored, turn }
+  // sessionID -> true after chat.params named the compaction request
+  const compacting = new Map();
+  let stepHook = null; // does the host run messages.transform? null: unknown
+  let disposed = false;
+  const shutdown = new AbortController(); // for calls that no turn owns
+
+  function trimSessions(keep) {
+    const size = (session) =>
+      (session.turn && session.turn.memory && session.turn.memory.bytes) || 0;
+    let bytes = 0;
+    for (const session of sessions.values()) bytes += size(session);
+    const fits = () =>
+      sessions.size <= TURN_SESSIONS_MAX && bytes <= TURN_BYTES_MAX;
+    if (fits()) return;
+    // Sessions without a running turn go first, then the oldest turn.
+    const order = [...sessions].sort(
+      ([, a], [, b]) => Number(!!a.turn) - Number(!!b.turn));
+    for (const [id, session] of order) {
+      if (fits()) break;
+      if (id === keep) continue;
+      bytes -= size(session);
+      endTurn(id); // its selection has no reader any more
+      sessions.delete(id);
+    }
+  }
+
+  function trackSession(sessionId) {
+    let session = sessions.get(sessionId);
+    if (!session) {
+      session = { prompt: "", stored: false, turn: null };
+      sessions.set(sessionId, session);
+      trimSessions(sessionId);
+    }
+    return session;
+  }
+
+  function startTurn(sessionId, session, id) {
+    // A selection that still runs competes with the new one for the single
+    // delivery of the hub, so it ends. A complete answer stays valid: a request
+    // of the old turn can still be in flight with it.
+    if (session.turn && session.turn.pending) session.turn.end.abort();
+    session.turn = { id, attempts: 0, pending: null, memory: null,
+      end: new AbortController() };
+    sessions.delete(sessionId); // newest last
+    sessions.set(sessionId, session);
+  }
+
+  function endTurn(sessionId) {
+    const session = sessions.get(sessionId);
+    if (!session || !session.turn) return;
+    session.turn.end.abort();
+    session.turn = null;
+  }
+
+  function notePrompt(hookInput, output) {
+    const message = output && output.message;
+    const sessionId = sessionIdFor(hookInput);
+    if (disposed || !sessionId || !message || !message.id) return;
+    // The next step starts the turn: a prompt can arrive while one runs.
+    const session = trackSession(sessionId);
+    session.prompt = String(message.id);
+    session.stored = false;
+  }
+
+  function noteStep(output) {
+    const messages = output && output.messages;
+    if (disposed || !Array.isArray(messages)) return;
+    stepHook = true;
+    let sessionId = "";
+    const users = new Set();
+    let user = "";
+    for (const message of messages) {
+      const info = message && message.info;
+      if (!info) continue;
+      sessionId = String(info.sessionID || "") || sessionId;
+      if (info.role !== "user") continue;
+      user = String(info.id || "");
+      users.add(user);
+    }
+    if (!sessionId) return;
+    if (compacting.get(sessionId) === false) return; // the compaction itself
+    compacting.delete(sessionId);
+    const session = trackSession(sessionId);
+    // A prompt that is not in this step yet belongs to a later step. A higher id
+    // alone proves nothing: OpenCode makes the id of a prompt long before it
+    // stores it, and can add a message of its own in that time. A compaction
+    // can also take a stored prompt out of the list before its first step.
+    const prompted = session.prompt !== "" && (users.has(session.prompt)
+      || (session.stored && user > session.prompt));
+    if (!session.turn) {
+      startTurn(sessionId, session, prompted ? session.prompt : user);
+    } else if (prompted && session.turn.id !== session.prompt) {
+      startTurn(sessionId, session, session.prompt);
+    }
+  }
+
+  // chat.params names the agent, but only after the system transform.
+  function noteAgent(hookInput) {
+    const sessionId = sessionIdFor(hookInput);
+    const agent = hookInput && hookInput.agent;
+    const name = (agent && agent.name) || agent;
+    if (typeof name !== "string") return;
+    if (name === "compaction" && compacting.has(sessionId)) {
+      compacting.set(sessionId, true);
+    }
+    if (AUXILIARY_AGENTS.has(name)) return;
+    compacting.delete(sessionId);
+    // A conversation request that no step announced: this host does not run
+    // messages.transform. That request got no memory. From now on the first
+    // request of a turn asks for it, also when that is a title.
+    if (stepHook === null && sessions.has(sessionId)) stepHook = false;
+  }
+
+  function noteTurnEvent(type, event) {
+    const props = event.properties || event;
+    const info = props.info || {};
+    if (type === "message.updated") {
+      const session = sessions.get(info.sessionID);
+      if (session && info.role === "user" && info.id === session.prompt) {
+        session.stored = true;
+      }
+      if (info.role === "assistant" && info.summary
+          && (info.error || (info.time && info.time.completed))) {
+        compacting.delete(info.sessionID);
+      }
+    } else if (type === "session.idle" || (type === "session.status"
+        && props.status && props.status.type === "idle")) {
+      compacting.delete(props.sessionID);
+      // The host sends events in order but does not wait for them. An idle
+      // event before the message of the running turn belongs to an older turn.
+      const session = sessions.get(props.sessionID);
+      if (session && session.turn
+          && (session.stored || session.turn.id !== session.prompt)) {
+        endTurn(props.sessionID);
+      }
+    } else if (type === "session.deleted") {
+      const sessionId = info.id || props.sessionID;
+      compacting.delete(sessionId);
+      // The session stays known, so that a late title request takes no rows.
+      endTurn(sessionId);
+    }
+  }
+
+  // The memory for one model request, or null when it must not get any.
+  async function memoryFor(sessionId) {
+    if (disposed || compacting.has(sessionId)) return null;
+    const request = {
+      query: "",
+      moment: "user_prompt",
+      session_id: sessionId,
+      worktree: input && input.worktree,
+      budget_tokens: 1500,
+    };
+    const session = sessions.get(sessionId);
+    if (!session) {
+      // This host announces conversation steps, and it did not announce this
+      // request: for example a title of a session that trimSessions removed.
+      if (stepHook) return null;
+      // A host that reports no prompts has no turns: ask for each request.
+      const envelope = await runInjection(
+        request, bridgeEnv(), shutdown.signal);
+      return disposed ? null : envelope;
+    }
+    if (stepHook === false
+        && (!session.turn || session.turn.id !== session.prompt)) {
+      startTurn(sessionId, session, session.prompt);
+    }
+    const turn = session.turn;
+    if (!turn) return null; // a title before the first step, or a late request
+    if (turn.memory) return turn.memory;
+    if (!turn.pending) { // requests at the same time share one call
+      turn.attempts += 1;
+      turn.pending = runInjection(request, bridgeEnv(), turn.end.signal)
+        .catch(() => emptyEnvelope())
+        .then((envelope) => {
+          const rendered = String(envelope.rendered || "");
+          const memory = { rendered, reason: envelope.reason,
+            bytes: Buffer.byteLength(rendered, "utf-8") };
+          turn.pending = null;
+          if (rendered || turn.attempts >= TURN_ATTEMPTS) {
+            turn.memory = memory;
+            trimSessions(sessionId);
+          }
+          return memory;
+        });
+    }
+    const memory = await turn.pending;
+    return turn.end.signal.aborted ? null : memory;
+  }
+
+  reportLoaded(input && input.client, bridgeEnv());
+
   // Issue #723: a PostgreSQL hub refuses a prefetch without a reservation,
   // and this adapter cannot acknowledge one. Say so. No hook proves that a
   // prepared request reached the model, so the line counts as delivered only
@@ -1355,32 +1606,39 @@ export default async function zmemPlugin(input, options = {}) {
       registerSession(sessionId, bridgeEnv());
       drainPending(sessionId);          // drained exactly once
       finalizeUserTurns(sessionId); // a streaming assistant turn stays open
-      const envelope = await runInjection({
-        query: "",
-        moment: "user_prompt",
-        session_id: sessionId,
-        worktree: input && input.worktree,
-        budget_tokens: 1500,
-      }, bridgeEnv());
-      if (envelope && envelope.rendered
-          && Array.isArray(output.system)) {
-        output.system.push(envelope.rendered); // exactly one non-empty fence
+      const memory = await memoryFor(sessionId);
+      if (!memory) return;
+      if (memory.rendered && Array.isArray(output.system)) {
+        output.system.push(memory.rendered); // exactly one non-empty fence
       }
-      announceUnsupportedHub(sessionId, envelope, output.system);
+      announceUnsupportedHub(sessionId, memory, output.system);
+    },
+    // OpenCode does not catch an error of a hook: it would end the prompt.
+    "chat.message": async (hookInput, output) => {
+      notePrompt(hookInput, output); // read only
+    },
+    "experimental.chat.messages.transform": async (_hookInput, output) => {
+      noteStep(output); // read only; never changes the messages
     },
     "chat.params": async (hookInput) => {
+      noteAgent(hookInput);
       noteRequest(hookInput); // read only; never changes the parameters
     },
     "experimental.session.compacting": async (hookInput, output) => {
+      if (disposed) return;
       const sessionId = sessionIdFor(hookInput);
+      if (sessionId) bounded(compacting).set(sessionId, false);
       const envelope = await runInjection({
         query: "",
         moment: "precompact",
         session_id: sessionId,
         worktree: input && input.worktree,
         budget_tokens: 1500,
-      }, bridgeEnv());
-      if (envelope && envelope.rendered
+        // Never acknowledged: a compaction must not use up the rows that the
+        // conversation still needs. The hub lets the reservation expire.
+        reserve: true,
+      }, bridgeEnv(), shutdown.signal);
+      if (!disposed && envelope && envelope.rendered
           && Array.isArray(output.context)) {
         output.context.push(envelope.rendered);
       }
@@ -1400,6 +1658,12 @@ export default async function zmemPlugin(input, options = {}) {
       }
       if (type === "session.created" || type === "session.updated") {
         noteParentSession(evt);
+      }
+      noteTurnEvent(type, evt);
+      if (type === "session.deleted") {
+        const info = envelope && envelope.info;
+        pending.delete((info && info.id) || sessionID);
+        return;
       }
       bufferEvent(sessionID, evt); // pending-injection buffer (capped)
     },
@@ -1526,6 +1790,11 @@ export default async function zmemPlugin(input, options = {}) {
       // open aggregate (any session — a scoped finalize here would drop
       // half-streamed messages permanently) before clearing the buffer.
       finalizeAllPending();
+      disposed = true; // no more memory from this instance
+      shutdown.abort();
+      for (const sessionId of sessions.keys()) endTurn(sessionId);
+      sessions.clear();
+      compacting.clear();
       pending.clear();
       openMessages.clear();
       noticeState.clear();
