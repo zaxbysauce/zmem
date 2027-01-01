@@ -742,6 +742,11 @@ def run_capture_request(request: dict) -> dict:
         from fleet.transport import TransportMode, resolve_transport_mode
         mode, reason = resolve_transport_mode(os.environ)
         if mode is TransportMode.mcp:
+            # Before the call: the hub refuses this name too, but the name is
+            # then in its request (issue #758).
+            from redaction import namespace_has_credential
+            if namespace_has_credential(namespace):
+                return _capture_result(ok=False, reason="namespace_secret_like")
             result = _capture_remote(
                 content=content, type_=type_, namespace=namespace,
                 session_id=session_id, tags=tags, signal=signal, taint=taint,

@@ -1141,6 +1141,51 @@ class EngineAdmissionTests(unittest.TestCase):
         self.assertEqual(result["receipts"][0]["link_status"], "advanced")
 
 
+class CredentialNamespaceTests(unittest.TestCase):
+    """Issue #758 AC11: remote mode refuses the name before it writes a file."""
+
+    BODY = "a1B2c3D4e5" * 4
+
+    def _files(self, env):
+        root = Path(env.tmp)
+        return {str(path.relative_to(root)): path.read_bytes()
+                for path in root.rglob("*") if path.is_file()}
+
+    def test_capture_and_retry_refuse(self):
+        for name in ("project:ghp_" + self.BODY,
+                     "project:github.com/acme/ghp_" + self.BODY.lower()):
+            env = _Env()
+            hub = _EngineHub(env.store_path)
+            before = self._files(env)
+            for call, extra in ((workflow.capture, {"text": NOTE}),
+                                (workflow.retry, {})):
+                with self.assertRaises(workflow.WorkflowError) as caught:
+                    call(target_id="notes", logical_key="run/a", mode="remote",
+                         namespace=name, config=env.config(),
+                         journal=env.journal, delivery=env.delivery, http=hub,
+                         **extra)
+                self.assertIn("namespace_secret_like", str(caught.exception))
+                self.assertNotIn(self.BODY.lower(),
+                                 str(caught.exception).lower())
+            self.assertEqual(sorted(self._files(env)), sorted(before))
+            for name_, data in self._files(env).items():
+                self.assertNotIn(self.BODY.lower().encode(), data.lower(), name_)
+            self.assertEqual((hub.hello_calls, hub.ops_seen), (0, []))
+
+    def test_queue_refuses(self):
+        env = _Env()
+        before = sorted(self._files(env))
+        with self.assertRaises(DeliveryError) as caught:
+            env.delivery.enqueue({
+                "namespace": "project:ghp_" + self.BODY, "target": "notes",
+                "key": "run/a", "version": 1, "locator": "run/a/x.md",
+                "fullhash": ["aaaaaaaa"] * 8, "summary": "s",
+                "date": "2026-11-13T00:00:00Z", "expected_row_id": None})
+        self.assertIn("namespace_secret_like", str(caught.exception))
+        self.assertNotIn(self.BODY, str(caught.exception))
+        self.assertEqual(sorted(self._files(env)), before)
+
+
 class QueueIsolationTests(unittest.TestCase):
     def test_knowledge_never_touches_core_opqueue(self):
         env = _Env()

@@ -578,6 +578,12 @@ def procedure_status(conn: sqlite3.Connection, procedure_id: str) -> tuple[str, 
 
 
 def _safe_skill_name(title: str, procedure_id: str) -> str:
+    from redaction import namespace_has_credential
+    # The folder name is in lower case. An older row can hold a title that
+    # _require_text refuses now (issue #758).
+    if namespace_has_credential(
+            title.replace("\u200c", "").replace("\u200d", "")):
+        return "zmem-procedure-" + procedure_id[:8]
     normalized_parts: list[str] = []
     has_base = False
     for character in title:

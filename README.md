@@ -2133,8 +2133,10 @@ The global switch covers those five named capture surfaces. In remote mode
 (`ZMEM_REMOTE_URL`) it also stops the UserPromptSubmit correction capture and
 the DeepSeek capture entry, because that text goes to the shared hub without
 closeout review;
-`ZMEM_CAPTURE_MODE=off` stops it too. In local mode the correction queue and the
-Hermes convention-compatibility cadence are separate legacy paths; use their own
+`ZMEM_CAPTURE_MODE=off` stops it too. `ZMEM_CAPTURE_MODE=off` does not stop
+auto-retain (`ZMEM_AUTO_RETAIN`, off by default), which writes candidates to the
+local correction queue: `ZMEM_CAPTURE=0` does. In local mode the correction queue
+and the Hermes convention-compatibility cadence are separate legacy paths; use their own
 capture-mode/interval controls when auditing them.
 
 Capture adapters use two public, machine-readable bridge commands rather than
@@ -2504,6 +2506,43 @@ they are written as key/value fields in the decision log. Valid target namespace
 values are percent-encoded in that log. Apply loads the optional sqlite-vec
 extension when available to verify vector bytes; link endpoints are checked on
 every apply.
+
+### A git remote with a password in its URL
+
+The namespace of a checkout comes from the URL of `origin`. zmem removes the
+user name and the password. Before issue #758 a part of a password with a raw
+`@` or `/` stayed in the namespace. zmem now removes these too, so the namespace
+of such a checkout changes, and the memories under the old name are not found.
+Move them once, on the machine that holds the store:
+
+```bash
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --dry-run
+<interpreter> <store.py> rekey-namespace --from "project:<old name>" --to "project:<new name>" --confirm
+```
+
+`list` shows the old name. When the namespace holds knowledge pointers, do the
+drain in `docs/KNOWLEDGE-COMPANION.md` first. The command moves live rows only:
+a superseded row keeps the old name. Change the password in each case.
+
+A remote without a password keeps its name. The one exception is a URL with
+text that is not a port after a host without a dot, and an `@` in a later folder
+(`rclone://remote:dir/a@b.example/x`). In these forms zmem cannot tell a
+password from a host or a path, so a part of the password stays in the name:
+
+- a raw `/` with nothing or only digits between the `:` and it
+  (`user:12/rest@host`), because that reads as a host and a port;
+- a raw `/` when the user name has one letter or holds a dot, or when the next
+  host has no dot and no port (`user:pass/word@gitea/org/repo`);
+- a raw `@` and then a raw `/` (`user:one@two/three@host`);
+- a raw `/`, then an `@` and a name with a dot or a port, then a `/` again
+  (`user:one/two@three.four/five@host`);
+- an `@` in a user name without a password (`me@corp.example@host`), except when
+  that text looks like a token;
+- a URL without a path after the host (`https://user:password@host`).
+
+Write `@` as `%40` and `/` as `%2F` in a password: these forms are always
+removed when a path follows the host. Or keep the password out of the URL, in a
+git credential helper.
 
 ## Cross-platform hook execution
 

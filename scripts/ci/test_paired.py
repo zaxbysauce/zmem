@@ -1,4 +1,7 @@
 """Local paired-shell controls, also run in CI. Run: python scripts/ci/test_paired.py. Windows requires full Git Bash."""
+import contextlib
+import hashlib
+import io
 import os
 import shutil
 import subprocess
@@ -6,11 +9,41 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import paired
+import paired_models
 
 
 class Controls(unittest.TestCase):
+    def test_model_download_retries_wrong_bytes(self):
+        good, pin = b"model", hashlib.sha256(b"model").hexdigest()
+
+        def reply(body):
+            response = io.BytesIO(body)
+            response.status, response.headers = 200, "X-Cache: HIT"
+            return response
+
+        cases = (
+            ([reply(b"wrong"), ConnectionResetError("cut"), reply(good)], None),
+            ([reply(b"wrong") for _ in range(4)], ValueError),
+        )
+        for replies, error in cases:
+            with TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ), \
+                    mock.patch.object(paired_models, "urlopen", side_effect=replies) as opened, \
+                    mock.patch.object(paired_models.time, "sleep"), \
+                    contextlib.redirect_stderr(io.StringIO()) as log:
+                os.environ.pop("ZMEM_MODELS_CACHE", None)
+                path = Path(tmp) / "tokenizer.json"
+                with (self.assertRaises(error) if error else contextlib.nullcontext()):
+                    paired_models.fetch(path, "https://example.invalid/x", pin)
+                self.assertEqual(opened.call_count, len(replies))
+                for text in ("5 bytes", hashlib.sha256(b"wrong").hexdigest(), pin, "X-Cache: HIT"):
+                    self.assertIn(text, log.getvalue())
+                if error is None:
+                    self.assertEqual(path.read_bytes(), good)
+
     def test_unknown_linux_skip_is_not_proof(self):
         self.assertTrue(paired.check({FILE: SKIP}, {FILE: LOG}, set()))
 
