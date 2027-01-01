@@ -1354,8 +1354,11 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     import subprocess as _sp
     flush_started = time.monotonic()
-    lines = [_json.dumps({"op_id": e.get("op_id"), "op": e.get("op"),
-                          "args": e.get("args", {})}) for e in pending]
+    lines = [_json.dumps({
+        "op_id": e.get("op_id"), "op": e.get("op"), "args": e.get("args", {}),
+        # A damaged value would make apply-ops refuse the whole input.
+        **({"depends_on": e["depends_on"]}
+           if isinstance(e.get("depends_on"), str) else {})}) for e in pending]
     all_receipts: list = [
         {"op_id": e.get("op_id"), "op": e.get("op"), "status": "rejected",
          "canonical_id": None, "deduped": False, "error": "operation_too_large"}
