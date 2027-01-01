@@ -1490,7 +1490,7 @@ one, unless `not_checked` in the report names it:
 | `credits` | use counts, feedback, trust, tags, revisions, and expiry of a record |
 | `pending_work` | the receipts that settle retried operations, counted by table |
 | `other_records` | the rows of all other tables, and the position of a PostgreSQL sequence, counted by table |
-| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also roles, owners, and rights |
+| `capabilities` | tables, columns, constraints, indexes, triggers, and functions; for PostgreSQL also owners, and the rights of the hub roles and PUBLIC |
 
 Each list shows at most 20 IDs or names, with the total. A store with more than
 100,000 rows in one table is not compared, and the report is blocked.

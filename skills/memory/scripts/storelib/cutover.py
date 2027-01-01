@@ -120,6 +120,8 @@ _LIMITS = (
 _NOT_CHECKED = (
     "whether writers are stopped", "free disk space", "a running hub",
     "files outside the database, such as sidecars and installed procedures",
+    "attributes and memberships of database roles, rights of other logins, and "
+    "default privileges; the hub checks its own role when it starts",
 )
 
 
