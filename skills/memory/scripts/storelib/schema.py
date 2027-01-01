@@ -3216,9 +3216,11 @@ PURGED_SUMMARY = " summary"
 # that only knows VERIFIED does not read a clean record.
 PURGED_VERIFIED = " verified"
 PURGED_QUOTED = " quoted"
+# Only in the live store: a run with --scrub-backups could not search a backup.
+PURGED_PARTIAL = " partial"
 _PURGED_STAMP_RE = re.compile(
     r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)"
-    r"(?:( evidence)|( memory| flagged)( summary)?( verified| quoted)? ([0-9a-f]{16}))?")
+    r"(?:( evidence)|( memory| flagged)( summary)?( verified| quoted)?( partial)? ([0-9a-f]{16}))?")
 
 
 class PurgedStamp(NamedTuple):
@@ -3229,6 +3231,7 @@ class PurgedStamp(NamedTuple):
     key: str = ""  # the hash of the namespace
     summary: bool = False
     record: str = ""  # PURGED_VERIFIED or PURGED_QUOTED
+    partial: bool = False
 
 
 def format_purged_at(stamp: PurgedStamp) -> str:
@@ -3237,6 +3240,7 @@ def format_purged_at(stamp: PurgedStamp) -> str:
         stamp.time, stamp.kind,
         PURGED_SUMMARY if stamp.summary else "",
         stamp.record,
+        PURGED_PARTIAL if stamp.partial else "",
         " " + stamp.key if stamp.key else ""))
 
 
@@ -3247,9 +3251,9 @@ def parse_purged_at(value: object) -> PurgedStamp:
     found = isinstance(value, str) and _PURGED_STAMP_RE.fullmatch(value)
     if not found:
         return PurgedStamp()
-    time_, evidence, memory, summary, record, key = found.groups()
+    time_, evidence, memory, summary, record, partial, key = found.groups()
     return PurgedStamp(time_, evidence or memory or "", key or "",
-                       bool(summary), record or "")
+                       bool(summary), record or "", bool(partial))
 
 
 def read_purged(conn: sqlite3.Connection, where: str = "",

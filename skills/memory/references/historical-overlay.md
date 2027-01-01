@@ -2882,6 +2882,8 @@ What one purge does:
   needle). An entity card that cites a purged memory quotes it: the message
   then says to run `purge --id <card id>` (`entity-card refresh` keeps the old
   card as history). Name the memory and its card in one command to avoid this.
+  A purge of the card itself searches for the whole card and for the words of
+  its texts and names.
   Otherwise the place is typically an evidence row no memory
   references — the rescan that
   owns those is issue #181;
@@ -2921,36 +2923,50 @@ What one purge does:
   residue is found, the other cleanup phases still run (every ledger file and
   every snapshot is tried). All failures are printed together and the exit
   code is that of the first one. A later `purge --id` for the deny-listed id
-  repeats the cleanup phases. With `--scrub-backups`, a run that has a text
-  for a purged id searches every snapshot for it, also a snapshot without the
-  row. The text can come from the live store or from another snapshot, and the
-  output of a retry says so, because it can be an older one. `purged_at` gets
-  a record when the run had the row in that store or snapshot and found no
-  residue: `verified`, or `quoted` when it printed a "still quotes" WARNING. A
-  run with residue removes the record. A retry that has no text calls a
-  snapshot without the row clean only with a record, and with `quoted` it
-  repeats the WARNING that kept rows share words with the deleted memory.
-  Without a record, the retry compacts the file, says NOT verified and exits
-  **6**. No purge command can change that result. A new backup copies the
-  deny-list entry, so it can get that result too, and deleting a backup
-  does not change that: check the files yourself. This is also so after a purge
-  by an older version, after a run with residue, and for a snapshot without a
-  `purged_id` table. The live store is different: its retry
-  does not search it, exits 0, and prints a WARNING (JSON field
-  `retry_ids_without_record`) when the live entry has no record. It repeats the
-  `quoted` WARNING too (JSON field `retry_ids_quoted`). A version before this
-  one has no records: it reads such an entry as any other and blocks the id. A
-  retry removes a derived episode summary that the run removed,
-  and not the older versions of that summary. In snapshots it also covers the older versions
-  that the same run removed. An entry that holds only a time (an older client)
-  or cannot be read belongs to no run: name each such id with `--id`. With
-  `--scrub-backups`, a WARNING names the old entries with the same time. The
-  retry compacts a snapshot that an earlier run
-  left without its rows. The retry
-  derives its scrub needles from each surviving snapshot row, so it does not
-  require the original plaintext as a command-line argument. A scrub retry
-  never re-verifies the live store (the purged rows are absent, so no live
-  needles can be derived) and says so instead of claiming a clean verify;
+  repeats the cleanup phases. With `--scrub-backups`, a run reads every
+  backup first. A text that it knows for a purged id is searched for in every
+  backup, also one without the row. A retry also searches the live store and
+  the ledgers with a text that only a backup still holds, with the usual exit
+  codes. Such a text can be an older one. A file that still has the row under
+  the same id with the same content keeps it: that is not residue.
+
+  `purged_at` can hold these words:
+  - `verified`: the run had the row in that store or backup and found no
+    residue. `quoted`: the same, but it printed a "still quotes" WARNING.
+    Residue removes the word. A file that fails its integrity check gets none.
+    For the live store, residue in the ledgers removes it too.
+  - A backup with residue or a warning that never listed the id gets an entry
+    (with `quoted` for a warning). A clean backup without the row is not
+    changed.
+  - `partial` (live store only): a run could not search a backup (locked,
+    unreadable, too old, an alias, gone). A later run that has the text and
+    searches every backup removes the word.
+
+  A retry that has no text trusts `verified` or `quoted` (and repeats the
+  shared-word WARNING). It does not cover a text that came back after that
+  search. A backup that lists the id without a word, or that does not list it
+  while the live entry says `partial`, is compacted and reported NOT verified
+  (exit **6**). If the live entry has a word, deleting that backup and making
+  a new one ends this. If it has none, a new backup copies that and no purge
+  command can change the result. A backup that does not list the id, when the
+  live entry is not `partial`, is skipped with a WARNING: no stamp says that it
+  was ever searched. This is so after a purge without `--scrub-backups` and
+  after a purge by an older version. A backup with an unrelated old row that
+  shares a word with the text can keep exit 6: delete that backup.
+
+  The live store without a text is not searched again: the retry exits 0 and
+  prints a WARNING (JSON field `retry_ids_without_record`) when the live entry
+  has no word, or repeats the `quoted` WARNING (JSON field
+  `retry_ids_quoted`). A version before this one does not know these words: it
+  reads such an entry as any other and blocks the id.
+
+  A retry removes a derived episode summary that the run removed, and not the
+  older versions of that summary, also when you name its id. An old entry that
+  does not say what the id was keeps the versions of a summary, with a WARNING.
+  In backups a retry also covers the older versions that the same run removed.
+  An entry that holds only a time (an older client) or cannot be read belongs
+  to no run: name each such id with `--id`. With `--scrub-backups`, a WARNING
+  names the old entries with the same time;
 - `--scrub-backups --out-dir DIR` applies the same removal inside every
   `store-*.sqlite` **and** `prerestore-*.sqlite` snapshot in DIR, rewriting
   files **in place** (never deleted, truncated, or renamed) and re-verifying
