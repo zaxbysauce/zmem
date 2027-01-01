@@ -151,9 +151,9 @@ def relative_path(file_path: object, root: str) -> str | None:
         return None
     try:
         target = os.path.join(root, file_path)
-        drive = os.path.splitdrive(target)[0]
-        if (drive.startswith(("\\\\", "//"))
-                and drive.casefold() != os.path.splitdrive(root)[0].casefold()):
+        drive, home = (os.path.normcase(os.path.splitdrive(path)[0])
+                       for path in (target, root))
+        if drive.startswith("\\\\") and drive != home:
             return None  # Do not contact another host for a path comparison.
         found = os.path.relpath(os.path.realpath(target), os.path.realpath(root))
     except (OSError, ValueError):

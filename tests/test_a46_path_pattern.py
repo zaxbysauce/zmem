@@ -381,7 +381,7 @@ def test_other_host():
         asked.append(path)
         return ntpath.normpath(path)
 
-    names = ("join", "splitdrive", "relpath", "isabs")
+    names = ("join", "splitdrive", "relpath", "isabs", "normcase")
     windows = SimpleNamespace(sep="\\", path=SimpleNamespace(
         realpath=realpath, **{name: getattr(ntpath, name) for name in names}))
     with mock.patch.object(path_pattern, "os", windows):
@@ -389,9 +389,9 @@ def test_other_host():
             assert path_pattern.relative_path(path, r"C:\work") is None
             assert asked == [], path
         assert path_pattern.relative_path(r"C:\work\db\a.sql", r"C:\work") == "db/a.sql"
-        # A project that is itself on a share still works.
-        assert path_pattern.relative_path(
-            r"\\HOST\share\db\a.sql", "//host/share/") == "db/a.sql"
+        # A project that is itself on a share still works, with each slash.
+        for path in (r"\\HOST\share\db\a.sql", "//host/share/db/a.sql"):
+            assert path_pattern.relative_path(path, r"\\host\share") == "db/a.sql", path
 
 
 def test_path_is_not_kept():
@@ -533,7 +533,8 @@ def test_row_that_recall_finds_too():
 def test_row_of_the_recent_lane():
     """Without a query the recent lane brings the row; it counts as such a row."""
     box = Box()
-    rule, plain = box.add(RULE, FOLDER), box.add(FIVE[0])
+    sure = ("--confidence", "0.95")  # The recent lane has a floor.
+    rule, plain = box.add(RULE, FOLDER, *sure), box.add(FIVE[0], None, *sure)
     envelope = _deliver(box, query="")
     text = envelope["rendered"]
     assert envelope["reason"] == "injected", envelope
