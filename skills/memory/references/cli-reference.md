@@ -65,9 +65,9 @@ names the entity. It learns nothing from queries.
 
 - At most two rows that hold a reviewed term move up or join the answer. If the
   query has an identifier such as `RFC-418`, the row must hold it too. The
-  answer does not get longer. A row moves down, and can leave the answer, only
-  if it holds no identifier of the query and fewer of its words. That includes
-  a row that only the vector search found.
+  row limits do not change. A row moves down, and can leave the answer, only if
+  it holds no identifier and no reviewed phrase of the query, and fewer of its
+  words. That includes a row that only the vector search found.
 - If no row holds some word of the query, at most one linked memory that holds
   it joins the answer. It takes one of the `--link-budget` rows. It must be live,
   valid, in the namespace of its parent, and not contradicted.
@@ -77,7 +77,10 @@ without `--expand`, or null), `not_shown`, `added_tokens` and `bridge`. Bridge
 `status` is `not_needed`, `added` with the stored `edge`, or `incomplete` with a
 `reason`: `row_budget`, `deadline`, `no_eligible_bridge`, `not_in_response` or
 `search_failed`. `incomplete` means that the answer does not cover
-`missing_terms`. The report counts toward the response budget. A new step does
+`missing_terms`. An `added` bridge covers `found_terms`, and the other
+`missing_terms` stay open. `terms_cut` says that an entity has more aliases than
+recall used. `error` says that the extra search stopped (`deadline` or
+`search_failed`). The report counts toward the response budget. A new step does
 not start after 0.5 seconds of extra work.
 
 ## Automatic capture backlog

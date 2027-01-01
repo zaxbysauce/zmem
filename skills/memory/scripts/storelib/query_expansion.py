@@ -2,7 +2,8 @@
 
 The ordinary search has already run when this code starts. It can add at most
 ``MAX_RECOVERED`` rows that hold a reviewed term, and one linked row that holds
-a word of the query that the answer lacks. Neither may make the answer longer.
+a word of the query that the answer lacks. Both stay within the row limits of
+the caller.
 
 The vocabulary is the alias table of the entities. An ordinary write gives an
 entity one alias; only the operator commands ``entity-merge --confirm`` and
@@ -23,8 +24,8 @@ MAX_RECOVERED = 2
 MAX_PHRASE_WORDS = 4
 MAX_REVIEWED_TERMS = 8
 MAX_CANDIDATES = 32
-# No caller deadline reaches store.py, so the extra work has its own limit. It
-# is checked before each step; every step reads a bounded number of rows.
+# No caller deadline reaches store.py, so the extra work has its own limit. No
+# new step starts after it; a step that runs is not stopped.
 TIME_LIMIT_S = 0.5
 
 
@@ -112,7 +113,9 @@ class _Query:
         spelled = {word.casefold(): word for word in words}
         self.units += [(spelled.get(term, term), recall._fts_expression([term]), {})
                        for term in recall._normalize_query_terms(query) if term not in grouped]
-        self.identifiers = [_whole(word) for word in words if _is_identifier(word)]
+        # A row with the literal words of the query keeps its place.
+        self.identifiers = [_whole(word) for word in words if _is_identifier(word)] + [
+            _whole(" ".join(group["words"]), loose=True) for group in self.groups]
         self.anchors = [word for word in words
                         if _is_identifier(word) and word.casefold() not in grouped]
 
@@ -161,8 +164,9 @@ def _recover(query: _Query, results: list[dict], namespaces, window: int, report
              **eligible) -> list[dict]:
     """Put rows with a reviewed term before the rows that answer less.
 
-    A row does not move down if it holds an identifier of the query, belongs to
-    the time that the query names, or holds at least as many units of the query.
+    A row does not move down if it holds an identifier or a reviewed phrase of
+    the query in its literal form, belongs to the time that the query names, or
+    holds at least as many units of the query.
     """
     def quoted(terms):
         return "(" + " OR ".join('"' + term.replace('"', '""') + '"' for term in terms) + ")"
@@ -275,11 +279,11 @@ def _bridge(query: _Query, results: list[dict], window: int, slots: int,
     return incomplete("no_eligible_bridge")
 
 
-def settle(report: dict, rows: list[dict], *, window: int | None = None) -> dict:
+def settle(report: dict, rows: list[dict], *, window: int) -> dict:
     """The report about the rows that the caller really gets.
 
     Later stages and the page limits can still drop a row, so the claims are
-    made last. The result is never larger than ``report``.
+    made last. With the same ``window`` and fewer rows, the result is not larger.
     """
     from storelib.inject import estimate_tokens
 
@@ -293,7 +297,7 @@ def settle(report: dict, rows: list[dict], *, window: int | None = None) -> dict
             mid: rank for mid, rank in ranks.items() if mid in shown}
     bridge = report["bridge"]
     added = [item["id"] for item in kept
-             if ranks[item["id"]] is None or (window and ranks[item["id"]] > window)]
+             if ranks[item["id"]] is None or ranks[item["id"]] > window]
     if bridge["status"] == "added":
         if bridge["id"] in shown:
             added.append(bridge["id"])

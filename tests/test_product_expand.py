@@ -167,6 +167,16 @@ def test_literal():
         assert _expansion(opened)["original_ranks"][target] == plain.index(target) + 1 > 2
         assert _expansion(opened)["added_tokens"] == 0
 
+    # The literal words of the question stay, also next to a fuller answer.
+    with _store() as store:
+        store.reviewed("landing-train", "merge-queue")
+        exact = store.memory(1, "Notes about the landing train")
+        store.memory(2, "Merge queue timeout has an owner", confidence=0.3)
+        query = ("landing train timeout owner", "--limit", "1")
+        assert _ids(store.recall(*query, expand=False)) == [exact]
+        opened = store.recall(*query)
+        assert _ids(opened) == [exact] and _expansion(opened)["not_shown"] == 1, opened
+
     # The identifier of the question stays the anchor.
     with _store() as store:
         store.reviewed("landing-train", "merge-queue")
@@ -331,12 +341,20 @@ def test_preview_budget():
         store.reviewed("landing-train", "merge-queue")
         for number in range(20, 30):
             store.memory(number, f"Upload timeout for client number {number}")
-        target = store.memory(40, "Merge queue timeout is long", confidence=0.3)
+        target = store.memory(40, "Merge queue timeout is long" + " tall" * 200,
+                              confidence=0.3)
         query = ("landing train timeout", "--limit", "2", "--max-response-bytes", "60000")
         plain, opened = store.recall(*query, expand=False), store.recall(*query)
         assert target not in _ids(plain) and target in _ids(opened), opened
         assert _expansion(opened)["original_ranks"][target] > 2
         assert len(_expansion(opened)["original_ranks"]) == len(opened["results"]) == 2
+        # The page limit counts the report in its final form.
+        assert _expansion(opened)["added_tokens"] > 100
+        page = ("recall", "--query", *query[:-1], "--namespace", HERE, "--json",
+                "--no-hybrid", "--no-mmr", "--no-bump", "--expand")
+        size = len(store.run(*page, "60000").stdout.encode("utf-8"))
+        smaller = store.run(*page, str(size - 1)).stdout
+        assert len(smaller.encode("utf-8")) < size and target in smaller, smaller
 
 
 def test_off_by_default():

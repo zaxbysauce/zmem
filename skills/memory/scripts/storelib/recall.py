@@ -4885,10 +4885,12 @@ def _recall_memory_impl(
         if scopes is not None:
             shared = _expand_namespace_aliases(conn, GLOBAL_NAMESPACE)
             searched = [ns for ns in ns_list if ns not in shared] or ns_list
+        window = expand_rows if expand_rows < limit else max(limit, len(results))
+        diagnostic_run.expansion_window = window
         results, bridge, diagnostic_run.expansion = expand_results(
             conn, query, results, namespaces=searched,
             vocabulary=ns_list and [*ns_list, *(global_ns_list or [])],
-            window=expand_rows if expand_rows < limit else max(limit, len(results)),
+            window=window,
             link_slots=link_budget if link_hops >= 1 else 0,
             min_confidence=min_confidence, now_iso=_epoch_to_inject_iso(now_epoch),
             refuse={*(exclude_ids or ()), *card_suppressed},
