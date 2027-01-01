@@ -432,11 +432,17 @@ file is not touched. New text for a retired key is published with the next
 version number; an unfinished journal entry of the retired text is then
 quarantined and does not block it.
 
+This rule holds for the newest withdrawn version of a key only. When a newer
+version was published after it, a capture of the older withdrawn text links it
+again, without a token. The text must still pass the content screen of today.
+
 The link transaction checks once more for a withdrawal that the local `capture`,
 `knowledge retry` or the restore did not see. The same text then gets the
 `retired` reply. New text gets `cas_stale`, and `knowledge retry` then publishes
-it with the next version number. The hub does not make this check for a remote
-capture.
+it with the version number that this capture recorded, which is the next one. A
+retry of an older lost first create also links with its recorded version, and
+that number can be the same as the number of the withdrawn version. The hub does
+not make this check for a remote capture.
 
 A restore writes its journal entry and its stake before the pointer. If a later
 record fails, the reply is still `applied` and has a `warning`. After a crash,
@@ -737,8 +743,11 @@ Stated from the code — no stronger claim is made:
   journal intent and the pointer CAS below.
 - **Same identity, different digests, simultaneously:** the journal allows
   one ACTIVE intent per identity — a concurrent different-digest capture
-  while one is in flight fails honestly BEFORE the create; the same digest
-  is idempotent.
+  while one is in flight fails honestly BEFORE the create.
+- **Same identity, same digest, simultaneously:** both captures share one
+  intent and one note file, and the pointer is linked once. The second capture
+  can end with exit 2, because the first one changed a record meanwhile. Run it
+  again.
 - **Concurrent pointer advances:** CAS makes exactly one winner; the loser
   gets `cas_stale` with nothing written and must re-read the pointer and
   retry. The immutable version itself may already exist at the target
@@ -862,8 +871,8 @@ ships: a completed namespace move never silently rewrites them.
 The ruling stays in force for orphaned pointers. In the local profile, a capture
 of the same content links them again. In the remote profile, it can still get
 `cas_stale`, when the delivery sidecar of that host names the dead row as the
-predecessor. Only a pointer that a secret rescan withdrew (#632, local
-profile) needs the token of `knowledge reconcile`
+predecessor. Only the newest withdrawn version of a key (#632, secret rescan,
+local profile) needs the token of `knowledge reconcile`
 ([Notes that change outside zmem](#notes-that-change-outside-zmem)).
 
 ## The server-side publication contract (kb-http targets)
