@@ -145,6 +145,10 @@ class KnowledgePointerCasError(KnowledgeError):
     the live verified row (or an initial create found one)."""
 
 
+class KnowledgePointerWithdrawnError(KnowledgePointerCasError):
+    """A secret rescan withdrew the pointer, and the caller did not know."""
+
+
 class KnowledgePointerPreparationRequired(KnowledgeError):
     """A caller-owned transaction needs an embedding staged before BEGIN."""
 
@@ -809,6 +813,7 @@ def link_pointer(
     locator: str | None = None,
     date: str | None = None,
     expected_row_id: str | None,
+    withdrawn_row_id: object = ...,
     now: str | None = None,
     _prepared_embedding=None,
 ) -> dict:
@@ -824,6 +829,13 @@ def link_pointer(
     - a row id — CAS advance. The live verified pointer for the ref must be
       EXACTLY that row; anything else (a newer row, no live row) is a stale
       advance and raises KnowledgePointerCasError with nothing written.
+
+    ``withdrawn_row_id`` — the row that the caller got from
+    ``last_withdrawn_pointer`` (None: there was none).  When no verified row
+    is live and the newest withdrawal is another one, the link is refused
+    with KnowledgePointerWithdrawnError: otherwise a capture that read the
+    pointer before a secret rescan would bring the withdrawn text back.
+    Omitted: no such check (hub ops).
 
     Version law (the immutable-version CAS token): the same version with
     the same digest is an idempotent NOOP (no writes, status "noop"); the
@@ -908,6 +920,16 @@ def link_pointer(
             )
 
         current: tuple[sqlite3.Row, dict] | None = verified[0] if verified else None
+
+        if current is None and withdrawn_row_id is not ...:
+            last = last_withdrawn_pointer(conn, namespace, target, key)
+            if (last.row_id if last is not None else None) \
+                    != withdrawn_row_id:
+                raise KnowledgePointerWithdrawnError(
+                    f"the pointer for {source_ref!r} in namespace "
+                    f"{namespace!r} was withdrawn meanwhile; nothing was "
+                    "linked"
+                )
 
         if expected_row_id is None:
             if current is not None:
