@@ -208,8 +208,7 @@ _NOT_COMPARED = {
         "meta keys": (
             "content_norm_*", "last_backup", "last_consolidation",
             "last_consolidation_count", "last_successful_index",
-            "mutation_generation", "schema_shape_cookie", "schema_version",
-            "store_incarnation"),
+            "mutation_generation", "schema_shape_cookie", "store_incarnation"),
     },
     "postgresql": {
         "columns": ("memory.add_embedding", "memory.add_embedding_space",
@@ -503,13 +502,17 @@ def _sqlite_state(path: Path) -> dict:
     finally:
         handle.close()
     after = _queued(path)
+    file = path.stat()
+    # A restore onto the same path gets a new incarnation.
+    incarnation = meta.get(INCARNATION_KEY, "")
     return {
         "backend": "sqlite",
         "captured_at": captured_at,
-        # A restore onto the same path gets a new incarnation.
-        "endpoint": _digest([str(path), meta.get(INCARNATION_KEY, "")]),
+        # One equal item is enough: a hard link is the same file by another name.
+        "endpoint": [_digest([str(path), incarnation]),
+                     _digest([file.st_dev, file.st_ino, incarnation])],
         "authority": None,
-        "bytes": path.stat().st_size,
+        "bytes": file.st_size,
         "capabilities": {
             "schema_version": version, "embeddings": bool(embedded),
             **{f"{kind}:{name}": _digest(" ".join((sql or "").split()))
@@ -689,7 +692,7 @@ def _postgres_state(service: str) -> dict:
         state = {
             "backend": "postgresql",
             "captured_at": captured_at,
-            "endpoint": shape["endpoint"],
+            "endpoint": [shape["endpoint"]],
             "authority": None,
             "bytes": shape["bytes"],
             "capabilities": {
@@ -767,7 +770,8 @@ def _well_formed(state: dict) -> bool:
     return (state["backend"] in ("sqlite", "postgresql")
             and _number(state["captured_at"]) and type(state["bytes"]) is int
             and type(state["other_rows"]) is int
-            and isinstance(state["endpoint"], str)
+            and isinstance(state["endpoint"], list) and len(state["endpoint"]) > 0
+            and all(isinstance(item, str) for item in state["endpoint"])
             and isinstance(state["authority"], str if postgres else type(None))
             and isinstance(state["capabilities"], dict)
             and (not postgres or "primary" in state["capabilities"])
@@ -1047,7 +1051,7 @@ def _compare(args) -> int:
     except _Blocked as exc:
         blocking.append(str(exc))
     else:
-        if candidate["endpoint"] == source["endpoint"]:
+        if set(candidate["endpoint"]) & set(source["endpoint"]):
             blocking.append("candidate_is_the_source")
         if any(side["capabilities"].get("primary") is False
                for side in (source, candidate)):
