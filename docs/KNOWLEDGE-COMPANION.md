@@ -442,7 +442,7 @@ The link transaction checks once more for a withdrawal that the local `capture`,
 it with the version number that this capture recorded, which is the next one. A
 retry of an older lost first create also links with its recorded version, and
 that number can be the same as the number of the withdrawn version. The hub does
-not make this check for a remote capture.
+not make this check for a remote capture or a remote retry.
 
 A restore writes its journal entry and its stake before the pointer. If a later
 record fails, the reply is still `applied` and has a `warning`. After a crash,
