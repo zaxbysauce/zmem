@@ -56,20 +56,21 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - **`purge` is safer and claims only what it checked.** A locked or damaged
   store, or an unusable schema version, is a one-line refusal (exit 4) instead
-  of a traceback; an error after the deletion is exit 6. An unreadable deny-list
-  time still blocks its id and gives a warning. Old-version deny-list entries
+  of a traceback. An error after the deletion is exit 6. An unreadable
+  deny-list time still blocks its id and gives a warning. Old-version entries
   are no longer grouped into one run. Evidence that only a deleted episode
-  summary cites is deleted, and the summary's own text is searched for; a
-  summary that is also a member of its episode is no longer deleted with another
-  member. With `--scrub-backups`, every text the run knows is searched for in
-  every backup, including backups without the row. A retry calls a backup clean
-  only when it can show that. If the earlier search found only words shared with
-  kept rows, the retry exits 0 and repeats that warning. Without a text or a
-  record it says "NOT verified" and exits 6, and no purge command changes that
-  (this includes backups handled by earlier versions). An entity card or a cut
-  evidence excerpt no longer hides the words of the purged memory: these now
-  give exit 5, and the message says how to remove a card. A live retry warns
-  when no clean search is on record
+  summary cites is deleted. A summary that is also a member of its episode is
+  no longer deleted with another member, and a retry no longer deletes older
+  summary versions that the first run kept. With `--scrub-backups`, every text
+  the run knows is searched for in every backup, also in backups without the
+  row, and a retry searches the live store with a text that only a backup still
+  holds. The store remembers that a backup could not be searched, and a retry
+  does not call it clean. Without a text or a record, a backup is "NOT
+  verified" (exit 6); the message says if a new backup helps. Purging an entity
+  card also removes copies of parts of it. An entity card or a cut evidence
+  excerpt no longer hides the words of the purged memory (exit 5). A backup
+  that fails its integrity check keeps no record of a clean search. A live
+  retry warns when no clean search is on record
   ([#771](https://github.com/zaxbysauce/zmem/issues/771)).
 
 - zmem masks passwords and tokens in more places: in JSON text, directly after
