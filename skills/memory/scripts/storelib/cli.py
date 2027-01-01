@@ -1394,12 +1394,29 @@ _FLUSH_BUDGET_S = 120.0
 _FLUSH_CHUNK_TIMEOUT_S = 120.0
 
 
+def _flush_chunks(lines: list[str], max_ops: int):
+    """Split the queue by both limits of apply-ops (issue #768). Each line is
+    ASCII and not above APPLY_OPS_MAX_INPUT_BYTES."""
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and (len(chunk) == max_ops
+                      or size + len(line) > APPLY_OPS_MAX_INPUT_BYTES):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 2  # a text pipe writes CRLF on Windows
+    if chunk:
+        yield chunk
+
+
 def _cmd_ops_flush(conn, args) -> int:
-    """Apply pending queued operations to the LOCAL store in
-    FLUSH_CHUNK-sized apply-ops batches and mark each chunk's receipts
-    (issue #374, #705). A failing chunk keeps the earlier chunks' receipts
-    marked and leaves the rest pending; the aggregate JSON carries
-    ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
+    """Apply pending queued operations to the LOCAL store in apply-ops
+    batches within its count and size limits, and mark each chunk's receipts
+    (issue #374, #705, #768). An operation that is above the size limit alone
+    is refused, so it does not block the others. A failing chunk keeps the
+    earlier chunks' receipts marked and leaves the rest pending; the aggregate
+    JSON carries ``ok: false`` and exit is 1. ``expired_total`` (issue #703) reports
     the durable expired-journal rows no longer pending."""
     import json as _json
     from fleet import opqueue as _opqueue
@@ -1417,15 +1434,24 @@ def _cmd_ops_flush(conn, args) -> int:
     store_py = Path(__file__).resolve().parents[1] / "store.py"
     import subprocess as _sp
     flush_started = time.monotonic()
-    all_receipts: list = []
-    chunk_index = 0
+    lines = [_json.dumps({"op_id": e.get("op_id"), "op": e.get("op"),
+                          "args": e.get("args", {})}) for e in pending]
+    all_receipts: list = [
+        {"op_id": e.get("op_id"), "op": e.get("op"), "status": "rejected",
+         "canonical_id": None, "deduped": False, "error": "operation_too_large"}
+        for e, line in zip(pending, lines)
+        if len(line) > APPLY_OPS_MAX_INPUT_BYTES]
+    if all_receipts:
+        print("[zmem] ops-flush: %d operation(s) above the %d byte limit of "
+              "apply-ops refused" % (len(all_receipts), APPLY_OPS_MAX_INPUT_BYTES),
+              file=sys.stderr)
+        _opqueue.mark_receipts("local", all_receipts, env)
+        lines = [line for line in lines
+                 if len(line) <= APPLY_OPS_MAX_INPUT_BYTES]
     ok = True
-    for start in range(0, len(pending), _opqueue.FLUSH_CHUNK):
-        chunk = pending[start:start + _opqueue.FLUSH_CHUNK]
-        chunk_index += 1
-        batch = [{"op_id": e.get("op_id"), "op": e.get("op"),
-                  "args": e.get("args", {})} for e in chunk]
-        payload = chr(10).join(_json.dumps(op) for op in batch)
+    for chunk_index, chunk in enumerate(
+            _flush_chunks(lines, _opqueue.FLUSH_CHUNK), start=1):
+        payload = chr(10).join(chunk)
         remaining_s = _FLUSH_BUDGET_S - (time.monotonic() - flush_started)
         if remaining_s <= 0:
             print("[zmem] ops-flush: total apply-ops budget exhausted before "
@@ -3524,7 +3550,7 @@ def _cmd_renew(conn: sqlite3.Connection, args) -> int:
         print(f"[zmem] renew refused: {exc}", file=sys.stderr)
         return 2
     _session_write_marker("")
-    for memory_id in (args.id, str(result)):
+    for memory_id in (args.id, str(result), *result.tagged_neighbors):
         procedure_cli.reconcile_after_source_change(conn, memory_id)
     if args.json:
         print(json.dumps({"id": str(result), "result": "renewed", "renewed_from": args.id,
@@ -4091,6 +4117,8 @@ def _run_capture_replay(conn, *, limit=1, if_idle=False):
                                          inference_lease=lease)
             if effect.deduped:
                 procedure_cli.reconcile_after_source_change(target_conn, str(effect))
+            for memory_id in effect.tagged_neighbors:
+                procedure_cli.reconcile_after_source_change(target_conn, memory_id)
             return effect
 
         # The normal writer may include content in progress output.
@@ -8971,6 +8999,8 @@ def main(*, lean: bool = False):
                 _session_write_marker(args.source_ref)
                 if res.deduped:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
+                for memory_id in res.tagged_neighbors:
+                    procedure_cli.reconcile_after_source_change(conn, memory_id)
                 if args.json:
                     # Structured write result (issue #65, 10.8): consumed by
                     # the MCP/Hermes add surfaces so remote write warnings
@@ -9206,6 +9236,8 @@ def main(*, lean: bool = False):
                 procedure_cli.reconcile_after_source_change(conn, args.id)
                 if str(res) != args.id:
                     procedure_cli.reconcile_after_source_change(conn, str(res))
+                for memory_id in res.tagged_neighbors:
+                    procedure_cli.reconcile_after_source_change(conn, memory_id)
                 if args.json:
                     result = {
                         "id": str(res),

@@ -335,6 +335,92 @@ class UnstorableTextTest(LocalFlushBase):
             self.assertEqual(self._pending_ids(), [])
 
 
+class LargeQueueTest(LocalFlushBase):
+    """Issue #768 criterion 5: apply-ops refuses an input above its byte
+    limit, so the flush splits the queue by size too."""
+
+    def test_a_chunk_above_the_size_limit_is_flushed(self):
+        from storelib import cli as cli_mod
+        tag = "a42 size"
+        # Seven characters of six bytes each in a JSON line, and one space.
+        body = (7 * chr(0xE9) + " ") * 7500
+        for i in range(14):
+            self.opqueue.enqueue(
+                "local", "add",
+                {"content": f"{tag} backlog probe {i} {body}", "type": "fact",
+                 "namespace": "user:global"}, env=self.env)
+        queued = self.opqueue.queue_path("local", self.env).stat().st_size
+        self.assertGreater(queued, cli_mod.APPLY_OPS_MAX_INPUT_BYTES)
+        r = self._flush_cli()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        self.assertEqual(self._pending_ids(), [])
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual((out["ok"], out["count"]), (True, 14))
+        self.assertEqual({rc["status"] for rc in out["receipts"]}, {"committed"})
+        self.assertEqual(self._store_rows(tag), 14)
+
+    def test_a_write_above_the_size_limit_is_refused_alone(self):
+        from storelib import cli as cli_mod
+        tag = "a42 oversize"
+        ids = self._enqueue(3, tag=tag)
+        path = self.opqueue.queue_path("local", self.env)
+        path.write_text(path.read_text(encoding="utf-8").replace(
+            f"{tag} backlog probe 1",
+            "x" * cli_mod.APPLY_OPS_MAX_INPUT_BYTES), encoding="utf-8")
+        r = self._flush_cli()
+        self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        out = json.loads(r.stdout.strip().splitlines()[-1])
+        receipts = {rc["op_id"]: rc for rc in out["receipts"]}
+        self.assertEqual((out["ok"], sorted(receipts)), (True, sorted(ids)))
+        self.assertEqual((receipts[ids[1]]["status"], receipts[ids[1]]["error"]),
+                         ("rejected", "operation_too_large"))
+        self.assertEqual(self._pending_ids(), [])
+        entries = {e["op_id"]: e for e in self.opqueue._read_entries(path)}
+        self.assertEqual([entries[i]["status"] for i in ids],
+                         ["committed", "rejected", "committed"])
+        # The reason stays when the queue moves the record to its archive.
+        self.assertEqual(self.opqueue.refusal_metadata(entries[ids[1]]),
+                         {"op": "capture", "error": "operation_too_large"})
+        self.assertEqual(self._store_rows(tag), 2)
+
+    def test_no_chunk_passes_either_limit(self):
+        from storelib import cli as cli_mod
+        ids = self._enqueue(12)
+        path = self.opqueue.queue_path("local", self.env)
+        rows = [json.loads(line) for line in
+                path.read_text(encoding="utf-8").splitlines()]
+        for i, row in enumerate(rows):  # lines of different lengths
+            row["args"]["content"] += "y" * (37 * i % 101)
+        queue = "".join(json.dumps(row) + "\n" for row in rows)
+        longest = max(len(json.dumps({k: row[k] for k in ("op_id", "op", "args")}))
+                      for row in rows)
+        sent, sizes = [], []
+
+        def fake_run(_argv, **kw):
+            # A text pipe writes a CRLF for each newline on Windows.
+            sizes.append(len(kw["input"].replace("\n", "\r\n").encode("utf-8")))
+            sent.append([json.loads(line)["op_id"]
+                         for line in kw["input"].split("\n")])
+            return mock.Mock(returncode=0, stderr="", stdout=json.dumps(
+                {"ok": True, "receipts": [{"op_id": op_id, "status": "committed"}
+                                          for op_id in sent[-1]]}))
+
+        for limit in range(longest, 3 * longest, 7):
+            path.write_text(queue, encoding="utf-8")
+            sent.clear()
+            sizes.clear()
+            with (redirect_stdout(io.StringIO()),
+                  mock.patch.object(cli_mod, "APPLY_OPS_MAX_INPUT_BYTES", limit),
+                  mock.patch.object(self.opqueue, "FLUSH_CHUNK", 3),
+                  mock.patch("subprocess.run", fake_run)):
+                rc = cli_mod._cmd_ops_flush(None, mock.Mock(local=True))
+            self.assertEqual(rc, 0)
+            self.assertEqual([op_id for chunk in sent for op_id in chunk], ids)
+            self.assertLessEqual(max(map(len, sent)), 3)
+            self.assertLessEqual(max(sizes), limit)
+            self.assertEqual(self._pending_ids(), [])
+
+
 class TwoStoresOneDataFolderTest(LocalFlushBase):
     """Issue #765: a queued write reaches only the store it was queued for."""
 
@@ -411,6 +497,12 @@ def _run_one(case, name):
 def test_unstorable_target_does_not_block_later_chunks():
     _run_one(UnstorableTextTest,
              "test_unstorable_target_does_not_block_later_chunks")
+
+def test_a_chunk_above_the_size_limit_is_flushed():
+    _run_one(LargeQueueTest, "test_a_chunk_above_the_size_limit_is_flushed")
+
+def test_a_write_above_the_size_limit_is_refused_alone():
+    _run_one(LargeQueueTest, "test_a_write_above_the_size_limit_is_refused_alone")
 
 def test_a_flush_leaves_the_write_of_the_other_store():
     _run_one(TwoStoresOneDataFolderTest,

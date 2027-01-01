@@ -706,6 +706,162 @@ def test_no_other_text_of_an_op_stops_the_batch():
                 assert sibling["status"] == "committed", (kind, field, sibling)
 
 
+# #768 criterion 4. The same words as success-one in another order: no fold, but
+# a link, and the link adds the tags of the new row to success-one.
+SIMILAR = "the new schema verified against migration"
+
+
+def _similar_args(**extra):
+    return {"namespace": "project:alpha", "type": "lesson", "content": SIMILAR,
+            "tags": "rollout", **extra}
+
+
+def _add_similar(kind="add"):
+    return {"op_id": uuid.uuid4().hex, "op": kind, "args": _similar_args()}
+
+
+def _assert_only_tags_changed(store):
+    """The write reached success-one through its tags and in no other way."""
+    row = store.conn.execute(
+        "SELECT tags, content, superseded_at FROM memory WHERE id='success-one'").fetchone()
+    assert tuple(row) == ("rollout", CONTENT, None), tuple(row)
+
+
+def _unrelated(store):
+    _memory(store.conn, store.root, "other", "an unrelated note", False)
+    store.conn.commit()
+
+
+def _store_py(store, *argv):
+    import subprocess
+
+    env = dict(os.environ, ZMEM_STORE=str(store.root / "store.sqlite3"))
+    env.pop("ZMEM_REMOTE_URL", None)
+    result = subprocess.run(
+        [sys.executable, "-X", "utf8",
+         str(ROOT / "skills" / "memory" / "scripts" / "store.py"), *argv],
+        env=env, text=True, encoding="utf-8", capture_output=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_write_that_tags_a_neighbour_retires_its_procedure():
+    for kind in ("add", "capture", "update"):
+        with _store() as store:
+            _unrelated(store)
+            [receipt] = _apply(store, _add_similar(kind) if kind != "update" else
+                               _op("update", "other", content=SIMILAR, tags="rollout"))
+            assert receipt["status"] == "committed", receipt
+            assert receipt["canonical_id"] != "success-one", receipt
+            _assert_only_tags_changed(store)
+            assert not store.installed.exists(), kind
+            assert "procedure_retirement_error" not in receipt, receipt
+
+
+def test_a_neighbour_retirement_that_fails_or_is_kept_is_on_the_receipt():
+    for kind in ("add", "update"):
+        for outcome in ("failed", "kept"):
+            with _store() as store:
+                _unrelated(store)
+                if outcome == "failed":
+                    os.rename(store.root / "skills", store.root / "skills-away")
+                    expected = "procedure_retirement_incomplete"
+                else:
+                    (store.installed / "SKILL.md").write_text(
+                        "edited by the user", encoding="utf-8")
+                    expected = f"edited skill kept active: {store.installed.name}"
+                [receipt] = _apply(store, _add_similar() if kind == "add" else
+                                   _op("update", "other", content=SIMILAR, tags="rollout"))
+                _assert_only_tags_changed(store)
+                assert receipt.get("procedure_retirement_error") == expected, (kind, receipt)
+
+
+def test_a_receipt_names_the_kept_skills_of_its_row_and_of_a_neighbour():
+    with _store() as store:
+        _memory(store.conn, store.root, "success-three", "canary deploy checked", True)
+        _memory(store.conn, store.root, "success-four", "backup restore drilled", True)
+        store.conn.commit()
+        _, other = _install(store.conn, store.root, "Canary check",
+                            ("success-three", "success-four"))
+        for skill in (store.installed, other):
+            (skill / "SKILL.md").write_text("edited by the user", encoding="utf-8")
+        [receipt] = _apply(store, _op("update", "success-three",
+                                      content=SIMILAR, tags="rollout"))
+        _assert_only_tags_changed(store)
+        prefix, _, names = receipt["procedure_retirement_error"].partition(": ")
+        assert prefix == "edited skill kept active", receipt
+        assert sorted(names.split(", ")) == sorted(
+            (store.installed.name, other.name)), receipt
+
+
+def test_a_write_that_changes_no_neighbour_reconciles_none():
+    for extra in ({"tags": ""}, {"content": "a plain remark on something else"}):
+        with _store() as store:
+            asked = []
+            with patch.object(procedures, "reconcile_for_memory",
+                              lambda _conn, memory_id: asked.append(memory_id)):
+                [receipt] = _apply(store, {**_add_similar(), "args": _similar_args(**extra)})
+            assert receipt["status"] == "committed", receipt
+            assert asked == [], (extra, asked)
+
+
+def test_the_add_command_retires_the_procedure_of_a_neighbour():
+    with _store() as store:
+        _store_py(store, "add", "--namespace", "project:alpha", "--type", "lesson",
+                  "--content", SIMILAR, "--tags", "rollout", "--json")
+        _assert_only_tags_changed(store)
+        assert not store.installed.exists()
+
+
+def test_the_update_command_retires_the_procedure_of_a_neighbour():
+    with _store() as store:
+        _unrelated(store)
+        _store_py(store, "update", "--id", "other", "--content", SIMILAR,
+                  "--tags", "rollout", "--json")
+        _assert_only_tags_changed(store)
+        assert not store.installed.exists()
+
+
+def test_a_renewal_retires_the_procedure_of_a_neighbour():
+    with _store() as store:
+        _memory(store.conn, store.root, "deadline", SIMILAR, False)
+        store.conn.execute(
+            "UPDATE memory SET type='state', tags='rollout' WHERE id='deadline'")
+        store.conn.execute(
+            "INSERT INTO memory_expiry(memory_id,inject_until,expiry_class) "
+            "VALUES ('deadline','2026-02-01T00:00:00Z','setting')")
+        store.conn.commit()
+        _store_py(store, "renew", "--id", "deadline",
+                  "--inject-until", "2099-01-01T00:00:00Z", "--json")
+        _assert_only_tags_changed(store)
+        assert not store.installed.exists()
+
+
+def test_a_replayed_capture_backlog_retires_the_procedure_of_a_neighbour():
+    from storelib import capture_backlog, capture_write, cli, write
+    from storelib.prepared_embedding import VectorPreparationUnavailable
+
+    with _store() as store:
+        # A busy model sends an automatic capture to the real backlog.
+        with patch.object(write, "prepare_embedding",
+                          side_effect=VectorPreparationUnavailable("busy")):
+            try:
+                write.add_memory(
+                    store.conn, namespace="project:alpha", type_="lesson",
+                    content=SIMILAR, tags="rollout", capture_mode="auto",
+                    _capture_op_id=str(uuid.uuid4()))
+            except capture_write.QueuedCapture:
+                pass
+            else:
+                raise AssertionError("the capture did not enter the backlog")
+        assert store.installed.exists()
+        result = cli._run_capture_replay(store.conn)
+        assert (result["ok"], result["applied"]) == (True, 1), result
+        counts = capture_backlog.status(store.conn)["counts"]
+        assert (counts["pending"], counts["applied"]) == (0, 1), counts
+        _assert_only_tags_changed(store)
+        assert not store.installed.exists()
+
+
 if __name__ == "__main__":
     for _name, _test in list(globals().items()):
         if _name.startswith("test_") and callable(_test):

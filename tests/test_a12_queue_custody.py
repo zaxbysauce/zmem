@@ -4,7 +4,9 @@ import _store_guard  # noqa: F401 (issue #244 isolation guard)
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -199,6 +201,84 @@ class QueueCustodyEdgesTest(unittest.TestCase):
 
         self.assertEqual(queue.read_bytes(), before)
         self.assertFalse(opqueue.refused_journal_path("local", env).exists())
+
+    def _aged_refusal(self, env):
+        """One refused operation that the next enqueue must archive."""
+        refused = self.enqueue("refused body", env=env)
+        opqueue.mark_receipts("local", [{
+            "op_id": refused["op_id"], "status": "rejected",
+            "error": "namespace_not_allowed"}], env)
+        self.age_rows({refused["op_id"]}, env)
+        return refused["op_id"]
+
+    def _overflow_message(self, env):
+        with self.assertRaises(opqueue.QueueOverflowError) as caught:
+            self.enqueue("new work", env=env)
+        return str(caught.exception)
+
+    def test_the_named_command_frees_a_full_refusal_archive(self):
+        # Issue #768 criterion 6. A blank in the path needs quotes.
+        env = {**self.env, "ZMEM_STORE": str(self.root / "a folder" / "store.sqlite")}
+        journal = opqueue.refused_journal_path("local", env)
+        journal.parent.mkdir(parents=True)
+        for state in ("full", "over the limit", "torn last line"):
+            with self.subTest(state=state):
+                before = json.dumps({"op_id": "old " + state, "status": "rejected",
+                                     "pad": "p" * 400}).encode("ascii") + b"\n"
+                if state == "torn last line":
+                    before += b'{"op_id": "torn'
+                journal.write_bytes(before)
+                env["ZMEM_OPQUEUE_REFUSED_MAX_BYTES"] = str(
+                    len(before) - (state == "over the limit"))
+                refused = self._aged_refusal(env)
+                message = self._overflow_message(env)
+                command = re.search(r"run: (.+)$", message)
+                self.assertIsNotNone(command, message)
+                subprocess.run(command[1], shell=True, check=True, timeout=60,
+                               capture_output=True)
+                self.assertFalse(journal.exists())
+                self.assertEqual(self.enqueue("new work", env=env)["status"],
+                                 "pending")
+                self.assertEqual([row["op_id"] for row in opqueue.read_journal(
+                    journal, env)], [refused])
+                moved = [path for path in journal.parent.iterdir()
+                         if path.is_file() and path.read_bytes() == before]
+                self.assertEqual(len(moved), 1, "no archived record is lost")
+                # Doctor and cutover read each *.jsonl file here as a queue.
+                self.assertNotEqual(moved[0].suffix, ".jsonl")
+
+    def test_the_named_limit_admits_refusals_that_need_more_room(self):
+        # Moving the archive cannot help: these records alone pass the limit.
+        env = {**self.env, "ZMEM_OPQUEUE_REFUSED_MAX_BYTES": "1"}
+        refused = self._aged_refusal(env)
+        message = self._overflow_message(env)
+        self.assertNotIn("run:", message)
+        limit = re.search(r"ZMEM_OPQUEUE_REFUSED_MAX_BYTES=(\d+)", message)
+        self.assertIsNotNone(limit, message)
+        env["ZMEM_OPQUEUE_REFUSED_MAX_BYTES"] = limit[1]
+        self.enqueue("new work", env=env)
+        self.assertEqual([row["op_id"] for row in opqueue.read_journal(
+            opqueue.refused_journal_path("local", env), env)], [refused])
+
+    def test_a_windows_path_that_a_shell_expands_gets_no_command(self):
+        # cmd expands %NAME%; PowerShell expands $NAME, ` and [x].
+        record = {"op_id": "new", "status": "rejected", "refused_at": 1.0}
+        for name in ("plain folder", "a%TEMP%b", "a$HOME", "a`n", "a!b!", "a[b]"):
+            with self.subTest(name):
+                journal = self.root / name / "ops-local.refused.jsonl"
+                journal.parent.mkdir()
+                journal.write_text('{"op_id": "old"}\n' + "x" * 200, encoding="utf-8")
+                with (mock.patch.object(opqueue.os, "name", "nt"),
+                      self.assertRaises(opqueue.QueueOverflowError) as caught):
+                    opqueue._archive_refusals(journal, [record], 200)
+                message = str(caught.exception)
+                self.assertIn(str(journal), message)
+                self.assertRegex(message, r"\.old")
+                if name == "plain folder":
+                    self.assertIn(f'run: move "{journal}" "', message)
+                else:
+                    self.assertNotIn("run:", message)
+                    self.assertIn(f"rename {journal} to ", message)
 
     def test_late_terminal_receipt_clears_only_its_known_expiry(self):
         old = self.enqueue("will be expired")

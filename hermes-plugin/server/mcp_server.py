@@ -2069,6 +2069,16 @@ def _clamp_limit(raw: Any) -> int:
     return max(1, min(n, _HARD_LIMIT_MAX))
 
 
+def _is_utf8_text(value: Any) -> bool:
+    """False for a text with a lone surrogate, which UTF-8 cannot hold."""
+    try:
+        if isinstance(value, str):
+            value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _error(message: str) -> dict[str, Any]:
     return {"error": message}
 
@@ -5243,13 +5253,35 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
                     cli_principal = str(resolved.principal_id)
         denied_receipts: list[dict[str, Any]] = []
         allowed_ops: list[dict[str, Any]] = []
-        for op in ops:
+        for index, op in enumerate(ops):
             if not isinstance(op, dict):
                 return _error("each op must be an object")
             args_dict = op.get("args") if isinstance(
                 op.get("args"), dict) else {}
             ns = args_dict.get("namespace")
             kind = op.get("op")
+            # Issue #768: the pipe to the store replaces a lone surrogate by
+            # "?", so an ID that holds one could become the ID of another op.
+            # A namespace, target and key identify a knowledge pointer.
+            # The answer is UTF-8 too: it cannot repeat a bad op_id, and a
+            # replaced one could settle another op, so the index names the op.
+            op_id = op.get("op_id")
+            if not all(_is_utf8_text(value) for value in (
+                    op_id, kind, op.get("depends_on"), ns,
+                    *(args_dict.get(name) for name in (
+                        "id_or_dep", "id", "target", "key", "locator",
+                        "expected_row_id")))):
+                denied_receipts.append({
+                    "op_id": op_id if _is_utf8_text(op_id) else None,
+                    "op": kind if _is_utf8_text(kind) else None,
+                    "status": "rejected",
+                    "canonical_id": None,
+                    "deduped": False,
+                    "error": "bad_op",
+                    "detail": f"ops[{index}] has an ID, a namespace or "
+                              "an operation kind that is not valid UTF-8",
+                })
+                continue
             # Issue #414 AC1 (review F1): the guard sees the EFFECTIVE
             # namespace. Map mode enforces per-op engine-side (the id is
             # forwarded above); legacy single-token mode cannot forward,
