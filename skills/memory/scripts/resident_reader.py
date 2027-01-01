@@ -19,8 +19,10 @@ The worker writes no row. It declines a read when ``store.py get`` would first
 migrate the store or repair the row. It does not check access: it gets no
 caller, and the hub checks the ``namespace`` of the record.
 
-It ends after ``last``, at an idle, lifetime, request or memory limit, when its
-program files change, and when the hub closes the pipe or dies.
+Limits, which the hub sends at the start: 60 s without a read, 15 minutes,
+1000 reads, 256 MiB. The worker applies them between reads; the hub ends a read
+that takes too long. The worker also ends when its program files change, when it
+could not delete its open lease, and when the hub closes the pipe or dies.
 """
 from __future__ import annotations
 
@@ -39,14 +41,20 @@ SCRIPTS = Path(__file__).resolve().parent
 
 
 def _program_files() -> list:
-    """Size and time of each source file, to notice an upgrade."""
+    """The identity of each source file, to notice an upgrade.
+
+    ``os.stat``, because the stat of a directory entry has no inode on Windows.
+    ``st_ctime_ns`` is the creation time there, so Windows does not show a
+    rewrite in place that keeps the size and the mtime.
+    """
     found = []
     for folder in (SCRIPTS, SCRIPTS / "storelib"):
         with os.scandir(folder) as entries:
             for entry in entries:
                 if entry.name.endswith(".py"):
-                    info = entry.stat()
-                    found.append((entry.path, info.st_mtime_ns, info.st_size))
+                    info = os.stat(entry.path)
+                    found.append((entry.path, info.st_ino, info.st_size,
+                                  info.st_mtime_ns, info.st_ctime_ns))
     return sorted(found)
 
 
@@ -122,6 +130,11 @@ def _snapshot(schema):
         schema._release_writer_lease(lease)
 
 
+def _holds_lease(schema) -> bool:
+    """A lease that was not deleted blocks purge and restore while we live."""
+    return any(schema._open_lease_dir().glob(f"{os.getpid()}-*.lease"))
+
+
 def _require_settled(conn, memory_id: str, schema, write) -> None:
     """Raise when ``store.py get`` would first change the store or this row."""
     stamp = conn.execute("SELECT value FROM meta WHERE key=?",
@@ -183,7 +196,8 @@ def main() -> int:
                 reply(n=n, failed=type(exc).__name__, last=True)
                 return 1
             answer = {"declined": type(exc).__name__}
-        last = served == limits["requests"] or memory_mib() > limits["memory_mib"]
+        last = (served == limits["requests"] or _holds_lease(schema)
+                or memory_mib() > limits["memory_mib"])
         reply(n=n, last=last, **answer)
         if last:
             return 0
