@@ -73,6 +73,15 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   retry warns when no clean search is on record
   ([#771](https://github.com/zaxbysauce/zmem/issues/771)).
 
+- The hub's `recall` and `recall_preview` take `global_limit` (0 to 50). The
+  OpenCode plugin sends it, so an explicit recall through a hub keeps to
+  `globalLimit` and fills the free places with project memories. Before, the
+  plugin cut a finished answer and could lose a project memory. With an older
+  hub the plugin still cuts the answer and gives the count in
+  `global_rows_removed`. A
+  memory that a belief head replaces in an answer no longer counts as used
+  ([#769](https://github.com/zaxbysauce/zmem/issues/769)).
+
 - zmem masks passwords and tokens in more places: in JSON text, directly after
   terminal color codes, and in private keys without an END line. It also knows
   the tokens of GitLab, npm, AWS sessions, Hugging Face, Stripe, Slack apps,

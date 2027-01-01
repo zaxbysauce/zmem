@@ -1416,13 +1416,17 @@ export default async function zmemPlugin(input, options = {}) {
           namespace: z.string().optional()
             .describe("optional namespace override"),
           session_id: z.string().optional()
-            .describe("optional session id override"),
+            .describe("optional session id override; a hub does not use it "
+              + "for this search"),
           limit: z.number().int().min(0).max(50).optional()
             .describe("rows (default 5); 0 stops only the project rows with a "
               + "local store, and returns an empty answer (reason zero-limit) "
               + "with a hub"),
           global_limit: z.number().int().min(0).max(50).optional()
-            .describe("user:global rows (default 3)"),
+            .describe("most user:global rows that match (default 3). With a "
+              + "hub and namespace \"*\" they count inside limit, and there is "
+              + "no default. In namespace user:global, limit applies instead, "
+              + "but 0 returns an empty answer with a hub"),
           budget_tokens: z.number().int().min(1).max(6000).optional()
             .describe("token budget (default 1500)"),
         },

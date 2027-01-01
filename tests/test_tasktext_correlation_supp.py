@@ -382,6 +382,9 @@ class RemoteBehaviorPinTest(unittest.TestCase):
             "min_confidence": ["--min-confidence", "0.5"],
             "link_hops": ["--link-hops", "0"],
             "link_budget": ["--link-budget", "3"],
+            # The parser accepts it only with --legacy-unscoped.
+            "unscoped_global_limit": ["--unscoped-global-limit", "0",
+                                      "--legacy-unscoped"],
             "target": ["--target", "x"],
             "exclude": ["--exclude", "00000000-0000-0000-0000-000000000000"],
             "prompt_timestamp": ["--prompt-timestamp", "2026-01-01T00:00:00Z"],

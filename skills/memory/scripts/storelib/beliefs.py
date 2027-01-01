@@ -545,8 +545,11 @@ def _query_terms(query: str) -> list[str]:
 
 def belief_head_rows(conn: sqlite3.Connection, *, query: str,
                      namespace: str | None, limit: int,
-                     as_of: str | None = None) -> list[dict]:
+                     as_of: str | None = None,
+                     exclude_namespaces: list[str] | None = None) -> list[dict]:
     """Virtual recall rows for query-matched heads.
+
+    ``exclude_namespaces`` leaves heads out before ``limit`` counts them.
 
     Carries the full provenance contract: ``source_ids``, ``evidence_ids``,
     ``represented_ids``, ``support_count``, ``head_state``, weakest-source
@@ -564,6 +567,10 @@ def belief_head_rows(conn: sqlite3.Connection, *, query: str,
     if namespace is not None:
         sql += " WHERE namespace = ?"
         params.append(namespace)
+    elif exclude_namespaces:
+        sql += " WHERE namespace NOT IN (%s)" % ",".join(
+            "?" * len(exclude_namespaces))
+        params.extend(exclude_namespaces)
     sql += " ORDER BY support_count DESC, id"
     heads = conn.execute(sql, params).fetchall()
     if not heads:
