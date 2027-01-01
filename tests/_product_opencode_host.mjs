@@ -395,12 +395,21 @@ const scenarios = {
     const second = await session.announce();
     out.stepOfFirst = await session.system();
     out.beforeStored = await session.step();
-    session.users.push(second);
+    await session.synthetic(); // has a higher id than the waiting prompt
+    out.afterContinue = await session.step();
+    session.users.splice(1, 0, second); // the host sorts by id
     out.second = await session.step();
     await session.idle(); // of the first prompt, before the second message
     await session.publish(second);
     out.secondAgain = await session.step();
     out.calls = prefetches().length;
+    // A compaction takes a stored prompt out of the list before its first step.
+    remember(hubStore, "MARKER-THREE is the archive codeword");
+    await session.prompt();
+    await session.compact();
+    session.users = [];
+    await session.synthetic();
+    out.third = await session.step();
     return out;
   },
 

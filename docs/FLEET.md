@@ -229,9 +229,10 @@ To install the adapter, add the folder `opencode-plugin` of a ZMem checkout to
 install its dependencies.
 OpenCode reads the entry from `package.json` (`server.mjs`) and refuses
 `index.mjs` as an entry, because that module also exports values that are not
-plugins. At load the plugin writes its version and its transport to the OpenCode
-log. `store.py doctor` shows both for the files on disk and for its own
-environment. To remove the adapter, remove the folder from `plugin` and restart
+plugins. At load the plugin writes its version and the configured transport to
+the OpenCode log, without a check that the store or the hub is there.
+`store.py doctor` shows the version on disk and the transport that its own
+environment gives, or `unavailable`. To remove the adapter, remove the folder from `plugin` and restart
 OpenCode: the held text is only in the memory of that process.
 
 OpenCode builds the system prompt again for every model call, but a hub gives a

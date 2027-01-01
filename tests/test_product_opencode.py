@@ -81,8 +81,9 @@ def test_load() -> None:
     # Control: without the entry the loader refuses the module.
     assert "Plugin export is not a function" in out["direct"], out["direct"]
     messages = [log["message"] for log in out["logs"]]
-    assert messages[-1] == f"ZMem {version} loaded, transport local", messages
-    assert f"ZMem {version} loaded, transport mcp" in messages, messages
+    line = "ZMem %s loaded, configured transport: %s (store.py doctor checks it)"
+    assert messages[-1] == line % (version, "local"), messages
+    assert line % (version, "mcp") in messages, messages
 
     import doctor
 
@@ -173,9 +174,11 @@ def test_lifetime() -> None:
     out = run("replaced")
     first = only(out["first"], "MARKER-ONE")
     assert out["stepOfFirst"] == out["beforeStored"] == [first], out
+    assert out["afterContinue"] == [first], "a message of OpenCode is no prompt"
     second = only(out["second"], "MARKER-TWO")
     assert out["secondAgain"] == [second], "a late idle event ended the turn"
     assert out["calls"] == 2
+    only(out["third"], "MARKER-THREE")
 
     out = run("competing")
     assert out["first"] == [], out

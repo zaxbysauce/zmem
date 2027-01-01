@@ -444,7 +444,8 @@ function fleetConfigured(env) {
 }
 
 // For the OpenCode log: what this process runs, which the files on disk do not
-// prove. Not awaited: the server can wait for this plugin before it answers.
+// prove. It checks only the configuration: that a local store exists is for the
+// doctor to say. Not awaited: the server can wait for this plugin.
 function reportLoaded(client, env) {
   const app = client && client.app;
   if (!app || typeof app.log !== "function") return;
@@ -453,7 +454,8 @@ function reportLoaded(client, env) {
     : !explicit || explicit === "local" ? "local" : "unavailable";
   try {
     Promise.resolve(app.log({ body: { service: "zmem", level: "info",
-      message: "ZMem " + PLUGIN_VERSION + " loaded, transport " + transport,
+      message: "ZMem " + PLUGIN_VERSION + " loaded, configured transport: "
+        + transport + " (store.py doctor checks it)",
     } })).catch(() => {});
   } catch { /* fail-open */ }
 }
@@ -1257,9 +1259,9 @@ export default async function zmemPlugin(input, options = {}) {
   //   they stay in the turn.
   // - experimental.chat.messages.transform runs before a conversation step and
   //   before a compaction, never for a title.
-  // prompt: the newest user prompt. seen: the newest user message on the event
-  // bus. turn: the running turn, or null when no conversation request runs.
-  const sessions = new Map(); // sessionID -> { prompt, seen, turn }
+  // prompt: the newest user prompt. stored: its message was on the event bus.
+  // turn: the running turn, or null when no conversation request runs.
+  const sessions = new Map(); // sessionID -> { prompt, stored, turn }
   // sessionID -> true after chat.params named the compaction request
   const compacting = new Map();
   let stepHook = null; // does the host run messages.transform? null: unknown
@@ -1289,7 +1291,7 @@ export default async function zmemPlugin(input, options = {}) {
   function trackSession(sessionId) {
     let session = sessions.get(sessionId);
     if (!session) {
-      session = { prompt: "", seen: "", turn: null };
+      session = { prompt: "", stored: false, turn: null };
       sessions.set(sessionId, session);
       trimSessions(sessionId);
     }
@@ -1303,8 +1305,6 @@ export default async function zmemPlugin(input, options = {}) {
     if (session.turn && session.turn.pending) session.turn.end.abort();
     session.turn = { id, attempts: 0, pending: null, memory: null,
       end: new AbortController() };
-    // No chat.message announced this turn, so its message is stored already.
-    if (id !== session.prompt && id > session.seen) session.seen = id;
     sessions.delete(sessionId); // newest last
     sessions.set(sessionId, session);
   }
@@ -1321,7 +1321,9 @@ export default async function zmemPlugin(input, options = {}) {
     const sessionId = sessionIdFor(hookInput);
     if (disposed || !sessionId || !message || !message.id) return;
     // The next step starts the turn: a prompt can arrive while one runs.
-    trackSession(sessionId).prompt = String(message.id);
+    const session = trackSession(sessionId);
+    session.prompt = String(message.id);
+    session.stored = false;
   }
 
   function noteStep(output) {
@@ -1329,20 +1331,26 @@ export default async function zmemPlugin(input, options = {}) {
     if (disposed || !Array.isArray(messages)) return;
     stepHook = true;
     let sessionId = "";
+    const users = new Set();
     let user = "";
-    for (let i = messages.length - 1; i >= 0 && !user; i -= 1) {
-      const info = messages[i] && messages[i].info;
+    for (const message of messages) {
+      const info = message && message.info;
       if (!info) continue;
-      sessionId = sessionId || String(info.sessionID || "");
-      if (info.role === "user") user = String(info.id || "");
+      sessionId = String(info.sessionID || "") || sessionId;
+      if (info.role !== "user") continue;
+      user = String(info.id || "");
+      users.add(user);
     }
     if (!sessionId) return;
     if (compacting.get(sessionId) === false) return; // the compaction itself
     compacting.delete(sessionId);
     const session = trackSession(sessionId);
-    // Message ids ascend, and the host compares them in the same way. A prompt
-    // that is not in this step yet belongs to a later step.
-    const prompted = session.prompt !== "" && user >= session.prompt;
+    // A prompt that is not in this step yet belongs to a later step. A higher id
+    // alone proves nothing: OpenCode makes the id of a prompt long before it
+    // stores it, and can add a message of its own in that time. A compaction
+    // can also take a stored prompt out of the list before its first step.
+    const prompted = session.prompt !== "" && (users.has(session.prompt)
+      || (session.stored && user > session.prompt));
     if (!session.turn) {
       startTurn(sessionId, session, prompted ? session.prompt : user);
     } else if (prompted && session.turn.id !== session.prompt) {
@@ -1372,8 +1380,8 @@ export default async function zmemPlugin(input, options = {}) {
     const info = props.info || {};
     if (type === "message.updated") {
       const session = sessions.get(info.sessionID);
-      if (session && info.role === "user" && info.id > session.seen) {
-        session.seen = info.id;
+      if (session && info.role === "user" && info.id === session.prompt) {
+        session.stored = true;
       }
       if (info.role === "assistant" && info.summary
           && (info.error || (info.time && info.time.completed))) {
@@ -1385,7 +1393,8 @@ export default async function zmemPlugin(input, options = {}) {
       // The host sends events in order but does not wait for them. An idle
       // event before the message of the running turn belongs to an older turn.
       const session = sessions.get(props.sessionID);
-      if (session && session.turn && session.seen >= session.turn.id) {
+      if (session && session.turn
+          && (session.stored || session.turn.id !== session.prompt)) {
         endTurn(props.sessionID);
       }
     } else if (type === "session.deleted") {
