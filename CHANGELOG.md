@@ -9,6 +9,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- The hub can answer `get_memory` from one warm local reader. Set
+  `ZMEM_MCP_RESIDENT_READER=1` to use it. In a Linux test, a repeated read took
+  about 14 ms, and about 800 ms without it. The first read starts the reader and
+  is not faster. Each read opens the store again, so changes, retirements and
+  access rules apply at once. The default is unchanged
+  ([#634](https://github.com/zaxbysauce/zmem/issues/634)).
+
 - `store.py reembed --relink` restores missing vector index keys from the
   vectors that are already in the store, without a model. It first shows a
   read-only plan. `--token` then applies exactly that plan, one time, after a
