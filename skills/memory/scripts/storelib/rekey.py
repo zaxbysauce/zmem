@@ -17,8 +17,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from schema_meta import is_valid_namespace
-from storelib.backup import (_ensure_backup_dir, _new_snapshot_path,
-                             create_snapshot)
+from storelib.backup import (PRERESTORE_PREFIX, _ensure_backup_dir,
+                             _new_snapshot_path, create_snapshot)
 from storelib.entity import relink_memory
 from storelib.schema import SCHEMA_VERSION_KEY, _commit, _load_vec, _schema_compat
 from storelib import generation as _store_generation
@@ -496,8 +496,9 @@ def apply_vector_relink(conn: sqlite3.Connection, store_path: Path,
             raise VectorRelinkRefused(
                 "the token was used already, or the store changed after the "
                 "plan; make a new plan")
-        # Not "store-": a backup that runs now can choose the same name.
-        snapshot = _new_snapshot_path(_ensure_backup_dir(), "store-relink-")
+        # Like a restore's safety copy: no backup retention counts or deletes it.
+        snapshot = _new_snapshot_path(_ensure_backup_dir(),
+                                      PRERESTORE_PREFIX + "relink-")
         create_snapshot(store_path, snapshot)
         recovery = {"path": str(snapshot), "sha256": _stream_sha256(snapshot)}
         # Now, for a caller that does not get the answer.
@@ -516,10 +517,10 @@ def apply_vector_relink(conn: sqlite3.Connection, store_path: Path,
             raise RuntimeError("the vector index did not keep the exact vectors")
         _store_generation.bump_mutation_generation(conn)
         generation = _census_generation(conn)
-        # The retention of a backup that ran meanwhile can delete the snapshot.
+        # No commit without a way back.
         if not snapshot.is_file() or _stream_sha256(snapshot) != recovery["sha256"]:
             raise RuntimeError("the recovery snapshot is gone or changed; "
-                               "try again when no backup runs")
+                               "nothing was repaired")
         _commit(conn)
     except BaseException:
         if conn.in_transaction:

@@ -95,12 +95,16 @@ rekey._commit = commit_and_die
 BAD_SNAPSHOT = """
 backup.counts_agree = lambda *counts: (False, "row count mismatch")
 """
-LOST_SNAPSHOT = SECOND_KEY % "backup.apply_retention(newer_snapshot(), 1)" + """
-def newer_snapshot():
+RELINK_COPIES = "backup._ensure_backup_dir().glob('prerestore-relink-*.sqlite')"
+LOST_SNAPSHOT = SECOND_KEY % f"[copy.unlink() for copy in {RELINK_COPIES}]"
+CHANGED_SNAPSHOT = SECOND_KEY % f"[copy.write_bytes(b'x') for copy in {RELINK_COPIES}]"
+RETENTION = SECOND_KEY % "backup.apply_retention(two_backups(), 1)" + """
+def two_backups():
     folder = backup._ensure_backup_dir()
-    newer = folder / "store-newer.sqlite"
-    newer.touch()
-    os.utime(newer, (4102444800, 4102444800))
+    for name, when in (("store-older", 1), ("store-newer", 4102444800)):
+        made = folder / (name + ".sqlite")
+        made.touch()
+        os.utime(made, (when, when))
     return folder
 """
 # Neither process starts its repair before the other one is ready.
@@ -434,10 +438,16 @@ def test_reverse():
     _relink(folder, "--token", token, code=2, ZMEM_BACKUP_DIR=str(blocked))
     assert _tables(folder) == before and _snapshots(folder) == known
 
-    # Nor when the retention of a backup deletes the snapshot meanwhile.
-    answer = _relink(folder, "--token", token, code=2, fault=LOST_SNAPSHOT)
-    assert "recovery snapshot is gone" in answer["reason"]
-    assert _tables(folder) == before
+    # Nor when the snapshot changes or disappears meanwhile.
+    for fault in (CHANGED_SNAPSHOT, LOST_SNAPSHOT):
+        answer = _relink(folder, "--token", token, code=2, fault=fault)
+        assert "recovery snapshot is gone or changed" in answer["reason"]
+        assert _tables(folder) == before
+
+    # The retention of a backup that runs meanwhile leaves the snapshot alone.
+    answer = _relink(folder, "--token", token, fault=RETENTION)
+    assert [path.name for path in _snapshots(folder)] == [
+        Path(answer["snapshot"]["path"]).name, "store-newer.sqlite"]
 
     # None of this used the token: the plan is still exact. Its snapshot
     # brings the earlier state back, and does not bring the token back.

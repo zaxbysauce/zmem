@@ -205,12 +205,11 @@ prints a plan, writes nothing, and leaves out what only `reembed` can repair.
   Superseded memories are not. `token` is `null` when there is nothing to
   restore.
 - The token applies exactly that plan. The command first makes and verifies a
-  snapshot in the backup directory (`store-relink-*.sqlite`) and prints its
+  snapshot in the backup directory (`prerestore-relink-*.sqlite`) and prints its
   path. Then it adds the missing keys in one transaction. Other writers wait
   for up to five seconds and then fail as busy, so use a quiet time for a
-  large store. Just before the commit it checks that the snapshot still
-  exists and is unchanged. A backup with retention can still delete it after
-  this check, so do not run one at the same time.
+  large store. Backup retention does not delete this snapshot, so delete it
+  yourself when you no longer need it. `purge --scrub-backups` includes it.
 - A token works once and only for the same store file. After a later change
   to a memory, or after a restore, make a new plan. A recall that only updates
   usage counters does not end the token. If the answer was lost, make a
