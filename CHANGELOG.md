@@ -11,8 +11,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - The hub can answer `get_memory` from one warm local reader. Set
   `ZMEM_MCP_RESIDENT_READER=1` to use it. In a Linux test, a repeated read took
-  about 14 ms, and about 800 ms without it. Each read opens the store again, so
-  changes, retirements and access rules apply at once. The default is unchanged
+  about 14 ms, and about 800 ms without it. The first read starts the reader and
+  is not faster. Each read opens the store again, so changes, retirements and
+  access rules apply at once. The default is unchanged
   ([#634](https://github.com/zaxbysauce/zmem/issues/634)).
 
 - `store.py cutover plan` and `store.py cutover compare` give read-only advice
