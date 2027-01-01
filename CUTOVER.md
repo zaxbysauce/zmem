@@ -311,9 +311,10 @@ clients on shared-store machines before the first v20 client opens the
 store. Schema 21 (issue #738) adds `memory.path_pattern` and
 `applied_ops.changed` and moved FORWARD to 21 the same way: an older client
 would lose a path pattern when it updates or exports a row, so it REFUSES a
-v21 store. There is no downgrade: back up the v20 store first, and keep that
-file outside the backup folder, where the retention can delete it. To return to
-v20 (`restore` of an older client refuses a v21 destination, also with
+v21 store. There is no downgrade: back up the v20 store first, with the older
+version, because `backup` of a v21 client upgrades the store before it copies
+it. Keep that file outside the backup folder, where the retention can delete it.
+To return to v20 (`restore` of an older client refuses a v21 destination, also with
 `--force`):
 
 1. Stop every client and the hub, and install the older version everywhere.
