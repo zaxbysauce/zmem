@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Features
 
+- `knowledge capture` and `knowledge retry` report a conflict when a local
+  Markdown note was edited outside zmem. They keep the edited file and do not
+  move the pointer. A repeat without a change writes nothing. The new command
+  `knowledge reconcile` shows if a note is current, edited, absent,
+  interrupted, retired or restored. A repeated capture no longer brings back a
+  retired pointer in the local profile: `knowledge reconcile --confirm TOKEN`
+  does ([#632](https://github.com/zaxbysauce/zmem/issues/632)).
+
 - `knowledge read-many` reads up to 32 current knowledge notes in one command.
   Each note has its own status, `--max-response-bytes` limits the size of the
   reply, and a note that changes during the read is never returned as current.
