@@ -2245,6 +2245,29 @@ class _Residue(RuntimeError):
     """A backup that was searched and still holds the text."""
 
 
+def _blind_ids(chain: list[str], present: set[str],
+               known: dict[str, set[str]], listed: set[str],
+               stamps: dict[str, PurgedStamp], partial: frozenset[str],
+               retry: bool, has_list: bool) -> tuple[list[str], list[str]]:
+    """The ids for which a backup gives no answer: no row and no text to
+    search here, and no record that holds. A record does not hold for a
+    ``partial`` id: a copy of it can be in the file that no run searched.
+    Returns (not verified, not searched)."""
+    unproven: list[str] = []
+    unsearched: list[str] = []
+    for mid in sorted(set(chain) - present):
+        if known.get(mid):
+            continue
+        if mid in partial:
+            unproven.append(mid)
+        elif mid in listed or (retry and not has_list):
+            if not stamps.get(mid, PurgedStamp()).record:
+                unproven.append(mid)
+        elif retry:
+            unsearched.append(mid)
+    return unproven, unsearched
+
+
 def _scrub_snapshot(path: Path, chain: list[str],
                     needles: list[str],
                     root: Path | None = None,
@@ -2352,11 +2375,11 @@ def _scrub_snapshot(path: Path, chain: list[str],
                   ) | (partial & set(chain))
         absent -= present
         stamps = read_purged(conn) if has_list else {}
-        records = {mid: stamps.get(mid, PurgedStamp()).record
-                   for mid in absent}
-        unproven = sorted(mid for mid in absent
-                          if not known.get(mid) and not records[mid])
-        quoted_before = PURGED_QUOTED in records.values()
+        unproven, unsearched = _blind_ids(
+            chain, present, known, listed, stamps, partial, retry, has_list)
+        quoted_before = any(
+            stamps.get(mid, PurgedStamp()).record == PURGED_QUOTED
+            for mid in absent)
         outside = retry and any(known.get(mid) for mid in absent)
     finally:
         conn.close()
@@ -2407,6 +2430,9 @@ def _scrub_snapshot(path: Path, chain: list[str],
         remarks += ("; WARNING - an earlier search found that kept rows share "
                     "words with the deleted memory. A text that came back after "
                     "that search is not covered")
+    if unsearched:
+        remarks += ("; WARNING: not searched for %s, because this run has no "
+                    "text for them" % _capped(unsearched))
     if unproven:
         return {"snapshot": path.name, "status": "not verified",
                 "detail": "integrity ok; no row, no text and no record of a "
@@ -2577,8 +2603,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     4: nothing was deleted.
     6 is also a snapshot that is NOT verified: it holds no row of a purged id,
     this run has no text to search for, and either its entry has no record of
-    a search or it has no entry and an earlier run left a backup unsearched
-    (``partial``). A retry that reads a text from a backup searches the live
+    a search or an earlier run left a backup unsearched (``partial``, which a
+    copied record does not override). A retry that reads a text from a backup searches the live
     store with it, with the same exit codes.
 
     After the deletion commits, every clean-up step runs even when an earlier
@@ -2876,9 +2902,11 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         texts.setdefault(mid, set()).add(row["content"])
             # ``needles`` are of the rows that this run deleted. The backups
             # get only these: each one judges a borrowed text by its own rows.
-            own = {*applied["rows"], *applied.get("summary_rows", {})}
+            # A backup can hold another value of a deleted row.
+            own = {**applied.get("summary_rows", {}), **applied["rows"]}
             borrowed = _not_kept(conn, {
-                mid: copies for mid, copies in texts.items() if mid not in own})
+                mid: copies - {own.get(mid, {}).get("content")}
+                for mid, copies in texts.items()})
             live_needles, live_contents = needles, contents
             if borrowed:
                 copies = sorted(set().union(*borrowed.values()))
@@ -2981,15 +3009,14 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             if len(failures) > before_ledgers:
                 _set_stamp(STORE_PATH, searched | set(retry_run_ids),
                            record="")
-            elif live_searched:
-                quoted = _quoted(warnings)
-                if residue or (quoted and not needles_listed):
-                    _set_stamp(STORE_PATH, searched | set(borrowed), record="")
-                elif needles_listed and quoted:
+            elif not live_searched or not needles_listed or residue:
+                _set_stamp(STORE_PATH, searched | set(borrowed), record="")
+            else:
+                if _quoted(warnings):
                     _set_stamp(STORE_PATH, searched, record=PURGED_QUOTED)
                     _set_stamp(STORE_PATH, set(borrowed), only_recorded=True,
                                record=PURGED_QUOTED)
-                elif needles_listed:
+                else:
                     _set_stamp(STORE_PATH, searched, record=PURGED_VERIFIED)
         except sqlite3.Error as e:
             failures.append((6, "could not record the search (%s)" % _why(e)))
@@ -3068,7 +3095,8 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 same = "Another run gives the same result" + (
                     " unless a backup that failed above holds the text"
                     if unsearched else "")
-                if no_text and all(live_stamps[m].record for m in no_text):
+                if no_text and all(live_stamps[m].record
+                                   and m not in unfinished for m in no_text):
                     way = (". %s. Check each file. To end this, delete that "
                            "backup if you do not need it, and make a new one: "
                            "a new backup copies the record of the live store"

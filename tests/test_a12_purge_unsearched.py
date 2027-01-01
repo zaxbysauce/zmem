@@ -69,7 +69,8 @@ def test_a_locked_backup_without_the_row_is_not_cleared_later():
         for _ in range(2):
             line = _unproven(box.purge(target, extra=_scrub(box)),
                              "store-1.sqlite")
-            assert "new one" in line, line  # the live entry has a record
+            # "partial" stays, so a new backup would not end this.
+            assert "no purge command can change this" in line, line
 
 
 def test_a_locked_backup_with_the_row_ends_clean():

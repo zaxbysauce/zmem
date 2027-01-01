@@ -2928,13 +2928,16 @@ What one purge does:
   backup, also one without the row. A retry also searches the live store and
   the ledgers with a text that only a backup still holds, with the usual exit
   codes. Such a text can be an older one. A file that still has the row under
-  the same id with the same content keeps it: that is not residue.
+  the same id with the same content keeps it: that is not residue. Another
+  value of a deleted row, found in a backup, is searched for in the live store
+  too.
 
   `purged_at` can hold these words:
   - `verified`: the run had the row in that store or backup and found no
     residue. `quoted`: the same, but it printed a "still quotes" WARNING.
     Residue removes the word. A file that fails its integrity check gets none.
-    For the live store, residue in the ledgers removes it too.
+    For the live store, residue in the ledgers removes it too, and so does a
+    search or a word list that failed.
   - A backup with residue or a warning that never listed the id gets an entry
     (with `quoted` for a warning). A clean backup without the row is not
     changed.
@@ -2945,13 +2948,13 @@ What one purge does:
 
   A retry that has no text trusts `verified` or `quoted` (and repeats the
   shared-word WARNING). It does not cover a text that came back after that
-  search. A backup that lists the id without a word, or that does not list it
-  while the live entry says `partial`, is compacted and reported NOT verified
-  (exit **6**). If the live entry has a word, deleting that backup and making
-  a new one ends this. If it has none, a new backup copies that and no purge
-  command can change the result. A backup that does not list the id, when the
-  live entry is not `partial`, is skipped with a WARNING: no stamp says that it
-  was ever searched. This is so after a purge without `--scrub-backups` and
+  search. While the live entry says `partial`, no backup record is trusted. A
+  backup without the row is then, as one that lists the id without a word,
+  compacted and reported NOT verified (exit **6**). If the live entry has a
+  word and is not `partial`, deleting that backup and making a new one ends
+  this. Otherwise no purge command can change the result. A backup that does
+  not list the id, when the live entry is not `partial`, gets a "not searched"
+  WARNING for that id: no stamp says that it was ever searched. This is so after a purge without `--scrub-backups` and
   after a purge by an older version. A backup with an unrelated old row that
   shares a word with the text can keep exit 6: delete that backup.
 
