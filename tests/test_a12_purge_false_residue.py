@@ -714,7 +714,7 @@ def test_failed_run_does_not_vouch_for_the_next_one():
         box.share_evidence(EVIDENCE, TARGET, target, kept)
         result = box.purge(target)
         assert result.returncode == 5, result.stderr
-        assert "does NOT search the live store" in result.stderr
+        assert "only with a text that a backup still holds" in result.stderr
         assert "Check them yourself" in result.stderr
 
 

@@ -173,7 +173,7 @@ def test_a_purged_card_takes_its_partial_copies_with_it():
             stash = box.ops / "abc.tasktext"
             stash.parent.mkdir(exist_ok=True)
             stash.write_text(json.dumps({"entries": [{
-                "agent_id": "a", "text": "see zorblat003dword", "ts": 1}]}),
+                "agent_id": "a", "text": "see zorblat003word", "ts": 1}]}),
                 encoding="utf-8")
             _clean(box.purge(card))
             assert not stash.exists() or not holds(stash, "zorblat")
