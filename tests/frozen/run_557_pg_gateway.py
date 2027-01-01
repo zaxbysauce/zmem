@@ -319,6 +319,11 @@ def check_cutover(owner, fixture, database):
         "'unredactable_secret', '{}'::jsonb "
         "FROM zmem_passive.write_receipt WHERE operation_id <> %s LIMIT 1 ON CONFLICT DO NOTHING",
         (NAMESPACE, UUID(int=1)))
+    owner.execute(
+        "INSERT INTO zmem_passive.session_scope "
+        "(principal_id, harness, session_id, authority_instance, ended_at, last_seen_at) "
+        "SELECT %s::text, 'codex', 'cutover-ended', instance_id, now(), now() "
+        "FROM zmem_passive.authority", (PRINCIPAL,))
     # The command reads the tables and columns from the catalog. Compare them
     # with the standard view, so that none is left out.
     from storelib import cutover as product
@@ -396,11 +401,15 @@ def check_cutover(owner, fixture, database):
                 "UPDATE zmem_passive.write_receipt SET add_response = NULL, add_namespace = NULL "
                 "WHERE ctid IN (SELECT ctid FROM zmem_passive.write_receipt "
                 "WHERE add_response IS NOT NULL LIMIT 1)",
+                # Without this fence an ended session ID could be used again.
+                "DELETE FROM zmem_passive.session_scope WHERE session_id = 'cutover-ended'",
                 "SELECT nextval('zmem_passive.memory_add_order_seq')",
             ):
                 assert copy.execute(lost).rowcount == 1, lost
             copy.execute("ALTER TABLE zmem_passive.memory DROP CONSTRAINT add_embedding_pair")
             copy.execute("DROP INDEX zmem_passive.memory_add_scope")
+            # The hub refuses to start when PUBLIC can use one more routine.
+            copy.execute("GRANT EXECUTE ON FUNCTION zmem_passive.maintenance_quarantine_v1(integer) TO PUBLIC")
         report, blocked = compare("copy")
         assert blocked == {"unexpected_differences", "capabilities_differ"}, report
         unexpected = report["unexpected"]
@@ -410,10 +419,10 @@ def check_cutover(owner, fixture, database):
         assert unexpected["credits"]["ids"] == sorted(pair), unexpected
         assert unexpected["pending_work"]["tables"] == {"write_receipt": 2}, unexpected
         assert unexpected["other_records"]["tables"] == {
-            "memory_add_order_seq": 1, "write_quarantine": 1}, unexpected
+            "memory_add_order_seq": 1, "session_scope": 1, "write_quarantine": 1}, unexpected
         assert unexpected["capabilities"]["names"] == [
             "constraint:memory.add_embedding_pair", "index:memory_add_scope",
-            "routine:set_grant_v1"], unexpected
+            "routine:maintenance_quarantine_v1", "routine:set_grant_v1"], unexpected
         assert not any(unexpected[kind]["total"] for kind in ("missing", "extra", "lineage"))
         # A policy that hides rows from this login must not look like a complete read.
         with connect_postgres(

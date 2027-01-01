@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -636,25 +637,29 @@ def test_lost_rows_outside_memory_block():
             "index": ({"capabilities_differ"}, {"capabilities": 1})}, found
 
 
+def _open_unchecked(path, **_options):
+    # Filler rows break CHECK rules, and the usual open refuses that.
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    return SimpleNamespace(conn=conn, close=conn.close)
+
+
+def _named(report: dict, start: str) -> set:
+    """The names that one line of not_checked lists."""
+    return {name for line in report["not_checked"] if line.startswith(f"{start}: ")
+            for name in line.partition(": ")[2].split(", ")}
+
+
 def test_every_sqlite_column_is_compared_or_named():
     """The tables and columns come from the store, so a new one that is
     neither compared nor named in the report fails here."""
     from storelib import cutover, links, procedures, readonly, reservation_receipt
 
-    def _open(path, **_options):
-        # The filler rows break CHECK rules, and the usual open refuses that.
-        opened = sqlite3.connect(path)
-        opened.row_factory = sqlite3.Row
-        return SimpleNamespace(conn=opened, close=opened.close)
-
     values = {"INTEGER": (1, 2), "REAL": (1.0, 2.0), "BLOB": (b"1", b"2")}
-    with _case() as case, mock.patch.object(readonly, "open_readonly", _open):
+    with _case() as case, mock.patch.object(readonly, "open_readonly", _open_unchecked):
         store = case.store("source")
         report, _ = case.report("plan", "--source", store)
-        named = {kind: set(names.split(", ")) for kind, _, names in (
-            line.partition(": ") for line in report["not_checked"])
-            if kind.startswith("sqlite ")}
-        columns, tables = (named.get(f"sqlite {kind}", set()) for kind in ("columns", "tables"))
+        columns, tables = _named(report, "sqlite columns"), _named(report, "sqlite tables")
         with contextlib.closing(sqlite3.connect(store)) as conn:
             links._ensure_contradiction_authority(conn)
             reservation_receipt.ensure_table(conn)
@@ -696,6 +701,54 @@ def test_every_sqlite_column_is_compared_or_named():
         assert missed == columns, sorted(missed ^ columns)
 
 
+def test_every_meta_key_is_compared_or_named():
+    """A receipt or a fence in ``meta`` that a restore lost must be seen."""
+    from schema_meta import CONVENTION_META_PREFIXES
+    from storelib import beliefs, capture_write, correction, cutover, purge, readonly
+
+    families = (capture_write._RECEIPT_PREFIX, correction._RECEIPT_PREFIX,
+                beliefs.RETRACTED_META_PREFIX, *CONVENTION_META_PREFIXES)
+    keys = {*purge._FIXED_META_KEYS, *(f"{family}x" for family in families), "a_new_key"}
+    assert capture_write._RECEIPT_FLOOR in keys
+    with _case() as case, mock.patch.object(readonly, "open_readonly", _open_unchecked):
+        store = case.store("source")
+        report, _ = case.report("plan", "--source", store)
+        named = _named(report, "sqlite meta keys")
+        missed = set()
+        with contextlib.closing(sqlite3.connect(store)) as conn:
+            conn.executemany("INSERT OR IGNORE INTO meta VALUES (?, '1')",
+                             [(key,) for key in keys])
+            conn.commit()
+            before = cutover._sqlite_state(store)
+            for key in keys:
+                row = conn.execute(
+                    "SELECT key, value FROM meta WHERE key=?", (key,)).fetchone()
+                conn.execute("DELETE FROM meta WHERE key=?", (key,))
+                conn.commit()
+                try:
+                    unexpected, _ = cutover._differences(
+                        before, cutover._sqlite_state(store), NOW)
+                except KeyError:  # without a schema version the read is incomplete
+                    assert key == "schema_version"
+                else:
+                    if not any(unexpected.values()):
+                        missed.add(key)
+                conn.execute("INSERT INTO meta VALUES (?, ?)", row)
+                conn.commit()
+    expected = {key for key in keys if any(fnmatchcase(key, name) for name in named)}
+    assert missed == expected, sorted(missed ^ expected)
+
+
+def test_a_hard_link_is_the_source():
+    with _case() as case:
+        source = case.store("source", 1)
+        link = case.root / "link" / "store.sqlite"
+        link.parent.mkdir()
+        os.link(source, link)
+        _, blocked = case.compare(case.manifest(source), link)
+        assert blocked == {"candidate_is_the_source"}, blocked
+
+
 def _migration_columns() -> dict:
     """The tables and columns that the shipped migrations make."""
     found = {}
@@ -722,15 +775,27 @@ def test_every_postgres_column_is_read_or_named():
     assert {"projection", "add_embedding"} <= set(tables["memory"])
     with _case() as case:
         report, _ = case.report("plan", "--source", case.store("source"))
-    named = {name for line in report["not_checked"]
-             if line.startswith("postgresql columns: ")
-             for name in line.partition(": ")[2].split(", ")}
+    named = _named(report, "postgresql columns")
+    driver, sent = {}, []
+    exec(STAND_IN, driver)
+    side = _pg()
+    side["shape"]["columns"] = {table: [[name, False, False] for name in columns]
+                                for table, columns in tables.items()}
+    server = driver["_Connection"](side)
+
+    def _execute(statement):
+        sent.append(statement)
+        return server.execute(statement)
+
+    session = SimpleNamespace(execute=_execute, close=server.close)
+    with mock.patch.dict(sys.modules, psycopg=SimpleNamespace(connect=lambda **_: session)):
+        cutover._postgres_state("any")
     missed = set()
     for table, columns in tables.items():
-        statement = cutover._pg_table(table, [[name, False, False] for name in columns])
+        statement = "".join(text for text in sent if f'FROM zmem_passive."{table}" t' in text)
         missed |= {f"{table}.{name}" for name in columns
                    if f't."{name}"' not in statement and f"t.{name} -" not in statement}
-        if table == "memory":
+        if table == "memory" and statement:
             removed = re.search(r"t\.projection - '\{(.*?)\}'", statement).group(1).split(",")
             missed |= {f"memory.projection.{name}" for name in removed
                        if f"t.projection->'{name}'" not in statement}
