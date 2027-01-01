@@ -286,6 +286,16 @@ be incomplete:
 - An imported row keeps its original creation time. If that is older than
   the start time, the row is not listed, even when it was imported later.
 
+`store.py cutover plan --source STORE|pg-service:NAME [--target
+pg-service:NAME] [--manifest-out FILE]` shows what is missing before a
+PostgreSQL hub can replace a SQLite hub. `store.py cutover compare --manifest
+FILE --candidate STORE|pg-service:NAME --cut YYYY-MM-DDTHH:MM:SSZ` compares a
+restored store with the manifest of its source. Both print JSON and change no
+store and no routing. The only file written is the new manifest. The exit code
+is 0 for ready (advice only), 1 for blocked, and 2 for invalid input. Both are
+refused in remote mode. See "Preview a cutover and compare a restore" in
+`docs/FLEET.md`.
+
 An older store must be upgraded with `store.py init` first. Stop all zmem
 sessions and copy the store file and its `-wal` file before that: every command
 that opens the store for writing upgrades it, `backup` included.
