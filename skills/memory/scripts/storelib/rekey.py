@@ -496,11 +496,11 @@ def apply_vector_relink(conn: sqlite3.Connection, store_path: Path,
             raise VectorRelinkRefused(
                 "the token was used already, or the store changed after the "
                 "plan; make a new plan")
-        # A name of its own: a backup that runs now can use the plain one.
+        # Not "store-": a backup that runs now can choose the same name.
         snapshot = _new_snapshot_path(_ensure_backup_dir(), "store-relink-")
         create_snapshot(store_path, snapshot)
         recovery = {"path": str(snapshot), "sha256": _stream_sha256(snapshot)}
-        # Before the change, for a caller that does not get the answer.
+        # Now, for a caller that does not get the answer.
         print(f"[zmem] reembed --relink: verified snapshot {snapshot}",
               file=sys.stderr, flush=True)
         wanted = {row["id"]: row["blob_sha256"] for row in plan["eligible"]}
@@ -516,6 +516,10 @@ def apply_vector_relink(conn: sqlite3.Connection, store_path: Path,
             raise RuntimeError("the vector index did not keep the exact vectors")
         _store_generation.bump_mutation_generation(conn)
         generation = _census_generation(conn)
+        # The retention of a backup that ran meanwhile can delete the snapshot.
+        if not snapshot.is_file() or _stream_sha256(snapshot) != recovery["sha256"]:
+            raise RuntimeError("the recovery snapshot is gone or changed; "
+                               "try again when no backup runs")
         _commit(conn)
     except BaseException:
         if conn.in_transaction:

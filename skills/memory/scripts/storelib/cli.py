@@ -7130,7 +7130,7 @@ def main(*, lean: bool = False):
             if check_handle is not None:
                 check_handle.close()
 
-    # Issue #633: early like --check, because the shared open can migrate, rekey
+    # Early like --check, because the shared open can migrate, rekey
     # or create the index before the plan is read or the snapshot is made.
     if args.cmd == "reembed" and args.relink:
         from storelib.pure_read import _require_migrated

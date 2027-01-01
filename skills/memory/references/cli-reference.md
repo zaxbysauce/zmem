@@ -213,7 +213,9 @@ writes nothing and leaves out what only `reembed` can repair:
   large store. The normal backup retention can delete the snapshot later.
 - A token works once and only for the unchanged store file. After any later
   write, or after a restore, make a new plan. If the answer was lost, make a
-  new plan: it shows which keys are still missing.
+  new plan: it shows which keys are still missing. If you copy the old file
+  over the same file without `restore`, the old token is valid again, because
+  the store is then the planned one.
 - To go back, use `restore --from SNAPSHOT --force`. This also removes every
   write after the snapshot, so save those first.
 - Exit status: 0 for a plan or an applied repair, 1 for a refused token, 2 when
