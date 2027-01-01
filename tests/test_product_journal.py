@@ -114,6 +114,7 @@ def around(owner, name, before, after):
 
 
 around(documents.MarkdownStore, "create", "before-create", "after-create")
+around(documents.MarkdownStore, "read", "before-read", "after-read")
 around(os, "link", "before-file-link", "after-file-link")
 around(store_knowledge, "link_pointer", "before-pointer", "after-pointer")
 around(store_knowledge, "prepare_link_pointer_embedding",
@@ -367,6 +368,20 @@ def _conflict_during(world: _World) -> None:
             assert path.read_bytes() == EDIT.encode("utf-8")
             continue
         os.replace(path, path.with_name("my-edit.md"))
+
+        # The retry landed, but stopped before its records.  In the next one
+        # the new note is edited after it was read back.
+        assert world.knowledge("retry", key, action=[
+            "after-pointer", "stop"]).code == DRIVER_STOP
+        path = world.path(reply.body)
+        again = world.knowledge("retry", key, action=[
+            "after-read#1", "edit", str(path), EDIT])
+        _assert_conflict(again, note=reply.body, expected=V2, found=EDIT,
+                         pending=V2, version=2, published=True)
+        assert "put the recorded text" in again.body["next_actions"][-1]
+        os.replace(path, path.with_name("my-edit.md"))
+        path.write_bytes(V2.encode("utf-8"))
+
         landed = world.knowledge("retry", key)
         assert landed.code == 0, (landed.out, landed.err[-1500:])
         assert world.pointer(key).full_sha256 == _sha(V2)
@@ -899,6 +914,9 @@ def _restore_fault(world: _World, key: str, boundary: str, kind: str,
         assert reply.code == 0, (boundary, reply.code, reply.out)
         assert reply.body["applied"] is True and "warning" in reply.body
         assert "capture" in reply.body["next_actions"][0]
+        # The reply names the state that the journal has.
+        assert reply.body["journal"]["state"] == (
+            "applied" if "intent" in boundary else None), reply.out
     else:
         assert reply.code == 2, (boundary, reply.code, reply.out)
         assert reply.body["ok"] is False
