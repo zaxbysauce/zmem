@@ -86,6 +86,7 @@ _READ_DEFAULTS: dict[str, dict[str, Any]] = {
         "hybrid": False, "no_hybrid": False, "no_mmr": False,
         "no_bump": False, "for_injection": False, "prompt_timestamp": None,
         "as_of": None, "include_global": False, "global_limit": 3,
+        "unscoped_global_limit": None,
         "min_confidence": None, "link_hops": 1, "link_budget": 2,
         "explain": False, "diagnostics": False, "target": None, "no_unfold": False,
         "exclude": None, "moment": None, "lane": None, "session_id": None,

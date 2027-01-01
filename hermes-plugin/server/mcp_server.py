@@ -350,9 +350,9 @@ _HARD_LIMIT_MAX = 50
 # inside the clamp so a capped call returns (cap - reserve) PROJECT-tier
 # query matches + up to `reserve` linked neighbors = at most _HARD_LIMIT_MAX
 # project-lane rows (48 + 2 = 50 for limit=999). NOTE (PRR-004): the
-# --include-global union adds up to 3 GLOBAL-tier rows on top of that — a
-# pre-existing over-cap worst case (50 + 3) that predates v11 on main and is
-# unchanged here; the clamp test's namespace has no global matches.
+# --include-global union adds up to 3 GLOBAL-tier rows on top of that, or up to
+# the caller's ``global_limit`` (at most 50, issue #769); the clamp test's
+# namespace has no global matches.
 _LINK_BUDGET_RESERVED = 2
 # Concurrency cap on simultaneous store.py subprocesses. Each tool call spawns a
 # fresh store.py; without a bound an authorized but chatty remote client could
@@ -3470,6 +3470,7 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         ids_only: object = None,
         cursor: object = None,
         diagnostics: bool = False,
+        global_limit: object = None,
     ) -> dict[str, Any]:
         """Recall memories relevant to a query (semantic + full-text).
 
@@ -3480,6 +3481,15 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         is given, user:global memories are also unioned in (project-first, no
         crowding) so cross-project lessons surface — matching the local
         provider's prefetch behavior (PR #24).
+
+        ``global_limit`` (optional integer 0-50, issue #769) is the maximum of
+        user:global rows that match. With a namespace they come on top of
+        ``limit`` (default 3). In a search of all namespaces they count inside
+        ``limit`` (default: no separate maximum), and linked rows and belief
+        heads then come from the other namespaces only. Earlier versions of a
+        returned row are not counted. It has no effect in user:global itself,
+        where ``limit`` bounds the rows. In a preview it bounds the candidates
+        of all pages together, not each page.
 
         Explicit tool recall bumps the memory's retrieval_count (the
         popularity signal) by design: an operator-initiated read is
@@ -3533,13 +3543,19 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         prompt_ts = _valid_prompt_timestamp(prompt_timestamp)
         if isinstance(prompt_timestamp, str) and not prompt_ts:
             logger.debug("recall: dropping invalid prompt_timestamp")
+        # ``object`` above keeps FastMCP from turning True or "2" into a number.
+        global_cap, bad_bound = _optional_prefetch_bound(
+            global_limit, "global_limit", minimum=0,
+            maximum=_PREFETCH_MAX_GLOBAL_LIMIT)
+        if bad_bound is not None:
+            return _preview_result(bad_bound, options)
         n = min(_clamp_limit(limit), _HARD_LIMIT_MAX - _LINK_BUDGET_RESERVED)
         query_args = _query_args(q[:_MAX_QUERY_CHARS])
         args = [
             "recall",
             *query_args,
             "--limit", str(n),
-            "--global-limit", "3",
+            "--global-limit", str(3 if global_cap is None else global_cap),
             "--json",
         ]
         if diagnostics:
@@ -3547,12 +3563,23 @@ def build_server(host: str, port: int, use_tls: bool = False, *, postgres=None, 
         if _include_global_allowed(caller=caller):
             args.insert(1 + len(query_args), "--include-global")
         args += _namespace_flag(namespace)
-        args += _legacy_unscoped_flag(namespace)
+        unscoped = _legacy_unscoped_flag(namespace)
+        args += unscoped
+        if unscoped and global_cap is not None:
+            args += ["--unscoped-global-limit", str(global_cap)]
         if prompt_ts:
             args += ["--prompt-timestamp", prompt_ts]
         if caller is not None:
             return await _preview_page(args, options, caller, deadline)
-        return _parse_results(await _run_store_async(args, deadline=deadline, pool="read"))
+        r = await _run_store_async(args, deadline=deadline, pool="read")
+        stderr = r.get("stderr") or ""
+        if ("--unscoped-global-limit" in stderr
+                and "unrecognized arguments" in stderr):
+            return _error(
+                "store.py at ZMEM_HOME predates this server "
+                "(no --unscoped-global-limit support): update the zmem "
+                "checkout ZMEM_HOME points at, or omit global_limit")
+        return _parse_results(r)
 
     _register_preview_transport(recall, "recall_preview")
 

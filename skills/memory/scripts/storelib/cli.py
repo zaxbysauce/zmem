@@ -4105,6 +4105,9 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
         }
         if diagnostics:
             scoped_arguments["diagnostics"] = True
+        unscoped_global_limit = getattr(args, "unscoped_global_limit", None)
+        if unscoped_global_limit is not None:
+            scoped_arguments["unscoped_global_limit"] = unscoped_global_limit
         if args.cmd == "recall":
             scoped_arguments["global_limit"] = min(
                 scoped_arguments["global_limit"], _BOUNDED_GLOBAL_CANDIDATE_LIMIT
@@ -4170,6 +4173,7 @@ def _bounded_preview_page(conn, args, *, scopes=None, hybrid=None,
                     _cross_ops_tokens=list(args.ops_token) or None,
                     _cross_explicit=args.include_cross_project,
                     _capture=capture, _ranking_now_epoch=ranking_time,
+                    unscoped_global_limit=unscoped_global_limit,
                 )
             finally:
                 for key, value in (("ZMEM_RECALL_REUSE", previous_reuse),):
@@ -4474,6 +4478,12 @@ def _build_parser(only: str | None = None):
     p_recall.add_argument("--global-limit", type=nonnegative_int, default=3,
                           help="max user:global rows when --include-global is set "
                                f"(default 3). No effect without --include-global.")
+    p_recall.add_argument("--unscoped-global-limit", type=nonnegative_int,
+                          default=None,
+                          help="max user:global rows inside --limit in a search "
+                               "of all namespaces (issue #769); requires "
+                               "--legacy-unscoped. The hub passes it. Default: "
+                               "no such bound.")
     p_recall.add_argument("--min-confidence", type=float, default=None,
                           help="SQL confidence floor (PR #190 review PRR-006): "
                                "drop rows below this confidence before scoring. "
@@ -6719,6 +6729,11 @@ def main(*, lean: bool = False):
             p_recall.error("--diagnostics requires --json")
         if args.for_injection:
             p_recall.error("--diagnostics is unavailable for injection recall")
+    if (args.cmd == "recall" and args.unscoped_global_limit is not None
+            and (not args.legacy_unscoped or args.namespace
+                 or args.for_injection or args.explain)):
+        p_recall.error("--unscoped-global-limit requires --legacy-unscoped and "
+                       "no --namespace, --for-injection or --explain")
     conditional_update = args.cmd == "update" and (
         args.expected_revision is not None or args.operation_id is not None
     )
@@ -9242,7 +9257,8 @@ def main(*, lean: bool = False):
                     include_cross_project=effective_cross_project,
                     _cross_moment=args.moment,
                     _cross_ops_tokens=list(args.ops_token) or None,
-                    _cross_explicit=args.include_cross_project)
+                    _cross_explicit=args.include_cross_project,
+                    unscoped_global_limit=args.unscoped_global_limit)
         elif args.cmd == "recent":
             if args.for_injection and args.json and args.session_id:
                 _park_delegation_prompt(args)
