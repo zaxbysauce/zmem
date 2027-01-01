@@ -192,15 +192,25 @@ def _namespace_key(namespace: Any) -> str:
     return hashlib.sha256(ascii(namespace).encode()).hexdigest()[:16]
 
 
-def _run_stamp(conn: sqlite3.Connection) -> str:
+def _run_stamp(conn: sqlite3.Connection,
+               taken: frozenset[str] = frozenset()) -> str:
     """The first second that no earlier purge used, so that one time in
-    ``purged_at`` means one run."""
-    used = {entry.time for entry in read_purged(conn).values()}
+    ``purged_at`` means one run. It is later than every time in ``taken``."""
+    used = {entry.time for entry in read_purged(conn).values()} | taken
     stamp = now_iso()
+    latest = max(taken, default="")
+    if latest >= stamp:
+        # Only a hand edit makes a time that has no next second.
+        with contextlib.suppress(ValueError, OverflowError):
+            stamp = _next_second(latest)
     while stamp in used:
-        stamp = (datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
-                 + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stamp = _next_second(stamp)
     return stamp
+
+
+def _next_second(stamp: str) -> str:
+    return (datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+            + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _same_run_ids(conn: sqlite3.Connection, retry_ids: list[str],
@@ -672,6 +682,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
                              res: dict[str, Any],
                              allow_cross_namespace: bool = False,
                              unsearched_backups: bool = False,
+                             taken: frozenset[str] = frozenset(),
                              ) -> dict[str, Any]:
     """Apply one purge. Caller holds the maintenance ladder (live store) or
     an exclusively-opened snapshot. Raises on refusal; rolls back on error.
@@ -867,7 +878,7 @@ def _apply_purge_transaction(conn: sqlite3.Connection,
             # requested chain: derived-deleted rows (summaries, keepers) carry
             # the purged text too, and a pre-purge peer export still holds them.
             # A memory id replaces an evidence id, which does not deny it.
-            stamp = _run_stamp(conn)
+            stamp = _run_stamp(conn, taken)
             summaries = set(summary_ids) - chain_set
             summaries.update(pid for pid, is_summary in res["derived"].items()
                              if is_summary is True)
@@ -2129,7 +2140,8 @@ def _add_entries(path: Path, entries: dict[str, PurgedStamp],
         if not entries or not _table_exists(conn, "purged_id"):
             return
         with conn:
-            when = _run_stamp(conn)
+            when = _run_stamp(conn, frozenset(
+                stamp.time for stamp in entries.values()))
             for mid, stamp in entries.items():
                 if conn.execute("SELECT 1 FROM memory WHERE id=?",
                                 (mid,)).fetchone() is None:
@@ -2242,7 +2254,10 @@ def _refuse_foreign(rows: list[dict[str, Any]], as_json: bool) -> int:
 
 
 class _Residue(RuntimeError):
-    """A backup that was searched and still holds the text."""
+    """A backup that was searched and still holds the text. It can also have
+    no answer for other ids, see ``_blind_ids``."""
+
+    unproven_ids: tuple[str, ...] = ()
 
 
 def _blind_ids(chain: list[str], present: set[str],
@@ -2280,6 +2295,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
                     cards: frozenset[str] = frozenset(),
                     entries: dict[str, PurgedStamp] | None = None,
                     partial: frozenset[str] = frozenset(),
+                    live: dict[str, PurgedStamp] | None = None,
                     ) -> dict[str, str]:
     """Apply the SAME remediation inside one snapshot file, in place.
 
@@ -2321,6 +2337,8 @@ def _scrub_snapshot(path: Path, chain: list[str],
         has_list = _table_exists(conn, "purged_id")
         listed = (_denylisted_ids(conn) & set(chain)) if has_list else set()
         known = texts or {}
+        live_times = {mid: (live or {}).get(mid, PurgedStamp()).time
+                      for mid in chain}
         if not res["chain"]:
             # Without a text to search for, only a snapshot whose own
             # deny-list rules out an earlier, unfinished scrub is skipped,
@@ -2335,8 +2353,10 @@ def _scrub_snapshot(path: Path, chain: list[str],
             applied = None
         else:
             try:
+                # Later than the live entries: see ``copied``.
                 applied = _apply_purge_transaction(
-                    conn, res, allow_cross_namespace)
+                    conn, res, allow_cross_namespace,
+                    taken=frozenset(live_times.values()))
             except _CrossNamespace as e:
                 raise RuntimeError(
                     "not changed: the scrub would also delete or change rows "
@@ -2377,6 +2397,16 @@ def _scrub_snapshot(path: Path, chain: list[str],
         stamps = read_purged(conn) if has_list else {}
         unproven, unsearched = _blind_ids(
             chain, present, known, listed, stamps, partial, retry, has_list)
+        # A scrub of this file writes a later time than the live entry has.
+        # Another record can be a copy: it says that the store was clean, not
+        # this file, which can have a text that came back (#772). Limit: a copy
+        # can be later too, and then there is no warning. That is so when a
+        # restore brought back an older entry (prerestore-* has the later one),
+        # when a second store uses this directory, or when the clock went back.
+        copied = [mid for mid in sorted(absent - set(unproven))
+                  if not known.get(mid) and not (
+                      live_times[mid] and stamps.get(mid, PurgedStamp()).time
+                      > live_times[mid])]
         quoted_before = any(
             stamps.get(mid, PurgedStamp()).record == PURGED_QUOTED
             for mid in absent)
@@ -2404,7 +2434,7 @@ def _scrub_snapshot(path: Path, chain: list[str],
     if residue:
         _set_stamp(path, searched, record="")
         _add_entries(path, entries or {}, "")
-        raise _Residue(
+        found = _Residue(
             "snapshot %s holds %d needle byte(s) after scrub, found in: %s%s%s"
             ". If that place is an unrelated row of an old backup that shares "
             "a word, delete that backup"
@@ -2412,6 +2442,8 @@ def _scrub_snapshot(path: Path, chain: list[str],
                "; words of the text are also in: " + _capped(warnings)
                if warnings else "",
                _card_hint(path, sorted(searched), backup=True)))
+        found.unproven_ids = tuple(unproven)
+        raise found
     if _quoted(warnings):
         _set_stamp(path, searched, only_recorded=True, record=PURGED_QUOTED)
         _set_stamp(path, present, record=PURGED_QUOTED)
@@ -2433,6 +2465,11 @@ def _scrub_snapshot(path: Path, chain: list[str],
     if unsearched:
         remarks += ("; WARNING: not searched for %s, because this run has no "
                     "text for them" % _capped(unsearched))
+    if copied:
+        remarks += ("; WARNING: not searched for %s. The record of a clean "
+                    "search can be a copy from the store, and this backup can "
+                    "hold a text that came back after that search. Check it, "
+                    "or delete it if you do not need it" % _capped(copied))
     if unproven:
         return {"snapshot": path.name, "status": "not verified",
                 "unproven_ids": unproven,
@@ -2560,19 +2597,21 @@ def _print_edited(paths: list[str], stream) -> None:
 _NOT_VERIFIED = "backup compacted but NOT verified: "
 
 
-def _report_failures(failures: list[tuple[int, str]]) -> int:
+def _report_failures(failures: list[tuple[int, str]],
+                     all_ran: bool = True) -> int:
     """Print every failure of one run together; return the first exit code."""
     for _, message in failures:
         print("[zmem] purge FAILED: %s" % message, file=sys.stderr)
     if all(message.startswith(_NOT_VERIFIED) for _, message in failures):
         return failures[0][0]
-    print("[zmem] purge: every other clean-up step ran. Fix what is named "
+    print("[zmem] purge: %s clean-up step ran. Fix what is named "
           "above, then run the same command again to repeat the clean-up "
           "steps. Keep the ids in the purged_id deny-list: a run without them "
           "is refused as an unknown id. The second run searches the live store "
           "only with a text that a backup still holds. Without one, its exit 0 "
           "does not show that the places named above are clean. Check them "
           "yourself%s" % (
+              "every other" if all_ran else "not every",
               ". Running again is for the other lines, not for the NOT "
               "verified files" if any(
                   m.startswith(_NOT_VERIFIED) for _, m in failures) else ""),
@@ -2605,12 +2644,16 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
     6 is also a snapshot that is NOT verified: it holds no row of a purged id,
     this run has no text to search for, and either its entry has no record of
     a search or an earlier run left a backup unsearched (``partial``, which a
-    copied record does not override). A retry that reads a text from a backup searches the live
-    store with it, with the same exit codes.
+    copied record does not override). Without ``partial``, a record that is not
+    newer than the live entry can be a copy: that is 0 with a WARNING. A retry
+    that reads a text from a backup searches the live store with it, with the
+    same exit codes.
 
     After the deletion commits, every clean-up step runs even when an earlier
     one failed; the exit code is that of the FIRST failure, so 6 can hide a
-    later 5: each failure has its own FAILED line (issue #711)."""
+    later 5: each failure has its own FAILED line (issue #711). One exception:
+    if the store takes no write to withdraw an old record, the backups are not
+    scrubbed, because the next run needs their text (issue #772)."""
     from storelib import schema as schema_mod
 
     if not ids:
@@ -3006,25 +3049,49 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                 for name, count in sorted(lres.items()))))
 
         # The record of the live search, once, and only after every place.
+        # ``outdated``: the ids whose older record this run does not confirm.
+        withdrawn = True
+        outdated = searched | set(borrowed)
+        clean = False
+        if len(failures) > before_ledgers:
+            outdated |= set(retry_run_ids)
+        elif live_searched and needles_listed and not residue:
+            clean = True
+            if not _quoted(warnings):
+                outdated = searched
         try:
-            if len(failures) > before_ledgers:
-                _set_stamp(STORE_PATH, searched | set(retry_run_ids),
-                           record="")
-            elif not live_searched or not needles_listed or residue:
-                _set_stamp(STORE_PATH, searched | set(borrowed), record="")
+            if not clean:
+                _set_stamp(STORE_PATH, outdated, record="")
+            elif _quoted(warnings):
+                _set_stamp(STORE_PATH, searched, record=PURGED_QUOTED)
+                _set_stamp(STORE_PATH, set(borrowed), only_recorded=True,
+                           record=PURGED_QUOTED)
             else:
-                if _quoted(warnings):
-                    _set_stamp(STORE_PATH, searched, record=PURGED_QUOTED)
-                    _set_stamp(STORE_PATH, set(borrowed), only_recorded=True,
-                               record=PURGED_QUOTED)
-                else:
-                    _set_stamp(STORE_PATH, searched, record=PURGED_VERIFIED)
+                _set_stamp(STORE_PATH, searched, record=PURGED_VERIFIED)
         except sqlite3.Error as e:
             failures.append((6, "could not record the search (%s)" % _why(e)))
+            # An older record can still say "clean". Withdraw it. If that
+            # fails too, the backups must keep the text for the next run.
+            try:
+                _set_stamp(STORE_PATH, outdated, record="")
+            except sqlite3.Error:
+                withdrawn = False
+                # The purge itself removed the older record of ``searched``.
+                if outdated - searched:
+                    failures.append((6, "the store takes no write, so an older "
+                                     "record can still say that it is clean of "
+                                     "%s. Do not trust that record"
+                                     % _capped(sorted(outdated - searched))))
+                if bdir is not None:
+                    failures.append((6, "the backups were not scrubbed: the "
+                                     "store takes no write, and they can hold "
+                                     "the only text to search for. Do not "
+                                     "delete one. The next run needs the same "
+                                     "--scrub-backups directory"))
 
         snapshots: list[dict[str, str]] = []
         artifact_status = 0
-        if bdir is not None:
+        if bdir is not None and withdrawn:
             conn = _open_existing(STORE_PATH)
             try:
                 live_stamps = read_purged(conn)
@@ -3049,11 +3116,12 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
                         allow_cross_namespace=allow_cross_namespace,
                         claims=claims, derived=derived, texts=texts,
                         cards=frozenset(cards), entries=entries,
-                        partial=unfinished)
+                        partial=unfinished, live=live_stamps)
                     unanswered.update(result.pop("unproven_ids", ()))
                     snapshots.append(result)
                 except Exception as e:  # noqa: BLE001 - reported below
                     unsearched = unsearched or not isinstance(e, _Residue)
+                    unanswered.update(getattr(e, "unproven_ids", ()))
                     why = _why(e)
                     if _is_gone(snap):
                         snapshots.append({
@@ -3136,7 +3204,7 @@ def cmd_purge(*, ids: list[str], scrub_backups: bool = False,
             _print_edited(edited, sys.stderr)
             _print_snapshots([s for s in snapshots
                               if s["status"] != "refused"], sys.stderr)
-            return _report_failures(failures)
+            return _report_failures(failures, all_ran=withdrawn)
 
         # A scrub retry has no live rows, so no live needles can be derived
         # and the byte-verify below would be vacuous — report that honestly
